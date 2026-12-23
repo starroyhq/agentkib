@@ -33,6 +33,7 @@ import {
   type WorkspaceResumeIntent,
   type WorkspaceResumeTickets,
 } from "./agents/codex/workspace-resume";
+import { sameAccessScope } from "./conversation/sessions/session-online-degradation";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -42,6 +43,7 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import {
+  matchesControlWorkspace,
   readBeforeSend,
   refreshRefusedSend,
   retryBusyRead,
@@ -433,6 +435,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
   isPresentationRefresh: () => boolean;
+  captureControlEvidence: () => () => boolean;
   controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
@@ -569,6 +572,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   liveValue,
   controlReadyRef,
   isPresentationRefresh,
+  captureControlEvidence,
   controlReconciliationPending,
   historyReferencesValue,
   generation,
@@ -647,6 +651,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
     const foregroundSend = kind === "send" && !hostAdmission && isPresentationRefresh();
     const currentAccess = accessRef.current;
+    const currentEvidence = captureControlEvidence();
     const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
       (!settingsRefused && mutating.current && !stopWhileSending) ||
@@ -654,17 +659,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
       !live ||
       !online ||
       (!hostAdmission && (!controlReady || !controlReadyRef.current)) ||
-      ((hostAdmission || foregroundSend) &&
-        (live.sessionId !== selected ||
-          currentAccess?.status !== "approved" ||
+      (kind === "send" &&
+        (!currentEvidence() ||
+          !matchesControlWorkspace(catalogSessions.current, live) ||
+          live.sessionId !== selected ||
+          !currentAccess?.device?.send ||
           currentAccess.protocolVersion !== 2 ||
           !currentAccess.experimentalEnabled ||
-          !currentAccess.device?.send ||
-          currentAccess.bootId !== access.bootId ||
-          currentAccess.device.id !== access.device?.id ||
-          currentAccess.historySearchScope !== access.historySearchScope ||
-          currentAccess.accountLogin?.accountId !== access.accountLogin?.accountId ||
-          currentAccess.accountLogin?.bound !== access.accountLogin?.bound)) ||
+          !sameAccessScope(access, currentAccess))) ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
       blocksOutcome(selected, kind) ||
@@ -1080,14 +1082,27 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       const attempt = async () => {
-        const operation = kind;
+        if (
+          kind === "send" &&
+          (!sameAccess(accessRef.current) ||
+            !currentEvidence() ||
+            !matchesControlWorkspace(catalogSessions.current, sentState) ||
+            (sentSession &&
+              !catalogSessions.current.some(
+                (row) =>
+                  row.id === id &&
+                  row.workspace_id === sentSession.workspace_id &&
+                  row.agent === sentSession.agent,
+              )))
+        )
+          throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (hasWriteRefusal(kind))
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (durableReceipt) {
           try {
             if (!scope) throw new Error("missing_device_scope");
             activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-            rememberPending(scope, { ...pending, kind: operation, requestId });
+            rememberPending(scope, { ...pending, kind, requestId });
             if (kind === "send")
               keepOutcomeDraft(
                 id,
@@ -1100,7 +1115,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                   historyReferences,
                   onRefused: handleRefusal,
                 },
-                operation === "send" ? previewForRequest(true) : undefined,
+                kind === "send" ? previewForRequest(true) : undefined,
               );
             durablePending.current = readPending(scope);
           } catch {
@@ -1164,11 +1179,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       };
       const sameSendWorkspace = (state: Live | undefined) =>
         state?.workspaceId === undefined || state.workspaceId === sentWorkspaceId;
-      const sameAccess = (value: Access | undefined) =>
-        capabilityAccessBinding(value) === accessBinding &&
-        value?.historySearchScope === access.historySearchScope &&
-        value?.accountLogin?.accountId === access.accountLogin?.accountId &&
-        value?.accountLogin?.bound === access.accountLogin?.bound;
+      const sameAccess = (value: Access | undefined) => sameAccessScope(access, value);
       const stillCurrent = () =>
         g === generation.current &&
         selection.current === id &&

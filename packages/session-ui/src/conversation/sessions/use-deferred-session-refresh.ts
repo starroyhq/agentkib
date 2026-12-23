@@ -1,5 +1,5 @@
 import { useCallback, useRef, type RefObject } from "react";
-import type { Access } from "@agentkib/web-client";
+import type { Access, ConversationSessionSummary } from "@agentkib/web-client";
 
 export function useDeferredSessionRefresh(
   generation: RefObject<number>,
@@ -8,12 +8,49 @@ export function useDeferredSessionRefresh(
   setControlReady: (value: boolean) => void,
 ) {
   const refreshRequired = useRef(false);
-  const readinessEpoch = useRef(0);
-  const refreshWake = useRef(0);
-  const readContention = useRef({ version: 0, wake: 0 });
   const refreshFlight = useRef<
     { generation: number; readiness: number; presentationOnly: boolean } | undefined
   >(undefined);
+  const workspaceEpoch = useRef(0);
+  const invalidatedVisit = useRef<number | undefined>(undefined);
+  const evidenceEpoch = useRef(0);
+  const captureControlEvidence = () => {
+    const epoch = evidenceEpoch.current;
+    return () => epoch === evidenceEpoch.current && invalidatedVisit.current !== generation.current;
+  };
+  const invalidateControlEvidence = useCallback(() => {
+    // A refusal belongs to this visit and converts its in-flight refresh to a full verification.
+    evidenceEpoch.current++;
+    invalidatedVisit.current = generation.current;
+    const flight = refreshFlight.current;
+    if (flight?.generation === generation.current) flight.presentationOnly = false;
+    refreshRequired.current = true;
+    setControlReady(false);
+  }, [generation, setControlReady]);
+  const observeWorkspace = useCallback(
+    (before: ConversationSessionSummary[], after: ConversationSessionSummary[]) => {
+      const id = selection.current;
+      if (!id) return;
+      const previous = before.find((row) => row.id === id);
+      const current = after.find((row) => row.id === id);
+      if (previous && current && previous.workspace_id !== current.workspace_id) {
+        workspaceEpoch.current++;
+        invalidateControlEvidence();
+      }
+    },
+    [selection, invalidateControlEvidence],
+  );
+  const finishControlRefresh = useCallback(
+    (ready: boolean) => {
+      invalidatedVisit.current = undefined;
+      refreshRequired.current = false;
+      setControlReady(ready);
+    },
+    [setControlReady],
+  );
+  const readinessEpoch = useRef(0);
+  const refreshWake = useRef(0);
+  const readContention = useRef({ version: 0, wake: 0 });
   const deferredRefresh = useRef<
     | {
         generation: number;
@@ -41,17 +78,16 @@ export function useDeferredSessionRefresh(
     resumeDeferredRefresh();
   }, [resumeDeferredRefresh]);
   const beginRefresh = useCallback(
-    (visit: number, readiness: number, presentationOnly: boolean) => {
+    (visit: number, readiness: number, presentationOnly: boolean, reconnecting: boolean) => {
       const flight = { generation: visit, readiness, presentationOnly };
-      const requireControlRefresh = () => {
-        flight.presentationOnly = false;
-        refreshRequired.current = true;
-        setControlReady(false);
-      };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
-      if (!presentationOnly) requireControlRefresh();
-      return { flight, requireControlRefresh };
+      // A fresh stream can independently restore a transport-only disconnect.
+      if (!presentationOnly && !reconnecting) {
+        refreshRequired.current = true;
+        setControlReady(false);
+      }
+      return flight;
     },
     [setControlReady],
   );
@@ -59,8 +95,7 @@ export function useDeferredSessionRefresh(
     (wake: number, visit: number, recover: () => void) => {
       if (visit !== generation.current || accessRef.current?.status !== "approved") return;
       readContention.current = { version: readContention.current.version + 1, wake };
-      refreshRequired.current = true;
-      setControlReady(false);
+      invalidateControlEvidence();
       const pending = deferredRefresh.current;
       const current = (entry: { generation: number; readiness: number } | undefined) =>
         entry?.generation === visit && entry.readiness === readinessEpoch.current;
@@ -71,10 +106,15 @@ export function useDeferredSessionRefresh(
         recover();
       }
     },
-    [accessRef, generation, resumeDeferredRefresh, setControlReady],
+    [accessRef, generation, invalidateControlEvidence, resumeDeferredRefresh],
   );
   return {
     beginRefresh,
+    finishControlRefresh,
+    captureControlEvidence,
+    invalidateControlEvidence,
+    observeWorkspace,
+    workspaceEpoch,
     onBusyRead,
     deferredRefresh,
     readinessEpoch,

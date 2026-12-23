@@ -10124,9 +10124,14 @@ describe("Codex automatic CLI continuation", () => {
     expect(workspacePath.mock.calls.filter(([id]) => id.startsWith("unrelated-"))).toEqual([]);
   });
 
-  it.each(["unrelated insert", "selected binding changed"] as const)(
-    "revalidates the selected history after %s during native I/O",
-    async (change) => {
+  it.each([
+    { change: "unrelated insert", newerRows: 1, delivered: true },
+    { change: "selected binding changed", newerRows: 0, delivered: false },
+    { change: "the session moved to row 20,000", newerRows: 19_999, delivered: true },
+    { change: "the session moved to row 20,001", newerRows: 20_000, delivered: false },
+  ])(
+    "revalidates the selected history after $change during native I/O",
+    async ({ newerRows, delivered }) => {
       const f = fixture(true);
       expect(await f.send()).toMatchObject({ accepted: true });
       f.servers[0]!.complete();
@@ -10156,17 +10161,33 @@ describe("Codex automatic CLI continuation", () => {
           ]),
         ).resolves.toBe("reading");
         const row = readManagedRecord(f.root, sessionId)!;
-        saveManagedRecord(
-          f.root,
-          change === "unrelated insert"
-            ? { ...row, id: randomUUID(), native_id: randomUUID() }
-            : { ...row, cwd: path.join(f.workspace, "different-target") },
-        );
+        if (newerRows === 0) {
+          saveManagedRecord(f.root, { ...row, cwd: path.join(f.workspace, "different-target") });
+        } else if (newerRows === 1) {
+          saveManagedRecord(f.root, { ...row, id: randomUUID(), native_id: randomUUID() });
+        } else {
+          // Commit the newer records together so the request resumes at the exact rank under test.
+          const database = openManagedLedger(f.root)!;
+          try {
+            const insert = database.prepare("INSERT INTO managed_sessions(id,record) VALUES(?,?)");
+            database.exec("BEGIN");
+            for (let index = 0; index < newerRows; index++) {
+              const id = randomUUID();
+              insert.run(id, JSON.stringify({ ...row, id, native_id: randomUUID() }));
+            }
+            database.exec("COMMIT");
+          } finally {
+            database.close();
+          }
+        }
       } finally {
         pending.resolve();
       }
-      if (change === "unrelated insert") await expect(history).resolves.toHaveProperty("events");
-      else await expect(history).rejects.toThrow("session-unavailable");
+      if (delivered) {
+        await expect(history).resolves.toMatchObject({
+          events: [{ content: "Earlier user input" }, { content: "Earlier answer" }],
+        });
+      } else await expect(history).rejects.toThrow("session-unavailable");
     },
   );
 

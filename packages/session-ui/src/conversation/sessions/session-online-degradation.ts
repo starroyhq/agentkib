@@ -1,3 +1,4 @@
+import type { SessionRefresh } from "../../session-read-retry";
 import {
   useCallback,
   useEffect,
@@ -922,14 +923,7 @@ export function useOnlineDegradationSync(
     | "controlsAvailableRef"
     | "isAccessTicketCurrent"
   >,
-  refresh: (
-    manual?: boolean,
-    preserveHistory?: boolean,
-    initial?: boolean,
-    signal?: AbortSignal,
-    approvalTrigger?: never,
-    preloadedAccess?: PreloadedProbeAccess,
-  ) => Promise<void>,
+  refresh: SessionRefresh,
   fail: (error: unknown, g?: number) => void,
 ) {
   useEffect(
@@ -944,8 +938,8 @@ export function useOnlineDegradationSync(
           if (!net.isAccessTicketCurrent(preloaded.ticket)) return;
           net.warmStreams.discardParked();
           net.setControlReady(false);
-          void refresh(false, false, false, undefined, undefined, preloaded).catch((error) =>
-            fail(error, g),
+          void refresh(false, false, false, undefined, { preloadedAccess: preloaded }).catch(
+            (error) => fail(error, g),
           );
         },
       }),

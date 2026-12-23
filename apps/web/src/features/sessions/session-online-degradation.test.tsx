@@ -782,6 +782,7 @@ describe("LAN probe abort isolation from user refreshes", () => {
     const sseStreams: Array<{ push: (chunk: string) => void; close: () => void }> = [];
     let catalogCalls = 0;
     let liveCalls = 0;
+    let sendCalls = 0;
     let liveRejectOnce = false;
     let interceptAccess = false;
     let accessCount = 0;
@@ -848,6 +849,7 @@ describe("LAN probe abort isolation from user refreshes", () => {
         const id = new URL(url).searchParams.get("sessionId") ?? "first";
         return jsonResponse(page(`${id} history`));
       }
+      if (url.includes("/api/web/v1/send")) sendCalls++;
       if (url.includes("/api/web/v1/live")) {
         liveCalls += 1;
         if (liveRejectOnce) {
@@ -959,6 +961,10 @@ describe("LAN probe abort isolation from user refreshes", () => {
       await Promise.resolve();
     });
 
+    act(() => controller().setMessage("keep this draft after the downgrade"));
+    await act(async () => void (await controller().control("send")));
+    expect(sendCalls).toBe(0);
+    expect(controller().message).toBe("keep this draft after the downgrade");
     expect(controller().access?.device?.send).toBe(false);
     expect(catalogCalls).toBe(1);
     expect(liveCalls).toBe(1);

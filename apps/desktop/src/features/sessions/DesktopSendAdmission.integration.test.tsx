@@ -14,6 +14,12 @@ import {
 import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { deferred } from "@/test/deferred";
 import admissionScenarios from "../../../../../packages/runtime-protocol/test/fixtures/send-admission-scenarios.json";
+import { useQueueReadBoundary } from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-access";
+import { nextQueueObservationOrder } from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-order";
+import {
+  bindQueueAction,
+  queueWriteGrant,
+} from "../../../../../packages/session-ui/src/conversation/sessions/queue-write-grant";
 import { useSessionController } from "./conversation/desktop-session-controller";
 
 type Scenario = {
@@ -62,7 +68,7 @@ afterEach(cleanup);
 type Accepted = { status: "accepted" };
 
 async function open(
-  scenario: Scenario,
+  scenario: Scenario & { workspaceId?: string },
   respondToSend: (attempt: number, expectedRevision: number) => Promise<Accepted>,
   respondToStop = async (): Promise<Accepted> => ({ status: "accepted" }),
   respondToSteer = async (): Promise<Accepted> => ({ status: "accepted" }),
@@ -100,6 +106,7 @@ async function open(
     sessionId: "session",
     executionMode: scenario.executionMode,
     status: "idle",
+    workspaceId: scenario.workspaceId,
     approvals: [],
     revision: shown.revision,
     sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
@@ -108,10 +115,19 @@ async function open(
     ...((hostSendAdmissionVersion || recovery) && { runtimeBootId: "runtime" }),
   };
   let observedLive = shownLive;
+  let catalogWorkspace = "workspace";
   let now = 0;
   let sending = false;
-  let holdLive: Promise<void> | undefined;
-  let holdHistory: (() => Promise<void>) | undefined;
+  const pendingReads: Partial<Record<"live" | "events", () => Promise<void>>> = {};
+  function holdNextRead(kind: "live" | "events") {
+    const entered = deferred<void>();
+    const leave = deferred<void>();
+    pendingReads[kind] = () => {
+      entered.resolve();
+      return leave.promise;
+    };
+    return { entered: entered.promise, release: leave.resolve, fail: leave.reject };
+  }
   let holdCapabilities: (() => Promise<void>) | undefined;
   let notifyControl: (() => void) | undefined;
   let notifyStreamUnavailable: (() => void) | undefined;
@@ -128,6 +144,7 @@ async function open(
   const stops: { turnId: string; expectedRevision: number }[] = [];
   const steers: { turnId: string; expectedRevision: number; text: string }[] = [];
   const queueAppends: unknown[] = [];
+  const queueDeletes: unknown[] = [];
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string, body?: unknown) {
       const operation = path.split("?")[0]!;
@@ -159,11 +176,20 @@ async function open(
         if (recovery?.queueReply) return respond(await recovery.queueReply());
         return respond({ accepted: true });
       }
+      if (
+        operation === "managed/action" &&
+        (body as { operation?: string })?.operation === "queue-delete"
+      ) {
+        queueDeletes.push(body);
+        return respond({ accepted: true });
+      }
+      if (operation === "live" || operation === "events") {
+        const hold = pendingReads[operation];
+        delete pendingReads[operation];
+        if (hold) await hold();
+      }
       if (operation === "access") return respond(access);
       if (operation === "live") {
-        const held = holdLive;
-        holdLive = undefined;
-        if (held) await held;
         // The unversioned read endpoint can still be on the last
         // displayed projection while dispatch knows more. W1 exposes the running turn.
         const current =
@@ -184,24 +210,19 @@ async function open(
               id: shownLive.sessionId,
               agent: scenario.agent,
               availability: "readable",
-              workspace_id: "workspace",
+              workspace_id: catalogWorkspace,
               archived: false,
               sidechain: false,
             },
           ],
         });
-      if (operation === "events") {
-        const hold = holdHistory;
-        holdHistory = undefined;
-        if (hold) await hold();
-        return respond({ events: [...events], warnings: [] });
-      }
-      if (operation === "managed/queue")
+      if (operation === "events") return respond({ events: [...events], warnings: [] });
+      if (operation === "managed/queue" || operation === "codex/queue")
         return respond({
           sessionId: shownLive.sessionId,
           paused: false,
           requiresResume: false,
-          data: [],
+          data: operation === "codex/queue" ? [{ id: "queued", text: "Queued message" }] : [],
         });
       if (operation === "managed/capabilities") {
         const hold = holdCapabilities;
@@ -218,6 +239,7 @@ async function open(
             context: { available: true },
             steer: { available: observedLive.status === "running" },
             "queue-add": { available: true, attachmentKinds: recovery?.queueKinds },
+            "queue-delete": { available: true },
           },
         });
       }
@@ -280,7 +302,14 @@ async function open(
     uploadAttachment: vi.fn(),
   };
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
-  const view = renderHook(() => useSessionController({ client, embedded: true }));
+  const view = renderHook(() => {
+    const session = useSessionController({ client, embedded: true });
+    const queueScope = useQueueReadBoundary({
+      ...session,
+      current: session.sessions.find((item) => item.id === session.selected),
+    });
+    return { ...session, queueScope };
+  });
   await waitFor(() => expect(view.result.current.sessions).toHaveLength(1));
   await act(async () => view.result.current.choose(shownLive.sessionId));
   await waitFor(() => {
@@ -295,6 +324,7 @@ async function open(
       attachmentIds: [attachment],
     });
   };
+  const refocus = () => window.dispatchEvent(new Event("focus"));
   return {
     setHostLive(patch: Partial<Live>) {
       observedLive = { ...observedLive, ...patch };
@@ -302,24 +332,43 @@ async function open(
     revokeSend: () => {
       access.device!.send = false;
     },
+    setCatalogWorkspace(workspace: string) {
+      catalogWorkspace = workspace;
+    },
     publishItem: (item: ConversationEvent) => emitItem!(item),
     calls,
     writes,
     stops,
     steers,
     queueAppends,
+    queueDeletes,
     view,
     send,
     disconnectStream: () => notifyStreamUnavailable!(),
+    holdNextRead,
+    refocus,
     refocusDuringHistoryRead() {
-      const entered = deferred<void>();
-      const leave = deferred<void>();
-      holdHistory = () => {
-        entered.resolve();
-        return leave.promise;
-      };
-      window.dispatchEvent(new Event("focus"));
-      return { entered: entered.promise, release: leave.resolve };
+      const pending = holdNextRead("events");
+      refocus();
+      return pending;
+    },
+    async prepareQueueDelete() {
+      const { queueScope } = view.result.current;
+      const { generation } = queueScope.getSnapshot();
+      const started = nextQueueObservationOrder();
+      const { signal } = new AbortController();
+      const queue = await client.sessionQueue(shownLive.sessionId, "codex", signal);
+      const grant = queueWriteGrant(
+        queueScope,
+        shownLive.sessionId,
+        generation,
+        started,
+        signal,
+        queue,
+      );
+      expect(grant.isCurrent()).toBe(true);
+      const fields = bindQueueAction("queue-delete", grant, { queuedSubmissionId: "queued" });
+      return () => view.result.current.runSessionAction("queue-delete", fields);
     },
     sendRecovery() {
       sending = true;
@@ -327,7 +376,7 @@ async function open(
         ...(recovery?.attachments && { attachmentIds: [attachment] }),
       });
     },
-    holdSteerCheck() {
+    holdCapabilityCheck() {
       const entered = deferred<void>();
       const leave = deferred<void>();
       holdCapabilities = () => {
@@ -351,15 +400,16 @@ async function open(
     },
     publishLive: (patch: Partial<Live>) => emitLive!(patch),
     startControlRead() {
-      const gate = deferred<void>();
-      holdLive = gate.promise;
+      const next = holdNextRead("live");
       notifyControl!();
-      return gate.resolve;
+      return next.release;
     },
+    notifyControl: () => notifyControl!(),
   };
 }
 
 const desktopScenarios = scenarios.filter(({ client }) => client === "desktop");
+const displayOnlyCodex = desktopScenarios.find(({ id }) => id === "display-only-while-codex")!;
 
 it.each([
   "unchanged",
@@ -369,8 +419,7 @@ it.each([
 ] as const)(
   "keeps current send admission during a slow foreground history read (%s)",
   async (change) => {
-    const scenario = desktopScenarios.find(({ id }) => id === "display-only-while-codex")!;
-    const host = await open(scenario, async () => ({ status: "accepted" }));
+    const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
     if (change === "live denies sending") host.setHostLive({ sendEnabled: false, revision: 9 });
     if (change === "access denies sending") host.revokeSend();
     const before = host.view.result.current.control;
@@ -389,6 +438,170 @@ it.each([
     }
   },
 );
+
+it.each(["foreground", "control-changed"] as const)(
+  "restores send admission on the next focus without another stream frame after a failed %s read",
+  async (source) => {
+    const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    const failedLive = host.holdNextRead("live");
+    try {
+      await act(async () => {
+        if (source === "foreground") host.refocus();
+        else host.notifyControl();
+        await failedLive.entered;
+        failedLive.fail(new ApiError(503, "request_failed"));
+      });
+      expect(host.view.result.current.controlReady).toBe(false);
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(0);
+      expect(host.view.result.current.message).toBe(draft);
+
+      clock.mockReturnValue(1350);
+      const freshLive = host.holdNextRead("live");
+      await act(async () => {
+        host.refocus();
+        await freshLive.entered;
+        freshLive.release();
+      });
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(1);
+      expect(host.view.result.current.message).toBe("");
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+it.each([
+  { source: "live", code: "operation_busy" },
+  { source: "live", code: "queue-full" },
+  { source: "events", code: "operation_busy" },
+] as const)(
+  "blocks send and queue deletion as soon as $source reports $code",
+  async ({ source, code }) => {
+    const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+    const deleteQueued = await host.prepareQueueDelete();
+    const busy = host.holdNextRead(source);
+    const sibling = host.holdNextRead(source === "live" ? "events" : "live");
+    await act(async () => {
+      host.refocus();
+      await Promise.all([busy.entered, sibling.entered]);
+      busy.fail(new ApiError(409, code));
+    });
+    try {
+      await act(deleteQueued);
+      await act(host.sendRecovery);
+      expect({
+        deletes: host.queueDeletes.length,
+        sends: host.writes.length,
+        message: host.view.result.current.message,
+      }).toEqual({ deletes: 0, sends: 0, message: draft });
+    } finally {
+      await act(async () => sibling.release());
+    }
+  },
+);
+
+it("does not reuse a pending queue write after contention and fresh verification", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const deleteQueued = await host.prepareQueueDelete();
+  const capabilityRead = host.holdCapabilityCheck();
+  let deleting!: ReturnType<typeof deleteQueued>;
+  try {
+    await act(async () => {
+      deleting = deleteQueued();
+      await capabilityRead.entered;
+    });
+    const live = host.holdNextRead("live");
+    await act(async () => {
+      const refreshing = host.view.result.current.refresh(false, true);
+      await live.entered;
+      live.fail(new ApiError(409, "operation_busy"));
+      await refreshing;
+    });
+    await act(async () => host.view.result.current.refresh(false, true));
+    expect(host.view.result.current.controlReady).toBe(true);
+  } finally {
+    await act(async () => {
+      capabilityRead.release();
+      await deleting;
+    });
+  }
+  expect(host.queueDeletes).toHaveLength(0);
+  const deleteWithFreshEvidence = await host.prepareQueueDelete();
+  await act(deleteWithFreshEvidence);
+  expect(host.queueDeletes).toHaveLength(1);
+});
+
+it("allows deletion with a current queue read while only history is slow", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const deleteQueued = await host.prepareQueueDelete();
+  const history = host.refocusDuringHistoryRead();
+  try {
+    await act(() => history.entered);
+    await act(deleteQueued);
+    expect(host.queueDeletes).toEqual([
+      expect.objectContaining({ operation: "queue-delete", queuedSubmissionId: "queued" }),
+    ]);
+  } finally {
+    await act(async () => history.release());
+  }
+});
+
+it.each(["workspace", undefined])(
+  "keeps the draft while same-id catalog rebind invalidates live workspace %s",
+  async (workspaceId) => {
+    const host = await open({ ...displayOnlyCodex, workspaceId }, async () => ({
+      status: "accepted",
+    }));
+    const oldControl = host.view.result.current.control;
+    host.setCatalogWorkspace("second");
+    const live = host.holdNextRead("live");
+    const history = host.refocusDuringHistoryRead();
+    try {
+      await act(async () => {
+        await Promise.all([live.entered, history.entered]);
+      });
+      expect(host.view.result.current.sessions[0]?.workspace_id).toBe("second");
+      expect(host.view.result.current.live?.workspaceId).toBe(workspaceId);
+      await act(host.sendRecovery);
+      await act(async () => oldControl("send"));
+      expect(host.writes).toHaveLength(0);
+      expect(host.view.result.current.message).toBe(draft);
+    } finally {
+      await act(async () => {
+        live.release();
+        history.release();
+      });
+    }
+  },
+);
+
+it("requires a live projection for the new workspace before restoring send admission", async () => {
+  const host = await open({ ...displayOnlyCodex, workspaceId: "workspace" }, async () => ({
+    status: "accepted",
+  }));
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+  try {
+    host.setCatalogWorkspace("second");
+    await act(async () => host.refocus());
+    expect(host.view.result.current.sessions[0]?.workspace_id).toBe("second");
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
+
+    host.setHostLive({ workspaceId: "second", revision: 11 });
+    clock.mockReturnValue(1350);
+    await act(async () => host.refocus());
+    expect(host.view.result.current.live?.workspaceId).toBe("second");
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(1);
+    expect(host.view.result.current.message).toBe("");
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 it("carries the clicked Claude runtime boot through desktop IPC without a queue scope", async () => {
   const scenario = desktopScenarios.find(
@@ -662,7 +875,7 @@ it.each([
     await waitFor(() =>
       expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
     );
-    const check = host.holdSteerCheck();
+    const check = host.holdCapabilityCheck();
     let submission!: ReturnType<typeof host.steer>;
     await act(async () => {
       submission = host.steer();
@@ -728,7 +941,7 @@ it.each(["accepted", "refused"] as const)(
     await waitFor(() =>
       expect(host.view.result.current.capabilities?.features.steer?.available).toBe(true),
     );
-    const check = host.holdSteerCheck();
+    const check = host.holdCapabilityCheck();
     let submission!: ReturnType<typeof host.steer>;
     await act(async () => {
       submission = host.steer();

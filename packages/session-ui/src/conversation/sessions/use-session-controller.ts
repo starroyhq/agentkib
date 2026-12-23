@@ -28,8 +28,6 @@ import { warmSessionAuthority } from "../../warm-session-stream";
 import { keepVisibleHistoryEvent } from "../../history-scroll-anchor";
 import {
   createEarlierSessionHistory,
-  recordRefreshedHistory,
-  historyBeforeRefresh,
   isOlderSourcePage,
   useSessionHistoryRead,
   type EarlierHistoryFlight,
@@ -113,7 +111,6 @@ import {
   sameAccessScope,
   useOnlineDegradation,
   useOnlineDegradationSync,
-  type PreloadedProbeAccess,
 } from "./session-online-degradation";
 import { useSessionAccessSync } from "./use-session-access-sync";
 import { blockedWhileCompacting } from "./session-activity";
@@ -123,6 +120,7 @@ import {
   matchesPendingApproval,
   readHistoryAndLive,
   readRefreshLive,
+  matchesControlWorkspace,
   retryBusyRead,
   waitForSessionRead,
   watchForPendingApproval,
@@ -154,10 +152,9 @@ import {
 import { useSessionLive, type WarmSessionNavigation } from "./use-session-live";
 import {
   historyPageState,
-  mergeRefreshedHistoryPage,
   projectOpeningHistoryPage,
+  projectRefreshedHistory,
   retainHistoryPageState,
-  withHistoryCoverage,
   type HistoryPageState,
 } from "./session-history-projection";
 import {
@@ -702,6 +699,11 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const {
     beginRefresh,
+    finishControlRefresh,
+    captureControlEvidence,
+    invalidateControlEvidence,
+    observeWorkspace,
+    workspaceEpoch,
     onBusyRead,
     deferredRefresh,
     readinessEpoch,
@@ -869,9 +871,9 @@ export function useSessionController<Words extends ControllerWords>(
       const selectedId = selection.current;
       const visibility = { execution: showExecutionValue.current, selectedId, previous };
       const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
-      // Update the dispatch guard before publishing React state. A callback from
-      // the previous render must not reopen a record the new catalog excludes.
+      // Fence stale control callbacks before publishing React state.
       excludedIds.current = excluded;
+      observeWorkspace(catalogSessions.current, visible);
       catalogSessions.current = visible;
       reconcileSessionContinuationCatalog(client, visible);
       observeForkNavigation();
@@ -887,6 +889,7 @@ export function useSessionController<Words extends ControllerWords>(
       client,
       leaveSession,
       observeForkNavigation,
+      observeWorkspace,
       warmStreams,
       desktop,
       isSessionListed,
@@ -1198,16 +1201,14 @@ export function useSessionController<Words extends ControllerWords>(
       preserveHistory = false,
       initial = false,
       signal?: AbortSignal,
-      foreground = false,
-      approvalTrigger?: Live,
-      preloadedAccess?: PreloadedProbeAccess,
+      { foreground, approvalTrigger, preloadedAccess } = {},
     ): Promise<void> {
       if (signal?.aborted) return;
       if (preloadedAccess && !net.isAccessTicketCurrent(preloadedAccess.ticket)) return;
       approvalRetry.current = undefined;
       const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
       const restart = (keepHistory: boolean) =>
-        refreshCurrent(manual, keepHistory, false, signal, foreground, approvalTrigger);
+        refreshCurrent(manual, keepHistory, false, signal, { foreground, approvalTrigger });
       if (!desktop) setCatalogStatus((previous) => (previous === "ready" ? previous : "loading"));
       if (manual) {
         setPairingError(undefined);
@@ -1220,20 +1221,25 @@ export function useSessionController<Words extends ControllerWords>(
       const contention = readContention.current.version;
       const seq = net.beginRefreshOrder(Boolean(preloadedAccess));
       const priorAccess = accessRef.current;
-      const presentationOnly =
+      const keepVerifiedControl =
         foreground &&
         !refreshRequired.current &&
         !controlReconciliationPending.current &&
         hasIdleSendProjection(priorAccess, liveValue.current) &&
         !hasDurablePending(selection.current);
-      const { flight, requireControlRefresh } = beginRefresh(g, epoch, presentationOnly);
+      const flight = beginRefresh(
+        g,
+        epoch,
+        !!keepVerifiedControl && controlReadyRef.current && streamReady.current,
+        !!keepVerifiedControl && !streamReady.current,
+      );
+      if (preloadedAccess) invalidateControlEvidence();
       setError(!!nativeCoverage.current.historyRecoveryFailed);
-      let historyScope: { epoch?: string } | undefined;
+      let historyScope: { epoch?: string; workspace: number } | undefined;
       let catalogOrder: number | undefined;
       try {
         const next = await wait(syncAccess(undefined, preloadedAccess));
         if (net.isRefreshSuperseded(seq)) return;
-        if (flight.presentationOnly && !sameAccessScope(priorAccess, next)) requireControlRefresh();
         if (
           !next &&
           g === generation.current &&
@@ -1245,30 +1251,35 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
         if (next?.status !== "approved") return;
+        if (priorAccess?.status === "approved" && !sameAccessScope(priorAccess, next))
+          invalidateControlEvidence();
         if (preloadedAccess && g !== generation.current && !selection.current) return;
         g = generation.current;
         flight.generation = g;
+        const currentScope = () =>
+          !signal?.aborted &&
+          g === generation.current &&
+          !net.isRefreshSuperseded(seq) &&
+          sameAccessScope(next, accessRef.current);
+        const currentRefresh = () => currentScope() && epoch === readinessEpoch.current;
         const cached =
           desktop && initial && next.protocolVersion === 2 ? initialCatalog.current() : undefined;
-        // The selected session reconciles its own receipts. The catalog observer
-        // reconciles the rest after refreshing the shared directory.
         if (!cached) {
           const target = selection.current || undefined;
           void reconcilePending(target).catch((error) => fail(error, g));
         }
-        if (g !== generation.current || net.isRefreshSuperseded(seq)) return;
+        if (!currentScope()) return;
         catalogOrder = beginCatalogRead();
         const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
           cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
-        if (g !== generation.current || net.isRefreshSuperseded(seq)) return;
+        if (!currentScope()) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
         if (catalogOrder === catalogReadOrder.current) {
           applyCatalogRead(catalog);
           if (!catalog.indexEnabled) return;
         }
-        // A newer catalog response does not satisfy the pending detail refresh.
         const id = selection.current;
         if (id) {
           const restoreAnchor =
@@ -1280,55 +1291,46 @@ export function useSessionController<Words extends ControllerWords>(
           const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
-          historyScope = { epoch: historyCacheEpoch };
-          const reading = readHistory(id, g, historyCacheEpoch, undefined, signal);
-          const historyPromise = reading.then((historyRead) => {
-            if (
-              signal?.aborted ||
-              g !== generation.current ||
-              selection.current !== id ||
-              historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch ||
-              contention !== readContention.current.version ||
-              historyRead?.type !== "page"
-            )
+          const workspaceAtRead = workspaceEpoch.current;
+          historyScope = { epoch: historyCacheEpoch, workspace: workspaceAtRead };
+          const currentRead = () =>
+            currentScope() &&
+            selection.current === id &&
+            historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
+            workspaceAtRead === workspaceEpoch.current;
+          const fenceRead = () => {
+            if (!currentRead() || !currentRefresh()) return;
+            invalidateControlEvidence();
+          };
+          const historyPromise = readHistory(id, g, historyCacheEpoch, undefined, signal).then(
+            (historyRead) => {
+              if (historyRead?.type === "busy") fenceRead();
+              if (
+                !currentRead() ||
+                contention !== readContention.current.version ||
+                historyRead?.type !== "page"
+              )
+                return historyRead;
+              const { page: rawHistory, attempt } = historyRead;
+              const coverage = nativeCoverage.current;
+              completeHistoryRead(nativeCoverage.current, attempt);
+              if (epoch === readinessEpoch.current)
+                setError(!!nativeCoverage.current.historyRecoveryFailed);
+              setPage((previous) =>
+                projectRefreshedHistory(
+                  previous,
+                  rawHistory,
+                  attempt,
+                  coverage,
+                  nativeCoverage.current,
+                  preserveHistory,
+                  delivered === liveDelivery.current,
+                ),
+              );
+              if (restoreAnchor) restoreAnchor();
               return historyRead;
-            const { page: rawHistory, attempt } = historyRead;
-            const coverage = nativeCoverage.current;
-            completeHistoryRead(nativeCoverage.current, attempt);
-            if (epoch === readinessEpoch.current)
-              setError(!!nativeCoverage.current.historyRecoveryFailed);
-            setPage((previous) => {
-              // A newer latest read owns its whole projection, not only its
-              // cursor. A newer earlier-page read does not supersede this latest.
-              if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
-              const sameDelivery = delivered === liveDelivery.current;
-              const fresh = historyBeforeRefresh(
-                coverage,
-                previous,
-                rawHistory,
-                sameDelivery,
-                attempt,
-              );
-              const result = mergeRefreshedHistoryPage(
-                previous,
-                fresh,
-                coverage,
-                preserveHistory,
-                sameDelivery,
-              );
-              const nextCursor = recordRefreshedHistory(
-                coverage,
-                previous,
-                result,
-                fresh.page,
-                attempt.id,
-                sameDelivery,
-              );
-              return withHistoryCoverage(result, nextCursor, nativeCoverage.current);
-            });
-            if (restoreAnchor) restoreAnchor();
-            return historyRead;
-          });
+            },
+          );
           const readingLive = readRefreshLive(
             client,
             id,
@@ -1336,48 +1338,41 @@ export function useSessionController<Words extends ControllerWords>(
             () =>
               flight.presentationOnly &&
               streamReady.current &&
-              !signal?.aborted &&
-              g === generation.current &&
-              selection.current === id &&
-              epoch === readinessEpoch.current &&
+              currentRead() &&
+              currentRefresh() &&
               contention === readContention.current.version &&
-              liveAtRead === controlProjection.current &&
-              historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
-              sameAccessScope(next, accessRef.current),
-            setLive,
+              liveAtRead === controlProjection.current,
+            (state) => {
+              if (matchesControlWorkspace(catalogSessions.current, state)) setLive(state);
+              else fenceRead();
+            },
           );
-          const [historyRead, state] = await wait(readHistoryAndLive(historyPromise, readingLive));
-          if (g !== generation.current || selection.current !== id) return;
-          if (historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch) {
-            // A replaced cache needs a fresh read by the current fence owner.
-            if (epoch === readinessEpoch.current)
-              await restart(preserveHistory || contention !== readContention.current.version);
+          const [historyRead, state] = await wait(
+            readHistoryAndLive(historyPromise, readingLive, fenceRead),
+          );
+          if (!currentRefresh() || selection.current !== id) return;
+          if (!currentRead()) {
+            // A replaced cache or workspace needs a fresh read by the current fence owner.
+            await restart(preserveHistory || contention !== readContention.current.version);
             return;
           }
-          // A sibling read saw newer admission contention. Its busy response
-          // cannot cancel recovery, but this older idle projection is not proof
-          // that the command has settled either.
           if (!historyRead) return;
-          // History replay may require closing the very turn waiting for approval.
-          // Leave the history error visible. All access, stream and live fences still apply.
+          // A failed replay only permits control on a verified active approval.
           if (
             historyRead.type === "failed" &&
             !matchesPendingApproval(controlProjection.current, state, id, approvalTrigger)
           ) {
-            if (!approvalTrigger && epoch === readinessEpoch.current) {
+            if (!approvalTrigger) {
               approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
                 approvalRetry.current = undefined;
                 if (
-                  g === generation.current &&
-                  epoch === readinessEpoch.current &&
-                  selection.current === id &&
+                  currentRead() &&
+                  currentRefresh() &&
                   contention === readContention.current.version &&
-                  historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
                   refreshRequired.current
                 )
-                  void refreshCurrent(false, true, false, signal, false, trigger);
+                  void refreshCurrent(false, true, false, signal, { approvalTrigger: trigger });
               });
-              // The stream may have overtaken either of the two reads.
               approvalRetry.current?.(controlProjection.current);
             }
             return;
@@ -1388,33 +1383,37 @@ export function useSessionController<Words extends ControllerWords>(
           if (historyRead.type === "busy") throw historyRead.error;
           if (
             historyRead.type === "superseded" &&
-            (epoch !== readinessEpoch.current ||
-              !hasAppliedNewerHistory(nativeCoverage.current, historyRead.attempt))
+            !hasAppliedNewerHistory(nativeCoverage.current, historyRead.attempt)
           )
             return;
           if (liveAtRead === controlProjection.current) {
             checkLiveSession(state, id);
+            if (!matchesControlWorkspace(catalogSessions.current, state)) return fenceRead();
             setLive(state);
           }
+          if (!matchesControlWorkspace(catalogSessions.current, liveValue.current))
+            return fenceRead();
           if (manual && !streamReady.current && next.protocolVersion === 2) renewStream();
         }
+        if (!currentScope()) return;
         if (!flight.presentationOnly || streamReady.current) setOnline(true);
-        if (epoch === readinessEpoch.current) {
-          if (!flight.presentationOnly) {
-            setControlReady(controlsAvailable(next.protocolVersion, true));
-            refreshRequired.current = false;
-          }
-          if (!durablePending.current.some((entry) => entry.sessionId === selection.current))
-            setConnectionNotice((previous) =>
-              clearNoticeOnHealthyRefresh(previous, liveValue.current, selection.current),
-            );
-        }
+        if (epoch !== readinessEpoch.current) return;
+        if (!flight.presentationOnly)
+          finishControlRefresh(controlsAvailable(next.protocolVersion, true));
+        if (!durablePending.current.some((entry) => entry.sessionId === selection.current))
+          setConnectionNotice((previous) =>
+            clearNoticeOnHealthyRefresh(previous, liveValue.current, selection.current),
+          );
       } catch (e) {
-        if (signal?.aborted) return;
-        if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
+        if (signal?.aborted || net.isRefreshSuperseded(seq)) return;
+        if (
+          !historyScope ||
+          (historyScope.epoch === nativeCoverage.current.historyCacheEpoch &&
+            historyScope.workspace === workspaceEpoch.current)
+        ) {
           if ((e instanceof ApiError && e.code === "operation_busy") || isStaleCatalogRead(e)) {
             if (g !== generation.current || epoch !== readinessEpoch.current) return;
-            requireControlRefresh();
+            invalidateControlEvidence();
             // Only retry this read, under the fence it originally acquired. A
             // newer selection, refresh or uncertain control cancels its recovery.
             net.noteHostBusy(g);
@@ -1424,8 +1423,7 @@ export function useSessionController<Words extends ControllerWords>(
               sessionId: selection.current,
               resume: () => (net.startRevalidationWatch(g), void restart(true)),
             };
-            // Settlement may already have arrived while the busy response was
-            // in transit. Consume that wakeup once; a repeated busy waits again.
+            // Consume a settlement that arrived while the busy response was in transit.
             if (
               wake !== refreshWake.current ||
               (contention !== readContention.current.version &&
@@ -1475,7 +1473,8 @@ export function useSessionController<Words extends ControllerWords>(
       renewStream,
       desktop,
       sessionImages,
-      setControlReady,
+      invalidateControlEvidence,
+      finishControlRefresh,
     ],
   );
   const readBusy = useCallback(
@@ -1761,7 +1760,7 @@ export function useSessionController<Words extends ControllerWords>(
   useSessionForegroundRefresh(selected, () => {
     void reconcilePending().catch(fail);
     if (!refreshFlight.current && !mutating.current)
-      void refresh(false, true, false, undefined, true);
+      void refresh(false, true, false, undefined, { foreground: true });
   });
   const selectedOutcomes =
     pendingScopeKey && pendingScopeKey === durableScope.current
@@ -2210,9 +2209,12 @@ export function useSessionController<Words extends ControllerWords>(
       accessRef.current?.device?.advancedControl === true &&
       isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
+    const currentEvidence = captureControlEvidence(),
+      isQueueWrite = action.startsWith("queue-");
     const scope = durableScope.current;
     if (
       !scope ||
+      (isQueueWrite && !currentEvidence()) ||
       !queueWriteAllowed(action, fields, selected, client) ||
       mutating.current ||
       excludedIds.current.has(selected) ||
@@ -2312,6 +2314,7 @@ export function useSessionController<Words extends ControllerWords>(
     ]);
     const next = liveValue.current;
     if (
+      (isQueueWrite && !currentEvidence()) ||
       !queueWriteAllowed(action, fields, id, client) ||
       (action === "queue-resume" && queueResumeEvidenceChanged(live, next, capabilities, checked))
     )
@@ -2613,6 +2616,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef,
     controlReadyRef,
     isPresentationRefresh: () => refreshFlight.current?.presentationOnly === true,
+    captureControlEvidence,
     controlReconciliationPending,
     generation,
     readinessEpoch,

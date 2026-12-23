@@ -34,6 +34,7 @@ import {
   type NativeCoverage,
   type HistoryReadAttempt,
 } from "@agentkib/conversation-state";
+import { isBusyRead } from "./session-read-retry";
 import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
 
 export type EarlierHistoryFlight = {
@@ -218,7 +219,7 @@ export function useSessionHistoryRead({
           if (error instanceof DOMException && error.name === "AbortError") return undefined;
           // Return contention separately so a concurrent real live-read failure
           // is still observed before the caller schedules read recovery.
-          if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.operationBusy)
+          if (error instanceof ApiError && isBusyRead(error))
             return { type: "busy" as const, error, attempt };
           const { reason } = conversationHistoryFailure(error);
           if (

@@ -1530,7 +1530,16 @@ describe("online degradation state machine and single-fail mutation guard", () =
       await Promise.resolve();
     });
 
+    const retainedDraft = "Keep this draft on the device after send access is revoked";
+    act(() => hostInflight.controller().setMessage(retainedDraft));
+    const requests = vi.spyOn(hostInflight.client, "request");
+    await act(async () => hostInflight.controller().control("send"));
+    expect({
+      sends: requests.mock.calls.filter(([path]) => path === "send").length,
+      message: hostInflight.controller().message,
+    }).toEqual({ sends: 0, message: retainedDraft });
     expect(hostInflight.controller().access?.device?.send).toBe(false);
+    expect(hostInflight.controller().controlReady).toBe(false);
     expect(catalogSpy).toHaveBeenCalledTimes(1);
     expect(liveSpyC).toHaveBeenCalledTimes(1);
 

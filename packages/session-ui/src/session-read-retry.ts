@@ -1,4 +1,19 @@
-import { ApiError, REMOTE_ERROR_CODES, type Live, type WebClient } from "@agentkib/web-client";
+import {
+  ApiError,
+  REMOTE_ERROR_CODES,
+  type ConversationSessionSummary,
+  type Live,
+  type WebClient,
+} from "@agentkib/web-client";
+import type { PreloadedProbeAccess } from "./conversation/sessions/session-online-degradation";
+
+export function matchesControlWorkspace(
+  catalog: readonly ConversationSessionSummary[],
+  state: Live | undefined,
+) {
+  const workspace = catalog.find((row) => row.id === state?.sessionId)?.workspace_id;
+  return workspace == null || state?.workspaceId == null || workspace === state.workspaceId;
+}
 
 export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");
@@ -97,11 +112,18 @@ export function busyReadBackoffMs(attempt: number): number {
 
 // A busy live read cannot schedule a new refresh until the selected history
 // read settles. Its sibling may have a definite history failure.
-export function readHistoryAndLive<T>(history: Promise<T>, live: Promise<Live>) {
+export function readHistoryAndLive<T>(
+  history: Promise<T>,
+  live: Promise<Live>,
+  onBusy: () => void,
+) {
   return Promise.all([
     history,
     live.catch((error: unknown) => {
-      if (error instanceof ApiError && isBusyRead(error)) return error;
+      if (error instanceof ApiError && isBusyRead(error)) {
+        onBusy();
+        return error;
+      }
       throw error;
     }),
   ]);
@@ -146,12 +168,18 @@ export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSig
   }
 }
 
+export type SessionRefreshEvidence = {
+  foreground?: boolean;
+  approvalTrigger?: Live;
+  preloadedAccess?: PreloadedProbeAccess;
+};
+
 export type SessionRefresh = (
   manual?: boolean,
   preserveHistory?: boolean,
   initial?: boolean,
   signal?: AbortSignal,
-  foreground?: boolean,
+  evidence?: SessionRefreshEvidence,
 ) => Promise<void>;
 
 export async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {

@@ -731,6 +731,10 @@ export {
 export { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
 export { ProjectAgentAdmissionRetry } from "./project-agent-admission-retry";
 export {
+  projectAgentOverviewClock,
+  type ProjectAgentNoticeClock,
+} from "./conversation/sessions/project-agent-notice";
+export {
   ProjectAgentWorkerRecovery,
   useProjectAgentRecoveryOrder,
   type ProjectAgentWorkerRecoveryAction,

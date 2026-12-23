@@ -228,6 +228,7 @@ import {
   ACCESS_REASONS,
   offlineState,
   observeWorkerOutage,
+  recordedWorkerOutage,
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
@@ -238,7 +239,6 @@ import {
   workerMessageOperation,
   workerReason,
   workerStatus,
-  type WorkerOutage,
   type WorkerProgress,
   type WorkerWatch,
 } from "./orchestration-worker-state";
@@ -396,7 +396,11 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
-    this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes);
+    this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes, () => {
+      void (this.#catchingUp ?? Promise.resolve())
+        .finally(() => this.catchUp())
+        .catch(() => undefined);
+    });
     this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
@@ -1258,8 +1262,10 @@ export class OrchestrationService {
     queueItemId?: string,
   ): void {
     if (turnId) this.#dispatches.started(sessionId, requestId, queueItemId);
-    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation) {
+      if (turnId) this.workerAdmission.verifiedTurnStarted(sessionId, requestId);
       return;
+    }
     const owner = this.registry.leadOfLane(sessionId);
     if (turnId && owner) {
       this.workerAdmission.forget(owner.lead, owner.lane);
@@ -1371,7 +1377,7 @@ export class OrchestrationService {
         });
     };
 
-    const lastOffline = before ? before.offline : this.#recordedOutage(lane);
+    const lastOffline = before ? before.offline : recordedWorkerOutage(lane.reportedTurns);
     const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
     if (offline) {
       const { since } = offline;
@@ -1465,15 +1471,6 @@ export class OrchestrationService {
         meta: workerReportPart(lane, now, { kind: "stalled", durationMs: duration }),
       };
     return { watch, reports };
-  }
-
-  #recordedOutage(lane: Lane): WorkerOutage | undefined {
-    const key = [...lane.reportedTurns].reverse().find((item) => /^offline:\d+$/.test(item));
-    if (!key) return undefined;
-    const since = Number(key.slice("offline:".length));
-    if (!lane.reportedTurns.includes(`online:${since}`))
-      return { since, reported: true, reason: "live-unavailable", userOnly: false };
-    return undefined;
   }
 
   #clearStall(laneId: string, turnId: string | null, historyTurnId?: string): void {

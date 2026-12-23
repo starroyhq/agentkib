@@ -2,15 +2,22 @@ import { createHash } from "node:crypto";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   PROJECT_AGENT_LOCAL_OWNER,
+  authorizedLeadWorkspaces,
   projectAgentId,
   type ProjectAgentRequestScope,
 } from "../orchestration-request";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { isObject } from "../orchestration-worker-state";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { OrchestrationService } from "../orchestration-service";
 import type { LaneHost } from "./lane-host";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import type { WorkerAdmissionObservation } from "./worker-admission-observation";
+import {
+  projectAgentOverviewResponse,
+  withWorkerAdmissionClock,
+  workerAdmissionDeadline,
+} from "./worker-admission-clock";
 import { sameWorker, workerReadLaneMatches } from "./worker-reads";
 
 /** Only the trusted desktop bridge can request recovery evidence. */
@@ -94,6 +101,22 @@ function recoveryScope(boot: string, lead: Lead, lane: Lane) {
 
 type Overview = Record<string, unknown> | null;
 
+export async function readProjectAgentOverview(
+  host: RecoveryHost & Pick<OrchestrationService, "leadEligibility" | "overview">,
+  scope: ProjectAgentRequestScope,
+  workspaceId: string | undefined,
+  params: Record<string, unknown>,
+) {
+  const statusRequest = params.operation === "lead-status";
+  const eligibility = await host.leadEligibility(scope.sessionId, workspaceId);
+  const workspaces = statusRequest ? authorizedLeadWorkspaces(params) : scope.assignmentWorkspaces;
+  const overview = () => host.overview(scope.sessionId, workspaceId, workspaces);
+  const lead = statusRequest
+    ? await projectLocalWorkerRecovery(host, scope, overview)
+    : await overview();
+  return projectAgentOverviewResponse(lead, eligibility);
+}
+
 /** The local card keeps passive recovery evidence tied to the assignment it read with. */
 export async function projectLocalWorkerRecovery(
   host: RecoveryHost,
@@ -136,11 +159,10 @@ export async function projectLocalWorkerRecovery(
           receiptDeviceId: scope.deviceId,
         });
       try {
-        const retrying = typeof row.admissionRetryAt === "number";
-        const result =
-          retrying && host.workerAdmission
-            ? await host.workerAdmission.recoverySummary(lead, lane, inspect)
-            : await inspect();
+        const retrying = workerAdmissionDeadline in row || typeof row.admissionRetryAt === "number";
+        const { result, retryAfter } = host.workerAdmission
+          ? await host.workerAdmission.recoverySummary(lead, lane, inspect)
+          : { result: await inspect(), retryAfter: undefined };
         if (!result) return { row, lane, retrying };
         if (
           row.status === "idle" &&
@@ -148,7 +170,7 @@ export async function projectLocalWorkerRecovery(
             (result.status === "blocked" && result.blocker.reason === "binding-unverified"))
         )
           return { row, lane };
-        return { row, lane, result };
+        return { row, lane, result, retryAfter };
       } catch {
         return { row, lane };
       }
@@ -156,7 +178,7 @@ export async function projectLocalWorkerRecovery(
   );
   const current = readCurrent();
   if (!current) return null;
-  const workers = results.flatMap(({ row, lane, result, retrying }) => {
+  const workers = results.flatMap(({ row, lane, result, retrying, retryAfter }) => {
     if (!lane || !current.lanes.some((worker) => sameWorker(worker, lane))) return [];
     // Disabled providers keep their registered row and removal action.
     if (!workerReadLaneMatches(host.lanes, current, lane) || !isObject(row)) return [row];
@@ -188,9 +210,10 @@ export async function projectLocalWorkerRecovery(
           }),
         }),
         ...recheck,
+        ...(retryAfter !== undefined && { [workerAdmissionDeadline]: retryAfter }),
         recoveryEvidence: result,
       },
     ];
   });
-  return { ...overview, workers };
+  return withWorkerAdmissionClock({ ...overview, workers });
 }

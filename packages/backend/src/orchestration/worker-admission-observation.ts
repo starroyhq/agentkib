@@ -19,12 +19,17 @@ import { readWorkerRole, workerEligibility } from "../project-agent-eligibility"
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { LaneHost } from "./lane-host";
 import { WorkerAdmissionBackoff } from "./worker-admission-backoff";
+import { WorkerAdmissionCadence } from "./worker-admission-cadence";
 import { sameWorker } from "./worker-reads";
 
 type Sample = Awaited<ReturnType<typeof readWorkerState>> & {
   eligibility?: ProjectAgentWorkerEligibility;
   supervisionLive?: Record<string, unknown>;
 };
+type ReadRecovery = () => Promise<AntigravityRecoveryCheck>;
+type RecoverySample = { result: AntigravityRecoveryCheck; read: ReadRecovery };
+
+const readOnlyActions = { send: false, queue: false, stop: false, restart: false } as const;
 
 const withdrawn = { live: null, reason: codes.workerStateUnavailable };
 const laneKey = (laneId: string) => JSON.stringify(laneId) + ":";
@@ -54,21 +59,49 @@ export function matchesAssignedWorkspace(
 
 /** Shares passive AGY probes across overview and supervision. Commands always validate independently. */
 export class WorkerAdmissionObservation {
-  #backoff = new WorkerAdmissionBackoff<Sample>();
+  #cadence = new WorkerAdmissionCadence();
+  #backoff = new WorkerAdmissionBackoff<Sample>(undefined, this.#cadence);
+  #recoveryBlocks = new WorkerAdmissionBackoff<RecoverySample | undefined>(
+    undefined,
+    this.#cadence,
+  );
   #recoverySummaries = new WeakMap<object, Promise<AntigravityRecoveryCheck | undefined>>();
+  #stopWatch?: () => void;
 
   constructor(
     private readonly registry: LeadRegistry,
     private readonly lanes: LaneHost,
+    private readonly networkRecovered: () => void,
   ) {}
 
-  async #observe(lead: Lead, lane: Lane): Promise<{ value: Sample; retryAt?: number }> {
+  async #observe(lead: Lead, lane: Lane): Promise<{ value: Sample; retryAfter?: number }> {
     if (
       this.lanes.providerEnabled?.(lane.agent) === false ||
       !matchesAssignedWorkspace(this.lanes, lane)
     ) {
       this.forget(lead, lane);
       return { value: withdrawn };
+    }
+    this.#stopWatch ??= this.lanes.watchNetwork?.(() => {
+      this.resetAfterNetworkRecovery();
+      this.networkRecovered();
+    });
+    const local = this.#recoveryBlocks.observation(lead.sessionId, key(lead, lane));
+    if (local?.failure) {
+      const { retryAfter } = await this.#observeRecovery(lead, lane, local.failure.read);
+      if (retryAfter !== undefined)
+        return {
+          value: {
+            live: null,
+            reason: codes.controlOutcomeUnconfirmed,
+            eligibility: {
+              executionSide: "agentkib",
+              availability: { available: false, reason: codes.controlOutcomeUnconfirmed },
+              actions: readOnlyActions,
+            },
+          },
+          retryAfter,
+        };
     }
     return this.#backoff.observe(
       lead.sessionId,
@@ -130,6 +163,7 @@ export class WorkerAdmissionObservation {
         };
       },
       withdrawn,
+      (sample) => typeof sample.live?.turnId === "string" && sample.live.stopEnabled === true,
     );
   }
 
@@ -149,8 +183,8 @@ export class WorkerAdmissionObservation {
         ? sample
         : this.#withEligibility(lane, sample);
     }
-    const { value, retryAt } = await this.#observe(lead, lane);
-    return { ...value, retryAt };
+    const { value, retryAfter } = await this.#observe(lead, lane);
+    return { ...value, retryAfter };
   }
 
   async supervise(lead: Lead, lane: Lane, read: () => Promise<Sample["live"]>) {
@@ -169,36 +203,85 @@ export class WorkerAdmissionObservation {
     };
   }
 
-  async recoverySummary(lead: Lead, lane: Lane, check: () => Promise<AntigravityRecoveryCheck>) {
+  async #observeRecovery(lead: Lead, lane: Lane, read: ReadRecovery) {
+    const assignment = key(lead, lane);
+    return this.#recoveryBlocks.observe(
+      lead.sessionId,
+      assignment,
+      async () => {
+        try {
+          if (!this.#current(lead, lane)) return undefined;
+          const result = await read();
+          return this.#current(lead, lane) ? { result, read } : undefined;
+        } catch {
+          return this.#recoveryBlocks.observation(lead.sessionId, assignment)?.failure;
+        }
+      },
+      (sample) =>
+        sample?.result.status === "blocked" &&
+        !["binding-unverified", "slot-startup-unverified"].includes(sample.result.blocker.reason)
+          ? sample
+          : undefined,
+      undefined,
+    );
+  }
+
+  async recoverySummary(lead: Lead, lane: Lane, check: ReadRecovery) {
     const assignment = key(lead, lane);
     const observation = this.#backoff.observation(lead.sessionId, assignment);
-    if (!observation) return;
+    if (!observation) {
+      const { value, retryAfter } = await this.#observeRecovery(lead, lane, check);
+      return { result: value?.result, retryAfter };
+    }
     const previous = this.#recoverySummaries.get(observation);
     if (!previous) {
       const pending = Promise.resolve().then(check);
       this.#recoverySummaries.set(observation, pending);
       const result = await pending;
-      return this.#backoff.observation(lead.sessionId, assignment) === observation
-        ? result
-        : undefined;
+      return {
+        result:
+          this.#backoff.observation(lead.sessionId, assignment) === observation
+            ? result
+            : undefined,
+      };
     }
     const result = await previous;
-    return this.#backoff.observation(lead.sessionId, assignment) === observation &&
-      result?.status === "blocked"
-      ? result
-      : undefined;
+    return {
+      result:
+        this.#backoff.observation(lead.sessionId, assignment) === observation &&
+        result?.status === "blocked"
+          ? result
+          : undefined,
+    };
   }
 
   reset(leadId: string, laneId?: string) {
-    if (laneId === undefined) this.#backoff.reset(leadId);
-    else this.#backoff.resetWhere(leadId, (assignment) => assignment.startsWith(laneKey(laneId)));
+    for (const backoff of [this.#backoff, this.#recoveryBlocks]) {
+      if (laneId === undefined) backoff.reset(leadId);
+      else backoff.resetWhere(leadId, (assignment) => assignment.startsWith(laneKey(laneId)));
+    }
   }
 
   forget(lead: Lead, lane: Lane) {
     this.#backoff.reset(lead.sessionId, key(lead, lane));
+    this.#recoveryBlocks.reset(lead.sessionId, key(lead, lane));
+  }
+
+  verifiedTurnStarted(sessionId: string, requestId: string) {
+    if (this.lanes.workerTurnCurrent?.(sessionId, requestId) !== true) return;
+    const owner = this.registry.leadOfLane(sessionId);
+    if (owner && matchesAssignedWorkspace(this.lanes, owner.lane))
+      this.forget(owner.lead, owner.lane);
+  }
+
+  resetAfterNetworkRecovery() {
+    this.#backoff.clear();
+    this.#recoveryBlocks.clear();
+    this.#cadence.reset();
   }
 
   clear() {
-    this.#backoff.clear();
+    this.#stopWatch?.();
+    this.resetAfterNetworkRecovery();
   }
 }

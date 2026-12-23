@@ -5,6 +5,7 @@ import type { LaneHost } from "../orchestration-service";
 import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
 import type { LeadReportWait } from "./lead-report-wait";
+import { withWorkerAdmissionClock, workerAdmissionDeadline } from "./worker-admission-clock";
 import { workerContinuation } from "./worker-continue";
 import { workerNoticeView } from "./worker-notice";
 import { sameWorker } from "./worker-reads";
@@ -21,7 +22,7 @@ type OverviewSource = {
     live: Live;
     reason?: string;
     eligibility?: ProjectAgentWorkerEligibility;
-    retryAt?: number;
+    retryAfter?: number;
   }>;
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;
@@ -58,7 +59,7 @@ export async function leadOverview(
         live,
         reason: stateReason,
         eligibility,
-        retryAt,
+        retryAfter,
       } = enabled && source.enabledProvider(lane.agent)
         ? await source.readState(lead, lane)
         : { live: null };
@@ -77,7 +78,7 @@ export async function leadOverview(
           sessionId: lane.sessionId,
           status: workerStatus(live, "panel"),
           ...(stateReason ? { stateReason } : {}),
-          ...(retryAt !== undefined && { admissionRetryAt: retryAt }),
+          ...(retryAfter !== undefined && { [workerAdmissionDeadline]: retryAfter }),
           // Whether a turn runs that the person can stop from the panel.
           stopEnabled,
           ...(eligibility && { eligibility }),
@@ -126,7 +127,7 @@ export async function leadOverview(
     ];
   });
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
-  return {
+  return withWorkerAdmissionClock({
     sessionId,
     ...(reportWait && { reportWait: { count: reportWait.count, since: reportWait.since } }),
     // Keep dormant assignments accessible for removal from the project panel.
@@ -148,5 +149,5 @@ export async function leadOverview(
     roleChanges: current.records.flatMap(({ laneId, roleChange }) =>
       roleChange && (!authorized || (laneId && visibleIds.has(laneId))) ? [roleChange] : [],
     ),
-  };
+  });
 }

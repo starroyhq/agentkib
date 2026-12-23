@@ -638,7 +638,7 @@ export function ProjectAgentWorkerRow({
         </div>
       )}
 
-      {isUnavailable && worker.admissionRetryAt !== undefined && (
+      {isUnavailable && retryClock && worker.admissionRetryAt !== undefined && (
         <div className="pl-[25px]">
           <ProjectAgentAdmissionRetry
             locale={locale}

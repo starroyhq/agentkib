@@ -9,6 +9,7 @@ import {
   SessionContinuationDot,
   sessionContinuationCopy,
   sessionProviderControlsDisabled,
+  type ProjectAgentNoticeClock,
   type ProjectAgentWorkerRecoveryAction,
   type SessionManagementRowMenuProps,
   workerModelSummary,
@@ -27,7 +28,9 @@ import { sessionAgentNames, worktreeLabel } from "./session-labels";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import type { DrawerProviderAccess } from "./worker-drawer-dnd";
 
-export type WorkerStatusDetail = ProjectAgentState["workers"][number];
+export type WorkerStatusDetail = ProjectAgentState["workers"][number] & {
+  retryClock?: ProjectAgentNoticeClock;
+};
 
 function resolveWorkerDisplayStatus(
   session: ConversationSessionSummary,
@@ -291,7 +294,8 @@ export function SidebarWorkerRow({
       )}
     </div>
   );
-  const showRetry = statusKind === "unavailable" && detail?.admissionRetryAt !== undefined;
+  const showRetry =
+    statusKind === "unavailable" && detail?.admissionRetryAt !== undefined && !!detail.retryClock;
   const canRecheck = recovery && !readOnly && !exiting && !workerProviderDisabled;
   if (!showRetry && !canRecheck) return row;
   return (
@@ -299,7 +303,11 @@ export function SidebarWorkerRow({
       {row}
       <div className="px-3">
         {showRetry && (
-          <ProjectAgentAdmissionRetry locale={locale} retryAt={detail.admissionRetryAt} />
+          <ProjectAgentAdmissionRetry
+            locale={locale}
+            retryAt={detail.admissionRetryAt}
+            clock={detail.retryClock}
+          />
         )}
         {canRecheck && (
           <div className="pb-1.5">

@@ -639,6 +639,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   workerLive(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, true);
   }
+  workerTurnCurrent(id: string, requestId: string): boolean {
+    return (
+      this.acpEnabled &&
+      this.#attachments.ownsActivePrompt(id, requestId, this.host.launchRevision?.())
+    );
+  }
   async #live(
     sessionId: string,
     supervision: boolean,

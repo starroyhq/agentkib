@@ -78,6 +78,7 @@ import {
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
 import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
 import { projectCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
+import { catalogSummaryIdentity } from "../../../packages/backend/src/sessions/catalog-lead-summaries";
 import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
@@ -387,11 +388,53 @@ it("throttles another AGY probe when the post-read assignment lookup fails", asy
   });
   const read = () => subject.workerAdmission.overview(lead, lead.lanes[0]!, false);
   const blocked = await read();
-  expect(blocked).toMatchObject({ live: null, retryAt: expect.any(Number) });
-  expect(await read()).toMatchObject({ ...blocked, retryAt: expect.any(Number) });
+  expect(blocked).toMatchObject({ live: null, retryAfter: expect.any(Number) });
+  expect(await read()).toMatchObject({ ...blocked, retryAfter: expect.any(Number) });
   expect(observation).toHaveBeenCalledTimes(1);
   expect(observe).toHaveBeenCalledTimes(1);
 });
+
+it.each([-3_600_000, 3_600_000])(
+  "projects all Worker deadlines with the same host clock after a wall jump of %d ms",
+  async (jump) => {
+    let monotonic = 0;
+    let wall = 1_796_370_000_000;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+    const epoch = vi.spyOn(Date, "now").mockImplementation(() => wall);
+    cleanups.push(() => {
+      now.mockRestore();
+      epoch.mockRestore();
+    });
+    const ready = Promise.withResolvers<void>();
+    const { lanes } = host({
+      antigravityAcpEnabled: true,
+      observe: async (sessionId) => {
+        if (sessionId === "agy-slow") await ready.promise;
+        return { status: "unsupported", reason: codes.sessionOpenElsewhere, workspaceId: "w1" };
+      },
+      projectAgentRole: async () => ({ executionSide: "agentkib" }),
+    });
+    const session = lanes.session;
+    lanes.session = (id) =>
+      id.startsWith("agy-")
+        ? { agent: "antigravity", workspaceId: "w1", title: null }
+        : session(id);
+    const subject = service(lanes);
+    await subject.assignWorkers({ ...OWNER, workers: ["agy-fast", "agy-slow"] });
+
+    const pending = subject.overview(LEAD, "w1", ["w1"]);
+    const lead = subject.registry.observeLead(LEAD)!;
+    await subject.workerAdmission.overview(lead, lead.lanes[0]!, true);
+    monotonic += 200;
+    wall += jump;
+    ready.resolve();
+
+    expect(await pending).toMatchObject({
+      hostNow: wall,
+      workers: [{ admissionRetryAt: wall + 800 }, { admissionRetryAt: wall + 1_000 }],
+    });
+  },
+);
 
 it("bounds passive AGY probes across Leads and concurrent authorized reads", async () => {
   const wallBase = 1_796_370_000_000;
@@ -465,7 +508,22 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
       ]),
     ]);
     subject.roles();
-    subject.catalogLeadSummaries([], new Map(leads.map((id) => [id, null])), new Map());
+    const catalog = [...leads, ...workers, healthy].map((id) => ({
+      id,
+      agent: lanes.session(id)?.agent,
+      workspace_id: "w1",
+    }));
+    const summaries = subject.catalogLeadSummaries(
+      catalog,
+      new Map(leads.map((id) => [id, id])),
+      new Map(),
+    );
+    const keys = (ids: readonly string[]) =>
+      ids.map((id) => catalogSummaryIdentity(catalog.find((row) => row.id === id)!));
+    expect(summaries.map(([id, { workers }]) => [id, new Set(workers)])).toEqual([
+      [leads[0], new Set(keys([...workers.slice(0, 2), healthy]))],
+      [leads[1], new Set(keys(workers.slice(2)))],
+    ]);
     for (const id of leads) subject.notificationReportWait(id, ["w1"]);
     const local = await projectLocalWorkerRecovery(
       subject,

@@ -1,13 +1,13 @@
+import type { WorkerAdmissionCadence } from "./worker-admission-cadence";
+
 const firstDelay = 1_000;
 const maxDelay = 300_000;
 
-type Clock = { monotonic(): number; wall(): number };
-type Observation<T> = { value: T; retryAt?: number };
+type Observation<T> = { value: T; retryAfter?: number };
 type ProbeState<T> = {
   retryAfter: number;
   delay: number;
   recovering: boolean;
-  confirmedUnavailable: boolean;
   failure: T;
 };
 type Assignment<T> = { state?: ProbeState<T>; pending?: Promise<Observation<T>> };
@@ -16,7 +16,8 @@ export class WorkerAdmissionBackoff<T> {
   readonly #leads = new Map<string, Map<string, Assignment<T>>>();
 
   constructor(
-    private readonly clock: Clock = { monotonic: () => performance.now(), wall: () => Date.now() },
+    private readonly now = () => performance.now(),
+    private readonly cadence?: WorkerAdmissionCadence,
   ) {}
 
   observe(
@@ -25,6 +26,7 @@ export class WorkerAdmissionBackoff<T> {
     probe: () => Promise<T>,
     failureOf: (sample: T) => T | undefined,
     withdrawn: T,
+    verifiedActive?: (sample: T) => boolean,
   ): Promise<Observation<T>> {
     let lead = this.#leads.get(leadId);
     if (!lead) this.#leads.set(leadId, (lead = new Map()));
@@ -32,8 +34,12 @@ export class WorkerAdmissionBackoff<T> {
     if (!entry) lead.set(assignment, (entry = {}));
     if (entry.pending) return entry.pending;
     const previous = entry.state;
-    if (previous && this.clock.monotonic() < previous.retryAfter)
-      return Promise.resolve(this.#project(previous.failure, previous));
+    if (previous && this.now() < previous.retryAfter)
+      return Promise.resolve({ value: previous.failure, retryAfter: previous.retryAfter });
+    const paced = previous?.delay === maxDelay && !previous.recovering;
+    const waitUntil = paced ? this.cadence?.enter(entry, this.now()) : undefined;
+    if (previous && waitUntil !== undefined)
+      return Promise.resolve({ value: previous.failure, retryAfter: waitUntil });
     const record = entry;
     const current = () => this.#leads.get(leadId) === lead && lead.get(assignment) === record;
     record.pending = Promise.resolve()
@@ -41,7 +47,10 @@ export class WorkerAdmissionBackoff<T> {
       .then((value) => {
         if (!current()) return { value: withdrawn };
         const failure = failureOf(value);
-        if (failure === undefined && (!previous?.confirmedUnavailable || previous.recovering)) {
+        if (
+          failure === undefined &&
+          (!previous || previous.recovering || verifiedActive?.(value))
+        ) {
           record.state = undefined;
           return { value };
         }
@@ -51,36 +60,32 @@ export class WorkerAdmissionBackoff<T> {
             : Math.min(maxDelay, previous ? previous.delay * 2 : firstDelay);
         record.state = {
           delay,
-          confirmedUnavailable: previous !== undefined,
           recovering: failure === undefined,
-          retryAfter: this.clock.monotonic() + (failure === undefined ? firstDelay : delay),
+          retryAfter: this.now() + (failure === undefined ? firstDelay : delay),
           failure: failure ?? previous!.failure,
         };
-        return this.#project(record.state.failure, record.state);
+        return { value: record.state.failure, retryAfter: record.state.retryAfter };
       })
       .finally(() => {
+        if (paced) this.cadence?.finish(record, this.now(), record.state?.recovering === true);
         record.pending = undefined;
         if (current() && !record.state) this.reset(leadId, assignment);
       });
     return record.pending;
   }
 
-  #project(value: T, state: ProbeState<T>) {
-    const remaining = state.retryAfter - this.clock.monotonic();
-    return {
-      value,
-      ...(remaining > 0 && { retryAt: Math.ceil(this.clock.wall() + remaining) }),
-    };
-  }
-
-  observation(leadId: string, assignment: string): object | undefined {
+  observation(leadId: string, assignment: string): ProbeState<T> | undefined {
     return this.#leads.get(leadId)?.get(assignment)?.state;
   }
 
   reset(leadId: string, assignment?: string): void {
-    if (assignment === undefined) this.#leads.delete(leadId);
-    else {
-      const lead = this.#leads.get(leadId);
+    const lead = this.#leads.get(leadId);
+    if (assignment === undefined) {
+      for (const entry of lead?.values() ?? []) this.cadence?.remove(entry);
+      this.#leads.delete(leadId);
+    } else {
+      const entry = lead?.get(assignment);
+      if (entry) this.cadence?.remove(entry);
       if (lead?.delete(assignment) && !lead.size) this.#leads.delete(leadId);
     }
   }
@@ -91,6 +96,6 @@ export class WorkerAdmissionBackoff<T> {
   }
 
   clear(): void {
-    this.#leads.clear();
+    for (const leadId of this.#leads.keys()) this.reset(leadId);
   }
 }

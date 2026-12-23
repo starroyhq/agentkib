@@ -17,6 +17,17 @@ export class AntigravityAttachmentLifecycle {
     return this.#runners.get(sessionId);
   }
 
+  ownsActivePrompt(id: string, requestId: string, launchRevision: number | undefined): boolean {
+    const record = this.get(id);
+    return (
+      record?.runner.policyActiveTurn === requestId &&
+      record.runner.connected &&
+      record.runner.client.transportOpen &&
+      record.runner.snapshot().stopEnabled === true &&
+      record.launchRevision === launchRevision
+    );
+  }
+
   register(sessionId: string, record: AntigravityRunnerRecord) {
     this.#runners.set(sessionId, record);
   }

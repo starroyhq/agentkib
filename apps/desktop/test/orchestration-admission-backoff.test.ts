@@ -5,7 +5,7 @@ import { WorkerAdmissionBackoff } from "../../../packages/backend/src/orchestrat
 function fixture() {
   let time = { monotonic: 0, wall: 1_796_370_000_000 };
   const clock = { monotonic: () => time.monotonic, wall: () => time.wall };
-  const backoff = new WorkerAdmissionBackoff<"ready" | "blocked">(clock);
+  const backoff = new WorkerAdmissionBackoff<"ready" | "blocked">(clock.monotonic);
   const sample = vi.fn(async (): Promise<"ready" | "blocked"> => "blocked");
   const read = (lead = "lead", lane = "lane", gate = backoff) =>
     gate.observe(
@@ -26,21 +26,20 @@ function fixture() {
 describe("Worker admission observation backoff", () => {
   it("shows the first failure immediately and only flips after consecutive samples", async () => {
     const f = fixture();
-    const initial = f.clock.wall();
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: initial + 1_000 });
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: initial + 1_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
     expect(f.sample).toHaveBeenCalledTimes(1);
 
     f.sample.mockResolvedValueOnce("ready");
     f.advance(1_000);
-    expect(await f.read()).toEqual({ value: "ready" });
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: initial + 2_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 2_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 2_000 });
     f.advance(1_000);
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: initial + 4_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 4_000 });
 
     f.advance(2_000);
     f.sample.mockResolvedValueOnce("ready");
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: initial + 5_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 5_000 });
     f.advance(1_000);
     expect((await f.read()).value).toBe("blocked");
     f.advance(4_000);
@@ -57,12 +56,12 @@ describe("Worker admission observation backoff", () => {
   ])("retains the monotonic deadline on %s and retries at equality", async (_, jump) => {
     const f = fixture();
     await f.read();
-    const wall = f.advance(999, jump);
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: wall + 1 });
+    f.advance(999, jump);
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
     expect(f.sample).toHaveBeenCalledTimes(1);
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: wall + 1 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
     f.advance(1);
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: wall + 2_001 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 3_000 });
     expect(f.sample).toHaveBeenCalledTimes(2);
   });
 
@@ -75,12 +74,11 @@ describe("Worker admission observation backoff", () => {
     expect(old).toBe(sharing);
     await Promise.resolve();
     f.backoff.reset("lead", "lane");
-    const now = f.clock.wall();
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: now + 1_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
     hung.resolve("ready");
     expect(await old).toEqual({ value: "blocked" });
     expect(await sharing).toEqual({ value: "blocked" });
-    expect(await f.read()).toEqual({ value: "blocked", retryAt: now + 1_000 });
+    expect(await f.read()).toEqual({ value: "blocked", retryAfter: 1_000 });
   });
 
   it("resets one assignment, removes a whole Lead, and reopens a persisted assignment on restart", async () => {
@@ -98,10 +96,10 @@ describe("Worker admission observation backoff", () => {
     await f.read("lead", "other");
     await f.read("neighbor", "persisted");
     expect(f.sample).toHaveBeenCalledTimes(6);
-    const afterRestart = new WorkerAdmissionBackoff<"ready" | "blocked">(f.clock);
+    const afterRestart = new WorkerAdmissionBackoff<"ready" | "blocked">(f.clock.monotonic);
     expect(await f.read("neighbor", "persisted", afterRestart)).toEqual({
       value: "blocked",
-      retryAt: f.clock.wall() + 1000,
+      retryAfter: 1000,
     });
     f.backoff.clear();
     await f.read("neighbor", "persisted");

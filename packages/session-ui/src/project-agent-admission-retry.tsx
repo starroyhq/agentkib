@@ -4,9 +4,9 @@ import type { ProjectAgentNoticeClock } from "./conversation/sessions/project-ag
 
 function timeLeft(retryAt: number | undefined, clock: ProjectAgentNoticeClock | undefined) {
   // Compatibility: Older hosts omit the Worker recheck time.
-  if (typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt < 0) return 0;
-  const now = clock ? clock.hostTime + (performance.now() - clock.receivedAt) : Date.now();
-  return retryAt - now;
+  if (!clock || typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt < 0)
+    return 0;
+  return retryAt - (clock.hostTime + (performance.now() - clock.receivedAt));
 }
 
 export function ProjectAgentAdmissionRetry({

@@ -57,7 +57,11 @@ import {
   OperationRow,
   TOUCH_TARGET,
 } from "./operation-layout";
-import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
+import {
+  ProjectAgentNoticeRow,
+  projectAgentOverviewClock,
+  type ProjectAgentNoticeClock,
+} from "./project-agent-notice";
 import { ProjectAgentReviewLoops, projectReviewLoops } from "./project-agent-review-loops";
 import {
   ProjectAgentWorkerRow,
@@ -325,7 +329,12 @@ export function ProjectAgentPanel({
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
   const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
-  const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [overview, setOverview] = useState<{
+    agent: ProjectAgent | null;
+    clock?: ProjectAgentNoticeClock;
+  }>();
+  const agent = overview?.agent;
+  const noticeClock = overview?.clock;
   const [recoveryReadRevision, setRecoveryReadRevision] = useState(0);
   const [recoveryStatus, setRecoveryStatus] = useState<{
     scope: object;
@@ -336,7 +345,6 @@ export function ProjectAgentPanel({
   const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
   const currentStatusScope = useRef<object | undefined>(undefined);
 
-  const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
   const [capable, setCapable] = useState(true);
@@ -371,7 +379,8 @@ export function ProjectAgentPanel({
 
   const applyStatus = useCallback((value: unknown) => {
     const nextLead = projectAgentOf(value);
-    if (nextLead !== undefined) setAgent(nextLead);
+    if (nextLead !== undefined)
+      setOverview({ agent: nextLead, clock: projectAgentOverviewClock(value) });
     const eligibility = leadEligibilityOf(value);
     setLeadEligibility(eligibility);
     if (eligibility) {
@@ -446,13 +455,6 @@ export function ProjectAgentPanel({
       void client.projectAgent(selected).then(
         (value) => {
           if (!deliver()) return;
-          const hostTime =
-            value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
-          setNoticeClock(
-            typeof hostTime === "number" && Number.isFinite(hostTime)
-              ? { hostTime, receivedAt: performance.now() }
-              : undefined,
-          );
           const next = projectAgentOf(value);
           setRecoveryStatus(
             revision > requests.recoveryAfter && next?.sessionId === selected

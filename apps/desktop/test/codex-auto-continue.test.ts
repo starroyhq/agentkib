@@ -10104,6 +10104,93 @@ describe("Codex automatic CLI continuation", () => {
     });
   });
 
+  it("reads live, history and capabilities without validating unrelated managed records", async () => {
+    const f = fixture();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const sessionId = f.summary.id;
+    const row = readManagedRecord(f.root, sessionId)!;
+    for (let index = 0; index < 32; index++) {
+      saveManagedRecord(f.root, { ...row, id: randomUUID(), workspace_id: `unrelated-${index}` });
+    }
+    Object.assign(f.readers, { codexThreadWritten: () => false });
+    const workspacePath = vi.spyOn(f.store, "workspacePath");
+    expect(await f.web.request({ operation: "live", sessionId })).toMatchObject({ sessionId });
+    expect(await f.web.request({ operation: "events", sessionId, limit: 10 })).toHaveProperty(
+      "events",
+    );
+    expect(
+      await f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+    ).toHaveProperty("features");
+    expect(workspacePath.mock.calls.filter(([id]) => id.startsWith("unrelated-"))).toEqual([]);
+  });
+
+  it.each([
+    { change: "unrelated insert", newerRows: 1, delivered: true },
+    { change: "selected binding changed", newerRows: 0, delivered: false },
+    { change: "the session moved to row 20,000", newerRows: 19_999, delivered: true },
+    { change: "the session moved to row 20,001", newerRows: 20_000, delivered: false },
+  ])(
+    "revalidates the selected history after $change during native I/O",
+    async ({ newerRows, delivered }) => {
+      const f = fixture(true);
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const sessionId = f.summary.id;
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      const pending = Promise.withResolvers<void>();
+      const readStarted = Promise.withResolvers<void>();
+      const readNative = f.readers.eventsForNative.bind(f.readers);
+      vi.spyOn(f.readers, "eventsForNative").mockImplementationOnce(async (...args) => {
+        const page = await readNative(...args);
+        readStarted.resolve();
+        await pending.promise;
+        return page;
+      });
+      const history = f.web.request({ operation: "events", sessionId, limit: 10 });
+      try {
+        await expect(
+          Promise.race([
+            readStarted.promise.then(() => "reading"),
+            history.then(() => "delivered"),
+          ]),
+        ).resolves.toBe("reading");
+        const row = readManagedRecord(f.root, sessionId)!;
+        if (newerRows === 0) {
+          saveManagedRecord(f.root, { ...row, cwd: path.join(f.workspace, "different-target") });
+        } else if (newerRows === 1) {
+          saveManagedRecord(f.root, { ...row, id: randomUUID(), native_id: randomUUID() });
+        } else {
+          // Commit the newer records together so the request resumes at the exact rank under test.
+          const database = openManagedLedger(f.root)!;
+          try {
+            const insert = database.prepare("INSERT INTO managed_sessions(id,record) VALUES(?,?)");
+            database.exec("BEGIN");
+            for (let index = 0; index < newerRows; index++) {
+              const id = randomUUID();
+              insert.run(id, JSON.stringify({ ...row, id, native_id: randomUUID() }));
+            }
+            database.exec("COMMIT");
+          } finally {
+            database.close();
+          }
+        }
+      } finally {
+        pending.resolve();
+      }
+      if (delivered) {
+        await expect(history).resolves.toMatchObject({
+          events: [{ content: "Earlier user input" }, { content: "Earlier answer" }],
+        });
+      } else await expect(history).rejects.toThrow("session-unavailable");
+    },
+  );
+
   it.each(["send", "resume", "refused resume", "resume with observer failure"] as const)(
     "publishes queue ownership only after a settled Codex %s",
     async (operation) => {

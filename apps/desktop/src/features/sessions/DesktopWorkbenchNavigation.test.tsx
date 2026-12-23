@@ -459,6 +459,7 @@ function workbenchWrites() {
   const firstResponse = deferred<DesktopConversationResponse>();
   const secondResponse = deferred<DesktopConversationResponse>();
   let state: { status: Live["status"]; revision: number } = { status: "idle", revision: 1 };
+  const reads = new Map<string, { entered: () => void; release: Promise<void> }>();
   const sends: { requestId: string; expectedRevision: number; text: string }[] = [];
   request.mockImplementation(async (path, body) => {
     const url = new URL(path, "https://desktop.invalid/");
@@ -472,6 +473,13 @@ function workbenchWrites() {
       return secondResponse.promise;
     }
     if (url.pathname.startsWith("/requests/")) return { status: 200, body: { found: false } };
+    const replyState = state;
+    const read = reads.get(url.pathname);
+    if (read) {
+      reads.delete(url.pathname);
+      read.entered();
+      await read.release;
+    }
     const original = await respond(path, body);
     if (url.pathname === "/access") {
       const body = original.body as { device: object };
@@ -500,19 +508,19 @@ function workbenchWrites() {
         body: {
           sessionId: url.searchParams.get("sessionId"),
           workspaceId: "w1",
-          ...state,
+          ...replyState,
           executionMode: "acp-managed",
           runtimeBootId: "runtime",
           sendAdmissionVersion: 1,
-          sendEnabled: state.status === "idle",
+          sendEnabled: replyState.status === "idle",
           features: {
             send:
-              state.status === "idle"
+              replyState.status === "idle"
                 ? { available: true }
                 : { available: false, reason: "session-read-only" },
           },
-          ...(state.status === "unsupported" && { reason: "session-read-only" }),
-          ...(state.status === "running" && { stopEnabled: true, turnId: "host-turn" }),
+          ...(replyState.status === "unsupported" && { reason: "session-read-only" }),
+          ...(replyState.status === "running" && { stopEnabled: true, turnId: "host-turn" }),
           approvals: [],
           questions: [],
         },
@@ -594,6 +602,15 @@ function workbenchWrites() {
     submit,
     returnFromOverview,
     publishLive,
+    holdRead(path: "/events" | "/live") {
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      reads.set(path, { entered: entered.resolve, release: release.promise });
+      return { entered: entered.promise, release: release.resolve };
+    },
+    setHostLive(next: typeof state) {
+      state = next;
+    },
     writes: [firstWrite, secondWrite] as const,
     responses: [firstResponse, secondResponse] as const,
     sends,
@@ -824,6 +841,86 @@ describe("desktop workbench navigation regressions", () => {
       expect(await within(main()).findByRole("textbox")).toHaveValue(draft);
       if (!draft) expect(submit()).toBeDisabled();
       expect(sends).toHaveLength(2);
+    },
+  );
+
+  it.each(["live first", "history first", "newer stream before direct read"] as const)(
+    "settles the post-send zero-revision view-only read with %s",
+    async (order) => {
+      const host = workbenchWrites();
+      await act(async () => host.router.load());
+      expect(screen.getByText("Message 12")).toBeVisible();
+      fireEvent.change(host.editor(), { target: { value: "first message" } });
+      await act(async () => {
+        fireEvent.click(host.submit());
+        await host.writes[0].promise;
+      });
+      expect(host.sends).toMatchObject([{ expectedRevision: 1, text: "first message" }]);
+      const live = host.holdRead("/live");
+      const history = host.holdRead("/events");
+      host.setHostLive({ status: "unsupported", revision: 0 });
+      try {
+        await act(async () => {
+          host.responses[0].resolve({
+            status: 200,
+            body: {
+              accepted: true,
+              completed: false,
+              requestId: host.sends[0].requestId,
+              sessionId: "lead-1",
+              runtimeBootId: "runtime",
+              controlOutcome: "accepted",
+            },
+          });
+          await Promise.all([live.entered, history.entered]);
+        });
+        if (order === "live first") {
+          await act(async () => live.release());
+          expect(host.submit()).toBeDisabled();
+        } else if (order === "history first") {
+          await act(async () => history.release());
+        } else {
+          await host.publishLive({ status: "idle", revision: 2 });
+        }
+      } finally {
+        await act(async () => {
+          live.release();
+          history.release();
+        });
+      }
+      const view = within(host.main());
+      expect(host.sends).toHaveLength(1);
+      if (order === "newer stream before direct read") {
+        expect(view.queryByText("View only")).toBeNull();
+        expect(host.editor()).toHaveValue("");
+        const nextDraft = "the next draft";
+        fireEvent.change(host.editor(), { target: { value: nextDraft } });
+        expect(host.submit()).toBeEnabled();
+        await act(async () => {
+          fireEvent.click(host.submit());
+          await host.writes[1].promise;
+          host.responses[1].resolve({
+            status: 200,
+            body: {
+              accepted: true,
+              completed: false,
+              requestId: host.sends[1].requestId,
+              sessionId: "lead-1",
+              runtimeBootId: "runtime",
+              controlOutcome: "accepted",
+            },
+          });
+        });
+        expect(host.sends[1]).toMatchObject({ expectedRevision: 2, text: nextDraft });
+        expect(host.sends).toHaveLength(2);
+        return;
+      }
+      expect(view.queryByRole("textbox")).toBeNull();
+      expect(view.getByText("View only")).toBeVisible();
+      await act(async () => fireEvent.click(view.getByRole("button", { name: "New session" })));
+      await waitForRoute(host.router, (path, search) => path === "/sessions" && !search.sessionId);
+      expect(host.editor()).toHaveValue("");
+      expect(host.sends).toHaveLength(1);
     },
   );
 

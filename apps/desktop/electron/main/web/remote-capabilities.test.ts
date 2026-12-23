@@ -206,6 +206,32 @@ describe("remote capabilities share device and workspace authorization", () => {
     await pair({ files: true });
     expect((await api(`files/text?workspaceId=w&artifactId=${note.id}`)).status).toBe(404);
   });
+
+  it("uses a fresh single-session scope for artifacts when the host supports it", async () => {
+    await pair({ files: true });
+    service.options.supportsCatalogScope = true;
+    service.options.workspaceRequest = async () => [{ id: "w", name: "Project", path: root }];
+    const runtimeRequest = runtime.getMockImplementation()!;
+    let workspace = "w";
+    runtime.mockImplementation((request) =>
+      request.operation === "catalog-scope"
+        ? Promise.resolve({
+            handled: true,
+            session: { id: "s", agent: "codex", workspace_id: workspace },
+          })
+        : runtimeRequest(request),
+    );
+    runtime.mockClear();
+    const url = "artifacts?workspaceId=w&sessionId=s";
+    const response = await api(url);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ artifacts: [{ name: "note.md" }] });
+    workspace = "other";
+    expect((await api(url)).status).toBe(403);
+    const operations = runtime.mock.calls.map(([request]) => request.operation);
+    expect(operations).not.toContain("catalog");
+    expect(operations.filter((operation) => operation === "events")).toHaveLength(1);
+  });
   it("streams Range on a separate origin and revokes tickets with the device", async () => {
     await pair({ files: true });
     const listing = await (await api("files/list?workspaceId=w")).json();

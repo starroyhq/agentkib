@@ -295,8 +295,13 @@ export function createDesktopConversationAdapter(
       const syncActivity = (active: boolean) => {
         if (closed || observing === active) return;
         observing = active;
-        if (active) void resumeObservation();
-        else {
+        if (active) {
+          // A native activity event wakes every mounted stream. Let the selected
+          // session ask for its control snapshot before the directory resumes.
+          if (!sessionId && desktopEvents?.onWindowActivity)
+            queueMicrotask(() => void resumeObservation());
+          else void resumeObservation();
+        } else {
           clearTimeout(reconnect);
           reconnect = undefined;
           retireConnection();

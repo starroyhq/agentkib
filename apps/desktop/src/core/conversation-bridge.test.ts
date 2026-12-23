@@ -336,6 +336,36 @@ describe("desktop conversation bridge", () => {
     stop();
   });
 
+  it("resumes the selected detail before the directory on a shared native activity event", async () => {
+    const native = window.agentkibDesktop!;
+    const listeners: Array<(active: boolean) => void> = [];
+    vi.stubGlobal("agentkibDesktop", {
+      ...native,
+      events: {
+        ...native.events,
+        onWindowActivity(listener: (active: boolean) => void) {
+          listeners.push(listener);
+          listener(false);
+          return () => {};
+        },
+      },
+    });
+    const { bridge } = bridgeFixture();
+    const adapter = createDesktopConversationAdapter(() => bridge);
+    const handlers = { event: vi.fn(), open: vi.fn(), error: vi.fn() };
+    const stopCatalog = adapter.stream("", handlers);
+    const stopDetail = adapter.stream("session", handlers);
+    try {
+      expect(bridge.subscribe).not.toHaveBeenCalled();
+      for (const listener of listeners) listener(true);
+      await flushAcknowledgements();
+      expect(vi.mocked(bridge.subscribe).mock.calls.map(([id]) => id)).toEqual(["session", ""]);
+    } finally {
+      stopDetail();
+      stopCatalog();
+    }
+  });
+
   it("does not start a new stream while the native activity snapshot is paused", async () => {
     vi.useFakeTimers();
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");

@@ -549,7 +549,7 @@ export class CodexSessions {
           !indexedCwd ||
           !path.isAbsolute(cwd) ||
           !path.isAbsolute(indexedCwd) ||
-          pathIdentity(cwd) !== pathIdentity(indexedCwd)
+          (cwd !== indexedCwd && pathIdentity(cwd) !== pathIdentity(indexedCwd))
         )
           return null;
         return { id, cwd };
@@ -857,7 +857,7 @@ export class CodexSessions {
         )
           continue;
         const cwd = String(row.k2);
-        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted);
+        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted && !acrossScopes);
         if (
           workspaceIdentity !== null &&
           (collection !== null ||

@@ -1,6 +1,7 @@
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
-import { adjudicateAttempt, observeAttempt, permits } from "./evidence-adjudication";
+import { observeAttempt, permits } from "./evidence-adjudication";
+import { transitionAuthority } from "./transition-authority";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -290,9 +291,12 @@ function settleActivationReport(
   // A merged/renumbered transfer requires its original request-to-body relationship.
   const hasSingleReportIdentity =
     !report.verifyTarget || (target.requestId === report.reportId && members === undefined);
-  const verdict = adjudicateAttempt(
-    [observeAttempt(result ?? undefined, evidence ?? undefined, scope, validEnvelope ? "P" : "M")],
-    {
+  const verdict = transitionAuthority({
+    kind: "attempt",
+    observations: [
+      observeAttempt(result ?? undefined, evidence ?? undefined, scope, validEnvelope ? "P" : "M"),
+    ],
+    facts: {
       ...permits,
       H:
         !exclusive || !validMembers || proof === "conflict"
@@ -301,7 +305,7 @@ function settleActivationReport(
             ? "P"
             : "M",
     },
-  );
+  }).verdict!;
   // An old lead's queue admission can still own this batch. Only the transfer
   // verifier can reconcile that queue; its acceptance alone does not settle delivery.
   if (!withdrawn && verdict === "accepted" && evidence?.operation === "send") return false;
@@ -433,15 +437,16 @@ function retireActivationQueue(
           workspaceId: queueScope.workspaceId,
         }) &&
         queueIdsAvailable(db, [nextId]));
-    const verdict = adjudicateAttempt(
-      [observation],
-      {
+    const verdict = transitionAuthority({
+      kind: "attempt",
+      observations: [observation],
+      facts: {
         ...permits,
         H: personalOriginVerified ? "P" : "X",
         G: item.dispatchedAt === undefined && !item.outcomeUnconfirmed ? "P" : "M",
       },
-      canReplace,
-    );
+      proposalValid: canReplace,
+    }).verdict!;
     if (
       verdict === "replace" ||
       (!row &&

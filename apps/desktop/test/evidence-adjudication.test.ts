@@ -9,10 +9,45 @@ import {
   type EvidenceAxis,
   type EvidenceVector,
 } from "../../../packages/backend/src/sessions/evidence-adjudication";
+import { transitionAuthority } from "../../../packages/backend/src/sessions/transition-authority";
 
 const ranks: EvidenceAxis[] = ["P", "F", "M", "X"];
 
 describe("evidence adjudication", () => {
+  it("routes every protected effect through the closed transition vocabulary", () => {
+    const facts = { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" } as const;
+    expect(transitionAuthority({ kind: "facts", facts, action: "ordinary" })).toEqual({
+      effect: "allow",
+      verdict: "allow",
+    });
+    expect(
+      transitionAuthority({
+        kind: "facts",
+        facts,
+        action: "replace",
+        proposalValid: true,
+      }),
+    ).toEqual({ effect: "reserve-successor", verdict: "replace" });
+    expect(
+      transitionAuthority({
+        kind: "facts",
+        facts: { ...facts, H: "M" },
+        action: "ordinary",
+      }),
+    ).toEqual({ effect: "hold", verdict: "retain" });
+  });
+
+  it.each([
+    ["not-started", "accepted", false, "preserve"],
+    ["preflight-closed", "replace", false, "retire-attempt"],
+    ["dispatched", "accepted", false, "settle-delivery"],
+    ["dispatched", "replace", true, "wait-for-resume"],
+  ] as const)("keeps delivery effects explicit for %s/%s", (stage, verdict, revoked, effect) => {
+    expect(
+      transitionAuthority({ kind: "delivery", stage, verdict, revoked }),
+    ).toMatchObject({ effect, transition: effect });
+  });
+
   it("partitions all 16384 vectors and proposal choices exactly once", () => {
     const totals = { retain: 0, reject: 0, replace: 0, allow: 0 };
     for (let word = 0; word < 4096; word++) {

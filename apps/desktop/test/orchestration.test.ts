@@ -328,7 +328,10 @@ it("keeps the first and cached AGY admission refusal consistent", async () => {
           status: "unavailable",
           stateReason: codes.sessionOpenElsewhere,
           admissionRetryAt: expect.any(Number),
-          eligibility: { availability: { available: false, reason: codes.sessionOpenElsewhere } },
+          eligibility: {
+            availability: { available: false, reason: codes.sessionOpenElsewhere },
+            actions: { send: false, queue: false, stop: false, restart: false },
+          },
         },
       ],
     });

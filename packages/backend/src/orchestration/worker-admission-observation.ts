@@ -118,7 +118,14 @@ export class WorkerAdmissionObservation {
           supervisionLive,
           ...(blocked?.available === false &&
             sample.eligibility && {
-              eligibility: { ...sample.eligibility, actions: {} },
+              eligibility: {
+                ...sample.eligibility,
+                actions: Object.fromEntries(
+                  Object.entries(sample.eligibility.actions).filter(
+                    ([, enabled]) => enabled === false,
+                  ),
+                ),
+              },
             }),
         };
       },

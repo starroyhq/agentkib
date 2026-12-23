@@ -967,7 +967,19 @@ export async function readSessionCapabilities(
       sessionId,
       experimentalEnabled: svc.controlsEnabled(sessionId, current),
     };
-    const delivery = observeReadDelivery(svc, { sessionId, role: "capabilities" });
+    const delivery = observeReadDelivery(svc, {
+      sessionId,
+      role: "capabilities",
+      requireStandaloneDelete:
+        params.experimentalEnabled && requiresStandaloneDelete(svc, hash, current),
+    });
+    if (
+      !delivery &&
+      codexOnly &&
+      params.experimentalEnabled &&
+      requiresStandaloneDelete(svc, hash, current)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
     res.once("close", () => delivery?.close());
     let binding = previousBinding;
     let canRefresh = allowReadOnlyRefresh;
@@ -1056,10 +1068,18 @@ export async function readSessionCapabilities(
     const claudeRequest = claude ? svc.claudeSessionRequest : undefined;
     if (claude && !claudeRequest)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
+    const requireStandaloneDelete =
+      inScope && request.experimentalEnabled && requiresStandaloneDelete(svc, hash, admitted);
     const delivery =
       codex && operation === "capabilities"
-        ? observeReadDelivery(svc, { sessionId, role: "capabilities" })
+        ? observeReadDelivery(svc, {
+            sessionId,
+            role: "capabilities",
+            requireStandaloneDelete,
+          })
         : undefined;
+    if (codex && operation === "capabilities" && requireStandaloneDelete && !delivery)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
     res.once("close", () => delivery?.close());
     const assertCurrent = () => {
       currentGrant();
@@ -1130,6 +1150,15 @@ export async function readSessionCapabilities(
       if (!hasStagedRead(res)) delivery?.close();
     }
   }
+}
+
+function requiresStandaloneDelete(svc: WebAccessService, hash: string, device: WebDevice) {
+  return (
+    hash !== "desktop-local" &&
+    svc.options.mode !== "lan" &&
+    device.organize === true &&
+    device.manage !== true
+  );
 }
 
 async function respondSessionCapabilities(
@@ -1211,24 +1240,31 @@ async function respondSessionCapabilities(
     lanOwnerWait = entries.find((item) => item.ownerWaitDeviceId === latest.id);
     assertOwnerWaitGrant();
   }
-  const access = {
-    lan: svc.options.mode === "lan",
-    controlsEnabled: svc.controlsEnabled(sessionId, latest),
-    supportsQueuedUploads: svc.supportsQueuedUploads,
-    fullAccess: svc.isFullAccess(latest),
-    deleteRestricted:
-      hash !== "desktop-local" &&
-      svc.options.mode !== "lan" &&
-      latest.organize === true &&
-      latest.manage !== true &&
-      stillAllowed &&
-      snapshotField(snapshotField(snapshotField(result, "features"), "delete"), "available") ===
-        true &&
-      sessionDeleteRequiresManage(
+  const controlsEnabled = svc.controlsEnabled(sessionId, latest);
+  const requireStandalone =
+    stillAllowed && requiresStandaloneDelete(svc, hash, latest) && (!codex || controlsEnabled);
+  const checkDelete =
+    requireStandalone &&
+    snapshotField(snapshotField(snapshotField(result, "features"), "delete"), "available") === true;
+  let deleteRestricted = false;
+  if (checkDelete) {
+    if (codex) {
+      if (!delivery) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
+      deleteRestricted = !delivery.standaloneDeleteAllowed(sessionId, session.workspace_id);
+    } else {
+      deleteRestricted = sessionDeleteRequiresManage(
         await svc.scopeCatalog().catch(() => undefined),
         sessionId,
         session.workspace_id,
-      ),
+      );
+    }
+  }
+  const access = {
+    lan: svc.options.mode === "lan",
+    controlsEnabled,
+    supportsQueuedUploads: svc.supportsQueuedUploads,
+    fullAccess: svc.isFullAccess(latest),
+    deleteRestricted,
   };
   const projected =
     session.agent === "codex"
@@ -1249,7 +1285,7 @@ async function respondSessionCapabilities(
   };
   authorize();
   if (codex) delivery?.assertProtected();
-  delivery?.stage(res, authorize, refresh, session.workspace_id);
+  delivery?.stage(res, authorize, refresh, session.workspace_id, requireStandalone);
   return deliverSessionJson(svc, res, 200, response, {
     capabilitiesOutsideScope: !stillAllowed,
     protected: codex && !!svc.options.readDelivery,

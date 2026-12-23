@@ -206,7 +206,6 @@ import {
   CODEX_ACCOUNT_READ,
   CODEX_ACCOUNT_READ_PARAMS,
   CODEX_AUTH_UNAVAILABLE,
-  invalidateCodexSendAccount,
   type CodexAccountStartupProbe,
 } from "./codex-send-auth";
 import { legacySessionFields, sessionSettingsStateSchema } from "../../sessions/routing";
@@ -3707,6 +3706,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       const refusal = queues.deliveryRefusal(this.#managedRunners.get(record.id));
       if (refusal) restrictCodexQueueFeatures(features, refusal);
+      runner.credentials.restrictAvailable(features, this);
       return {
         sessionId: request.sessionId,
         executionMode: "codex-managed",
@@ -6042,23 +6042,23 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       writeSnapshot(current, event, receipt, activity);
       if (active && stamped) active.confirmedTurnPolicy = undefined;
     };
-    const credentials = new CodexRunnerCredentials(home);
+    const credentials = CodexRunnerCredentials.resident(home, this.host.dataDir, record.id);
     const homeIdentity = codexPhysicalHome(home);
     const launchDirectory = requireReadDeliveryDirectory("execution-directory", cwd);
     const captureRunner = (session: CodexAppServerSession) => {
       if (startingRunner) return;
+      credentials.trackUntilClosed(session);
       // A Project Agent's turns without the person count toward its limit, and one that leads
       // only later is followed from now on.
       const ownTurns = new CodexLeadTurns(this.host.dataDir, record.id, () => state.nativeId);
       session.on("notification", (value: unknown) => {
         if (isObject(value) && value.method === "account/updated") {
           const reason = isObject(value.params) ? value.params.reason : undefined;
-          invalidateCodexSendAccount(session, reason);
-          invalidateCodexSendAccount(this, reason);
-          this.#usageLimits.observeAccountUpdate(reason);
+          credentials.accountUpdated(this, session, reason, () =>
+            this.#usageLimits.observeAccountUpdate(reason),
+          );
         }
         if (leadAdoption && !verifiedLeadAdoption) return;
-        // The temporary thread that names this one runs no turn of the session's.
         if (this.#titleThreads.owns(value)) return;
         const turnId = ownTurns.observe(value);
         if (turnId) this.host.observeLane((observer) => observer.ownTurn?.(record.id, turnId));

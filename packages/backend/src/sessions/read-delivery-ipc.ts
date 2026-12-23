@@ -1,10 +1,6 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import {
-  HostReadRefusal,
-  REMOTE_ERROR_CODES,
-  type ReadRefusalCategory,
-} from "@agentkib/runtime-protocol";
+import { HostReadRefusal, type ReadRefusalCategory } from "@agentkib/runtime-protocol";
 import { canonicalize } from "../paths";
 export { managedLedgerPath, observeReadDeliveryDatabase } from "./read-delivery-database";
 import { assertReadDeliverySource, type ReadDeliverySource } from "./read-delivery-source";
@@ -25,11 +21,50 @@ export const READ_DELIVERY_PREPARE = "localRuntime.readDelivery.prepare";
 export const READ_DELIVERY_CANCEL = "localRuntime.readDelivery.cancel";
 
 export type ReadDeliveryRole = "queue" | "owner-wait" | "capabilities";
+export type DeleteProtectionMode = "same-ticket-v1" | "not-required-v1";
+export type DeleteProtectionDecision = "independent" | "protected" | "unverified";
+export type ReadDeliveryDeleteProof = Readonly<{
+  candidateId: string;
+  decision: DeleteProtectionDecision;
+}>;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+export function readDeliveryDeleteAvailable(value: unknown): boolean {
+  return record(record(record(value)?.features)?.delete)?.available === true;
+}
+
+export function readDeliveryDeleteProof(
+  value: unknown,
+  candidateId: string,
+): ReadDeliveryDeleteProof | undefined {
+  const proof = record(value);
+  if (
+    proof?.candidateId === candidateId &&
+    (proof.decision === "independent" ||
+      proof.decision === "protected" ||
+      proof.decision === "unverified")
+  )
+    return { candidateId, decision: proof.decision };
+}
+
+export function sameReadDeliveryDeleteProof(
+  value: unknown,
+  expected: ReadDeliveryDeleteProof | undefined,
+): boolean {
+  return expected
+    ? readDeliveryDeleteProof(value, expected.candidateId)?.decision === expected.decision
+    : value === undefined;
+}
 export type ReadDeliveryTarget = {
   requestId: string;
   sessionId: string;
   operation: "queue-list" | "capabilities";
   role: ReadDeliveryRole;
+  deleteProtection?: DeleteProtectionMode;
 };
 
 type ReadDeliveryEvidence = {
@@ -38,7 +73,10 @@ type ReadDeliveryEvidence = {
   source?: ReadDeliverySource;
 };
 
-export type ReadDeliveryCandidate = ReadDeliveryEvidence & { target: ReadDeliveryTarget };
+export type ReadDeliveryCandidate = ReadDeliveryEvidence & {
+  target: ReadDeliveryTarget;
+  deleteProof?: ReadDeliveryDeleteProof;
+};
 
 export type ReadDeliveryReply<T> = {
   result: T;
@@ -68,8 +106,16 @@ export function readDeliveryTarget(value: unknown): ReadDeliveryTarget | undefin
     (request.operation !== "queue-list" && request.operation !== "capabilities")
   )
     return;
+  const deleteProtection = record(value)?.deleteProtection;
+  if (
+    deleteProtection !== undefined &&
+    (request.operation !== "capabilities" ||
+      (deleteProtection !== "same-ticket-v1" && deleteProtection !== "not-required-v1"))
+  )
+    return;
   return {
     requestId: value.deliveryRequestId,
+    ...(deleteProtection !== undefined && { deleteProtection }),
     sessionId: request.sessionId,
     operation: request.operation,
     role:
@@ -92,7 +138,8 @@ export function matchesReadDeliveryTarget(value: unknown, expected: ReadDelivery
     "operation" in value &&
     value.operation === expected.operation &&
     "role" in value &&
-    value.role === expected.role
+    value.role === expected.role &&
+    record(value)?.deleteProtection === expected.deleteProtection
   );
 }
 

@@ -121,6 +121,10 @@ export function managedCatalogProjection(
   readers: SessionReaders,
   catalog: ManagedCatalog,
   selection?: { workspaces: ReadonlySet<string>; hiddenAliases: Set<string> },
+  observation?: {
+    nativeRef(ref: string): void;
+    transcript(recorded: string, resolved: string): void;
+  },
 ) {
   const aliases = new Map<string, Set<string>>();
   const nativeByOwner = new Map<string, NativeSession>();
@@ -208,7 +212,17 @@ export function managedCatalogProjection(
           },
           managedActivity,
         )
-      : readers.managedCodexCandidates(eligible.keys(), matchesScope, undefined, managedActivity);
+      : readers.managedCodexCandidates(
+          eligible.keys(),
+          matchesScope,
+          observation &&
+            ((ref) => {
+              observation.nativeRef(ref);
+              return true;
+            }),
+          managedActivity,
+          observation?.transcript,
+        );
   } catch {
     // An unavailable native source cannot prove a directory ownership alias.
     return { ...projection, complete: false };
@@ -241,6 +255,7 @@ export function managedCatalogProjection(
   const identities = readers.verifiedCodexIndexedIdentities(
     new Set(candidates.map(({ native }) => native)),
     home,
+    observation?.transcript,
   );
   try {
     if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity)

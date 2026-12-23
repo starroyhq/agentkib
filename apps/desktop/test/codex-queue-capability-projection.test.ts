@@ -150,6 +150,7 @@ describe("Codex queue capability source agreement", () => {
             READ_DELIVERY_READ,
             {
               deliveryRequestId: randomUUID(),
+              deleteProtection: "not-required-v1",
               host: {
                 request: { operation: "capabilities", sessionId, experimentalEnabled: true },
               },

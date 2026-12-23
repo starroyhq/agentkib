@@ -17,6 +17,10 @@ import { canonicalize, isDirectory, pathIdentity } from "./paths";
 import { exists, withinLexical } from "./files";
 import { timestamp } from "./timestamps";
 import { compareUtf8, storedTime, utcNow } from "./workspaces";
+import {
+  beginDeleteProtectionIndexWrite,
+  type DeleteProtectionIndexWrite,
+} from "./sessions/delete-protection-index";
 type Agent = (typeof AGENTS)[number];
 export function sessionIdentity(salt: string, agent: Agent, nativeRef: string): string {
   return createHmac("sha256", salt)
@@ -167,6 +171,7 @@ export class SessionStore {
       candidates: readonly IndexedCodexCandidate[],
     ) => boolean,
     private readonly onQueueReadFactsChanged?: (ids?: readonly string[]) => void,
+    private readonly dataDir?: string,
   ) {}
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
@@ -358,7 +363,7 @@ export class SessionStore {
       });
   }
   clear(workspace: string | null): void {
-    this.#writeAttribution(() => {
+    const write = () => {
       if (workspace === null)
         this.sql.run(
           "DELETE FROM schema_meta WHERE key GLOB 'codex_session_classification_pending:*' OR key GLOB 'codex_session_classification_stale:*'",
@@ -395,7 +400,8 @@ export class SessionStore {
           changed = true;
       }
       return { changed, afterCommit: () => this.onQueueReadFactsChanged?.() };
-    });
+    };
+    this.#writeAttribution(write, { scope: { workspace: workspace ?? undefined } });
   }
   id(agent: Agent, nativeRef: string): string {
     return sessionIdentity(this.identitySalt(), agent, nativeRef);
@@ -493,7 +499,7 @@ export class SessionStore {
       }
       if (isCodex) this.onQueueReadFactsChanged?.();
     };
-    this.#writeAttribution(() => {
+    const write = () => {
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
         ? (normalizedOwner ?? this.owner(workspace))
         : { id: workspace, aliases: [] };
@@ -742,13 +748,32 @@ export class SessionStore {
           );
       }
       return { changed: changed || checkCommitted, afterCommit };
+    };
+    this.#writeAttribution(write, {
+      indexed: prepared,
+      scope: {
+        workspace: ["open-claw", "hermes", "grok-build"].includes(agent) ? undefined : workspace,
+        agent,
+      },
     });
     if (activity.length) for (const [observe] of observers) observe(activity);
   }
   #writeAttribution(
     operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
+    touched: DeleteProtectionIndexWrite,
   ): void {
-    const { changed } = this.sql.transaction(operation, ({ afterCommit }) => afterCommit());
+    const { changed } = this.sql.transaction(
+      () => {
+        const inspectIndex = beginDeleteProtectionIndexWrite(this, this.dataDir, touched);
+        const result = operation();
+        const publishIndex = inspectIndex?.();
+        return { ...result, publishIndex };
+      },
+      ({ afterCommit, publishIndex }) => {
+        publishIndex?.();
+        afterCommit();
+      },
+    );
     if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(
@@ -788,7 +813,7 @@ export class SessionStore {
   }
   /** Drop the cached rows of conversations deleted at their source; the next scan agrees. */
   forget(ids: readonly string[]): void {
-    this.#writeAttribution(() => {
+    const write = () => {
       let changed = false;
       for (const id of new Set(ids)) {
         const owners = this.sql.rows(
@@ -815,7 +840,8 @@ export class SessionStore {
         }
       }
       return { changed, afterCommit: () => this.onQueueReadFactsChanged?.(ids) };
-    });
+    };
+    this.#writeAttribution(write, { ids });
   }
   failure(workspace: string, agent: Agent, detail: string, retryable = true): void {
     this.sql.run(

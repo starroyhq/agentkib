@@ -15,6 +15,8 @@ import {
   type ReadDeliverySourceKind,
 } from "./read-delivery-source";
 
+import type { DeleteProtectionDecision } from "./read-delivery-ipc";
+
 type ExternalReadEvidence<T> = { proof: T; current: () => boolean };
 
 export type ReadDeliveryObservation = {
@@ -25,6 +27,14 @@ export type ReadDeliveryObservation = {
   storage?: readonly ReadDeliveryDatabase[];
   kind?: ReadDeliverySourceKind;
   executables?: ExternalReadEvidence<ReadDeliveryExecutables>;
+  credentials?: ExternalReadEvidence<ReadDeliveryExecutables | undefined>;
+  needsDeleteProtection?: true;
+  deleteProtection?: {
+    decision: DeleteProtectionDecision;
+    current: () => boolean;
+    close: () => void;
+    aliasHistory?: ReadDeliveryHistory;
+  };
   settings?: ExternalReadEvidence<ReadDeliveryExecutables>;
   history?: ExternalReadEvidence<ReadDeliveryHistory | undefined>;
   lease?: ReadDeliveryLease;
@@ -84,6 +94,41 @@ export function captureReadDeliveryExecutables(
   observation.executables = executables;
 }
 
+export function captureReadDeliveryCredentials(evidence: {
+  proof?: ReadDeliveryExecutables;
+  current: () => boolean;
+}): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  const previous = observation.credentials;
+  if (previous && JSON.stringify(previous.proof) !== JSON.stringify(evidence.proof))
+    throw executableEvidenceUnavailable();
+  observation.credentials = {
+    proof: evidence.proof,
+    current: () => previous?.current() !== false && evidence.current(),
+  };
+}
+
+export function needsReadDeliveryDeleteProtection(): boolean {
+  return readDeliveryObservation.getStore()?.needsDeleteProtection === true;
+}
+
+export function captureReadDeliveryDeleteProtection(
+  evidence: NonNullable<ReadDeliveryObservation["deleteProtection"]>,
+): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation?.needsDeleteProtection || observation.deleteProtection) {
+    evidence.close();
+    throw executableEvidenceUnavailable();
+  }
+  observation.deleteProtection = evidence;
+}
+
+export function closeReadDeliveryObservation(observation: ReadDeliveryObservation): void {
+  observation.witness?.close();
+  observation.deleteProtection?.close();
+}
+
 export function captureReadDeliverySettings(
   evidence: NonNullable<ReadDeliveryObservation["settings"]>,
 ): void {
@@ -135,6 +180,8 @@ export function readDeliveryObservationCurrent(observation: ReadDeliveryObservat
   return (
     observation.witness?.current() === true &&
     observation.executables?.current() !== false &&
+    observation.credentials?.current() !== false &&
+    observation.deleteProtection?.current() !== false &&
     observation.history?.current() !== false &&
     observation.settings?.current() !== false
   );
@@ -154,7 +201,11 @@ export function readDeliverySource(
       kind: observation.kind,
       ...(observation.executables && { executables: observation.executables.proof }),
       ...(observation.settings && { settingsFiles: observation.settings.proof }),
+      ...(observation.credentials?.proof && { credentialFiles: observation.credentials.proof }),
       ...(observation.history?.proof && { nativeHistory: observation.history.proof }),
+      ...(observation.deleteProtection?.aliasHistory && {
+        aliasHistory: observation.deleteProtection.aliasHistory,
+      }),
       ...(observation.lease && { nativeLease: observation.lease }),
       ...(observation.deadline && { deadline: observation.deadline }),
       storage: Object.freeze(observation.storage.map((database) => Object.freeze({ ...database }))),

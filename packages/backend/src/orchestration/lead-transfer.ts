@@ -14,6 +14,8 @@ import {
   replayControlReceiptInTransaction,
 } from "../sessions/control-receipts";
 import { hasActivationWork } from "../sessions/provider-activation-work";
+import { commitReadDeliveryFacts } from "../sessions/read-delivery-write";
+import { prepareRoleReadPublication, protectedRoleBindings } from "./role-read-observation";
 import { activeUserTodosByLead, type StoredUserTodo } from "./user-todo-store";
 
 type TeamLead = Lead & {
@@ -197,6 +199,7 @@ export function readLeadTransferReplay(
 /** The caller owns the connection and has reserved both sessions before entering this write. */
 export function commitLeadTransfer(
   database: DatabaseSync,
+  dataDir: string,
   request: ProjectAgentLeadTransferInput,
   context: LeadTransferContext,
   isWorker: (id: string) => boolean,
@@ -226,6 +229,7 @@ export function commitLeadTransfer(
     }
     const source = readStoredLead(database, sessionId);
     if (!source) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+    const previousRoleBindings = protectedRoleBindings(sessionId, source);
     if (source.createdAt !== expectedLeadCreatedAt || source.revision !== expectedRevision)
       throw new Error(REMOTE_ERROR_CODES.staleState);
     if (readStoredLead(database, targetSessionId))
@@ -249,6 +253,11 @@ export function commitLeadTransfer(
     const open = openReportBatch(next);
     if (open) sealReportBatch(open);
     prepare?.(source, next, database, todos);
+    const publishReadRoles = prepareRoleReadPublication(
+      dataDir,
+      previousRoleBindings,
+      protectedRoleBindings(targetSessionId, next),
+    );
     database
       .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
       .run(targetSessionId, JSON.stringify(next));
@@ -274,10 +283,14 @@ export function commitLeadTransfer(
       result,
     });
     context.assertCurrent();
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, publishReadRoles);
     return result;
   } catch (error) {
-    database.exec("ROLLBACK");
+    try {
+      if (database.isTransaction) database.exec("ROLLBACK");
+    } catch {
+      // Preserve the operation failure.
+    }
     throw error;
   }
 }

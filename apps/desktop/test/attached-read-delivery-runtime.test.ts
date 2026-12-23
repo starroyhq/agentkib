@@ -62,6 +62,7 @@ it("receives and spends a prepared Codex queue read through the attached runtime
       const queue = operation === "queue-list";
       const response = await router.request<ReadDeliveryReply<unknown>>(READ_DELIVERY_READ, {
         deliveryRequestId: requestId,
+        ...(!queue && { deleteProtection: "not-required-v1" }),
         host: {
           target: "codex",
           request: { operation, sessionId, ...(queue && { ownerWaitOnly: true }) },
@@ -74,6 +75,7 @@ it("receives and spends a prepared Codex queue read through the attached runtime
         sessionId,
         operation,
         role: queue ? "owner-wait" : "capabilities",
+        ...(!queue && { deleteProtection: "not-required-v1" }),
       });
       expect(response.candidate).toBeDefined();
       const candidate = response.candidate!;

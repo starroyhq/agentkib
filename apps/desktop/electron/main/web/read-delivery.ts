@@ -7,6 +7,8 @@ import {
   matchesReadDeliveryTarget,
   type PreparedReadDelivery,
   readDeliveryBinding,
+  readDeliveryDeleteAvailable,
+  readDeliveryDeleteProof,
   readDeliveryResultMatchesSession,
   readDeliveryTarget,
   READ_DELIVERY_CANCEL,
@@ -158,6 +160,7 @@ type InitialReadPlan = Readonly<{
   sessionId: string;
   role: ReadDeliveryRole;
   workspaceId?: string;
+  requireStandaloneDelete?: boolean;
 }>;
 
 export function observeReadDelivery(svc: WebAccessService, plan: InitialReadPlan) {
@@ -173,7 +176,7 @@ export async function readFromSession(
 ) {
   const request = svc.options.sessionRequest;
   try {
-    if (delivery && !request && required) throw unavailable();
+    if (delivery && !request && (required || delivery.needsStandaloneDelete())) throw unavailable();
     if (!delivery || !request)
       return assertReadResultSession(
         await svc.runtime(params, undefined, scope),
@@ -214,6 +217,10 @@ export class SessionReadDelivery {
     this.expected = new Set([plan.role]);
   }
 
+  needsStandaloneDelete(): boolean {
+    return this.plan.requireStandaloneDelete === true;
+  }
+
   expectOwnerWait() {
     if (
       this.closed ||
@@ -234,7 +241,13 @@ export class SessionReadDelivery {
     required: boolean,
   ): Promise<unknown> {
     if (this.closed || this.sealed || !this.connection.current()) throw unavailable();
-    const payload = { ...input, deliveryRequestId: randomUUID() };
+    const payload = {
+      ...input,
+      deliveryRequestId: randomUUID(),
+      ...(input.host.request.operation === "capabilities" && {
+        deleteProtection: this.plan.requireStandaloneDelete ? "same-ticket-v1" : "not-required-v1",
+      }),
+    };
     const target = readDeliveryTarget(payload);
     if (
       !target ||
@@ -280,6 +293,11 @@ export class SessionReadDelivery {
       const result = assertReadResultSession(reply.result, target.sessionId, !!input.host.scope);
       if (candidate) {
         const value = assertReadEvidenceValue(result, target, !!input.host.scope);
+        const needsDeleteProof =
+          target.deleteProtection === "same-ticket-v1" && readDeliveryDeleteAvailable(value);
+        const deleteProof = readDeliveryDeleteProof(candidate.deleteProof, candidate.id);
+        if (needsDeleteProof ? !deleteProof : candidate.deleteProof !== undefined)
+          throw unavailable();
         for (const entry of this.candidates.values())
           if (
             entry.candidate.id === candidate.id ||
@@ -290,7 +308,11 @@ export class SessionReadDelivery {
           const rows = snapshotField(value, "data");
           if (!Array.isArray(rows) || rows.length !== 0) throw unavailable();
         }
-        this.candidates.set(target.role, { candidate, target, value });
+        this.candidates.set(target.role, {
+          candidate: { ...candidate, deleteProof },
+          target,
+          value,
+        });
         ownedCandidate = undefined;
       }
       return result;
@@ -301,7 +323,7 @@ export class SessionReadDelivery {
         error instanceof RuntimeRequestError &&
         error.code === REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode
       ) {
-        if (!required)
+        if (!required && target.deleteProtection !== "same-ticket-v1")
           return assertReadResultSession(
             await readWithoutDelivery(),
             target.sessionId,
@@ -326,6 +348,19 @@ export class SessionReadDelivery {
       throw unavailable();
   }
 
+  standaloneDeleteAllowed(sessionId: string, workspaceId: string): boolean {
+    const cap = this.candidates.get("capabilities");
+    if (
+      !cap ||
+      cap.target.deleteProtection !== "same-ticket-v1" ||
+      cap.target.sessionId !== sessionId ||
+      cap.candidate.source?.workspaceId !== workspaceId ||
+      !cap.candidate.deleteProof
+    )
+      throw unavailable();
+    return cap.candidate.deleteProof.decision === "independent";
+  }
+
   private cancel(candidate: ReadDeliveryCandidate) {
     if (this.connection.current())
       void this.connection
@@ -344,6 +379,7 @@ export class SessionReadDelivery {
     authorize: () => void,
     refresh?: RefreshReadDelivery,
     workspaceId = this.plan.workspaceId,
+    requireStandaloneDelete = false,
   ): boolean {
     if (!this.candidates.size) return false;
     if (this.sealed) throw unavailable();
@@ -356,6 +392,13 @@ export class SessionReadDelivery {
       return read;
     });
     const primary = candidates[0];
+    const deleteProofRequired =
+      requireStandaloneDelete && readDeliveryDeleteAvailable(primary.value);
+    if (
+      deleteProofRequired &&
+      (primary.target.deleteProtection !== "same-ticket-v1" || !primary.candidate.deleteProof)
+    )
+      throw unavailable();
     let projection: ReturnType<typeof proveReadProjection> | undefined;
     stagedReads.set(res, {
       refresh,
@@ -366,6 +409,7 @@ export class SessionReadDelivery {
           primary.value,
           primary.candidate.source,
           primary.target.sessionId,
+          deleteProofRequired ? primary.candidate.deleteProof : undefined,
         );
         if (!projection.disclosureSafe)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed);
@@ -406,6 +450,8 @@ export class SessionReadDelivery {
               target.role,
               target.sessionId,
               candidate.id,
+              target.deleteProtection ?? "",
+              candidate.deleteProof?.decision ?? "",
             ],
             bytes,
           ),
@@ -423,6 +469,7 @@ export class SessionReadDelivery {
                 candidate: candidate.id,
                 target,
                 binding,
+                ...(candidate.deleteProof && { deleteProof: candidate.deleteProof }),
               },
             );
             prepared.push({ ticket, binding, candidate });

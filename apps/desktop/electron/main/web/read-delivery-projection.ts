@@ -1,4 +1,7 @@
-import type { ReadDeliverySource } from "@agentkib/backend/read-delivery-ipc";
+import type {
+  ReadDeliveryDeleteProof,
+  ReadDeliverySource,
+} from "@agentkib/backend/read-delivery-ipc";
 import type { ProtectedDeliveryAdmission } from "./protected-delivery-admission";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
@@ -186,6 +189,7 @@ export function proveReadProjection(
   observed: unknown,
   source: ReadDeliverySource | undefined,
   sessionId: string,
+  deleteProof?: ReadDeliveryDeleteProof,
 ): ProjectionProof {
   const view = record(projected) ?? {};
   const original = record(observed) ?? {};
@@ -229,6 +233,10 @@ export function proveReadProjection(
     (!!sourceFeatures &&
       !partlyRead &&
       source?.kind !== "owner-wait-empty" &&
+      (!deleteProof ||
+        deleteProof.decision === "independent" ||
+        (record(features.delete)?.available === false &&
+          record(features.delete)?.reason === REMOTE_ERROR_CODES.permissionDenied)) &&
       (!limited ||
         queueCapabilities.every((operation) => record(features[operation])?.available !== true)) &&
       Object.entries(features).every(([name, feature]) => {

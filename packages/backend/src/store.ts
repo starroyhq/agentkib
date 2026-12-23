@@ -101,6 +101,7 @@ export class BackendStore {
               newlyIndexedCodexChangesScope(dataDir, this, workspace, candidates)
           : undefined,
         dataDir ? (ids) => queueReadFactsChanged(dataDir, "index", ids) : undefined,
+        dataDir,
       );
     } catch (error) {
       this.#database.close();

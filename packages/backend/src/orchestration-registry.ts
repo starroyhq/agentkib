@@ -6,6 +6,10 @@ import {
   publishRoleChanges,
   roleSnapshot,
 } from "./orchestration/role-changes";
+import {
+  prepareRoleReadPublication,
+  protectedRoleBindings,
+} from "./orchestration/role-read-observation";
 import { reconcileTransferredView } from "./worker-report-ledger";
 import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
@@ -370,6 +374,11 @@ export class LeadRegistry {
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
       const previousRoles = roleSnapshot(stored?.lead ?? null);
+      const previousRoleBindings = protectedRoleBindings(
+        sessionId,
+        stored?.lead ?? null,
+        stored?.unsupportedLanes,
+      );
       const previousReadAuthority = leadReadAuthority(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
@@ -438,7 +447,13 @@ export class LeadRegistry {
           );
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
+      const publishReadRoles = prepareRoleReadPublication(
+        this.dataDir,
+        previousRoleBindings,
+        protectedRoleBindings(sessionId, lead, stored?.unsupportedLanes),
+      );
       commitReadDeliveryFacts(database, this.dataDir, () => {
+        publishReadRoles();
         if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
       });
       if (leadReadAuthority(lead) !== previousReadAuthority)
@@ -1105,6 +1120,7 @@ export class LeadRegistry {
     try {
       const result = commitLeadTransfer(
         database,
+        this.dataDir,
         request,
         context,
         (id) => this.#hasWorker(database, id),

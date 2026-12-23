@@ -410,11 +410,22 @@ export class SessionReaders {
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,
     matches?: (nativeRef: string) => boolean,
     managedActivity?: (nativeRef: string) => boolean,
+    onTranscript?: (recorded: string, transcript: string) => void,
   ) {
-    return this.#codex.list(null, { nativeRefs, matchesScope, matches, managedActivity });
+    return this.#codex.list(null, {
+      nativeRefs,
+      matchesScope,
+      matches,
+      managedActivity,
+      onTranscript,
+    });
   }
-  verifiedCodexIndexedIdentities(nativeRefs: Iterable<string>, rolloutHome: string) {
-    return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome);
+  verifiedCodexIndexedIdentities(
+    nativeRefs: Iterable<string>,
+    rolloutHome: string,
+    onTranscript?: (recorded: string, transcript: string) => void,
+  ) {
+    return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript);
   }
   verifiedCodexResumeIdentity(nativeRef: string): { id: string; cwd: string } | undefined {
     if (!this.#codex.verifiedControlIds([nativeRef]).has(nativeRef.toLowerCase())) return;

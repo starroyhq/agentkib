@@ -19,19 +19,35 @@ function fileIdentity(info: BigIntStats) {
   ].map(String);
 }
 
-function fileStamp(entry: string): string {
+function readFileEvidence(entry: string): {
+  stamp: string;
+  stat?: BigIntStats;
+  absent?: true;
+} {
   try {
     const link = lstatSync(entry, { bigint: true });
     const physical = canonicalize(entry);
     const target = statSync(physical, { bigint: true });
     if (canonicalize(entry) !== physical) throw executableEvidenceUnavailable();
-    return JSON.stringify([physical, fileIdentity(link), fileIdentity(target)]);
+    return {
+      stamp: JSON.stringify([physical, fileIdentity(link), fileIdentity(target)]),
+      stat: target,
+    };
   } catch (error) {
     const code = error instanceof Error && "code" in error ? error.code : undefined;
-    if (code === "ENOENT" || code === "ENOTDIR") return "absent";
-    if (code === "EACCES" || code === "EPERM" || code === "ELOOP") return "unusable";
+    if (code === "ENOENT") return { stamp: "absent", absent: true };
+    if (code === "ENOTDIR") return { stamp: "absent" };
+    if (code === "EACCES" || code === "EPERM" || code === "ELOOP") return { stamp: "unusable" };
     throw error;
   }
+}
+
+/** Return the version input and the handoff proof from the same physical sample. */
+export function observeReadDeliveryFile(file: string) {
+  const entry = path.resolve(file);
+  const { stamp, stat, absent } = readFileEvidence(entry);
+  const proof: ReadDeliveryExecutables = Object.freeze([Object.freeze([entry, stamp] as const)]);
+  return { proof, stat, absent: absent === true };
 }
 
 export function executableEvidenceUnavailable() {
@@ -42,7 +58,9 @@ export function executableEvidenceUnavailable() {
 export function observeReadDeliveryExecutables(paths: readonly string[]): ReadDeliveryExecutables {
   const entries = [...new Set(paths.map((entry) => path.resolve(entry)))];
   if (entries.length > maxEntries) throw executableEvidenceUnavailable();
-  return Object.freeze(entries.map((entry) => Object.freeze([entry, fileStamp(entry)] as const)));
+  return Object.freeze(
+    entries.map((entry) => Object.freeze([entry, readFileEvidence(entry).stamp] as const)),
+  );
 }
 
 /** No process starts under the final delivery lock. Compare the same physical inputs. */
@@ -58,7 +76,7 @@ export function assertReadDeliveryExecutables(proof: ReadDeliveryExecutables): v
     )
       throw executableEvidenceUnavailable();
     try {
-      if (fileStamp(entry[0]) === entry[1]) continue;
+      if (readFileEvidence(entry[0]).stamp === entry[1]) continue;
     } catch {
       // The verifier must not put filesystem errors or local paths on a public response.
     }

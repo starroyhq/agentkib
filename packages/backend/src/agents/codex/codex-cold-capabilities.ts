@@ -1,3 +1,5 @@
+import type { SessionReaders } from "../../session-readers";
+import { observeCodexDeleteTarget } from "./codex-delete-protection";
 import {
   HostReadRefusal,
   REMOTE_CAPABILITIES,
@@ -250,7 +252,7 @@ function observePersonalCodexWait(
 }
 
 export function captureCodexQueueCapabilities(
-  host: QueueHost,
+  host: QueueHost & { sessions: SessionReaders },
   source: ManagedRecord,
   checks: QueueDirectoryChecks,
   {
@@ -263,6 +265,7 @@ export function captureCodexQueueCapabilities(
     runner?: QueueConnection;
   } = {},
 ) {
+  observeCodexDeleteTarget(host, source, persisted);
   const before = captureQueueSource(() => codexQueueLocation(host, source, checks, true));
   if (
     before.refusal &&

@@ -55,6 +55,7 @@ type ListingSelection = {
   nativeRefs?: Iterable<string>;
   matches?: (nativeRef: string) => boolean;
   managedActivity?: (nativeRef: string) => boolean;
+  onTranscript?: (recorded: string, transcript: string) => void;
   /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
   matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
   parents?: ReadonlySet<string>;
@@ -554,6 +555,7 @@ export class CodexSessions {
   verifiedIndexedIdentities(
     nativeRefs: Iterable<string>,
     rolloutHome?: string,
+    onTranscript?: ListingSelection["onTranscript"],
   ): Map<string, { id: string; cwd: string }> {
     return this.#verifyIndexed(
       nativeRefs,
@@ -575,7 +577,12 @@ export class CodexSessions {
           return null;
         return { id, cwd };
       },
-      { consistent: (a, b) => pathIdentity(a.cwd) === pathIdentity(b.cwd), rolloutHome },
+      {
+        consistent: (a, b) => pathIdentity(a.cwd) === pathIdentity(b.cwd),
+        rolloutHome,
+        beforeTranscriptResolution: onTranscript,
+        onTranscript,
+      },
     );
   }
 
@@ -745,6 +752,7 @@ export class CodexSessions {
       busyTimeoutMs?: number;
       caseInsensitive?: boolean;
       rolloutHome?: string;
+      beforeTranscriptResolution?: (recorded: string, transcript: string) => void;
       onTranscript?: (recorded: string, transcript: string) => void;
     },
   ): Map<string, T> {
@@ -789,6 +797,7 @@ export class CodexSessions {
         }
         const rawPath = String(row.rollout_path);
         const recorded = path.isAbsolute(rawPath) ? rawPath : path.join(rolloutHome, rawPath);
+        displayProof?.beforeTranscriptResolution?.(recorded, recorded);
         const transcript = resolveRollout(recorded);
         displayProof?.onTranscript?.(recorded, transcript);
         const identity = verify(row, transcript, id);
@@ -944,7 +953,10 @@ export class CodexSessions {
         let transcript = String(row.k1);
         if (!path.isAbsolute(transcript)) transcript = path.join(home, transcript);
         // An idle thread's rollout may only exist compressed.
-        transcript = resolveRollout(transcript);
+        const recorded = transcript;
+        selection.onTranscript?.(recorded, recorded);
+        transcript = resolveRollout(recorded);
+        if (recorded !== transcript) selection.onTranscript?.(recorded, transcript);
         const needsOrigin = !nonempty(row.k8),
           needsImportIdentity = m.origin === "execution",
           needsSpawned = !p && !m.spawned_by_session_id,

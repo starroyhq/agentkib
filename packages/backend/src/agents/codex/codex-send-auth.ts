@@ -1,8 +1,10 @@
-import { statSync } from "node:fs";
+import { statSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { CodexAccountReadFailure } from "../../local-runtime-trace";
+import { pathIdentity } from "../../paths";
+import { observeReadDeliveryFile } from "../../sessions/read-delivery-executable";
 import {
   CodexAppServerDisconnected,
   CodexAppServerError,
@@ -17,10 +19,59 @@ export const CODEX_ACCOUNT_READ_PARAMS = { refreshToken: false };
 
 export type CodexAccountStartupProbe = "quit-work" | "worker-send";
 
-export function codexCredentialVersion(home: string): string | undefined {
+export function codexCredentialVersionForStat(home: string, file?: BigIntStats): string {
+  return [home, file?.dev, file?.ino, file?.mtimeNs, file?.ctimeNs, file?.size].join("\0");
+}
+
+export type CodexCredentialSample = Partial<ReturnType<typeof observeReadDeliveryFile>>;
+type CredentialObserver = (sample: CodexCredentialSample) => void;
+const credentialObservers = new Map<string, Set<CredentialObserver>>();
+
+export function watchCodexCredentialSamples(home: string, observe: CredentialObserver): () => void {
+  const key = pathIdentity(home);
+  const observers = credentialObservers.get(key) ?? new Set<CredentialObserver>();
+  observers.add(observe);
+  credentialObservers.set(key, observers);
+  return () => {
+    observers.delete(observe);
+    if (!observers.size) credentialObservers.delete(key);
+  };
+}
+
+export function sampleCodexCredentialFile(
+  home: string,
+  observers = credentialObservers.get(pathIdentity(home)),
+): CodexCredentialSample {
+  let sample: CodexCredentialSample;
   try {
-    const file = statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false });
-    return [home, file?.dev, file?.ino, file?.mtimeNs, file?.ctimeNs, file?.size].join("\0");
+    sample = observeReadDeliveryFile(join(home, "auth.json"));
+  } catch {
+    // The missing comparison must never be treated as a known account change.
+    sample = {};
+  }
+  for (const observe of observers ?? []) observe(sample);
+  return sample;
+}
+
+export function codexCredentialSampleVersion(
+  home: string,
+  sample: CodexCredentialSample,
+): string | undefined {
+  if (sample.absent || sample.stat) return codexCredentialVersionForStat(home, sample.stat);
+}
+
+export function codexCredentialVersion(home: string): string | undefined {
+  const observers = credentialObservers.size
+    ? credentialObservers.get(pathIdentity(home))
+    : undefined;
+  // Existing quota, catalog and send reads publish the very sample they consumed.
+  if (observers)
+    return codexCredentialSampleVersion(home, sampleCodexCredentialFile(home, observers));
+  try {
+    return codexCredentialVersionForStat(
+      home,
+      statSync(join(home, "auth.json"), { bigint: true, throwIfNoEntry: false }),
+    );
   } catch {
     return undefined;
   }
@@ -28,6 +79,11 @@ export function codexCredentialVersion(home: string): string | undefined {
 
 const verified = new WeakMap<object, { version: string; until: number }>();
 const generations = new WeakMap<object, object>();
+
+export function captureCodexSendAccountGeneration(scope: object): () => boolean {
+  const generation = generations.get(scope);
+  return () => generations.get(scope) === generation;
+}
 
 export function invalidateCodexSendAccount(scope: object, reason?: unknown) {
   verified.delete(scope);
@@ -80,9 +136,8 @@ export async function assertCodexSendAccount(
   const cached = verified.get(scope);
   if (cached && cached.version === version && cached.until > performance.now()) return;
   verified.delete(scope);
-  const generation = generations.get(scope);
-  const sameCredentials = () =>
-    version === codexCredentialVersion(home) && generations.get(scope) === generation;
+  const currentGeneration = captureCodexSendAccountGeneration(scope);
+  const sameCredentials = () => version === codexCredentialVersion(home) && currentGeneration();
   const checkCredentials = (account: AccountRead): AccountRead =>
     (!account || account === "external") && !sameCredentials()
       ? { reason: "credentials-changed" }

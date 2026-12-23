@@ -118,3 +118,47 @@ it("accepts an explicitly unlocated runtime without weakening field or observati
     });
   }
 });
+
+it("allows standalone delete only when the capability proof confirms independence", () => {
+  const raw = {
+    sessionId,
+    features: { delete: { available: true }, "queue-delete": { available: true } },
+  };
+  const projected = proveReadProjection(raw, raw, source("registered"), sessionId, {
+    candidateId: "fixture-proof",
+    decision: "independent",
+  });
+  expect(projected).toMatchObject({ projectionConsistent: true, disclosureSafe: true });
+});
+
+it.each(["protected", "unverified"] as const)(
+  "rejects a projection that ignores a %s delete proof",
+  (decision) => {
+    const raw = {
+      sessionId,
+      features: { delete: { available: true }, "queue-delete": { available: true } },
+    };
+    const proof = { candidateId: "fixture-proof", decision };
+    expect(proveReadProjection(raw, raw, source("registered"), sessionId, proof)).toMatchObject({
+      projectionConsistent: false,
+    });
+    expect(
+      proveReadProjection(
+        {
+          ...raw,
+          features: {
+            ...raw.features,
+            delete: { available: false, reason: "permission_denied" },
+          },
+        },
+        raw,
+        source("registered"),
+        sessionId,
+        proof,
+      ),
+    ).toMatchObject({
+      projectionConsistent: true,
+      disclosureSafe: true,
+    });
+  },
+);

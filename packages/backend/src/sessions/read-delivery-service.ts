@@ -18,16 +18,20 @@ import {
   handoffReadDelivery,
   matchesReadDeliveryTarget,
   readDeliveryBinding,
+  readDeliveryDeleteAvailable,
+  sameReadDeliveryDeleteProof,
   readDeliveryResultMatchesSession,
   readDeliveryTarget,
   READ_DELIVERY_CANCEL,
   READ_DELIVERY_PREPARE,
   READ_DELIVERY_READ,
   type ReadDeliveryCandidate,
+  type ReadDeliveryDeleteProof,
   type ReadDeliveryTarget,
   type ReadDeliverySource,
 } from "./read-delivery-ipc";
 import {
+  closeReadDeliveryObservation,
   readDeliveryObservation,
   readDeliveryObservationCurrent,
   readDeliverySource,
@@ -53,6 +57,7 @@ type Handoff = {
   readonly evidence: ReadDeliveryObservation;
   readonly source: ReadDeliverySource;
   readonly target: ReadDeliveryTarget;
+  readonly deleteProof?: ReadDeliveryDeleteProof;
   prepared?: { ticket: ReadDeliveryTicket; binding: string };
 };
 
@@ -164,6 +169,7 @@ export class ReadDeliveryService {
       if (!matchesReadDeliveryTarget(input.target, handoff.target))
         throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
       try {
+        requireCurrent(() => sameReadDeliveryDeleteProof(input.deleteProof, handoff.deleteProof));
         assertReadDeliverySource(handoff.source, handoff.target);
         requireCurrent(handoff.current);
         const ticket = this.authority.register(
@@ -236,7 +242,7 @@ export class ReadDeliveryService {
       const refusal = prepare(readFailure(error));
       if (admitted() && (refusal.current?.() ?? true)) return refusal.handoff();
     } finally {
-      evidence.witness?.close();
+      closeReadDeliveryObservation(evidence);
     }
   }
 
@@ -254,7 +260,9 @@ export class ReadDeliveryService {
     const originalAuthority = this.authority.observe();
     const instance = this.authority.instance;
     const expire = now() + readDeliveryTtlMs;
-    const evidence: ReadDeliveryObservation = {};
+    const evidence: ReadDeliveryObservation = {
+      ...(target.deleteProtection === "same-ticket-v1" && { needsDeleteProtection: true }),
+    };
     let retained = false;
     this.#collecting++;
     try {
@@ -270,18 +278,25 @@ export class ReadDeliveryService {
       requireCurrent(admitted);
       if (reply.error)
         return isDeclaredRpcFailure(reply.error) ? reply : safeReadDispatchFailure(reply.error);
+      const scoped = record(record(params)?.host)?.scope !== undefined;
       requireCurrent(() =>
-        readDeliveryResultMatchesSession(
-          reply.result,
-          target.sessionId,
-          record(record(params)?.host)?.scope !== undefined,
-        ),
+        readDeliveryResultMatchesSession(reply.result, target.sessionId, scoped),
       );
       if (!evidence.witness) {
         if (evidence.required)
           throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
         return { result: { result: reply.result, target } };
       }
+      const id = randomUUID();
+      const needsProof =
+        target.deleteProtection === "same-ticket-v1" &&
+        readDeliveryDeleteAvailable(scoped ? record(reply.result)?.result : reply.result);
+      requireCurrent(() => target.role !== "capabilities" || target.deleteProtection !== undefined);
+      requireCurrent(() => Boolean(evidence.deleteProtection) === needsProof);
+      const deleteProof = evidence.deleteProtection && {
+        candidateId: id,
+        decision: evidence.deleteProtection.decision,
+      };
       const source = readDeliverySource(evidence);
       assertReadDeliverySource(source, target);
       const current = () => {
@@ -300,27 +315,27 @@ export class ReadDeliveryService {
         }
       };
       requireCurrent(current);
-      const id = randomUUID();
-      const handoff = { client, instance, expire, evidence, current, target, source };
+      const handoff = { client, instance, expire, evidence, current, target, source, deleteProof };
       this.#candidates.set(id, handoff);
       const candidate: ReadDeliveryCandidate = {
         id,
         instance,
         target,
         source,
+        ...(deleteProof && { deleteProof }),
       };
       retained = true;
       return { result: { result: reply.result, target, candidate } };
     } finally {
       this.#collecting--;
-      if (!retained) evidence.witness?.close();
+      if (!retained) closeReadDeliveryObservation(evidence);
     }
   }
 
   #forget(id: string, handoff: Handoff, cancel = true): void {
     if (this.#candidates.get(id) !== handoff) return;
     this.#candidates.delete(id);
-    handoff.evidence.witness?.close();
+    closeReadDeliveryObservation(handoff.evidence);
     if (cancel && handoff.prepared) {
       try {
         const { ticket, binding } = handoff.prepared;

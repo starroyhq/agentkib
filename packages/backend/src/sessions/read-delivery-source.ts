@@ -54,7 +54,9 @@ export type ReadDeliverySource = {
   readonly storage: readonly ReadDeliveryDatabase[];
   readonly executables?: ReadDeliveryExecutables;
   readonly settingsFiles?: ReadDeliveryExecutables;
+  readonly credentialFiles?: ReadDeliveryExecutables;
   readonly nativeHistory?: ReadDeliveryHistory;
+  readonly aliasHistory?: ReadDeliveryHistory;
   readonly nativeLease?: ReadDeliveryLease;
   readonly deadline?: { readonly until: number; readonly blocked: boolean };
 };
@@ -190,14 +192,15 @@ export function assertReadDeliverySource(
   )
     throw unavailable();
   for (const database of storage) assertReadDeliveryDatabase(database);
-  for (const proof of [source.executables, source.settingsFiles]) {
+  for (const proof of [source.executables, source.settingsFiles, source.credentialFiles]) {
     if (proof === undefined) continue;
     if (target && target.role !== "capabilities") throw unavailable();
     assertReadDeliveryExecutables(proof);
   }
-  if (source.nativeHistory !== undefined) {
+  for (const proof of [source.nativeHistory, source.aliasHistory]) {
+    if (proof === undefined) continue;
     if (target && target.role !== "capabilities") throw unavailable();
-    assertReadDeliveryHistory(source.nativeHistory);
+    assertReadDeliveryHistory(proof);
   }
   if (source.nativeLease !== undefined) {
     if (target && target.role !== "capabilities") throw unavailable();

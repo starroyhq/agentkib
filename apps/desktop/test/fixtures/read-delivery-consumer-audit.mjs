@@ -89,6 +89,28 @@ const relay = (title) => [
   `authenticated direct TLS routes > ${title}`,
 ];
 
+const deleteRoute = (title) => ["electron/main/web/codex-actions.test.ts", title];
+const deleteTicket = (title) => ["test/read-delivery-delete-ticket.test.ts", title];
+const deleteHost = (title) => ["test/codex-read-delivery-delete-protection.test.ts", title];
+const roleOrder = (title) => ["test/role-read-delivery-order.test.ts", title];
+const residentCredential = (title, destination) => [
+  "test/codex-read-delivery-credentials.test.ts",
+  destination ? `resident credentials via ${destination} > ${title}` : title,
+];
+const deleteAllowed = deleteRoute(
+  "projects the same-ticket standalone decision on both paired capability routes",
+);
+const roleStable = roleOrder(
+  "retains role tickets for report-only writes and retires hidden workers only on release",
+);
+const knownCredential = residentCredential(
+  "narrows resident send and settings on initial read of file while keeping independent operations",
+);
+const credentialHandoff = residentCredential(
+  "binds legitimate absence to the original file sample through handoff",
+  "paired HTTP",
+);
+
 function edge(id, dimension, consumer, binding, onLoss, allow, withhold, exception) {
   return {
     id,
@@ -557,7 +579,7 @@ export const consumerEdges = [
   edge(
     "source.native-history-rollout",
     "S",
-    [source, "assertReadDeliveryHistory(source.nativeHistory);"],
+    [source, "[source.nativeHistory, source.aliasHistory]"],
     "The real selected rollout, verification anchors and relevant append suffix accompany the cold capability.",
     "Withhold a retired policy after the ticket is spent. Ordinary assistant text does not alter the policy proof.",
     diskPolicy("prepare", "codex"),
@@ -872,6 +894,190 @@ export const consumerEdges = [
     "After a failed handoff starts, terminate and record the actual failure without another transport write.",
     stableGzip,
     plan("does not attempt another transport write if the first write throws after beginning"),
+  ),
+  edge(
+    "authorization.delete-proof-required",
+    "A",
+    [scope, "function requiresStandaloneDelete("],
+    "Original non-LAN paired device with organize but no manage grant, admitted workspace and enabled controls.",
+    "An older capability producer may not bypass required proof or fall back to a second catalog.",
+    deleteAllowed,
+    deleteRoute("refuses capability delivery from a host without the private delete-proof version"),
+  ),
+  edge(
+    "authorization.scoped-delete-proof",
+    "A",
+    [scope, "async function readScopedCapabilities("],
+    "Original scoped routing proof plus the organize-only device's target-specific delete verdict.",
+    "Do not make the managed or Codex scoped route depend on a second directory read or accept a verdict from another candidate.",
+    deleteRoute(
+      "requires the original delete verdict on the scoped capability route without a catalog read",
+    ),
+    deleteRoute("refuses a standalone capability with another candidate delete evidence"),
+  ),
+  edge(
+    "identity.delete-proof",
+    "I",
+    [delivery, "readDeliveryDeleteProof(candidate.deleteProof, candidate.id)"],
+    "Targeted mode, capability request and exactly that candidate's verdict; no standalone catalog authorization.",
+    "Missing or foreign proof rejects the entire read before PREPARE.",
+    deleteAllowed,
+    deleteRoute("refuses a standalone capability with another candidate delete evidence"),
+  ),
+  edge(
+    "ticket.delete-verdict",
+    "T",
+    [service, "sameReadDeliveryDeleteProof(input.deleteProof, handoff.deleteProof)"],
+    "Original capability candidate, verdict, service connection and the final binding.",
+    "Cannot prepare a changed, missing, cancelled or previously prepared verdict.",
+    deleteTicket(
+      "prepares the original delete verdict only once on its original private connection",
+    ),
+    deleteTicket("withholds a protected ticket if the delete verdict is replaced or omitted"),
+  ),
+  edge(
+    "projection.delete-verdict",
+    "P",
+    [web + "read-delivery-projection.ts", 'deleteProof.decision === "independent"'],
+    "Public bytes permit deletion only when the original supported operation was independently verified.",
+    "A protected or unverified role must restrict delete alone; unauthorized positive projection rejects the whole candidate.",
+    projection("allows standalone delete only when the capability proof confirms independence"),
+    projection("rejects a projection that ignores a protected delete proof"),
+  ),
+  edge(
+    "source.delete-role",
+    "S",
+    [backend + "sessions/capability-delete-protection.ts", "hasAssignedIdentity(db, ids)"],
+    "Fixed candidate target, workspace and all matching canonical or reverse identities, including persisted hidden roles.",
+    "A protected or unverifiable target cannot yield independent. A source/target mismatch retires the read.",
+    deleteHost(
+      "proves target independence and persisted hidden roles through the with-target host route",
+    ),
+    deleteHost(
+      "retains unchanged title evidence, revokes on assignment before handoff, and never resurrects it",
+    ),
+  ),
+  edge(
+    "version.delete-managed-alias",
+    "G",
+    [
+      backend + "sessions/managed-delete-protection-change.ts",
+      "return prepareRoleReadChanges(dataDir, keys);",
+    ],
+    "A previously missing or existing reverse native claimant, observed from before the candidate's first lookup.",
+    "Invalidate an old candidate when the relevant claimant changes, including a change and return before target binding.",
+    deleteHost(
+      "proves target independence and persisted hidden roles through the generic host route",
+    ),
+    deleteHost("rejects managed reverse-claim ABA before the original lookup can bind"),
+  ),
+  edge(
+    "version.delete-indexed-alias",
+    "G",
+    [backend + "sessions/delete-protection-index.ts", "prepareRoleReadChanges("],
+    "Commit-projected membership and native identities in the original indexed directory.",
+    "Reverse claimant insertion, removal or attribution change invalidates the pending proof even before binding.",
+    deleteHost(
+      "retains unchanged title evidence, revokes on assignment before handoff, and never resurrects it",
+    ),
+    deleteHost("rejects indexed reverse-claim ABA before the original lookup can bind"),
+  ),
+  edge(
+    "exit.delete-native-alias",
+    "T",
+    [source, "source.aliasHistory"],
+    "The original native index and bounded physical rollout evidence from which the alias was proven.",
+    "Changed selector or relevant rollout makes an earlier independent verdict unusable.",
+    deleteHost("retires native selector and rollout header proof before PREPARE"),
+    deleteHost("rechecks a second native alias after spending the ticket and before handing off"),
+  ),
+  edge(
+    "version.delete-role-assignment",
+    "G",
+    [backend + "orchestration-registry.ts", "publishReadRoles();"],
+    "Actual protection identity changes at committed assignment, unassignment or deletion, including hidden members and late target binding.",
+    "Invalidate relevant proposed and prepared reads; reverting the assignment cannot restore an old observation.",
+    roleStable,
+    roleOrder(
+      "retires affected and late-bound role observations on ordinary role writes even after ABA",
+    ),
+  ),
+  edge(
+    "version.delete-lead-transfer",
+    "G",
+    [
+      backend + "orchestration/lead-transfer.ts",
+      "commitReadDeliveryFacts(database, dataDir, publishReadRoles)",
+    ],
+    "Original and replacement lead and both affected membership sets; the transfer COMMIT shares the delivery order.",
+    "A new transfer invalidates either lead and related members. Receipt replay and unrelated reads retain valid evidence.",
+    roleStable,
+    roleOrder(
+      "commits lead transfer behind the delivery gate and invalidates both sides and hidden members",
+    ),
+  ),
+  edge(
+    "source.resident-credentials",
+    "S",
+    [codex + "session-provider.ts", "runner.credentials.restrictAvailable(features, this)"],
+    "Original resident launch credentials and a coherent current file sample, including legitimate absence.",
+    "A changed version restricts send and settings. Failed samples use session-unavailable. Stop and queue controls stay independent.",
+    residentCredential(
+      "keeps an original running turn stoppable after an observed credential replacement",
+    ),
+    knownCredential,
+  ),
+  edge(
+    "version.resident-credential-sample",
+    "G",
+    [codex + "codex-runner-credentials.ts", "trackUntilClosed("],
+    "Same-HOME file samples already consumed by resident, model catalog, quota or control reads.",
+    "Publish material changes before releasing a dependent candidate. An observed round trip never restores the old ticket.",
+    residentCredential(
+      "retires a credential round trip observed by same-HOME catalog sampling only",
+      "paired WebSocket",
+    ),
+    residentCredential("retires an observed credentials round trip through prepare", "paired HTTP"),
+  ),
+  edge(
+    "version.resident-credential-pending",
+    "G",
+    [codex + "codex-runner-credentials.ts", "restrictAvailable("],
+    "Protected capability publication respects an already occupied delivery guard and pending known credential changes.",
+    "Refuse the protected read promptly. The internal read can show the changed restrictions and preserve stop and queue controls.",
+    residentCredential(
+      "keeps an original running turn stoppable after an observed credential replacement",
+    ),
+    residentCredential(
+      "refuses delivery while a credential change awaits the guard without blocking internal reads",
+    ),
+  ),
+  edge(
+    "version.resident-account-update",
+    "G",
+    [codex + "codex-runner-credentials.ts", "accountUpdated("],
+    "Trusted account identity signal, published in the same order as tickets and account observations.",
+    "Retire older account-dependent observations; workspaceRoutingReady is not an identity change.",
+    residentCredential(
+      "binds legitimate absence to the original file sample through prepare",
+      "paired HTTP",
+    ),
+    residentCredential(
+      "retires identity notifications without treating routing-only readiness as identity",
+      "paired HTTP",
+    ),
+  ),
+  edge(
+    "exit.resident-credentials",
+    "T",
+    [source, "source.credentialFiles"],
+    "Original credential-file identity or verified absence, synchronously checked at the last trusted handoff.",
+    "Do not emit the old capability if the file changed even after spending the ticket.",
+    residentCredential(
+      "binds legitimate absence to the original file sample through prepare",
+      "paired WebSocket",
+    ),
+    credentialHandoff,
   ),
 ];
 

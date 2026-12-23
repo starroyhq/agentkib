@@ -19,12 +19,14 @@ import {
   AcpUndispatchedError,
   AntigravityAcp,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityActivityHistory } from "../../../packages/backend/src/agents/antigravity/activity-evidence";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
+import { watchAntigravityTurnActivity } from "../../../packages/backend/src/agents/antigravity/worker-turn-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
@@ -593,15 +595,79 @@ function promptText(frame: Frame) {
   return Array.isArray(prompt) ? String(prompt[0]?.text) : "";
 }
 
+it("enumerates reply evidence by content, identity, native acceptance and current attempt", async () => {
+  const shapes = [
+    { chunks: ["Working"], meaningful: true },
+    { chunks: [" "], meaningful: false },
+    { chunks: ["", "Working"], meaningful: true },
+    { chunks: ["\n", "Working"], meaningful: true },
+    { chunks: [" ", "Working"], meaningful: true },
+    { chunks: ["\nWorking"], meaningful: true },
+  ];
+  const identities = ["new", "previous item", "native history", "unidentified", "tool"] as const;
+  let checked = 0;
+  for (const { chunks, meaningful } of shapes)
+    for (const identity of identities)
+      for (const accepted of [false, true])
+        for (const current of [false, true]) {
+          const id = identity === "unidentified" ? undefined : "reply";
+          const items = new Map<string, View>();
+          const history = new AntigravityActivityHistory(true);
+          if (identity === "native history") history.observe("assistant", id!);
+          if (identity === "previous item" || identity === "tool")
+            items.set(id!, {
+              kind: identity === "tool" ? "tool-call" : "agent-message",
+              content: " ",
+            });
+          const acceptance = Promise.withResolvers<boolean>();
+          const refresh = vi.fn();
+          const activity = watchAntigravityTurnActivity(
+            acceptance.promise,
+            () => current,
+            refresh,
+          )!;
+          let qualified = false;
+          for (const text of chunks) {
+            const reply = {
+              sessionUpdate: "agent_message_chunk",
+              messageId: id,
+              content: { type: "text", text },
+            };
+            const evidence = activity.replyEvidence(reply, items, history);
+            if (id)
+              items.set(id, {
+                kind: "agent-message",
+                content: String(items.get(id)?.content ?? "") + text,
+              });
+            if (evidence) {
+              expect(qualified).toBe(false);
+              qualified = true;
+              activity.observe();
+            }
+          }
+          expect(qualified).toBe(meaningful && identity === "new");
+          expect(refresh).not.toHaveBeenCalled();
+          acceptance.resolve(accepted);
+          await acceptance.promise;
+          expect(refresh).toHaveBeenCalledTimes(qualified && accepted && current ? 1 : 0);
+          checked++;
+        }
+  expect(checked).toBe(120);
+});
+
 it.each([
   ["direct echo", "cached refusal"],
   ["direct echo", "in-flight refusal"],
   ["queue echo", "cached refusal"],
   ["direct approval", "cached refusal"],
-  ["direct reply", "cached refusal"],
+  ...(["direct reply", "queue reply"] as const).flatMap((evidence) =>
+    (["cached refusal", "in-flight refusal"] as const).flatMap((prior) =>
+      [undefined, "", "\n", " "].map((firstChunk) => [evidence, prior, firstChunk] as const),
+    ),
+  ),
 ] as const)(
-  "shows the stoppable Worker turn after a person's %s despite a %s",
-  async (evidence, prior) => {
+  "shows the stoppable Worker turn after a person's %s despite a %s (reply prefix %j)",
+  async (evidence, prior, firstChunk?: string) => {
     const f = await fixture({ offlineLead: true });
     const run = f.makeRuntime("admission-person-turn");
     const { orchestration } = run;
@@ -666,7 +732,7 @@ it.each([
       const text = "The person starts the Worker";
       const origin = randomUUID();
       let attempt = origin;
-      if (evidence === "queue echo") {
+      if (evidence === "queue echo" || evidence === "queue reply") {
         expect(
           await run.direct(f.workerId, "queue-add", { text, requestId: origin }),
         ).toMatchObject({
@@ -716,23 +782,37 @@ it.each([
 
       const lane = f.peer("test-worker");
       const prompt = await lane.prompt();
-      if (evidence === "direct reply") {
+      const reply = evidence === "direct reply" || evidence === "queue reply";
+      const replyId = "observed-person-reply";
+      if (reply) {
         const revision = (await run.live(f.workerId)).revision;
         lane.update({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Unidentified frame" },
         });
         await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
-        expect(await overview()).toMatchObject({
-          workers: [{ status: "unavailable", stopEnabled: false, admissionRetryAt: retryAt }],
-        });
+        if (firstChunk !== undefined) {
+          const revision = (await run.live(f.workerId)).revision;
+          lane.update({
+            sessionUpdate: "agent_message_chunk",
+            messageId: replyId,
+            content: { type: "text", text: firstChunk },
+          });
+          await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+        }
+        if (prior === "cached refusal") {
+          expect(await overview()).toMatchObject({
+            workers: [{ status: "unavailable", stopEnabled: false, admissionRetryAt: retryAt }],
+          });
+        }
+        expect(taskStarted).not.toHaveBeenCalled();
       }
       const active = await run.live(f.workerId);
       if (evidence === "direct approval") lane.permit(880);
-      else if (evidence === "direct reply")
+      else if (reply)
         lane.update({
           sessionUpdate: "agent_message_chunk",
-          messageId: "observed-person-reply",
+          messageId: replyId,
           content: { type: "text", text: "Working on the fixture" },
         });
       else
@@ -746,8 +826,7 @@ it.each([
       expect(await provider.workerLive(f.workerId)).toMatchObject({ status, stopEnabled: true });
       expect(provider.workerTurnCurrent(f.workerId, attempt)).toBe(true);
       if (attempt !== origin) expect(provider.workerTurnCurrent(f.workerId, origin)).toBe(false);
-      if (evidence === "direct approval" || evidence === "direct reply")
-        expect(taskStarted).not.toHaveBeenCalled();
+      if (evidence === "direct approval" || reply) expect(taskStarted).not.toHaveBeenCalled();
       else expect(taskStarted.mock.calls[0]?.slice(0, 3)).toEqual([f.workerId, origin, attempt]);
 
       const row = {
@@ -841,6 +920,12 @@ it.each(["old attempt", "removed and reassigned"] as const)(
     expect(await overview()).toMatchObject({ workers: [blocked] });
     f.outsideWriter.mockResolvedValue(null);
 
+    if (previous === "old attempt") {
+      const revision = (await run.live(f.workerId)).revision;
+      lane.update({ ...update, content: { type: "text", text: "\n" } });
+      await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+      expect(await overview()).toMatchObject({ workers: [blocked] });
+    }
     const played = await run.live(f.workerId);
     const observed = run.waitLive(
       f.workerId,

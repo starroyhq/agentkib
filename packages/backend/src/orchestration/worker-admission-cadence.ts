@@ -17,6 +17,11 @@ export class WorkerAdmissionCadence {
   #active?: ScheduledProbe;
   #next = 0;
 
+  /** Sample the known shared lower bound at delivery without reserving a probe. */
+  projectDeadline(localDeadline: number): () => number {
+    return () => Math.max(localDeadline, this.#next);
+  }
+
   enter(candidate: object, now: number): (() => number | undefined) | undefined {
     for (const [waiting, seenAt] of this.#waiting)
       if (now - seenAt >= steadyProbeInterval) this.#waiting.delete(waiting);

@@ -49,7 +49,7 @@ import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravi
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
-import { isFreshAntigravityReply, watchAntigravityTurnActivity } from "./worker-turn-activity";
+import { watchAntigravityTurnActivity } from "./worker-turn-activity";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -85,7 +85,7 @@ type ReportableTurn = ReportableSend & {
   startedAt: number;
   nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
   prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
-  activity?: () => void;
+  activity?: ReturnType<typeof watchAntigravityTurnActivity>;
 };
 type AntigravityTurnObserver = {
   watchActivity?(attemptId: string): (() => void) | undefined;
@@ -1038,11 +1038,11 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
-      const liveActivity = !replay && this.#cancellingAt === null && this.#reportableTurn?.activity;
+      const activity = !replay && this.#cancellingAt === null && this.#reportableTurn?.activity;
       const freshReply =
-        liveActivity && isFreshAntigravityReply(update, this.#items, this.#shared?.activityHistory);
+        activity && activity.replyEvidence(update, this.#items, this.#shared?.activityHistory);
       this.#applyUpdate(update, replay);
-      if (freshReply) liveActivity();
+      if (freshReply) activity.observe();
       if (!replay && this.#promptActivity && this.#cancellingAt === null)
         this.#promptActivity.observeUpdate(update, event.inputPosition);
       else if (!replay && this.#turnId === null)
@@ -1078,7 +1078,7 @@ export class AntigravityManagedRunner {
       if (!replay) {
         if (this.#cancellingAt === null) {
           this.#permission(event.id, event.request);
-          this.#reportableTurn?.activity?.();
+          this.#reportableTurn?.activity?.observe();
         }
         changed = this.#cancellingAt === null;
       }
@@ -1189,7 +1189,7 @@ export class AntigravityManagedRunner {
       turn.prompt.observe(update);
       const echo = turn.prompt.match();
       turn.nativeStart(echo);
-      if (echo && this.#cancellingAt === null) turn.activity?.();
+      if (echo && this.#cancellingAt === null) turn.activity?.observe();
     }
     if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
       if (update.sessionUpdate === "config_option_update") this.#readConfig(update);

@@ -35,10 +35,14 @@ export class WorkerAdmissionBackoff<T> {
     if (!entry) lead.set(assignment, (entry = {}));
     if (entry.pending) return entry.pending;
     const previous = entry.state;
-    if (previous && this.now() < previous.retryAfter)
-      return Promise.resolve({ value: previous.failure, retryAfter: previous.retryAfter });
-    const paced = previous?.delay === maxDelay && !previous.recovering;
-    const waitUntil = paced ? this.cadence?.enter(entry, this.now()) : undefined;
+    const cadence = previous?.delay === maxDelay && !previous.recovering ? this.cadence : undefined;
+    const now = this.now();
+    if (previous && now < previous.retryAfter)
+      return Promise.resolve({
+        value: previous.failure,
+        retryAfter: cadence?.projectDeadline(previous.retryAfter) ?? previous.retryAfter,
+      });
+    const waitUntil = cadence?.enter(entry, now);
     if (previous && waitUntil !== undefined)
       return Promise.resolve({ value: previous.failure, retryAfter: waitUntil });
     const record = entry;
@@ -46,7 +50,7 @@ export class WorkerAdmissionBackoff<T> {
     record.pending = Promise.resolve()
       .then(() => {
         if (!current()) return withdrawn;
-        if (paced) this.cadence?.start(record, this.now());
+        cadence?.start(record, this.now());
         return probe();
       })
       .then((value) => {
@@ -72,7 +76,7 @@ export class WorkerAdmissionBackoff<T> {
         return { value: record.state.failure, retryAfter: record.state.retryAfter };
       })
       .finally(() => {
-        if (paced) this.cadence?.finish(record, this.now(), record.state?.recovering === true);
+        cadence?.finish(record, this.now(), record.state?.recovering === true);
         record.pending = undefined;
         if (current() && !record.state) this.reset(leadId, assignment);
       });

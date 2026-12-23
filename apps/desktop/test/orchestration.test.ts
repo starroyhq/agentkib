@@ -436,61 +436,110 @@ it.each([-3_600_000, 3_600_000])(
   },
 );
 
-it("publishes a waiting Worker's deadline after the shared read determines the quiet interval", async () => {
-  let monotonic = 0;
-  const wall = 1_796_370_000_000;
-  using now = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
-  using epoch = vi.spyOn(Date, "now").mockImplementation(() => wall);
-  const first = "agy-first";
-  const second = "agy-second";
-  const blocked = { status: "unsupported", reason: codes.sessionOpenElsewhere, workspaceId: "w1" };
-  const observe = vi.fn(async (_sessionId: string) => blocked);
-  const { lanes } = host({
-    antigravityAcpEnabled: true,
-    observe,
-    projectAgentRole: async () => ({ executionSide: "agentkib" }),
-  });
-  const session = lanes.session;
-  lanes.session = (id) =>
-    id === first || id === second
-      ? { agent: "antigravity", workspaceId: "w1", title: null }
-      : session(id);
-  const subject = service(lanes);
-  await subject.assignWorkers({ ...OWNER, workers: [first, second] });
-  const read = () => subject.overview(LEAD, "w1", ["w1"]);
-  for (const seconds of [0, 1, 3, 7, 15, 31, 63, 127, 255, 511]) {
-    monotonic = seconds * 1000;
-    await read();
-  }
-  observe.mockClear();
-  const entered = Promise.withResolvers<void>();
-  const settle = Promise.withResolvers<typeof blocked>();
-  observe.mockImplementationOnce(() => {
-    entered.resolve();
-    return settle.promise;
-  });
-  monotonic = 811_000;
-  const pending = read();
-  await entered.promise;
-  expect(observe.mock.calls).toEqual([[first]]);
-  settle.resolve(blocked);
+const admissionDeadlineCases = (["same Lead", "separate Leads"] as const).flatMap((placement) =>
+  [0, 5, 10, 30, 60, 65].map((offset) => ({ placement, offset })),
+);
 
-  const expected = {
-    hostNow: wall,
-    workers: [
-      { sessionId: first, admissionRetryAt: wall + 300_000 },
-      { sessionId: second, admissionRetryAt: wall + 60_000 },
-    ],
-  };
-  expect(await pending).toMatchObject(expected);
-  expect(await read()).toMatchObject(expected);
-  monotonic = 870_999;
-  await read();
-  expect(observe.mock.calls).toEqual([[first]]);
-  monotonic = 871_000;
-  await read();
-  expect(observe.mock.calls).toEqual([[first], [second]]);
-});
+it.each(admissionDeadlineCases)(
+  "projects capped Worker deadlines for $placement and a $offset second offset",
+  async ({ placement, offset }) => {
+    let monotonic = 0;
+    const wall = 1_796_370_000_000;
+    using now = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+    using epoch = vi.spyOn(Date, "now").mockImplementation(() => wall + monotonic);
+    const first = "agy-first";
+    const second = "agy-second";
+    const secondLead = placement === "same Lead" ? LEAD : "claude-other";
+    const leads = Array.from(new Set([LEAD, secondLead]));
+    const blocked = {
+      status: "unsupported",
+      reason: codes.sessionOpenElsewhere,
+      workspaceId: "w1",
+    };
+    const observe = vi.fn(async (_sessionId: string) => blocked);
+    const { lanes } = host({
+      antigravityAcpEnabled: true,
+      observe,
+      projectAgentRole: async () => ({ executionSide: "agentkib" }),
+    });
+    const session = lanes.session;
+    lanes.session = (id) =>
+      id === first || id === second
+        ? { agent: "antigravity", workspaceId: "w1", title: null }
+        : session(id);
+    const subject = service(lanes, undefined, undefined, undefined, (id) => leads.includes(id));
+    await subject.assignWorkers({ ...OWNER, workers: [first] });
+    const read = () =>
+      Promise.all(
+        [false, true].map(async (paired) =>
+          (
+            await Promise.all(
+              leads.map((id) =>
+                paired ? subject.overview(id, "w1", ["w1"]) : subject.overview(id),
+              ),
+            )
+          ).flatMap(
+            (overview) =>
+              (overview?.workers ?? []) as Array<{
+                sessionId: string;
+                admissionRetryAt?: number;
+              }>,
+          ),
+        ),
+      );
+
+    const warm = [0, 1, 3, 7, 15, 31, 63, 127, 255, 511];
+    const moments = Array.from(new Set([...warm, ...warm.map((at) => at + offset)])).sort(
+      (left, right) => left - right,
+    );
+    for (const seconds of moments) {
+      monotonic = seconds * 1000;
+      if (seconds === offset)
+        await subject.assignWorkers({ ...OWNER, sessionId: secondLead, workers: [second] });
+      await read();
+    }
+    expect(observe.mock.calls.filter(([id]) => id === first)).toHaveLength(warm.length);
+    expect(observe.mock.calls.filter(([id]) => id === second)).toHaveLength(warm.length);
+
+    observe.mockClear();
+    const entered = Promise.withResolvers<void>();
+    const settle = Promise.withResolvers<typeof blocked>();
+    observe.mockImplementationOnce(() => {
+      entered.resolve();
+      return settle.promise;
+    });
+    const firstDue = 811_000;
+    const secondDue = firstDue + offset * 1000;
+    const secondEligible = Math.max(secondDue, firstDue + 60_000);
+    monotonic = firstDue;
+    const pending = read();
+    await entered.promise;
+    expect(observe.mock.calls).toEqual([[first]]);
+    settle.resolve(blocked);
+
+    const expected = [
+      { sessionId: first, admissionRetryAt: wall + firstDue + 300_000 },
+      { sessionId: second, admissionRetryAt: wall + secondEligible },
+    ];
+    const initial = await pending;
+    // Two Leads publish independently. The second can return before the shared deadline is known.
+    if (placement === "same Lead") {
+      for (const rows of initial) expect(rows).toMatchObject(expected);
+    }
+
+    const times = [firstDue, firstDue + 5_000, secondDue - 1, secondDue, secondEligible - 1];
+    for (const time of Array.from(new Set(times)).sort((left, right) => left - right)) {
+      if (time < firstDue || time >= secondEligible) continue;
+      monotonic = time;
+      for (const rows of await read()) expect(rows).toMatchObject(expected);
+      expect(observe.mock.calls).toEqual([[first]]);
+    }
+
+    monotonic = secondEligible;
+    await read();
+    expect(observe.mock.calls).toEqual([[first], [second]]);
+  },
+);
 
 it("bounds passive AGY probes across Leads and concurrent authorized reads", async () => {
   const wallBase = 1_796_370_000_000;

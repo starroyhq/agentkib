@@ -7,6 +7,7 @@ import {
   type ConversationCompactionTrigger,
   type ConversationEventKind,
   type ConversationSentAttachment,
+  type ConversationTurnMeta,
 } from "@agentkib/runtime-protocol";
 import {
   assertUniqueConversationBlocks,
@@ -37,6 +38,7 @@ export interface ConversationItem {
   id: string;
   kind: ConversationEventKind;
   turn_id?: string | null;
+  turn_meta?: ConversationTurnMeta;
   message_phase?: "commentary" | "final_answer" | null;
   /** Completed Claude update that its native UI displays as a mid-turn summary. */
   claude_update_summary?: true;

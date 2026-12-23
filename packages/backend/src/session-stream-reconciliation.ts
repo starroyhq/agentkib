@@ -5,6 +5,7 @@ type Live = Record<string, unknown>;
 export interface SessionStreamSnapshot extends SnapshotHistory {
   live: Live;
   authoritativeTurnIds?: string[];
+  ambiguousCodexTurnIds?: string[];
   stateOnly?: true;
   catalogActivityRevision?: number;
 }

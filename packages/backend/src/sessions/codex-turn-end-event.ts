@@ -1,5 +1,7 @@
 import type { ConversationTurnMeta } from "@agentkib/runtime-protocol";
 
+export const codexTurnEndId = (turnId: string) => `codex-turn-end:${turnId}`;
+
 /** An explicit end whose producer has no suitable conversation item to carry the status. */
 export function codexTurnEndEvent(
   turnId: string,
@@ -7,7 +9,7 @@ export function codexTurnEndEvent(
   timestamp: string | null,
 ) {
   return {
-    id: `codex-turn-end:${turnId}`,
+    id: codexTurnEndId(turnId),
     kind: "agent-message" as const,
     turn_id: turnId,
     timestamp,
@@ -22,5 +24,5 @@ export function codexTurnEndEvent(
 }
 
 export function isCodexTurnEndEvent(item: Record<string, unknown>): boolean {
-  return typeof item.turn_id === "string" && item.id === `codex-turn-end:${item.turn_id}`;
+  return typeof item.turn_id === "string" && item.id === codexTurnEndId(item.turn_id);
 }

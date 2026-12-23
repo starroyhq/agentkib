@@ -819,4 +819,149 @@ describe("Codex completion across native history replacement", () => {
       }
     },
   );
+  it.each([
+    { gap: "context_compacted", padding: 0, end: "task_complete" },
+    { gap: "ContextCompaction", padding: 0, end: "task_complete" },
+    { gap: "after reply", padding: 0, end: "task_complete" },
+    { gap: "another turn", padding: 0, end: "task_complete" },
+    { gap: "same ID carrier", padding: 102, end: "task_complete" },
+    { gap: "none", padding: 97, end: "turn_aborted" },
+    { gap: "none", padding: 98, end: "turn_aborted" },
+    { gap: "none", padding: 102, end: "task_complete" },
+  ] as const)(
+    "reconciles $gap with $padding older rows and a later $end on the same open page",
+    async ({ gap, padding, end }) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "terminal-turn";
+      const live = { sessionId, executionMode: "codex-managed", status: "idle", revision: 1 };
+      const meta = { outcome: "completed", duration_ms: 2312 } as const;
+      const marker = codexTurnEndEvent(turnId, meta, null);
+      const compaction = row("event_msg", { type: "context_compacted" });
+      const standalone = gap === "same ID carrier";
+      const scope = "a".repeat(22);
+      const file = rollout([
+        ...Array.from({ length: padding }, (_, i) => user(`old-${i}`, `Earlier prompt ${i}`)),
+        row("event_msg", { type: "task_started", turn_id: turnId }),
+        row("event_msg", { type: "user_message", turn_id: turnId, message: "Run the task" }),
+        ...(gap === "context_compacted" ? [compaction] : []),
+        ...(gap === "ContextCompaction"
+          ? [item(turnId, { type: "ContextCompaction", id: "compact" })]
+          : []),
+        ...(gap === "another turn"
+          ? [
+              row("event_msg", {
+                type: "user_message",
+                turn_id: "another-turn",
+                message: "Independent turn",
+              }),
+            ]
+          : []),
+        ...(!standalone
+          ? [row("event_msg", { type: "agent_message", turn_id: turnId, message: "Progress" })]
+          : []),
+        ...(gap === "after reply" ? [compaction] : []),
+      ]);
+      const client = createConversationStore(sessionId);
+      let standaloneEnd: ReturnType<typeof codexTurnEndEvent> | undefined;
+      const nativePage = () => {
+        const page = read(file);
+        const events = page.events.map((event) =>
+          gap === "none" && event.turn_id === turnId && event.kind === "agent-message"
+            ? {
+                ...event,
+                id: "native-reply",
+                block_identity: { scope, message: "b".repeat(22), index: 0, kind: "text" as const },
+              }
+            : event,
+        );
+        return { ...page, events: standaloneEnd ? [...events, standaloneEnd] : events };
+      };
+      let visible = nativePage().events;
+      let snapshot: Extract<SessionStreamEvent, { type: "snapshot" }>["payload"] | undefined;
+      const displayed = () => {
+        visible = mergeNativeCoverage(visible, {
+          items: client.getSnapshot().items,
+          authoritativeTurnIds: snapshot?.authoritativeTurnIds ?? [],
+          removedTurnIds: snapshot?.removedTurnIds ?? [],
+          removedItemIds: snapshot?.removedItemIds ?? [],
+          preserveItemsOutsideCoverage: snapshot?.preserveItemsOutsideCoverage,
+          snapshotBlockSourceScope: scope,
+        });
+        return groupConversationEvents(visible).flatMap((group) =>
+          group.turnId === turnId && group.outcome ? [[group.outcome, group.durationMs]] : [],
+        );
+      };
+      const hub = new SessionStreamHub(
+        "boot",
+        async () => ({
+          live: { ...live },
+          ...snapshotHistoryFromNativePage({ ...nativePage() }),
+          blockSourceScope: scope,
+        }),
+        (value) => {
+          const event = value as SessionStreamEvent;
+          client.dispatch(event);
+          if (event.type === "snapshot") snapshot = event.payload;
+        },
+      );
+      try {
+        const { events } = await hub.subscribe(sessionId);
+        for (const event of events) client.dispatch(event as SessionStreamEvent);
+        const liveReply = visible.find(
+          (event) => event.turn_id === turnId && event.kind === "agent-message",
+        );
+        const liveEnd = standalone
+          ? marker
+          : gap === "none" && liveReply
+            ? { ...liveReply, turn_meta: meta }
+            : {
+                id: "live-reply-not-the-rollout-offset",
+                kind: "agent-message",
+                turn_id: turnId,
+                content: "Progress",
+                turn_meta: meta,
+              };
+        hub.publish(sessionId, "item-upsert", liveEnd, { ...live });
+        expect(displayed()).toEqual([["completed", 2312]]);
+
+        live.revision++;
+        await vi.advanceTimersByTimeAsync(250);
+        if (gap === "another turn") {
+          expect(snapshot?.items?.map((entry) => entry.turn_id)).toEqual([
+            turnId,
+            "another-turn",
+            turnId,
+          ]);
+          expect(snapshot?.items?.some((entry) => entry.id === marker.id)).toBe(false);
+          return;
+        }
+        expect(snapshot?.preserveItemsOutsideCoverage).toBe(padding >= 98);
+        expect(displayed()).toEqual([["completed", 2312]]);
+
+        if (standalone) {
+          standaloneEnd = codexTurnEndEvent(
+            turnId,
+            { outcome: "completed", duration_ms: 9531 },
+            null,
+          );
+        } else {
+          const terminal = row("event_msg", { type: end, turn_id: turnId, duration_ms: 9531 });
+          appendFileSync(
+            file,
+            `${JSON.stringify(terminal)}
+`,
+          );
+        }
+        live.revision++;
+        await vi.advanceTimersByTimeAsync(250);
+        if (standalone) expect(snapshot?.removedItemIds).not.toContain(marker.id);
+        else expect(snapshot?.removedItemIds).toContain(marker.id);
+        expect(displayed()).toEqual([[end === "turn_aborted" ? "aborted" : "completed", 9531]]);
+      } finally {
+        hub.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 });

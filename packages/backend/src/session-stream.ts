@@ -108,6 +108,7 @@ interface Source {
   removedItemIds: Set<string>;
   removedTurnIds: Set<string>;
   nativeRemovalScope?: string;
+  inheritedCodexTurns?: Set<string>;
   blocks: SessionBlockProjection;
   completeHistory?: CompleteHistoryCoverage;
   historyCacheEpoch?: string;
@@ -1225,7 +1226,7 @@ export class SessionStreamHub {
         return { ...item, ...live };
       return item;
     });
-    items = reconcileCodexCompletion(source.snapshot, { ...next, items });
+    items = reconcileCodexCompletion(source.snapshot, { ...next, items }, source);
     const ids = new Set(items.map((item) => item.id));
     let nativeToolIds: Set<unknown> | undefined;
     const activeTurn =
@@ -1255,6 +1256,7 @@ export class SessionStreamHub {
         item.ephemeral === true &&
         typeof item.id === "string" &&
         !ids.has(item.id) &&
+        !source.removedItemIds.has(item.id) &&
         !covered.has(String(item.turn_id)) &&
         (!next.completeItems ||
           (activeTurn !== null && item.turn_id === activeTurn) ||

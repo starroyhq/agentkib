@@ -471,16 +471,119 @@ describe("session stream snapshot reads", () => {
       };
       read.mockResolvedValue(current);
       await vi.advanceTimersByTimeAsync(250);
-      expect(notify.mock.lastCall?.[0]).toMatchObject({
+      const last = notify.mock.lastCall?.[0];
+      expect(last).toMatchObject({
         type: "snapshot",
         payload: {
           items: current.items,
-          removedItemIds: change === "removed turn" ? [input.id, marker.id] : [marker.id],
           removedTurnIds: change === "removed turn" ? [turnId] : [],
         },
       });
+      const removed = new Set(last?.payload.removedItemIds);
+      expect(removed).toEqual(
+        new Set(change === "removed turn" ? [input.id, marker.id] : [marker.id]),
+      );
     },
   );
+
+  it.each(["matching text", "missing time", "changed tool detail"] as const)(
+    "requires substantive persisted evidence for an unscoped turn (%s)",
+    async (evidence) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const live = { sessionId, executionMode: "codex-follower", status: "idle", revision: 1 };
+      const tool = evidence === "changed tool detail";
+      const anchor = {
+        id: "rollout-anchor",
+        turn_id: turnId,
+        kind: tool ? "tool-summary" : "user-message",
+        timestamp: evidence === "missing time" ? null : "2026-12-24T01:01:00Z",
+        content: tool ? null : "User prompt",
+        ...(tool && { tool: { title: "Previous command", content: "Previous output" } }),
+      };
+      const newAnchor = tool
+        ? { ...anchor, tool: { title: "Different command", content: "Different output" } }
+        : anchor;
+      const read = vi.fn().mockResolvedValue({ live, items: [anchor], completeItems: false });
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      const markerId = `codex-turn-end:${turnId}`;
+      hub.publish(
+        sessionId,
+        "item-upsert",
+        {
+          id: markerId,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: null,
+          turn_meta: { outcome: "completed" },
+        },
+        live,
+      );
+      const fileReply = {
+        id: "rollout-reply",
+        kind: "agent-message",
+        turn_id: turnId,
+        content: "Response",
+      };
+      read.mockResolvedValue({
+        live: { ...live, revision: 2 },
+        items: [newAnchor, fileReply],
+        completeItems: false,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      const payload = notify.mock.lastCall?.[0].payload;
+      const retained = evidence === "matching text";
+      expect(payload?.items?.some((item) => item.id === markerId)).toBe(retained);
+      expect(payload?.removedItemIds?.includes(markerId)).toBe(!retained);
+    },
+  );
+
+  it("retires an inherited completion after an intervening partial page omits its turn", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, executionMode: "codex-managed", status: "idle" };
+    const blockSourceScope = "a".repeat(22);
+    const reply = { id: "reply", kind: "agent-message", turn_id: "turn", content: "Progress" };
+    const markerId = "codex-turn-end:turn";
+    const read = vi.fn().mockResolvedValue({
+      live,
+      items: [reply],
+      completeItems: false,
+      blockSourceScope,
+    });
+    const { hub, notify } = createHub(read);
+    await hub.subscribe(sessionId);
+    hub.publish(sessionId, "item-upsert", { ...reply, turn_meta: { outcome: "completed" } }, live);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload.items).toContainEqual(
+      expect.objectContaining({ id: markerId }),
+    );
+
+    read.mockResolvedValue({
+      live,
+      items: [{ ...reply, id: "other-reply", turn_id: "other-turn" }],
+      completeItems: false,
+      blockSourceScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload.removedItemIds).not.toContain(markerId);
+
+    read.mockResolvedValue({
+      live,
+      items: [{ ...reply, turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+      completeItems: false,
+      blockSourceScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      items: [{ id: reply.id, turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: [],
+      removedItemIds: [markerId],
+    });
+  });
 
   it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
     vi.useFakeTimers();

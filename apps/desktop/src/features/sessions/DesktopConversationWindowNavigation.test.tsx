@@ -121,6 +121,7 @@ function createHost({
   let nextSubscription = 0;
   let pendingSubscriptions = 0;
   let blockedAccess: Promise<Access> | undefined;
+  let blockedLive: Promise<Live> | undefined;
   const envelope = (seq: number, sessionId = session.id) => ({
     protocolVersion: 2 as const,
     sessionId,
@@ -150,10 +151,12 @@ function createHost({
           };
         case "live": {
           const sessionId = new URLSearchParams(path.split("?")[1]).get("sessionId") ?? session.id;
-          return { status: 200, body: { ...state, sessionId } };
+          return { status: 200, body: { ...(blockedLive ? await blockedLive : state), sessionId } };
         }
         case "read-state":
           return { status: 200, body: { readState } };
+        case "stop":
+          return { status: 200, body: { accepted: true } };
         default:
           return { status: 404, body: { code: "not-found" } };
       }
@@ -218,6 +221,13 @@ function createHost({
         release = resolve;
       });
       return (result = access) => release(result);
+    },
+    holdLive() {
+      let release!: (result: Live) => void;
+      blockedLive = new Promise((resolve) => {
+        release = resolve;
+      });
+      return (result = state) => release(result);
     },
     emit: (event: SessionStreamEvent<Live>) => {
       for (const listener of listeners) listener(event);
@@ -397,88 +407,111 @@ it("uses the restored Claude catalog title for both the sidebar and the open con
   ).toBeVisible();
 });
 
-it("restores a running conversation and its editable draft while verifying access", async () => {
-  const { host, router } = await openDesktopConversation({ state: running });
-  const labels = conversationWords("en-US");
-  act(() =>
-    host.emit({
-      ...host.envelope(1),
-      type: "item-upsert",
-      payload: { ...transcriptEvent("live-item", "Live reply"), turn_id: "turn" },
-    }),
-  );
-  expect(await screen.findByText("Live reply")).toBeVisible();
-  expect(screen.getByRole("button", { name: labels.stop })).toBeEnabled();
-  fireEvent.change(screen.getByRole("textbox", { name: labels.message }), {
-    target: { value: "Draft from before Home" },
-  });
-  const subscription = host.envelope(0).subscriptionId;
-  host.request.mockClear();
-  host.subscribe.mockClear();
-  host.unsubscribe.mockClear();
+it.each([true, false])(
+  "restores the running conversation and rechecks stop after access (allowed: %s)",
+  async (allowed) => {
+    const { host, router } = await openDesktopConversation({ state: running });
+    const labels = conversationWords("en-US");
+    act(() =>
+      host.emit({
+        ...host.envelope(1),
+        type: "item-upsert",
+        payload: { ...transcriptEvent("live-item", "Live reply"), turn_id: "turn" },
+      }),
+    );
+    expect(await screen.findByText("Live reply")).toBeVisible();
+    expect(screen.getByRole("button", { name: labels.stop })).toBeEnabled();
+    fireEvent.change(screen.getByRole("textbox", { name: labels.message }), {
+      target: { value: "Draft from before Home" },
+    });
+    const subscription = host.envelope(0).subscriptionId;
+    host.request.mockClear();
+    host.subscribe.mockClear();
+    host.unsubscribe.mockClear();
 
-  vi.useFakeTimers();
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
-  });
-  expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
-  await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000 - 1));
-  expect(host.unsubscribe).not.toHaveBeenCalledWith(subscription);
-  act(() =>
-    host.emit({
-      ...host.envelope(2),
-      type: "text-delta",
-      payload: {
-        itemId: "live-item",
-        turnId: "turn",
-        offset: "Live reply".length,
-        text: " updated while on Home",
-      },
-    }),
-  );
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    });
+    expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000 - 1));
+    expect(host.unsubscribe).not.toHaveBeenCalledWith(subscription);
+    act(() =>
+      host.emit({
+        ...host.envelope(2),
+        type: "text-delta",
+        payload: {
+          itemId: "live-item",
+          turnId: "turn",
+          offset: "Live reply".length,
+          text: " updated while on Home",
+        },
+      }),
+    );
 
-  const requestsBeforeReturn = host.request.mock.calls.length;
-  const releaseAccess = host.holdAccess();
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
-  });
-  expect(host.request.mock.calls.slice(requestsBeforeReturn)).toContainEqual(["access", undefined]);
-  expect(screen.getByText("Existing window history")).toBeVisible();
-  expect(screen.getByText(/^Live reply/)).toBeVisible();
-  expect(screen.queryByText(tr("conversation.loading"))).not.toBeInTheDocument();
-  expect(screen.queryByText(tr("sessions.loading"))).not.toBeInTheDocument();
-  expect(directorySpinner()).toBeVisible();
-  expect(runningHint()).toBeVisible();
-  const editor = screen.getByRole("textbox", { name: labels.message });
-  expect(editor).toHaveValue("Draft from before Home");
-  expect(editor).toBeEnabled();
-  const stop = screen.getByRole("button", { name: labels.stop });
-  expect(stop).toBeDisabled();
-  fireEvent.click(stop);
-  fireEvent.change(editor, { target: { value: "Edited during access verification" } });
-  fireEvent.keyDown(editor, { key: "Enter" });
-  fireEvent.submit(editor.closest("form")!);
-  expect(editor).toHaveValue("Edited during access verification");
+    const requestsBeforeReturn = host.request.mock.calls.length;
+    const releaseAccess = host.holdAccess();
+    const releaseLive = host.holdLive();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
+    });
+    expect(host.request.mock.calls.slice(requestsBeforeReturn)).toContainEqual([
+      "access",
+      undefined,
+    ]);
+    expect(screen.getByText("Existing window history")).toBeVisible();
+    expect(screen.getByText(/^Live reply/)).toBeVisible();
+    expect(screen.queryByText(tr("conversation.loading"))).not.toBeInTheDocument();
+    expect(screen.queryByText(tr("sessions.loading"))).not.toBeInTheDocument();
+    expect(directorySpinner()).toBeVisible();
+    expect(runningHint()).toBeVisible();
+    const editor = screen.getByRole("textbox", { name: labels.message });
+    expect(editor).toHaveValue("Draft from before Home");
+    expect(editor).toBeEnabled();
+    const stop = screen.getByRole("button", { name: labels.stop });
+    expect(stop).toBeDisabled();
+    fireEvent.click(stop);
+    fireEvent.change(editor, { target: { value: "Edited during access verification" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    fireEvent.submit(editor.closest("form")!);
+    expect(editor).toHaveValue("Edited during access verification");
 
-  await act(async () => releaseAccess());
-  expect(screen.getByText("Live reply updated while on Home")).toBeVisible();
-  expect(screen.getByText("Existing window history")).toBeVisible();
-  expect(directorySpinner()).toBeVisible();
-  expect(runningHint()).toBeVisible();
-  expect(screen.getByRole("textbox", { name: labels.message })).toHaveValue(
-    "Edited during access verification",
-  );
-  expect(screen.getByRole("button", { name: labels.stop })).toBeEnabled();
-  expect(router.state.location.search).toMatchObject({ sessionId: session.id });
-  const requestsBeforeProbe = host.request.mock.calls.length;
-  await act(async () => vi.advanceTimersByTimeAsync(100));
-  const operations = host.request.mock.calls.map(([path]) => path.split("?")[0]);
-  expect(operations.slice(requestsBeforeProbe)).toContain("read-state");
-  expect(operations).not.toContain("events");
-  expect(operations).not.toContain("live");
-  expect(host.request.mock.calls.filter(([, body]) => body !== undefined)).toHaveLength(0);
-  expect(host.subscribe.mock.calls.map(([id]) => id)).not.toContain(session.id);
-});
+    expect(host.request.mock.calls.map(([path]) => path.split("?")[0])).not.toContain("live");
+    await act(async () => releaseAccess());
+    expect(screen.getByRole("button", { name: labels.stop })).toBeDisabled();
+    expect(
+      host.request.mock.calls.map(([path]) => path.split("?")[0]).filter((op) => op === "live"),
+    ).toEqual(["live"]);
+    await act(async () => releaseLive({ ...running, stopEnabled: allowed, revision: 2 }));
+    expect(screen.getByText("Live reply updated while on Home")).toBeVisible();
+    expect(screen.getByText("Existing window history")).toBeVisible();
+    expect(directorySpinner()).toBeVisible();
+    expect(runningHint()).toBeVisible();
+    expect(screen.getByRole("textbox", { name: labels.message })).toHaveValue(
+      "Edited during access verification",
+    );
+    if (allowed) expect(screen.getByRole("button", { name: labels.stop })).toBeEnabled();
+    else expect(screen.queryByRole("button", { name: labels.stop })).not.toBeInTheDocument();
+    expect(router.state.location.search).toMatchObject({ sessionId: session.id });
+    const requestsBeforeProbe = host.request.mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    const operations = host.request.mock.calls.map(([path]) => path.split("?")[0]);
+    expect(operations.slice(requestsBeforeProbe)).toContain("read-state");
+    expect(operations).not.toContain("events");
+    expect(operations.filter((operation) => operation === "live")).toEqual(["live"]);
+    expect(host.request.mock.calls.filter(([, body]) => body !== undefined)).toHaveLength(0);
+    expect(host.subscribe.mock.calls.map(([id]) => id)).not.toContain(session.id);
+    if (allowed) {
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: labels.stop })));
+      expect(host.request.mock.calls.filter(([path]) => path === "stop")).toEqual([
+        [
+          "stop",
+          expect.objectContaining({ sessionId: session.id, turnId: "turn", expectedRevision: 2 }),
+        ],
+      ]);
+    }
+  },
+);
 
 it("keeps a long draft after leaving the conversation for Home and returning", async () => {
   await openDesktopConversation();

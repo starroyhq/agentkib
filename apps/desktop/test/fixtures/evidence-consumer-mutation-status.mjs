@@ -3,10 +3,10 @@
 // of consumers whose source and witness did not change.
 export const currentMutationWitnesses = {
   "private.admit": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "admit-root",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "current-mut-dzahezbq/private.admit.json",
+    log: "current-mut-cpb9hju6/private.admit.json",
     message:
       "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, …(1) }",
   },
@@ -76,10 +76,10 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "{ accepted: false, …(7) }" instead of rejecting',
   },
   "queue.dispatch": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "actual-dispatch-mark",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.dispatch.json",
+    log: "current-mut-cpb9hju6/queue.dispatch.json",
     message: "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality",
   },
   "queue.settle": {
@@ -288,10 +288,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected false to be true // Object.is equality",
   },
   "queue.admit": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue.admit",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "current-mut-dzahezbq/queue.admit.json",
+    log: "current-mut-nx6x8_fu/queue.admit.json",
     message:
       "AssertionError: expected { accepted: true, …(6) } to match object { accepted: false, …(1) }",
   },
@@ -310,31 +310,31 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected { …(9) } to deeply equal { …(9) }",
   },
   "queue.edit": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue.edit",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.edit.json",
+    log: "current-mut-nx6x8_fu/queue.edit.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.reorder": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue.reorder",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.reorder.json",
+    log: "current-mut-nx6x8_fu/queue.reorder.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.withdraw": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue.withdraw",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.withdraw.json",
+    log: "current-mut-nx6x8_fu/queue.withdraw.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.resume": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue.resume",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.resume.json",
+    log: "current-mut-nx6x8_fu/queue.resume.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.release-permit": {
@@ -367,10 +367,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.prepare": {
-    measuredHead: "a952cec233ac9be94d890ced92046289f7b639ae",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "migration.prepare",
     source: "packages/backend/src/agents/claude/claude-host-state.ts",
-    log: "current-mut-orgq9udo/migration.prepare.json",
+    log: "current-mut-nx6x8_fu/migration.prepare.json",
     message: "AssertionError: expected [] to deeply equal [ [ 'Second', false ] ]",
   },
   "migration.settle": {
@@ -402,10 +402,10 @@ export const currentMutationWitnesses = {
     message: "Error: control-outcome-unconfirmed",
   },
   "queue.prepare": {
-    measuredHead: "7210f2d47f437632b82583de6171cf5c29e631dc",
+    measuredHead: "f3ea172cdc20cabccdec982907f9cb9fe3f51794",
     probe: "queue-prepare-ticket-binding",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "current-mut-dzahezbq/queue.prepare.json",
+    log: "ak1190-ticket-evidence-kfq4g8fh/binding-mutated.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
 };

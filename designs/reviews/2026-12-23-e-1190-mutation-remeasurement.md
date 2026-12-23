@@ -46,3 +46,11 @@
 - 29 条可适用变异的运行结果均为 `exit=1`，即目标断言在变异后失败。`queue.prepare` 在构造阶段报告 `anchor occurrences=0`，与结构移除一致。
 - 当前常跑证据审计：`node apps/desktop/scripts/audit-evidence-consumers.mjs`，通过 `66 consumer boundaries, 132 anchor references, 119 distinct anchors, 288 queue transitions, 24 frozen report transitions, 125 private transition cases`。
 - 变异状态已写入 `apps/desktop/test/fixtures/evidence-consumer-mutation-status.mjs`，审计输出保留原始见证、当前状态和不可适用原因，未伪造旧 `measuredHead`。
+
+## 片 4 复验交付
+
+以 `f3ea172cdc20cabccdec982907f9cb9fe3f51794` 为本轮产品测量头。上段是原轮记录。当前 `queue.prepare` 的见证来自真实队列准备和派送，用正向同号实派与错对象、错请求号、错设备、错修订、错运行代、重复消费及当前所有者变化作对照。分别移除实际派发入口的对象比对和有效期比对，两个目标用例各从一项通过翻为一项失败。报告许可测试仍单独覆盖报告域。
+
+- 写口反查从产品源码取数。登记表包含 217 个实际位置，其中 135 个绑定许可，82 个为事务内草稿或独立只读投影。落盘由持久化提交器按对象和版本消费许可。旧动作字符串通行口标记为已删除。反查缺新写口、登记残留、同一写口重复、许可锚消失都会失败。扫描范围是登记的字段、提交器及 SQL 形状，独立验收仍需核对现有调用的事实来源。
+- `f3ea172cd` 修复桌面分片的 DSH 原生代次与宿主存储代次混用，并为 Claude 的旧夹具补齐真实运行代次和回执事务。DSH 双向见证使用同一请求号先以错误的宿主代次申请，再以真实的 DSH 代次提交。第一次零队列变动、零原生写入，第二次成功。
+- 本产品头后续只更新见证元数据。本轮重放因产品文件改动而失效的九项见证，命中实际断言。配方、产品测量头和原始断言分别登记在 `evidence-consumer-mutation-status.mjs`。两个准备票变异的原始记录为 `ak1190-ticket-evidence-kfq4g8fh/{binding,expiry}-{baseline,mutated}.json`。

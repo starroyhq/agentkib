@@ -267,6 +267,7 @@ it.each(["remove", "replace text", "change attempt", "settle origin"] as const)(
           sessionId,
           requestId,
           deviceId: "device-a",
+          runtimeBootId: queue.bootId,
           expectedRevision: 7,
           experimentalEnabled: true,
           queuedSubmissionId: item!.id,

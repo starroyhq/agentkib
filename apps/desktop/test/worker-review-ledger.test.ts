@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import type { WorkerReview } from "../../../packages/backend/src/worker-review/model";
 import { registeredClaudeReviewTask } from "../../../packages/backend/src/agents/claude/claude-review-delegation";
@@ -25,6 +26,23 @@ function memoryLedger() {
   onTestFinished(() => database.close());
   registerLeads(database);
   return { database, ledger: new WorkerReviewLedger(database) };
+}
+
+function reviewLedgerWithLeadFixtures() {
+  const directory = mkdtempSync(join(tmpdir(), "ak-worker-review-leads-"));
+  const database = openManagedLedger(directory, true)!;
+  // This independent connection supplies synthetic lead rows while the review
+  // connection keeps the production write guard and foreign keys enabled.
+  const leadFixture = new DatabaseSync(managedLedgerPath(directory), {
+    enableForeignKeyConstraints: true,
+  });
+  registerLeads(leadFixture);
+  onTestFinished(() => {
+    database.close();
+    leadFixture.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { database, leadFixture, ledger: new WorkerReviewLedger(database) };
 }
 
 function review(serial: number, leadId = "lead-a", at = serial): WorkerReview {
@@ -62,7 +80,7 @@ function finish(previous: WorkerReview, at = previous.updatedAt): WorkerReview {
 }
 
 it("requires the pinned Claude review claim, both current participants and the original device", () => {
-  const { database, ledger } = memoryLedger();
+  const { database, leadFixture, ledger } = reviewLedgerWithLeadFixtures();
   database.exec(WORKER_TURN_SOURCES_TABLES);
   const pending = review(1, "lead-a", Date.now());
   const receiver = pending.participants.reviewer.sessionId;
@@ -72,7 +90,7 @@ it("requires the pinned Claude review claim, both current participants and the o
     ...rest,
     id: laneId,
   }));
-  const lead = database.prepare(
+  const lead = leadFixture.prepare(
     "UPDATE orchestration_leads SET record=? WHERE session_id='lead-a'",
   );
   const saveLead = (patch: Record<string, unknown> = {}) =>
@@ -224,7 +242,7 @@ it.each(["dispatching", "unknown", "queued", "running"] as const)(
 );
 
 it("keeps terminal reports in the outbox until their revision is acknowledged or the lead is deleted", () => {
-  const { database, ledger } = memoryLedger();
+  const { leadFixture, ledger } = reviewLedgerWithLeadFixtures();
   const withoutReport = review(0);
   const pending = review(1);
   const otherLead = review(0, "lead-b");
@@ -248,7 +266,7 @@ it("keeps terminal reports in the outbox until their revision is acknowledged or
     }),
   ).toBe(true);
   expect(ledger.unreported()).toEqual([otherReport]);
-  database.prepare("DELETE FROM orchestration_leads WHERE session_id = ?").run("lead-a");
+  leadFixture.prepare("DELETE FROM orchestration_leads WHERE session_id = ?").run("lead-a");
   expect(ledger.get("lead-a", pending.exchange)).toBeUndefined();
   expect(ledger.get("lead-a", withoutReport.exchange)).toBeUndefined();
   expect(ledger.unreported()).toEqual([otherReport]);

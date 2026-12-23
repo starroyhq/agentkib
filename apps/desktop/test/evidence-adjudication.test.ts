@@ -19,7 +19,7 @@ describe("evidence adjudication", () => {
     expect(
       transitionAuthority({ kind: "facts", facts, action: "admit", proposal: "ordinary" }),
     ).toEqual({
-      effect: "allow",
+      effect: "allow-admit",
       verdict: "allow",
     });
     expect(
@@ -58,7 +58,7 @@ describe("evidence adjudication", () => {
     ["dispatched", "none", false, "activation-hold"],
     ["claimed", "settled", true, "settle-delivery"],
     ["claimed", "successor", true, "reserve-successor"],
-    ["claimed", "none", false, "allow"],
+    ["claimed", "none", false, "activation-hold"],
   ] as const)(
     "uses the same activation decision for online and restart observations (%s/%s)",
     (status, durable, requireConfirmation, effect) => {

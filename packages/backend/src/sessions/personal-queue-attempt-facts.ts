@@ -442,7 +442,7 @@ export function personalQueueAttemptFacts(
     const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
     if (
       transitionAuthority({ kind: "facts", facts: { ...permits, H, W }, action: "admit" })
-        .effect !== "allow" ||
+        .effect !== "allow-admit" ||
       (verifiesAcpLineage(scope) && submission && !localQueueAdmission(row, scope)) ||
       (current &&
         (contradictsActiveQueueProof(db, current, scope) ||
@@ -501,7 +501,7 @@ export function personalQueueAttemptFacts(
   const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
   if (
     transitionAuthority({ kind: "facts", facts: { ...permits, H, W }, action: "admit" }).effect !==
-    "allow"
+    "allow-admit"
   )
     return "unverified";
 
@@ -537,7 +537,7 @@ export function serialPersonalQueueIsVerified(
   });
   if (
     transitionAuthority({ kind: "facts", facts: { ...permits, H }, action: "admit" }).effect !==
-    "allow"
+    "allow-admit"
   )
     return false;
   if (!serialQueueLineageVerified(db, item, scope, history.submissionsFor(item.id))) return false;

@@ -254,7 +254,7 @@ export function assertSerialQueueWrite(
       : "P";
   if (
     transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==
-    "allow"
+    "allow-claim"
   )
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
@@ -369,7 +369,7 @@ function unusedSerialAttempt(
   const R = readScheduledClaim(database, item.requestId) ? "X" : "P";
   return (
     transitionAuthority({ kind: "facts", facts: { ...permits, H, G, R }, action: "claim" })
-      .effect === "allow"
+      .effect === "allow-claim"
   );
 }
 

@@ -98,6 +98,7 @@ function setup(
     liveValue.current = live;
     const selection = useRef(initialSessionId),
       generation = useRef(0),
+      workspaceEpoch = useRef(0),
       liveDelivery = useRef(0);
     const accessRef = useRef<Access | undefined>(access),
       readinessEpoch = useRef(0),
@@ -137,6 +138,7 @@ function setup(
       nativeCoverage,
       history,
       streamEpoch: 0,
+      workspaceEpoch,
       liveDelivery,
       access,
       selected,

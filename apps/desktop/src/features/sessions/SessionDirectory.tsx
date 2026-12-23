@@ -65,6 +65,7 @@ import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-ac
 import { SidebarWorkerDrawer } from "./SidebarWorkerDrawer";
 import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useWorkerDrawerDrop } from "./useWorkerDrawerDrop";
+import { workerRemovalAliases } from "./worker-removal";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import {
   collectDrawerManagedWorkerIds,
@@ -172,6 +173,7 @@ export function SessionDirectory({
         : undefined,
     [hub.selected, selectedId, sessionsWithLive],
   );
+  const removalAliases = useMemo(() => workerRemovalAliases(sessionsWithLive), [sessionsWithLive]);
   const drawerModel = useMemo(
     () =>
       resolveWorkerDrawerModel({
@@ -289,6 +291,7 @@ export function SessionDirectory({
     : undefined;
   const workerDrop = useWorkerDrawerDrop({
     model: drawerModel,
+    removalAliases,
     sessions: sessionsWithLive,
     workspaces: hub.workspaces,
     access: hostAccess,
@@ -952,6 +955,7 @@ export function SessionDirectory({
       </div>
       <SidebarWorkerDrawer
         model={drawerModel}
+        removalAliases={removalAliases}
         ready={directoryReady}
         sidebarActions={sidebarActions}
         access={hostAccess}

@@ -44,6 +44,11 @@ import { codexActivityEvidence } from "./activity-evidence";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
+  checkedCodexControlDirectory,
+  CodexLocationRefusal,
+  codexLocationReason,
+} from "./codex-control-location";
+import {
   CodexColdQueueReads,
   confirmManagedCodexQueueMutation,
   listManagedCodexNativeQueue,
@@ -6884,7 +6889,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       this.#assertManagedHome(record);
       this.#managedCwd(record);
     } catch (error) {
-      reason = error instanceof Error ? error.message : "codex-session-directory-unverified";
+      reason = codexLocationReason(error);
     }
     if (!reason && record.native_id) reason = this.#codexWriterOwnership(record, worker === "send");
     const retiringRunner = this.#managedRunners.get(record.id);
@@ -8083,66 +8088,42 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     try {
       home = canonicalize(this.host.sessions.codexHome());
     } catch {
-      throw new Error("codex-home-unavailable");
+      throw new CodexLocationRefusal("codex-home-unavailable");
     }
     let recordedHome: string;
     try {
       recordedHome = canonicalize(record.home);
     } catch {
-      throw new Error("codex-home-changed");
+      throw new CodexLocationRefusal("codex-home-changed");
     }
-    if (pathIdentity(home) !== pathIdentity(recordedHome)) throw new Error("codex-home-changed");
+    if (pathIdentity(home) !== pathIdentity(recordedHome))
+      throw new CodexLocationRefusal("codex-home-changed");
     return home;
   }
 
   #managedCwd(record: ManagedRecord): string {
     const workspace = canonicalize(this.host.store.workspacePath(record.workspace_id));
     if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
-      throw new Error("session-workspace-mismatch");
+      throw new CodexLocationRefusal("session-workspace-mismatch");
     let value = record.cwd;
     if (value === undefined && record.native_id) {
       // Older ledgers stored only the registration root. Re-prove the native
       // directory instead of treating that broad root as execution authority.
       const identity = this.host.sessions.verifiedCodexControlDirectory(record.native_id);
       if (!identity || identity.id !== record.native_id.toLowerCase())
-        throw new Error("codex-session-directory-unverified");
+        throw new CodexLocationRefusal("codex-session-directory-unverified");
       value = identity.cwd;
     } else if (value === undefined && !record.adopted) {
       value = record.workspace;
     }
     const cwd = this.#checkedCodexDirectory(value);
-    if (!within(cwd, workspace)) throw new Error("codex-context-outside-workspace");
+    if (!within(cwd, workspace)) throw new CodexLocationRefusal("codex-context-outside-workspace");
     record.cwd = cwd;
     return cwd;
   }
 
   #checkedCodexDirectory(value: string | undefined): string {
-    if (!value || !path.isAbsolute(value)) throw new Error("codex-session-directory-unverified");
-    let cwd: string;
-    try {
-      cwd = canonicalize(value);
-      if (!statSync(cwd).isDirectory()) throw new Error("codex-session-directory-not-directory");
-    } catch (error) {
-      if (error instanceof Error && error.message === "codex-session-directory-not-directory")
-        throw error;
-      const code = (error as NodeJS.ErrnoException).code;
-      throw new Error(
-        code === "ENOENT" || code === "ENOTDIR"
-          ? "codex-session-directory-missing"
-          : "codex-session-directory-unavailable",
-      );
-    }
-    const userHomes = [
-      homedir(),
-      this.host.environment.HOME,
-      this.host.environment.USERPROFILE,
-    ].filter((home): home is string => typeof home === "string" && path.isAbsolute(home));
-    if (
-      pathIdentity(cwd) === pathIdentity(path.parse(cwd).root) ||
-      userHomes.some((home) => pathIdentity(cwd) === pathIdentity(home))
-    )
-      throw new Error("codex-session-directory-unsafe");
-    return cwd;
+    return checkedCodexControlDirectory(value, this.host.environment);
   }
 
   managedSubagents(

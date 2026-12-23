@@ -340,11 +340,10 @@ it.each([
         runtimeBootId: queue.bootId,
         expectedRevision: 4,
       };
-      const permit = new SerialQueueReservations().authorizePreparation(
+      const permit = new SerialQueueReservations(queue.bootId).authorizePreparation(
         database,
         request,
         scope,
-        queue.bootId,
         item,
         state,
       );

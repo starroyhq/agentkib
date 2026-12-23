@@ -3,9 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
 import { truncateUtf8 } from "../session-event-values";
 import { userTodoChoiceLabel } from "./user-todo-actions";
+import { commitLeadReportEffect } from "./lead-report-commit";
 import { recentUserTodoDecisions, type StoredUserTodo } from "./user-todo-store";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
+import { transitionAuthority } from "../sessions/transition-authority";
 
 type BriefingRecord = { text: string; at?: number };
 export type BriefingEvidence = {
@@ -165,6 +166,10 @@ export function prependLeadTransferBriefing(
   });
   const decision = transitionAuthority({ kind: "report", ...facts });
   if (decision.effect !== "allow-briefing") throw new Error("control-outcome-unconfirmed");
-  consumeTransitionPermit(decision.permit, "briefing", facts.objectId, writes);
-  (lead.reportDeliveries ??= []).unshift(briefing);
+  commitLeadReportEffect(
+    lead,
+    "briefing",
+    { permit: decision.permit, objectId: facts.objectId, writes },
+    () => (lead.reportDeliveries ??= []).unshift(briefing),
+  );
 }

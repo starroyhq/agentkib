@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { type SQLInputValue } from "node:sqlite";
 import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { AttachmentStore } from "../electron/main/web/attachments";
@@ -126,6 +127,16 @@ type PermissionOption = { optionId: string; name: string; kind: string };
 type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
 const workspaceId = "work";
 const deviceId = "desktop-local";
+
+/** Fault injection writes to the isolated fixture without the current-writer guards. */
+function seedQueueLedger(data: string, sql: string, ...args: SQLInputValue[]) {
+  const database = new DatabaseSync(path.join(data, "codex-managed", "executions.sqlite"));
+  try {
+    return database.prepare(sql).run(...args);
+  } finally {
+    database.close();
+  }
+}
 
 function fixture(
   invalidWorkspace = false,
@@ -2498,7 +2509,8 @@ it.each(["paused", "previous boot", "unverified restart"] as const)(
     const database = managedLedger.openManagedLedger(f.web.dataDir)!;
     try {
       if (state !== "paused") {
-        database.exec(
+        seedQueueLedger(
+          f.data,
           "UPDATE claude_host_states SET record=json_set(record,'$.bootId','old-boot')",
         );
       }
@@ -6300,7 +6312,9 @@ it.each([
       const { key, state } = queue();
       state.work[0].originRequestId = randomUUID();
       replaced = state.work[0];
-      db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+      seedQueueLedger(
+        f.data,
+        "UPDATE claude_host_states SET record=? WHERE session_id=?",
         JSON.stringify(state),
         key,
       );
@@ -6754,7 +6768,9 @@ it.each([
       } else if (fault === "replacement") {
         const { key, state } = queue();
         state.work[0].input = "Replacement";
-        db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+        seedQueueLedger(
+          f.data,
+          "UPDATE claude_host_states SET record=? WHERE session_id=?",
           JSON.stringify(state),
           key,
         );
@@ -7304,11 +7320,11 @@ it.each(
   }
   if (terminal === "wrong turn") {
     expect(
-      db
-        .prepare(
-          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.turnId','0') WHERE request_id=?",
-        )
-        .run(requestId).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.turnId','0') WHERE request_id=?",
+        requestId,
+      ).changes,
     ).toBe(1);
   }
   if (terminal === "withdraw with contradictory original")
@@ -7321,11 +7337,12 @@ it.each(
     ).toBe(1);
   if (terminal === "withdraw with wrong attempt")
     expect(
-      db
-        .prepare(
-          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.requestId',?) WHERE request_id=?",
-        )
-        .run(randomUUID(), requestId).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.requestId',?) WHERE request_id=?",
+        randomUUID(),
+        requestId,
+      ).changes,
     ).toBe(1);
   if (terminal === "withdraw with wrong reverse origin")
     expect(
@@ -8268,7 +8285,9 @@ it.each(["known", "removed", "alien", "no-command", "no-command-removed"] as con
       executionMode: "antigravity-acp-managed",
     };
     item.status = "succeeded";
-    db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+    seedQueueLedger(
+      f.data,
+      "UPDATE claude_host_states SET record=? WHERE session_id=?",
       JSON.stringify(state),
       workrow.session_id,
     );
@@ -10071,9 +10090,11 @@ it.each(
             : null;
   if (expression)
     expect(
-      db
-        .prepare("UPDATE managed_commands SET evidence=" + expression + " WHERE request_id=?")
-        .run(requestId).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET evidence=" + expression + " WHERE request_id=?",
+        requestId,
+      ).changes,
     ).toBe(1);
   expect(f.writes.length).toBe(sent);
   const observed = JSON.parse(String(receipt().evidence)).queuedSubmission;
@@ -10222,7 +10243,9 @@ it.each([
     } else if (fault === "replacement") {
       const { key, state } = queue();
       state.work[0].input = "Replacement";
-      db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+      seedQueueLedger(
+        f.data,
+        "UPDATE claude_host_states SET record=? WHERE session_id=?",
         JSON.stringify(state),
         key,
       );
@@ -10572,20 +10595,21 @@ it.each(
   });
   if (target === "missing marker") {
     expect(
-      db
-        .prepare(
-          "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queuedSubmission') WHERE request_id=?",
-        )
-        .run(requestId).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queuedSubmission') WHERE request_id=?",
+        requestId,
+      ).changes,
     ).toBe(1);
   } else if (target !== "same") {
     expect(actual).not.toBe(target);
     expect(
-      db
-        .prepare(
-          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.turnId',?) WHERE request_id=?",
-        )
-        .run(target, requestId).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.turnId',?) WHERE request_id=?",
+        target,
+        requestId,
+      ).changes,
     ).toBe(1);
   }
   const host = {
@@ -11056,12 +11080,19 @@ it.each(
       operation === "queue-add"
         ? claudeCommandFingerprintInput({ ...originalRequest, serialQueueTarget: queueKey })
         : stableJson(direct);
-    db.prepare(
+    seedQueueLedger(
+      f.data,
       "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),result=json_set(result,'$.queuedSubmission.requestId',?),fingerprint=? WHERE request_id=?",
-    ).run(initialAttempt, scheduledRequestFingerprint(encoded), origin);
-    db.prepare(
+      initialAttempt,
+      scheduledRequestFingerprint(encoded),
+      origin,
+    );
+    seedQueueLedger(
+      f.data,
       "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE session_id=?",
-    ).run(initialAttempt, queueKey);
+      initialAttempt,
+      queueKey,
+    );
     entry.requestId = initialAttempt;
   }
   const starting = read();
@@ -11208,11 +11239,12 @@ it.each(
     const candidate = randomUUID();
     const attempt = `${candidate.slice(0, 14)}${version}${candidate.slice(15)}`;
     expect(
-      db
-        .prepare(
-          "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE json_extract(record,'$.work[0].id')=?",
-        )
-        .run(attempt, entry.id).changes,
+      seedQueueLedger(
+        f.data,
+        "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE json_extract(record,'$.work[0].id')=?",
+        attempt,
+        entry.id,
+      ).changes,
     ).toBe(1);
   }
   if (source === "historical fork referenced by another item") {

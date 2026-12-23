@@ -85,7 +85,7 @@ export const consumerEdges = [
   edge(
     "private.prepare",
     "prepare",
-    "ClaudeHostStateStore.claim / freezeQueuedProof",
+    "ClaudeHostStateStore.reserveSerial / freezeQueuedProof",
     "冻结 I、D、V 和持久尾为单次票的原态",
     "失证不发票，不用当前稿补前版。",
     queue,
@@ -105,7 +105,7 @@ export const consumerEdges = [
   edge(
     "private.dispatch-handoff",
     "dispatch",
-    "assertSerialQueueWrite",
+    "SerialQueueReservations.authorizeHandoff / scheduledAcpWriteFacts",
     "已登记当次 D、实际编码与重导历史，校验现票",
     "历史证据变更时不交权，已有的外部状态不反推拒绝。",
     queue,
@@ -195,12 +195,12 @@ export const consumerEdges = [
   edge(
     "queue.prepare",
     "prepare",
-    "SerialSessionQueue.schedule / assertSerialPreflight",
+    "ClaudeHostStateStore.reserveSerial / beginQueueStoreCommit",
     "O、I、D、当前内容版、有效许可属主与暂停态",
     "不创建或替换许可，旧许可只按原绑定结清。",
     queue,
     "binds a queue.prepare ticket to its exact item, request, device, revision, and boot",
-    "rejects queue.prepare when the current queue item is no longer the ticket owner",
+    "rejects the wrong request at queue.prepare, then prepares and sends for the rightful request",
   ),
   edge(
     "queue.replay",
@@ -239,7 +239,7 @@ export const consumerEdges = [
   edge(
     "queue.dispatch",
     "dispatch",
-    "SerialSessionQueue.schedule(markDispatch) / assertSerialQueueWrite",
+    "SerialSessionQueue.schedule(markDispatch) / consumeQueueSchedulePermit",
     "O、I、D、现版 E、落盘认领和实际编码正文、设备、修订、范围、运行代、单用许可",
     "不交出新写权。已派出事实与仍有效的保管关系保留。",
     queue,

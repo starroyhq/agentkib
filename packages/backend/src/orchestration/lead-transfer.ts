@@ -1,4 +1,8 @@
-import { authorizeLeadReportCommit } from "./report-transition-authority";
+import {
+  mutateLeadReport,
+  openLeadReportDraft,
+  saveLeadWithReportCommit,
+} from "./lead-report-commit";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
@@ -315,14 +319,19 @@ export function commitLeadTransfer(
       database.exec("COMMIT");
       return replay as ProjectAgentLeadTransferResult;
     }
+    const sourceRow = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
     const source = readStoredLead(database, sessionId);
-    if (!source) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+    if (!source || typeof sourceRow?.record !== "string")
+      throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
     const previousRoleBindings = protectedRoleBindings(sessionId, source);
     if (source.createdAt !== expectedLeadCreatedAt || source.revision !== expectedRevision)
       throw new Error(REMOTE_ERROR_CODES.staleState);
     if (readStoredLead(database, targetSessionId))
       throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
     if (isWorker(targetSessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
+    openLeadReportDraft(database, source);
 
     const todos = activeUserTodosByLead(database, {
       leadSessionId: source.sessionId,
@@ -338,27 +347,19 @@ export function commitLeadTransfer(
     )
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     const next = transferredLead(source, request, context);
+    openLeadReportDraft(database, next, sessionId);
     const open = openReportBatch(next);
-    if (open) sealReportBatch(open);
+    if (open) mutateLeadReport(next, "seal", () => sealReportBatch(open));
     prepare?.(source, next, database, todos);
     const publishReadRoles = prepareRoleReadPublication(
       dataDir,
       previousRoleBindings,
       protectedRoleBindings(targetSessionId, next),
     );
-    authorizeLeadReportCommit(database, targetSessionId, null, next);
-    database
-      .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
-      .run(targetSessionId, JSON.stringify(next));
+    saveLeadWithReportCommit(database, targetSessionId, null, next, next);
     moveLeadChildren(database, source, next, todos);
     // The normal release path withdraws unstarted Worker tasks. Transfer keeps them intact.
-    authorizeLeadReportCommit(
-      database,
-      sessionId,
-      readStoredLead(database, sessionId) ?? null,
-      null,
-    );
-    database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+    saveLeadWithReportCommit(database, sessionId, sourceRow.record, null, source, "transfer");
     const result: ProjectAgentLeadTransferResult = {
       accepted: true,
       completed: true,

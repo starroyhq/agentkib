@@ -491,7 +491,7 @@ const groups = [
     "orchestration/lead-report-transfer.ts",
     "recheck",
     "permit",
-    permit('consumeTransitionPermit(authority.permit, "settle"'),
+    permit("commitLeadReportEffect("),
     [
       "this.registry.updateMatchingReport( lead, report,",
       "reports.splice(index, 1)",
@@ -505,7 +505,7 @@ const groups = [
     "orchestration/lead-report-wait.ts",
     "settleLeadReportDelivery",
     "permit",
-    permit('consumeTransitionPermit(decision.permit, "settle"'),
+    permit("commitLeadReportEffect("),
     ["registry.updateMatchingReport( owner, report,", "current.reportDeliveries!.splice(index, 1)"],
   ],
   [
@@ -519,17 +519,14 @@ const groups = [
     "orchestration/lead-report-wait.ts",
     "reportDeliveryBoundary",
     "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "settle"',
-      "orchestration/lead-report-wait.ts",
-    ),
+    permit("commitLeadReportEffect(", "orchestration/lead-report-wait.ts"),
     ["settleLeadReportDelivery(registry, lead, report, countTurn, commitTurn, verify)"],
   ],
   [
     "orchestration/lead-transfer-briefing.ts",
     "prependLeadTransferBriefing",
     "permit",
-    permit('consumeTransitionPermit(decision.permit, "briefing"'),
+    permit("commitLeadReportEffect("),
     ["(lead.reportDeliveries ??= []).unshift(briefing)", "lead.reportDeliveries ??= []"],
   ],
   [

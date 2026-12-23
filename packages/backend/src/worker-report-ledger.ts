@@ -314,6 +314,37 @@ export function workerReportAttemptProof(
   return "conflict";
 }
 
+export function readWorkerReportRequestMembers(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  text: string,
+  exact = false,
+): readonly string[] | undefined {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'").get())
+    return;
+  const rows = database
+    .prepare(
+      `SELECT fingerprint,report_ids FROM worker_report_messages
+       WHERE session_id=? AND proof_type='request' AND proof_id=?${exact ? " LIMIT 2" : " AND fingerprint=?"}`,
+    )
+    .all(...(exact ? [sessionId, requestId] : [sessionId, requestId, fingerprint(text)]));
+  const row = rows.length === 1 ? rows[0] : undefined;
+  if (row?.fingerprint !== fingerprint(text) || typeof row.report_ids !== "string") return;
+  try {
+    const ids: unknown = JSON.parse(row.report_ids);
+    if (
+      Array.isArray(ids) &&
+      ids.every((id): id is string => typeof id === "string" && id.length > 0) &&
+      new Set(ids).size === ids.length &&
+      ids.every((id) => hasStagedReportView(database, sessionId, id))
+    )
+      return ids;
+  } catch {
+    // Damaged members cannot prove custody of the report.
+  }
+}
+
 export function readWorkerReportMessageIds(
   dataDir: string,
   sessionId: string,
@@ -460,6 +491,7 @@ export function reconcileTransferredView(
   requestId: string,
 ): void {
   if (report.attempted || report.verifyTarget) return;
+  if (!database.isTransaction) throw new Error("control-outcome-unconfirmed");
   database.exec("SAVEPOINT transferred_view");
   try {
     reconcileStagedView(database, lead, report, requestId);
@@ -533,9 +565,20 @@ function reconcileStagedView(
     });
   // Keep the batch identity and all receipts and fingerprints. An empty view
   // still identifies a report for queue authorization, but carries no card.
+  const nextView = JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] });
+  authorizeQueueEvidenceWrite("retain", lead.sessionId, lead.sessionId, [
+    lead.createdAt,
+    lead.revision,
+    requestId,
+    report.reportId,
+    staged.view,
+    nextView,
+  ]);
   database
-    .prepare("UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=?")
-    .run(JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] }), ...key);
+    .prepare(
+      "UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=? AND view=?",
+    )
+    .run(nextView, ...key, staged.view);
 }
 
 function collectView(

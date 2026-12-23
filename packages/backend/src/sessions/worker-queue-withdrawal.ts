@@ -1,5 +1,5 @@
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
-import { authorizeQueueStoreCommit } from "./queue-store-commit";
+import { commitQueueStoreChange } from "./queue-store-commit";
 import { queueEvidenceSnapshot, readQueueFact } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -104,11 +104,10 @@ export function withdrawWorkerQueue(
   const settle =
     database.prepare(`UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?)
     WHERE request_id=?`);
-  const save = database.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?");
   const withdrawn: WithdrawnTask[] = [];
   for (const row of states) {
     const state = readWithdrawalState(row.record);
-    const before = withdrawn.length;
+    const settledOrigins = new Map<string, string>();
     const snapshots = new Map<string, ReturnType<typeof queueEvidenceSnapshot>>();
     for (const item of state.work) {
       const migrated = readNativeQueueOrigin(item);
@@ -241,14 +240,16 @@ export function withdrawWorkerQueue(
           item.requestId,
         );
       }
+      settledOrigins.set(item.id, origin.requestId);
       withdrawn.push({ origin: origin.requestId, attempt: prepared ? item.requestId : undefined });
     }
-    if (withdrawn.length !== before) {
+    if (settledOrigins.size) {
       state.settledRequests = state.settledRequests.slice(-200);
       state.revision++;
-      const record = JSON.stringify(state);
-      authorizeQueueStoreCommit(database, row.session_id, row.record, record);
-      save.run(record, row.session_id);
+      commitQueueStoreChange(database, row.session_id, row.record, state, {
+        action: "withdraw-worker",
+        origins: settledOrigins,
+      });
     }
   }
   return withdrawn;

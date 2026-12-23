@@ -1,0 +1,143 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
+import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
+import type { ScheduledSend } from "./scheduled-send-proof";
+import { stableJson } from "./control-fingerprint";
+import {
+  consumeTransitionPermit,
+  transitionAuthority,
+  type TransitionPermit,
+} from "./transition-authority";
+
+export type QueueSettlementPermit = {
+  permit: TransitionPermit;
+  transition: import("./evidence-adjudication").DeliveryTransition;
+  target: PersonalQueueScope;
+  request: ScheduledSend;
+  nextId: string;
+};
+const settlementTransactions = new WeakMap<TransitionPermit, DatabaseSync>();
+
+let settlementAuthorityRegistered = false;
+
+export function registerQueueSettlementAuthority() {
+  if (settlementAuthorityRegistered)
+    throw new Error("queue-settlement-authority-already-registered");
+  settlementAuthorityRegistered = true;
+  return (database: DatabaseSync, decision: QueueSettlementPermit): QueueSettlementPermit => {
+    if (!database.isTransaction) throw new Error("transition-permit-mismatch");
+    settlementTransactions.set(decision.permit, database);
+    return Object.freeze(decision);
+  };
+}
+
+export function queueSettlementSubject(
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  proof: Pick<QueueSettlementPermit, "target" | "request" | "nextId">,
+) {
+  return stableJson([
+    proof.target,
+    state.bootId,
+    state.revision,
+    item,
+    proof.request,
+    proof.nextId,
+  ]);
+}
+
+export function consumeQueueSettlementPermit(
+  database: DatabaseSync,
+  scope: string,
+  before: ClaudeHostState,
+  after: ClaudeHostState,
+  itemId: string,
+  proof: QueueSettlementPermit,
+): void {
+  const item = before.work.find(({ id }) => id === itemId);
+  const current = after.work.find(({ id }) => id === itemId);
+  const expected =
+    proof.transition === "settle-delivery"
+      ? "succeeded"
+      : proof.transition === "preserve"
+        ? "unknown"
+        : "pending";
+  if (
+    !item ||
+    current?.status !== expected ||
+    proof.target.key !== scope ||
+    settlementTransactions.get(proof.permit) !== database ||
+    !database.isTransaction ||
+    current.requestId !== (expected === "pending" ? proof.nextId : item.requestId)
+  )
+    throw new Error("transition-permit-mismatch");
+  consumeTransitionPermit(
+    proof.permit,
+    proof.transition,
+    queueSettlementSubject(before, item, proof),
+    [`queue:item:${proof.transition}`],
+  );
+  settlementTransactions.delete(proof.permit);
+}
+
+export type QueueRefusedWithdrawal = { itemId: string; subject: string; permit: TransitionPermit };
+const refusedWithdrawals = new WeakMap<
+  TransitionPermit,
+  {
+    database: DatabaseSync;
+    scope: string;
+    owner: string;
+  }
+>();
+const withdrawalWrites = ["queue:item:remove", "queue:item:retain-receipt"] as const;
+const withdrawalOwner = (scope: string, state: ClaudeHostState, item: ClaudeHostWork) =>
+  stableJson([scope, state.bootId, state.revision, item]);
+
+let withdrawalAuthorityRegistered = false;
+
+export function registerQueueWithdrawalAuthority() {
+  if (withdrawalAuthorityRegistered)
+    throw new Error("queue-withdrawal-authority-already-registered");
+  withdrawalAuthorityRegistered = true;
+  return function authorizeQueueRefusedWithdrawal(
+    database: DatabaseSync,
+    scope: string,
+    state: ClaudeHostState,
+    item: ClaudeHostWork,
+    observed: unknown,
+  ): QueueRefusedWithdrawal {
+    const owner = withdrawalOwner(scope, state, item);
+    const subject = stableJson([owner, observed]);
+    const decision = transitionAuthority({
+      kind: "queue-change",
+      action: "withdraw",
+      subject,
+      inTransaction: database.isTransaction,
+      owned: state.work.includes(item),
+      writes: withdrawalWrites,
+    });
+    if (decision.effect !== "allow-queue-change") throw new Error("control-outcome-unconfirmed");
+    refusedWithdrawals.set(decision.permit, { database, scope, owner });
+    return { itemId: item.id, subject, permit: decision.permit };
+  };
+}
+
+export function consumeQueueRefusedWithdrawal(
+  database: DatabaseSync,
+  scope: string,
+  state: ClaudeHostState,
+  proof: QueueRefusedWithdrawal,
+): void {
+  const item = state.work.find(({ id }) => id === proof.itemId);
+  const prior = refusedWithdrawals.get(proof.permit);
+  if (
+    !item ||
+    !database.isTransaction ||
+    prior?.database !== database ||
+    prior.scope !== scope ||
+    prior.owner !== withdrawalOwner(scope, state, item)
+  )
+    throw new Error("transition-permit-mismatch");
+  consumeTransitionPermit(proof.permit, "withdraw", proof.subject, withdrawalWrites);
+  refusedWithdrawals.delete(proof.permit);
+}

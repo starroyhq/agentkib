@@ -37,6 +37,7 @@ import {
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 import { workerReportPart } from "../../../packages/backend/src/worker-report-parts";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 const source = "old-lead";
 const target = "new-lead";
@@ -93,7 +94,7 @@ describe("Worker report projection after Lead transfer", () => {
     });
     registry.registerWorkers(source, () => lanes, null);
     reportId = randomUUID();
-    registry.update(source, (lead) => {
+    seedLeadFixture(registry, source, (lead) => {
       recordReports(lead, reportId, parts, false, parts[0]!.occurredAt);
       sealReportBatch(lead.reportDeliveries![0]!);
     });
@@ -394,7 +395,7 @@ describe("Worker report projection after Lead transfer", () => {
     "joins only the remaining body to the queued row (complete evidence=%s)",
     async (complete) => {
       if (!complete) {
-        registry.update(source, (lead) => {
+        seedLeadFixture(registry, source, (lead) => {
           delete lead.reportDeliveries![0]!.parts![0]!.meta;
         });
       }
@@ -426,7 +427,7 @@ describe("Worker report projection after Lead transfer", () => {
   );
 
   it("delivers only the remaining text when a surviving part lacks metadata", async () => {
-    registry.update(source, (lead) => {
+    seedLeadFixture(registry, source, (lead) => {
       delete lead.reportDeliveries![0]!.parts![0]!.meta;
     });
     const requestId = await transfer();

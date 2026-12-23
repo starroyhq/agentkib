@@ -1,6 +1,16 @@
+import {
+  registerQueueWithdrawalAuthority,
+  registerQueueSettlementAuthority,
+  queueSettlementSubject,
+  type QueueSettlementPermit,
+} from "./queue-settlement-permit";
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
 import { observeAttempt, permits } from "./evidence-adjudication";
-import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import {
+  consumeTransitionPermit,
+  transitionAuthority,
+  type TransitionPermit,
+} from "./transition-authority";
 import { stableJson } from "./control-fingerprint";
 import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
@@ -37,6 +47,9 @@ import {
 } from "./scheduled-send-proof";
 import type { ScheduledSourceProof } from "./control-claim-observation";
 export { queuedSendRequest, scheduledSendFingerprint } from "./scheduled-send-proof";
+
+const authorizeQueueRefusedWithdrawal = registerQueueWithdrawalAuthority();
+const bindQueueSettlementPermit = registerQueueSettlementAuthority();
 
 export function activeSerialQueueKeys(
   dataDir: string,
@@ -213,34 +226,21 @@ function parseObject(value: string | null): Record<string, unknown> | undefined 
   }
 }
 
-export function assertSerialQueueWrite(
+export function scheduledAcpWriteFacts(
   database: DatabaseSync,
   request: ScheduledSend,
-  { workspaceId, executionMode, key, nativeId }: PersonalQueueScope,
+  { workspaceId, executionMode, key, nativeId }: Omit<PersonalQueueScope, "sessionId">,
   registrationObserved: boolean,
   state: ClaudeHostState,
   item: ClaudeHostWork,
 ) {
-  const H = serialQueueItemMayAdvance(database, state.work, item, {
-    key,
-    sessionId: request.sessionId,
-    nativeId,
-    workspaceId,
-    executionMode,
-  })
-    ? "P"
-    : "X";
+  const queueScope = { key, sessionId: request.sessionId, nativeId, workspaceId, executionMode };
+  const H = serialQueueItemMayAdvance(database, state.work, item, queueScope) ? "P" : "X";
   const row = readScheduledClaim(database, request.requestId);
   const { operation, deviceId, expectedRevision } = request;
   const scope = { operation, deviceId, expectedRevision, workspaceId, executionMode };
   const evidence = row && parseObject(row.evidence);
-  const versioned = readQueuePrivateEvidence(database, item, {
-    key,
-    workspaceId,
-    executionMode,
-    sessionId: request.sessionId,
-    nativeId,
-  });
+  const versioned = readQueuePrivateEvidence(database, item, queueScope);
   const G = row
     ? row.phase === "prepared" &&
       (versioned.status === "legacy" ||
@@ -253,16 +253,7 @@ export function assertSerialQueueWrite(
     : registrationObserved || versioned.status !== "legacy"
       ? "M"
       : "P";
-  const subject = stableJson([key, state.bootId, state.revision, item, request]);
-  const decision = transitionAuthority({
-    kind: "facts",
-    facts: { ...permits, H, G },
-    action: "claim",
-    binding: { subject, writes: ["queue:item:dispatch"] },
-  });
-  if (decision.effect !== "allow-claim" || !decision.permit)
-    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-  consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);
+  return { H, G } as const;
 }
 
 /** Both adapter outcomes are interpreted against the same immutable claim and current input. */
@@ -398,38 +389,6 @@ export function assertSerialQueueCandidate(
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
-export function authorizeSerialQueuePreparation(
-  request: {
-    itemId: string;
-    requestId: string;
-    deviceId: string;
-    runtimeBootId: string;
-    expectedRevision: number;
-  },
-  scope: { key: string; runtimeBootId?: string },
-  hostBootId: string,
-  item: Readonly<ClaudeHostWork>,
-  state: Readonly<ClaudeHostState>,
-): void {
-  const subject = stableJson([
-    scope.key,
-    state.bootId,
-    state.revision,
-    request.expectedRevision,
-    item,
-  ]);
-  const decision = transitionAuthority({
-    kind: "queue-prepare",
-    subject,
-    requested: stableJson([request.itemId, request.requestId, request.deviceId]),
-    current: stableJson([item.id, item.requestId, item.deviceId]),
-    bootId: request.runtimeBootId,
-    expectedBootId: scope.runtimeBootId ?? hostBootId,
-  });
-  if (decision.effect !== "allow-prepare") throw new Error("stale-schedule-item");
-  consumeTransitionPermit(decision.permit, "prepare", subject, ["queue:item:claim"]);
-}
-
 export function authorizeSerialQueueChange(
   database: DatabaseSync,
   key: string,
@@ -486,6 +445,7 @@ export function settleRefusedQueueWork(
       attempt: SettlementObservation;
     };
     worker: boolean;
+    reportRefused: boolean;
     canRemove(item: ClaudeHostWork): boolean;
     report?: QueuedLeadReport;
     returnReport(
@@ -506,17 +466,13 @@ export function settleRefusedQueueWork(
     )
       return;
   }
-  authorizeSerialQueueChange(
+  if (!refusal.worker && !refusal.reportRefused) return;
+  const proof = authorizeQueueRefusedWithdrawal(
     database,
     target.key ?? target.sessionId,
     state,
-    "withdraw",
-    [item],
-    {
-      worker: refusal.worker,
-      report: refusal.report,
-    },
-    ["queue:item:remove", "queue:item:retain-receipt"],
+    item,
+    { worker: refusal.worker, report: refusal.report, observed: refusal.serial },
   );
   const wake = refusal.report && refusal.returnReport(refusal.report, database);
   state.work = state.work.filter(({ id }) => id !== item.id);
@@ -528,7 +484,7 @@ export function settleRefusedQueueWork(
         reason: REMOTE_ERROR_CODES.accessChanged,
       })?.lead_id
     : undefined;
-  return { lead, wake };
+  return { lead, wake, proof };
 }
 
 export type SerialSettlement = {
@@ -546,6 +502,7 @@ function settleCurrentSerialAttempt(
   state: ClaudeHostState,
   database: DatabaseSync,
   { original, request, target, result, attempt }: SerialSettlement,
+  issue: (permit: QueueSettlementPermit) => void,
 ): "accepted" | "rotated" | "unresolved" | "superseded" {
   if (
     request.requestId !== original.requestId ||
@@ -583,7 +540,7 @@ function settleCurrentSerialAttempt(
         : attempt.noRegistrationProof || row
           ? "preflight-closed"
           : "not-started";
-  const subject = stableJson([target, state.bootId, state.revision, item, request, nextId]);
+  const subject = queueSettlementSubject(state, item, { target, request, nextId });
   const { transition, permit } = transitionAuthority({
     kind: "checked-delivery",
     stage,
@@ -592,7 +549,7 @@ function settleCurrentSerialAttempt(
     subject,
   });
   if (!permit) throw new Error("control-outcome-unconfirmed");
-  consumeTransitionPermit(permit, transition, subject, [`queue:item:${transition}`]);
+  issue(bindQueueSettlementPermit(database, { permit, transition, target, request, nextId }));
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
     item.status = "unknown";
@@ -641,7 +598,13 @@ export function adjudicateSerialSettlement(
   database: DatabaseSync,
   settlement: SerialSettlement,
 ) {
-  const verdict = settleCurrentSerialAttempt(state, database, settlement);
+  let proof: QueueSettlementPermit | undefined;
+  const verdict = settleCurrentSerialAttempt(
+    state,
+    database,
+    settlement,
+    (permit) => (proof = permit),
+  );
   let { rejection } = settlement;
   let schedulePaused = false;
   if (verdict !== "accepted" && verdict !== "superseded") {
@@ -655,7 +618,7 @@ export function adjudicateSerialSettlement(
     );
     schedulePaused = paused || settlement.attempt.revoked || verdict === "unresolved";
   }
-  return { verdict, rejection, schedulePaused };
+  return { verdict, rejection, schedulePaused, proof };
 }
 
 export function assertQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {

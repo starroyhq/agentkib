@@ -1,3 +1,4 @@
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
@@ -1111,7 +1112,9 @@ describe("Claude scheduling candidates", () => {
       state.paused = true;
       state.reason = "user-paused";
     });
-    store.update("serial-session-queue:other:fixture", (state) => state.work.push(queued()));
+    seedSerialQueueFixture(store, "serial-session-queue:other:fixture", (state) =>
+      state.work.push(queued()),
+    );
     const database = openManagedLedger(directory)!;
     try {
       const insert = database.prepare("INSERT INTO claude_host_states VALUES (?, ?)");

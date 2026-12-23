@@ -5,6 +5,22 @@ import { validClaudeDeviceId } from "./managed-control-device";
 
 export const serialQueuePrefix = "serial-session-queue:";
 
+export const serialQueueExecutionModes = {
+  codex: "codex-managed",
+  devin: "devin-print",
+  antigravity: "antigravity-acp-managed",
+  "deepseek-harness": "dsh-follower",
+} as const;
+
+export type SerialQueueTarget = {
+  agent: keyof typeof serialQueueExecutionModes;
+  workspaceId: string;
+  nativeId: string;
+  runtimeBootId?: string;
+};
+
+export type SerialQueueScope = SerialQueueTarget & { sessionId: string; key: string };
+
 const operations = [
   "queue-add",
   "queue-update",
@@ -69,6 +85,8 @@ const scheduleTarget = {
   expectedRevision: z.number().int().nonnegative(),
   itemId: z.uuid(),
 };
+export type SerialQueuePreparation = z.infer<z.ZodObject<typeof scheduleTarget>>;
+
 export const scheduleRequest = z.discriminatedUnion("operation", [
   z.strictObject({ ...scheduleTarget, operation: z.literal("schedule-prepare") }),
   z.strictObject({

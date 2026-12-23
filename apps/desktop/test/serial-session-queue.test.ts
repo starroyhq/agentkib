@@ -1,3 +1,4 @@
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import {
   queuedSendRequest,
   scheduledSendFingerprint,
@@ -24,9 +25,16 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
+  queuedLeadReportAuthority,
+  queuedLeadReportOrigin,
   retainReturnedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../../../packages/backend/src/orchestration/queued-lead-report";
+import * as transitionAuthority from "../../../packages/backend/src/sessions/transition-authority";
+import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
+import { permits } from "../../../packages/backend/src/sessions/evidence-adjudication";
+import type { QueueScheduleIntent } from "../../../packages/backend/src/sessions/queue-schedule-commit";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
@@ -430,7 +438,7 @@ function persistHistoricalQueue(
     },
   };
   finishManagedCommand(directory, originalRequestId, ack);
-  queue.stateStore.update(key, (state) => {
+  seedSerialQueueFixture(queue.stateStore, key, (state) => {
     state.work.push({
       id,
       requestId: attempt,
@@ -548,6 +556,196 @@ async function pinnedUpload(f: Awaited<ReturnType<typeof fixture>>, text: string
 }
 
 describe("host-scheduled inputs for providers with a serial queue", () => {
+  it.each(["direct", "helper", "dynamic", "reflect", "sql"])(
+    "refuses an unpermitted managed queue edit through %s while keeping ordinary updates usable",
+    async (style) => {
+      const f = await fixture("antigravity");
+      const requestId = randomUUID();
+      await f.control()("queue-add", { requestId, text: "Durable draft" });
+      const key = f.queue.scope(f.sessionId)!.key;
+      const prior = f.queue.stateStore.peek(key)!;
+      const erase = (draft: { input: unknown }) => {
+        draft.input = "";
+      };
+      if (style === "sql") {
+        const database = openManagedLedger(f.directory)!;
+        try {
+          database.exec("BEGIN IMMEDIATE");
+          expect(() =>
+            database
+              .prepare(
+                "UPDATE claude_host_states SET record=json_set(record,'$.work[0].input','') WHERE session_id=?",
+              )
+              .run(key),
+          ).toThrow("managed-record-permit-required");
+        } finally {
+          database.close();
+        }
+      } else {
+        expect(() =>
+          f.queue.stateStore.update(key, (state) => {
+            const item = state.work[0]!;
+            const field = ["in", "put"].join("") as "input";
+            if (style === "direct") item.input = "";
+            else if (style === "helper") erase(item);
+            else if (style === "dynamic") item[field] = "";
+            else Reflect.set(item, field, "");
+            state.settledRequests.push(requestId);
+          }),
+        ).toThrow("control-outcome-unconfirmed");
+      }
+      expect(f.open("boot").stateStore.peek(key)).toEqual(prior);
+      expect(f.requests).toHaveLength(0);
+      f.queue.stateStore.update("ordinary-claude", (state) => {
+        state.work.push(structuredClone(prior.work[0]!));
+      });
+      expect(f.queue.stateStore.peek("ordinary-claude")?.work[0]?.input).toBe("Durable draft");
+    },
+  );
+
+  it.each(["before dispatch", "before completion"] as const)(
+    "validates the current durable upload attempt %s",
+    async (stage) => {
+      const f = await fixture();
+      const { requestId, input } = await pinnedUpload(f, "Bound upload");
+      await f.control()("queue-add", { requestId, input });
+      const pending = await f.prepare();
+      const read = () =>
+        f.queue.receipt(
+          readControlReceipt(f.directory, {
+            requestId,
+            deviceId: "device-a",
+          }),
+        );
+      let finish: (() => void) | undefined;
+      let verifyStarted: (() => void) | undefined;
+      const db = openManagedLedger(f.directory)!;
+      onTestFinished(() => db.close());
+      const attemptId = String(pending.requestId);
+      const changeDevice = db.prepare("UPDATE managed_commands SET device_id=? WHERE request_id=?");
+      f.send.mockImplementationOnce(
+        async (request, dispatch, _policy, _item, _check, attachment) => {
+          recordScheduledSendClaim(f, request, f.mode);
+          dispatch();
+          dispatchManagedCommand(f.directory, attemptId);
+          verifyStarted = () => attachment!.started("bound-turn");
+          if (stage === "before dispatch") changeDevice.run("other-device", attemptId);
+          else verifyStarted();
+          finish = () => attachment!.ended("bound-turn");
+          const reply = {
+            accepted: true,
+            completed: false,
+            controlOutcome: "accepted",
+            requestId: attemptId,
+            runtimeBootId: request.runtimeBootId,
+            sessionId: request.sessionId,
+          };
+          if (stage === "before completion") finishManagedCommand(f.directory, attemptId, reply);
+          return reply;
+        },
+      );
+      const result = await f.queue.schedule(pending);
+      const uploadState = () =>
+        db
+          .prepare(
+            "SELECT json_extract(evidence,'$.queuedSubmission.status') AS status FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId)?.status;
+      if (stage === "before dispatch") {
+        expect(verifyStarted).toBeTypeOf("function");
+        expect(verifyStarted).toThrow("control-outcome-unconfirmed");
+        expect(uploadState()).toBeNull();
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+        expect(uploadState()).toBe("dispatched");
+        const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+        onTestFinished(() => warning.mockRestore());
+        changeDevice.run("other-device", attemptId);
+        finish!();
+        expect(read()).toMatchObject({ completionObserved: false });
+        expect(uploadState()).toBe("dispatched");
+        changeDevice.run("device-a", attemptId);
+        finish!();
+        expect(read()).toMatchObject({ completionObserved: true, turnId: "bound-turn" });
+        expect(uploadState()).toBe("completed");
+      }
+    },
+  );
+
+  it.each(["attachment-started", "attachment-ended"] as const)(
+    "requires an independent %s permit to change the stored upload evidence",
+    async (action) => {
+      const f = await fixture();
+      const { requestId, input } = await pinnedUpload(f, "Keep pinned");
+      await f.control()("queue-add", { requestId, input });
+      const ready = await f.prepare();
+      const db = openManagedLedger(f.directory)!;
+      onTestFinished(() => db.close());
+      const read = () =>
+        db
+          .prepare(
+            "SELECT json_extract(evidence,'$.queuedSubmission') AS upload FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId)?.evidence;
+      const before = read();
+      let finish: (() => void) | undefined;
+      const realAuthority = transitionAuthority.transitionAuthority;
+      let refusals = 0;
+      const refuse = vi.spyOn(transitionAuthority, "transitionAuthority");
+      onTestFinished(() => refuse.mockRestore());
+      refuse.mockImplementation(((intent: transitionAuthority.TransitionIntent) => {
+        if (intent.kind === "queue-evidence-write" && intent.write === action) {
+          refusals++;
+          return { effect: "reject" };
+        }
+        return (realAuthority as (value: transitionAuthority.TransitionIntent) => unknown)(intent);
+      }) as typeof realAuthority);
+      const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+      onTestFinished(() => warning.mockRestore());
+      f.send.mockImplementationOnce(
+        async (request, dispatch, _policy, _item, _check, attachment) => {
+          recordScheduledSendClaim(f, request, f.mode);
+          dispatch();
+          const dispatchId = String(request.requestId);
+          dispatchManagedCommand(f.directory, dispatchId);
+          attachment!.started("one-native-turn");
+          f.requests.push(request);
+          finish = () => attachment!.ended("one-native-turn");
+          const accepted = {
+            accepted: true,
+            completed: false,
+            requestId: dispatchId,
+            runtimeBootId: request.runtimeBootId,
+            sessionId: request.sessionId,
+            controlOutcome: "accepted",
+          };
+          finishManagedCommand(f.directory, dispatchId, accepted);
+          return accepted;
+        },
+      );
+      const result = await f.queue.schedule(ready);
+      if (action === "attachment-started") {
+        expect(refusals).toBe(1);
+        expect(result).toMatchObject({ controlOutcome: "unknown" });
+        expect(f.requests).toHaveLength(0);
+        expect(read()).toBe(before);
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+        expect(f.requests).toHaveLength(1);
+        const dispatched = read();
+        finish!();
+        expect(refusals).toBe(1);
+        expect(read()).toBe(dispatched);
+        refuse.mockRestore();
+        finish!();
+        const completion = f.queue.receipt(
+          readControlReceipt(f.directory, { requestId, deviceId: "device-a" }),
+        );
+        expect(completion).toMatchObject({ completionObserved: true, turnId: "one-native-turn" });
+      }
+    },
+  );
+
   it.each(["devin", "antigravity"] as const)(
     "keeps %s upload references over pause and restart without exposing them or accepting edits",
     async (agent) => {
@@ -625,7 +823,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         });
       expect(next.stateStore.peek(key)?.work[0]).toMatchObject({ id: item.id, input: stored });
       expect(next.stateStore.peek(key)?.settledRequests).not.toContain(requestId);
-      next.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(next.stateStore, key, (state) => {
         state.work[0]!.requiresAttachments = false;
       });
       expect(next.list(f.sessionId).data[0]).toMatchObject({
@@ -836,7 +1034,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       await f.control()("queue-add", { input, requestId });
       const key = f.queue.scope(f.sessionId)!.key;
       const prepared = await f.prepare();
-      const corrupted = f.queue.stateStore.update(key, (state) => {
+      const corrupted = seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         const work = state.work[0]!;
         if (fault === "lost-flag") work.requiresAttachments = false;
         else if (fault === "direct-reference") work.input = [text, file];
@@ -1579,7 +1777,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
       // Restore the retained report IDs that require a native-message binding after rotation.
       const scope = host.serial.scope(f.sessionId)!;
-      host.serial.stateStore.update(scope.key, (state) => {
+      seedSerialQueueFixture(host.serial.stateStore, scope.key, (state) => {
         state.work.find(({ id }) => id === queued!.id)!.workerReportIds = [reportId];
       });
       const proof = (requestId: string) =>
@@ -2219,7 +2417,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       );
       const permit = await f.prepare(owner);
       f.send.mockImplementationOnce(async (request, mark) => {
-        registry.update(lead.sessionId, (current) => {
+        seedLeadFixture(registry, lead.sessionId, (current) => {
           const hold = {
             reportId:
               at === "other report" ? randomUUID() : admitted.queuedSubmission.clientUserMessageId,
@@ -2494,6 +2692,101 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       }
     },
   );
+
+  it("takes an AGY report only against its committed edition, original receipt and members", async () => {
+    const f = await fixture("antigravity");
+    const { registry } = registerLead(f);
+    const authority = queuedLeadReportAuthority({
+      registry: () => registry,
+      enabled: () => true,
+      ready: () => true,
+      wake: () => {},
+    });
+    const owner = f.open("report-boot", authority);
+    const originRequestId = randomUUID();
+    const text = "Queued report with two ordered members";
+    const members = [randomUUID(), randomUUID()];
+    for (const reportId of members)
+      rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
+    expect(
+      bindWorkerReportMessage(
+        f.directory,
+        f.sessionId,
+        { type: "request", id: originRequestId },
+        members,
+        text,
+      ),
+    ).toBe(true);
+    expect(
+      await f.control(owner)(
+        "queue-add",
+        { requestId: originRequestId, text },
+        { beforeDispatch() {} },
+      ),
+    ).toMatchObject({ accepted: true });
+    const scope = owner.scope(f.sessionId)!;
+    const [item] = owner.stateStore.peek(scope.key)!.work;
+    const database = openManagedLedger(f.directory, true)!;
+    const consumed = vi.spyOn(transitionAuthority, "consumeTransitionPermit");
+    try {
+      const origin = queuedLeadReportOrigin(database, f.sessionId, item!.id, originRequestId)!;
+      const candidate = {
+        sessionId: f.sessionId,
+        deviceId: item!.deviceId,
+        itemId: item!.id,
+        attemptRequestId: item!.requestId,
+        originRequestId,
+        text,
+        ...origin,
+      };
+      const takes = () => consumed.mock.calls.filter(([, action]) => action === "take");
+      expect(authority.check(database, candidate, scope, false)).toBe("send");
+      expect(authority.check(database, candidate, scope, true)).toBe("hold");
+      expect(takes()).toHaveLength(0);
+      database.exec("BEGIN IMMEDIATE");
+      expect(authority.check(database, candidate, scope, true)).toBe("send");
+      expect(takes()).toHaveLength(1);
+      const [[originalPermit]] = takes();
+      expect(originalPermit.objectId).not.toBe(item!.id);
+      for (const id of [
+        ...members,
+        originRequestId,
+        item!.requestId,
+        candidate.generation,
+        scope.key,
+      ])
+        expect(originalPermit.objectId).toContain(id);
+      for (const altered of [
+        { ...candidate, attemptRequestId: randomUUID() },
+        { ...candidate, originRequestId: randomUUID() },
+        { ...candidate, text: "Different body" },
+        { ...candidate, routing: { quitLaneId: "elsewhere" } },
+      ])
+        expect(authority.check(database, altered, scope, true)).toBe("hold");
+      expect(authority.check(database, { ...candidate, generation: "other" }, scope, true)).toBe(
+        "drop",
+      );
+      expect(authority.check(database, candidate, { ...scope, nativeId: "other" }, true)).toBe(
+        "hold",
+      );
+      database
+        .prepare("UPDATE worker_report_messages SET report_ids=? WHERE proof_id=?")
+        .run(JSON.stringify([...members].reverse()), originRequestId);
+      expect(authority.check(database, candidate, scope, true)).toBe("hold");
+      database
+        .prepare("UPDATE worker_report_messages SET report_ids=? WHERE proof_id=?")
+        .run(JSON.stringify([randomUUID()]), originRequestId);
+      expect(authority.check(database, candidate, scope, true)).toBe("hold");
+      database.exec("ROLLBACK");
+      expect(takes()).toHaveLength(1);
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+      consumed.mockRestore();
+    }
+    expect(await owner.schedule(await f.prepare(owner))).toMatchObject({ accepted: true });
+    expect(f.requests).toEqual([expect.objectContaining({ text, requestId: item!.requestId })]);
+  });
 
   it("only lets automatic reports extend the unchanged pending tail", async () => {
     const f = await fixture("devin");
@@ -3070,7 +3363,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
       const [key] = store.keysWithPrefix("serial-session-queue:");
       const work = store.peek(key!)!.work;
-      store.update(key!, (state) => {
+      seedSerialQueueFixture(store, key!, (state) => {
         state.work[0]!.status = "dispatched";
         state.work[1]!.status = "unknown";
         state.work[3]!.status = "pending";
@@ -3210,7 +3503,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         { paused: false, next: { kind: "queue" } },
       ]);
       // A downgraded writer does not know the side table when it admits new work.
-      store.update(key!, (state) => {
+      seedSerialQueueFixture(store, key!, (state) => {
         const item = state.work.find(({ status }) => status === "pending")!;
         state.work.push({
           ...item,
@@ -3234,7 +3527,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const f = await fixture("antigravity");
       await f.control()("queue-add", { text: "Keep the legacy attempt" });
       const key = f.queue.scope(f.sessionId)!.key;
-      f.queue.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         state.work[0]!.dispatchedAt = Date.now() - 1_000;
       });
       const restarted = f.open("replacement-boot");
@@ -3355,6 +3648,128 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests).toMatchObject([{ text: "Prepared exactly once" }]);
   });
 
+  it("rejects the wrong request at queue.prepare, then prepares and sends for the rightful request", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Only the rightful request may claim this draft" });
+    const [row] = await f.queue.scheduleList();
+    const next = row!.next!;
+    const key = f.queue.scope(f.sessionId)!.key;
+    const before = f.queue.stateStore.peek(key);
+    const fields = {
+      sessionId: f.sessionId,
+      requestId: next.requestId,
+      deviceId: next.deviceId,
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: row!.revision,
+      itemId: next.itemId,
+    };
+    await expect(
+      f.queue.schedule({ ...fields, operation: "schedule-prepare", requestId: randomUUID() }),
+    ).rejects.toThrow("stale-schedule-item");
+    expect(f.queue.stateStore.peek(key)).toEqual(before);
+    expect(f.requests).toEqual([]);
+    const rightful = await f.queue.schedule({ ...fields, operation: "schedule-prepare" });
+    expect(rightful).toMatchObject({ accepted: true, permitId: expect.any(String) });
+    expect(f.queue.stateStore.peek(key)?.work[0]?.status).toBe("claimed");
+    expect(f.requests).toEqual([]);
+    await expect(
+      f.queue.schedule({ ...fields, operation: "schedule-dispatch", permitId: rightful.permitId }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.requests).toEqual([expect.objectContaining({ requestId: fields.requestId })]);
+  });
+
+  it("cannot claim or dispatch a managed queue item through the general Claude storage methods", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Keep the prepared queue draft" });
+    const scope = f.queue.scope(f.sessionId)!;
+    const { key } = scope;
+    // A separate unconfigured store must recognize the managed row from its persisted key.
+    const unconfigured = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+    function throughCommit(
+      proposal:
+        | Omit<Extract<QueueScheduleIntent, { action: "claim" }>, "permit">
+        | Omit<Extract<QueueScheduleIntent, { action: "handoff" }>, "permit">,
+    ) {
+      const database = openManagedLedger(f.directory, true)!;
+      try {
+        database.exec("BEGIN IMMEDIATE");
+        const record = String(
+          database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(key)
+            ?.record,
+        );
+        const state: NonNullable<ReturnType<typeof unconfigured.peek>> = JSON.parse(record);
+        const item = state.work[0]!;
+        const prepare = proposal.action === "claim";
+        // A verdict on caller-provided facts does not furnish a store-issued proof.
+        const verdict = transitionAuthority.transitionAuthority({
+          kind: "facts",
+          facts: permits,
+          action: prepare ? "prepare" : "handoff",
+          binding: {
+            subject: stableJson([key, state.bootId, state.revision, item, proposal.request]),
+            writes: [prepare ? "queue:item:claim" : "queue:item:dispatch"],
+          },
+        });
+        const commit = beginQueueStoreCommit(database, key, record, state);
+        item.status = prepare ? "claimed" : "dispatched";
+        if (!prepare) item.dispatchedAt = Date.now();
+        state.revision++;
+        expect(verdict.permit).toBeDefined();
+        expect(() => commit.stage(state, { ...proposal, permit: verdict.permit! })).toThrow(
+          "transition-permit-mismatch",
+        );
+      } finally {
+        database.exec("ROLLBACK");
+        database.close();
+      }
+    }
+    const pending = unconfigured.peek(key)!;
+    const [item] = pending.work;
+    expect(() => unconfigured.claim(key, item!.id, item!.deviceId)).toThrow(
+      "invalid-schedule-request",
+    );
+    expect(unconfigured.peek(key)).toEqual(pending);
+    const preparation = {
+      sessionId: f.sessionId,
+      requestId: item!.requestId,
+      deviceId: item!.deviceId,
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: (await f.queue.scheduleList())[0]!.revision,
+      itemId: item!.id,
+    };
+    throughCommit({ action: "claim", itemId: item!.id, request: preparation });
+    expect(unconfigured.peek(key)).toEqual(pending);
+
+    const reserve = vi.spyOn(f.queue.stateStore, "reserveSerial");
+    const ticket = await f.prepare();
+    const { reservation } = reserve.mock.results[0]!.value!;
+    reserve.mockRestore();
+    const prepared = unconfigured.peek(key);
+    expect(prepared?.work[0]?.status).toBe("claimed");
+    expect(() => f.queue.stateStore.dispatched(key, ticket.itemId)).toThrow(
+      "invalid-schedule-request",
+    );
+    expect(() => unconfigured.dispatched(key, ticket.itemId)).toThrow("invalid-schedule-request");
+    const actualInput = queuedSendRequest(ticket, item!.input);
+    throughCommit({ action: "handoff", itemId: item!.id, request: actualInput });
+    expect(() =>
+      unconfigured.dispatchSerial(scope, ticket.itemId, reservation, actualInput, false),
+    ).toThrow("schedule-permit-unavailable");
+    expect(() =>
+      f.queue.stateStore.dispatchSerial(
+        scope,
+        ticket.itemId,
+        reservation,
+        queuedSendRequest(ticket, "Different input"),
+        false,
+      ),
+    ).toThrow("stale-schedule-item");
+    expect(unconfigured.peek(key)).toEqual(prepared);
+    expect(f.requests).toEqual([]);
+    await expect(f.queue.schedule(ticket)).resolves.toMatchObject({ accepted: true });
+    expect(f.requests).toEqual([expect.objectContaining({ requestId: ticket.requestId })]);
+  });
+
   it("expires a queue.prepare ticket before native handoff", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "Expired ticket" });
@@ -3382,7 +3797,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expectedRevision: row!.revision,
       itemId: item.itemId,
     });
-    f.queue.stateStore.update(f.queue.scope(f.sessionId)!.key, (state) => {
+    seedSerialQueueFixture(f.queue.stateStore, f.queue.scope(f.sessionId)!.key, (state) => {
       state.work = [];
     });
     const refused = await f.queue
@@ -3555,7 +3970,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       await f.control()("queue-add", { text: "Keep the claimed input" });
       const permit = await f.prepare();
       const { key } = f.queue.scope(f.sessionId)!;
-      const before = f.queue.stateStore.update(key, (state) => {
+      const before = seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         const item = state.work[0]!;
         expect(item.status).toBe("claimed");
         if (shape === "different attempt") item.requestId = randomUUID();
@@ -3621,7 +4036,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       recordScheduledSendClaim(f, request, "antigravity-acp-managed");
       markDispatched();
       dispatchManagedCommand(f.directory, request.requestId);
-      replacementTime = f.queue.stateStore.update(key, (state) => {
+      replacementTime = seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         const item = state.work[0]!;
         item.dispatchedAt = item.dispatchedAt! + 1;
         return item.dispatchedAt;
@@ -3643,7 +4058,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       await f.control()("queue-add", { text: "Bound to its original attempt" });
       const permit = await f.prepare();
       const key = f.queue.scope(f.sessionId)!.key;
-      const replacement = f.queue.stateStore.update(key, (state) => {
+      const replacement = seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         state.work[0]![field] = randomUUID();
         return structuredClone(state.work[0]);
       });
@@ -4735,7 +5150,7 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
     const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
     const [key] = store.keysWithPrefix("serial-session-queue:");
     const work = store.peek(key!)!.work;
-    store.update(key!, (state) => {
+    seedSerialQueueFixture(store, key!, (state) => {
       state.work[0]!.status = "dispatched";
       state.work[1]!.status = "unknown";
       state.work[3]!.status = "pending";
@@ -4913,7 +5328,7 @@ it.each([
   const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
   const [key] = store.keysWithPrefix("serial-session-queue:");
   const work = store.peek(key!)!.work;
-  store.update(key!, (state) => {
+  seedSerialQueueFixture(store, key!, (state) => {
     state.work[0]!.status = "dispatched";
     state.work[1]!.status = "unknown";
     state.work[3]!.status = "pending";
@@ -6318,9 +6733,9 @@ it.each([
         },
       );
       if (shape.startsWith("claim ") || shape === "exact prepared claim") {
-        db.prepare(
-          "UPDATE claude_host_states SET record=json_set(record,'$.work[0].status','claimed') WHERE session_id=?",
-        ).run(key);
+        seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
+          state.work[0]!.status = "claimed";
+        });
       } else if (shape !== "unknown phase") {
         finishManagedCommand(f.directory, attempt, {
           ...envelope,
@@ -6442,7 +6857,7 @@ it.each(
   if (source === "missing origin") {
     db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(origin);
   } else if (source === "in flight") {
-    f.queue.stateStore.update(key, (state) => {
+    seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
       state.queueResumeRequired = true;
       state.work[0]!.status = "unknown";
       state.work[0]!.dispatchedAt = 1;
@@ -6508,7 +6923,7 @@ it.each([
       runtimeBootId: f.queue.bootId,
     });
     const oldReplacement = randomUUID();
-    f.queue.stateStore.update(key, (state) => {
+    seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
       state.work[0]!.requestId = oldReplacement;
     });
     const db = openManagedLedger(f.directory, true)!;
@@ -6640,7 +7055,7 @@ describe("released serial queue evidence", () => {
           expect(command(request.requestId)?.fingerprint).toBe(
             controlReceiptFingerprint(stableJson(direct)),
           );
-          f.queue.stateStore.update(key, (queue) => {
+          seedSerialQueueFixture(f.queue.stateStore, key, (queue) => {
             queue.work = queue.work.filter(({ id }) => id === ack.queuedSubmission.id);
           });
           f.live({ status: "idle" });
@@ -6681,7 +7096,7 @@ describe("released serial queue evidence", () => {
             sessionId: f.sessionId,
             runtimeBootId: f.queue.bootId,
           });
-          f.queue.stateStore.update(key, (queue) => {
+          seedSerialQueueFixture(f.queue.stateStore, key, (queue) => {
             if (state === "independent") queue.work = [];
             queue.settledRequests.push(origin);
           });
@@ -6925,11 +7340,11 @@ describe("queue private evidence", () => {
       change === "first edit rollback" ||
       change === "same text rollback"
     ) {
-      f.queue.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         state.work[0] = change === "original rollback" ? original : firstEdition;
       });
     } else if (change === "replacement input") {
-      f.queue.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         state.work[0]!.input = "Replacement only in mutable queue";
       });
     } else if (change === "original fingerprint" || change === "edit fingerprint") {
@@ -6958,7 +7373,7 @@ describe("queue private evidence", () => {
       ).run(latest.expectedRevision + 1, latest.requestId);
     } else if (change === "missing last edit") {
       db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(latest.requestId);
-      f.queue.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         state.work[0] = firstEdition;
       });
     } else if (change === "missing tail witness") {
@@ -7053,7 +7468,7 @@ describe("queue private evidence", () => {
       const added = await control("queue-add", { text: "Independent" });
       const state = () => f.queue.stateStore.peek(key)!;
       await control("queue-pause");
-      f.queue.stateStore.update(key, (pending) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (pending) => {
         pending.work[0]!.input = "Altered without an edit";
       });
       const original = structuredClone(state());
@@ -7276,7 +7691,7 @@ describe("queue private evidence", () => {
     const healthy = change === "unchanged";
     expect(read().work[0]?.requiresAttachments).toBe(true);
     if (!healthy)
-      f.queue.stateStore.update(key, (state) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
         const item = state.work[0]!;
         const parts = item.input as Record<string, unknown>[];
         if (change === "attachment order") [parts[1], parts[2]] = [parts[2]!, parts[1]!];
@@ -7350,7 +7765,7 @@ describe("queue private evidence", () => {
         WHEN old.request_id='${originId}' AND new.evidence<>old.evidence
         BEGIN SELECT RAISE(ABORT,'fixture atomic evidence'); END;`);
       else if (write === "queue row")
-        db.exec(`CREATE TRIGGER fail_queue_proof BEFORE INSERT ON claude_host_states
+        db.exec(`CREATE TRIGGER fail_queue_proof BEFORE UPDATE ON claude_host_states
         WHEN new.session_id='${key}'
         BEGIN SELECT RAISE(ABORT,'fixture atomic evidence'); END;`);
       else
@@ -7572,7 +7987,7 @@ describe("queue private evidence", () => {
       }),
     ).toMatchObject({ accepted: true });
     retire(removal);
-    f.queue.stateStore.update(key, (state) => {
+    seedSerialQueueFixture(f.queue.stateStore, key, (state) => {
       state.work.push(snapshot);
       state.settledRequests = [];
     });
@@ -7631,7 +8046,7 @@ describe("queue private evidence", () => {
       expect(original.completionObserved === true).toBe(!!upload);
       if (dispatched)
         expect(controlReceipt(dispatched.requestId)).toMatchObject({ status: "accepted" });
-      f.queue.stateStore.update(key, (current) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (current) => {
         current.work.push({ ...old, status: "pending", dispatchedAt: undefined });
         current.settledRequests = [];
       });
@@ -7667,7 +8082,7 @@ describe("queue private evidence", () => {
       expect(initial.ack).not.toHaveProperty("queueProofV1");
       expect(w.ack).not.toHaveProperty("queueProofV1");
       expect(initial.completionObserved).not.toBe(true);
-      f.queue.stateStore.update(key, (queue) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (queue) => {
         queue.work.push(beforeRemoval);
         queue.settledRequests = [];
       });
@@ -7683,7 +8098,7 @@ describe("queue private evidence", () => {
       expect(read(request.requestId)).toEqual(initial);
 
       // A separately authorized message may reuse the text after custody has gone.
-      f.queue.stateStore.update(key, (queue) => {
+      seedSerialQueueFixture(f.queue.stateStore, key, (queue) => {
         queue.work = [];
       });
       const independent = await f.control(reopened)("queue-add", { text: "Original" });

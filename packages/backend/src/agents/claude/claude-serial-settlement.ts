@@ -5,6 +5,7 @@ import {
   type SerialSettlement,
 } from "../../sessions/serial-queue-dispatch";
 import type { ClaudeHostState } from "./claude-host-state";
+import type { QueueStoreIntent } from "../../sessions/queue-store-commit";
 import { completeClaudeHostWork } from "./claude-host-work-completion";
 export type { SerialSettlement } from "../../sessions/serial-queue-dispatch";
 export function isProtectedSerialCompletion(
@@ -56,6 +57,7 @@ export function settleSerialDispatch(
     ) => T,
     writeState?: (result: T) => boolean,
     completingTurn?: boolean,
+    intent?: QueueStoreIntent | ((result: T) => QueueStoreIntent | undefined),
   ) => T,
   scheduling: {
     fenceSerialAcp?: true;
@@ -84,5 +86,9 @@ export function settleSerialDispatch(
     },
     undefined,
     true,
+    (result) =>
+      result.proof
+        ? { action: "settle", itemId: settlement.original.id, proof: result.proof }
+        : undefined,
   );
 }

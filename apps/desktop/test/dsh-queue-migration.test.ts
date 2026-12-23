@@ -1,3 +1,4 @@
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -439,7 +440,7 @@ describe("DSH queue migration journal", () => {
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
       // Shape emitted by the released v4 writer, before the constructive proof applies.
-      f.store.update(f.target.key, (state, db) => {
+      seedSerialQueueFixture(f.store, f.target.key, (state, db) => {
         const item = state.work[0]!;
         item.requestId = randomUUID();
         db.prepare(`UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1')
@@ -485,7 +486,7 @@ describe("DSH queue migration journal", () => {
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
       const { reopened } = f.restart();
-      reopened.update(f.target.key, (state, db) => {
+      seedSerialQueueFixture(reopened, f.target.key, (state, db) => {
         if (shape === "missing journal")
           db.prepare("DELETE FROM dsh_queue_migrations WHERE scope=?").run(f.target.key);
         if (shape === "peer reservation") {
@@ -565,7 +566,7 @@ describe("DSH queue migration journal", () => {
     const otherKey = `${serialQueuePrefix}other:${"e".repeat(64)}`;
     const other = { ...original, requestId: randomUUID(), nativeItemId: "other-native" };
     const addConflict = () =>
-      f.store.update(otherKey, (_state, db) => {
+      seedSerialQueueFixture(f.store, otherKey, (_state, db) => {
         db.prepare("INSERT INTO dsh_queue_migrations (scope,request_id,record) VALUES (?,?,?)").run(
           otherKey,
           other.requestId,
@@ -579,7 +580,7 @@ describe("DSH queue migration journal", () => {
       copy: f.copy,
     });
 
-    f.store.update(otherKey, (_state, db) => {
+    seedSerialQueueFixture(f.store, otherKey, (_state, db) => {
       db.prepare("DELETE FROM dsh_queue_migrations WHERE scope=?").run(otherKey);
     });
     const finish = finishCut(f.migration, f.target, f.copy, 4);
@@ -663,7 +664,7 @@ describe("DSH queue migration journal", () => {
       const content = n.list([id])![0];
       f.admit({}, "accepted", id, content.id);
       const changeCopy = (field: string, value: string | number | null) =>
-        f.store.update(f.target.key, (_state, db) => {
+        seedSerialQueueFixture(f.store, f.target.key, (_state, db) => {
           db.prepare(`UPDATE dsh_queue_migrations SET record=json_set(record,?,?)
             WHERE scope=? AND request_id=?`).run(field, value, f.target.key, id);
         });
@@ -677,7 +678,7 @@ describe("DSH queue migration journal", () => {
           case "missing copy":
             return changeCopy("$.copy", null);
           case "missing row":
-            return f.store.update(f.target.key, (_state, db) => {
+            return seedSerialQueueFixture(f.store, f.target.key, (_state, db) => {
               expect(
                 db
                   .prepare(`DELETE FROM dsh_queue_migrations WHERE scope=? AND request_id=?`)
@@ -696,7 +697,7 @@ describe("DSH queue migration journal", () => {
           case "result request":
           case "result item":
           case "conflict":
-            return f.store.update(f.target.key, (_state, db) => {
+            return seedSerialQueueFixture(f.store, f.target.key, (_state, db) => {
               const statements = {
                 version: "claim_version=9",
                 "result request": "result=json_set(result,'$.requestId','another-request')",
@@ -946,7 +947,7 @@ describe("DSH queue migration journal", () => {
               originRequestId: randomUUID(),
               input: "Independent peer",
             };
-            reopened.stateStore.update(peerKey, (state) => {
+            seedSerialQueueFixture(reopened.stateStore, peerKey, (state) => {
               state.work = [peerItem];
             });
           }
@@ -1161,7 +1162,7 @@ describe("DSH queue migration journal", () => {
       expect((await control(edit.operation, edit)).accepted).toBe(true);
       if (index === 0 && change !== "restore unedited item")
         firstEdition = structuredClone(stored().work[0]!);
-      first.stateStore.update(target.key, (_state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (_state, db) => {
         expect(
           db.prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?").get(editId),
         ).toMatchObject({
@@ -1215,11 +1216,11 @@ describe("DSH queue migration journal", () => {
       dropEdit();
     if (change === "remove predecessor") dropEdit(editIds[0]);
     if (change.startsWith("restore"))
-      first.stateStore.update(target.key, (state) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (state) => {
         state.work[0] = firstEdition;
       });
     if (change.startsWith("lose migration root"))
-      first.stateStore.update(target.key, (_state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (_state, db) => {
         const paths =
           change === "lose migration root and tail proof"
             ? "'$.queueProofV1','$.queueTailV1'"
@@ -1233,7 +1234,7 @@ describe("DSH queue migration journal", () => {
         ).toBe(1);
       });
     if (change === "replace signed journal and input")
-      first.stateStore.update(target.key, (state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (state, db) => {
         const replaced = signCopy({
           ...f.copy,
           content: [{ type: "text", text: "Alternative signed body" }],
@@ -1248,11 +1249,11 @@ describe("DSH queue migration journal", () => {
         ).toBe(1);
       });
     if (change === "substitute body")
-      f.store.update(target.key, (state) => {
+      seedSerialQueueFixture(f.store, target.key, (state) => {
         state.work[0]!.input = "Replacement";
       });
     if (change === "reorder attachments" || change === "flip attachment requirement")
-      first.stateStore.update(target.key, (state) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (state) => {
         const current = state.work[0]!;
         expect(current.requiresAttachments).toBe(true);
         if (change === "flip attachment requirement") {
@@ -1264,7 +1265,7 @@ describe("DSH queue migration journal", () => {
         }
       });
     if (change === "fork the edition chain")
-      first.stateStore.update(target.key, (_state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (_state, db) => {
         expect(
           db
             .prepare(`UPDATE managed_commands SET
@@ -1273,7 +1274,7 @@ describe("DSH queue migration journal", () => {
         ).toBe(1);
       });
     if (change === "disconnect an extra committed edition")
-      first.stateStore.update(target.key, (_state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (_state, db) => {
         expect(
           db
             .prepare(`INSERT INTO managed_commands
@@ -1292,20 +1293,20 @@ describe("DSH queue migration journal", () => {
     ]);
     const column = editReceiptChanges.get(change);
     if (column)
-      first.stateStore.update(target.key, (_state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (_state, db) => {
         expect(
           db.prepare(`UPDATE managed_commands SET ${column} WHERE request_id=?`).run(editId!)
             .changes,
         ).toBe(1);
       });
     if (change === "remove current edit identity" || change === "downgrade to past input proof")
-      first.stateStore.update(target.key, (state) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (state) => {
         const current = state.work[0]!;
         if (change === "remove current edit identity") delete current.dshQueueMigration!.edit;
         else current.input = "First";
       });
     if (change === "lose cut and queue migration marker")
-      first.stateStore.update(target.key, (state, db) => {
+      seedSerialQueueFixture(first.stateStore, target.key, (state, db) => {
         expect(
           db.prepare("DELETE FROM dsh_queue_migrations WHERE request_id=?").run(origin).changes,
         ).toBe(1);
@@ -1407,7 +1408,7 @@ describe("DSH queue migration journal", () => {
       const claim = f.migration.claimCut(f.target, f.copy);
       if (!claim) throw new Error("Expected to claim the exact reclaimed body");
       const { reopened, journal: next } = f.restart();
-      reopened.update(f.target.key, (state, db) => {
+      seedSerialQueueFixture(reopened, f.target.key, (state, db) => {
         if (change === "same-cursor body change") state.work[0]!.input = "Replacement";
         if (change === "new-cursor admission change") {
           db.prepare("UPDATE managed_commands SET claim_version=9 WHERE request_id=?").run(
@@ -1439,7 +1440,7 @@ describe("DSH queue migration journal", () => {
       const original = n.list([id])![0];
       f.admit();
       expect(f.migration.prepare(f.target, original)).toBe("copied");
-      f.store.update(f.target.key, (_state, db) => {
+      seedSerialQueueFixture(f.store, f.target.key, (_state, db) => {
         const attachment = {
           attachmentId,
           mediaType: "image/png",
@@ -1500,7 +1501,7 @@ describe("DSH queue migration journal", () => {
       expect(n.updateQueue).toHaveBeenCalledOnce();
       const reserved = f.migration.read(f.target, id)!.queueId;
       const { reopened, journal: next } = f.restart();
-      reopened.update(f.target.key, (state) => {
+      seedSerialQueueFixture(reopened, f.target.key, (state) => {
         const item = state.work[0]!;
         if (previous === "missing host copy") state.work = [];
         if (previous === "edited host copy") {
@@ -1552,7 +1553,7 @@ describe("DSH queue migration journal", () => {
       }
       if (collision === "another live attempt") {
         const peerKey = `${serialQueuePrefix}other:${"a".repeat(64)}`;
-        f.store.update(peerKey, (state) => {
+        seedSerialQueueFixture(f.store, peerKey, (state) => {
           state.work = [
             {
               id: randomUUID(),
@@ -1717,7 +1718,7 @@ describe("DSH queue migration journal", () => {
           reason: "session-busy",
         });
       if (origin === "missing admission" || origin === "changed migration scope")
-        f.store.update(f.target.key, (_state, db) => {
+        seedSerialQueueFixture(f.store, f.target.key, (_state, db) => {
           const proof =
             origin === "missing admission"
               ? db.prepare("UPDATE managed_commands SET evidence=NULL WHERE request_id=?")
@@ -2065,7 +2066,7 @@ describe("DSH queue migration journal", () => {
     expect(send).not.toHaveBeenCalled();
 
     // An older host could remove the pause despite the unresolved source.
-    queue.stateStore.update(queue.scope(f.target.sessionId)!.key, (state) => {
+    seedSerialQueueFixture(queue.stateStore, queue.scope(f.target.sessionId)!.key, (state) => {
       state.paused = false;
       state.reason = null;
       delete state.queueResumeRequired;

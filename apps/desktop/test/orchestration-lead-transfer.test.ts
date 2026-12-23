@@ -42,6 +42,8 @@ import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lea
 import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
 import type { LeadTransferHandoff } from "../../../packages/backend/src/orchestration/lead-transfer-handoff";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import {
   leadReportAttemptId,
   leadReportDispatchOptions,
@@ -225,11 +227,9 @@ describe("Project Agent lead transfer", () => {
           "INSERT INTO provider_activation_work VALUES ('lead', ?, ?), ('report', ?, 'report-proof'), ('queue', ?, 'queue-proof')",
         )
         .run(source, createdAt, source, source);
-      database
-        .prepare(
-          "UPDATE orchestration_leads SET record=json_set(record,'$.tier',2,'$.teamRevision',9) WHERE session_id=?",
-        )
-        .run(source);
+      seedLeadFixture(registry, source, (current) => {
+        Object.assign(current, { tier: 2, teamRevision: 9 });
+      });
 
       const original = lead(source)!;
       const receipts = database.prepare("SELECT * FROM managed_commands ORDER BY request_id").all();
@@ -338,7 +338,7 @@ describe("Project Agent lead transfer", () => {
   );
 
   it("keeps the source and receipt unchanged on write failure, then can retry", () => {
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.reportDeliveries = [
         { reportId: "report-open", text: "Waiting to send", notBefore: Date.now() + 60_000 },
       ];
@@ -369,7 +369,7 @@ describe("Project Agent lead transfer", () => {
   it("seals an open batch during transfer so the next lead can drain it before its deadline", async () => {
     const reportId = randomUUID();
     const deadline = Date.now() + 60_000;
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.paused = false;
       record.reason = null;
       record.reportDeliveries = [
@@ -479,12 +479,14 @@ describe("Project Agent lead transfer", () => {
     "restart after temporary routing failure",
     "temporary live failure",
     "temporary routing failure",
+    "temporary live failure followed by take rollback",
+    "temporary routing failure followed by take rollback",
   ] as const)(
     "delivers a transferred unattempted AGY report only with its handoff: %s",
     async (proof) => {
       const workspaceId = "workspace-a";
       const report = { reportId: randomUUID(), text: "Carried report" };
-      registry.update(source, (current) => {
+      seedLeadFixture(registry, source, (current) => {
         current.paused = false;
         current.reason = null;
         current.reportDeliveries = [
@@ -528,9 +530,11 @@ describe("Project Agent lead transfer", () => {
         native,
       );
       let refused = false;
+      const failsReadingLive = proof.startsWith("temporary live failure");
+      const takeRollsBack = proof.endsWith("take rollback");
       const temporary =
-        proof === "temporary live failure" ||
-        proof === "temporary routing failure" ||
+        failsReadingLive ||
+        proof.startsWith("temporary routing failure") ||
         proof === "route blocked twice" ||
         proof === "route failure then lost handoff" ||
         proof === "independent report temporarily unavailable" ||
@@ -573,7 +577,8 @@ describe("Project Agent lead transfer", () => {
             ).toBe(1);
           if (ordinary && !refuseOnce && result.accepted === true) {
             const key = queue.scope(target)!.key;
-            queue.stateStore.update(key, (state) => {
+            // Seed the earlier briefing's terminal state outside the runtime writer.
+            seedSerialQueueFixture(queue.stateStore, key, (state) => {
               for (const item of state.work)
                 if (item.id !== result.queuedSubmission?.id) item.status = "succeeded";
             });
@@ -601,7 +606,7 @@ describe("Project Agent lead transfer", () => {
       const reports = new MessageLeadReports({
         dataDir: () => root,
         live: (id) => {
-          if (proof === "temporary live failure" && offers.length && !refused) {
+          if (failsReadingLive && offers.length && !refused) {
             refused = true;
             return Promise.reject("session-unavailable");
           }
@@ -625,7 +630,7 @@ describe("Project Agent lead transfer", () => {
         loadWebIfNeeded: () => {
           if (
             temporary &&
-            proof !== "temporary live failure" &&
+            !failsReadingLive &&
             offers.length &&
             routingBlocks < (proof === "route blocked twice" ? 2 : 1)
           ) {
@@ -655,7 +660,7 @@ describe("Project Agent lead transfer", () => {
               if (proof === "lost before first offer") removeTransferProof();
               if (firstProjectionLost) dropProjection();
               if (independentReport)
-                service.registry.update(target, (current) => {
+                seedLeadFixture(service.registry, target, (current) => {
                   (current.reportDeliveries ??= []).push(report);
                 });
             },
@@ -806,7 +811,34 @@ describe("Project Agent lead transfer", () => {
               .run(transferRequest.requestId).changes,
           ).toBe(1);
         const due = receiver.reportDeliveries?.[0]?.retryAt ?? Date.now();
-        for (const offset of [1, 300_000, 900_000]) await service.catchUp(due + offset);
+        if (takeRollsBack) {
+          const take = vi.spyOn(service.registry, "beginReportAttempt");
+          const currentReport = receiver.reportDeliveries?.[0];
+          expect(currentReport).toMatchObject({ reportId: report.reportId, attempted: true });
+          database.exec(`CREATE TRIGGER rollback_report_take BEFORE UPDATE OF record ON orchestration_leads
+            WHEN NEW.session_id='lead-target' AND OLD.session_id=NEW.session_id
+              AND json_extract(OLD.record,'$.revision')=${receiver.revision}
+              AND json_extract(NEW.record,'$.revision')=${receiver.revision + 1}
+              AND json_extract(OLD.record,'$.reportDeliveries[0].reportId')='${report.reportId}'
+              AND json_extract(OLD.record,'$.reportDeliveries[0].attempted')=1
+              AND json_extract(NEW.record,'$.reportDeliveries')=json_extract(OLD.record,'$.reportDeliveries')
+            BEGIN SELECT RAISE(ABORT,'fixture report take rollback'); END`);
+          try {
+            await service.catchUp(due + 1);
+            expect(take.mock.results.filter(({ type }) => type === "throw")).toEqual([
+              expect.objectContaining({
+                value: expect.objectContaining({ message: "fixture report take rollback" }),
+              }),
+            ]);
+            expect(lead(target)?.reportDeliveries).toMatchObject([report]);
+            expect(control.mock.calls.filter(([value]) => value.text === report.text)).toEqual([]);
+          } finally {
+            database.exec("DROP TRIGGER rollback_report_take");
+            take.mockRestore();
+          }
+        } else await service.catchUp(due + 1);
+        for (const offset of [300_000, 900_000, 1_800_000, 3_600_000])
+          await service.catchUp(due + offset);
         if (
           temporary ||
           lostOnRetry ||
@@ -1023,8 +1055,8 @@ describe("Project Agent lead transfer", () => {
       },
     };
     expect(() =>
-      registry.transfer(request, ctx, (_previous, next) => {
-        next.reportDeliveries = [{ reportId: request.requestId, text: "Briefing" }];
+      registry.transfer(request, ctx, (previous, next, db, todos) => {
+        prependLeadTransferBriefing(next, request.requestId, previous, briefEvidence, db, todos);
         authorized = false;
       }),
     ).toThrow("workspace-not-authorized");
@@ -1178,7 +1210,7 @@ describe("Project Agent lead transfer", () => {
       }),
     );
     const deadline = Date.now() + 60_000;
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.paused = false;
       record.reason = null;
       record.reportDeliveries = [
@@ -1248,7 +1280,7 @@ describe("Project Agent lead transfer", () => {
   });
 
   it("replays post-commit work only while the transferred lead generation is current", async () => {
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "unconfirmed", text: "Waiting for the original target", attempted: true },
       ];
@@ -1367,7 +1399,7 @@ describe("Project Agent lead transfer", () => {
     );
     const adapter = { queued: async () => [group, uncertain, delivered], check: verify };
     const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "sealed", text: "Last coalesced report", notBefore: Date.now() + 60_000 },
       ];
@@ -1423,7 +1455,7 @@ describe("Project Agent lead transfer", () => {
 
   it("keeps the original receipt target for an attempted report after transfer", async () => {
     const before = registry.get(source)!;
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "maybe-sent", text: "In flight", attempted: true },
         { reportId: "sent", text: "Already sent", attempted: true },
@@ -1473,7 +1505,8 @@ describe("Project Agent lead transfer", () => {
       verifyTarget: { sessionId: source, requestId: "old-request" },
     };
     const ordinary = { reportId: "ordinary", text: "Ready report" };
-    registry.transfer(input(), context(), (_original, next) => {
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
       next.paused = false;
       next.reason = null;
       next.reportDeliveries = [fenced, ordinary];
@@ -1487,7 +1520,7 @@ describe("Project Agent lead transfer", () => {
         upgrading: () => false,
       });
     expect(nextReport()).toMatchObject(ordinary);
-    registry.update(target, (next) => {
+    seedLeadFixture(registry, target, (next) => {
       next.reportDeliveries = next.reportDeliveries?.filter(
         ({ reportId }) => reportId !== ordinary.reportId,
       );
@@ -1543,7 +1576,8 @@ describe("Project Agent lead transfer", () => {
       attempted: true,
       verifyTarget: { sessionId: source, requestId: "independent-request" },
     } satisfies ReportDelivery;
-    registry.transfer(input(), context(), (_original, next) => {
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
       next.reportDeliveries = [old, independent];
     });
     const check = vi.fn<LeadReportTransferAdapter["check"]>(
@@ -1588,7 +1622,7 @@ describe("Project Agent lead transfer", () => {
         attempted: true,
       } as const;
       if (!enumerated)
-        registry.update(source, (entry) => {
+        seedLeadFixture(registry, source, (entry) => {
           entry.reportDeliveries = [report];
         });
       const { reportId, text } = report;
@@ -1659,7 +1693,7 @@ describe("Project Agent lead transfer", () => {
           .run(reportId);
       else if (evidence === "missing")
         database.prepare("DELETE FROM managed_commands WHERE request_id=?").run(reportId);
-      else if (evidence === "hold")
+      else if (evidence === "hold") {
         registry.create({
           sessionId: "other-lead",
           deviceId,
@@ -1667,14 +1701,17 @@ describe("Project Agent lead transfer", () => {
           scope: defaultLeadScope([workspaceId]),
           paused: false,
           reason: null,
-          providerParkedReports: [
+        });
+        seedLeadFixture(registry, "other-lead", (other) => {
+          other.providerParkedReports = [
             {
               ...report,
               verifyTarget: { sessionId: source, requestId: reportId },
               failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
             },
-          ],
+          ];
         });
+      }
       const transfer = () =>
         registry.transfer(input(), context(), (original, next, snapshot) =>
           transfers.prepare(plan, original, next, snapshot),
@@ -1706,7 +1743,8 @@ describe("Project Agent lead transfer", () => {
   );
 
   it("keeps an AGY hard hold when a later read would clear the old ordinary target", async () => {
-    registry.transfer(input(), context(), (_original, next) => {
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
       next.reportDeliveries = [
         {
           reportId: "held",
@@ -1720,7 +1758,7 @@ describe("Project Agent lead transfer", () => {
     const check = vi.fn<LeadReportTransferAdapter["check"]>(
       async (_target, _id, _device, _withdraw, _expected, _mayWithdraw, witness) => {
         witness?.(() => true);
-        registry.update(target, (next) => {
+        seedLeadFixture(registry, target, (next) => {
           next.reportDeliveries![0]!.failure = { phase: "confirmation", code: "outcome-unknown" };
         });
         return "clear";
@@ -1943,10 +1981,10 @@ describe("Project Agent lead transfer", () => {
 
     it("checks the raw workspace of an unsupported Worker and moves its record intact", async () => {
       const unsupported = { ...lane, agent: "future-agent", workspaceId: "workspace-c" };
-      const stored = { ...lead(source)!, lanes: [unsupported] };
-      database
-        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
-        .run(JSON.stringify(stored), source);
+      seedLeadFixture(registry, source, (current) => {
+        current.lanes = [unsupported as Lane];
+      });
+      const stored = lead(source)!;
       expect(registry.get(source)?.lanes).toEqual([]);
 
       await expect(transfer(handoffFor(["workspace-a", "workspace-b"]))).rejects.toThrow(
@@ -2036,13 +2074,15 @@ describe("Project Agent lead transfer", () => {
   });
 
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
-    const previous = lead(source)!;
-    const request = input();
-    const result = registry.transfer(request, context(), (original, next, db, todos) => {
-      next.reportDeliveries = [
+    seedLeadFixture(registry, source, (current) => {
+      current.reportDeliveries = [
         { reportId: "regular", text: "Waiting", occurredAt: 9 },
         { reportId: "quit", text: "Quit", quitLaneId: lane.id, occurredAt: 8 },
       ];
+    });
+    const previous = lead(source)!;
+    const request = input();
+    const result = registry.transfer(request, context(), (original, next, db, todos) => {
       const evidence = {
         cutoffAt: 10,
         tasks: [
@@ -2056,8 +2096,9 @@ describe("Project Agent lead transfer", () => {
       prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
       const briefing = next.reportDeliveries[0]!;
       prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
-      orderUsageBacklog(next, () => true);
-      expect(next.reportDeliveries[0]).toEqual(briefing);
+      const replay = structuredClone(next);
+      orderUsageBacklog(replay, () => true);
+      expect(replay.reportDeliveries![0]).toEqual(briefing);
       expect(next.reportDeliveries).toHaveLength(3);
       expect(briefing.kind).toBe("lead-briefing");
       expect(briefing.text).toContain("Task after fork");
@@ -2071,9 +2112,10 @@ describe("Project Agent lead transfer", () => {
         upgrading: () => false,
       };
       expect(selectLeadReportForDispatch(next, due)).toBe(briefing);
-      briefing.retryAt = 11;
-      expect(selectLeadReportForDispatch(next, { ...due, regular: true })).toBeUndefined();
-      expect(selectLeadReportForDispatch(next, { ...due, now: 11 })).toBe(briefing);
+      const replayedBriefing = replay.reportDeliveries![0]!;
+      replayedBriefing.retryAt = 11;
+      expect(selectLeadReportForDispatch(replay, { ...due, regular: true })).toBeUndefined();
+      expect(selectLeadReportForDispatch(replay, { ...due, now: 11 })).toBe(replayedBriefing);
       expect(
         nextLeadReport(next.reportDeliveries, ({ kind }) => kind !== "lead-briefing", true),
       ).toBeUndefined();

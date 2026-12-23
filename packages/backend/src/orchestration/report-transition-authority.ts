@@ -1,7 +1,7 @@
 import type { ReportDelivery } from "../report-delivery";
 import type { TransitionReportAction } from "../sessions/transition-authority";
 import { stableJson } from "../sessions/control-fingerprint";
-import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
+import { transitionAuthority } from "../sessions/transition-authority";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
 
@@ -106,7 +106,7 @@ export function permitReportRemoval(
   report: Readonly<ReportDelivery>,
   expected: Readonly<ReportDelivery>,
   disposition: "remove" | "retain" | "renew",
-): boolean {
+) {
   const writes = [`report:delivery:${disposition}`];
   const facts = reportTransitionFacts({
     action: "clear",
@@ -120,108 +120,6 @@ export function permitReportRemoval(
     writes,
   });
   const decision = transitionAuthority({ kind: "report", ...facts });
-  if (decision.effect !== "allow-clear") return false;
-  consumeTransitionPermit(decision.permit, "clear", facts.objectId, writes);
-  return true;
-}
-
-function reportCommitState(lead: Readonly<Omit<Lead, "lanes">> | null) {
-  if (!lead) return null;
-  const {
-    sessionId,
-    createdAt,
-    revision,
-    reportDeliveries,
-    providerParkedReports,
-    pendingReports,
-    pendingReportParts,
-    pendingQuitReports,
-    deliveringReports,
-    legacyUnconfirmedReports,
-    autoTurns,
-    recentAutoTurns,
-    autoTurnWarning,
-  } = lead;
-  return {
-    sessionId,
-    createdAt,
-    revision,
-    reports: {
-      reportDeliveries,
-      providerParkedReports,
-      pendingReports,
-      pendingReportParts,
-      pendingQuitReports,
-      deliveringReports,
-      legacyUnconfirmedReports,
-      autoTurns,
-      recentAutoTurns,
-      autoTurnWarning,
-    },
-  };
-}
-
-/** Commit all report fields on this exact Lead generation in the existing write transaction. */
-export function authorizeLeadReportCommit(
-  database: DatabaseSync,
-  sessionId: string,
-  observed: Readonly<Omit<Lead, "lanes">> | null,
-  next: Readonly<Omit<Lead, "lanes">> | null,
-): void {
-  const stored = database
-    .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
-    .get(sessionId);
-  const current = typeof stored?.record === "string" ? JSON.parse(stored.record) : null;
-  const previous = reportCommitState(observed);
-  if (stableJson(reportCommitState(current)) !== stableJson(previous))
-    throw new Error("control-outcome-unconfirmed");
-  const proposed = reportCommitState(next);
-  const subject = stableJson([sessionId, previous, proposed]);
-  const before = previous?.reports;
-  const after = proposed?.reports;
-  const writes = Object.keys(before ?? after ?? {})
-    .sort()
-    .filter(
-      (key) =>
-        stableJson(before?.[key as keyof typeof before]) !==
-        stableJson(after?.[key as keyof typeof after]),
-    );
-  const decision = transitionAuthority({
-    kind: "lead-report-commit",
-    previous,
-    proposed,
-    sessionId,
-    inTransaction: database.isTransaction,
-  });
-  if (decision.effect !== "allow-lead-report-commit")
-    throw new Error("control-outcome-unconfirmed");
-  consumeTransitionPermit(
-    decision.permit,
-    "lead-report-commit",
-    subject,
-    writes.length ? writes : ["unchanged"],
-  );
-}
-
-export function saveLeadWithReportCommit(
-  database: DatabaseSync,
-  sessionId: string,
-  before: Readonly<Omit<Lead, "lanes">> | null,
-  next: Omit<Lead, "lanes"> & { lanes: unknown[] },
-): void {
-  authorizeLeadReportCommit(database, sessionId, before, next);
-  database
-    .prepare(
-      "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-    )
-    .run(sessionId, JSON.stringify(next));
-}
-
-export function deleteLeadWithReportCommit(
-  database: DatabaseSync,
-  sessionId: string,
-  before: Readonly<Lead>,
-): void {
-  authorizeLeadReportCommit(database, sessionId, before, null);
-  database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+  if (decision.effect === "allow-clear")
+    return { permit: decision.permit, objectId: facts.objectId, writes };
 }

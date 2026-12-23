@@ -30,6 +30,7 @@ import { codexAttributionChanged } from "./scope-versions";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { notifyManagedCommandResolution } from "./sessions/managed-command-resolutions";
 import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
+import { registerWriteGuards } from "./sessions/queued-upload-write";
 import { managedLedgerPath } from "./sessions/read-delivery-database";
 import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
@@ -113,8 +114,10 @@ export function openManagedLedger(
     if (
       tables.count === 3 &&
       ["evidence", "device_id", "claim_version", "prune_after"].every((name) => columns.has(name))
-    )
+    ) {
+      registerWriteGuards(database);
       return database;
+    }
     beginManagedLedgerWrite(database);
     database.exec(
       "CREATE TABLE IF NOT EXISTS managed_sessions(id TEXT PRIMARY KEY, record TEXT NOT NULL);" +
@@ -133,6 +136,7 @@ export function openManagedLedger(
       );
     if (!migratedColumns.has("prune_after")) addManagedReceiptRetention(database);
     database.exec("COMMIT");
+    registerWriteGuards(database);
     return database;
   } catch (error) {
     try {

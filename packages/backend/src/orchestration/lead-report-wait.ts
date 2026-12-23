@@ -3,8 +3,9 @@ import { reportDeliverySources, reportPartsSources } from "./report-sources";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { DatabaseSync } from "node:sqlite";
 import { permitReportRemoval, reportTransitionFacts } from "./report-transition-authority";
-import { transitionAuthority, consumeTransitionPermit } from "../sessions/transition-authority";
+import { transitionAuthority } from "../sessions/transition-authority";
 import { leadReportRequestId } from "./report-request-id";
+import { commitLeadReportEffect } from "./lead-report-commit";
 
 export function settleLeadReportDelivery(
   registry: LeadRegistry,
@@ -43,9 +44,15 @@ export function settleLeadReportDelivery(
       });
       const decision = transitionAuthority({ kind: "report", ...facts });
       if (decision.effect !== "allow-settle") return;
-      consumeTransitionPermit(decision.permit, "settle", facts.objectId, writes);
-      current.reportDeliveries!.splice(index, 1);
-      const counted = countTurn && commitTurn(current);
+      const counted = commitLeadReportEffect(
+        current,
+        "settle",
+        { permit: decision.permit, objectId: facts.objectId, writes },
+        () => {
+          current.reportDeliveries!.splice(index, 1);
+          return countTurn && commitTurn(current);
+        },
+      );
       return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
     },
     true,
@@ -60,9 +67,12 @@ export function removeUnauthorizedQuitReport(
 ): void {
   registry.updateMatchingReport(owner, report, (current, index, database) => {
     const entry = current.reportDeliveries![index]!;
-    if (allowed(current) || !permitReportRemoval(database, current, entry, report, "remove"))
-      return;
-    current.reportDeliveries!.splice(index, 1);
+    if (allowed(current)) return;
+    const permit = permitReportRemoval(database, current, entry, report, "remove");
+    if (!permit) return;
+    commitLeadReportEffect(current, "clear", permit, () =>
+      current.reportDeliveries!.splice(index, 1),
+    );
     return true;
   });
 }

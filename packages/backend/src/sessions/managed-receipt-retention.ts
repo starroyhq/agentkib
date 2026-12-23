@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beginSqliteWrite } from "../sqlite-lock-timing";
+import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 
 const retentionMs = 7 * 24 * 60 * 60 * 1_000;
 const batchSize = 32;
@@ -83,20 +84,38 @@ export function ageManagedReceipts(database: DatabaseSync, now: number): number 
       WHERE ${overdue} ORDER BY prune_after LIMIT ?`)
       .all(now, batchSize) as { request_id: string }[];
     const read = database.prepare(
-      "SELECT evidence,result FROM managed_commands WHERE request_id=?",
+      `SELECT request_id,evidence,result,prune_after FROM managed_commands
+       WHERE request_id=? AND ${overdue}`,
     );
     const update = database.prepare(
-      "UPDATE managed_commands SET evidence=?,result=?,prune_after=0 WHERE request_id=?",
+      `UPDATE managed_commands SET evidence=?,result=?,prune_after=0
+       WHERE request_id=? AND evidence IS ? AND result IS ? AND prune_after=?`,
     );
     let bytes = 0;
     let processed = 0;
     for (const { request_id } of rows) {
-      const row = read.get(request_id) as { evidence: string | null; result: string };
-      update.run(
-        stripLargeFields(row.evidence, payloadFields),
-        stripLargeFields(row.result, resultPayloadFields),
-        request_id,
-      );
+      const row = read.get(request_id, now) as
+        | {
+            request_id: string;
+            evidence: string | null;
+            result: string;
+            prune_after: number;
+          }
+        | undefined;
+      if (!row) continue;
+      const evidence = stripLargeFields(row.evidence, payloadFields);
+      const result = stripLargeFields(row.result, resultPayloadFields);
+      authorizeQueueEvidenceWrite("retain", request_id, row.request_id, [
+        row,
+        evidence,
+        result,
+        now,
+      ]);
+      if (
+        update.run(evidence, result, request_id, row.evidence, row.result, row.prune_after)
+          .changes !== 1
+      )
+        throw new Error("control-outcome-unconfirmed");
       processed++;
       bytes += Buffer.byteLength(row.evidence ?? "") + Buffer.byteLength(row.result);
       if (bytes >= batchBytes) break;

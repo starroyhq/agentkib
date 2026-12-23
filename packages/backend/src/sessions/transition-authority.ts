@@ -1,4 +1,5 @@
 import { stableJson } from "./control-fingerprint";
+import type { ReportDelivery } from "../report-delivery";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -21,6 +22,13 @@ import {
  */
 export type TransitionIntent =
   | {
+      kind: "report-draft-effect";
+      action: ReportDraftAction;
+      subject: string;
+      before: ReportDraftState;
+      after: ReportDraftState;
+    }
+  | {
       kind: "queue-evidence-write";
       subject: string;
       visibleOwner: string;
@@ -31,6 +39,9 @@ export type TransitionIntent =
         | "retain"
         | "withdrawal"
         | "attachment"
+        | "attachment-started"
+        | "attachment-ended"
+        | "attachment-withdrawn"
         | "prepare"
         | "dispatch"
         | "settle";
@@ -46,20 +57,6 @@ export type TransitionIntent =
       subject: string;
       deadline: number;
       observedAt: number;
-    }
-  | {
-      kind: "queue-store";
-      scope: string;
-      previous: QueueStoreVersion | null;
-      next: QueueStoreVersion | null;
-      inTransaction: boolean;
-    }
-  | {
-      kind: "lead-report-commit";
-      previous: Readonly<LeadReportCommitState> | null;
-      proposed: Readonly<LeadReportCommitState> | null;
-      sessionId: string;
-      inTransaction: boolean;
     }
   | {
       kind: "checked-delivery";
@@ -114,7 +111,15 @@ export type TransitionIntent =
       writes: readonly string[];
     }
   | {
+      kind: "queue-handoff";
+      inTransaction: boolean;
+      subject: string;
+      H: EvidenceVector["H"];
+      G: EvidenceVector["G"];
+    }
+  | {
       kind: "queue-prepare";
+      inTransaction: boolean;
       subject: string;
       requested: string;
       current: string;
@@ -160,14 +165,6 @@ export type TransitionReportAction =
   | "clear"
   | "park";
 
-export type LeadReportCommitState = {
-  sessionId: string;
-  createdAt: string;
-  revision: number;
-  reports: Readonly<Record<string, unknown>>;
-};
-type QueueStoreVersion = { revision: number; bootId?: string; payload: string };
-
 export type TransitionAction =
   | "admit"
   | "edit"
@@ -212,11 +209,10 @@ export type TransitionEffect =
   | "allow-briefing"
   | "allow-clear"
   | "allow-park"
-  | "allow-lead-report-commit"
-  | "allow-queue-store"
   | "allow-control-receipt-commit"
   | "allow-queue-evidence-write"
-  | "allow-queue-change";
+  | "allow-queue-change"
+  | "allow-report-draft-effect";
 
 const permitBrand = Symbol("transition-permit");
 
@@ -326,7 +322,145 @@ const effectForEvidence: Readonly<
   reject: "reject",
 };
 
+type ReportDraftState = Readonly<{
+  reportDeliveries: readonly ReportDelivery[];
+  providerParkedReports: readonly ReportDelivery[];
+  pendingReports: unknown;
+  pendingReportParts: unknown;
+  pendingQuitReports: unknown;
+  deliveringReports: unknown;
+  legacyUnconfirmedReports: unknown;
+  reportRetryable: boolean;
+  autoTurns: number;
+  recentAutoTurns: unknown;
+  autoTurnWarning: unknown;
+}>;
+
+const turnFields = ["autoTurns", "recentAutoTurns", "autoTurnWarning"] as const;
+const heldFields = ["pendingReports", "pendingReportParts"] as const;
+const reportDraftFields = {
+  attempt: ["reportDeliveries"],
+  retry: ["reportDeliveries"],
+  settle: ["reportDeliveries", ...turnFields],
+  return: ["reportDeliveries"],
+  collect: ["reportDeliveries", ...heldFields],
+  briefing: ["reportDeliveries"],
+  clear: ["reportDeliveries", ...heldFields, "legacyUnconfirmedReports"],
+  seal: ["reportDeliveries"],
+  count: turnFields,
+  resetCount: turnFields,
+  resume: ["reportDeliveries", "providerParkedReports", ...heldFields],
+  prune: ["reportDeliveries", ...heldFields, "legacyUnconfirmedReports"],
+  compact: [...heldFields, "pendingQuitReports"],
+  upgrade: [
+    "reportDeliveries",
+    ...heldFields,
+    "pendingQuitReports",
+    "deliveringReports",
+    "legacyUnconfirmedReports",
+    "reportRetryable",
+  ],
+  park: [
+    "reportDeliveries",
+    "providerParkedReports",
+    ...heldFields,
+    "pendingQuitReports",
+    "legacyUnconfirmedReports",
+  ],
+  transfer: ["reportDeliveries"],
+} as const satisfies Record<string, readonly (keyof ReportDraftState)[]>;
+
+export type ReportDraftAction = keyof typeof reportDraftFields;
+
+function reportDraftDeltaAllowed(
+  action: ReportDraftAction,
+  before: ReportDraftState,
+  after: ReportDraftState,
+) {
+  const { reportDeliveries: old } = before;
+  const { reportDeliveries: next } = after;
+  const same = (a: unknown, b: unknown) => stableJson(a) === stableJson(b);
+  const nextReports = new Map(next.map((item) => [item.reportId, item]));
+  const changed = old.filter((item) => !same(item, nextReports.get(item.reportId)));
+  const oldIds = new Set(old.map(({ reportId }) => reportId));
+  const added = next.filter(({ reportId }) => !oldIds.has(reportId));
+  switch (action) {
+    case "attempt":
+      return (
+        !added.length &&
+        changed.length === 1 &&
+        same(nextReports.get(changed[0]!.reportId), { ...changed[0], attempted: true })
+      );
+    case "retry": {
+      if (added.length || changed.length !== 1) return false;
+      const { attempts: _attempts, retryAt: _retryAt, failure: _failure, ...item } = changed[0]!;
+      const entry = nextReports.get(item.reportId);
+      return (
+        !!entry &&
+        same(entry, {
+          ...item,
+          attempts: entry.attempts,
+          retryAt: entry.retryAt,
+          failure: entry.failure,
+        })
+      );
+    }
+    case "settle": {
+      if (added.length || changed.length !== 1) return false;
+      const member = changed[0]!;
+      const entry = nextReports.get(member.reportId);
+      return (
+        !entry ||
+        (!!member.verifyTarget &&
+          !entry.verifyTarget &&
+          same(entry, {
+            ...member,
+            verifyTarget: undefined,
+            attempted: entry.attempted,
+            retryAt: undefined,
+            failure: undefined,
+          }))
+      );
+    }
+    case "return":
+    case "briefing":
+      return added.length === 1 && !changed.length;
+    case "collect":
+    case "seal":
+      return (
+        (action === "collect" || !added.length) &&
+        changed.every(
+          (item) =>
+            !item.attempted &&
+            !item.verifyTarget &&
+            Number.isFinite(item.notBefore) &&
+            nextReports.has(item.reportId),
+        )
+      );
+    case "resume":
+      return changed.every(
+        (item) =>
+          !item.attempted &&
+          !item.verifyTarget &&
+          item.failure?.code === "usage-limit" &&
+          (nextReports.has(item.reportId) ||
+            next.some((merged) => merged.parts?.some(({ text }) => text === item.text))),
+      );
+    default:
+      return true;
+  }
+}
+
+export function reportDraftWrites(before: ReportDraftState, after: ReportDraftState) {
+  return (Object.keys(before) as (keyof ReportDraftState)[])
+    .sort()
+    .filter((field) => stableJson(before[field]) !== stableJson(after[field]));
+}
+
 /** Evaluate immutable facts and issue permission for one matching write. */
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "report-draft-effect" }>,
+): { effect: "allow-report-draft-effect"; permit: TransitionPermit } | { effect: "reject" };
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "queue-change" }>,
 ): { effect: "allow-queue-change"; permit: TransitionPermit } | { effect: "reject" };
@@ -339,12 +473,6 @@ export function transitionAuthority(
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "native-frame" }>,
 ): { effect: "allow-native-write"; permit: TransitionPermit } | { effect: "reject" };
-export function transitionAuthority(
-  intent: Extract<TransitionIntent, { kind: "queue-store" }>,
-): { effect: "allow-queue-store"; permit: TransitionPermit } | { effect: "reject" };
-export function transitionAuthority(
-  intent: Extract<TransitionIntent, { kind: "lead-report-commit" }>,
-): { effect: "allow-lead-report-commit"; permit: TransitionPermit } | { effect: "reject" };
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "checked-delivery" }>,
 ): { effect: DeliveryTransition; transition: DeliveryTransition; permit?: TransitionPermit };
@@ -370,6 +498,9 @@ export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "migration-write" }>,
 ): { effect: "allow-migration-write"; permit: TransitionPermit } | { effect: "reject" };
 export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-handoff" }>,
+): { effect: "allow-handoff"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "queue-prepare" }>,
 ): { effect: "allow-prepare"; permit: TransitionPermit } | { effect: "reject" };
 export function transitionAuthority(
@@ -381,6 +512,21 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
   effect: TransitionEffect;
   permit?: TransitionPermit;
 } {
+  if (intent.kind === "report-draft-effect") {
+    const writes = reportDraftWrites(intent.before, intent.after);
+    const allowed: readonly string[] = reportDraftFields[intent.action];
+    if (
+      !writes.length ||
+      !writes.every((field) => allowed.includes(field)) ||
+      !reportDraftDeltaAllowed(intent.action, intent.before, intent.after)
+    )
+      return { effect: "reject" };
+    return {
+      effect: "allow-report-draft-effect",
+      permit: issueTransitionPermit(intent.action, intent.subject, writes),
+    };
+  }
+
   if (intent.kind === "delivery") {
     const transition = queueDeliveryTransition(intent.stage, intent.verdict, intent.revoked);
     return { effect: transition, transition };
@@ -408,49 +554,6 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     return {
       effect: "allow-queue-evidence-write",
       permit: issueTransitionPermit(intent.write, intent.subject, [`command:${intent.write}`]),
-    };
-  }
-
-  if (intent.kind === "lead-report-commit") {
-    const { previous, proposed, sessionId } = intent;
-    if (
-      !intent.inTransaction ||
-      (previous && previous.sessionId !== sessionId) ||
-      (proposed && proposed.sessionId !== sessionId) ||
-      (previous && proposed && previous.revision > proposed.revision)
-    )
-      return { effect: "reject" };
-    const before = previous?.reports ?? {};
-    const after = proposed?.reports ?? {};
-    const writes = [...new Set([...Object.keys(before), ...Object.keys(after)])]
-      .sort()
-      .filter((key) => stableJson(before[key]) !== stableJson(after[key]));
-    if (previous && proposed && previous.createdAt !== proposed.createdAt && writes.length)
-      return { effect: "reject" };
-    return {
-      effect: "allow-lead-report-commit",
-      permit: issueTransitionPermit(
-        "lead-report-commit",
-        stableJson([sessionId, previous, proposed]),
-        writes.length ? writes : ["unchanged"],
-      ),
-    };
-  }
-
-  if (intent.kind === "queue-store") {
-    const { scope, previous, next } = intent;
-    if (
-      !intent.inTransaction ||
-      !scope ||
-      (next && !Number.isSafeInteger(next.revision)) ||
-      (previous && next && previous.revision > next.revision)
-    )
-      return { effect: "reject" };
-    return {
-      effect: "allow-queue-store",
-      permit: issueTransitionPermit("queue-store", stableJson([scope, previous, next]), [
-        "queue:stored-state",
-      ]),
     };
   }
 
@@ -501,12 +604,24 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     };
   }
 
+  if (intent.kind === "queue-handoff") {
+    if (!intent.inTransaction || intent.H !== "P" || intent.G !== "P") return { effect: "reject" };
+    return {
+      effect: "allow-handoff",
+      permit: issueTransitionPermit("queue-store-handoff", intent.subject, ["queue:item:dispatch"]),
+    };
+  }
+
   if (intent.kind === "queue-prepare") {
-    if (intent.requested !== intent.current || intent.bootId !== intent.expectedBootId)
+    if (
+      !intent.inTransaction ||
+      intent.requested !== intent.current ||
+      intent.bootId !== intent.expectedBootId
+    )
       return { effect: "reject" };
     return {
       effect: "allow-prepare",
-      permit: issueTransitionPermit("prepare", intent.subject, ["queue:item:claim"]),
+      permit: issueTransitionPermit("queue-store-claim", intent.subject, ["queue:item:claim"]),
     };
   }
 

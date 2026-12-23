@@ -14,7 +14,7 @@ const locations = {
   "private.edit": [
     ["sessions/queue-private-evidence.ts", "queueProofV1: appendQueueProof("],
     [
-      "agents/claude/claude-host-state.ts",
+      "agents/claude/claude-host-queue-command.ts",
       "evidence: { ...evidence, ...queueProof(state.work, result, fingerprint, evidence) },",
     ],
   ],
@@ -42,14 +42,14 @@ const locations = {
   "private.prepare": [
     [
       "agents/claude/claude-host-state.ts",
-      "if (capture && scope) capture(freezeQueuedProof(database, item, scope));",
+      "const frozenProof = target && freezeQueuedProof(database, item, target);",
     ],
   ],
   "private.dispatch-claim": [
     ["sessions/control-claim-observation.ts", "scheduledQueueProof(database, dispatch, {"],
   ],
   "private.dispatch-handoff": [
-    ["sessions/serial-session-queue.ts", "assertSerialQueueWrite("],
+    ["sessions/serial-queue-reservation.ts", "const permit = authorizeSerialQueueHandoff("],
     [
       "sessions/serial-queue-dispatch.ts",
       '(versioned.status === "verified" && versioned.latestAttempt === request.requestId)) &&',
@@ -74,7 +74,10 @@ const locations = {
   ],
   "private.retain": [
     ["sessions/queue-private-evidence.ts", "WHERE key IN ('queueProofV1','queueTailV1')"],
-    ["sessions/managed-receipt-retention.ts", "stripLargeFields(row.evidence, payloadFields),"],
+    [
+      "sessions/managed-receipt-retention.ts",
+      "const evidence = stripLargeFields(row.evidence, payloadFields);",
+    ],
   ],
   "queue.admit": [
     [
@@ -104,14 +107,21 @@ const locations = {
     ["sessions/serial-session-queue.ts", "permit.item.id === request.itemId &&"],
     ["sessions/serial-session-queue.ts", "permit.revision === request.expectedRevision &&"],
     [
-      "sessions/serial-queue-dispatch.ts",
-      'consumeTransitionPermit(decision.permit, "prepare", subject, ["queue:item:claim"]);',
+      "sessions/serial-queue-reservation.ts",
+      'if (decision.effect !== "allow-prepare") throw new Error("stale-schedule-item");',
     ],
-    ["agents/claude/claude-host-state.ts", "authorize?.(item, state);"],
+    [
+      "agents/claude/claude-host-state.ts",
+      "const permit = this.#reservations.authorizePreparation(",
+    ],
+    [
+      "sessions/queue-store-commit.ts",
+      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
+    ],
   ],
   "queue.replay": [
     ["sessions/control-receipts.ts", "if (previous.fingerprint !== fingerprint)"],
-    ["agents/claude/claude-host-state.ts", "if (previous !== undefined) return previous;"],
+    ["agents/claude/claude-host-queue-command.ts", "if (previous !== undefined) return previous;"],
   ],
   "queue.edit": [
     ["sessions/serial-session-queue.ts", "if (access.unconfirmed || !verified(item))"],
@@ -124,12 +134,12 @@ const locations = {
     ],
   ],
   "queue.dispatch": [
-    ["sessions/serial-session-queue.ts", "assertQueuedDispatchAttempt(item, permit.item);"],
+    ["sessions/serial-queue-reservation.ts", "assertQueuedDispatchAttempt(item, held.item);"],
     ["sessions/serial-session-queue.ts", "markDispatch();"],
-    ["sessions/serial-session-queue.ts", "assertSerialQueueWrite("],
+    ["sessions/serial-queue-reservation.ts", "const permit = authorizeSerialQueueHandoff("],
     [
-      "sessions/serial-queue-dispatch.ts",
-      'consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);',
+      "sessions/queue-store-commit.ts",
+      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
     ],
   ],
   "queue.settle": [
@@ -193,7 +203,7 @@ const locations = {
       "sessions/serial-queue-dispatch.ts",
       "const wake = refusal.report && refusal.returnReport(refusal.report, database);",
     ],
-    ["orchestration-registry.ts", "editReturnedReports("],
+    ["orchestration/queued-lead-report.ts", "const returnedToLead = registry.returnQueuedReport("],
   ],
   "queue.refusal-without-claim": [
     ["sessions/serial-queue-dispatch.ts", 'G: !row && registrationRequired ? "M" : "P",'],
@@ -239,7 +249,7 @@ const locations = {
   "migration.prepare": [
     [
       "agents/claude/claude-host-state.ts",
-      "if (capture && scope) capture(freezeQueuedProof(database, item, scope));",
+      "const frozenProof = target && freezeQueuedProof(database, item, target);",
     ],
     [
       "sessions/personal-queue-attempt-facts.ts",
@@ -257,8 +267,8 @@ const locations = {
       "if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;",
     ],
     [
-      "sessions/serial-queue-dispatch.ts",
-      'consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);',
+      "sessions/queue-store-commit.ts",
+      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
     ],
   ],
   "migration.settle": [

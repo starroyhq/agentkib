@@ -10,6 +10,7 @@ import {
 } from "../../../packages/backend/src/orchestration-registry";
 import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
 import { reportDeliveryBoundary } from "../../../packages/backend/src/orchestration/lead-report-wait";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 it.each(["open", "held before attempt", "held before settlement"] as const)(
   "uses the current ordinary report evidence when %s",
@@ -18,15 +19,18 @@ it.each(["open", "held before attempt", "held before settlement"] as const)(
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const registry = new LeadRegistry(root, "boot");
     const reportId = randomUUID();
-    const lead = registry.create({
+    registry.create({
       sessionId: "lead",
       deviceId: "device",
       createdAt: "2026-12-01T00:00:00.000Z",
       scope: defaultLeadScope(["workspace"]),
       paused: false,
       reason: null,
-      reportDeliveries: [{ reportId, text: "Report payload" }],
     });
+    seedLeadFixture(registry, "lead", (lead) => {
+      lead.reportDeliveries = [{ reportId, text: "Report payload" }];
+    });
+    const lead = registry.observeLead("lead")!;
     const report = lead.reportDeliveries![0]!;
     const boundary = reportDeliveryBoundary(registry, lead, report, countLeadAutoTurn);
     const hold = () => {

@@ -1,59 +1,780 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { registerManagedCommitter } from "../managed/transition-write-sink";
+import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
+import { journalRow, migrationSignature, originalDshQueueOwner } from "./dsh-queue-origin";
+import { controlAttemptResult } from "./control-attempt-facts";
+import { personalQueueClaim } from "./queue-dispatch-lineage";
+import { readQueueFact } from "./queue-evidence-row";
+import { readQueuePrivateEvidence } from "./queue-private-evidence";
+import {
+  serialQueueExecutionModes,
+  serialQueueKey,
+  serialQueuePrefix,
+  type SerialQueueScope,
+} from "./serial-queue-requests";
+import {
+  consumeQueueRefusedWithdrawal,
+  consumeQueueSettlementPermit,
+  type QueueRefusedWithdrawal,
+  type QueueSettlementPermit,
+} from "./queue-settlement-permit";
+import {
+  activationQueueKey,
+  hasActivationWork,
+  knowsActivationWork,
+} from "./provider-activation-work";
+import { isQueuedAcpAttachmentReference } from "../acp-prompt-attachments";
 import { stableJson } from "./control-fingerprint";
-import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import {
+  consumeTransitionPermit,
+  transitionAuthority,
+  type TransitionPermit,
+} from "./transition-authority";
+import { consumeQueueSchedulePermit, type QueueScheduleIntent } from "./queue-schedule-commit";
 
-function version(payload: string | null) {
-  if (payload === null) return null;
-  const { revision, bootId } = JSON.parse(payload) as { revision: number; bootId?: string };
-  return { revision, bootId, payload };
-}
+export type QueueStoreIntent =
+  | { action: "admit"; requestId: string; control?: ControlBinding }
+  | QueueScheduleIntent
+  | { action: "release"; itemId: string }
+  | { action: "settle"; itemId: string; proof: QueueSettlementPermit }
+  | NativeQueueStoreIntent
+  | {
+      action: "withdraw";
+      itemId: string;
+      codexWithdrawal?: true;
+      control?: ControlBinding;
+      proof?: QueueRefusedWithdrawal;
+    }
+  | { action: "edit"; itemId: string; control: ControlBinding }
+  | { action: "reorder" | "pause" | "resume"; control?: ControlBinding }
+  | { action: "migration"; requestId: string }
+  | { action: "activate"; itemIds: ReadonlySet<string> }
+  | { action: "withdraw-worker"; origins: ReadonlyMap<string, string> }
+  | { action: "normalize"; bootId: string };
 
-export function authorizeQueueStoreCommit(
-  database: DatabaseSync,
-  scope: string,
-  original: string | null,
-  proposed: string | null,
-): void {
-  const current = database
-    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-    .get(scope);
-  if ((current?.record ?? null) !== original) throw new Error("control-outcome-unconfirmed");
-  const previous = version(original);
-  const next = version(proposed);
-  const decision = transitionAuthority({
-    kind: "queue-store",
-    scope,
-    previous,
-    next,
-    inTransaction: database.isTransaction,
-  });
-  if (decision.effect !== "allow-queue-store") throw new Error("control-outcome-unconfirmed");
-  consumeTransitionPermit(decision.permit, "queue-store", stableJson([scope, previous, next]), [
-    "queue:stored-state",
+type NativeQueueStoreIntent = {
+  action: "settle-codex" | "retire";
+  itemId: string;
+  native: SerialQueueScope;
+  observed: string;
+  permit: TransitionPermit;
+};
+const nativeQueueWrites = new WeakMap<TransitionPermit, DatabaseSync>();
+
+function nativeQueueEffectSubject(
+  scope: SerialQueueScope,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  intent: Pick<NativeQueueStoreIntent, "action" | "observed">,
+) {
+  return stableJson([
+    scope.key,
+    state.bootId,
+    state.revision,
+    item,
+    intent.action,
+    intent.observed,
   ]);
 }
 
-export function writeQueueStoreRecord(
+/** The native adapter observation is useful only for the same stored item and transaction. */
+export function authorizeNativeQueueEffect(
+  database: DatabaseSync,
+  native: SerialQueueScope,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  action: NativeQueueStoreIntent["action"],
+  observed: string,
+): NativeQueueStoreIntent {
+  if (!database.isTransaction || !isNativeQueue(native) || !observed || !state.work.includes(item))
+    throw refusals();
+  const change = { action, native, itemId: item.id, observed };
+  const effect = action === "retire" ? "settle" : "recover";
+  const decision = transitionAuthority({
+    kind: "queue-change",
+    action: effect === "settle" ? "withdraw" : "recover",
+    subject: nativeQueueEffectSubject(native, state, item, change),
+    inTransaction: true,
+    owned: true,
+    writes: [`queue:item:${action}`],
+  });
+  if (decision.effect !== "allow-queue-change") throw refusals();
+  nativeQueueWrites.set(decision.permit, database);
+  return { ...change, permit: decision.permit };
+}
+
+function consumeNativeQueueEffect(
+  database: DatabaseSync,
+  scope: string,
+  state: ClaudeHostState,
+  intent: NativeQueueStoreIntent,
+) {
+  const item = state.work.find(({ id }) => id === intent.itemId);
+  if (
+    !item ||
+    !isNativeQueue(intent.native) ||
+    intent.native.key !== scope ||
+    nativeQueueWrites.get(intent.permit) !== database
+  )
+    throw refusals();
+  const action = intent.action === "retire" ? "withdraw" : "recover";
+  consumeTransitionPermit(
+    intent.permit,
+    action,
+    nativeQueueEffectSubject(intent.native, state, item, intent),
+    [`queue:item:${intent.action}`],
+  );
+  nativeQueueWrites.delete(intent.permit);
+}
+
+type ControlBinding = {
+  scope: SerialQueueScope;
+  requestId: string;
+  deviceId: string;
+  bootId: string;
+  revision: number | undefined;
+  operation: string;
+};
+
+export function queueCommandIntent(
+  scope: SerialQueueScope,
+  request: Readonly<Record<string, unknown>>,
+): QueueStoreIntent | undefined {
+  const { operation, requestId, queuedSubmissionId, deviceId, runtimeBootId, expectedRevision } =
+    request;
+  if (
+    typeof requestId !== "string" ||
+    typeof deviceId !== "string" ||
+    typeof runtimeBootId !== "string" ||
+    typeof operation !== "string"
+  )
+    return;
+  const control = {
+    scope,
+    requestId,
+    deviceId,
+    bootId: runtimeBootId,
+    operation,
+    revision:
+      !isNativeQueue(scope) && typeof expectedRevision === "number" ? expectedRevision : undefined,
+  };
+  switch (operation) {
+    case "queue-add":
+      return { action: "admit", requestId, control };
+    case "queue-update":
+      return typeof queuedSubmissionId === "string"
+        ? { action: "edit", itemId: queuedSubmissionId, control }
+        : undefined;
+    case "queue-delete":
+      return typeof queuedSubmissionId === "string"
+        ? { action: "withdraw", itemId: queuedSubmissionId, control }
+        : undefined;
+    case "queue-pause":
+      return { action: "pause", control };
+    case "queue-resume":
+      return { action: "resume", control };
+    case "queue-reorder":
+      return { action: "reorder", control };
+  }
+}
+
+const isNativeQueue = (scope: SerialQueueScope) =>
+  sessionProviderDeclaration(scope.agent)?.connection?.kind === "native-app";
+
+const refusals = () => new Error("control-outcome-unconfirmed");
+const has = (value: object, key: string) => Object.hasOwn(value, key);
+const matches = (before: unknown, after: unknown) => isDeepStrictEqual(before, after);
+
+function fieldsOnly<T extends object>(before: T, after: T, fields: readonly (keyof T)[]) {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].every((key) => {
+    const property = key as keyof T;
+    return (
+      fields.includes(property) ||
+      (has(before, key) === has(after, key) && matches(before[property], after[property]))
+    );
+  });
+}
+
+const queueFields = [
+  "bootId",
+  "paused",
+  "reason",
+  "queueResumeRequired",
+  "userScheduleStopped",
+  "work",
+  "settledRequests",
+  "usageLimit",
+  "queueUpgradeChecked",
+  "automaticWorkFailures",
+  "goal",
+] as const satisfies readonly (keyof ClaudeHostState)[];
+const pause = ["paused", "reason", "queueResumeRequired", "userScheduleStopped"] as const;
+const draft = (state: ClaudeHostState) =>
+  Object.fromEntries(queueFields.map((key) => [key, state[key]])) as Pick<
+    ClaudeHostState,
+    (typeof queueFields)[number]
+  >;
+type QueueVersion = ReturnType<typeof draft>;
+
+function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
+  const { scope, requestId, deviceId, bootId, revision, operation } = binding;
+  const mode = serialQueueExecutionModes[scope.agent];
+  const row = personalQueueClaim(database, requestId);
+  const evidence = row && readQueueFact(row.evidence);
+  const result = row && readQueueFact(row.result);
+  if (
+    row?.phase !== "resolved" ||
+    row.claim_version !== 1 ||
+    row.session_id !== scope.sessionId ||
+    row.device_id !== deviceId ||
+    evidence?.workspaceId !== scope.workspaceId ||
+    evidence.executionMode !== mode ||
+    evidence.operation !== operation ||
+    evidence.runtimeBootId !== bootId ||
+    evidence.expectedRevision !== revision ||
+    result?.requestId !== requestId ||
+    result.sessionId !== scope.sessionId ||
+    result.runtimeBootId !== bootId ||
+    controlAttemptResult(
+      result,
+      {
+        sessionId: scope.sessionId,
+        requestId,
+        operation,
+        deviceId,
+        workspaceId: scope.workspaceId,
+        executionMode: mode,
+        runtimeBootId: bootId,
+        expectedRevision: revision,
+      },
+      true,
+    ) !== "accepted"
+  )
+    return;
+  return { evidence, result };
+}
+
+function receiptIdentifiesAdmission(
+  database: DatabaseSync,
+  key: string,
+  origin: string,
+  item: ClaudeHostWork,
+) {
+  const sessionId = key.slice(serialQueuePrefix.length, key.lastIndexOf(":"));
+  const row = personalQueueClaim(database, origin);
+  const evidence = row && readQueueFact(row.evidence);
+  const result = row && readQueueFact(row.result);
+  const submitted = result?.queuedSubmission;
+  return (
+    row?.phase === "resolved" &&
+    row.claim_version === 1 &&
+    row.session_id === sessionId &&
+    row.device_id === item.deviceId &&
+    Boolean(evidence) &&
+    (evidence?.operation === "queue-add" || evidence?.operation === "send") &&
+    controlAttemptResult(
+      result,
+      { sessionId, requestId: origin, deviceId: item.deviceId, operation: evidence.operation },
+      true,
+    ) !== "unresolved" &&
+    result?.accepted === true &&
+    matches(submitted, {
+      id: item.id,
+      requestId: item.requestId,
+      clientUserMessageId: origin,
+      status: "pending",
+    })
+  );
+}
+
+function matchesMigratedCopy(
+  database: DatabaseSync,
+  key: string,
+  requestId: string,
+  item: ClaudeHostWork,
+) {
+  const row = journalRow(database, key, requestId);
+  if (
+    row?.phase !== "reclaimed" ||
+    row.queueId !== item.id ||
+    row.deviceId !== item.deviceId ||
+    row.cutCursor !== item.dshQueueMigration?.cursor ||
+    !Array.isArray(item.input) ||
+    row.signature !== migrationSignature(row.nativeItemId, requestId, item.input)
+  )
+    return false;
+  const original = personalQueueClaim(database, requestId);
+  const evidence = original && readQueueFact(original.evidence);
+  if (
+    typeof evidence?.workspaceId !== "string" ||
+    typeof evidence.nativeId !== "string" ||
+    !original
+  )
+    return false;
+  const target = {
+    sessionId: original.session_id,
+    workspaceId: evidence.workspaceId,
+    nativeId: evidence.nativeId,
+  };
+  return (
+    key === serialQueueKey(target.sessionId, { ...target, agent: "deepseek-harness" }) &&
+    originalDshQueueOwner(database, target, requestId, row.nativeItemId) === item.deviceId
+  );
+}
+
+function validSettledRequests(
+  before: readonly string[] | undefined,
+  afterValue: readonly string[] | undefined,
+  allowed: ReadonlySet<string>,
+) {
+  const prior = before ?? [];
+  const after = afterValue ?? [];
+  if (matches(prior, after)) return true;
+  const newIds = after.filter((id) => !prior.includes(id));
+  if (newIds.some((id) => !allowed.has(id))) return false;
+  const all = [...prior, ...newIds];
+  return matches(after, all) || matches(after, all.slice(-200));
+}
+
+function validQueueEffect(
+  database: DatabaseSync,
+  scope: string,
+  before: QueueVersion,
+  after: QueueVersion,
+  intent: QueueStoreIntent,
+): boolean {
+  const oldItems = new Map(before.work.map((item) => [item.id, item]));
+  const newItems = new Map(after.work.map((item) => [item.id, item]));
+  if (oldItems.size !== before.work.length || newItems.size !== after.work.length) return false;
+  const removed = before.work.filter(({ id }) => !newItems.has(id));
+  const added = after.work.filter(({ id }) => !oldItems.has(id));
+  const changed = after.work.filter(
+    (item) => oldItems.has(item.id) && !matches(oldItems.get(item.id), item),
+  );
+  const oldOrder = before.work.filter(({ id }) => newItems.has(id)).map(({ id }) => id);
+  const newOrder = after.work.filter(({ id }) => oldItems.has(id)).map(({ id }) => id);
+  if (intent.action !== "reorder" && !matches(oldOrder, newOrder)) return false;
+
+  const action = intent.action;
+  const control = "control" in intent ? intent.control : undefined;
+  const receipt = control && readQueueControl(database, control);
+  if (control && (!receipt || control.scope.key !== scope)) return false;
+  if (
+    (action === "settle-codex" || action === "retire") &&
+    (!isNativeQueue(intent.native) ||
+      serialQueueKey(intent.native.sessionId, intent.native) !== scope)
+  )
+    return false;
+  const metadata: readonly (keyof QueueVersion)[] =
+    action === "normalize"
+      ? [...pause, "bootId", "queueUpgradeChecked", "goal"]
+      : action === "claim" || action === "handoff" || action === "reorder"
+        ? []
+        : action === "settle" || action === "settle-codex" || action === "retire"
+          ? [...pause, "usageLimit", "goal", "automaticWorkFailures"]
+          : action === "pause"
+            ? [...pause, "goal"]
+            : pause;
+  if (!fieldsOnly(before, after, ["work", "settledRequests", ...metadata])) return false;
+  if ((action === "pause" || action === "release") && !after.paused && before.paused) return false;
+  const maySettle = new Set<string>();
+  const allowSettlement = (item: ClaudeHostWork) => {
+    if (item.originRequestId) maySettle.add(item.originRequestId);
+  };
+  if (action === "admit") {
+    const item = added[0];
+    if (
+      !item ||
+      added.length !== 1 ||
+      removed.length ||
+      changed.length ||
+      item.kind !== "queue" ||
+      item.status !== "pending" ||
+      after.work.at(-1) !== item ||
+      item.dispatchedAt !== undefined ||
+      item.originRequestId !== intent.requestId ||
+      item.originDeviceId !== item.deviceId ||
+      !receiptIdentifiesAdmission(database, scope, intent.requestId, item)
+    )
+      return false;
+  } else if (action === "migration") {
+    if (added.length + changed.length > 1 || removed.length) return false;
+    for (const item of [...added, ...changed]) {
+      const prior = oldItems.get(item.id);
+      if (
+        item.kind !== "queue" ||
+        item.status !== "pending" ||
+        item.originRequestId !== intent.requestId ||
+        item.originDeviceId !== item.deviceId ||
+        item.dshQueueMigration?.requestId !== intent.requestId ||
+        (prior ? !fieldsOnly(prior, item, ["dshQueueMigration"]) : after.work[0] !== item) ||
+        !matchesMigratedCopy(database, scope, intent.requestId, item)
+      )
+        return false;
+    }
+  } else if (action === "withdraw" && removed.length) {
+    if (!control && !intent.proof) return false;
+    if (added.length || changed.length || removed.length !== 1 || removed[0]?.id !== intent.itemId)
+      return false;
+    const item = removed[0];
+    if (
+      !item ||
+      (item.status === "dispatched" && !intent.codexWithdrawal) ||
+      (control && item.status !== "pending" && item.status !== "unknown")
+    )
+      return false;
+    allowSettlement(item);
+  } else {
+    if (added.length || removed.length) return false;
+    for (const item of changed) {
+      const prior = oldItems.get(item.id)!;
+      if ("itemId" in intent && item.id !== intent.itemId) return false;
+      if ("itemIds" in intent && !intent.itemIds.has(item.id)) return false;
+      switch (action) {
+        case "claim":
+          if (
+            prior.status !== "pending" ||
+            item.status !== "claimed" ||
+            !fieldsOnly(prior, item, ["status"])
+          )
+            return false;
+          break;
+        case "handoff":
+          if (
+            prior.status !== "claimed" ||
+            item.status !== "dispatched" ||
+            !Number.isFinite(item.dispatchedAt) ||
+            !fieldsOnly(prior, item, ["status", "dispatchedAt"])
+          )
+            return false;
+          break;
+        case "release":
+        case "pause":
+          if (
+            !fieldsOnly(prior, item, ["status"]) ||
+            !(
+              (prior.status === "claimed" && item.status === "pending") ||
+              (action === "release" &&
+                ["pending", "claimed"].includes(prior.status) &&
+                item.status === "unknown")
+            )
+          )
+            return false;
+          break;
+        case "normalize":
+          if (
+            !fieldsOnly(prior, item, ["status", "requiresUpgradeResume"]) ||
+            (item.status !== prior.status &&
+              (before.bootId === intent.bootId ||
+                !["claimed", "dispatched"].includes(prior.status) ||
+                !["pending", "unknown"].includes(item.status))) ||
+            (item.requiresUpgradeResume && !prior.requiresUpgradeResume)
+          )
+            return false;
+          break;
+        case "resume":
+          if (!fieldsOnly(prior, item, ["requiresUpgradeResume"]) || item.requiresUpgradeResume)
+            return false;
+          break;
+        case "edit":
+          if (
+            prior.status !== "pending" ||
+            item.editedByDeviceId !== control?.deviceId ||
+            !fieldsOnly(prior, item, [
+              "input",
+              "requiresAttachments",
+              "originRequestId",
+              "editedByDeviceId",
+              "dshQueueMigration",
+            ]) ||
+            (item.originRequestId !== prior.originRequestId &&
+              item.originRequestId !== control?.requestId)
+          )
+            return false;
+          if (
+            control &&
+            receipt &&
+            !matches(receipt.result.queuedSubmission, {
+              id: item.id,
+              requestId: item.requestId,
+              clientUserMessageId: item.originRequestId,
+              status: "pending",
+            })
+          )
+            return false;
+          if (
+            control &&
+            !isNativeQueue(control.scope) &&
+            readQueuePrivateEvidence(database, item, {
+              ...control.scope,
+              executionMode: serialQueueExecutionModes[control.scope.agent],
+            }).status !== "verified"
+          )
+            return false;
+          allowSettlement(prior);
+          break;
+        case "withdraw-worker":
+          const origin = intent.origins.get(item.id);
+          const row = origin ? personalQueueClaim(database, origin) : undefined;
+          const evidence = row && readQueueFact(row.evidence);
+          const result = row && readQueueFact(row.result);
+          const sessionId = scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":"));
+          if (
+            !origin ||
+            !row ||
+            row.phase !== "resolved" ||
+            row.session_id !== sessionId ||
+            row.device_id !== prior.originDeviceId ||
+            evidence?.operation !== "queue-add" ||
+            result?.requestId !== origin ||
+            result.reason !== item.withdrawnBy ||
+            ![REMOTE_ERROR_CODES.workerRemoved, REMOTE_ERROR_CODES.delegationPaused].includes(
+              item.withdrawnBy as
+                | typeof REMOTE_ERROR_CODES.workerRemoved
+                | typeof REMOTE_ERROR_CODES.delegationPaused,
+            ) ||
+            controlAttemptResult(result, { sessionId, requestId: origin }) !== "unwritten" ||
+            !["pending", "claimed"].includes(prior.status) ||
+            prior.dispatchedAt !== undefined ||
+            prior.outcomeUnconfirmed ||
+            item.status !== "cancelled" ||
+            item.input !== "" ||
+            !fieldsOnly(prior, item, ["status", "input", "withdrawnBy"])
+          )
+            return false;
+          maySettle.add(origin);
+          allowSettlement(prior);
+          break;
+        case "activate":
+          if (
+            !fieldsOnly(prior, item, [
+              "status",
+              "input",
+              "requestId",
+              "dispatchedAt",
+              "requiresUpgradeResume",
+              "outcomeUnconfirmed",
+            ]) ||
+            !["pending", "claimed", "dispatched", "unknown"].includes(prior.status) ||
+            !["pending", "succeeded", "cancelled"].includes(item.status) ||
+            (item.status !== "succeeded" && !matches(item.input, prior.input))
+          )
+            return false;
+          if (
+            !hasActivationWork(database) ||
+            !knowsActivationWork(database, "queue", scope, activationQueueKey(prior))
+          )
+            return false;
+          if (item.status === "succeeded") {
+            const row = personalQueueClaim(database, prior.requestId);
+            const evidence = row && readQueueFact(row.evidence);
+            const result = row && readQueueFact(row.result);
+            const sessionId = scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":"));
+            if (
+              row?.phase !== "resolved" ||
+              row.claim_version !== 1 ||
+              row.session_id !== sessionId ||
+              row.device_id !== prior.deviceId ||
+              evidence?.operation !== "send" ||
+              evidence.executionMode !== "antigravity-acp-managed" ||
+              controlAttemptResult(result, {
+                sessionId,
+                deviceId: prior.deviceId,
+                requestId: prior.requestId,
+              }) !== "accepted" ||
+              item.input !== ""
+            )
+              return false;
+            allowSettlement(prior);
+          }
+          break;
+        case "settle-codex":
+        case "settle":
+        case "retire":
+          if (
+            !["claimed", "dispatched", "unknown", "pending"].includes(prior.status) ||
+            !fieldsOnly(prior, item, [
+              "status",
+              "input",
+              "requestId",
+              "dispatchedAt",
+              "usage",
+              "outcomeUnconfirmed",
+              "usageAccounted",
+            ]) ||
+            (["pending", "unknown"].includes(item.status)
+              ? !matches(item.input, prior.input)
+              : !matches(
+                  item.input,
+                  (action === "settle" || action === "settle-codex") &&
+                    item.status === "succeeded" &&
+                    prior.requiresAttachments &&
+                    Array.isArray(prior.input)
+                    ? prior.input.filter(isQueuedAcpAttachmentReference)
+                    : "",
+                )) ||
+            (item.requestId !== prior.requestId && item.status !== "pending") ||
+            (action === "retire" && (prior.status !== "unknown" || item.status !== "cancelled"))
+          )
+            return false;
+          if (!["pending", "unknown"].includes(item.status)) allowSettlement(prior);
+          break;
+        default:
+          return false;
+      }
+    }
+    if (
+      action === "reorder" &&
+      (!matches(
+        before.work.filter((work) => work.status !== "pending"),
+        after.work.filter((work) => work.status !== "pending"),
+      ) ||
+        before.work.some(
+          (work, index) => work.status !== "pending" && work.id !== after.work[index]?.id,
+        ))
+    )
+      return false;
+  }
+  return (
+    (action !== "normalize" || after.bootId === before.bootId || after.bootId === intent.bootId) &&
+    (action !== "pause" || before.paused === after.paused || after.paused) &&
+    validSettledRequests(before.settledRequests, after.settledRequests, maySettle)
+  );
+}
+
+/** Re-read the stored row and own the only path from a verified draft to SQLite. */
+export function beginQueueStoreCommit(
+  database: DatabaseSync,
+  scope: string,
+  previous: string | undefined,
+  initial: ClaudeHostState,
+) {
+  if (!database.isTransaction) throw refusals();
+  const current = database
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(scope);
+  if (
+    current?.record !== previous ||
+    (previous === undefined
+      ? initial.work.length !== 0 || (initial.settledRequests?.length ?? 0) !== 0
+      : !matches(JSON.parse(previous), initial))
+  )
+    throw refusals();
+  let verified = JSON.stringify(initial);
+  let committed = false;
+  return {
+    stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
+      if (committed || !database.isTransaction) throw refusals();
+      const record = JSON.stringify(state);
+      if (scope.startsWith(serialQueuePrefix)) {
+        const persisted = JSON.parse(verified) as ClaudeHostState;
+        const before = draft(persisted);
+        const after = draft(JSON.parse(record) as ClaudeHostState);
+        if (!matches(before, after)) {
+          if (!intent || !validQueueEffect(database, scope, before, after, intent))
+            throw refusals();
+          if (intent.action === "claim" || intent.action === "handoff")
+            consumeQueueSchedulePermit(database, scope, persisted, intent);
+          else if (intent.action === "settle")
+            consumeQueueSettlementPermit(
+              database,
+              scope,
+              persisted,
+              JSON.parse(record),
+              intent.itemId,
+              intent.proof,
+            );
+          else if (intent.action === "settle-codex" || intent.action === "retire")
+            consumeNativeQueueEffect(database, scope, persisted, intent);
+          else if (intent.action === "withdraw" && intent.proof) {
+            if (intent.itemId !== intent.proof.itemId) throw refusals();
+            consumeQueueRefusedWithdrawal(database, scope, persisted, intent.proof);
+          }
+        }
+      }
+      verified = record;
+    },
+    commit() {
+      if (committed || !database.isTransaction) throw refusals();
+      committed = true;
+      return writeQueueStoreRecord(database, scope, previous, verified);
+    },
+  };
+}
+
+const queueCommitTickets = new WeakMap<
+  object,
+  {
+    database: DatabaseSync;
+    sessionId: string;
+    before: string | null;
+    after: string | null;
+  }
+>();
+
+function consumeQueueCommitTicket(
+  ticket: object,
+  database: DatabaseSync,
+  id: string,
+  before: string | null,
+  after: string | null,
+): boolean {
+  const issued = queueCommitTickets.get(ticket);
+  if (
+    !database.isTransaction ||
+    issued?.database !== database ||
+    issued.sessionId !== id ||
+    issued.before !== before ||
+    issued.after !== after
+  )
+    return false;
+  return queueCommitTickets.delete(ticket);
+}
+
+const commitQueueRow = registerManagedCommitter("claude_host_states", consumeQueueCommitTicket);
+
+function writeQueueStoreRecord(
   database: DatabaseSync,
   sessionId: string,
   previous: string | undefined,
   record: string,
 ): boolean {
   if (record === previous) return false;
-  authorizeQueueStoreCommit(database, sessionId, previous ?? null, record);
-  database
-    .prepare(
-      "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-    )
-    .run(sessionId, record);
+  if (!sessionId.startsWith(serialQueuePrefix)) {
+    database
+      .prepare(
+        "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
+      )
+      .run(sessionId, record);
+    return true;
+  }
+  const ticket = Object.freeze({});
+  queueCommitTickets.set(ticket, { database, sessionId, before: previous ?? null, after: record });
+  commitQueueRow(database, sessionId, previous ?? null, record, ticket);
   return true;
 }
 
+/** Policy and withdrawal owners already hold a ledger transaction with the original row locked. */
+export function commitQueueStoreChange(
+  database: DatabaseSync,
+  scope: string,
+  previous: string,
+  state: ClaudeHostState,
+  intent: QueueStoreIntent,
+): void {
+  const commit = beginQueueStoreCommit(
+    database,
+    scope,
+    previous,
+    JSON.parse(previous) as ClaudeHostState,
+  );
+  commit.stage(state, intent);
+  commit.commit();
+}
+
 export function deleteQueueStoreRecord(database: DatabaseSync, sessionId: string): void {
-  const previous = database
-    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-    .get(sessionId);
-  if (typeof previous?.record !== "string") return;
-  authorizeQueueStoreCommit(database, sessionId, previous.record, null);
+  if (sessionId.startsWith(serialQueuePrefix)) throw refusals();
   database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
 }

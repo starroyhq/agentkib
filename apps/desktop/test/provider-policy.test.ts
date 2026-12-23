@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import {
   controlReceiptFingerprint,
   stableJson,
@@ -68,6 +71,19 @@ let dir: string | undefined;
 function dataDir() {
   return (dir = mkdtempSync(path.join(tmpdir(), "agentkib-provider-policy-")));
 }
+
+function createLeadWithStoredReports(
+  registry: LeadRegistry,
+  { reportDeliveries, providerParkedReports, ...identity }: Parameters<LeadRegistry["create"]>[0],
+) {
+  const { sessionId } = registry.create(identity);
+  seedLeadFixture(registry, sessionId, (lead) => {
+    if (reportDeliveries !== undefined) lead.reportDeliveries = reportDeliveries;
+    if (providerParkedReports !== undefined) lead.providerParkedReports = providerParkedReports;
+  });
+  return registry.observeLead(sessionId)!;
+}
+
 afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
@@ -705,7 +721,7 @@ it.each([
           ["lead-b", reports.slice(1)],
         ] as const)
       : ([["lead-a", reports]] as const)) {
-      registry.create({
+      createLeadWithStoredReports(registry, {
         sessionId,
         deviceId: "device-a",
         createdAt: "2026-12-01T00:00:00.000Z",
@@ -807,7 +823,7 @@ describe("Antigravity report activation evidence", () => {
         ),
       ).toBe(true);
     }
-    oldLead.update(leadId, (current) => {
+    seedLeadFixture(oldLead, leadId, (current) => {
       current.reportDeliveries = [report];
       current.providerParkedReports = siblings;
     });
@@ -948,7 +964,7 @@ it.each(["exact", "appended", "wrong-body", "wrong-member", "malformed-proof", "
       attempted: true,
       verifyTarget: { ...target, reportIds: ids },
     };
-    const lead = registry.create({
+    const lead = createLeadWithStoredReports(registry, {
       sessionId: "fixture-lead",
       deviceId: "device-a",
       createdAt: "2026-12-01T00:00:00.000Z",
@@ -1155,7 +1171,7 @@ it.each(
     sessionId: "previous-lead",
     reportIds: [reportId, randomUUID()],
   };
-  const lead = registry.create({
+  const lead = createLeadWithStoredReports(registry, {
     sessionId: "next-lead",
     deviceId: "device-a",
     createdAt: "2026-12-01T00:00:00.000Z",
@@ -1204,7 +1220,7 @@ it.each(
       expect.soft(registry.observeLead(lead.sessionId)).toEqual(retained);
     }
   } else if (change === "unrelated hold") {
-    registry.update(lead.sessionId, (current) => {
+    seedLeadFixture(registry, lead.sessionId, (current) => {
       current.reportDeliveries!.push({
         reportId: randomUUID(),
         text: "Independent hold",
@@ -1212,9 +1228,9 @@ it.each(
       });
     });
   } else if (change === "other lead")
-    registry.create({ ...lead, sessionId: "second-current-owner" });
+    createLeadWithStoredReports(registry, { ...lead, sessionId: "second-current-owner" });
   else if (change !== "same")
-    registry.update(lead.sessionId, (current) => {
+    seedLeadFixture(registry, lead.sessionId, (current) => {
       const report = current.reportDeliveries![0]!;
       switch (change) {
         case "body":
@@ -1676,7 +1692,7 @@ it.each([
       text: "Original legacy body",
       attempted: true,
     } as const;
-    registry.create({
+    createLeadWithStoredReports(registry, {
       sessionId,
       deviceId,
       createdAt,
@@ -1798,11 +1814,11 @@ it.each(
   function placeDuplicate() {
     if (owner === "none") return;
     if (owner === "parked")
-      service.registry.update(sessionId, (lead) => {
+      seedLeadFixture(service.registry, sessionId, (lead) => {
         lead.providerParkedReports = [duplicate];
       });
     else
-      service.registry.create({
+      createLeadWithStoredReports(service.registry, {
         ...specification,
         sessionId: "other-lead",
         paused: true,
@@ -1810,7 +1826,7 @@ it.each(
         reportDeliveries: [duplicate],
       });
   }
-  service.registry.create(specification);
+  createLeadWithStoredReports(service.registry, specification);
   if (point === "before control") placeDuplicate();
   try {
     await service.catchUp();
@@ -1986,7 +2002,7 @@ it.each([
       );
     };
     const first = open();
-    first.registry.create({
+    createLeadWithStoredReports(first.registry, {
       sessionId,
       deviceId,
       createdAt,
@@ -2008,10 +2024,10 @@ it.each([
       // The source leaves before the original callback returns, then the report
       // copy at the recipient checks the original request. It must preserve the
       // contradiction attached to the original request even though ownership moved.
-      first.registry.update(sessionId, (lead) => {
+      seedLeadFixture(first.registry, sessionId, (lead) => {
         lead.reportDeliveries = [];
       });
-      const recipient = first.registry.create({
+      const recipient = createLeadWithStoredReports(first.registry, {
         sessionId: "next-lead",
         deviceId,
         createdAt,
@@ -2118,7 +2134,7 @@ it.each(
     const text = "Original report";
     const report = { reportId, text, attempted: true };
     const registry = new LeadRegistry(root, boot);
-    registry.create({
+    createLeadWithStoredReports(registry, {
       deviceId,
       sessionId,
       createdAt: "2026-12-01T00:00:00.000Z",
@@ -2155,7 +2171,7 @@ it.each(
     });
     rememberWorkerReport(root, sessionId, report);
     await producer.send(sessionId, deviceId, text, () => true, reportId, undefined, true);
-    const db = openManagedLedger(root)!;
+    const db = new DatabaseSync(managedLedgerPath(root));
     try {
       if (loss === "no queue row") db.prepare("DELETE FROM claude_host_states").run();
       if (loss === "no queue segment" || loss === "no reply ID") {
@@ -2224,7 +2240,7 @@ it("AGY report scope preserves an attempted departed report and lets an unrelate
     () => true,
     offer,
   );
-  const lead = orchestrator.registry.create({
+  const lead = createLeadWithStoredReports(orchestrator.registry, {
     sessionId: leadId,
     deviceId,
     createdAt,
@@ -2262,7 +2278,7 @@ it("stores ordinary report delay and cannot overwrite a hard hold", () => {
   const root = dataDir();
   const registry = new LeadRegistry(root, "host");
   const report = { reportId: randomUUID(), text: "Original" };
-  const lead = registry.create({
+  const lead = createLeadWithStoredReports(registry, {
     sessionId: "lead",
     deviceId: "device-a",
     createdAt: "2026-12-01T00:00:00.000Z",
@@ -2308,7 +2324,7 @@ it.each(
     const boot = "boot";
     const report = { reportId: randomUUID(), text: "Original report" };
     const registry = new LeadRegistry(root, boot);
-    const lead = registry.create({
+    const lead = createLeadWithStoredReports(registry, {
       sessionId,
       deviceId,
       createdAt: "2026-12-01T00:00:00.000Z",
@@ -2458,7 +2474,7 @@ it("never settles an old AGY queue admission from projection alone", async () =>
   // Initialize the real queue table before restoring the old item.
   const seedRequest = { ...request, requestId: randomUUID(), text: "Seed" };
   expect(await queue.control(seedRequest)).toMatchObject({ accepted: true });
-  const database = openManagedLedger(root)!;
+  const database = new DatabaseSync(managedLedgerPath(root));
   try {
     // A v4 first reservation cannot be distinguished from an old claim by its
     // body/receipt alone. Include the real mutable pre-proof queue shape.
@@ -2666,7 +2682,7 @@ it.each([
   }
   if (removed) receipt(withdrawal, "queue-delete", "");
   if (edited || removed) {
-    const db = openManagedLedger(root)!;
+    const db = new DatabaseSync(managedLedgerPath(root));
     try {
       const stored = db
         .prepare(
@@ -2692,7 +2708,7 @@ it.each([
   const target = { sessionId, requestId: first };
   const members = edited ? [first, other, third] : [first];
   const batch = { id: first, text, mergedIds: members.slice(1) };
-  const recipient = registry.create({
+  const recipient = createLeadWithStoredReports(registry, {
     ...lead,
     sessionId: "recipient",
     reportDeliveries: [{ reportId: first, text, verifyTarget: { ...target, reportIds: members } }],

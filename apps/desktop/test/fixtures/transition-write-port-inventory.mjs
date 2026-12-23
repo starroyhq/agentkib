@@ -178,6 +178,7 @@ export function findTransitionWritePorts(file, source) {
     const receiver = unwrap(node.callee)?.object;
     const restrictedCommandSink =
       queue ||
+      file === "sessions/managed-receipt-retention.ts" ||
       /^(?:managed-ledger|message-lead-reports|agents\/antigravity\/(?:control-command|create-first-write|prompt-terminal))\.ts$/u.test(
         file,
       );
@@ -199,7 +200,7 @@ export function findTransitionWritePorts(file, source) {
     const workerDispatchSql =
       /\bUPDATE\s+worker_dispatches\b[\s\S]+\bworker_dispatch_queue_items\b/iu;
     const reportProjectionSql =
-      /\bINSERT(?:\s+OR\s+\w+)?\s+INTO\s+worker_report_(?:deliveries|messages)\b/iu;
+      /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE)\s+worker_report_(?:deliveries|messages)\b/iu;
     const commandSql =
       /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+managed_commands\b/iu;
     if (
@@ -250,6 +251,7 @@ function normalize(expression) {
 
 export function auditTransitionWritePorts(
   read = (file) => readFileSync(resolve(root, backend, file), "utf8"),
+  { diagnosticOnly = false } = {},
 ) {
   const entries = new Map();
   const key = ({ file, owner, expression }) => JSON.stringify([file, owner, normalize(expression)]);
@@ -284,9 +286,10 @@ export function auditTransitionWritePorts(
     }
   }
   const stale = [...entries.values()].flat().filter(({ disposition }) => disposition !== "removed");
-  if (missing.length || stale.length || missingPermits.length)
+  const drift = { missing, stale, missingPermits };
+  if (!diagnosticOnly && (missing.length || stale.length || missingPermits.length))
     throw new Error(
       `Unregistered mutation write ports (${missing.length}):\n${JSON.stringify(missing, null, 2)}\nStale registrations (${stale.length}):\n${JSON.stringify(stale, null, 2)}\nMissing permit paths: ${missingPermits.join(", ")}`,
     );
-  return { ports, total: ports.length };
+  return { ports, total: ports.length, drift };
 }

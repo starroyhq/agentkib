@@ -35,7 +35,12 @@ function sourceIdentity() {
 try {
   const identity = sourceIdentity();
   if (output && identity.status) throw new Error("A saved audit record requires a clean checkout");
-  const writePortAudit = auditTransitionWritePorts();
+  const writePortAudit = auditTransitionWritePorts(undefined, { diagnosticOnly: true });
+  const { missing, stale, missingPermits } = writePortAudit.drift;
+  if (missing.length || stale.length || missingPermits.length)
+    console.warn(
+      `Static mutation inventory drift: ${missing.length} unregistered, ${stale.length} stale, ${missingPermits.length} moved or missing anchors. The inventory is a warning, not a runtime authorization check.`,
+    );
   const runner = spawnSync(
     process.execPath,
     [

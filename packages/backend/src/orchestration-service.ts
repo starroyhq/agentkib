@@ -1,4 +1,10 @@
 import {
+  enqueueLeadReportDraft,
+  orderLeadReportDraft,
+  sealLeadReportDraft,
+} from "./orchestration/lead-report-drafts";
+import { mutateLeadReport } from "./orchestration/lead-report-commit";
+import {
   needsColdCodexProof,
   recoverCodexLeadQuota,
   retainColdQuotaPause,
@@ -102,13 +108,11 @@ import {
   leadStatusReportTexts,
   leadReportPauseAllows,
   openReportBatch,
-  orderUsageBacklog,
   selectLeadReportForDispatch,
   queueHeldReports,
   recordReports,
   ReportWakeTimers,
   reportFailure,
-  sealReportBatch,
   traceReportDelivery,
   type QueuedReportRouting,
   type ReportDelivery,
@@ -244,84 +248,23 @@ import {
   type WorkerWatch,
 } from "./orchestration-worker-state";
 
-export type LaneTurnEnd = {
-  turnId: string;
-  outcome: string;
-  startedAt: string | null;
-  endedAt: string | null;
-  historyTurnId?: string;
-  taskTurnId?: string;
-};
-
-export type LaneEndedTurn = LaneTurnEnd & {
-  /** This native input UUID identifies the completion without a time match. */
-  exactNativeTurn?: true;
-  /** Provisional time pairing. The assignment's native receipt can override this. */
-  pairedNativeTurn?: LaneTurnEnd;
-  /** An unverified history match for this scan, usable only to check for repeat delivery. */
-  provisionalNativeTurn?: Pick<LaneTurnEnd, "turnId" | "taskTurnId">;
-  /** Other verified IDs for this completion, scoped to the same Worker assignment. */
-  reportTurnIds?: readonly string[];
-  replyText?: string | null;
-  /** Native history confirms a different turn started after this one ended. */
-  superseded?: boolean;
-};
-
-export interface WorkerObserver {
-  taskStarted?(
-    sessionId: string,
-    requestId: string,
-    turnId?: string,
-    updateTitle?: boolean,
-    continuation?: boolean,
-    queueItemId?: string,
-  ): void;
-  turnEnded(
-    sessionId: string,
-    turnId: string,
-    outcome: string,
-    durationMs: number | null,
-    historyTurnId?: string,
-    replyText?: string | null,
-    occurredAt?: number,
-    residentTerminal?: true,
-  ): void;
-  waiting(sessionId: string, turnId: string | null, status: string): void;
-  controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
-  isWorker(sessionId: string): boolean;
-}
-
-/** Private control passed only from the Project Agent to the Worker owner. */
-export type WorkerRestartRequest = {
-  sessionId: string;
-  workspaceId: string;
-  requestId: string;
-  deviceId: string;
-  runtimeBootId: string;
-  expectedRevision: number;
-  turnId: string | null;
-  experimentalEnabled: true;
-};
-
-export type WorkerRestartResult = {
-  accepted: boolean;
-  controlOutcome: "accepted" | "not-dispatched" | "unknown";
-  requestId?: string;
-  reason?: string;
-};
-
-/** The assignment and device that authorized a Worker send waiting for the Codex writer. */
-export type DeferredCodexSendOwner = {
-  leadId: string;
-  laneId: string;
-  sessionId: string;
-  workspaceId: string;
-  deviceId: string;
-};
-
-export type DeferredCodexSendResult =
-  | { status: "sent"; interveningExternalTurns: boolean }
-  | { status: "refused"; reason: string };
+import type {
+  LaneEndedTurn,
+  WorkerObserver,
+  WorkerRestartRequest,
+  WorkerRestartResult,
+  DeferredCodexSendOwner,
+  DeferredCodexSendResult,
+} from "./orchestration/worker-runtime-types";
+export type {
+  LaneTurnEnd,
+  LaneEndedTurn,
+  WorkerObserver,
+  WorkerRestartRequest,
+  WorkerRestartResult,
+  DeferredCodexSendOwner,
+  DeferredCodexSendResult,
+} from "./orchestration/worker-runtime-types";
 
 /**
  * What Claude sees: the session is a "Project Agent" and its lanes are "workers", the names the
@@ -842,7 +785,9 @@ export class OrchestrationService {
       if (!lead.paused) addLeadRecord(lead, "pause", null, null, reason);
       const report = openReportBatch(lead);
       if (report)
-        sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
+        sealLeadReportDraft(lead, report, (batch) =>
+          this.#appendLiveReportDetails(lead, keys, batch),
+        );
       lead.paused = true;
       lead.reason = reason;
       if (reason === "user-paused" && resumeOnMessage) lead.resumeOnMessage = true;
@@ -887,14 +832,21 @@ export class OrchestrationService {
       }
       const report = openReportBatch(lead);
       if (report && lead.paused)
-        sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
-      restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
+        sealLeadReportDraft(lead, report, (batch) =>
+          this.#appendLiveReportDetails(lead, keys, batch),
+        );
+      mutateLeadReport(lead, "resume", () =>
+        restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent)),
+      );
       if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
-      else queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
+      else
+        mutateLeadReport(lead, "resume", () =>
+          queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+        );
       lead.paused = false;
       lead.reason = null;
       delete lead.resumeOnMessage;
-      clearLeadAutoTurns(lead);
+      mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
       // Whoever resumes now answers for what the lead does.
       lead.deviceId = deviceId;
       addLeadRecord(lead, "resume", null, null, "resumed");
@@ -988,7 +940,7 @@ export class OrchestrationService {
       ? hold.resumeWhen !== "native-reset"
       : this.lanes.session(sessionId)?.agent === "deepseek-harness";
     const waitForUsage = this.registry.update(sessionId, (lead) => {
-      clearLeadAutoTurns(lead);
+      mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
       if (
         !lead.paused ||
         (!RESUMED_BY_MESSAGE.has(lead.reason ?? "") &&
@@ -1003,7 +955,9 @@ export class OrchestrationService {
       lead.reason = null;
       delete lead.resumeOnMessage;
       addLeadRecord(lead, "resume", null, null, "user-message");
-      queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
+      mutateLeadReport(lead, "resume", () =>
+        queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+      );
       return false;
     });
     if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
@@ -1027,7 +981,7 @@ export class OrchestrationService {
       if (lead.paused && lead.reason !== "usage-limit") return false;
       const reason = leadAutoTurnBlock(lead, Number(this.#reservingReportTurn.has(sessionId)));
       if (!reason) {
-        changed = countLeadAutoTurn(lead);
+        changed = mutateLeadReport(lead, "count", () => countLeadAutoTurn(lead));
         return true;
       }
       if (!lead.paused) {
@@ -1201,7 +1155,10 @@ export class OrchestrationService {
       keys.remember(lane, key);
       for (const task of tasks) keys.rememberDurable(lane, task);
       const open = openReportBatch(lead);
-      if (open) sealReportBatch(open, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
+      if (open)
+        sealLeadReportDraft(lead, open, (batch) =>
+          this.#appendLiveReportDetails(lead, keys, batch),
+        );
       // The quit status supersedes the generic cancelled-turn report. Persist the status
       // before QuitWork marks this interruption reported in its journal.
       keys.remember(lane, turnId);
@@ -1216,7 +1173,7 @@ export class OrchestrationService {
       lane.lastReport = { at: meta.occurredAt, preview: text.slice(0, 200) };
       const reportId = randomUUID();
       addLeadRecord(lead, "report", lane.id, reportId, key);
-      (lead.reportDeliveries ??= []).push({
+      enqueueLeadReportDraft(lead, {
         reportId,
         text,
         quitLaneId: lane.id,
@@ -1696,8 +1653,10 @@ export class OrchestrationService {
             sourceLaneIds: [laneId],
           });
         }
-        const batchIds = recordReports(lead, randomUUID(), parts, lead.paused, now, (batch) =>
-          this.#appendLiveReportDetails(lead, keys, batch),
+        const batchIds = mutateLeadReport(lead, "collect", () =>
+          recordReports(lead, randomUUID(), parts, lead.paused, now, (batch) =>
+            this.#appendLiveReportDetails(lead, keys, batch),
+          ),
         );
         records.forEach(({ laneId, key }, index) =>
           addLeadRecord(lead, "report", laneId, batchIds[index] ?? null, key),
@@ -1752,7 +1711,7 @@ export class OrchestrationService {
       this.#sortUsageReports(lead);
   }
   #sortUsageReports(lead: Lead): void {
-    orderUsageBacklog(
+    orderLeadReportDraft(
       lead,
       (entry) => this.#enabledReport(lead, entry) && this.#assignedReport(lead, entry),
     );
@@ -1777,7 +1736,9 @@ export class OrchestrationService {
     this.registry.update(leadId, (lead) => {
       lead.paused = false;
       lead.reason = null;
-      queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
+      mutateLeadReport(lead, "resume", () =>
+        queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+      );
       addLeadRecord(lead, "resume", null, null, "usage-limit-reset");
     });
     this.#leadUsageHolds.delete(leadId);
@@ -1834,7 +1795,9 @@ export class OrchestrationService {
           this.registry.updateReports(leadId, (current, keys) => {
             const batch = openReportBatch(current);
             if (batch?.notBefore !== undefined && batch.notBefore <= nowAt)
-              sealReportBatch(batch, (item) => this.#appendLiveReportDetails(current, keys, item));
+              sealLeadReportDraft(current, batch, (item) =>
+                this.#appendLiveReportDetails(current, keys, item),
+              );
           });
           continue;
         }

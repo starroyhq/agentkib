@@ -15,6 +15,7 @@ import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { ReportDelivery } from "../report-delivery";
 import { transferWorkerReportViews } from "../worker-report-ledger";
 import { leadReportRequestId } from "./lead-report-identities";
+import { commitLeadReportEffect, mutateLeadReport } from "./lead-report-commit";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -23,7 +24,7 @@ import {
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
+import { transitionAuthority } from "../sessions/transition-authority";
 import { stableJson } from "../sessions/control-fingerprint";
 
 function members(batch: LeadReportBatch): string[] {
@@ -129,7 +130,10 @@ export class LeadReportTransfers {
         throw new Error(REMOTE_ERROR_CODES.staleState);
       return this.registry.transfer(request, guarded, (previous, next, database, todos) => {
         this.prepare(plan, previous, next, database);
-        if (!next.paused) queueHeldReports(next, (entry) => enabled(next, entry));
+        if (!next.paused)
+          mutateLeadReport(next, "resume", () =>
+            queueHeldReports(next, (entry) => enabled(next, entry)),
+          );
         prependLeadTransferBriefing(
           next,
           requestId,
@@ -313,18 +317,19 @@ export class LeadReportTransfers {
       writeSet: writes,
     });
     if (authority.effect !== "allow-transfer") throw new Error("control-outcome-unconfirmed");
-    consumeTransitionPermit(authority.permit, "transfer", objectId, writes);
-    for (const { report, ids } of views) {
-      transferWorkerReportViews(
-        database,
-        source.sessionId,
-        next.sessionId,
-        report,
-        ids,
-        leadReportRequestId(report.reportId, next),
-      );
-    }
-    next.reportDeliveries = deliveries;
+    commitLeadReportEffect(next, "transfer", { permit: authority.permit, objectId, writes }, () => {
+      for (const { report, ids } of views) {
+        transferWorkerReportViews(
+          database,
+          source.sessionId,
+          next.sessionId,
+          report,
+          ids,
+          leadReportRequestId(report.reportId, next),
+        );
+      }
+      next.reportDeliveries = deliveries;
+    });
   }
 
   /** The bridge removes its old copy after this returns. Keep the new copy fenced until then. */
@@ -424,15 +429,21 @@ export class LeadReportTransfers {
             });
             const authority = transitionAuthority({ kind: "report", ...facts });
             if (authority.effect !== "allow-settle") return;
-            consumeTransitionPermit(authority.permit, "settle", facts.objectId, writes);
-            if (state === "delivered") reports.splice(index, 1);
-            else {
-              const report = reports[index]!;
-              delete report.verifyTarget;
-              if (!expected.mergedIds?.length) delete report.attempted;
-              delete report.retryAt;
-              delete report.failure;
-            }
+            commitLeadReportEffect(
+              current,
+              "settle",
+              { permit: authority.permit, objectId: facts.objectId, writes },
+              () => {
+                if (state === "delivered") reports.splice(index, 1);
+                else {
+                  const report = reports[index]!;
+                  delete report.verifyTarget;
+                  if (!expected.mergedIds?.length) delete report.attempted;
+                  delete report.retryAt;
+                  delete report.failure;
+                }
+              },
+            );
             return true;
           },
           true,

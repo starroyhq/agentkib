@@ -13,11 +13,24 @@ import {
   type QueuedAcpDispatch,
 } from "../acp-prompt-attachments";
 import { readBytes } from "../files";
-import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
-import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../managed-ledger";
+import { queueFact } from "./queue-evidence-row";
+import { belongsToScheduledSend, type ScheduledSend } from "./scheduled-send-proof";
+import { transitionAuthority } from "./transition-authority";
+import {
+  uploadEvidenceSubject,
+  writeQueuedUploadEvidence,
+  type UploadWrite,
+} from "./queued-upload-write";
 
 import { serialQueueMode } from "./validate/serial-queue";
 import { dispatchLineageVerified, personalQueueClaim } from "./queue-dispatch-lineage";
+import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
+import { readQueueFact } from "./queue-evidence-row";
 import {
   serialPersonalQueueIsVerified,
   type QueuedWithdrawalProof,
@@ -166,34 +179,40 @@ export function withdrawQueuedUploads(
     return REMOTE_ERROR_CODES.attachmentChangedDetail;
   }
   const scope = { sessionId: b.sessionId, workspaceId: b.workspaceId, executionMode: b.mode };
-  const initial = database
-    .prepare(`SELECT json_extract(result,'$.queuedSubmission.requestId') AS id
+  const receipt = database
+    .prepare(`SELECT request_id, evidence, json_extract(result,'$.queuedSubmission.requestId') AS id
     FROM managed_commands WHERE ${boundReceipt}`)
-    .get(...keys(b))?.id;
+    .get(...keys(b));
+  const initial = receipt?.id;
+  const prior = typeof receipt?.evidence === "string" && readQueueFact(receipt.evidence);
   const current = withdrawal.work.find(
     (item) => item.id === b.itemId && item.requestId === b.attempt,
   );
   if (
     typeof initial !== "string" ||
+    !prior ||
+    Object.hasOwn(prior, "queuedSubmission") ||
     !current ||
+    current.originRequestId !== b.requestId ||
     !serialPersonalQueueIsVerified(database, withdrawal.work, current, scope) ||
     personalQueueClaim(database, b.attempt) ||
     !dispatchLineageVerified(database, b.itemId, [initial], b.attempt, scope, b.deviceId)
   )
     return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
-  authorizeQueueEvidenceWrite(
-    "attachment",
-    b.requestId,
-    current.originRequestId === b.requestId ? b.requestId : "",
-    [b, withdrawal.requestId, initial, "cancelled"],
-  );
-  const changed = database
-    .prepare(`UPDATE managed_commands
-    SET evidence=json_set(evidence,'$.queuedSubmission',json_object(
-      'id',?,'requestId',?,'status','cancelled','withdrawalRequestId',?))
-    WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)
-    .run(b.itemId, b.attempt, withdrawal.requestId, ...keys(b));
-  if (changed.changes !== 1) throw new Error("control-outcome-unconfirmed");
+  writeUploadObservation(database, {
+    action: "attachment-withdrawn",
+    origin: current.originRequestId,
+    receipt: receipt!,
+    value: {
+      ...prior,
+      queuedSubmission: {
+        id: b.itemId,
+        requestId: b.attempt,
+        status: "cancelled",
+        withdrawalRequestId: withdrawal.requestId,
+      },
+    },
+  });
   return {
     originRequestId: b.requestId,
     itemId: b.itemId,
@@ -202,14 +221,135 @@ export function withdrawQueuedUploads(
   } satisfies QueuedWithdrawalProof;
 }
 
+function writeUploadObservation(
+  database: DatabaseSync,
+  {
+    action,
+    origin,
+    receipt,
+    value,
+  }: {
+    action: UploadWrite;
+    origin: string | undefined;
+    receipt: { request_id?: unknown; evidence?: unknown };
+    value: Record<string, unknown>;
+  },
+) {
+  if (!origin || typeof receipt.request_id !== "string" || typeof receipt.evidence !== "string")
+    throw new Error("control-outcome-unconfirmed");
+  const change = {
+    action,
+    requestId: receipt.request_id,
+    before: receipt.evidence,
+    after: JSON.stringify(value),
+  };
+  const decision = transitionAuthority({
+    kind: "queue-evidence-write",
+    subject: uploadEvidenceSubject(change),
+    expectedOwner: origin,
+    visibleOwner: receipt.request_id,
+    write: action,
+  });
+  if (decision.effect !== "allow-queue-evidence-write")
+    throw new Error("control-outcome-unconfirmed");
+  writeQueuedUploadEvidence(database, change, decision.permit);
+}
+
+/** Pin evidence is updated only for the exact durable attempt and native turn. */
+function commitUploadTransition(
+  dataDir: string,
+  b: Binding,
+  request: ScheduledSend,
+  turnId: string,
+  action: "dispatched" | "completed",
+): void {
+  const database = openManagedLedger(dataDir, false, action === "completed" ? 100 : 3000);
+  if (!database) throw new Error("receipt-unavailable");
+  try {
+    beginManagedLedgerWrite(database);
+    const origin = database
+      .prepare(`SELECT request_id, evidence,
+      json_extract(result,'$.queuedSubmission.requestId') AS initialAttempt
+      FROM managed_commands WHERE ${boundReceipt}`)
+      .get(...keys(b));
+    const attempt = personalQueueClaim(database, b.attempt);
+    const originEvidence = typeof origin?.evidence === "string" && readQueueFact(origin.evidence);
+    const attachment = originEvidence ? queueFact(originEvidence.queuedSubmission) : null;
+    const attemptEvidence = attempt && readQueueFact(attempt.evidence);
+    const scope = {
+      operation: "send",
+      requestId: b.attempt,
+      sessionId: b.sessionId,
+      deviceId: b.deviceId,
+      executionMode: b.mode,
+      workspaceId: b.workspaceId,
+      runtimeBootId: request.runtimeBootId,
+      expectedRevision: request.expectedRevision,
+    };
+    if (
+      typeof origin?.request_id !== "string" ||
+      typeof origin.initialAttempt !== "string" ||
+      !originEvidence ||
+      !attempt ||
+      attempt.claim_version !== 1 ||
+      !belongsToScheduledSend(attempt, attemptEvidence, request, scope) ||
+      hasControlRefusalCounterevidence(attemptEvidence, scope) ||
+      !dispatchLineageVerified(
+        database,
+        b.itemId,
+        [origin.initialAttempt],
+        b.attempt,
+        scope,
+        b.deviceId,
+      )
+    )
+      throw new Error("control-outcome-unconfirmed");
+    if (action === "dispatched") {
+      if (Object.hasOwn(originEvidence, "queuedSubmission") || attempt.phase !== "dispatched")
+        throw new Error("control-outcome-unconfirmed");
+    } else if (
+      attachment?.id !== b.itemId ||
+      attachment.requestId !== b.attempt ||
+      attachment.turnId !== turnId ||
+      !["dispatched", "completed"].includes(String(attachment.status)) ||
+      attempt.phase !== "resolved" ||
+      controlAttemptResult(readQueueFact(attempt.result), scope) !== "accepted"
+    )
+      throw new Error("control-outcome-unconfirmed");
+    if (attachment?.status !== "completed") {
+      const next = {
+        ...originEvidence,
+        queuedSubmission: { id: b.itemId, requestId: b.attempt, turnId, status: action },
+      };
+      writeUploadObservation(database, {
+        action: action === "dispatched" ? "attachment-started" : "attachment-ended",
+        origin: b.requestId,
+        receipt: origin,
+        value: next,
+      });
+    }
+    database.exec("COMMIT");
+  } finally {
+    database.close();
+  }
+}
+
 export function queuedUploadDispatch(
   dataDir: string,
   environment: NodeJS.ProcessEnv,
   b: Binding,
-  input: unknown[],
+  request: ScheduledSend,
 ): QueuedAcpDispatch & { accepted(): void } {
-  const root = verifyQueuedUploads(dataDir, environment, b, input);
-  const expected = structuredClone(input);
+  if (
+    request.requestId !== b.attempt ||
+    request.sessionId !== b.sessionId ||
+    request.deviceId !== b.deviceId
+  )
+    throw new Error("control-outcome-unconfirmed");
+  const exactRequest = structuredClone(request);
+  if (!("input" in exactRequest)) throw new Error("invalid_attachments");
+  const root = verifyQueuedUploads(dataDir, environment, b, exactRequest.input);
+  const expected = exactRequest.input;
   let started: string | undefined;
   let confirmed = false;
   let terminal = false;
@@ -224,25 +364,8 @@ export function queuedUploadDispatch(
     },
     started(turnId) {
       if (!turnId || started) throw new Error("control-outcome-unconfirmed");
-      const db = openManagedLedger(dataDir);
-      if (!db) throw new Error("receipt-unavailable");
-      try {
-        authorizeQueueEvidenceWrite("attachment", b.requestId, b.requestId, [
-          b,
-          turnId,
-          "dispatched",
-        ]);
-        const changed = db
-          .prepare(`UPDATE managed_commands
-          SET evidence=json_set(evidence,'$.queuedSubmission',
-            json_object('id',?,'requestId',?,'turnId',?,'status','dispatched'))
-          WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)
-          .run(b.itemId, b.attempt, turnId, ...keys(b));
-        if (changed.changes !== 1) throw new Error("control-outcome-unconfirmed");
-        started = turnId;
-      } finally {
-        db.close();
-      }
+      commitUploadTransition(dataDir, b, exactRequest, turnId, "dispatched");
+      started = turnId;
     },
     accepted() {
       confirmed = true;
@@ -255,29 +378,7 @@ export function queuedUploadDispatch(
       terminal = true;
       if (!confirmed) return;
       try {
-        const db = openManagedLedger(dataDir, false, 100);
-        if (!db) return;
-        try {
-          authorizeQueueEvidenceWrite("attachment", b.requestId, b.requestId, [
-            b,
-            turnId,
-            "completed",
-          ]);
-          db.prepare(`UPDATE managed_commands
-            SET evidence=json_set(evidence,'$.queuedSubmission.status','completed')
-            WHERE ${boundReceipt}
-              AND json_extract(evidence,'$.queuedSubmission.id')=?
-              AND json_extract(evidence,'$.queuedSubmission.requestId')=?
-              AND json_extract(evidence,'$.queuedSubmission.turnId')=?
-              AND json_extract(evidence,'$.queuedSubmission.status')='dispatched'`).run(
-            ...keys(b),
-            b.itemId,
-            b.attempt,
-            turnId,
-          );
-        } finally {
-          db.close();
-        }
+        commitUploadTransition(dataDir, b, exactRequest, turnId, "completed");
       } catch {
         // Never let a storage failure tear down the ACP reader or release an unproven pin.
         process.emitWarning("Queued ACP completion unavailable", { code: "ACP_QUEUE_RECEIPT" });

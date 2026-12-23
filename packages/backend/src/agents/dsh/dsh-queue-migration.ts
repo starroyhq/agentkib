@@ -301,7 +301,7 @@ export class DshQueueMigration {
   prepare(target: DshQueueMigrationScope, value: unknown) {
     const copy = dshQueueMigrationCopy.parse(value);
     if (!copyMatchesSignature(copy)) return null;
-    return this.store.update(target.key, (_state, db) => {
+    return this.store.submitSerialMigration(target.key, copy.requestId, (_state, db) => {
       db.exec(createJournal);
       const row = journalRow(db, target.key, copy.requestId);
       if (row?.phase === "reclaimed") return sameNativeCopy(row, copy) ? "recut" : null;
@@ -349,7 +349,7 @@ export class DshQueueMigration {
   }
 
   claimCut(target: DshQueueMigrationScope, copy: DshQueueMigrationCopy): CutClaim | false {
-    return this.store.update(target.key, (state, db) => {
+    return this.store.submitSerialMigration(target.key, copy.requestId, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       if (
         !row ||
@@ -383,7 +383,7 @@ export class DshQueueMigration {
   finishCut(target: DshQueueMigrationScope, claim: CutClaim, cutCursor: number) {
     const { row: claimed, copy } = claim;
     if (claim.key !== target.key) return false;
-    const outcome = this.store.update(target.key, (state, db) => {
+    const outcome = this.store.submitSerialMigration(target.key, copy.requestId, (state, db) => {
       if (!Number.isSafeInteger(cutCursor) || cutCursor <= copy.cursor) return "blocked";
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       const confirmed = { ...claimed, copy, cutCursor };
@@ -466,7 +466,7 @@ export class DshQueueMigration {
     presence: "queued" | "consumed" | "unknown" | "absent",
     observedCopy?: DshQueueMigrationCopy,
   ) {
-    return this.store.update(target.key, (state, db) => {
+    return this.store.submitSerialMigration(target.key, requestId, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, requestId) : null;
       // Presence cannot resolve why a confirmed cut could not be published.
       if (!row || row.cutCursor !== null) return;

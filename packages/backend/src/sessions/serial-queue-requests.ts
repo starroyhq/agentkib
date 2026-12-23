@@ -21,6 +21,31 @@ export type SerialQueueTarget = {
 
 export type SerialQueueScope = SerialQueueTarget & { sessionId: string; key: string };
 
+/** Apply the requested host suffix to movable positions, keeping all other positions fixed. */
+export function serialQueueReorder<T extends { id: string; status: string }>(
+  work: readonly T[],
+  requested: readonly string[],
+  nativePrefix: readonly string[] | null | undefined,
+  held: (item: T) => boolean,
+) {
+  if (
+    nativePrefix === null ||
+    nativePrefix?.some((id, index) => requested[index] !== id) ||
+    new Set(requested).size !== requested.length
+  )
+    return;
+  const order = requested.slice(nativePrefix?.length ?? 0);
+  const pending = work.filter((item) => item.status === "pending" && !held(item));
+  const byId = new Map(pending.map((item) => [item.id, item]));
+  if (order.length !== pending.length || !order.every((id) => byId.has(id))) return;
+  let index = 0;
+  return {
+    order,
+    pending,
+    work: work.map((item) => (byId.has(item.id) ? byId.get(order[index++]!)! : item)),
+  };
+}
+
 const operations = [
   "queue-add",
   "queue-update",

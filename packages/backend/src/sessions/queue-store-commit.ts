@@ -1,21 +1,28 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
-import { freshClaudeHostState } from "../agents/claude/claude-host-state-record";
+import { freshClaudeHostState } from "./queue-store-initial";
 import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import { registerManagedCommitter } from "../managed/transition-write-sink";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { journalRow, migrationSignature, originalDshQueueOwner } from "./dsh-queue-origin";
-import { controlAttemptResult } from "./control-attempt-facts";
+import {
+  controlAttemptResult,
+  hasControlAcceptanceCounterevidence,
+  hasNativeWriteAnchor,
+} from "./control-attempt-facts";
 import { personalQueueClaim } from "./queue-dispatch-lineage";
 import { readQueueFact } from "./queue-evidence-row";
-import { readQueuePrivateEvidence } from "./queue-private-evidence";
+import { readQueuePrivateEvidence, usesQueuePrivateEvidence } from "./queue-private-evidence";
 import {
   serialQueueExecutionModes,
   serialQueueKey,
   serialQueuePrefix,
+  serialQueueReorder,
   type SerialQueueScope,
 } from "./serial-queue-requests";
+import type { PersonalSendAdmission } from "./queue-personal-send";
+import { serialQueueAddition } from "./serial-queue-input";
 import {
   consumeQueueRefusedWithdrawal,
   consumeQueueSettlementPermit,
@@ -46,7 +53,18 @@ import {
 import { consumeQueueSchedulePermit, type QueueScheduleIntent } from "./queue-schedule-commit";
 
 export type QueueStoreIntent =
-  | { action: "admit"; requestId: string; control?: ControlBinding }
+  | {
+      action: "admit";
+      requestId: string;
+      scope: SerialQueueScope;
+      control: ControlBinding;
+    }
+  | {
+      action: "admit";
+      requestId: string;
+      scope: SerialQueueScope;
+      send: PersonalSendAdmission;
+    }
   | QueueScheduleIntent
   | { action: "release"; itemId: string }
   | { action: "settle"; itemId: string; proof: QueueSettlementPermit }
@@ -60,7 +78,8 @@ export type QueueStoreIntent =
       proof?: QueueRefusedWithdrawal;
     }
   | { action: "edit"; itemId: string; control: ControlBinding }
-  | { action: "reorder" | "pause" | "resume"; control?: ControlBinding }
+  | { action: "reorder"; control: ControlBinding; nativePrefix?: readonly string[] | null }
+  | { action: "pause" | "resume"; control?: ControlBinding }
   | { action: "migration"; requestId: string }
   | { action: "activate"; itemIds: ReadonlySet<string> }
   | { action: "withdraw-worker"; origins: ReadonlyMap<string, string> }
@@ -154,12 +173,14 @@ type ControlBinding = {
   revision: number | undefined;
   operation: string;
   fingerprint: string;
+  request: Readonly<Record<string, unknown>>;
 };
 
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,
   preserveDraft = false,
+  nativePrefix?: readonly string[] | null,
 ): QueueStoreIntent | undefined {
   const { operation, requestId, queuedSubmissionId, deviceId, runtimeBootId, expectedRevision } =
     request;
@@ -172,6 +193,7 @@ export function queueCommandIntent(
     return;
   const control = {
     scope,
+    request: structuredClone(request),
     requestId,
     deviceId,
     bootId: runtimeBootId,
@@ -182,7 +204,7 @@ export function queueCommandIntent(
   };
   switch (operation) {
     case "queue-add":
-      return { action: "admit", requestId, control };
+      return { action: "admit", requestId, scope, control };
     case "queue-update":
       return typeof queuedSubmissionId === "string"
         ? { action: "edit", itemId: queuedSubmissionId, control }
@@ -201,7 +223,7 @@ export function queueCommandIntent(
     case "queue-resume":
       return { action: "resume", control };
     case "queue-reorder":
-      return { action: "reorder", control };
+      return { action: "reorder", control, nativePrefix: nativePrefix?.slice() ?? nativePrefix };
   }
 }
 
@@ -291,36 +313,89 @@ function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
   return { evidence, result };
 }
 
-function receiptIdentifiesAdmission(
+function receiptProvesAdmission(
   database: DatabaseSync,
   key: string,
-  origin: string,
+  intent: Extract<QueueStoreIntent, { action: "admit" }>,
   item: ClaudeHostWork,
 ) {
-  const sessionId = key.slice(serialQueuePrefix.length, key.lastIndexOf(":"));
+  const { scope, requestId: origin } = intent;
+  const { sessionId, workspaceId, agent } = scope;
+  const executionMode = serialQueueExecutionModes[agent];
   const row = personalQueueClaim(database, origin);
   const evidence = row && readQueueFact(row.evidence);
   const result = row && readQueueFact(row.result);
-  const submitted = result?.queuedSubmission;
-  return (
-    row?.phase === "resolved" &&
-    row.claim_version === 1 &&
-    row.session_id === sessionId &&
-    row.device_id === item.deviceId &&
-    Boolean(evidence) &&
-    (evidence?.operation === "queue-add" || evidence?.operation === "send") &&
-    controlAttemptResult(
-      result,
-      { sessionId, requestId: origin, deviceId: item.deviceId, operation: evidence.operation },
-      true,
-    ) !== "unresolved" &&
-    result?.accepted === true &&
-    matches(submitted, {
+  const identity = "control" in intent ? intent.control : intent.send;
+  const operation = "control" in intent ? "queue-add" : "send";
+  const bootId = "control" in intent ? intent.control.bootId : intent.send.runtimeBootId;
+  const revision = "control" in intent ? intent.control.revision : intent.send.expectedRevision;
+  const receiptScope = {
+    operation,
+    sessionId,
+    workspaceId,
+    executionMode,
+    runtimeBootId: bootId,
+    deviceId: item.deviceId,
+    requestId: origin,
+    expectedRevision: revision,
+  };
+  if (
+    scope.key !== key ||
+    serialQueueKey(sessionId, scope) !== key ||
+    row?.phase !== "resolved" ||
+    row.claim_version !== 1 ||
+    row.fingerprint !== identity.fingerprint ||
+    row.session_id !== sessionId ||
+    row.device_id !== identity.deviceId ||
+    row.device_id !== item.deviceId ||
+    evidence?.operation !== operation ||
+    evidence.workspaceId !== workspaceId ||
+    evidence.executionMode !== executionMode ||
+    evidence.runtimeBootId !== bootId ||
+    evidence.expectedRevision !== revision ||
+    result?.runtimeBootId !== bootId ||
+    result.controlOutcome !== "accepted" ||
+    result.completed !== false ||
+    (result.completionObserved !== undefined && result.completionObserved !== false) ||
+    hasNativeWriteAnchor(result) ||
+    hasNativeWriteAnchor(evidence) ||
+    hasControlAcceptanceCounterevidence(evidence, receiptScope) ||
+    controlAttemptResult(result, receiptScope, true) !==
+      (operation === "send" ? "queued" : "accepted") ||
+    !matches(result.queuedSubmission, {
       id: item.id,
       requestId: item.requestId,
       clientUserMessageId: origin,
       status: "pending",
     })
+  )
+    return false;
+  if ("control" in intent) {
+    const { text, input } = intent.control.request;
+    if (text !== undefined && typeof text !== "string") return false;
+    const mode = isNativeQueue(scope)
+      ? "native-app"
+      : executionMode === "dsh-follower"
+        ? "structured"
+        : "acp";
+    const expected = serialQueueAddition({ text, input }, mode);
+    if (
+      !matches(item.input, expected.input) ||
+      item.requiresAttachments !== expected.requiresAttachments
+    )
+      return false;
+  } else if (intent.send.sessionId !== sessionId || intent.send.workspaceId !== workspaceId) {
+    return false;
+  }
+  if (!usesQueuePrivateEvidence(executionMode)) return "control" in intent;
+  const proof = readQueuePrivateEvidence(database, item, { ...scope, executionMode });
+  return (
+    proof.status === "verified" &&
+    !proof.priorFormatRoot &&
+    proof.root.requestId === origin &&
+    proof.editionRequestId === origin &&
+    proof.tail.requestId === origin &&
+    proof.latestAttempt === undefined
   );
 }
 
@@ -432,7 +507,7 @@ function validQueueEffect(
       item.dispatchedAt !== undefined ||
       item.originRequestId !== intent.requestId ||
       item.originDeviceId !== item.deviceId ||
-      !receiptIdentifiesAdmission(database, scope, intent.requestId, item)
+      !receiptProvesAdmission(database, scope, intent, item)
     )
       return false;
   } else if (action === "migration") {
@@ -697,15 +772,18 @@ function validQueueEffect(
       }
     }
     if (action === "reorder") {
-      const held =
-        control &&
-        heldAgyDraftIds(database, before.work, before.work, {
-          ...control.scope,
-          executionMode: serialQueueExecutionModes[control.scope.agent],
-        });
-      const movable = (work: ClaudeHostWork) => work.status === "pending" && !held?.has(work.id);
-      if (before.work.some((work, index) => !movable(work) && work.id !== after.work[index]?.id))
+      const { scope, request } = intent.control;
+      const requested = request.queuedSubmissionIds;
+      if (!Array.isArray(requested) || !requested.every((id) => typeof id === "string"))
         return false;
+      const held = heldAgyDraftIds(database, before.work, before.work, {
+        ...scope,
+        executionMode: serialQueueExecutionModes[scope.agent],
+      });
+      const reordered = serialQueueReorder(before.work, requested, intent.nativePrefix, ({ id }) =>
+        held.has(id),
+      );
+      if (!reordered || !matches(reordered.work, after.work)) return false;
     }
   }
   return (
@@ -749,7 +827,7 @@ export function beginQueueStoreCommit(
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
       if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
-      if (record === verified) return;
+      if (record === verified && intent?.action !== "reorder") return;
       if (persisted) {
         // The same serialized record describes the delta and reaches the SQL row guard.
         const before = persisted;

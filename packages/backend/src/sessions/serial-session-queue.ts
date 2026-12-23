@@ -3,6 +3,7 @@ import {
   refusal,
   scheduleRequest,
   serialQueueKey,
+  serialQueueReorder,
   serialQueueExecutionModes as executionModes,
   type SerialQueueTarget,
   type SerialQueueScope as QueueScope,
@@ -58,6 +59,7 @@ import {
   codexQueuePreview,
   assertQueuedAcpAttachments,
   replaceQueueText,
+  serialQueueAddition,
   serialQueueInput,
   serialQueuePreview,
 } from "./serial-queue-input";
@@ -563,6 +565,8 @@ export class SerialSessionQueue {
         afterQueue: (state, _paused, database) =>
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
+      this.bootId,
+      scope,
     );
     if (queued?.appended) this.#retryQuota(scope, live, queued.itemId);
     return queued?.ack;
@@ -685,11 +689,10 @@ export class SerialSessionQueue {
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
-          const input = codex
-            ? codexQueueInput(request.input, request.text)
-            : acpAdd
-              ? acpQueueInput(request.input, request.text)
-              : serialQueueInput(request.input, request.text, structured);
+          const { input, requiresAttachments } = serialQueueAddition(
+            request,
+            codex ? "native-app" : acpAdd ? "acp" : structured ? "structured" : "text",
+          );
           this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
           const id = randomUUID();
           const item: ClaudeHostWork = {
@@ -702,8 +705,7 @@ export class SerialSessionQueue {
             status: "pending",
             input,
             createdAt: new Date().toISOString(),
-            requiresAttachments:
-              Array.isArray(input) && (!codex || input.some(({ type }) => type !== "text")),
+            requiresAttachments,
             report: null,
             usage: null,
           };
@@ -763,22 +765,14 @@ export class SerialSessionQueue {
           return {};
         }
         if (request.operation === "queue-reorder") {
-          const requestedIds = request.queuedSubmissionIds ?? [];
-          // A host reorder can leave the native prefix in place, but cannot move native items.
-          if (
-            nativeReorderPrefix === null ||
-            nativeReorderPrefix?.some((id, index) => requestedIds[index] !== id) ||
-            new Set(requestedIds).size !== requestedIds.length
-          )
-            return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
-          const orderedIds = requestedIds.slice(nativeReorderPrefix?.length);
-          const pending = state.work.filter((work) => work.status === "pending" && !held(work));
-          const pendingById = new Map(pending.map((work) => [work.id, work]));
-          if (
-            orderedIds.length !== pending.length ||
-            !orderedIds.every((id) => pendingById.has(id))
-          )
-            return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
+          const reordered = serialQueueReorder(
+            state.work,
+            request.queuedSubmissionIds ?? [],
+            nativeReorderPrefix,
+            held,
+          );
+          if (!reordered) return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
+          const { order, pending, work } = reordered;
 
           if (!codex) {
             const target = serialQueueReceiptScope(scope);
@@ -790,12 +784,8 @@ export class SerialSessionQueue {
             )
               return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           }
-          authorizeSerialQueueChange(database, scope.key, state, "edit", pending, orderedIds);
-          let index = 0;
-          const positions = new Set(pending);
-          state.work = state.work.map((work) =>
-            positions.has(work) ? pendingById.get(orderedIds[index++]!)! : work,
-          );
+          authorizeSerialQueueChange(database, scope.key, state, "edit", pending, order);
+          state.work = work;
           return {};
         }
         const item = state.work.find(({ id }) => id === request.queuedSubmissionId);
@@ -917,6 +907,7 @@ export class SerialSessionQueue {
       },
       false,
       receipt,
+      nativeReorderPrefix,
     );
     if (mutated && result.accepted === true) {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
@@ -938,7 +929,8 @@ export class SerialSessionQueue {
       admission.runtimeBootId !== boot
     )
       throw new Error("session-workspace-mismatch");
-    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot)?.ack;
+    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot, scope)
+      ?.ack;
   }
 
   #assertNoSerialPreflight(scope: QueueScope) {

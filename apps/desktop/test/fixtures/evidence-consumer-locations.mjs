@@ -85,6 +85,7 @@ const locations = {
       "if (!authorizeQueueInsertion(database, state, insertion, item))",
     ],
     ["sessions/queue-personal-send.ts", "queueIdsAvailable(database, ids),"],
+    ["sessions/queue-store-commit.ts", "!receiptProvesAdmission(database, scope, intent, item)"],
   ],
   "queue.reserve-numbers": [["sessions/queue-evidence-snapshot.ts", '"$.queueTailV1.requestId",']],
   "queue.publish": [
@@ -131,6 +132,10 @@ const locations = {
     [
       "sessions/serial-session-queue.ts",
       "serialQueueItemMayAdvance(database, state.work, item, target, facts),",
+    ],
+    [
+      "sessions/queue-store-commit.ts",
+      "if (!reordered || !matches(reordered.work, after.work)) return false;",
     ],
   ],
   "queue.dispatch": [

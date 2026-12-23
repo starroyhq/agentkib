@@ -772,7 +772,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, item, policy.storageLimitReason, attemptId, )",
+      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, policy.storageLimitReason, attemptId, )",
     ],
   ],
   [
@@ -916,9 +916,7 @@ const groups = [
     "control",
     "permit",
     permit("authorizeSerialQueueChange("),
-    [
-      "state.work = state.work.map((work) => positions.has(work) ? pendingById.get(orderedIds[index++]!)! : work, )",
-    ],
+    ["state.work = work"],
   ],
   [
     "sessions/serial-session-queue.ts",

@@ -207,7 +207,6 @@ type QueueDispatchSettlement = (
   workerId?: string,
 ) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-/** Claude orchestration never enters managed_sessions: that catalog belongs to Codex. */
 export class ClaudeHostStateStore {
   #resumeSpacing = new UsageLimitResumeSpacing();
   #reservations: SerialQueueReservations;
@@ -359,9 +358,7 @@ export class ClaudeHostStateStore {
     } catch (error) {
       try {
         if (database.isTransaction) database.exec("ROLLBACK");
-      } catch {
-        /* Preserve the operation failure. */
-      }
+      } catch {}
       throw error;
     } finally {
       database.close();
@@ -527,14 +524,16 @@ export class ClaudeHostStateStore {
     readInput: () => { input: unknown; requiresAttachments: boolean },
     policy: PersonalSendQueuePolicy,
     currentRuntimeBootId = this.bootId,
+    scope?: SerialQueueScope,
   ) {
+    if (scope) admission = structuredClone(admission);
     return this.#transaction(
       key,
       (state, database) =>
         enqueuePersonalSend(database, state, admission, readInput, policy, currentRuntimeBootId),
       (result) => result?.appended === true,
       false,
-      { action: "admit", requestId: admission.requestId },
+      scope && { action: "admit", requestId: admission.requestId, scope, send: admission },
     );
   }
 

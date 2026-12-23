@@ -22,7 +22,10 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { captureManagedWriteEpoch } from "../../../packages/backend/src/managed/managed-write-epoch";
-import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
+import {
+  beginQueueStoreCommit,
+  queueCommandIntent,
+} from "../../../packages/backend/src/sessions/queue-store-commit";
 import { SerialQueueReservations } from "../../../packages/backend/src/sessions/serial-queue-reservation";
 import { serialQueueKey } from "../../../packages/backend/src/sessions/serial-queue-requests";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -454,7 +457,7 @@ it.each([
   "retract after staging",
   "roll back accepted savepoint",
 ])("commits queue admission only while the original acceptance remains true: %s", async (event) => {
-  const { root, queue, key, add } = await queueFixture();
+  const { root, queue, key, sessionId, add } = await queueFixture();
   expect(await add("Second")).toMatchObject({ accepted: true });
   const item = seedSerialQueueFixture(queue.stateStore, key, (state) => state.work.pop()!);
   const original = queue.stateStore.peek(key)!;
@@ -480,7 +483,20 @@ it.each([
     const commit = beginQueueStoreCommit(database, key, String(row.record), state);
     state.work.push(item);
     state.revision++;
-    commit.stage(state, { action: "admit", requestId: origin });
+    commit.stage(
+      state,
+      queueCommandIntent(queue.scope(sessionId)!, {
+        operation: "queue-add",
+        requestId: origin,
+        sessionId,
+        deviceId: item.deviceId,
+        runtimeBootId: queue.bootId,
+        expectedRevision: 4,
+        experimentalEnabled: true,
+        text: item.input,
+        serialQueueTarget: key,
+      }),
+    );
     if (event === "roll back accepted savepoint") database.exec("ROLLBACK TO accept_later");
     if (event.includes("savepoint")) database.exec("RELEASE accept_later");
     if (event === "retract after staging") update.run("prepared", null, origin);

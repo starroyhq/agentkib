@@ -237,7 +237,8 @@ export function enqueuePersonalSend(
     state,
     database,
     { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
-    item,
+    // Keep the admitted input independent of the mutable queue draft.
+    { ...item, input: structuredClone(item.input) },
     policy.storageLimitReason,
     attemptId,
   );

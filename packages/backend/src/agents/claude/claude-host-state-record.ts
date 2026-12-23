@@ -7,6 +7,7 @@ import type {
 } from "./claude-managed-runner";
 import type { NativeHandoverModelState } from "./claude-handover-model-state";
 import type { ClaudeReviewClaim } from "./claude-review-delegation";
+export { freshClaudeHostState } from "../../sessions/queue-store-initial";
 
 export type ClaudeSettings = {
   model?: string;
@@ -107,16 +108,3 @@ export type ClaudeHostState = {
   /** The usage limit the last turn met, until a turn succeeds or the person sends something. */
   usageLimit?: UsageLimit | null;
 };
-
-export const freshClaudeHostState = (bootId: string): ClaudeHostState => ({
-  version: 1,
-  bootId,
-  revision: 0,
-  title: null,
-  settings: {},
-  paused: false,
-  reason: null,
-  goal: null,
-  work: [],
-  settledRequests: [],
-});

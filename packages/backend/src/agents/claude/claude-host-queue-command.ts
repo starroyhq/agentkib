@@ -42,15 +42,25 @@ export type HostQueueCommand = [
     projectAgentReportRouting?: QueuedReportRouting;
     queuedWithdrawal?: QueuedWithdrawalProof;
   },
+  nativeReorderPrefix?: readonly string[] | null,
 ];
 
 /** Receipt staging and state effect share the same ledger transaction. */
 export function localHostQueueCommand(
   sessionId: string,
   bootId: string,
-  [value, workspaceId, mutate, resolveDispatched = false, receipt]: HostQueueCommand,
+  [
+    request,
+    workspaceId,
+    mutate,
+    resolveDispatched = false,
+    receipt,
+    nativePrefix,
+  ]: HostQueueCommand,
   scope?: SerialQueueScope,
 ) {
+  const value = scope ? structuredClone(request) : request;
+  const nativeReorderPrefix = nativePrefix?.slice() ?? nativePrefix;
   if (
     scope &&
     (workspaceId !== scope.workspaceId ||
@@ -73,6 +83,7 @@ export function localHostQueueCommand(
     deviceId: value.deviceId as string,
   };
   let preserveDraft = false;
+  let applied = false;
   const apply = (state: ClaudeHostState, database: DatabaseSync, settle: Settle) => {
     const previous = replayControlReceiptInTransaction(
       database,
@@ -125,6 +136,7 @@ export function localHostQueueCommand(
           value,
         );
     const payload = mutate(state, database);
+    applied = true;
     if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
     const result = {
       accepted: true,
@@ -158,7 +170,10 @@ export function localHostQueueCommand(
   return {
     apply,
     requestId,
-    intent: scope && (() => queueCommandIntent(scope, value, preserveDraft)),
+    intent:
+      scope &&
+      (() =>
+        applied ? queueCommandIntent(scope, value, preserveDraft, nativeReorderPrefix) : undefined),
   };
 }
 

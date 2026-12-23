@@ -1,0 +1,200 @@
+// @vitest-environment node
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, onTestFinished } from "vitest";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
+import {
+  controlReceiptFingerprint,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-fingerprint";
+import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
+import { personalSendAdmission } from "../../../packages/backend/src/sessions/queue-personal-send";
+import {
+  beginQueueStoreCommit,
+  queueCommandIntent,
+  type QueueStoreIntent,
+} from "../../../packages/backend/src/sessions/queue-store-commit";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
+
+const sessionId = "indexed-session";
+const workspaceId = "workspace";
+const nativeId = "native";
+const deviceId = "device-a";
+const runtimeBootId = "boot";
+const expectedRevision = 4;
+const executionMode = "antigravity-acp-managed";
+
+async function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "agentkib-queue-commit-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const queue = new SerialSessionQueue(
+    root,
+    runtimeBootId,
+    () => ({ agent: "antigravity", workspaceId, nativeId }),
+    async () => ({
+      sessionId,
+      status: "idle",
+      workspaceId,
+      revision: expectedRevision,
+      runtimeBootId,
+      sendEnabled: true,
+    }),
+  );
+  const scope = queue.scope(sessionId)!;
+  const request = (operation: string, requestId = randomUUID()) => ({
+    operation,
+    requestId,
+    sessionId,
+    deviceId,
+    expectedRevision,
+    runtimeBootId,
+    experimentalEnabled: true as const,
+  });
+  const add = async (text: string) =>
+    expect(await queue.control({ ...request("queue-add"), text })).toMatchObject({
+      accepted: true,
+    });
+  await add("First");
+  return { root, queue, scope, request, add };
+}
+
+it.each(
+  (["queue-add", "send"] as const).flatMap((operation) =>
+    (["rewrite input", "rewrite fingerprint", "erase revision", "reverted receipt"] as const).map(
+      (fault) => [operation, fault] as const,
+    ),
+  ),
+)("binds %s admission to its persisted input and receipt (%s)", async (operation, fault) => {
+  const { root, queue, scope, request } = await fixture();
+  const store = queue.stateStore;
+  const value = { ...request(operation), text: "Next" };
+  const fingerprint = controlReceiptFingerprint(stableJson(value));
+  const intent: QueueStoreIntent | undefined =
+    operation === "send"
+      ? {
+          action: "admit",
+          requestId: value.requestId,
+          scope,
+          send: personalSendAdmission(value, fingerprint, workspaceId, executionMode),
+        }
+      : queueCommandIntent(scope, { ...value, serialQueueTarget: scope.key });
+  const ack =
+    operation === "send"
+      ? await queue.tryQueueAcpSend({ ...value, operation }, fingerprint)
+      : await queue.control(value);
+  expect(ack).toMatchObject({ accepted: true });
+  const admitted = store.peek(scope.key)!.work.at(-1)!;
+  seedSerialQueueFixture(store, scope.key, (state) => {
+    state.work.pop();
+  });
+  const database = openManagedLedger(root)!;
+  const readReceipt = () =>
+    database.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(value.requestId);
+  const originalReceipt = readReceipt();
+  const originalState = store.peek(scope.key)!;
+  try {
+    beginManagedLedgerWrite(database);
+    const record = database
+      .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+      .get(scope.key)!.record as string;
+    const state = JSON.parse(record) as typeof originalState;
+    const change = beginQueueStoreCommit(database, scope.key, record, state);
+    const next = structuredClone(admitted);
+    state.work.push(next);
+    state.revision++;
+    if (fault === "rewrite input") {
+      next.input = "Revised";
+      expect(() => change.stage(state, intent)).toThrow("control-outcome-unconfirmed");
+    } else {
+      change.stage(state, intent);
+      if (fault === "reverted receipt") database.exec("SAVEPOINT reverted_receipt");
+      const sql =
+        fault === "rewrite fingerprint"
+          ? "UPDATE managed_commands SET fingerprint='other' WHERE request_id=?"
+          : "UPDATE managed_commands SET evidence=json_remove(evidence, '$.expectedRevision') WHERE request_id=?";
+      database.prepare(sql).run(value.requestId);
+      if (fault === "reverted receipt") {
+        database.exec("ROLLBACK TO reverted_receipt; RELEASE reverted_receipt");
+        next.input = "Outside the staged serialization";
+        expect(change.commit()).toBe(true);
+        database.exec("COMMIT");
+      } else expect(change.commit).toThrow("control-outcome-unconfirmed");
+    }
+    if (database.isTransaction) database.exec("ROLLBACK");
+    expect(readReceipt()).toEqual(originalReceipt);
+    const stored = store.peek(scope.key)!;
+    if (fault === "reverted receipt") {
+      expect(stored.work).toEqual([...originalState.work, admitted]);
+      expect(stored.revision).toBe(originalState.revision + 1);
+      expect(
+        readQueuePrivateEvidence(database, stored.work[1]!, { ...scope, executionMode }).status,
+      ).toBe("verified");
+    } else expect(stored).toEqual(originalState);
+  } finally {
+    database.close();
+  }
+});
+
+it.each([
+  "actual entry",
+  "exact",
+  "different",
+  "omitted",
+  "request mutated during write",
+  "unchanged target",
+] as const)("writes only the exact order requested (%s)", async (kind) => {
+  const { root, queue, scope, add, request } = await fixture();
+  await add("Second");
+  await add("Third");
+  const store = queue.stateStore;
+  const before = store.peek(scope.key)!;
+  const [a, b, c] = before.work;
+  const original = [a!.id, b!.id, c!.id];
+  const requested = kind === "unchanged target" ? original : original.toReversed();
+  const value = { ...request("queue-reorder"), queuedSubmissionIds: requested };
+  const order = () =>
+    new SerialSessionQueue(
+      root,
+      runtimeBootId,
+      () => ({ agent: "antigravity", workspaceId, nativeId }),
+      async () => ({}),
+    ).stateStore.peek(scope.key);
+  const perform = () =>
+    store.serialCommand(
+      scope,
+      { ...value, serialQueueTarget: scope.key },
+      workspaceId,
+      (state) => {
+        if (kind === "exact") state.work.reverse();
+        if (kind === "different") state.work.push(state.work.shift()!);
+        if (kind === "request mutated during write") value.queuedSubmissionIds.reverse();
+        return {};
+      },
+      false,
+      { sessionId, runtimeBootId, executionMode, expectedRevision },
+    );
+  if (["different", "omitted", "request mutated during write"].includes(kind)) {
+    expect(perform).toThrow("control-outcome-unconfirmed");
+    expect(order()).toEqual(before);
+    const database = openManagedLedger(root)!;
+    try {
+      expect(
+        database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(value.requestId),
+      ).toBeUndefined();
+    } finally {
+      database.close();
+    }
+  } else {
+    expect(kind === "actual entry" ? await queue.control(value) : perform()).toMatchObject({
+      accepted: true,
+    });
+    expect(order()?.work.map(({ id }) => id)).toEqual(requested);
+    expect(order()?.revision).toBe(before.revision + 1);
+  }
+});

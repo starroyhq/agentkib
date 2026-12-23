@@ -331,6 +331,29 @@ it("starts a new serial row from the storage-owned initial record", () => {
   }
 });
 
+it("rejects an unsupported version read directly by the serial queue committer", () => {
+  const root = fixtureRoot();
+  const key = "serial-session-queue:session:scope";
+  const store = new ClaudeHostStateStore(root, "boot");
+  store.update(key, () => {});
+  seedSerialQueueFixture(store, key, (state) => Reflect.set(state, "version", 2));
+  const database = openManagedLedger(root)!;
+  try {
+    beginManagedLedgerWrite(database);
+    const entry = database.prepare("SELECT record FROM claude_host_states WHERE session_id=?");
+    const record = String(entry.get(key)?.record);
+    expect(JSON.parse(record)).toMatchObject({ version: 2, revision: 2, paused: false });
+    expect(() => beginQueueStoreCommit(database, key, record, JSON.parse(record))).toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(entry.get(key)?.record).toBe(record);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+});
+
 async function queueFixture() {
   const root = fixtureRoot();
   const native = { agent: "antigravity", workspaceId: "workspace", nativeId: "native" } as const;

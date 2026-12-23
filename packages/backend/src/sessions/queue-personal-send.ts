@@ -4,6 +4,7 @@ import {
   queueRootEvidence,
   usesQueuePrivateEvidence,
 } from "./queue-private-evidence";
+import { assertActionEffect } from "./transition-authority";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -145,6 +146,7 @@ export function enqueuePersonalSend(
   | { ack: Record<string, unknown>; appended: false }
   | { ack: Record<string, unknown>; appended: true; itemId: string }
   | undefined {
+  assertActionEffect("admit");
   const {
     sessionId,
     requestId,

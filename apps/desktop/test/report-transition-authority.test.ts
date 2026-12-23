@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  reportTransitionFacts,
-  transitionAuthority,
-} from "../../../packages/backend/src/orchestration/report-transition-authority";
+import { reportTransitionFacts } from "../../../packages/backend/src/orchestration/report-transition-authority";
+import { reportTransitionDecision } from "../../../packages/backend/src/sessions/transition-authority";
 
 const base = {
   reportId: "r1",
@@ -17,8 +15,9 @@ describe("report transition authority", () => {
     "accepts a complete %s identity",
     (action) => {
       expect(
-        transitionAuthority(
-          reportTransitionFacts({
+        reportTransitionDecision({
+          kind: "report",
+          ...reportTransitionFacts({
             action,
             currentGeneration: "g1",
             report: base,
@@ -29,8 +28,8 @@ describe("report transition authority", () => {
             hasIndependentSource: true,
             outcome: "accepted",
           }),
-        ),
-      ).toEqual({ effect: "allow" });
+        }),
+      ).toEqual({ effect: `allow-${action}` });
     },
   );
 
@@ -45,8 +44,9 @@ describe("report transition authority", () => {
         ? { ...base, verifyTarget: { sessionId: "s", requestId: "q", reportIds: ["r1"] } }
         : base;
     expect(
-      transitionAuthority(
-        reportTransitionFacts({
+      reportTransitionDecision({
+        kind: "report",
+        ...reportTransitionFacts({
           action: "settle",
           currentGeneration: "g1",
           report,
@@ -57,14 +57,15 @@ describe("report transition authority", () => {
           hasIndependentSource: true,
           ...patch,
         }),
-      ),
+      }),
     ).toMatchObject({ effect: expect.stringMatching(/hold|reject/) });
   });
 
   it("does not make a previous attempt retryable from an unknown outcome", () => {
     expect(
-      transitionAuthority(
-        reportTransitionFacts({
+      reportTransitionDecision({
+        kind: "report",
+        ...reportTransitionFacts({
           action: "recover",
           currentGeneration: "g1",
           report: { ...base, verifyTarget: { sessionId: "s", requestId: "q", reportIds: ["r1"] } },
@@ -77,7 +78,7 @@ describe("report transition authority", () => {
           hasIndependentSource: false,
           outcome: "unknown",
         }),
-      ),
+      }),
     ).toEqual({ effect: "hold", reason: "missing-evidence" });
   });
 
@@ -99,6 +100,8 @@ describe("report transition authority", () => {
       attempted: false,
       hasTarget: false,
     });
-    expect(transitionAuthority(facts)).toEqual({ effect: "allow" });
+    expect(reportTransitionDecision({ kind: "report", ...facts })).toEqual({
+      effect: "allow-take",
+    });
   });
 });

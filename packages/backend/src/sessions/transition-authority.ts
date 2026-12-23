@@ -53,6 +53,15 @@ export type TransitionIntent =
       sessionId: string;
       expectedRuntimeBootId?: string;
       result: Readonly<Record<string, unknown>>;
+    }
+  | {
+      kind: "report";
+      action: "dispatch" | "attempt" | "take" | "settle" | "transfer" | "recover" | "return";
+      identity: "match" | "stale-report" | "identity-changed";
+      source: "independent" | "missing";
+      attempted: boolean;
+      hasTarget: boolean;
+      outcome?: "accepted" | "not-dispatched" | "unknown";
     };
 
 export type TransitionAction =
@@ -88,7 +97,13 @@ export type TransitionEffect =
   | "allow-handoff"
   | "allow-withdraw"
   | "allow-recover"
-  | "allow-native-write";
+  | "allow-native-write"
+  | "allow-attempt"
+  | "allow-dispatch"
+  | "allow-take"
+  | "allow-settle"
+  | "allow-transfer"
+  | "allow-return";
 
 export function assertManagedReceipt(
   result: Readonly<Record<string, unknown>>,
@@ -104,6 +119,22 @@ export function assertManagedReceipt(
     result,
   });
   if (decision.effect === "receipt-reject") throw new Error("invalid-managed-transition-receipt");
+}
+
+export function reportTransitionDecision(intent: Extract<TransitionIntent, { kind: "report" }>) {
+  if (intent.identity === "stale-report")
+    return { effect: "reject" as const, reason: "stale-report" as const };
+  if (intent.identity === "identity-changed")
+    return { effect: "hold" as const, reason: "identity-changed" as const };
+  if (intent.source === "missing")
+    return { effect: "hold" as const, reason: "missing-evidence" as const };
+  if (intent.action === "attempt" && (intent.attempted || intent.hasTarget))
+    return { effect: "hold" as const, reason: "outcome-unknown" as const };
+  if ((intent.action === "settle" || intent.action === "recover") && intent.outcome === "unknown")
+    return { effect: "hold" as const, reason: "outcome-unknown" as const };
+  if (intent.action === "return" && intent.hasTarget)
+    return { effect: "hold" as const, reason: "missing-evidence" as const };
+  return { effect: `allow-${intent.action}` as const };
 }
 
 export function assertNativeFrameWrite(): void {
@@ -202,6 +233,8 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
           : "receipt-reject",
     };
   }
+
+  if (intent.kind === "report") return reportTransitionDecision(intent);
 
   if (intent.kind === "facts") {
     const verdict = adjudicateEvidence(

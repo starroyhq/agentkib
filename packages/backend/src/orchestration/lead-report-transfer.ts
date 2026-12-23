@@ -17,7 +17,8 @@ import {
   type LeadReportTransferAdapter,
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
-import { reportTransitionFacts, transitionAuthority } from "./report-transition-authority";
+import { reportTransitionFacts } from "./report-transition-authority";
+import { reportTransitionDecision } from "../sessions/transition-authority";
 
 function members(batch: LeadReportBatch): string[] {
   return [batch.id, ...(batch.mergedIds ?? [])];
@@ -348,8 +349,9 @@ export class LeadReportTransfers {
               (!antigravity && this.adapter.isAntigravity?.(target.sessionId))
             )
               return;
-            const authority = transitionAuthority(
-              reportTransitionFacts({
+            const authority = reportTransitionDecision({
+              kind: "report",
+              ...reportTransitionFacts({
                 action: "settle",
                 currentGeneration: current.createdAt,
                 report: currentReport,
@@ -362,8 +364,8 @@ export class LeadReportTransfers {
                 hasIndependentSource: true,
                 outcome: state === "delivered" ? "accepted" : "not-dispatched",
               }),
-            );
-            if (authority.effect !== "allow") return;
+            });
+            if (authority.effect !== "allow-settle") return;
             if (state === "delivered") reports.splice(index, 1);
             else {
               const report = reports[index]!;

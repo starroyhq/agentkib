@@ -92,21 +92,3 @@ export function reportTransitionFacts(evidence: ReportTransitionEvidence): Repor
     outcome: evidence.outcome,
   };
 }
-
-/**
- * The sole report permit issuer. Adapters must not return or consume `allow`
- * directly. This is the report branch of the shared transition authority and
- * is deliberately the only function in this module that emits a permit.
- */
-export function transitionAuthority(facts: ReportTransitionFacts): ReportTransitionResult {
-  if (facts.identity === "stale-report") return { effect: "reject", reason: "stale-report" };
-  if (facts.identity === "identity-changed") return { effect: "hold", reason: "identity-changed" };
-  if (facts.source === "missing") return { effect: "hold", reason: "missing-evidence" };
-  if (facts.action === "attempt" && (facts.attempted || facts.hasTarget))
-    return { effect: "hold", reason: "outcome-unknown" };
-  if ((facts.action === "settle" || facts.action === "recover") && facts.outcome === "unknown")
-    return { effect: "hold", reason: "outcome-unknown" };
-  if (facts.action === "return" && facts.hasTarget)
-    return { effect: "hold", reason: "missing-evidence" };
-  return { effect: "allow" };
-}

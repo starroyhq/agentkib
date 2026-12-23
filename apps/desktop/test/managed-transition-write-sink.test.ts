@@ -204,6 +204,7 @@ it.each([
   "prior committed",
   "prior rolled back",
   "draft rolled back",
+  "no revision advance",
 ])("keeps a staged queue pause within its write boundary: %s", (event) => {
   const root = fixtureRoot();
   const key = "serial-session-queue:session:scope";
@@ -221,7 +222,13 @@ it.each([
     database.exec("SAVEPOINT stage_pause");
     state.paused = true;
     state.reason = "user-paused";
-    state.revision++;
+    if (event !== "no revision advance") state.revision++;
+    if (event === "no revision advance") {
+      expect(() => commit.stage(state, { action: "pause" })).toThrow("control-outcome-unconfirmed");
+      database.exec("COMMIT");
+      expect(store.peek(key)).toEqual(original);
+      return;
+    }
     commit.stage(state, { action: "pause" });
     if (event === "draft rolled back") database.exec("ROLLBACK TO stage_pause");
     database.exec("RELEASE stage_pause");

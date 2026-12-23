@@ -19,7 +19,7 @@ export type QueueSettlementPermit = {
 };
 const settlementTransactions = new WeakMap<
   TransitionPermit,
-  { database: DatabaseSync; live: () => boolean }
+  { database: DatabaseSync; live: () => boolean; recheck?: () => boolean }
 >();
 
 let settlementAuthorityRegistered = false;
@@ -28,11 +28,16 @@ export function registerQueueSettlementAuthority() {
   if (settlementAuthorityRegistered)
     throw new Error("queue-settlement-authority-already-registered");
   settlementAuthorityRegistered = true;
-  return (database: DatabaseSync, decision: QueueSettlementPermit): QueueSettlementPermit => {
+  return (
+    database: DatabaseSync,
+    decision: QueueSettlementPermit,
+    recheck?: () => boolean,
+  ): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
     settlementTransactions.set(decision.permit, {
       database,
       live: captureManagedWriteEpoch(database),
+      recheck,
     });
     return Object.freeze(decision);
   };
@@ -60,7 +65,7 @@ export function consumeQueueSettlementPermit(
   after: ClaudeHostState,
   itemId: string,
   proof: QueueSettlementPermit,
-): void {
+): () => boolean {
   const item = before.work.find(({ id }) => id === itemId);
   const current = after.work.find(({ id }) => id === itemId);
   const issued = settlementTransactions.get(proof.permit);
@@ -86,6 +91,7 @@ export function consumeQueueSettlementPermit(
     [`queue:item:${proof.transition}`],
   );
   settlementTransactions.delete(proof.permit);
+  return () => issued.live() && issued.recheck?.() !== false && issued.live();
 }
 
 export type QueueRefusedWithdrawal = { itemId: string; subject: string; permit: TransitionPermit };

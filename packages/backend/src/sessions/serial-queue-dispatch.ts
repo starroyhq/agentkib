@@ -553,7 +553,30 @@ function settleCurrentSerialAttempt(
     subject,
   });
   if (!permit) throw new Error("control-outcome-unconfirmed");
-  issue(bindQueueSettlementPermit(database, { permit, transition, target, request, nextId }));
+  const bind = (recheck?: () => boolean) =>
+    issue(
+      bindQueueSettlementPermit(database, { permit, transition, target, request, nextId }, recheck),
+    );
+  if (transition === "settle-delivery") {
+    const originalState = structuredClone(state);
+    const originalItem = structuredClone(item);
+    const observedRequest = structuredClone(request);
+    const observedResult = structuredClone(result);
+    const observedAttempt = { ...attempt };
+    const observedTarget = { ...target };
+    bind(
+      () =>
+        scheduledSettlement(
+          database,
+          originalState,
+          originalItem,
+          observedRequest,
+          observedTarget,
+          observedResult,
+          observedAttempt,
+        ).verdict === verdict,
+    );
+  } else bind();
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
     item.status = "unknown";

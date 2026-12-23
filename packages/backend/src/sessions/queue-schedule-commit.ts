@@ -15,16 +15,19 @@ const writeSets = {
   handoff: ["queue:item:dispatch"],
 } as const;
 
-const issuedFor = new WeakMap<TransitionPermit, { database: DatabaseSync; live: () => boolean }>();
+const issuedFor = new WeakMap<
+  TransitionPermit,
+  { database: DatabaseSync; live: () => boolean; recheck?: () => boolean }
+>();
 let authorityRegistered = false;
 
 /** The scheduler owns attestation of permits derived from live queue evidence. */
 export function registerQueueScheduleAuthority() {
   if (authorityRegistered) throw new Error("queue-schedule-authority-already-registered");
   authorityRegistered = true;
-  return (database: DatabaseSync, permit: TransitionPermit) => {
+  return (database: DatabaseSync, permit: TransitionPermit, recheck?: () => boolean) => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
-    issuedFor.set(permit, { database, live: captureManagedWriteEpoch(database) });
+    issuedFor.set(permit, { database, live: captureManagedWriteEpoch(database), recheck });
     return permit;
   };
 }
@@ -43,7 +46,7 @@ export function consumeQueueSchedulePermit(
   scope: string,
   state: ClaudeHostState,
   intent: QueueScheduleIntent,
-): void {
+): () => boolean {
   const item = state.work.find(({ id }) => id === intent.itemId);
   const issued = issuedFor.get(intent.permit);
   if (!item || issued?.database !== database || !issued.live())
@@ -56,4 +59,5 @@ export function consumeQueueSchedulePermit(
     writeSets[action],
   );
   issuedFor.delete(intent.permit);
+  return () => issued.live() && issued.recheck?.() !== false && issued.live();
 }

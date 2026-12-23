@@ -331,5 +331,21 @@ function authorizeSerialQueueHandoff(
     G,
   });
   if (decision.effect !== "allow-handoff") throw new Error(codes.controlOutcomeUnconfirmed);
-  return bindQueueSchedulePermit(database, decision.permit);
+  if (nativeSchedule) return bindQueueSchedulePermit(database, decision.permit);
+  const before = {
+    state: structuredClone(state),
+    item: structuredClone(item),
+    request: structuredClone(request),
+  };
+  return bindQueueSchedulePermit(database, decision.permit, () => {
+    const facts = scheduledAcpWriteFacts(
+      database,
+      before.request,
+      { workspaceId, executionMode, key, nativeId },
+      registrationObserved,
+      before.state,
+      before.item,
+    );
+    return facts.H === "P" && facts.G === "P";
+  });
 }

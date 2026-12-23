@@ -757,28 +757,35 @@ export function beginQueueStoreCommit(
         const persisted = JSON.parse(verified) as ClaudeHostState;
         const before = draft(persisted);
         const after = draft(JSON.parse(record) as ClaudeHostState);
+        const changed = !matches(before, after);
         const nextRevision = state.revision;
         if (
           state.version !== 1 ||
           !Array.isArray(state.work) ||
           !Number.isSafeInteger(nextRevision) ||
           nextRevision < revision ||
-          nextRevision > revision + (intent?.action === "normalize" ? 2 : 1)
+          nextRevision > revision + (intent?.action === "normalize" ? 2 : 1) ||
+          (changed &&
+            intent?.action !== "normalize" &&
+            intent?.action !== "settle" &&
+            nextRevision !== revision + 1)
         )
           throw refusals();
-        if (!matches(before, after)) {
+        if (changed) {
           if (!intent || !validQueueEffect(database, scope, before, after, intent))
             throw refusals();
           if (intent.action === "claim" || intent.action === "handoff")
-            consumeQueueSchedulePermit(database, scope, persisted, intent);
+            checks.push(consumeQueueSchedulePermit(database, scope, persisted, intent));
           else if (intent.action === "settle")
-            consumeQueueSettlementPermit(
-              database,
-              scope,
-              persisted,
-              JSON.parse(record),
-              intent.itemId,
-              intent.proof,
+            checks.push(
+              consumeQueueSettlementPermit(
+                database,
+                scope,
+                persisted,
+                JSON.parse(record),
+                intent.itemId,
+                intent.proof,
+              ),
             );
           else if (intent.action === "settle-codex" || intent.action === "retire")
             consumeNativeQueueEffect(database, scope, persisted, intent);
@@ -795,9 +802,10 @@ export function beginQueueStoreCommit(
       verified = record;
     },
     commit() {
-      if (committed || !live() || !lastStage() || !checks.every((check) => check()))
-        throw refusals();
+      if (committed) throw refusals();
       committed = true;
+      if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
+        throw refusals();
       return writeQueueStoreRecord(database, scope, previous, verified);
     },
   };

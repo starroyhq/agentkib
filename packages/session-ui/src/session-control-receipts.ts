@@ -22,6 +22,7 @@ import {
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   type ControlNotice,
+  type NotDispatchedReason,
   type SessionControlPending,
 } from "./session-control";
 import {
@@ -37,6 +38,19 @@ import {
 } from "./conversation/sessions/pending-controls";
 import type { useInteractionOutcomes } from "./interaction-outcomes";
 import { retryBusyRead } from "./session-read-retry";
+
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
+}
 
 export async function abandonControlObservation(
   client: WebClient,

@@ -11,7 +11,6 @@ import {
   type DraftWrite,
 } from "../../composer-model-draft";
 import {
-  clearNoticeOnHealthyRefresh,
   createSessionControl,
   trackSessionInput,
   useSendPreviews,
@@ -37,6 +36,7 @@ import {
   canActDuringRecovery,
   sessionActionConnectionReady,
   dispatchSessionAction,
+  clearNoticeOnHealthyRefresh,
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,

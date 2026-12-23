@@ -87,7 +87,6 @@ import {
 } from "./conversation/sessions/session-control-notice";
 export {
   classifyInteractionRefusal,
-  clearNoticeOnHealthyRefresh,
   retryDraftItems,
   trackSessionInput,
   type ControlNotice,

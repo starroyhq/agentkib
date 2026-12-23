@@ -1,11 +1,14 @@
 import { useSyncExternalStore } from "react";
 import { desktopApi } from "@/core/desktop";
+import type { ConversationSessionSummary } from "@/core/types";
 
 type RemovalPhase = "confirming" | "removing";
 type LeadRemovalSnapshot = {
   revision: number;
   active: ReadonlyMap<string, RemovalPhase>;
   invalidatedAt: ReadonlyMap<string, number>;
+  status?: { revision: number; members: ReadonlySet<string> };
+  statusFailed?: boolean;
 };
 
 const emptyLead: LeadRemovalSnapshot = { revision: 0, active: new Map(), invalidatedAt: new Map() };
@@ -13,9 +16,73 @@ const emptyLead: LeadRemovalSnapshot = { revision: 0, active: new Map(), invalid
 export function workerRemovalBlocked(
   lead: LeadRemovalSnapshot,
   workerId: string,
-  candidateRevision = lead.revision,
+  candidateRevision: number,
 ): boolean {
   return lead.active.has(workerId) || (lead.invalidatedAt.get(workerId) ?? 0) > candidateRevision;
+}
+
+export function workerRemovalAliases(sessions: readonly ConversationSessionSummary[]) {
+  const local = sessions.filter((session) => !session.remote);
+  const canonical = new Set(local.map((row) => row.id));
+  const owners = new Map<string, string | null>();
+  for (const row of local) {
+    for (const id of row.indexedSessionIds ?? []) {
+      if (canonical.has(id)) continue;
+      const owner = owners.get(id);
+      owners.set(id, owner === undefined || owner === row.id ? row.id : null);
+    }
+  }
+  return owners;
+}
+
+type AliasOwners = ReturnType<typeof workerRemovalAliases>;
+
+export function workerRemovalIds(row: ConversationSessionSummary, aliases: AliasOwners) {
+  return [
+    row.id,
+    ...new Set((row.indexedSessionIds ?? []).filter((id) => aliases.get(id) === row.id)),
+  ];
+}
+
+/** The catalog supplies aliases. The host's assignment supplies the request target. */
+export function assignedRemovalLead(
+  lead: ConversationSessionSummary,
+  sessions: readonly ConversationSessionSummary[],
+  aliases: AliasOwners,
+): string | undefined {
+  const ids = workerRemovalIds(lead, aliases);
+  const owners = new Set<string>();
+  for (const row of sessions) {
+    if (
+      !row.remote &&
+      row.orchestration?.role === "worker" &&
+      ids.includes(row.orchestration.leadId)
+    )
+      owners.add(row.orchestration.leadId);
+  }
+  return owners.size > 1 ? undefined : (owners.values().next().value ?? lead.id);
+}
+
+export function drawerRemovalTarget(
+  snapshot: LeadRemovalSnapshot,
+  leadId: string,
+  row: ConversationSessionSummary,
+  aliases: AliasOwners,
+) {
+  if (row.remote || row.orchestration?.role !== "worker" || row.orchestration.leadId !== leadId)
+    return;
+  if (snapshot.status) {
+    if (snapshot.statusFailed) return;
+    const { revision, members } = snapshot.status;
+    const assigned = workerRemovalIds(row, aliases).filter((id) => members.has(id));
+    const [workerId] = assigned;
+    if (workerId !== undefined && assigned.length === 1) return { workerId, revision };
+    return;
+  }
+  // An unaliased role projected by the host supplies the initial target. It cannot
+  // rearm any row after a removal attempt, including a row with a different ID.
+  if (snapshot.revision === 0 && !row.indexedSessionIds?.length)
+    return { workerId: row.id, revision: 0 };
 }
 
 function createWorkerRemovalStore() {
@@ -37,6 +104,15 @@ function createWorkerRemovalStore() {
 
   return {
     getLead,
+    observeStatus(leadId: string, revision: number, members?: string[]) {
+      const lead = getLead(leadId);
+      if (revision !== lead.revision) return;
+      publish(leadId, {
+        ...lead,
+        status: members ? { revision, members: new Set(members) } : lead.status,
+        statusFailed: !members,
+      });
+    },
     getSnapshot: () => snapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -55,7 +131,7 @@ function createWorkerRemovalStore() {
       confirm: () => Promise<boolean>;
       submit: (invalidateCandidates: () => void) => Promise<void>;
       canSubmit: () => boolean;
-      candidateRevision?: number;
+      candidateRevision: number;
     }) {
       if (workerRemovalBlocked(getLead(leadId), workerId, candidateRevision)) return;
       setPhase(leadId, workerId, "confirming");

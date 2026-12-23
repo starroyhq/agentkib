@@ -60,6 +60,8 @@ export function SidebarWorkerRow({
   access,
   busy,
   removing = false,
+  removeDisabled = false,
+  onRetryRemove,
   onSelect,
   onStop,
   onEditRole,
@@ -79,6 +81,8 @@ export function SidebarWorkerRow({
   access?: DrawerProviderAccess;
   busy: boolean;
   removing?: boolean;
+  removeDisabled?: boolean;
+  onRetryRemove?: () => void;
   onSelect: () => void;
   onStop: () => void;
   onEditRole: () => void;
@@ -180,13 +184,13 @@ export function SidebarWorkerRow({
           variant="bare"
           size="content"
           tabIndex={exiting ? -1 : undefined}
-          draggable={!readOnly && !busy && !exiting}
+          draggable={!readOnly && !busy && !removeDisabled && !exiting}
           aria-current={selected ? "page" : undefined}
           onDragStart={readOnly || exiting ? undefined : onDragStart}
           onDragEnd={readOnly || exiting ? undefined : onDragEnd}
           onClick={exiting ? undefined : onSelect}
           className={cn(
-            "flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
+            "@container/worker-title flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
             !readOnly && !exiting && "cursor-grab active:cursor-grabbing",
           )}
         >
@@ -195,7 +199,10 @@ export function SidebarWorkerRow({
           {detail?.role?.label && (
             <span
               data-worker-role-chip=""
-              className="worker-drawer-role-chip max-w-[54px] shrink-0 truncate rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-3.5"
+              className={cn(
+                "worker-drawer-role-chip max-w-[54px] shrink-0 truncate rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-3.5",
+                showRemoval && "@max-[116px]/worker-title:hidden",
+              )}
             >
               {detail.role.label}
             </span>
@@ -296,9 +303,14 @@ export function SidebarWorkerRow({
                       </DropdownMenuItem>
                     )}
                     <DropdownMenuSeparator />
+                    {onRetryRemove && (
+                      <DropdownMenuItem onClick={onRetryRemove}>
+                        {tr("common.retry")}
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem
                       variant="destructive"
-                      disabled={busy}
+                      disabled={busy || removeDisabled}
                       className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
                       onClick={onRemove}
                     >

@@ -51,6 +51,7 @@ import {
   reportDeliveryBoundary,
 } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { agyReportControlFingerprint } from "../../../packages/backend/src/orchestration/report-sources";
+import { queuedLeadReportAuthority } from "../../../packages/backend/src/orchestration/queued-lead-report";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
   bindWorkerReportMessage,
@@ -2344,6 +2345,12 @@ it.each(
       runtimeBootId: boot,
     });
     const native = vi.fn(async () => ({ accepted: true }));
+    const authority = queuedLeadReportAuthority({
+      registry: () => registry,
+      enabled: () => true,
+      ready: () => false,
+      wake: () => {},
+    });
     const makeQueue = () =>
       new SerialSessionQueue(
         root,
@@ -2351,6 +2358,10 @@ it.each(
         () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
         live,
         native,
+        undefined,
+        undefined,
+        undefined,
+        () => authority,
       );
     const queue = makeQueue();
     const control = vi.fn((request: Record<string, unknown>, guard?: LeadReportDispatch) =>

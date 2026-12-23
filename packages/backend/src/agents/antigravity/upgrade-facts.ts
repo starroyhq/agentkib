@@ -5,7 +5,8 @@ import {
 } from "../../control-delivery-trace";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
-import { adjudicateEvidence, permits } from "../../sessions/evidence-adjudication";
+import { permits } from "../../sessions/evidence-adjudication";
+import { transitionAuthority } from "../../sessions/transition-authority";
 import { hasUnconfirmedControlOutcome } from "../../sessions/control-attempt-facts";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
@@ -204,10 +205,11 @@ function classify(
       : blocked("first-write-unverified");
   }
   if (
-    adjudicateEvidence(
-      { ...permits, H: candidate.personalQueue === "unverified" ? "X" : "P" },
-      "ordinary",
-    ) !== "allow"
+    transitionAuthority({
+      kind: "facts",
+      facts: { ...permits, H: candidate.personalQueue === "unverified" ? "X" : "P" },
+      action: "recover",
+    }).effect !== "allow"
   )
     return blocked("old-outcome-unconfirmed");
   const prepared = row.claim_version === 1 && row.phase === "prepared" && row.result === null;

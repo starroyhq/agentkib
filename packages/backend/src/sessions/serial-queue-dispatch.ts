@@ -1,11 +1,6 @@
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
-import {
-  adjudicateAttempt,
-  adjudicateEvidence,
-  observeAttempt,
-  queueDeliveryTransition,
-  permits,
-} from "./evidence-adjudication";
+import { observeAttempt, permits } from "./evidence-adjudication";
+import { transitionAuthority } from "./transition-authority";
 import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
@@ -257,7 +252,10 @@ export function assertSerialQueueWrite(
     : registrationObserved || versioned.status !== "legacy"
       ? "M"
       : "P";
-  if (adjudicateEvidence({ ...permits, H, G }, "ordinary") !== "allow")
+  if (
+    transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==
+    "allow"
+  )
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
@@ -322,19 +320,22 @@ function scheduledSettlement(
     );
   return {
     row,
-    verdict: adjudicateAttempt(
+    verdict: transitionAuthority({
+      kind: "attempt",
       observations,
-      {
+      action: "settle",
+      facts: {
         ...permits,
         H: serialQueueItemMayAdvance(database, state.work, item, target) ? "P" : "X",
         B: attempt.source?.(database, declarations) ?? (physicalClaim ? "M" : "P"),
         G: !row && registrationRequired ? "M" : "P",
       },
-      replacement === undefined ||
+      proposalValid:
+        replacement === undefined ||
         !observations.some((observation) => observation.result === "unwritten") ||
         (serialQueueReplacementIsVerifiable(database, state.work, item, target) &&
           queueIdsAvailable(database, [replacement])),
-    ),
+    }).verdict!,
   };
 }
 
@@ -366,7 +367,10 @@ function unusedSerialAttempt(
   const H = !scope ? "M" : serialQueueItemMayAdvance(database, state.work, item, scope) ? "P" : "X";
   const G = item.outcomeUnconfirmed ? "M" : item.withdrawnBy ? "F" : "P";
   const R = readScheduledClaim(database, item.requestId) ? "X" : "P";
-  return adjudicateEvidence({ ...permits, H, G, R }, "ordinary") === "allow";
+  return (
+    transitionAuthority({ kind: "facts", facts: { ...permits, H, G, R }, action: "claim" })
+      .effect === "allow"
+  );
 }
 
 export function serialCandidateAvailable(
@@ -481,7 +485,12 @@ function settleCurrentSerialAttempt(
         : attempt.noRegistrationProof || row
           ? "preflight-closed"
           : "not-started";
-  const transition = queueDeliveryTransition(stage, verdict, attempt.revoked);
+  const transition = transitionAuthority({
+    kind: "delivery",
+    stage,
+    verdict,
+    revoked: attempt.revoked,
+  }).transition!;
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
     item.status = "unknown";

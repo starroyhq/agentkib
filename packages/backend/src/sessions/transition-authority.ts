@@ -1,0 +1,141 @@
+import {
+  adjudicateAttempt,
+  adjudicateEvidence,
+  queueDeliveryTransition,
+  type AttemptEvidence,
+  type AttemptTransition,
+  type DeliveryStage,
+  type DeliveryTransition,
+  type EvidenceVector,
+  type EvidenceVerdict,
+} from "./evidence-adjudication";
+
+/**
+ * The only pure entry point for protected queue transitions.
+ *
+ * Callers provide an intent and immutable observations. They do not decide
+ * whether delivery happened, whether a successor may be reserved, or whether
+ * an old item may be cleared. The returned effect is a closed vocabulary that
+ * the transaction owner must consume at the matching write point.
+ */
+export type TransitionIntent =
+  | {
+      kind: "facts";
+      facts: Readonly<EvidenceVector>;
+      action: TransitionAction;
+      proposal?: "ordinary" | "replace";
+      proposalValid?: boolean;
+    }
+  | {
+      kind: "attempt";
+      observations: readonly AttemptEvidence[];
+      facts: Pick<EvidenceVector, "H" | "B" | "G" | "W">;
+      action: TransitionAction;
+      proposalValid?: boolean;
+      stage?: DeliveryStage;
+      revoked?: boolean;
+    }
+  | {
+      kind: "delivery";
+      stage: DeliveryStage;
+      verdict: AttemptTransition;
+      revoked: boolean;
+    }
+  | {
+      kind: "activation";
+      status: "claimed" | "dispatched";
+      durable: "settled" | "successor" | "unwritten" | "unknown" | "none";
+      requireConfirmation: boolean;
+    };
+
+export type TransitionAction =
+  | "admit"
+  | "edit"
+  | "prepare"
+  | "claim"
+  | "handoff"
+  | "settle"
+  | "renumber"
+  | "withdraw"
+  | "retain"
+  | "recover";
+
+export type TransitionEffect =
+  | "allow"
+  | "settle-delivery"
+  | "reserve-successor"
+  | "hold"
+  | "reject"
+  | "preserve"
+  | "retire-attempt"
+  | "wait-for-resume"
+  | "activation-hold";
+
+export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> =
+  {
+    effect: TransitionEffect;
+    verdict?: T;
+    transition?: DeliveryTransition;
+  };
+
+const effectForVerdict: Readonly<Record<AttemptTransition, TransitionEffect>> = {
+  accepted: "settle-delivery",
+  replace: "reserve-successor",
+  retain: "hold",
+  reject: "reject",
+};
+
+const effectForEvidence: Readonly<
+  Record<"allow" | "retain" | "replace" | "reject", TransitionEffect>
+> = {
+  allow: "allow",
+  replace: "reserve-successor",
+  retain: "hold",
+  reject: "reject",
+};
+
+/** Evaluate one intent. This function is deliberately pure and side-effect free. */
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "attempt" }>,
+): TransitionDecision<AttemptTransition>;
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "facts" }>,
+): TransitionDecision<EvidenceVerdict>;
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "delivery" }>,
+): Omit<TransitionDecision, "verdict"> & { transition: DeliveryTransition };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "activation" }>,
+): Omit<TransitionDecision, "verdict">;
+export function transitionAuthority(
+  intent: TransitionIntent,
+): TransitionDecision<AttemptTransition | EvidenceVerdict> {
+  if (intent.kind === "delivery") {
+    const transition = queueDeliveryTransition(intent.stage, intent.verdict, intent.revoked);
+    return { effect: transition, transition };
+  }
+
+  if (intent.kind === "activation") {
+    if (intent.durable === "settled") return { effect: "settle-delivery" };
+    if (intent.durable === "successor") return { effect: "reserve-successor" };
+    if (intent.requireConfirmation || intent.durable === "unknown")
+      return { effect: "activation-hold" };
+    if (intent.status === "dispatched") return { effect: "activation-hold" };
+    return { effect: "allow" };
+  }
+
+  if (intent.kind === "facts") {
+    const verdict = adjudicateEvidence(
+      intent.facts,
+      intent.proposal ?? (intent.action === "renumber" ? "replace" : "ordinary"),
+      intent.proposalValid,
+    );
+    return { effect: effectForEvidence[verdict], verdict };
+  }
+  const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);
+  if (intent.stage !== undefined) {
+    const transition = queueDeliveryTransition(intent.stage, verdict, intent.revoked === true);
+    return { effect: transition, verdict, transition };
+  }
+  return { effect: effectForVerdict[verdict], verdict };
+}

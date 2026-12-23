@@ -78,7 +78,7 @@ export const consumerMutations = {
   },
   "private.settle": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/private-settlement-edition.json",
     file: "serial-session-queue.test.ts",
@@ -87,7 +87,7 @@ export const consumerMutations = {
   },
   "private.renumber": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/private-refusal-unlinked.json",
     file: "serial-session-queue.test.ts",
@@ -133,7 +133,7 @@ export const consumerMutations = {
   },
   "queue.publish": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.publish.json",
     file: "serial-session-queue.test.ts",
@@ -151,7 +151,7 @@ export const consumerMutations = {
   },
   "queue.prepare": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.prepare.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -196,7 +196,7 @@ export const consumerMutations = {
   },
   "queue.settle": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.settle.json",
     file: "serial-session-queue.test.ts",
@@ -205,7 +205,7 @@ export const consumerMutations = {
   },
   "queue.clear-body": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/evidence-adjudication.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.clear-body.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -224,7 +224,7 @@ export const consumerMutations = {
   },
   "queue.clean-attachments": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.clean-attachments.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -233,7 +233,7 @@ export const consumerMutations = {
   },
   "queue.legacy-withdrawal": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.legacy-withdrawal.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -269,7 +269,7 @@ export const consumerMutations = {
   },
   "queue.release-permit": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.release-permit.json",
     file: "serial-session-queue.test.ts",
@@ -278,7 +278,7 @@ export const consumerMutations = {
   },
   "queue.restore-report": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.restore-report.json",
     file: "serial-session-queue.test.ts",
@@ -288,7 +288,7 @@ export const consumerMutations = {
   },
   "queue.refusal-without-claim": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.refusal-without-claim.json",
     file: "serial-session-queue.test.ts",
@@ -306,7 +306,7 @@ export const consumerMutations = {
   },
   "queue.reopen": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.reopen.json",
     file: "serial-session-queue.test.ts",
@@ -315,7 +315,7 @@ export const consumerMutations = {
   },
   "queue.legacy-envelope": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/no-legacy-rotation-on-activation.json",
     file: "serial-session-queue.test.ts",
@@ -360,7 +360,7 @@ export const consumerMutations = {
   },
   "migration.settle": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
     log: "ak-r13-witness-wtjz39it/run.EItv2t/migration.settle.json",
     file: "dsh-queue-migration.test.ts",
@@ -397,7 +397,7 @@ export const consumerMutations = {
   },
   "agy.resume-cold": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/agents/antigravity/upgrade-facts.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/agy-cold-generation.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -406,7 +406,7 @@ export const consumerMutations = {
   },
   "agy.history-reattach": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/agents/antigravity/upgrade-facts.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/agy-history-source.json",
     file: "antigravity-shared-worker-host.test.ts",
@@ -454,7 +454,7 @@ export const consumerMutations = {
   },
   "report.dispatch": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-sent-affiliation.json",
     file: "provider-policy.test.ts",
@@ -473,7 +473,7 @@ export const consumerMutations = {
   },
   "report.agy-settle": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-settled-custody.json",
     file: "provider-policy.test.ts",
@@ -482,7 +482,7 @@ export const consumerMutations = {
   },
   "report.history-replay": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-replayed-custody.json",
     file: "provider-policy.test.ts",
@@ -491,7 +491,7 @@ export const consumerMutations = {
   },
   "report.history-settle": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-resurrect-accepted-update.json",
     file: "provider-policy.test.ts",
@@ -500,7 +500,7 @@ export const consumerMutations = {
   },
   "report.legacy-reopen": {
     stage: "this-round",
-    measuredHead: "84b67201c76a42b477b702de4e75571eefcc00da",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
     log: "ak-e1190-r13-mutations.4stt8s9i/report-legacy-degenerate.json",
     file: "provider-policy.test.ts",
@@ -510,7 +510,7 @@ export const consumerMutations = {
   },
   "report.transfer-check": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-transfer-observation.json",
     file: "provider-policy.test.ts",
@@ -548,7 +548,7 @@ export const consumerMutations = {
   },
   "report.transfer-wake": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/R11.json",
     file: "provider-policy.test.ts",
@@ -557,7 +557,7 @@ export const consumerMutations = {
   },
   "report.post-admission-merge": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/R04.json",
     file: "provider-policy.test.ts",
@@ -566,7 +566,7 @@ export const consumerMutations = {
   },
   "report.merge-refusal-append": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/report-resurrect-refused-update.json",
     file: "provider-policy.test.ts",
@@ -594,7 +594,7 @@ export const consumerMutations = {
   },
   "report.transfer-first-offer": {
     stage: "this-round",
-    measuredHead: "55a58301d6cb2e1053187379384a9d3cb4841c1a",
+    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
     source: "packages/backend/src/message-lead-reports.ts",
     log: "ak-e1190-r13-mutations.ep0rrkb_/handoff-commit.json",
     file: "orchestration-lead-transfer.test.ts",

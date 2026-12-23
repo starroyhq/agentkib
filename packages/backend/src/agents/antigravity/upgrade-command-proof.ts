@@ -1,4 +1,5 @@
-import { adjudicateAttempt, observeAttempt, permits } from "../../sessions/evidence-adjudication";
+import { observeAttempt, permits } from "../../sessions/evidence-adjudication";
+import { transitionAuthority } from "../../sessions/transition-authority";
 import {
   hasControlRefusalCounterevidence,
   type ControlAttemptScope,
@@ -50,10 +51,12 @@ export function hasAntigravityAcceptanceCounterevidence(
   const observation =
     queueControl && evidence ? { ...evidence, queuedSubmission: undefined } : evidence;
   return (
-    adjudicateAttempt(
-      [observeAttempt(result, observation, scope, "P", { localQueue: queueControl })],
-      permits,
-    ) !== "accepted"
+    transitionAuthority({
+      kind: "attempt",
+      observations: [observeAttempt(result, observation, scope, "P", { localQueue: queueControl })],
+      facts: permits,
+      action: "handoff",
+    }).verdict !== "accepted"
   );
 }
 

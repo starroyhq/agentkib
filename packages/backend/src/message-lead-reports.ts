@@ -37,7 +37,8 @@ import {
   matchesHistoricalAgyReportCommand,
   reportAttemptScopeMatches,
 } from "./orchestration/report-sources";
-import { adjudicateAttempt, observeAttempt, permits } from "./sessions/evidence-adjudication";
+import { observeAttempt, permits } from "./sessions/evidence-adjudication";
+import { transitionAuthority } from "./sessions/transition-authority";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -266,10 +267,15 @@ function adjudicateAcpReportAttempt(
     )
   )
     return { state: "unknown" };
-  const settled = adjudicateAttempt(observations, {
-    ...permits,
-    H: proof === "matches" ? "P" : proof === "conflict" ? "X" : "M",
-  });
+  const settled = transitionAuthority({
+    kind: "attempt",
+    observations,
+    action: "settle",
+    facts: {
+      ...permits,
+      H: proof === "matches" ? "P" : proof === "conflict" ? "X" : "M",
+    },
+  }).verdict!;
   if (
     settled === "replace" &&
     result?.queuedSubmission === undefined &&
@@ -669,8 +675,9 @@ export class MessageLeadReports {
         reply.sessionId === sessionId &&
         reply.runtimeBootId === scope.runtimeBootId &&
         reportAttemptScopeMatches(undefined, reply, scope) &&
-        adjudicateAttempt(
-          [
+        transitionAuthority({
+          kind: "attempt",
+          observations: [
             observeAttempt(reply, undefined, {
               operation: scope.operation,
               requestId,
@@ -678,8 +685,9 @@ export class MessageLeadReports {
               runtimeBootId: scope.runtimeBootId,
             }),
           ],
-          permits,
-        ) === "replace" &&
+          facts: permits,
+          action: "recover",
+        }).verdict === "replace" &&
         workerReportAttemptProof(database, sessionId, requestId, reportEvidence(target, batch)) ===
           "matches"
         ? "unwritten"

@@ -649,12 +649,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   readonly observedWorkerRefusal = (id: string, live?: Record<string, unknown> | null) =>
     this.#targets.observedWorkerRefusal(id, live);
-  workerTurnCurrent(id: string, requestId: string): boolean {
-    return (
-      this.acpEnabled &&
-      this.#attachments.ownsActivePrompt(id, requestId, this.host.launchRevision?.())
-    );
-  }
+  readonly workerTurnCurrent = (id: string, requestId: string) =>
+    this.acpEnabled &&
+    this.#attachments.ownsActivePrompt(id, requestId, this.host.launchRevision?.());
   async #live(
     sessionId: string,
     supervision: boolean,

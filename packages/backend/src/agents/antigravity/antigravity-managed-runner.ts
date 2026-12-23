@@ -43,13 +43,18 @@ import {
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptBlock, QueuedAcpDispatch } from "../../acp-prompt-attachments";
+import type { AcpPromptBlock } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
-import type { AntigravityPromptTerminal } from "./prompt-terminal";
-import { watchAntigravityTurnActivity } from "./worker-turn-activity";
+import {
+  fitsCompleteHistory,
+  watchAntigravityTurnActivity,
+  type AntigravityTurnObserver,
+  type ReportableSend,
+  type ReportableTurn,
+} from "./worker-turn-activity";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -75,26 +80,6 @@ type PermissionState = AcpPermission & {
   availableDecisions: string[];
   unsupportedReason: string | null;
 };
-type ReportableSend = {
-  queued?: QueuedAcpDispatch;
-  requestId: string;
-  accepted: Promise<boolean>;
-  onNativeUserMessage?: (id: string) => void;
-  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
-};
-type ReportableTurn = ReportableSend & {
-  startedAt: number;
-  nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
-  prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
-  activity?: ReturnType<typeof watchAntigravityTurnActivity>;
-};
-type AntigravityTurnObserver = {
-  watchActivity?(attemptId: string): (() => void) | undefined;
-  started?(requestId: string): void;
-  waiting(turnId: string): void;
-  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
-};
-
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
@@ -618,10 +603,13 @@ export class AntigravityManagedRunner {
   }
 
   workerHistoryComplete(): boolean {
-    return this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+    return (
+      this.#hasCompleteNativeHistory &&
+      !this.#historySyncPending &&
+      fitsCompleteHistory(this.#items)
+    );
   }
 
-  /** The session's ACP options as Antigravity last reported them. */
   get configOptions(): readonly JsonRecord[] {
     return this.#configOptions;
   }
@@ -1054,11 +1042,15 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
-      const activity = !replay && this.#cancellingAt === null && this.#reportableTurn?.activity;
-      const freshReply =
-        activity && activity.replyEvidence(update, this.#items, this.#shared?.activityHistory);
+      const activity =
+        !replay && this.#cancellingAt === null ? this.#reportableTurn?.activity : undefined;
+      const freshReply = activity?.replyEvidence(
+        update,
+        this.#items,
+        this.#shared?.activityHistory,
+      );
       this.#applyUpdate(update, replay);
-      if (freshReply) activity.observe();
+      if (freshReply) activity?.observe();
       if (!replay && this.#promptActivity && this.#cancellingAt === null)
         this.#promptActivity.observeUpdate(update, event.inputPosition);
       else if (!replay && this.#turnId === null)
@@ -1489,7 +1481,7 @@ export class AntigravityManagedRunner {
   }
 
   #publishSnapshot(): void {
-    const completeItems = this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+    const completeItems = this.workerHistoryComplete();
     if (this.#hasCompleteNativeHistory && !completeItems) this.#historySyncPending = true;
     const snapshot = this.snapshot();
     const items = [...this.#items.values()];
@@ -1504,15 +1496,5 @@ export class AntigravityManagedRunner {
       },
       snapshot,
     );
-  }
-
-  #completeHistoryProjection(): boolean {
-    if (this.#historySyncPending || this.#items.size > 4096) return false;
-    let bytes = 0;
-    for (const item of this.#items.values()) {
-      bytes += Buffer.byteLength(JSON.stringify(item), "utf8");
-      if (bytes > 1024 * 1024) return false;
-    }
-    return true;
   }
 }

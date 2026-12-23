@@ -23,8 +23,6 @@ import {
   type Live,
   type ResolvedHistoryReference,
   type SessionCapabilities,
-  type SessionActionBody,
-  type SessionActionResult,
   type UserQuestionRequest,
   type WebClient,
 } from "@agentkib/web-client";
@@ -54,6 +52,7 @@ import {
 import {
   hostAdmitsManagedSend,
   isUnexecutedStaleControl,
+  matchesManagedClaudeApproval,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -71,7 +70,9 @@ import type {
   useSendDraftRegistration,
 } from "./session-send-drafts";
 import {
+  assertAcceptedSend,
   explainRefusedStructuredSend,
+  needsAttachmentUpload,
   isHostQueuedSend,
   type SendAcknowledgement,
   type SendDraftRefusal,
@@ -108,7 +109,7 @@ export interface OutcomeDraftItems {
 
 export interface OutcomeDraftPayload extends OutcomeDraftItems {
   attachmentIds: readonly string[];
-  onRefused?: () => void;
+  onRefused?: (reason?: NotDispatchedReason) => boolean | void;
 }
 
 export interface PendingSend {
@@ -146,6 +147,7 @@ type AttachmentRefusal =
   | "attachment-changed"
   | "attachment-unavailable"
   | "invalid_attachment_image";
+
 const attachmentRefusals: ReadonlySet<string> = new Set<AttachmentRefusal>([
   "model-images-unsupported",
   "attachment-invalid",
@@ -187,6 +189,8 @@ export function sessionControlRefusalReason(
   agent: string | undefined,
   ...reasons: (string | undefined)[]
 ): NotDispatchedReason | undefined {
+  if (reasons.includes(REMOTE_ERROR_CODES.attachmentNotFound)) return "attachment-unavailable";
+  if (reasons.includes(REMOTE_ERROR_CODES.attachmentChanged)) return "attachment-changed";
   const image = reasons.find(
     (reason): reason is AttachmentRefusal => !!reason && attachmentRefusals.has(reason),
   );
@@ -496,50 +500,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     },
   ) => void;
   readPending: (scope: string) => Pending[];
-}
-
-function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
-  return (
-    next.sessionId === previous.sessionId &&
-    next.executionMode === "claude-managed" &&
-    next.executionLocation === "agentkib" &&
-    next.runtimeBootId === previous.runtimeBootId &&
-    next.turnId === approval.turnId &&
-    (next.status === "waiting-approval" || next.status === "waiting-input") &&
-    (next.execution == null || next.execution.owner === "agentkib") &&
-    !next.ownershipReason &&
-    !next.reconciliation &&
-    !next.cancelling &&
-    next.approvals?.some((item) => JSON.stringify(item) === JSON.stringify(approval))
-  );
-}
-
-/** Keep the observed revision from the click and anchor the preview at handoff. */
-export async function sendAfterSteerTurn(
-  control: ReturnType<typeof createSessionControl>,
-  fields: Partial<SessionActionBody>,
-  draftItems: OutcomeDraftItems | undefined,
-  message: string,
-  presentation: {
-    take?: () => SendDraftContext;
-    afterEventId?: string;
-    continuationInput?: SourceSessionInputClaim;
-  },
-): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
-  const sent = await control("send", undefined, undefined, undefined, undefined, {
-    continuationInput: presentation.continuationInput,
-    attachmentIds: fields.attachmentIds,
-    resourceIds: fields.resourceIds,
-    resourceSelections: draftItems?.resourceSelections,
-    draft: {
-      message: message.trim() === fields.text ? message : (fields.text ?? ""),
-      references: [...(draftItems?.historyReferences ?? [])],
-      take: presentation.take,
-      previewAnchor: { afterEventId: presentation.afterEventId },
-      preserveText: false,
-    },
-  });
-  return sent ? { accepted: true, sentAfterSteer: true } : undefined;
 }
 
 export function createSessionControl<Pending extends SessionControlPending>({
@@ -908,6 +868,33 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const context = detachInput ? takeContext?.() : undefined;
     const draftSnapshot =
       kind === "send" && !detachInput ? composerAtSend?.draft?.snapshot?.() : undefined;
+    const submittedAttachments = draftSnapshot?.attachments;
+    let detachedForOutcome = false;
+    const restoreRefusedAttachments =
+      draftSnapshot && submittedAttachments?.length && !continuationInput
+        ? (reason?: NotDispatchedReason) => {
+            if (!detachedForOutcome && generation.current === g) return false;
+            keepRefusedSend(
+              id,
+              { ...preview, text: submittedMessage, requestId },
+              historyReferences,
+              needsAttachmentUpload(reason)
+                ? {
+                    ...draftSnapshot,
+                    attachments: submittedAttachments.map((item) => ({
+                      ...item,
+                      result: undefined,
+                      failed: true,
+                    })),
+                  }
+                : draftSnapshot,
+              sentWorkspaceId,
+              () =>
+                sameAccessScope(access, accessRef.current) &&
+                capabilityAccessBinding(accessRef.current) === accessBinding,
+            );
+          }
+        : undefined;
     if (detachInput) removeSubmittedText();
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
     const handleRefusal = refusedPreview
@@ -1114,7 +1101,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                   attachmentIds: extra?.attachmentIds ? [...extra.attachmentIds] : [],
                   resourceSelections: extra?.resourceSelections ?? [],
                   historyReferences,
-                  onRefused: handleRefusal,
+                  onRefused: handleRefusal ?? restoreRefusedAttachments,
                 },
                 kind === "send" ? previewForRequest(true) : undefined,
               );
@@ -1335,6 +1322,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
         return attempt();
       });
+      if (kind === "send")
+        assertAcceptedSend(result, requestId, id, sentWorkspaceId, sentState.runtimeBootId);
       if (scope) {
         if (card && scope === durableScope.current && accessRef.current?.bootId === access.bootId)
           recordInteractionOutcome({ ...pending, requestId }, "accepted");
@@ -1388,10 +1377,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, hostQueued ? "queue-add" : kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        if (!continuationInput) removeSubmittedText();
+        if (!continuationInput) {
+          // Clear the registered composer draft at host acceptance. Waiting for
+          // refresh lets attachments outlive a successfully accepted send.
+          takeContext?.();
+          removeSubmittedText();
+        }
       }
       setModal(undefined);
-      await refresh();
+      await refresh().catch((error) => fail(error, g));
       return true;
     } catch (e) {
       activeReceipts.current.delete(requestId);
@@ -1444,16 +1438,22 @@ export function createSessionControl<Pending extends SessionControlPending>({
             if (enteredTransport) await refresh();
             else void refresh().catch((error) => fail(error, g));
           } else if (refused) {
-            setNotice(
-              "notDispatched",
+            const reason =
               sendRefusal ??
-                sessionControlRefusalReason(
-                  catalogSessions.current.find((session) => session.id === id)?.agent,
-                  e instanceof ApiError ? e.reason : undefined,
-                  e instanceof ApiError ? e.code : undefined,
-                ),
-              kind,
-            );
+              sessionControlRefusalReason(
+                catalogSessions.current.find((session) => session.id === id)?.agent,
+                e instanceof ApiError ? e.reason : undefined,
+                e instanceof ApiError ? e.code : undefined,
+              );
+            if (
+              kind === "send" &&
+              !detachInput &&
+              extra?.attachmentIds?.length &&
+              needsAttachmentUpload(reason) &&
+              sameAccessScope(access, accessRef.current)
+            )
+              sendDraftVersion.current?.draft?.invalidateUploads?.(extra.attachmentIds);
+            setNotice("notDispatched", reason, kind);
             // A local refusal has already settled. A recovery read may itself be blocked.
             const recover = kind === "send" ? () => refreshRefusedSend(refresh) : refresh;
             if (enteredTransport) await recover();
@@ -1468,8 +1468,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
               kind === "send" &&
               command === undefined &&
               !detachInput
-            )
+            ) {
+              detachedForOutcome = true;
               detachOutcomeDraft(id, requestId);
+            }
             await refresh();
           }
         }

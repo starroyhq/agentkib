@@ -580,7 +580,7 @@ describe("control outcome recovery", () => {
             { error: "outcome_unknown", reason: "session-compacting", controlOutcome: "unknown" },
             409,
           )
-        : json({ status: "accepted" });
+        : json({ accepted: true, status: "accepted" });
     };
     await openSession();
     const scope = pendingScope("", "browser");

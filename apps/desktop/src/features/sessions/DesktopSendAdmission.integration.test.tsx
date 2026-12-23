@@ -189,7 +189,7 @@ async function open(
         writes.push(write);
         const result = respondToSend(writes.length, write.expectedRevision);
         now = scenario.timeline.at(-1)?.atMs ?? now;
-        return respond(await result);
+        return respond({ accepted: true, ...(await result) });
       }
       if (operation === "stop") {
         stops.push(body as (typeof stops)[number]);

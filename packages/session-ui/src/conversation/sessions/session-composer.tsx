@@ -433,6 +433,7 @@ export function SessionComposer({
     clear: clearUploads,
     moveToFork,
     restoreSubmitted,
+    invalidateUploads,
     preview,
     setPreviewKey,
     unavailablePreview,
@@ -690,19 +691,12 @@ export function SessionComposer({
   currentResumeDraft.current = resumeDraftKey;
   const { registerSendDraft } = session;
   const detachDirect = !!registerSendDraft && live?.executionMode === "claude-managed";
-  const snapshotSendDraft = () => {
-    const visit = generation.current;
-    return {
-      attachmentNames: uploads.map(({ name }) => name),
-      attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
-      resources,
-      restore: () => {
-        if (visit !== generation.current) return false;
-        restoreSubmitted();
-        return true;
-      },
-    };
-  };
+  const snapshotSendDraft = () => ({
+    attachments: uploads.map(({ previewUrl: _preview, ...item }) => item),
+    attachmentNames: uploads.map(({ name }) => name),
+    attachmentFiles: uploads.flatMap(({ file }) => (file ? [file] : [])),
+    resources,
+  });
   const takeSendDraft = () => {
     const context = snapshotSendDraft();
     removeUploadsByIds(attachmentIds);
@@ -716,8 +710,10 @@ export function SessionComposer({
         peekFiles: () => snapshotSendDraft().attachmentFiles,
         snapshot: snapshotSendDraft,
         take: takeSendDraft,
+        invalidateUploads,
         restore: (context) => {
-          if (!context.restore() && context.attachmentFiles.length) {
+          if (context.attachments) restoreSubmitted(context.attachments);
+          else if (!context.restore?.() && context.attachmentFiles.length) {
             if (canUploadDraft) add(context.attachmentFiles);
             else keepUnavailable(context.attachmentFiles);
           }
@@ -991,9 +987,8 @@ export function SessionComposer({
           !(typeof result === "object" && "sentAfterSteer" in result) &&
           (!continuationInput || continuationInput.ownsEditor())
         ) {
-          if (settings) removeUploadsByIds(attachmentIds);
-          else {
-            clearUploads();
+          removeUploadsByIds(attachmentIds);
+          if (!settings) {
             setHistoryReferences?.([]);
             setComposerText("");
             setMessage(keptDraft ?? "");

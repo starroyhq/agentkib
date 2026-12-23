@@ -1,3 +1,4 @@
+import { sendAfterSteerTurn } from "../../session-send-recovery";
 import { queueResumeEvidenceChanged } from "./queue-pause-generation";
 import {
   committedSettingsReceipt,
@@ -17,7 +18,6 @@ import {
   type OutcomeDraftItems,
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
-  sendAfterSteerTurn,
   type ControlNotice,
   type SessionMutation,
   type NotDispatchedReason,
@@ -46,7 +46,7 @@ import {
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
   queueAppendEvidence,
-  receiptRefusalReason,
+  settleRefusedControl,
   reconcileControlReceipt,
   reconciledSettingsFeedback,
   refreshQueueAppendRevision,
@@ -621,6 +621,7 @@ export function useSessionController<Words extends ControllerWords>(
     drafts: outcomeDrafts,
     latestInput,
     detach: detachOutcomeDraft,
+    accept: acceptOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
     prune: pruneOutcomeDrafts,
@@ -1063,19 +1064,18 @@ export function useSessionController<Words extends ControllerWords>(
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
             sendPreviews.settleReceipt(scope, entry, result, client);
-            if (result.status === "accepted") settleResources(draft?.resourceSelections);
-            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
-              entry.kind === "stop" && entry.sessionId
-                ? stopAdmission.refuse(entry.sessionId, entry.requestId)
-                : draft?.onRefused?.();
+            if (result.status === "accepted") acceptOutcomeDraft(entry, draft);
+            const { reason, refusalHandled } = settleRefusedControl(
+              entry,
+              result,
+              draft,
+              catalogSessions.current,
+              stopAdmission,
+            );
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
               resolvedSelected = entry.sessionId;
-              const reason = receiptRefusalReason(
-                result,
-                catalogSessions.current.find((session) => session.id === entry.sessionId)?.agent,
-              );
               if (settings) {
                 const id = entry.sessionId;
                 resolvedSettings = id;
@@ -1099,6 +1099,7 @@ export function useSessionController<Words extends ControllerWords>(
                 result,
                 draft,
                 messageValue.current,
+                refusalHandled,
               );
               setNotice(presentation.notice, reason, presentation.source);
               if (presentation.clearDraft) setMessage("");
@@ -1179,7 +1180,7 @@ export function useSessionController<Words extends ControllerWords>(
       awaitsReceiptResponse,
       setControlReady,
       recordInteractionOutcome,
-      settleResources,
+      acceptOutcomeDraft,
       stopAdmission.refuse,
     ],
   );
@@ -2281,7 +2282,7 @@ export function useSessionController<Words extends ControllerWords>(
       action,
       fields,
       draft,
-      modelRevision,
+      () => settingsRevisionForSend(committedModel.current, liveValue.current, generation.current),
       live,
       checked,
       session,
@@ -2576,8 +2577,6 @@ export function useSessionController<Words extends ControllerWords>(
       releaseAction();
     }
   }
-  const modelRevision = () =>
-    settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const stopWrite = stopAdmissionModel.guardedStopAdmission(
     stopAdmission,
     () =>

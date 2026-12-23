@@ -90,11 +90,6 @@ try {
       // Changes to metadata or to another test file do not change this measured witness.
       return file === mutation.source || file === `apps/desktop/test/${mutation.file}`;
     });
-    if (
-      mutation.status === "remeasured" ||
-      mutation.status === "inapplicable-after-structure-change"
-    )
-      continue;
     if (invalidatingFiles.length)
       throw new Error(
         `${id}: remeasure mutation at ${identity.head} after ${invalidatingFiles.join(", ")} changed`,

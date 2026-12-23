@@ -46,7 +46,7 @@ describe("Project Agent from a paired device", () => {
       maxLanes: PROJECT_AGENT_MAX_WORKERS,
       approvals: [] as string[],
     },
-    workers: [] as { sessionId: string }[],
+    workers: [] as { sessionId: string; status?: string; admissionRetryAt?: number }[],
   };
   const worktree = (id: string, kind: string) => ({
     id,
@@ -1008,6 +1008,28 @@ describe("Project Agent from a paired device", () => {
       ]);
     },
   );
+
+  it("preserves optional Worker retry deadlines in the paired overview", async () => {
+    await startService();
+    const device = await phone();
+    const request = () => device.api("managed/project-agent?sessionId=claude-session");
+    const worker = { sessionId: "codex-worker", status: "unavailable" };
+    const retryAt = Date.now() + 60_000;
+    currentLead = {
+      ...lead,
+      workers: [{ ...worker, admissionRetryAt: retryAt }, { sessionId: "second-worker" }],
+    };
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(response.data.hostNow).toBeLessThan(retryAt);
+    expect(response.data.lead.workers).toEqual([
+      { ...worker, admissionRetryAt: retryAt },
+      { sessionId: "second-worker" },
+    ]);
+
+    currentLead = { ...lead, workers: [worker] };
+    expect((await request()).data.lead.workers).toEqual([worker]);
+  });
 
   it("forwards role eligibility and preserves the existing error with a specific reason", async () => {
     await startService();

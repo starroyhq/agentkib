@@ -107,4 +107,36 @@ describe("Worker admission observation backoff", () => {
     await f.read("neighbor", "persisted");
     expect(f.sample).toHaveBeenCalledTimes(8);
   });
+
+  it("bounds four failing assignments under millisecond reads and simultaneous callers", async () => {
+    const f = fixture();
+    const assignments = [
+      ["first", "one"],
+      ["first", "two"],
+      ["second", "one"],
+      ["second", "two"],
+    ] as const;
+    const readAll = () =>
+      Promise.all(assignments.flatMap(([lead, lane]) => [f.read(lead, lane), f.read(lead, lane)]));
+
+    for (let elapsed = 0; elapsed < 60_000; elapsed++) {
+      await readAll();
+      f.advance(1);
+    }
+    expect(f.sample).toHaveBeenCalledTimes(24);
+
+    let elapsed = 60_000;
+    for (const at of [63_000, 127_000, 255_000, 511_000]) {
+      f.advance(at - elapsed);
+      await readAll();
+      elapsed = at;
+    }
+    f.sample.mockClear();
+    f.advance(299_999);
+    for (let time = 0; time < 60_000; time++) {
+      await readAll();
+      f.advance(1);
+    }
+    expect(f.sample).toHaveBeenCalledTimes(4);
+  });
 });

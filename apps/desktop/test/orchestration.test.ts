@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
+import { offlineState } from "../../../packages/backend/src/orchestration-worker-state";
 import { bindWorkerDispatchQueueItem } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
@@ -299,6 +300,96 @@ function service(
   return created;
 }
 
+it("keeps the first and cached AGY admission refusal consistent", async () => {
+  const observe = vi.fn(async (sessionId: string) => ({
+    sessionId,
+    workspaceId: "w1",
+    status: "idle",
+    sendEnabled: true,
+  }));
+  const { lanes } = host({
+    antigravityAcpEnabled: true,
+    observe,
+    projectAgentRole: async (_id, role, _live, purpose) => ({
+      executionSide: "agentkib",
+      ...(role === "worker" && purpose !== "assign" && { reason: codes.sessionOpenElsewhere }),
+    }),
+  });
+  const baseSession = lanes.session;
+  lanes.session = (id) =>
+    id === "agy-cold" ? { agent: "antigravity", workspaceId: "w1", title: null } : baseSession(id);
+  const subject = service(lanes);
+  await assignWorker(subject, "agy-cold");
+
+  for (const overview of [await subject.overview(LEAD), await subject.overview(LEAD)]) {
+    expect(overview).toMatchObject({
+      workers: [
+        {
+          status: "unavailable",
+          stateReason: codes.sessionOpenElsewhere,
+          admissionRetryAt: expect.any(Number),
+          eligibility: { availability: { available: false, reason: codes.sessionOpenElsewhere } },
+        },
+      ],
+    });
+  }
+  expect(observe).toHaveBeenCalledTimes(1);
+});
+
+it("retains the AGY offline cause for supervision throughout the retry delay", async () => {
+  const observe = vi.fn(async (sessionId: string) => ({
+    sessionId,
+    workspaceId: "w1",
+    executionMode: "acp-managed",
+    status: "unsupported",
+    reason: "antigravity-cli-unavailable",
+  }));
+  const { lanes } = host({
+    antigravityAcpEnabled: true,
+    observe,
+    projectAgentRole: async () => ({ executionSide: "agentkib" }),
+  });
+  const baseSession = lanes.session;
+  lanes.session = (id) =>
+    id === "agy-cold" ? { agent: "antigravity", workspaceId: "w1", title: null } : baseSession(id);
+  const subject = service(lanes);
+  await assignWorker(subject, "agy-cold");
+  const lead = subject.registry.observeLead(LEAD)!;
+  const read = () => subject.workerAdmission.supervise(lead, lead.lanes[0]!, async () => null);
+  for (const sample of [await read(), await read()]) {
+    expect(offlineState(sample)).toEqual({ reason: "antigravity-acp-unavailable", userOnly: true });
+  }
+  expect(observe).toHaveBeenCalledTimes(1);
+});
+
+it("throttles another AGY probe when the post-read assignment lookup fails", async () => {
+  const observe = vi.fn(async (sessionId: string) => ({
+    sessionId,
+    workspaceId: "w1",
+    status: "idle",
+  }));
+  const { lanes } = host({
+    antigravityAcpEnabled: true,
+    observe,
+    projectAgentRole: async () => ({ executionSide: "agentkib" }),
+  });
+  const baseSession = lanes.session;
+  lanes.session = (id) =>
+    id === "agy-cold" ? { agent: "antigravity", workspaceId: "w1", title: null } : baseSession(id);
+  const subject = service(lanes);
+  await assignWorker(subject, "agy-cold");
+  const lead = subject.registry.observeLead(LEAD)!;
+  using observation = vi.spyOn(subject.registry, "observeLead").mockImplementationOnce(() => {
+    throw new Error("fixture ledger cannot be read");
+  });
+  const read = () => subject.workerAdmission.overview(lead, lead.lanes[0]!, false);
+  const blocked = await read();
+  expect(blocked).toMatchObject({ live: null, retryAt: expect.any(Number) });
+  expect(await read()).toMatchObject({ ...blocked, retryAt: expect.any(Number) });
+  expect(observation).toHaveBeenCalledTimes(1);
+  expect(observe).toHaveBeenCalledTimes(1);
+});
+
 it("bounds passive AGY probes across Leads and concurrent authorized reads", async () => {
   const wallBase = 1_796_370_000_000;
   let now = 0;
@@ -391,7 +482,13 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
   expect(initial.workers.find((w) => w.sessionId === workers[0])).toMatchObject({
     admissionRetryAt: wallBase + 1_000,
   });
-  for (now = 1_000; now < 60_000; now += 1_000) await panels();
+  // Hit both sides of each due time. The cheap clock-only suite covers every millisecond.
+  for (const at of [
+    999, 1_000, 2_999, 3_000, 6_999, 7_000, 14_999, 15_000, 30_999, 31_000, 59_999,
+  ]) {
+    now = at;
+    await panels();
+  }
   expect(workers.map((id) => counts.get(id))).toEqual([6, 6, 6, 6]);
   expect(workers.map((id) => roleProbes.get(id))).toEqual([6, 6, 6, 6]);
   for (const at of [63_000, 127_000, 255_000, 511_000, 811_000]) {
@@ -399,7 +496,8 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
     await panels();
   }
   const previous = workers.map((id) => counts.get(id));
-  for (now = 812_000; now < 871_000; now += 1_000) await panels();
+  now = 870_999;
+  await panels();
   expect(workers.map((id) => counts.get(id))).toEqual(previous);
   expect((await panels()).workers.find((w) => w.sessionId === workers[0])?.admissionRetryAt).toBe(
     wallBase + 1_111_000,
@@ -407,7 +505,7 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
   expect((await panels()).workers.find((w) => w.sessionId === healthy)).not.toHaveProperty(
     "admissionRetryAt",
   );
-  expect(counts.get(healthy)).toBeGreaterThan(60);
+  expect(counts.get(healthy)).toBeGreaterThan(6);
   expect(recoveryProbes.get(workers[0]!)).toBe(previous[0]);
   expect(recoveryProbes.get(workers[1]!)).toBe(previous[1]);
   expect(recoveryProbes.has(workers[2]!)).toBe(false);

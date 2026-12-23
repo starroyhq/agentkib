@@ -1174,6 +1174,7 @@ export function ProjectAgentPanel({
                 locale={locale}
                 copy={text}
                 formatCatalogTime={formatCatalogTime}
+                retryClock={noticeClock}
                 reviewBadge={reviewBadge}
                 recovery={
                   recheck &&

@@ -717,6 +717,43 @@ it("shows the Worker recheck time in desktop and paired Web, filtering expired a
   expect(web.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
 });
 
+it.each([-300_000, 300_000])(
+  "counts down Worker rechecks on the host clock with browser skew %d ms",
+  async (offset) => {
+    vi.useFakeTimers();
+    try {
+      const hostStart = Date.parse("2026-12-23T08:00:00Z");
+      vi.setSystemTime(hostStart + offset);
+      const panelClient = new WebClient(async () =>
+        Response.json({
+          ...agent({
+            workers: [
+              {
+                sessionId: "waiting",
+                name: "Waiting Worker",
+                status: "unavailable",
+                admissionRetryAt: hostStart + 2_000,
+              },
+            ],
+          }),
+          hostNow: hostStart + performance.now(),
+        }),
+      );
+      render(<WebPanel device={full} panelClient={panelClient} />);
+      await act(async () => {});
+      expect(screen.getByText("Check again in 2 seconds")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.getByText("Check again in 1 second")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.queryByText(/Check again/)).not.toBeInTheDocument();
+      expect(screen.getByText("Waiting Worker")).toBeVisible();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("keeps recovery controls local to the full desktop management card", async () => {
   const status = agent({
     workers: [

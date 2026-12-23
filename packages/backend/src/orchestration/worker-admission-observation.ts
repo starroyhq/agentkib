@@ -4,8 +4,17 @@ import {
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
-import { readWorkerState, workerToolReason } from "../orchestration-tool-results";
-import { workerReason, workerStatus } from "../orchestration-worker-state";
+import {
+  readWorkerState,
+  traceWorkerFailure,
+  workerToolReason,
+} from "../orchestration-tool-results";
+import {
+  ACCESS_REASONS,
+  offlineState,
+  workerReason,
+  workerStatus,
+} from "../orchestration-worker-state";
 import { readWorkerRole, workerEligibility } from "../project-agent-eligibility";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { LaneHost } from "./lane-host";
@@ -14,13 +23,21 @@ import { sameWorker } from "./worker-reads";
 
 type Sample = Awaited<ReturnType<typeof readWorkerState>> & {
   eligibility?: ProjectAgentWorkerEligibility;
+  supervisionLive?: Record<string, unknown>;
 };
 
 const withdrawn = { live: null, reason: codes.workerStateUnavailable };
 const laneKey = (laneId: string) => JSON.stringify(laneId) + ":";
 const key = (lead: Lead, lane: Lane) =>
   laneKey(lane.id) +
-  JSON.stringify([lead.createdAt, lead.deviceId, lane.createdAt, lane.sessionId, lane.workspaceId]);
+  JSON.stringify([
+    lead.createdAt,
+    lead.deviceId,
+    lane.createdAt,
+    lane.sessionId,
+    lane.workspaceId,
+    lane.agent,
+  ]);
 
 export function matchesAssignedWorkspace(
   lanes: LaneHost,
@@ -46,16 +63,31 @@ export class WorkerAdmissionObservation {
   ) {}
 
   async #observe(lead: Lead, lane: Lane): Promise<{ value: Sample; retryAt?: number }> {
-    if (this.lanes.providerEnabled?.(lane.agent) === false) return { value: withdrawn };
+    if (
+      this.lanes.providerEnabled?.(lane.agent) === false ||
+      !matchesAssignedWorkspace(this.lanes, lane)
+    ) {
+      this.forget(lead, lane);
+      return { value: withdrawn };
+    }
     return this.#backoff.observe(
       lead.sessionId,
       key(lead, lane),
       async () => {
-        const state = await readWorkerState(this.lanes, lane.sessionId, "supervision");
-        if (!this.#current(lead, lane) || !matchesAssignedWorkspace(this.lanes, lane, state.live))
+        const started = performance.now();
+        try {
+          const state = await readWorkerState(this.lanes, lane.sessionId, "supervision");
+          if (!this.#current(lead, lane) || !matchesAssignedWorkspace(this.lanes, lane, state.live))
+            return withdrawn;
+          const sample = await this.#withEligibility(lane, state);
+          return this.#current(lead, lane) &&
+            matchesAssignedWorkspace(this.lanes, lane, sample.live)
+            ? sample
+            : withdrawn;
+        } catch {
+          traceWorkerFailure("worker-live-read", started, codes.workerProbeFailed);
           return withdrawn;
-        const sample = await this.#withEligibility(lane, state);
-        return this.#current(lead, lane) ? sample : withdrawn;
+        }
       },
       (sample) => {
         const status = workerStatus(sample.live);
@@ -69,9 +101,21 @@ export class WorkerAdmissionObservation {
         const reason =
           sample.reason ??
           (blocked?.available === false ? blocked.reason : workerReason(sample.live));
+        // Keep diagnostic facts for supervision without replaying a live action snapshot.
+        const supervisionLive =
+          sample.live && offlineState(sample.live)
+            ? {
+                status: sample.live.status,
+                reason: sample.live.reason,
+                executionMode: sample.live.executionMode,
+              }
+            : sample.reason && ACCESS_REASONS.has(sample.reason)
+              ? { status: "unavailable", reason: sample.reason }
+              : undefined;
         return {
           live: null,
           reason: workerToolReason(reason) ?? codes.workerStateUnavailable,
+          supervisionLive,
           ...(blocked?.available === false &&
             sample.eligibility && {
               eligibility: { ...sample.eligibility, actions: {} },
@@ -104,7 +148,8 @@ export class WorkerAdmissionObservation {
 
   async supervise(lead: Lead, lane: Lane, read: () => Promise<Sample["live"]>) {
     if (sessionProviderDeclaration(lane.agent)?.connection?.kind !== "acp") return read();
-    return (await this.#observe(lead, lane)).value.live;
+    const { value } = await this.#observe(lead, lane);
+    return value.supervisionLive ?? value.live;
   }
 
   async #withEligibility(lane: Lane, sample: Awaited<ReturnType<typeof readWorkerState>>) {
@@ -120,7 +165,7 @@ export class WorkerAdmissionObservation {
   async recoverySummary(lead: Lead, lane: Lane, check: () => Promise<AntigravityRecoveryCheck>) {
     const assignment = key(lead, lane);
     const observation = this.#backoff.observation(lead.sessionId, assignment);
-    if (!observation) return check();
+    if (!observation) return;
     const previous = this.#recoverySummaries.get(observation);
     if (!previous) {
       const pending = Promise.resolve().then(check);

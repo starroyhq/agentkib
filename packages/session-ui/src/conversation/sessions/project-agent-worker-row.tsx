@@ -19,6 +19,7 @@ import {
 } from "../../project-agent-copy";
 import { projectAgentWorkerUnavailableText } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
+import type { ProjectAgentNoticeClock } from "./project-agent-notice";
 import { WorkerReviewBadge } from "./project-agent-review-loops";
 
 export type ProjectAgentWorker = ProjectAgentState["workers"][number];
@@ -247,6 +248,7 @@ export function ProjectAgentWorkerRow({
   locale,
   copy,
   formatCatalogTime,
+  retryClock,
   reviewBadge,
   recovery,
   showStop,
@@ -271,6 +273,7 @@ export function ProjectAgentWorkerRow({
   locale: string;
   copy: ProjectAgentCopy;
   formatCatalogTime: (value: string) => string;
+  retryClock?: ProjectAgentNoticeClock;
   reviewBadge?: WorkerReviewBadgeModel;
   recovery?: ReactNode;
   showStop: boolean;
@@ -637,7 +640,11 @@ export function ProjectAgentWorkerRow({
 
       {isUnavailable && worker.admissionRetryAt !== undefined && (
         <div className="pl-[25px]">
-          <ProjectAgentAdmissionRetry locale={locale} retryAt={worker.admissionRetryAt} />
+          <ProjectAgentAdmissionRetry
+            locale={locale}
+            retryAt={worker.admissionRetryAt}
+            clock={retryClock}
+          />
         </div>
       )}
 

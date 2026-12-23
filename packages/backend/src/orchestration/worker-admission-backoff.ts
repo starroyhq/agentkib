@@ -37,7 +37,7 @@ export class WorkerAdmissionBackoff<T> {
     const record = entry;
     const current = () => this.#leads.get(leadId) === lead && lead.get(assignment) === record;
     record.pending = Promise.resolve()
-      .then(probe)
+      .then(() => (current() ? probe() : withdrawn))
       .then((value) => {
         if (!current()) return { value: withdrawn };
         const failure = failureOf(value);
@@ -56,7 +56,7 @@ export class WorkerAdmissionBackoff<T> {
           retryAfter: this.clock.monotonic() + (failure === undefined ? firstDelay : delay),
           failure: failure ?? previous!.failure,
         };
-        return this.#project(failure === undefined ? record.state.failure : value, record.state);
+        return this.#project(record.state.failure, record.state);
       })
       .finally(() => {
         record.pending = undefined;

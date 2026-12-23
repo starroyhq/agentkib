@@ -1,26 +1,45 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer } from "react";
 import { projectAgentLocale } from "./project-agent-copy";
+import type { ProjectAgentNoticeClock } from "./conversation/sessions/project-agent-notice";
+
+function timeLeft(retryAt: number | undefined, clock: ProjectAgentNoticeClock | undefined) {
+  // Compatibility: Older hosts omit the Worker recheck time.
+  if (typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt < 0) return 0;
+  const now = clock ? clock.hostTime + (performance.now() - clock.receivedAt) : Date.now();
+  return retryAt - now;
+}
 
 export function ProjectAgentAdmissionRetry({
   locale,
   retryAt,
+  clock,
 }: {
   locale: string;
   retryAt?: number;
+  clock?: ProjectAgentNoticeClock;
 }) {
-  const [now, setNow] = useState(Date.now);
-  const remaining =
-    typeof retryAt === "number" && Number.isSafeInteger(retryAt)
-      ? retryAt - Math.max(now, Date.now())
-      : 0;
+  const [, refresh] = useReducer((tick: number) => tick + 1, 0);
+  const remaining = timeLeft(retryAt, clock);
   const unit = remaining > 60_000 ? "minute" : "second";
   const interval = unit === "minute" ? 60_000 : 1_000;
   const count = Math.ceil(remaining / interval);
   useEffect(() => {
-    if (remaining <= 0) return;
-    const timer = setTimeout(() => setNow(Date.now()), remaining - (count - 1) * interval);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function schedule() {
+      const left = timeLeft(retryAt, clock);
+      if (left <= 0) return;
+      const step = left > 60_000 ? 60_000 : 1_000;
+      timer = setTimeout(
+        () => {
+          refresh();
+          schedule();
+        },
+        left - (Math.ceil(left / step) - 1) * step,
+      );
+    }
+    schedule();
     return () => clearTimeout(timer);
-  }, [remaining, count, interval]);
+  }, [retryAt, clock]);
 
   if (remaining <= 0) return null;
   const time = new Intl.RelativeTimeFormat(projectAgentLocale(locale)).format(count, unit);

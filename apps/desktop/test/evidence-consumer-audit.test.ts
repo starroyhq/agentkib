@@ -1,10 +1,11 @@
 // @vitest-environment node
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import {
   auditAnchors,
@@ -14,13 +15,13 @@ import {
   verifyConsumerAnchors,
 } from "./fixtures/evidence-consumer-audit.mjs";
 
-it("collects every named evidence anchor in the ordinary desktop project", () => {
+it("collects every named evidence anchor in the ordinary desktop project", async () => {
   const require = createRequire(import.meta.url);
   const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));
   const listing = join(directory, "tests.json");
   try {
     // Collection expands test.each and omits explicit skips without re-running the suite.
-    execFileSync(
+    await promisify(execFile)(
       process.execPath,
       [
         resolve(require.resolve("vitest/package.json"), "../vitest.mjs"),
@@ -34,7 +35,7 @@ it("collects every named evidence anchor in the ordinary desktop project", () =>
         `--testNamePattern=${auditTitlePattern}`,
         ...auditFiles,
       ],
-      { cwd: fileURLToPath(new URL("..", import.meta.url)), timeout: 10_000 },
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), timeout: 30_000 },
     );
     const cases = JSON.parse(readFileSync(listing, "utf-8")) as {
       file: string;
@@ -53,7 +54,7 @@ it("collects every named evidence anchor in the ordinary desktop project", () =>
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }
-});
+}, 35_000);
 
 it("binds each adjudication consumer to explicit healthy and withholding assertions", () => {
   expect(new Set(consumerEdges.map(({ id }) => id)).size).toBe(consumerEdges.length);

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { forgetPending, pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
 import {
@@ -324,6 +325,7 @@ async function open(
     uploadAttachment: vi.fn(),
   };
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+  let onSendReady: ((live: Live | undefined) => void) | undefined;
   const view = renderHook(() => {
     const session = useSessionController({
       client,
@@ -333,6 +335,9 @@ async function open(
     const queueScope = useQueueReadBoundary({
       ...session,
       current: session.sessions.find((item) => item.id === session.selected),
+    });
+    useLayoutEffect(() => {
+      if (session.canSend) onSendReady?.(session.live);
     });
     return { ...session, queueScope };
   });
@@ -372,6 +377,19 @@ async function open(
     },
     get sessionSubscriptions() {
       return sessionSubscriptions;
+    },
+    nextSendReady(expected?: Pick<Live, "revision" | "workspaceId">) {
+      const ready = deferred<void>();
+      onSendReady = (live) => {
+        if (
+          expected &&
+          (live?.revision !== expected.revision || live.workspaceId !== expected.workspaceId)
+        )
+          return;
+        onSendReady = undefined;
+        ready.resolve();
+      };
+      return ready.promise;
     },
     holdNextSnapshot() {
       const leave = deferred<void>();
@@ -845,8 +863,10 @@ it.each(["operation_busy", "queue-full"] as const)(
       await act(host.sendRecovery);
       expect(host.writes).toHaveLength(0);
       expect(host.view.result.current.message).toBe(draft);
+      const ready = host.nextSendReady();
       await act(async () => retry.release());
-      await waitFor(() => expect(host.view.result.current.canSend).toBe(true));
+      await ready;
+      expect(host.view.result.current.canSend).toBe(true);
       await act(host.sendRecovery);
       expect(host.writes).toHaveLength(1);
     } finally {
@@ -903,50 +923,59 @@ it("restores admission automatically after an observed catalog workspace change"
     { observeCatalog: true },
   );
   const revision = host.view.result.current.live!.revision + 1;
+  const ready = host.nextSendReady({ workspaceId: "second", revision });
   await act(async () => {
     host.setCatalogWorkspace("second");
     host.setHostLive({ workspaceId: "second", revision });
     host.publishCatalog();
   });
   expect(host.sessionSubscriptions).toBe(2);
-  await waitFor(() => expect(host.view.result.current.canSend).toBe(true));
+  await ready;
+  expect(host.view.result.current.canSend).toBe(true);
   await act(host.sendRecovery);
   expect(host.writes).toEqual([expect.objectContaining({ expectedRevision: revision })]);
 });
 
-it("discards an old complete live frame between adopting the new catalog and stream cleanup", async () => {
-  const host = await open(
-    { ...displayOnlyCodex, workspaceId: "workspace" },
-    async () => ({
-      status: "accepted",
-    }),
-    undefined,
-    undefined,
-    { observeCatalog: true },
-  );
-  const previous = host.view.result.current.live!;
-  const oldStream = host.captureLiveFrame();
-  const releaseSnapshot = host.holdNextSnapshot();
-  const live = host.holdNextRead("live");
-  try {
-    act(() => {
-      host.setCatalogWorkspace("second");
-      host.publishCatalog();
-      oldStream({ revision: previous.revision + 31, workspaceId: "workspace" });
-    });
-    expect(host.sessionSubscriptions).toBe(2);
-    expect(host.view.result.current.live?.revision).toBe(previous.revision);
-    expect(host.view.result.current.canSend).toBe(false);
-    await act(host.sendRecovery);
-    expect(host.writes).toHaveLength(0);
-    expect(host.view.result.current.message).toBe(draft);
-  } finally {
-    await act(async () => {
-      live.release();
-      releaseSnapshot();
-    });
-  }
-});
+it.each([
+  { entry: "explicit workspace", workspaceId: "workspace" },
+  { entry: "omitted workspace", workspaceId: undefined },
+])(
+  "discards an old complete live frame between catalog adoption and stream cleanup ($entry)",
+  async ({ workspaceId }) => {
+    const host = await open(
+      { ...displayOnlyCodex, workspaceId },
+      async () => ({
+        status: "accepted",
+      }),
+      undefined,
+      undefined,
+      { observeCatalog: true },
+    );
+    const previous = host.view.result.current.live!;
+    expect(previous.workspaceId).toBe(workspaceId);
+    const oldStream = host.captureLiveFrame();
+    const releaseSnapshot = host.holdNextSnapshot();
+    const live = host.holdNextRead("live");
+    try {
+      act(() => {
+        host.setCatalogWorkspace("second");
+        host.publishCatalog();
+        oldStream({ revision: previous.revision + 31 });
+      });
+      expect(host.sessionSubscriptions).toBe(2);
+      expect(host.view.result.current.live?.revision).toBe(previous.revision);
+      expect(host.view.result.current.canSend).toBe(false);
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(0);
+      expect(host.view.result.current.message).toBe(draft);
+    } finally {
+      await act(async () => {
+        live.release();
+        releaseSnapshot();
+      });
+    }
+  },
+);
 
 it("carries the clicked Claude runtime boot through desktop IPC without a queue scope", async () => {
   const scenario = desktopScenarios.find(

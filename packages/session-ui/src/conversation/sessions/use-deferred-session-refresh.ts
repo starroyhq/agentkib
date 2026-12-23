@@ -114,15 +114,20 @@ export function useDeferredSessionRefresh(
       started: SendAdmission | undefined,
       publish: boolean,
       source: LiveAdmissionSource,
+      completeSnapshot: boolean,
     ) => {
       if (next.sessionId !== selection.current) return false;
+      const current = activeAdmission();
       const currentOwnerGeneration =
-        !started || started.ownerGeneration === activeAdmission().ownerGeneration;
+        !started || started.ownerGeneration === current.ownerGeneration;
       if (currentOwnerGeneration && !matchesControlWorkspace(catalog.current, next)) {
         invalidateControlEvidence("workspace");
         return false;
       }
-      const evidence = liveAdmissionEvidence(next, source);
+      const currentWholeState =
+        (source === "stream" && completeSnapshot) ||
+        (source === "read" && started !== undefined && started.live === current.live);
+      const evidence = liveAdmissionEvidence(next, source, currentWholeState);
       return (
         applyAdmission({
           type: "live",

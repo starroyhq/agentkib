@@ -10,6 +10,7 @@ export function useSessionLiveProjection(
     started: LiveAdmissionObservation["started"],
     publish: boolean,
     source: NonNullable<LiveAdmissionObservation["source"]>,
+    completeSnapshot: boolean,
   ) => boolean,
   client: WebClient,
   sessionImages: ReturnType<typeof createSessionImageScope>,
@@ -26,10 +27,19 @@ export function useSessionLiveProjection(
       value: SetStateAction<Live | undefined>,
       display?: Live,
       observationOnly = false,
-      { started, publish = true, source = "stream" }: LiveAdmissionObservation = {},
+      {
+        started,
+        publish = true,
+        source = "stream",
+        completeSnapshot = false,
+      }: LiveAdmissionObservation = {},
     ) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
-      if (!observationOnly && next && (!observeLive(next, started, publish, source) || !publish))
+      if (
+        !observationOnly &&
+        next &&
+        (!observeLive(next, started, publish, source, completeSnapshot) || !publish)
+      )
         return false;
       sessionImages.noteSessionImageBoot(client, next?.runtimeBootId, "session");
       if (!next) entryNotice.current = undefined;

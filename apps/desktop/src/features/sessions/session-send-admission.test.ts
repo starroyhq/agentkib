@@ -395,6 +395,53 @@ const live: Live = {
   sendScope: { workspaceId: "workspace", runtimeBootId: "runtime", bindingId: "binding" },
 };
 
+it.each(["stream", "read"] as const)(
+  "withdraws the old permit on current unsupported revision zero from %s",
+  (source) => {
+    const previous = liveAdmissionEvidence(live, "stream");
+    const viewOnly = liveAdmissionEvidence(
+      {
+        ...live,
+        status: "unsupported",
+        reason: "session-read-only",
+        revision: 0,
+        sendEnabled: false,
+      },
+      source,
+      true,
+    );
+    expect(viewOnly).toMatchObject({ revision: null, permitted: false });
+    const result = reduceSendAdmission(
+      { live: previous, version },
+      { type: "live", evidence: viewOnly, started: previous, publish: true },
+    );
+    expect(result.live).toBe(viewOnly);
+    expect(sendAdmissionPhase(result)).toBe("denied");
+    expect(result.version).toBe(version + 1);
+  },
+);
+
+it.each(["codex-managed", "claude-managed", "acp-managed", "devin-print", "dsh-follower"] as const)(
+  "preserves the initial writable revision zero for %s",
+  (executionMode) => {
+    const starting = liveAdmissionEvidence({ ...live, executionMode, revision: 0 }, "stream", true);
+    expect(starting).toMatchObject({ revision: 0, permitted: true });
+  },
+);
+
+it("does not prefer an uncorroborated zero denial", () => {
+  const previous = liveAdmissionEvidence(live, "stream");
+  const stale = liveAdmissionEvidence(
+    { ...live, status: "unsupported", revision: 0, sendEnabled: false },
+    "stream",
+  );
+  const accepted = { live: previous, version };
+  expect(stale.revision).toBe(0);
+  expect(reduceSendAdmission(accepted, { type: "live", evidence: stale, publish: true })).toBe(
+    accepted,
+  );
+});
+
 it.each([
   null,
   undefined,

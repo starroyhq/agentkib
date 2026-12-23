@@ -795,7 +795,14 @@ export function useSessionLive({
                 snapshotSeen = true;
               }
               if (event.type === "snapshot" || (event.type === "state" && !phaseOnly)) {
-                const accepted = setLive({ ...next.live, streamText: next.streamText });
+                const accepted = setLive(
+                  { ...next.live, streamText: next.streamText },
+                  undefined,
+                  false,
+                  {
+                    completeSnapshot: event.type === "snapshot",
+                  },
+                );
                 if (event.type === "snapshot" && accepted !== false) noteTransport?.(true);
               } else if (
                 (phaseOnly || next.streamText !== previous.streamText) &&

@@ -1007,7 +1007,7 @@ describe("desktop embedded conversation", () => {
       },
     );
 
-    async function open(
+    function mountClaude(
       initial: Live,
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
@@ -1035,6 +1035,11 @@ describe("desktop embedded conversation", () => {
           onSessionChange={vi.fn()}
         />,
       );
+      return fixture;
+    }
+
+    async function open(...args: Parameters<typeof mountClaude>) {
+      const fixture = mountClaude(...args);
       expect(await screen.findByText("Existing Claude history")).toBeVisible();
       return fixture;
     }
@@ -1045,48 +1050,54 @@ describe("desktop embedded conversation", () => {
         const locale = "en-US";
         const words = conversationWords(locale);
         const current: Live = { ...live(), sendAdmissionVersion: 1 };
-        const reads = new Set<string>();
+        const historyEntered = deferred<void>();
+        const liveEntered = deferred<void>();
         const finishHistory = deferred<void>();
         const finishLive = deferred<void>();
         let foreground = false;
-        const { bridge } = await open(current, locale, false, ({ bridge }) => {
-          const request = vi.mocked(bridge.request);
-          const original = request.getMockImplementation()!;
-          request.mockImplementation(async (path, body) => {
-            const operation = path.split("?")[0];
-            if (foreground && operation === "events") {
-              reads.add(operation);
-              await finishHistory.promise;
-            }
-            if (foreground && operation === "live") {
-              reads.add(operation);
-              await finishLive.promise;
-              if (busy) return { status: 409, body: { error: "operation_busy" } };
-            }
-            if (operation === "send")
-              return {
-                status: 200,
-                body: {
-                  accepted: true,
-                  requestId: (body as { requestId: string }).requestId,
-                  sessionId: current.sessionId,
-                  turnId: "fresh-turn",
-                },
-              };
-            return original(path, body);
+        let fixture!: ReturnType<typeof mountClaude>;
+        await act(async () => {
+          fixture = mountClaude(current, locale, false, ({ bridge }) => {
+            const request = vi.mocked(bridge.request);
+            const original = request.getMockImplementation()!;
+            request.mockImplementation(async (path, body) => {
+              const operation = path.split("?")[0];
+              if (foreground && operation === "events") {
+                historyEntered.resolve();
+                await finishHistory.promise;
+              }
+              if (foreground && operation === "live") {
+                liveEntered.resolve();
+                await finishLive.promise;
+                if (busy) return { status: 409, body: { error: "operation_busy" } };
+              }
+              if (operation === "send")
+                return {
+                  status: 200,
+                  body: {
+                    accepted: true,
+                    requestId: (body as { requestId: string }).requestId,
+                    sessionId: current.sessionId,
+                    turnId: "fresh-turn",
+                  },
+                };
+              return original(path, body);
+            });
           });
         });
+        expect(screen.getByText("Existing Claude history")).toBeVisible();
+        const { bridge } = fixture;
         const sent = () => vi.mocked(bridge.request).mock.calls.filter(([path]) => path === "send");
         const draft = screen.getByRole("textbox", { name: words.message });
         const text = "Keep the Claude draft while checking the connection";
-        fireEvent.change(draft, { target: { value: text } });
+        act(() => fireEvent.change(draft, { target: { value: text } }));
         const send = screen.getByRole("button", { name: words.send });
-        await waitFor(() => expect(send).toBeEnabled());
+        expect(send).toBeEnabled();
 
         foreground = true;
         try {
-          act(() => window.dispatchEvent(new Event("focus")));
-          await waitFor(() => expect(reads).toEqual(new Set(["events", "live"])));
+          await act(async () => window.dispatchEvent(new Event("focus")));
+          await Promise.all([historyEntered.promise, liveEntered.promise]);
           await act(async () => finishLive.resolve());
           const disabled = send.hasAttribute("disabled");
           await act(async () => fireEvent.click(send));
@@ -1121,37 +1132,52 @@ describe("desktop embedded conversation", () => {
       const original = request.getMockImplementation()!;
       let catalog = (await original("catalog")).body as ConversationCatalog;
       let receiveCatalog!: (next: ConversationCatalog) => void;
+      const subscribedToMoved = deferred<void>();
+      const verificationEntered = deferred<void>();
       const verification = deferred<void>();
+      const subscribe = vi.mocked(bridge.subscribe);
+      const originalSubscribe = subscribe.getMockImplementation()!;
+      subscribe.mockImplementation(async (...args) => {
+        const subscription = await originalSubscribe(...args);
+        if (args[0] === current.sessionId && current.workspaceId === "moved")
+          subscribedToMoved.resolve();
+        return subscription;
+      });
       request.mockImplementation(async (path, body) => {
         const operation = path.split("?")[0];
         if (operation === "catalog") return { status: 200, body: catalog };
-        if (operation === "live" && current.workspaceId === "moved") await verification.promise;
+        if (operation === "live" && current.workspaceId === "moved") {
+          verificationEntered.resolve();
+          await verification.promise;
+        }
         return original(path, body);
       });
-      render(
-        <EmbeddedConversation
-          client={
-            new WebClient(
-              undefined,
-              { type: "same-origin" },
-              createDesktopConversationAdapter(() => bridge),
-            )
-          }
-          sessionId={current.sessionId}
-          locale={locale}
-          observeCatalog={(receive) => {
-            receiveCatalog = receive;
-            return () => {};
-          }}
-          onSessionChange={vi.fn()}
-        />,
-      );
-      expect(await screen.findByText("Existing Claude history")).toBeVisible();
+      await act(async () => {
+        render(
+          <EmbeddedConversation
+            client={
+              new WebClient(
+                undefined,
+                { type: "same-origin" },
+                createDesktopConversationAdapter(() => bridge),
+              )
+            }
+            sessionId={current.sessionId}
+            locale={locale}
+            observeCatalog={(receive) => {
+              receiveCatalog = receive;
+              return () => {};
+            }}
+            onSessionChange={vi.fn()}
+          />,
+        );
+      });
+      expect(screen.getByText("Existing Claude history")).toBeVisible();
       const draft = screen.getByRole("textbox", { name: words.message });
       const send = screen.getByRole("button", { name: words.send });
       const text = "Keep the message while the session moves";
-      fireEvent.change(draft, { target: { value: text } });
-      await waitFor(() => expect(send).toBeEnabled());
+      act(() => fireEvent.change(draft, { target: { value: text } }));
+      expect(send).toBeEnabled();
 
       try {
         await act(async () => {
@@ -1164,13 +1190,10 @@ describe("desktop embedded conversation", () => {
           };
           receiveCatalog(catalog);
         });
-        await waitFor(() =>
-          expect(
-            vi
-              .mocked(bridge.subscribe)
-              .mock.calls.filter(([sessionId]) => sessionId === current.sessionId),
-          ).toHaveLength(2),
-        );
+        await Promise.all([subscribedToMoved.promise, verificationEntered.promise]);
+        expect(
+          subscribe.mock.calls.filter(([sessionId]) => sessionId === current.sessionId),
+        ).toHaveLength(2);
         await act(async () => fireEvent.click(send));
         expect(request.mock.calls.filter(([path]) => path === "send")).toHaveLength(0);
         expect(draft).toHaveValue(text);

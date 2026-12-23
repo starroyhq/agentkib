@@ -10,6 +10,7 @@ export interface LiveAdmissionObservation {
   started?: SendAdmission;
   publish?: boolean;
   source?: LiveAdmissionSource;
+  completeSnapshot?: boolean;
 }
 
 export interface LiveAdmissionEvidence {
@@ -46,8 +47,19 @@ export type AdmissionEvent =
 export function liveAdmissionEvidence(
   live: Live,
   source: LiveAdmissionSource,
+  currentWholeState = false,
 ): LiveAdmissionEvidence {
-  const revision = Number.isSafeInteger(live.revision) && live.revision >= 0 ? live.revision : null;
+  // An unavailable snapshot carries no CAS revision. Preserve a real initial
+  // revision zero so a healthy native owner can still take its first input.
+  const unavailable =
+    currentWholeState &&
+    live.revision === 0 &&
+    live.status === "unsupported" &&
+    live.sendEnabled === false;
+  const revision =
+    !unavailable && Number.isSafeInteger(live.revision) && live.revision >= 0
+      ? live.revision
+      : null;
   return {
     owner: liveControlOwnerIdentity(live),
     revision,

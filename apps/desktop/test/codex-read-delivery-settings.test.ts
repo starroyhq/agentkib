@@ -376,8 +376,10 @@ it("invalidates sources that reach the same config through a physical alias", as
   });
   const first = evidence.source(request(f.workspace));
   const second = evidence.source(request(otherWorkspace));
-  writeFileSync(homeConfig, "changed");
-  evidence.source(request(otherWorkspace));
+  // Change the size as well as the contents so the fixture is deterministic on
+  // filesystems whose timestamp resolution is coarser than this test turn.
+  writeFileSync(homeConfig, "changed-config");
+  const changed = evidence.source(request(otherWorkspace));
   expect(evidence.matches(first, first.request)).toBe(false);
   expect(evidence.matches(second, second.request)).toBe(false);
 });

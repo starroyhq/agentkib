@@ -1264,7 +1264,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         }
       }
     };
-    const beforeDispatch = (verifySource?: () => void) => {
+    const beforeDispatch = (verifySource?: () => void, originalControl = false) => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       assertAntigravityBeforeWrite(() => {
         verifyDispatchTarget();
@@ -1272,13 +1272,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#settings.saved(record.nativeId);
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
-        assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);
+        if (!originalControl)
+          assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);
         verifySource?.();
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
     };
+    const controlOriginalTurn = (original: boolean) => beforeDispatch(undefined, original);
     try {
       if (request.operation === "send") {
         if (restrictNativePolicy) requireInteractiveMode(record.runner);
@@ -1334,7 +1336,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         void this.#observeDispatch(record);
       } else if (request.operation === "stop") {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");
-        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch);
+        await record.runner.stop(request.turnId, request.expectedRevision, controlOriginalTurn);
       } else if (request.operation === "approve") {
         if (
           request.approvalId === undefined ||
@@ -1348,7 +1350,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.turnId,
           request.decision,
           request.expectedRevision,
-          beforeDispatch,
+          controlOriginalTurn,
         );
       } else if (request.operation === "settings") {
         const { version, verify } = await this.#dispatchStore.admitPrompt(

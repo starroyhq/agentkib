@@ -46,6 +46,13 @@ export type TransitionIntent =
       status: "claimed" | "dispatched";
       durable: "settled" | "successor" | "unwritten" | "unknown" | "none";
       requireConfirmation: boolean;
+    }
+  | {
+      kind: "managed-receipt";
+      requestId: string;
+      sessionId: string;
+      expectedRuntimeBootId?: string;
+      result: Readonly<Record<string, unknown>>;
     };
 
 export type TransitionAction =
@@ -58,7 +65,8 @@ export type TransitionAction =
   | "renumber"
   | "withdraw"
   | "retain"
-  | "recover";
+  | "recover"
+  | "native-write";
 
 export type TransitionEffect =
   | "allow"
@@ -69,7 +77,53 @@ export type TransitionEffect =
   | "preserve"
   | "retire-attempt"
   | "wait-for-resume"
-  | "activation-hold";
+  | "activation-hold"
+  | "receipt-accepted"
+  | "receipt-hold"
+  | "receipt-reject"
+  | "allow-admit"
+  | "allow-edit"
+  | "allow-prepare"
+  | "allow-claim"
+  | "allow-handoff"
+  | "allow-withdraw"
+  | "allow-recover"
+  | "allow-native-write";
+
+export function assertManagedReceipt(
+  result: Readonly<Record<string, unknown>>,
+  expectedRuntimeBootId?: string,
+): void {
+  if (typeof result.requestId !== "string" || typeof result.sessionId !== "string")
+    throw new Error("invalid-managed-transition-receipt");
+  const decision = transitionAuthority({
+    kind: "managed-receipt",
+    requestId: result.requestId,
+    sessionId: result.sessionId,
+    expectedRuntimeBootId,
+    result,
+  });
+  if (decision.effect === "receipt-reject") throw new Error("invalid-managed-transition-receipt");
+}
+
+export function assertNativeFrameWrite(): void {
+  const decision = transitionAuthority({
+    kind: "facts",
+    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
+    action: "native-write",
+  });
+  if (decision.effect !== "allow-native-write") throw new Error("native-write-not-authorized");
+}
+
+export function assertActionEffect(action: TransitionAction): void {
+  const decision = transitionAuthority({
+    kind: "facts",
+    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
+    action,
+  });
+  if (decision.effect !== `allow-${action}`)
+    throw new Error(`transition-action-not-authorized:${action}`);
+}
 
 export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> =
   {
@@ -108,8 +162,13 @@ export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "activation" }>,
 ): Omit<TransitionDecision, "verdict">;
 export function transitionAuthority(
-  intent: TransitionIntent,
-): TransitionDecision<AttemptTransition | EvidenceVerdict> {
+  intent: Extract<TransitionIntent, { kind: "managed-receipt" }>,
+): { effect: "receipt-accepted" | "receipt-hold" | "receipt-reject" };
+export function transitionAuthority(intent: TransitionIntent): TransitionDecision<
+  AttemptTransition | EvidenceVerdict
+> & {
+  effect: TransitionEffect;
+} {
   if (intent.kind === "delivery") {
     const transition = queueDeliveryTransition(intent.stage, intent.verdict, intent.revoked);
     return { effect: transition, transition };
@@ -120,8 +179,28 @@ export function transitionAuthority(
     if (intent.durable === "successor") return { effect: "reserve-successor" };
     if (intent.requireConfirmation || intent.durable === "unknown")
       return { effect: "activation-hold" };
-    if (intent.status === "dispatched") return { effect: "activation-hold" };
-    return { effect: "allow" };
+    return { effect: "activation-hold" };
+  }
+
+  if (intent.kind === "managed-receipt") {
+    const { result } = intent;
+    const identityMatches =
+      result.requestId === intent.requestId && result.sessionId === intent.sessionId;
+    const runtimeMatches =
+      intent.expectedRuntimeBootId === undefined ||
+      result.runtimeBootId === intent.expectedRuntimeBootId;
+    if (result.controlOutcome === "unknown")
+      return { effect: identityMatches ? "receipt-hold" : "receipt-reject" };
+    if (result.controlOutcome === "not-dispatched")
+      return {
+        effect: identityMatches && runtimeMatches ? "receipt-hold" : "receipt-reject",
+      };
+    return {
+      effect:
+        identityMatches && runtimeMatches && result.accepted === true
+          ? "receipt-accepted"
+          : "receipt-reject",
+    };
   }
 
   if (intent.kind === "facts") {
@@ -130,7 +209,11 @@ export function transitionAuthority(
       intent.proposal ?? (intent.action === "renumber" ? "replace" : "ordinary"),
       intent.proposalValid,
     );
-    return { effect: effectForEvidence[verdict], verdict };
+    const effect = effectForEvidence[verdict];
+    return {
+      effect: effect === "allow" ? (`allow-${intent.action}` as TransitionEffect) : effect,
+      verdict,
+    };
   }
   const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);
   if (intent.stage !== undefined) {

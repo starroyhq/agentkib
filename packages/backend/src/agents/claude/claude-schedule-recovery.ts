@@ -478,6 +478,7 @@ export function recoverClaudeScheduleBoot(
   quitContinuationPending: () => boolean,
   requireQueueConfirmation = false,
   preserveUnprovenClaims = false,
+  protectedSerial = false,
 ): void {
   if (state.bootId === bootId) return;
   const unfinished = state.work.some(active) || state.goal?.status === "active";
@@ -485,7 +486,7 @@ export function recoverClaudeScheduleBoot(
     const activation = transitionAuthority({
       kind: "activation",
       status: item.status === "dispatched" ? "dispatched" : "claimed",
-      durable: preserveUnprovenClaims ? "unknown" : "none",
+      durable: preserveUnprovenClaims ? "unknown" : protectedSerial ? "none" : "settled",
       requireConfirmation: requireQueueConfirmation && preserveUnprovenClaims,
     });
     if (item.status === "claimed") {

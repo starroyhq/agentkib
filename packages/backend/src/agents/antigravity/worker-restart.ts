@@ -1,14 +1,11 @@
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import {
   retireWorkerRestartLease,
   type WorkerRestartLease,
 } from "../../orchestration-worker-restart-recovery";
-import {
-  claimManagedCommand,
-  dispatchManagedCommand,
-  finishManagedCommand,
-} from "../../managed-ledger";
+import { claimManagedCommand, dispatchManagedCommand } from "../../managed-ledger";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import { controlReceiptFingerprint, stableJson } from "../../sessions/control-receipts";
 import { AcpUndispatchedError } from "./antigravity-acp";
@@ -93,7 +90,7 @@ export async function restartSharedAntigravityWorker(
       ? result("unknown", "control-outcome-unconfirmed")
       : result("not-dispatched", error instanceof Error ? error.message : "worker-restart-failed");
   }
-  finishManagedCommand(dataDir, requestId, {
+  finishManagedCommandWithAuthority(dataDir, {
     ...outcome,
     sessionId,
     runtimeBootId,

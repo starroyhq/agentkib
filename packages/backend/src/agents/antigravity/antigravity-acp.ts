@@ -25,6 +25,7 @@ import {
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { issueAntigravityWritePermit } from "./write-gate";
+import { assertNativeFrameWrite } from "../../sessions/transition-authority";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -1272,6 +1273,7 @@ export class AntigravityAcp {
           )
         : undefined;
       permit?.consume();
+      if (beforeDispatch) assertNativeFrameWrite();
     } catch (error) {
       trace?.("not-written");
       throw error;

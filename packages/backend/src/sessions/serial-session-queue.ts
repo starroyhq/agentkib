@@ -94,7 +94,6 @@ import {
   serialPendingOriginsVerified,
   serialQueueItemMayAdvance,
   settleRefusedQueueWork,
-  settleSerialQueue,
 } from "./serial-queue-dispatch";
 import {
   SCHEDULE_DISPATCH_REFUSED,
@@ -1432,20 +1431,18 @@ export class SerialSessionQueue {
       result.controlOutcome,
     );
     if (!codex) {
-      const settlement = settleSerialQueue(
-        this.#store,
-        scope.key,
-        permit.item,
-        sendRequest,
-        serialQueueReceiptScope(scope),
+      const settlement = this.#store.settleSerialDispatch({
+        original: permit.item,
+        request: sendRequest,
+        target: serialQueueReceiptScope(scope),
         result,
-        observation,
+        attempt: observation,
         rejection,
         reason,
         heldByLead,
-      );
+      });
       schedulePaused = settlement.schedulePaused;
-      rejection = settlement.rejection;
+      rejection = settlement.rejection as ReturnType<typeof scheduleRejection>;
       if (settlement.verdict === "accepted") attachment?.accepted();
       else if (revoked) return { ...refusal("schedule-permit-unavailable"), schedulePaused };
       else if (settlement.verdict !== "rotated") result = unconfirmedScheduleDispatch;

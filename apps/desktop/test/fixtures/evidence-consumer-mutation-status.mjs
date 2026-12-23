@@ -2,12 +2,11 @@
 // The remaining consumers keep the earlier provenance of unchanged sources and witnesses.
 export const currentMutationWitnesses = {
   "private.admit": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "admit-root",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/private.admit.json",
-    message:
-      "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, …(1) }",
+    log: "ak1190-sink-mutations-et3c_a5o/private.admit.json",
+    message: "Error: control-outcome-unconfirmed",
   },
   "private.edit": {
     measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
@@ -88,10 +87,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected { …(2) } to deeply equal { …(2) }",
   },
   "queue.admit": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.admit",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.admit.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.admit.json",
     message:
       "AssertionError: expected { accepted: true, …(6) } to match object { accepted: false, …(1) }",
   },
@@ -124,24 +123,24 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "{ accepted: false, …(7) }" instead of rejecting',
   },
   "queue.edit": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.edit",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.edit.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.edit.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.reorder": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.reorder",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.reorder.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.reorder.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.dispatch": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "actual-dispatch-mark",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.dispatch.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.dispatch.json",
     message: "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality",
   },
   "queue.settle": {
@@ -152,32 +151,32 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected '' to be 'Final' // Object.is equality",
   },
   "queue.clear-body": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.clear-body",
     source: "packages/backend/src/sessions/evidence-adjudication.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.clear-body.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.clear-body.json",
     message:
       "AssertionError: expected [ true, true, false, true, true ] to deeply equal [ false, true, true, false, false ]",
   },
   "queue.withdraw": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.withdraw",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.withdraw.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.withdraw.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.clean-attachments": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "legacy-withdrawal",
     source: "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.clean-attachments.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.clean-attachments.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.legacy-withdrawal": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "legacy-withdrawal",
     source: "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.legacy-withdrawal.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.legacy-withdrawal.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.legacy-acp-admission": {
@@ -195,10 +194,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: withdrawn: expected true to be false // Object.is equality",
   },
   "queue.resume": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "queue.resume",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.resume.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.resume.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.release-permit": {
@@ -224,10 +223,10 @@ export const currentMutationWitnesses = {
     message: "Error: control-outcome-unconfirmed",
   },
   "queue.renumber": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "random-fork",
     source: "packages/backend/src/sessions/queue-dispatch-lineage.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/queue.renumber.json",
+    log: "ak1190-sink-mutations-et3c_a5o/queue.renumber.json",
     message: "AssertionError: expected [] to have a length of 1 but got +0",
   },
   "queue.reopen": {
@@ -259,10 +258,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.prepare": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "migration.prepare",
     source: "packages/backend/src/agents/claude/claude-host-state.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/migration.prepare.json",
+    log: "ak1190-sink-mutations-et3c_a5o/migration.prepare.json",
     message: "AssertionError: expected [] to deeply equal [ [ 'Second', false ] ]",
   },
   "migration.dispatch": {
@@ -294,46 +293,46 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected { …(14) } to deeply equal { …(13) }",
   },
   "agy.resume-hot": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "agy-hot-scope",
     source: "packages/backend/src/agents/antigravity/upgrade-work.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.resume-hot.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.resume-hot.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "agy.resume-cold": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "agy-cold-generation",
     source: "packages/backend/src/agents/antigravity/upgrade-facts.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.resume-cold.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.resume-cold.json",
     message: "AssertionError: expected [] to have a length of 1 but got +0",
   },
   "agy.history-reattach": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "agy-history-source",
     source: "packages/backend/src/agents/antigravity/upgrade-facts.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.history-reattach.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.history-reattach.json",
     message: "AssertionError: expected [] to have a length of 1 but got +0",
   },
   "agy.settings-write": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "settings-first-only-source",
     source: "packages/backend/src/agents/antigravity/session-provider.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.settings-write.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.settings-write.json",
     message: 'AssertionError: expected "closeShared" to be called once, but got 0 times',
   },
   "agy.original-control": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "agy-stop",
     source: "packages/backend/src/agents/antigravity/antigravity-managed-runner.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.original-control.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.original-control.json",
     message:
       "AssertionError: expected { accepted: true, …(4) } to match object { accepted: false, …(2) }",
   },
   "agy.original-fixed-rejection": {
-    measuredHead: "bc917632980ba0b5980da4cf9c129ee18ee5291d",
+    measuredHead: "8402c107c41e8b3254d0dee79469d1bd6034bced",
     probe: "agy-fixed-rejection",
     source: "packages/backend/src/agents/antigravity/antigravity-managed-runner.ts",
-    log: "ak1190-sink-mutations-xiq2n2n6/agy.original-fixed-rejection.json",
+    log: "ak1190-sink-mutations-et3c_a5o/agy.original-fixed-rejection.json",
     message:
       "AssertionError: expected { accepted: true, …(4) } to match object { accepted: false, …(2) }",
   },

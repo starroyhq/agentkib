@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { expect, it, onTestFinished, vi } from "vitest";
 import {
   antigravityResumeBlocker,
@@ -364,7 +365,7 @@ it.each(["admission", "diagnosis", "ordinary resume", "strict resume"] as const)
           { kind: "queue", requestId, originRequestId: "queue-origin", deviceId: device, status },
         ],
       });
-    const writer = openManagedLedger(host.dataDir, true)!;
+    const writer = new DatabaseSync(managedLedgerPath(host.dataDir));
     onTestFinished(() => writer.close());
     writer.exec(
       "CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",

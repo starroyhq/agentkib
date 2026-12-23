@@ -133,7 +133,7 @@ const locations = {
     ["sessions/serial-session-queue.ts", "assertSerialQueueWrite("],
     [
       "sessions/serial-queue-dispatch.ts",
-      'if (adjudicateEvidence({ ...permits, H, G }, "ordinary") !== "allow")',
+      'transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==',
     ],
   ],
   "queue.settle": [
@@ -262,7 +262,7 @@ const locations = {
     ],
     [
       "sessions/serial-queue-dispatch.ts",
-      'if (adjudicateEvidence({ ...permits, H, G }, "ordinary") !== "allow")',
+      'transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==',
     ],
   ],
   "migration.settle": [

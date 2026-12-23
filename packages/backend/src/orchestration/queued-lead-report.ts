@@ -8,6 +8,7 @@ import {
   type QueuedReportRouting,
 } from "../report-delivery";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
+import { reportTransitionFacts, transitionAuthority } from "./report-transition-authority";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
@@ -63,12 +64,24 @@ export function queuedLeadReportAuthority(options: {
   wake(id: string): void;
 }): QueuedLeadReportAuthority {
   return {
-    check(database, { sessionId, generation, deviceId, routing, text }) {
+    check(database, { sessionId, generation, deviceId, itemId, routing, text }) {
       const registry = options.registry(sessionId);
       if (!registry) return "return";
       const lead = registry.readReportLead(database, sessionId);
-      if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
-        return "drop";
+      if (!lead || lead.reason === "authorization-changed") return "drop";
+      const authority = transitionAuthority(
+        reportTransitionFacts({
+          action: "take",
+          currentGeneration: lead.createdAt,
+          report: { reportId: itemId, text, sourceLaneIds: routing.sourceLaneIds },
+          expectedReportId: itemId,
+          expectedText: text,
+          expectedReportIds: [itemId],
+          expectedGeneration: generation,
+          hasIndependentSource: true,
+        }),
+      );
+      if (authority.effect !== "allow") return "drop";
       return lead.deviceId === deviceId &&
         leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
         options.enabled(lead, { ...routing, text })

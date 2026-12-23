@@ -3475,6 +3475,7 @@ export class TypeScriptBackend {
         ],
         {
           lanes: {
+            watchNativeTurn: this.#workerObserver.watchNativeTurn,
             taskStarted: this.#workerObserver.taskStarted,
             turnEnded: this.#workerObserver.turnEnded,
             waiting: this.#workerObserver.waiting,

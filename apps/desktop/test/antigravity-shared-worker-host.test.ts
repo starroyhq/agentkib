@@ -818,6 +818,7 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
     groups,
     provider,
     orchestration,
+    readRole: role,
     setExternalWriter(value: boolean) {
       externalWriter = value;
     },
@@ -926,17 +927,30 @@ it("withholds a delayed local admission blocker after the Worker is removed", as
   expect(f.writes).toEqual(before);
 });
 
-it("keeps full AGY admission traces in single digits per steady minute across four Workers", async () => {
+it.each(["external writer", "missing trajectory store"] as const)(
+  "keeps full AGY admission traces in single digits per steady minute across four Workers with %s",
+  verifyAdmissionTraceCadence,
+  30_000,
+);
+
+async function verifyAdmissionTraceCadence(fault: "external writer" | "missing trajectory store") {
   const f = fixture(false, false, undefined, true);
   const fleet = await admissionFleet(f, [2, 2]);
   const { groups, orchestration } = fleet;
-  const frames = [...f.writes];
   const epoch = Date.now();
   let elapsed = 0;
   vi.spyOn(performance, "now").mockImplementation(() => elapsed);
   vi.spyOn(globalThis.performance, "now").mockImplementation(() => elapsed);
   vi.spyOn(Date, "now").mockImplementation(() => epoch + elapsed);
-  fleet.setExternalWriter(true);
+  if (fault === "external writer") {
+    fleet.setExternalWriter(true);
+  } else {
+    expect(f.confirmExit()).toBe(true);
+    for (const { workers } of groups) {
+      for (const id of workers) f.removeTrajectory(f.nativeId(id));
+    }
+  }
+  const frames = [...f.writes];
   const rows = groups.flatMap(({ workers }) =>
     workers.map((id) => ({ id, workspace_id: workspaceId, agent: "antigravity" })),
   );
@@ -1024,7 +1038,7 @@ it("keeps full AGY admission traces in single digits per steady minute across fo
   );
   expect(f.writes).toEqual(frames);
 
-  // An explicit dispatch still checks the real writer after the passive checks reach their cap.
+  // An explicit dispatch independently rechecks current writer and trajectory evidence.
   fleet.setExternalWriter(false);
   const {
     lead,
@@ -1032,14 +1046,64 @@ it("keeps full AGY admission traces in single digits per steady minute across fo
   } = groups[0]!;
   const dispatch = await orchestration.call(lead, "worker_send", {
     worker: "worker-1",
-    text: "The lead requests one turn after the writer clears",
+    text: "The lead requests one turn after passive backoff",
   });
+  if (fault === "missing trajectory store") {
+    expect(JSON.parse(dispatch.text)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.writes).toEqual(frames);
+    return;
+  }
   expect(JSON.parse(dispatch.text)).toMatchObject({ accepted: true });
   expect(
     f.writes.slice(frames.length).filter(({ method }) => method === "session/prompt"),
   ).toHaveLength(1);
   await f.finishTurn(sessionId!);
-}, 30_000);
+}
+
+it.each([
+  ["current probe", "session-open-elsewhere"],
+  ["copied value", undefined],
+  ["different Worker", undefined],
+  ["launch change", undefined],
+  ["launch unavailable", "antigravity-acp-disabled"],
+  ["retired binding", "session-unavailable"],
+  ["dispatch", undefined],
+] as const)(
+  "only reuses a proven passive Worker refusal for the current probe (%s)",
+  async (evidence, reason) => {
+    const f = fixture(false, false, undefined, true);
+    const fleet = await admissionFleet(f, [2]);
+    const [sessionId, other] = fleet.groups[0]!.workers as [string, string];
+    fleet.setExternalWriter(true);
+    const live = await fleet.provider.workerLive(sessionId);
+    expect(live).toMatchObject({ status: "unsupported", reason: "session-open-elsewhere" });
+    fleet.setExternalWriter(false);
+    const probe = vi.spyOn(fleet.provider, "workerRefusal");
+    if (evidence === "launch change" || evidence === "launch unavailable") {
+      const current = fleet.provider.host.launchRevision?.() ?? 0;
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(
+        evidence === "launch change" ? current + 1 : undefined,
+      );
+    }
+    if (evidence === "retired binding") {
+      const current = f.binding(sessionId);
+      if (current.status !== "active") throw new Error("Expected active binding");
+      expect(retireManagedBinding(f.data, current.binding).status).toBe("retired");
+    }
+    const id = evidence === "different Worker" ? other : sessionId;
+    const value = evidence === "copied value" ? { ...live } : live;
+    const purpose = evidence === "dispatch" ? "dispatch" : "observe";
+    expect((await fleet.readRole(id, "worker", value, purpose)).reason).toBe(reason);
+    if (evidence === "current probe") {
+      expect(probe).not.toHaveBeenCalled();
+      expect((await fleet.readRole(id, "worker", value, purpose)).reason).toBeUndefined();
+    }
+    expect(probe).toHaveBeenCalledExactlyOnceWith(id);
+  },
+);
 
 it("advances directory activity for a delegated shared turn only on native opening and settlement", async () => {
   const f = fixture();

@@ -5,7 +5,11 @@ import type { LaneHost } from "../orchestration-service";
 import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
 import type { LeadReportWait } from "./lead-report-wait";
-import { withWorkerAdmissionClock, workerAdmissionDeadline } from "./worker-admission-clock";
+import {
+  withWorkerAdmissionClock,
+  workerAdmissionDeadline,
+  type WorkerAdmissionDeadline,
+} from "./worker-admission-clock";
 import { workerContinuation } from "./worker-continue";
 import { workerNoticeView } from "./worker-notice";
 import { sameWorker } from "./worker-reads";
@@ -22,7 +26,7 @@ type OverviewSource = {
     live: Live;
     reason?: string;
     eligibility?: ProjectAgentWorkerEligibility;
-    retryAfter?: number;
+    retryAfter?: WorkerAdmissionDeadline;
   }>;
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;

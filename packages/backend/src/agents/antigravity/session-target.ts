@@ -98,6 +98,11 @@ export function readableRunner(
 }
 
 export class AntigravityTargets {
+  #passiveRefusals = new WeakMap<
+    Record<string, unknown>,
+    (sessionId: string) => string | undefined
+  >();
+
   constructor(
     private readonly host: {
       dataDir: string;
@@ -163,6 +168,68 @@ export class AntigravityTargets {
       );
     } catch {
       return false;
+    }
+  }
+
+  async observeWorkerLive(sessionId: string, read: () => Promise<Record<string, unknown>>) {
+    const basis = this.#workerObservationScope(sessionId);
+    const live = await read();
+    const { reason, status, workspaceId } = live;
+    if (
+      !basis ||
+      status !== "unsupported" ||
+      live.sessionId !== sessionId ||
+      workspaceId !== basis.workspaceId ||
+      (reason !== "session-open-elsewhere" && reason !== "session-unavailable")
+    )
+      return live;
+    this.#passiveRefusals.set(live, (currentId) => {
+      if (currentId !== sessionId) return;
+      const current = this.#workerObservationScope(currentId);
+      if (current?.identity === basis.identity && current.runner === basis.runner) return reason;
+    });
+    return live;
+  }
+
+  /** A same-probe refusal is display evidence only. It cannot authorize any action. */
+  observedWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
+    if (!live) return;
+    const check = this.#passiveRefusals.get(live);
+    this.#passiveRefusals.delete(live);
+    return check?.(sessionId);
+  }
+
+  #workerObservationScope(sessionId: string) {
+    const launchRevision = this.host.launchRevision?.();
+    if (launchRevision === undefined || !this.checks.enabled()) return;
+    try {
+      const sessions = this.host.store.sessions;
+      const row = sessions.queueReadFacts(sessionId);
+      const binding = this.#managedBinding(sessionId);
+      if (
+        binding?.storageScope !== "shared-slot" ||
+        row?.agent !== "antigravity" ||
+        row.availability !== "readable" ||
+        row.workspaceId !== binding.workspaceId
+      )
+        return;
+      const registered = this.host.store.workspaces.scopeRegistration(row.workspaceId);
+      if (!registered) return;
+      const runner = this.checks.runner(sessionId);
+      return {
+        workspaceId: row.workspaceId,
+        runner,
+        identity: JSON.stringify([
+          row,
+          binding,
+          canonicalize(registered),
+          launchRevision,
+          runner?.runner.snapshot().revision,
+        ]),
+      };
+    } catch {
+      // An unverified scope cannot reuse any observation. Use the normal role probe.
+      return;
     }
   }
 

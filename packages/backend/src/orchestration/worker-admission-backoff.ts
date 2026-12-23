@@ -1,9 +1,10 @@
 import type { WorkerAdmissionCadence } from "./worker-admission-cadence";
+import type { WorkerAdmissionDeadline } from "./worker-admission-clock";
 
 const firstDelay = 1_000;
 const maxDelay = 300_000;
 
-type Observation<T> = { value: T; retryAfter?: number };
+type Observation<T> = { value: T; retryAfter?: WorkerAdmissionDeadline };
 type ProbeState<T> = {
   retryAfter: number;
   delay: number;
@@ -43,7 +44,11 @@ export class WorkerAdmissionBackoff<T> {
     const record = entry;
     const current = () => this.#leads.get(leadId) === lead && lead.get(assignment) === record;
     record.pending = Promise.resolve()
-      .then(() => (current() ? probe() : withdrawn))
+      .then(() => {
+        if (!current()) return withdrawn;
+        if (paced) this.cadence?.start(record, this.now());
+        return probe();
+      })
       .then((value) => {
         if (!current()) return { value: withdrawn };
         const failure = failureOf(value);

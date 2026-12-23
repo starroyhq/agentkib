@@ -1,13 +1,7 @@
-import { useEffect, useReducer } from "react";
+import { useLayoutEffect, useState } from "react";
 import { projectAgentLocale } from "./project-agent-copy";
 import type { ProjectAgentNoticeClock } from "./conversation/sessions/project-agent-notice";
-
-function timeLeft(retryAt: number | undefined, clock: ProjectAgentNoticeClock | undefined) {
-  // Compatibility: Older hosts omit the Worker recheck time.
-  if (!clock || typeof retryAt !== "number" || !Number.isSafeInteger(retryAt) || retryAt < 0)
-    return 0;
-  return retryAt - (clock.hostTime + (performance.now() - clock.receivedAt));
-}
+import { projectAgentRetryRemaining } from "./project-agent-worker-admission";
 
 export function ProjectAgentAdmissionRetry({
   locale,
@@ -18,24 +12,28 @@ export function ProjectAgentAdmissionRetry({
   retryAt?: number;
   clock?: ProjectAgentNoticeClock;
 }) {
-  const [, refresh] = useReducer((tick: number) => tick + 1, 0);
-  const remaining = timeLeft(retryAt, clock);
+  // Each timer delivers a fresh time sample even when the overview has not changed.
+  const [sample, setSample] = useState<{
+    clock?: ProjectAgentNoticeClock;
+    retryAt?: number;
+    now: number;
+  }>();
+  const remaining =
+    sample && sample.clock === clock && sample.retryAt === retryAt
+      ? projectAgentRetryRemaining(retryAt, clock, sample.now)
+      : 0;
   const unit = remaining > 60_000 ? "minute" : "second";
   const interval = unit === "minute" ? 60_000 : 1_000;
   const count = Math.ceil(remaining / interval);
-  useEffect(() => {
+  useLayoutEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     function schedule() {
-      const left = timeLeft(retryAt, clock);
+      const now = performance.now();
+      const left = projectAgentRetryRemaining(retryAt, clock, now);
+      setSample({ clock, retryAt, now });
       if (left <= 0) return;
       const step = left > 60_000 ? 60_000 : 1_000;
-      timer = setTimeout(
-        () => {
-          refresh();
-          schedule();
-        },
-        left - (Math.ceil(left / step) - 1) * step,
-      );
+      timer = setTimeout(schedule, left - (Math.ceil(left / step) - 1) * step);
     }
     schedule();
     return () => clearTimeout(timer);

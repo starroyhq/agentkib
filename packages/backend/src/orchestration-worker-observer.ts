@@ -1,11 +1,16 @@
 import type { OrchestrationService, WorkerObserver } from "./orchestration-service";
 import { preserveWorkerOutcome } from "./orchestration-tool-results";
+import type { LaneObserver } from "./sessions/lane-observer";
 
 /** Observations never block the native session protocol. */
 export function workerObserver(
   orchestration: () => OrchestrationService | undefined,
-): WorkerObserver {
+): WorkerObserver & Pick<LaneObserver, "watchNativeTurn"> {
   return {
+    watchNativeTurn: (sessionId, attemptId) =>
+      preserveWorkerOutcome(() =>
+        orchestration()?.workerAdmission.watchNativeTurn(sessionId, attemptId),
+      ),
     taskStarted: (sessionId, requestId, turnId, updateTitle, continuation, queueItemId) => {
       preserveWorkerOutcome(() => {
         const current = orchestration();

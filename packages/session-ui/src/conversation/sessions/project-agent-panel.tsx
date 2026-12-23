@@ -36,11 +36,12 @@ import {
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
-import { useSessionPlatform } from "../../session-platform";
+import { projectWorkerAdmission } from "../../project-agent-worker-admission";
 import {
   ProjectAgentWorkerRecovery,
   useProjectAgentRecoveryOrder,
 } from "../../project-agent-worker-recovery";
+import { useSessionPlatform } from "../../session-platform";
 import {
   quotaDelegationResumeUnavailable,
   sessionProviderControlsDisabled,
@@ -1141,33 +1142,28 @@ export function ProjectAgentPanel({
         <OperationGroup title={text.workersSectionTitle}>
           {agent.workers.map((worker) => {
             const reviewBadge = workerBadges.get(worker.sessionId);
-            const stopAction =
-              worker.eligibility?.actions && "stop" in worker.eligibility.actions
-                ? worker.eligibility.actions.stop
-                : undefined;
-            const showStop =
-              mayStop &&
-              (worker.stopEnabled === true ||
-                (worker.stopEnabled === undefined && stopAction !== undefined));
-            const stopDisabled =
-              busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
             const resolvedAgent =
               workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
-            const recheck =
-              desktop &&
-              allowWorkerRecheck &&
-              !providerDisabled &&
-              device?.manage !== false &&
-              (workerRecheckAccess?.status === undefined ||
-                workerRecheckAccess.status === "approved") &&
-              !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
-              recoveryStatus?.scope === recoveryScope &&
-              recoveryStatus.agent === agent &&
-              !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
-              agent.sessionId === selected &&
-              worker.recoveryRecheck === true
-                ? client.recheckWorker
-                : undefined;
+            const admission = projectWorkerAdmission({
+              surface: desktop ? "desktop-panel" : "paired-panel",
+              worker,
+              mayStop,
+              controlsDisabled: busy || providerDisabled,
+              currentRecheck:
+                !!client.recheckWorker &&
+                allowWorkerRecheck &&
+                !providerDisabled &&
+                device?.manage !== false &&
+                (workerRecheckAccess?.status === undefined ||
+                  workerRecheckAccess.status === "approved") &&
+                !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
+                recoveryStatus?.scope === recoveryScope &&
+                recoveryStatus.agent === agent &&
+                !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
+                agent.sessionId === selected,
+              clock: noticeClock,
+            });
+            const recheck = admission.recheck ? client.recheckWorker : undefined;
             return (
               <ProjectAgentWorkerRow
                 key={worker.sessionId}
@@ -1176,6 +1172,7 @@ export function ProjectAgentPanel({
                 locale={locale}
                 copy={text}
                 formatCatalogTime={formatCatalogTime}
+                admission={admission}
                 retryClock={noticeClock}
                 reviewBadge={reviewBadge}
                 recovery={
@@ -1199,8 +1196,6 @@ export function ProjectAgentPanel({
                     />
                   )
                 }
-                showStop={showStop}
-                stopDisabled={stopDisabled}
                 canEditRole={supportsRoleEditing && mayTakeOver}
                 roleDisabled={busy || providerDisabled}
                 canRemove={mayRelease}

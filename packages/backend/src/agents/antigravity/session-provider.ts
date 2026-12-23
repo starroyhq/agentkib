@@ -637,8 +637,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.#live(sessionId, false);
   }
   workerLive(sessionId: string): Promise<Record<string, unknown>> {
-    return this.#live(sessionId, true);
+    return this.#targets.observeWorkerLive(sessionId, () => this.#live(sessionId, true));
   }
+  readonly observedWorkerRefusal = (id: string, live?: Record<string, unknown> | null) =>
+    this.#targets.observedWorkerRefusal(id, live);
   workerTurnCurrent(id: string, requestId: string): boolean {
     return (
       this.acpEnabled &&
@@ -680,7 +682,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ...(promptAttachments && { promptAttachments }),
           sessionId,
           runtimeBootId: this.host.runtimeBootId,
-          // Restricted devices may control sessions in their workspaces only.
           workspaceId: target.workspaceId,
         };
       });

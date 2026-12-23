@@ -436,6 +436,62 @@ it.each([-3_600_000, 3_600_000])(
   },
 );
 
+it("publishes a waiting Worker's deadline after the shared read determines the quiet interval", async () => {
+  let monotonic = 0;
+  const wall = 1_796_370_000_000;
+  using now = vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+  using epoch = vi.spyOn(Date, "now").mockImplementation(() => wall);
+  const first = "agy-first";
+  const second = "agy-second";
+  const blocked = { status: "unsupported", reason: codes.sessionOpenElsewhere, workspaceId: "w1" };
+  const observe = vi.fn(async (_sessionId: string) => blocked);
+  const { lanes } = host({
+    antigravityAcpEnabled: true,
+    observe,
+    projectAgentRole: async () => ({ executionSide: "agentkib" }),
+  });
+  const session = lanes.session;
+  lanes.session = (id) =>
+    id === first || id === second
+      ? { agent: "antigravity", workspaceId: "w1", title: null }
+      : session(id);
+  const subject = service(lanes);
+  await subject.assignWorkers({ ...OWNER, workers: [first, second] });
+  const read = () => subject.overview(LEAD, "w1", ["w1"]);
+  for (const seconds of [0, 1, 3, 7, 15, 31, 63, 127, 255, 511]) {
+    monotonic = seconds * 1000;
+    await read();
+  }
+  observe.mockClear();
+  const entered = Promise.withResolvers<void>();
+  const settle = Promise.withResolvers<typeof blocked>();
+  observe.mockImplementationOnce(() => {
+    entered.resolve();
+    return settle.promise;
+  });
+  monotonic = 811_000;
+  const pending = read();
+  await entered.promise;
+  expect(observe.mock.calls).toEqual([[first]]);
+  settle.resolve(blocked);
+
+  const expected = {
+    hostNow: wall,
+    workers: [
+      { sessionId: first, admissionRetryAt: wall + 300_000 },
+      { sessionId: second, admissionRetryAt: wall + 60_000 },
+    ],
+  };
+  expect(await pending).toMatchObject(expected);
+  expect(await read()).toMatchObject(expected);
+  monotonic = 870_999;
+  await read();
+  expect(observe.mock.calls).toEqual([[first]]);
+  monotonic = 871_000;
+  await read();
+  expect(observe.mock.calls).toEqual([[first], [second]]);
+});
+
 it("bounds passive AGY probes across Leads and concurrent authorized reads", async () => {
   const wallBase = 1_796_370_000_000;
   let now = 0;

@@ -720,6 +720,60 @@ it("shows the Worker recheck time in desktop and paired Web, filtering expired a
   expect(web.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
 });
 
+it.each([
+  { platform: "desktop", read: request, panel: <DesktopPanel /> },
+  { platform: "paired Web", read: projectAgent, panel: <WebPanel device={full} /> },
+])(
+  "renders matched current-turn and unavailable evidence independently in $platform",
+  async ({ read, panel }) => {
+    read.mockResolvedValueOnce({
+      ...agent({
+        paused: true,
+        workers: [
+          {
+            sessionId: "own-turn",
+            name: "Own turn",
+            status: "awaiting-approval",
+            stopEnabled: true,
+            admissionRetryAt: 61_000,
+            eligibility: { actions: { stop: true }, availability: { available: true } },
+          },
+          {
+            sessionId: "blocked",
+            name: "Blocked",
+            status: "unavailable",
+            stopEnabled: false,
+            admissionRetryAt: 61_000,
+            eligibility: {
+              actions: { stop: false },
+              availability: { available: false, reason: "session-open-elsewhere" },
+            },
+          },
+          {
+            sessionId: "unconfirmed",
+            name: "Unconfirmed",
+            status: "running",
+            stopEnabled: true,
+            eligibility: { actions: { stop: null }, availability: { available: true } },
+          },
+        ],
+      }),
+      hostNow: 1_000,
+    });
+    const { container } = render(panel);
+    await screen.findByText("Own turn");
+    const worker = (id: string) =>
+      container.querySelector<HTMLElement>(`[data-worker-row="${id}"]`)!;
+    expect(within(worker("own-turn")).getByRole("button", { name: "Stop" })).toBeEnabled();
+    expect(worker("own-turn").querySelector("[data-worker-admission-retry]")).toBeNull();
+    expect(worker("own-turn").querySelector("[data-worker-availability-reason]")).toBeNull();
+    expect(within(worker("blocked")).queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(worker("blocked").querySelector("[data-worker-availability-reason]")).toBeVisible();
+    expect(worker("blocked").querySelector("[data-worker-admission-retry]")).toBeVisible();
+    expect(within(worker("unconfirmed")).getByRole("button", { name: "Stop" })).toBeDisabled();
+  },
+);
+
 it.each([-300_000, 300_000])(
   "counts down Worker rechecks on the host clock with browser skew %d ms",
   async (offset) => {

@@ -3,6 +3,7 @@ import {
   sessionProviderDeclaration,
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
+import type { ProviderRolePurpose } from "../agents/project-agent-role-adapters";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import {
   readWorkerState,
@@ -18,8 +19,10 @@ import {
 import { readWorkerRole, workerEligibility } from "../project-agent-eligibility";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { LaneHost } from "./lane-host";
+import { captureLeadReadAuthority } from "./role-changes";
 import { WorkerAdmissionBackoff } from "./worker-admission-backoff";
 import { WorkerAdmissionCadence } from "./worker-admission-cadence";
+import type { WorkerAdmissionDeadline } from "./worker-admission-clock";
 import { sameWorker } from "./worker-reads";
 
 type Sample = Awaited<ReturnType<typeof readWorkerState>> & {
@@ -74,7 +77,10 @@ export class WorkerAdmissionObservation {
     private readonly networkRecovered: () => void,
   ) {}
 
-  async #observe(lead: Lead, lane: Lane): Promise<{ value: Sample; retryAfter?: number }> {
+  async #observe(
+    lead: Lead,
+    lane: Lane,
+  ): Promise<{ value: Sample; retryAfter?: WorkerAdmissionDeadline }> {
     if (
       this.lanes.providerEnabled?.(lane.agent) === false ||
       !matchesAssignedWorkspace(this.lanes, lane)
@@ -112,7 +118,7 @@ export class WorkerAdmissionObservation {
           const state = await readWorkerState(this.lanes, lane.sessionId, "supervision");
           if (!this.#current(lead, lane) || !matchesAssignedWorkspace(this.lanes, lane, state.live))
             return withdrawn;
-          const sample = await this.#withEligibility(lane, state);
+          const sample = await this.#withEligibility(lane, state, "observe");
           return this.#current(lead, lane) &&
             matchesAssignedWorkspace(this.lanes, lane, sample.live)
             ? sample
@@ -193,10 +199,14 @@ export class WorkerAdmissionObservation {
     return value.supervisionLive ?? value.live;
   }
 
-  async #withEligibility(lane: Lane, sample: Awaited<ReturnType<typeof readWorkerState>>) {
+  async #withEligibility(
+    lane: Lane,
+    sample: Awaited<ReturnType<typeof readWorkerState>>,
+    purpose: ProviderRolePurpose = "dispatch",
+  ) {
     const facts =
       this.lanes.projectAgentRole &&
-      (await readWorkerRole(this.lanes, lane.sessionId, lane.agent, "dispatch", sample.live));
+      (await readWorkerRole(this.lanes, lane.sessionId, lane.agent, purpose, sample.live));
     return {
       ...sample,
       ...(facts && { eligibility: workerEligibility(lane.agent, facts, sample.live) }),
@@ -267,11 +277,27 @@ export class WorkerAdmissionObservation {
     this.#recoveryBlocks.reset(lead.sessionId, key(lead, lane));
   }
 
-  verifiedTurnStarted(sessionId: string, requestId: string) {
-    if (this.lanes.workerTurnCurrent?.(sessionId, requestId) !== true) return;
-    const owner = this.registry.leadOfLane(sessionId);
-    if (owner && matchesAssignedWorkspace(this.lanes, owner.lane))
-      this.forget(owner.lead, owner.lane);
+  watchNativeTurn(sessionId: string, attemptId: string): (() => void) | undefined {
+    const owner = this.registry.observeWorkerAssignment(sessionId);
+    if (!owner || !matchesAssignedWorkspace(this.lanes, owner.lane)) return;
+    const assignment = key(owner.lead, owner.lane);
+    const authorityCurrent = captureLeadReadAuthority(this.registry.dataDir, owner.lead.sessionId);
+    return () => {
+      if (!authorityCurrent()) return;
+      const current = this.registry.observeLead(owner.lead.sessionId);
+      const lane = current?.lanes.find((assigned) => sameWorker(assigned, owner.lane));
+      if (
+        current &&
+        current.reason !== "authorization-changed" &&
+        lane &&
+        key(current, lane) === assignment &&
+        this.lanes.providerEnabled?.(lane.agent) !== false &&
+        matchesAssignedWorkspace(this.lanes, lane) &&
+        this.lanes.workerTurnCurrent?.(sessionId, attemptId) === true
+      ) {
+        this.forget(current, lane);
+      }
+    };
   }
 
   resetAfterNetworkRecovery() {

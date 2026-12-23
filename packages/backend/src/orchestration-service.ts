@@ -1262,10 +1262,8 @@ export class OrchestrationService {
     queueItemId?: string,
   ): void {
     if (turnId) this.#dispatches.started(sessionId, requestId, queueItemId);
-    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation) {
-      if (turnId) this.workerAdmission.verifiedTurnStarted(sessionId, requestId);
+    if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
       return;
-    }
     const owner = this.registry.leadOfLane(sessionId);
     if (turnId && owner) {
       this.workerAdmission.forget(owner.lead, owner.lane);

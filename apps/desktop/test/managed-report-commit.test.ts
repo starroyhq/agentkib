@@ -10,12 +10,18 @@ import {
 import {
   commitLeadReportEffect,
   mutateLeadReport,
+  openLeadReportDraft,
+  saveLeadWithReportCommit,
   type ReportDraftEvidence,
 } from "../../../packages/backend/src/orchestration/lead-report-commit";
 import { permitReportRemoval } from "../../../packages/backend/src/orchestration/report-transition-authority";
 import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
 import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import { sealReportBatch } from "../../../packages/backend/src/report-delivery";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 const temporary: string[] = [];
@@ -44,7 +50,7 @@ function fixture() {
     lead.providerParkedReports = [parked];
   });
   const reread = () => new LeadRegistry(root, "boot").get(sessionId)!;
-  return { registry, sessionId, reread, before: reread() };
+  return { registry, root, sessionId, reread, before: reread() };
 }
 
 it.each(["matching", "different", "earlier revision", "same revision after rollback"] as const)(
@@ -80,6 +86,60 @@ it.each(["matching", "different", "earlier revision", "same revision after rollb
     } else {
       expect(perform).toThrow("managed-report-effect-required");
       expect(reread()).toEqual(afterPreparation);
+    }
+  },
+);
+
+it.each(["same write", "committed and reopened", "rolled back savepoint"] as const)(
+  "keeps a report permission inside its originating write even on the same connection (%s)",
+  (boundary) => {
+    const { root, sessionId, reread, before } = fixture();
+    const database = openManagedLedger(root)!;
+    try {
+      beginManagedLedgerWrite(database);
+      if (boundary === "rolled back savepoint") database.exec("SAVEPOINT report_preparation");
+      const raw = database
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(sessionId)!.record as string;
+      const draft = structuredClone(before);
+      openLeadReportDraft(database, draft);
+      const evidence = permitReportRemoval(
+        database,
+        draft,
+        draft.reportDeliveries![0]!,
+        first,
+        "remove",
+      );
+      expect(evidence).toBeDefined();
+      if (boundary === "committed and reopened") {
+        database.exec("COMMIT");
+        beginManagedLedgerWrite(database);
+      }
+      if (boundary === "rolled back savepoint") {
+        database.exec("ROLLBACK TO report_preparation; RELEASE report_preparation");
+      }
+      const current = boundary === "same write" ? draft : structuredClone(before);
+      if (current !== draft) openLeadReportDraft(database, current);
+      const consume = () =>
+        commitLeadReportEffect(current, "clear", evidence!, () => {
+          current.reportDeliveries!.splice(0, 1);
+        });
+      if (boundary === "same write") {
+        consume();
+        current.revision++;
+        saveLeadWithReportCommit(database, sessionId, raw, current, current);
+        database.exec("COMMIT");
+        expect(reread()).toMatchObject({
+          reportDeliveries: [second],
+          revision: before.revision + 1,
+        });
+      } else {
+        expect(consume).toThrow("managed-report-effect-required");
+        database.exec("ROLLBACK");
+        expect(reread()).toEqual(before);
+      }
+    } finally {
+      database.close();
     }
   },
 );

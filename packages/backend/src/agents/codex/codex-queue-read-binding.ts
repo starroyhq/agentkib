@@ -10,6 +10,7 @@ import type { QueueReadWitness } from "../../sessions/queue-read-world";
 import { directoryDeliveryIdentity } from "../../sessions/read-delivery-ipc";
 import {
   captureReadDeliveryDirectories,
+  captureReadDeliveryDirectoryRelations,
   captureReadDeliveryScope,
   captureReadDeliveryStorage,
   readDeliveryObservation,
@@ -19,6 +20,7 @@ import {
   observeReadDeliveryDirectory,
   requireReadDeliveryDirectory,
 } from "../../sessions/read-delivery-source";
+import { beginReadDeliveryDirectoryRelations } from "../../sessions/read-delivery-directory-relations";
 import {
   assertReadDeliveryDatabase,
   managedLedgerPath,
@@ -35,6 +37,7 @@ export type QueueDirectoryChecks = {
   assertHome(record: Pick<ManagedRecord, "home">): string;
   cwd(record: ManagedRecord, observeEntry?: (entry: string | undefined) => void): string;
   homeEntry(): string;
+  userHomeEntries(): readonly string[];
 };
 
 export function codexPhysicalHome(home: string) {
@@ -94,6 +97,18 @@ export function codexQueueLocation(
   if (execution.identity !== requireReadDeliveryDirectory("execution-directory", cwd).identity)
     throw new HostReadRefusal(REMOTE_ERROR_CODES.codexSessionDirectoryUnverified, "ineligible");
   if (observe) captureReadDeliveryDirectories(execution);
+  const homeRelations = beginReadDeliveryDirectoryRelations();
+  for (const userHome of checks.userHomeEntries()) {
+    homeRelations.compare("execution-directory-not-user-home", execution.entry, userHome);
+  }
+  const homeProof = homeRelations.proof();
+  if (homeProof.some((relation) => !relation.matches))
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexSessionDirectoryUnsafe, "ineligible");
+  if (observe && readDeliveryObservation.getStore()?.capabilityRequired)
+    captureReadDeliveryDirectoryRelations({
+      proof: homeProof,
+      current: () => true,
+    });
   const key = JSON.stringify([homeIdentity, execution.identity, workspaceDirectory.identity]);
   return { home, homeEntry, cwd, workspace, homeIdentity, directory, execution, key };
 }

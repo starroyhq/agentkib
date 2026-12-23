@@ -8,6 +8,7 @@ import {
 import { saveManagedRecord } from "../../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../../packages/backend/src/managed-session-lock";
 import { cleanups, fixture, nativeId } from "./codex-auto-continue";
+import * as codexFollowerLocks from "../../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
 
 export const supportedModel = { model: "model-a", isDefault: true };
 
@@ -16,6 +17,7 @@ export function settingsFixture(snapshotDirectory?: (f: ReturnType<typeof fixtur
   let elapsed = 0;
   const now = vi.spyOn(Date, "now").mockImplementation(() => realTime() + elapsed);
   const f = fixture(true);
+  vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
   const executable = join(f.root, "tools", "Codex.app", "Contents", "Resources", "codex");
   mkdirSync(dirname(executable), { recursive: true });
   writeFileSync(executable, "catalog-program fixture");

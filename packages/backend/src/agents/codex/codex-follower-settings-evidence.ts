@@ -91,6 +91,7 @@ export class CodexFollowerSettingsEvidence {
     const { executable, home, cwd } = request;
     const paths = [
       executable,
+      cwd,
       ...codexBundledExecutableEntries([executable]),
       path.join(home, "config.toml"),
       path.join(cwd, ".codex", "config.toml"),
@@ -104,6 +105,7 @@ export class CodexFollowerSettingsEvidence {
     } catch {
       throw executableEvidenceUnavailable();
     }
+    this.#invalidateChangedSources(proof);
     const key = catalogInputs(request);
     const stamp = JSON.stringify(proof);
     const existing = this.#sources.get(key)?.deref();
@@ -132,6 +134,23 @@ export class CodexFollowerSettingsEvidence {
       this.#cleanup.register(owner, [key, reference]);
     }
     return source;
+  }
+
+  /** A shared physical input changes every source that observed that input. */
+  #invalidateChangedSources(proof: CatalogSource["proof"]): void {
+    const current = new Map(proof);
+    for (const reference of this.#sources.values()) {
+      const owner = reference.deref();
+      const observed = owner?.observed;
+      if (!owner || !observed) continue;
+      const changed = observed.proof.some(
+        ([entry, stamp]) => current.has(entry) && current.get(entry) !== stamp,
+      );
+      if (changed) {
+        owner.observed = undefined;
+        owner.published = undefined;
+      }
+    }
   }
 
   /** Bind the inputs before target validation so an unavailable entry has an absence witness. */

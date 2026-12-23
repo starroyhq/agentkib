@@ -124,6 +124,31 @@ function safeReadDispatchFailure(error: unknown): Reply {
   return { error: rpcFailure(null, new Error("Backend operation failed")).error };
 }
 
+async function dispatchWithinCollectionBudget(
+  dispatch: DispatchRead,
+  params: { host: unknown },
+  expire: number,
+): Promise<Reply> {
+  const remaining = expire - now();
+  if (remaining <= 0)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      dispatch(params),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible")),
+          remaining,
+        );
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class ReadDeliveryService {
   readonly #candidates = new Map<string, Handoff>();
   readonly #timer: NodeJS.Timeout;
@@ -277,7 +302,11 @@ export class ReadDeliveryService {
       // sees only the existing strict host params, on either runtime transport.
       const reply = await readDeliveryObservation.run(evidence, async (): Promise<Reply> => {
         try {
-          return await dispatch({ host: record(params)?.host });
+          return await dispatchWithinCollectionBudget(
+            dispatch,
+            { host: record(params)?.host },
+            expire,
+          );
         } catch (error) {
           return rpcFailure(null, error);
         }

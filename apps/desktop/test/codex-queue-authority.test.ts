@@ -123,7 +123,7 @@ it("observes a stopped host queue from an earlier boot without recovering its du
   const before = old.serial.stateStore.peek(scope.key);
   const { queue: next, live } = open("next");
   const capabilities = {};
-  next.addCapabilities(capabilities, sessionId, live, true);
+  Object.assign(capabilities, next.capabilityObservation(sessionId, live, true));
   const page = await next
     .readPlan(sessionId, 100, undefined, () => false)!
     .list(async () => ({

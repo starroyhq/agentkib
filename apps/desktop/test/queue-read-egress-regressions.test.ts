@@ -5,7 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
-import { expect, it, describe } from "vitest";
+import { expect, it, describe, vi } from "vitest";
 import {
   READ_DELIVERY_CANCEL,
   READ_DELIVERY_PREPARE,
@@ -39,6 +39,34 @@ type Fixture = ReturnType<typeof fixture>;
 type Host = Awaited<ReturnType<typeof startHost>>;
 type Socket = Awaited<ReturnType<Host["socket"]>>;
 type Trace = Parameters<NonNullable<WebAccessOptions["traceRequest"]>>[0];
+
+it("enforces the collection budget at the real read-delivery service boundary", async () => {
+  vi.useFakeTimers();
+  const f = fixture(true);
+  const service = openReadDeliveryService(f.root);
+  const pending = Promise.withResolvers<unknown>();
+  try {
+    const reply = service.request(
+      {},
+      READ_DELIVERY_READ,
+      {
+        deliveryRequestId: randomUUID(),
+        host: { request: { operation: "capabilities", sessionId: f.summary.id } },
+      },
+      () => true,
+      async () => {
+        await pending.promise;
+        return { result: { sessionId: f.summary.id, features: {} } };
+      },
+    );
+    await vi.advanceTimersByTimeAsync(10_001);
+    await expect(reply).resolves.toMatchObject({ error: expect.anything() });
+    pending.resolve(undefined);
+  } finally {
+    service.close();
+    vi.useRealTimers();
+  }
+});
 
 function indexedSecondSession(f: Fixture) {
   const history = join(f.home, "sessions", "rollout-" + forkId + ".jsonl");

@@ -286,6 +286,60 @@ it.each(["empty", "provider-change", "same", "failed"] as const)(
   },
 );
 
+it("reloads a model catalog after the physical cwd is replaced", async () => {
+  const f = settingsFixture();
+  const initial = await f.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.summary.id,
+  });
+  expect(initial.models).toMatchObject([{ id: "model-a" }]);
+  const parked = f.workspace + ".old";
+  renameSync(f.workspace, parked);
+  mkdirSync(f.workspace);
+  f.setCatalog({ data: [] });
+
+  const refreshed = await f.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.summary.id,
+  });
+  expect(refreshed).not.toHaveProperty("models");
+  expect(refreshed).toMatchObject({ settings: { writable: { model: { available: false } } } });
+  expect(f.methods.filter((method) => method === "model/list")).toHaveLength(2);
+});
+
+it("invalidates all sources sharing HOME config while isolating project config", async () => {
+  const f = settingsFixture();
+  const evidence = new CodexFollowerSettingsEvidence(f.root, {
+    requestMany: async () => [{ config: { model_provider: "openai" } }, { data: [supportedModel] }],
+  });
+  const first = evidence.source({
+    executable: f.executable,
+    home: f.home,
+    cwd: f.workspace,
+    settings: { modelProvider: "openai" },
+  });
+  const otherWorkspace = join(f.root, "other-project");
+  mkdirSync(join(otherWorkspace, ".codex"), { recursive: true });
+  const second = evidence.source({
+    executable: f.executable,
+    home: f.home,
+    cwd: otherWorkspace,
+    settings: { modelProvider: "openai" },
+  });
+  expect(evidence.matches(first, first.request)).toBe(true);
+  writeFileSync(join(otherWorkspace, ".codex", "config.toml"), "project-only");
+  const isolated = evidence.source({ ...second.request });
+  expect(evidence.matches(first, first.request)).toBe(true);
+  expect(evidence.matches(second, second.request)).toBe(false);
+  expect(isolated.key).not.toBe(second.key);
+
+  writeFileSync(join(f.home, "config.toml"), "shared-home");
+  const changed = evidence.source({ ...second.request });
+  expect(changed.key).not.toBe(second.key);
+  expect(evidence.matches(first, first.request)).toBe(false);
+  expect(evidence.matches(second, second.request)).toBe(false);
+});
+
 it.each(["auth.json", "config.toml"] as const)(
   "retires the catalog input when %s changes at handoff",
   async (name) => {

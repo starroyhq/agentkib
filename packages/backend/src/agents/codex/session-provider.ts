@@ -610,6 +610,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #queueWorld;
   readonly #queueDirectories = {
     homeEntry: () => this.host.sessions.codexHome(),
+    userHomeEntries: () =>
+      [homedir(), this.host.environment.HOME, this.host.environment.USERPROFILE].filter(
+        (value): value is string => typeof value === "string" && value.length > 0,
+      ),
     assertHome: (record: Pick<ManagedRecord, "home">) => this.#assertManagedHome(record),
     cwd: (record: ManagedRecord, observeEntry?: (entry: string | undefined) => void) =>
       this.#managedCwd(record, observeEntry),

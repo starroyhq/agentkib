@@ -44,6 +44,7 @@ import {
 } from "@agentkib/conversation-state";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
+import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -9133,6 +9134,7 @@ describe("Codex automatic CLI continuation", () => {
     const queues = captureCodexQueueCapabilities({ dataDir: f.root, store: f.store }, record, {
       assertHome: () => f.home,
       homeEntry: () => f.home,
+      userHomeEntries: () => [f.home, f.root],
       cwd: () => {
         throw refusal;
       },
@@ -9145,6 +9147,36 @@ describe("Codex automatic CLI continuation", () => {
       "queue-list": { available: false, reason: "fixture-new-capability-refusal" },
       "queue-delete": { available: false, reason: "fixture-new-capability-refusal" },
     });
+  });
+
+  it("binds execution-directory safety to every runtime user-home input", async () => {
+    const f = fixture(true);
+    const record = {
+      id: f.summary.id,
+      workspace_id: f.summary.workspace_id,
+      workspace: f.workspace,
+      home: f.home,
+      native_id: nativeId,
+      title: f.summary.title,
+      created_at: new Date().toISOString(),
+      adopted: true,
+      released: false,
+      archived: false,
+    } as const;
+    saveManagedRecord(f.root, record);
+    const checks = {
+      assertHome: () => f.home,
+      homeEntry: () => f.home,
+      userHomeEntries: () => [f.home, f.root],
+      cwd: () => f.workspace,
+    };
+    expect(() => codexQueueLocation({ store: f.store }, record, checks)).not.toThrow();
+    const unsafe = { ...checks, cwd: () => f.root };
+    expect(() => codexQueueLocation({ store: f.store }, record, unsafe)).toThrow(
+      expect.objectContaining({
+        refusal: expect.objectContaining({ code: REMOTE_ERROR_CODES.codexSessionDirectoryUnsafe }),
+      }),
+    );
   });
 
   const coldQueueRead = ["thread/read", "thread/queue/list"];

@@ -93,8 +93,16 @@ export function captureReadDeliveryDirectoryRelations(
 ): void {
   const observation = readDeliveryObservation.getStore();
   if (!observation) return;
-  if (observation.directoryRelations) throw executableEvidenceUnavailable();
-  observation.directoryRelations = evidence;
+  const previous = observation.directoryRelations;
+  if (!previous) {
+    observation.directoryRelations = evidence;
+    return;
+  }
+  const proof = Object.freeze([...previous.proof, ...evidence.proof]);
+  observation.directoryRelations = {
+    proof,
+    current: () => previous.current() && evidence.current(),
+  };
 }
 
 export function captureReadDeliveryStorage(storage: readonly ReadDeliveryDatabase[]): void {

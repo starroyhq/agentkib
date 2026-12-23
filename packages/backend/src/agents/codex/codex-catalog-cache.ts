@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { codexCredentialVersion } from "./codex-send-auth";
+import { observeReadDeliveryExecutables } from "../../sessions/read-delivery-executable";
 
 type LoadCatalog<T> = (observed: (value: T) => void) => Promise<T>;
 
@@ -134,12 +135,14 @@ export class CodexCatalogCache<T> {
 /** A catalog also belongs to the login generation under which the CLI listed it. */
 export function codexCatalogKey(executable: string, home: string, cwd: string): string {
   const info = statSync(executable);
+  const cwdProof = observeReadDeliveryExecutables([cwd])[0]?.[1] ?? "absent";
   return JSON.stringify([
     executable,
     info.mtimeMs,
     info.size,
     home,
     cwd,
+    cwdProof,
     codexCredentialVersion(home),
   ]);
 }

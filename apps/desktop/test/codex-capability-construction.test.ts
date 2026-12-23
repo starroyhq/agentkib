@@ -120,6 +120,15 @@ it("projects all three Codex capability branches through the protected construct
   expect(sealed).toBe(1);
 });
 
+it("binds the capability projection's controls fact to the request", () => {
+  const code = readFileSync(
+    new URL("../../../packages/backend/src/agents/codex/session-provider.ts", import.meta.url),
+    "utf8",
+  );
+  expect(code).toContain("const controls = request.experimentalEnabled === true;");
+  expect(code).not.toMatch(/const controls = .*?(?:process|globalThis|environment|env)/);
+});
+
 async function withObservation(
   run: (ctx: {
     root: string;

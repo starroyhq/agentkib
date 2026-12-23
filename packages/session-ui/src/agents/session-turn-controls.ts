@@ -100,6 +100,7 @@ export function sessionStopCapabilityAllows(
 export function sessionControlAvailability({
   ready,
   sendReady = ready,
+  stopReady = ready,
   access,
   live,
   capabilities,
@@ -110,6 +111,7 @@ export function sessionControlAvailability({
 }: {
   ready: boolean;
   sendReady?: boolean;
+  stopReady?: boolean;
   access?: Access;
   live?: Live;
   capabilities?: SessionCapabilities;
@@ -132,7 +134,7 @@ export function sessionControlAvailability({
     ),
     canStop: !!(
       permitted &&
-      ready &&
+      stopReady &&
       canWriteStop &&
       live?.stopEnabled === true &&
       sessionStopCapabilityAllows(live, capabilities, selected, provider) &&
@@ -147,9 +149,11 @@ export function sessionTurnReadiness(
   controlReady: boolean,
   online: boolean,
   mutation: SessionMutation,
+  stopVerified = controlReady,
 ) {
   return {
     ready: controlReady && online && (!mutation || mutation === "send"),
+    stopReady: stopVerified && online && (!mutation || mutation === "send"),
     sendReady: (controlReady || hostAdmitsManagedSend(access, live)) && online && !mutation,
   };
 }

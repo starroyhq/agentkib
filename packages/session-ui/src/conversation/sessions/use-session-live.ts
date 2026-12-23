@@ -824,6 +824,7 @@ export function useSessionLive({
                   false,
                   {
                     completeSnapshot: event.type === "snapshot",
+                    replayed: lease.isReplayingParked(),
                   },
                 );
                 if (event.type === "snapshot" && accepted !== false) noteTransport?.(true);

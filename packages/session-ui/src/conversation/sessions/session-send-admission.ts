@@ -1,5 +1,14 @@
 import { liveControlOwnerIdentity } from "../../agents/session-turn-controls";
 import type { Live } from "@agentkib/web-client";
+import {
+  fenceStop,
+  observeStop,
+  sameStopTurn,
+  stopPermit,
+  stopTarget,
+  type StopObservation,
+  type StopTarget,
+} from "./session-stop-admission";
 
 export type AdmissionFence = "busy" | "authority" | "workspace" | "unlisted" | "inconsistent";
 export type LiveAdmissionSource = "stream" | "read" | "retained";
@@ -11,6 +20,8 @@ export interface LiveAdmissionObservation {
   publish?: boolean;
   source?: LiveAdmissionSource;
   completeSnapshot?: boolean;
+  stopVerified?: boolean;
+  replayed?: boolean;
 }
 
 export interface LiveAdmissionEvidence {
@@ -19,6 +30,7 @@ export interface LiveAdmissionEvidence {
   permitted: boolean;
   control: string;
   source: LiveAdmissionSource;
+  stop?: { target?: StopTarget; turnId?: string | null; idle: boolean; control: string };
 }
 
 export interface SendAdmission {
@@ -27,6 +39,8 @@ export interface SendAdmission {
   transportLost?: boolean;
   waitingForStream?: boolean;
   ownerGeneration?: number;
+  stop?: StopObservation;
+  stopDuringRefresh?: StopTarget | null;
   version: number;
 }
 
@@ -36,12 +50,21 @@ export type AdmissionEvent =
   | { type: "verified"; waitForStream?: boolean }
   | { type: "transport-lost" }
   | { type: "stream-ready" }
+  | { type: "stop-invalidated" }
+  | { type: "stop-refresh" }
+  | { type: "stop-presentation-complete" }
+  | { type: "stop-started"; target: StopTarget; requestId: string }
+  | { type: "stop-refused"; requestId: string }
   | {
       type: "live";
       evidence: LiveAdmissionEvidence;
       started?: LiveAdmissionEvidence;
       publish: boolean;
       currentOwnerGeneration?: boolean;
+      startedStop?: { observation?: StopObservation };
+      liveResponse?: object;
+      completeSnapshot?: boolean;
+      stopVerified?: boolean;
     };
 
 export function liveAdmissionEvidence(
@@ -60,13 +83,32 @@ export function liveAdmissionEvidence(
     !unavailable && Number.isSafeInteger(live.revision) && live.revision >= 0
       ? live.revision
       : null;
+  const owner = liveControlOwnerIdentity(live);
   return {
-    owner: liveControlOwnerIdentity(live),
+    owner,
     revision,
     permitted:
       revision !== null && live.sendEnabled && live.activity !== "compacting" && !live.cancelling,
-    control: JSON.stringify([live.status, live.turnId, live.ownershipReason]),
+    control: JSON.stringify({
+      status: live.status,
+      turnId: live.turnId,
+      ownershipReason: live.ownershipReason,
+      approvals: (live.approvals ?? []).map((item) => item.requestId).sort(),
+      questions: (live.questions ?? []).map((item) => item.requestId).sort(),
+    }),
     source,
+    stop: {
+      target: stopTarget(live, owner, revision),
+      turnId: live.turnId,
+      idle: live.status === "idle" && !live.turnId,
+      control: JSON.stringify({
+        status: live.status,
+        turnId: live.turnId,
+        ownershipReason: live.ownershipReason,
+        approvals: (live.approvals ?? []).map((item) => item.requestId).sort(),
+        questions: (live.questions ?? []).map((item) => item.requestId).sort(),
+      }),
+    },
   };
 }
 
@@ -78,6 +120,8 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
         fence: state.fence === "unlisted" ? "unlisted" : event.reason,
         waitingForStream: undefined,
         version: state.version + 1,
+        stop: fenceStop(state),
+        stopDuringRefresh: state.stopDuringRefresh === undefined ? undefined : null,
       };
     case "directory":
       return {
@@ -85,7 +129,26 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
         transportLost: state.transportLost,
         ownerGeneration: (state.ownerGeneration ?? 0) + 1,
         version: state.version + 1,
+        stop: fenceStop(state),
+        stopDuringRefresh: state.stopDuringRefresh === undefined ? undefined : null,
       };
+    case "stop-invalidated":
+      return withStop(state, fenceStop(state));
+    case "stop-refresh":
+      return { ...state, stopDuringRefresh: stopPermit(state) ?? null };
+    case "stop-presentation-complete":
+      return { ...state, stopDuringRefresh: undefined };
+    case "stop-started":
+      return stopPermit(state) === event.target
+        ? {
+            ...state,
+            stop: { ...state.stop, pending: { target: event.target, requestId: event.requestId } },
+          }
+        : state;
+    case "stop-refused":
+      return state.stop?.pending?.requestId === event.requestId
+        ? withStop(state, { awaitingBaseline: true, observed: state.stop.observed })
+        : state;
     case "transport-lost":
       return state.transportLost
         ? state.waitingForStream
@@ -96,6 +159,8 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
             transportLost: true,
             waitingForStream: undefined,
             version: state.version + 1,
+            stop: fenceStop(state),
+            stopDuringRefresh: state.stopDuringRefresh === undefined ? undefined : null,
           };
     case "stream-ready":
       if (!state.transportLost && !state.waitingForStream) return state;
@@ -104,15 +169,34 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
         transportLost: undefined,
         waitingForStream: undefined,
         fence: state.waitingForStream ? undefined : state.fence,
+        stopDuringRefresh: state.waitingForStream ? undefined : state.stopDuringRefresh,
       };
     case "verified":
       if (state.fence === "unlisted" || !state.live) return state;
       if (event.waitForStream) return { ...state, waitingForStream: true };
+      const verifiedStop =
+        !state.stop?.target && !state.stop?.withdrawn && state.live.stop?.target
+          ? {
+              target: state.live.stop.target,
+              observed: {
+                owner: state.live.owner,
+                revision: state.live.revision,
+                source: state.live.source,
+                control: state.live.stop.control,
+              },
+            }
+          : state.stop;
       return state.transportLost
         ? state.waitingForStream
           ? { ...state, waitingForStream: undefined }
           : state
-        : { ...state, fence: undefined, waitingForStream: undefined };
+        : {
+            ...state,
+            fence: undefined,
+            waitingForStream: undefined,
+            stop: verifiedStop,
+            stopDuringRefresh: undefined,
+          };
     case "live": {
       if (event.currentOwnerGeneration === false) return state;
       const { live: previous } = state;
@@ -144,9 +228,15 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
           !previous.permitted &&
           !ordered
         )
-          return state;
+          return withStop(
+            state,
+            observeStop(state.stop, event),
+            event.publish || event.stopVerified === true,
+          );
       }
-      if (!publish && (evidence.permitted || evidence.source !== "read")) return state;
+      const stop = observeStop(state.stop, event);
+      if (!publish && (evidence.permitted || evidence.source !== "read"))
+        return withStop(state, stop, event.publish || event.stopVerified === true);
       const invalidates =
         !!previous &&
         (replaced ||
@@ -157,9 +247,35 @@ export function reduceSendAdmission(state: SendAdmission, event: AdmissionEvent)
         version: state.version + Number(invalidates),
         waitingForStream: invalidates ? undefined : state.waitingForStream,
         ownerGeneration: replaced ? (state.ownerGeneration ?? 0) + 1 : state.ownerGeneration,
+        ...stopProjection(state, stop, event.publish || event.stopVerified === true),
       };
     }
   }
+}
+
+function withStop(
+  state: SendAdmission,
+  stop: StopObservation | undefined,
+  releaseRefresh = false,
+): SendAdmission {
+  return stop === state.stop && !releaseRefresh
+    ? state
+    : { ...state, ...stopProjection(state, stop, releaseRefresh) };
+}
+
+function stopProjection(
+  state: SendAdmission,
+  stop: StopObservation | undefined,
+  releaseRefresh = false,
+) {
+  const retained = state.stopDuringRefresh;
+  return {
+    stop,
+    stopDuringRefresh:
+      releaseRefresh || retained === undefined || sameStopTurn(stop?.target, retained)
+        ? undefined
+        : null,
+  };
 }
 
 export function sendAdmissionPhase(

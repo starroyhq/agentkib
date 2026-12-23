@@ -998,7 +998,7 @@ export function ManagedSessionComposer({
   const stopping =
     !localCommandReady &&
     !runningReady &&
-    (stopAllowed || (serialStopTarget && operationAvailable));
+    (stopAllowed || (serialStopTarget && operationAvailable) || !!session.stopVisible);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useAutoSubmitFirstMessage(
     firstMessage,

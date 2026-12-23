@@ -100,7 +100,10 @@ import {
   rememberPending,
   type PendingControl,
 } from "./pending-controls";
-import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
+import {
+  useAcceptedControlNotice,
+  usePendingSessionOutcomes,
+} from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import {
   hasIdleSendProjection,
@@ -131,6 +134,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
+import * as stopAdmissionModel from "./session-stop-admission";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import {
   classifyArchiveDiscardError,
@@ -218,6 +222,7 @@ import {
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
 import type { SessionDegradationDraft } from "../../agents/session-degradation";
 import * as turnControls from "../../agents/session-turn-controls";
+import { controllerDisplayFields } from "./session-controller-display";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -425,6 +430,8 @@ export function useSessionController<Words extends ControllerWords>(
   const {
     beginRefresh,
     finishControlRefresh,
+    captureControlEvidence,
+    stopAdmission,
     captureScope,
     sendFenced,
     sendAdmissionProjection,
@@ -449,6 +456,7 @@ export function useSessionController<Words extends ControllerWords>(
   } = useDeferredSessionRefresh(generation, selection, accessRef, setControlReady, catalogSessions);
   const { setLive, liveValue, controlProjection, approvalRetry } = useSessionLiveProjection(
     observeLive,
+    stopAdmission.invalidate,
     client,
     sessionImages,
     publishLive,
@@ -1068,7 +1076,10 @@ export function useSessionController<Words extends ControllerWords>(
             outcomeDrafts.current.delete(entry.requestId);
             sendPreviews.settleReceipt(scope, entry, result, client);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
-            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
+            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
+              entry.kind === "stop" && entry.sessionId
+                ? stopAdmission.refuse(entry.sessionId, entry.requestId)
+                : draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1181,6 +1192,7 @@ export function useSessionController<Words extends ControllerWords>(
       setControlReady,
       recordInteractionOutcome,
       settleResources,
+      stopAdmission.refuse,
     ],
   );
   const refresh = useCallback<SessionRefresh>(
@@ -1333,6 +1345,12 @@ export function useSessionController<Words extends ControllerWords>(
               setLive(state, undefined, false, {
                 source: "read",
                 started,
+                stopVerified: stopAdmissionModel.stopReadVerified(
+                  currentRefresh(),
+                  contention,
+                  readContention.current.version,
+                  !!controlReconciliationPending.current,
+                ),
                 publish: !!(
                   flight.presentationOnly &&
                   streamReady.current &&
@@ -1356,6 +1374,17 @@ export function useSessionController<Words extends ControllerWords>(
             historyRead.type === "failed" &&
             !matchesPendingApproval(controlProjection.current, state, id, approvalTrigger)
           ) {
+            stopAdmissionModel.observeStopAfterHistoryFailure(
+              state,
+              observeLive,
+              started,
+              stopAdmissionModel.stopReadVerified(
+                currentRefresh(),
+                contention,
+                readContention.current.version,
+                !!controlReconciliationPending.current,
+              ),
+            );
             if (!approvalTrigger) {
               approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
                 approvalRetry.current = undefined;
@@ -1367,7 +1396,8 @@ export function useSessionController<Words extends ControllerWords>(
                 )
                   void refreshCurrent(false, true, false, signal, { approvalTrigger: trigger });
               });
-              approvalRetry.current?.(controlProjection.current);
+              if (approvalRetry.current) approvalRetry.current(controlProjection.current);
+              else stopAdmission.verifyPresentation();
             }
             return;
           }
@@ -2088,6 +2118,7 @@ export function useSessionController<Words extends ControllerWords>(
     setPendingSessions,
     setNotice,
   });
+  useAcceptedControlNotice(receipt, live, selected, notice, setNotice);
   const terminalBinding = useRef<
     { sessionId: string; mode?: string; generation?: string } | undefined
   >(undefined);
@@ -2588,6 +2619,10 @@ export function useSessionController<Words extends ControllerWords>(
   };
   const modelRevision = () =>
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
+  const stopWrite = stopAdmissionModel.guardedStopAdmission(
+    stopAdmission,
+    () => blocksOutcome(selected, "stop") || hasWriteRefusal("stop"),
+  );
   const control = createSessionControl({
     ...sendDraftContext,
     committedModel,
@@ -2604,7 +2639,8 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef,
     controlReadyRef,
     isPresentationRefresh: () => refreshFlight.current?.presentationOnly === true,
-    captureControlEvidence: sendAdmissionProjection.captureControlEvidence,
+    captureControlEvidence,
+    stopAdmission: stopWrite,
     controlReconciliationPending,
     generation,
     readinessEpoch,
@@ -2946,6 +2982,11 @@ export function useSessionController<Words extends ControllerWords>(
     sourceTitle,
     canSend,
     canStop,
+    stopVisible: stopAdmissionModel.stopVisible(
+      live,
+      streamReconnecting,
+      !!controlReconciliationPending.current,
+    ),
     liveText,
     leaveSession,
   };

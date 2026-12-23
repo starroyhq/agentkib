@@ -57,7 +57,7 @@ it("reports static inventory drift for a duplicate write or a removed anchor", (
     source.replace("current.reportDeliveries!.splice(index, 1);", "$&\n$&"),
   );
   expect(duplicate.drift.missing).toHaveLength(base.drift.missing.length + 1);
-  const removed = scan((source) => source.replace("commitLeadReportEffect(", ""));
+  const removed = scan((source) => source.replaceAll("commitLeadReportEffect", "renamedEffect"));
   expect(removed.drift.missingPermits.length).toBeGreaterThan(base.drift.missingPermits.length);
 });
 

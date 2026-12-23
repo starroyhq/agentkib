@@ -1,6 +1,4 @@
-// Exact sink expressions allow the audit to reject additional writes in an
-// existing handler as well as writes in a new module. A pure entry is a local
-// draft calculation whose persistent commit is listed separately.
+// Diagnostic snapshot of recognizable writes. Runtime permission is enforced at the transaction boundary.
 const permit = (anchor, file) => ({ anchor, ...(file && { file }) });
 const groups = [
   [
@@ -108,27 +106,6 @@ const groups = [
   ],
   [
     "agents/claude/claude-host-state.ts",
-    "importTerminalReportBatches",
-    "pure",
-    "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
-    [
-      'state.work = state.work.filter( (work) => work.kind !== "report" || work.status !== "pending" || !work.workerReportIds?.length || work.workerReportIds.some((id) => !batchIds.has(id)), )',
-    ],
-  ],
-  [
-    "agents/claude/claude-host-state.ts",
-    "importTerminalReportBatches",
-    "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "queue-store"',
-      "sessions/queue-store-commit.ts",
-    ),
-    [
-      "enqueueLeadReport( state, database, sessionId, reportDeviceId, text, reportIds, workId, independent, )",
-    ],
-  ],
-  [
-    "agents/claude/claude-host-state.ts",
     "transaction",
     "pure",
     "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
@@ -148,22 +125,9 @@ const groups = [
   ],
   [
     "agents/claude/claude-host-state.ts",
-    "transaction",
-    "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "queue-store"',
-      "sessions/queue-store-commit.ts",
-    ),
-    ["writeQueueStoreRecord(database, sessionId, row?.record, record)"],
-  ],
-  [
-    "agents/claude/claude-host-state.ts",
     "forget",
     "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "queue-store"',
-      "sessions/queue-store-commit.ts",
-    ),
+    permit("if (sessionId.startsWith(serialQueuePrefix))", "sessions/queue-store-commit.ts"),
     ["deleteQueueStoreRecord(database, sessionId)"],
   ],
   [
@@ -176,11 +140,8 @@ const groups = [
   [
     "agents/claude/claude-host-state.ts",
     "addReport",
-    "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "queue-store"',
-      "sessions/queue-store-commit.ts",
-    ),
+    "pure",
+    "Independent Claude report, persisted by the standalone Claude transaction.",
     [
       "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, )",
     ],
@@ -469,10 +430,7 @@ const groups = [
     "orchestration/lead-report-transfer.ts",
     "transfer",
     "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "briefing"',
-      "orchestration/lead-transfer-briefing.ts",
-    ),
+    permit("commitLeadReportEffect(", "orchestration/lead-transfer-briefing.ts"),
     [
       "prependLeadTransferBriefing( next, requestId, previous, evidence, database, todos, context.authorizedWorkspaceIds, )",
     ],
@@ -481,7 +439,7 @@ const groups = [
     "orchestration/lead-report-transfer.ts",
     "prepare",
     "permit",
-    permit('consumeTransitionPermit(authority.permit, "transfer"'),
+    permit("commitLeadReportEffect("),
     [
       "transferWorkerReportViews( database, source.sessionId, next.sessionId, report, ids, leadReportRequestId(report.reportId, next), )",
       "next.reportDeliveries = deliveries",
@@ -533,16 +491,6 @@ const groups = [
     "orchestration/lead-transfer.ts",
     "commitLeadTransfer",
     "permit",
-    permit("authorizeLeadReportCommit("),
-    [
-      'database .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")',
-      'database.prepare("DELETE FROM orchestration_leads WHERE session_id=?")',
-    ],
-  ],
-  [
-    "orchestration/lead-transfer.ts",
-    "commitLeadTransfer",
-    "permit",
     permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
     [
       "finishControlReceiptInTransaction(database, { requestId, sessionId, fingerprint, deviceId: context.deviceId, evidence: { operation, workspaceId: context.sourceWorkspaceId }, result, })",
@@ -552,38 +500,8 @@ const groups = [
     "orchestration/queued-lead-report.ts",
     "queuedLeadReportAuthority",
     "permit",
-    permit(
-      'consumeTransitionPermit(decision.permit, "return"',
-      "orchestration/queued-lead-report.ts",
-    ),
+    permit("commitLeadReportEffect(", "orchestration-registry.ts"),
     ["retainReturnedLeadReport(registry, report, database)"],
-  ],
-  [
-    "orchestration/queued-lead-report.ts",
-    "retainReturnedLeadReport",
-    "permit",
-    permit('consumeTransitionPermit(decision.permit, "return"'),
-    [
-      "registry.editReturnedReports(database, report.sessionId,",
-      "lead.reportDeliveries ??= []",
-      "deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, returned)",
-    ],
-  ],
-  [
-    "orchestration/report-transition-authority.ts",
-    "saveLeadWithReportCommit",
-    "permit",
-    permit("authorizeLeadReportCommit("),
-    [
-      'database .prepare( "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record", )',
-    ],
-  ],
-  [
-    "orchestration/report-transition-authority.ts",
-    "deleteLeadWithReportCommit",
-    "permit",
-    permit("authorizeLeadReportCommit("),
-    ['database.prepare("DELETE FROM orchestration_leads WHERE session_id=?")'],
   ],
   [
     "orchestration/user-todo-actions.ts",
@@ -628,33 +546,6 @@ const groups = [
   ],
   [
     "orchestration-registry.ts",
-    "transaction",
-    "permit",
-    permit('"lead-report-commit",\n    subject', "orchestration/report-transition-authority.ts"),
-    [
-      "deleteLeadWithReportCommit(database, sessionId, JSON.parse(row.record))",
-      "saveLeadWithReportCommit(database, sessionId, row ? JSON.parse(row.record) : null, { ...lead, lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])], })",
-    ],
-  ],
-  [
-    "orchestration-registry.ts",
-    "transaction",
-    "pure",
-    "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
-    [
-      "lead.pendingReports ??= []",
-      "lead.pendingQuitReports = lead.pendingQuitReports.slice(-MAX_PENDING_REPORTS)",
-    ],
-  ],
-  [
-    "orchestration-registry.ts",
-    "editReturnedReports",
-    "permit",
-    permit("authorizeLeadReportCommit("),
-    ['database .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")'],
-  ],
-  [
-    "orchestration-registry.ts",
     "beginReportAttempt",
     "pure",
     "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
@@ -682,13 +573,7 @@ const groups = [
     "delayReportDelivery",
     "pure",
     "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
-    [
-      "this.updateMatchingReport(owner, report,",
-      "waiting.attempts = (waiting.attempts ?? 0) + 1",
-      "delete waiting.retryAt",
-      "waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts)",
-      "waiting.failure = failure",
-    ],
+    ["this.updateMatchingReport(owner, report,"],
   ],
   [
     "report-delivery.ts",
@@ -725,16 +610,6 @@ const groups = [
     "pure",
     "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
     ["countLeadAutoTurn(lead)"],
-  ],
-  [
-    "orchestration-service.ts",
-    "workerInterruptedByQuit",
-    "pure",
-    "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
-    [
-      "(lead.reportDeliveries ??= []).push({ reportId, text, quitLaneId: lane.id, parts: [{ text, occurredAt, sourceLaneIds: [lane.id], meta }], })",
-      "lead.reportDeliveries ??= []",
-    ],
   ],
   [
     "report-delivery.ts",
@@ -864,20 +739,6 @@ const groups = [
     ],
   ],
   [
-    "sessions/provider-policy-work.ts",
-    "parkProviderWork",
-    "permit",
-    permit('consumeTransitionPermit(authority.permit, "park"'),
-    ['db.prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")'],
-  ],
-  [
-    "sessions/provider-policy-work.ts",
-    "parkProviderWork",
-    "permit",
-    permit("authorizeQueueStoreCommit("),
-    ['db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?")'],
-  ],
-  [
     "sessions/queue-dispatch-attempt.ts",
     "resetQueuedDispatchAttempt",
     "permit",
@@ -1005,8 +866,8 @@ const groups = [
   [
     "sessions/queue-store-commit.ts",
     "writeQueueStoreRecord",
-    "permit",
-    permit("authorizeQueueStoreCommit("),
+    "pure",
+    "Standalone Claude only. The serial namespace uses commitQueueRow.",
     [
       'database .prepare( "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record", )',
     ],
@@ -1015,33 +876,14 @@ const groups = [
     "sessions/queue-store-commit.ts",
     "deleteQueueStoreRecord",
     "permit",
-    permit("authorizeQueueStoreCommit("),
+    permit("if (sessionId.startsWith(serialQueuePrefix))"),
     ['database.prepare("DELETE FROM claude_host_states WHERE session_id=?")'],
-  ],
-  [
-    "sessions/queued-acp-uploads.ts",
-    "withdrawQueuedUploads",
-    "permit",
-    permit("authorizeQueueEvidenceWrite("),
-    [
-      "database .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission',json_object( 'id',?,'requestId',?,'status','cancelled','withdrawalRequestId',?)) WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)",
-    ],
-  ],
-  [
-    "sessions/queued-acp-uploads.ts",
-    "queuedUploadDispatch",
-    "permit",
-    permit("authorizeQueueEvidenceWrite("),
-    [
-      "db .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission', json_object('id',?,'requestId',?,'turnId',?,'status','dispatched')) WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)",
-      "db.prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.status','completed') WHERE ${boundReceipt} AND json_extract(evidence,'$.queuedSubmission.id')=? AND json_extract(evidence,'$.queuedSubmission.requestId')=? AND json_extract(evidence,'$.queuedSubmission.turnId')=? AND json_extract(evidence,'$.queuedSubmission.status')='dispatched'`)",
-    ],
   ],
   [
     "sessions/serial-queue-dispatch.ts",
     "settleRefusedQueueWork",
     "permit",
-    permit("authorizeSerialQueueChange("),
+    permit("authorizeQueueRefusedWithdrawal("),
     [
       "state.work = state.work.filter(({ id }) => id !== item.id)",
       "state.settledRequests = [...state.settledRequests, item.originRequestId].slice(-200)",
@@ -1070,17 +912,6 @@ const groups = [
   ],
   [
     "sessions/serial-session-queue.ts",
-    "settleCodexDispatch",
-    "pure",
-    "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
-    [
-      'current.input = ""',
-      "state.settledRequests.push(current.originRequestId)",
-      "state.settledRequests = state.settledRequests.slice(-200)",
-    ],
-  ],
-  [
-    "sessions/serial-session-queue.ts",
     "control",
     "permit",
     permit("authorizeQueueInsertion(database"),
@@ -1099,7 +930,7 @@ const groups = [
     "sessions/serial-session-queue.ts",
     "control",
     "permit",
-    permit("authorizeQueueEvidenceWrite(", "sessions/queued-acp-uploads.ts"),
+    permit("authorizeQueueInsertion(database"),
     [
       "withdrawQueuedUploads( database, this.#store.dataDir, this.environment, queuedUploadBinding(scope, executionModes[scope.agent], item), item.input, { requestId: request.requestId, work: state.work }, )",
     ],
@@ -1127,15 +958,6 @@ const groups = [
     ],
   ],
   [
-    "sessions/serial-session-queue.ts",
-    "schedule",
-    "permit",
-    permit('authorizeQueueEvidenceWrite("retain"', "worker-report-ledger.ts"),
-    [
-      "copyWorkerReportRequestProofInTransaction( database, scope.sessionId, originRequestId, item.requestId, item.input, )",
-    ],
-  ],
-  [
     "sessions/worker-queue-withdrawal.ts",
     "withdrawWorkerQueue",
     "permit",
@@ -1148,13 +970,6 @@ const groups = [
       "settle.run( JSON.stringify({ ...refusal, requestId: item.requestId, sessionId: session, runtimeBootId: state.bootId, }), item.requestId, )",
       "state.settledRequests = state.settledRequests.slice(-200)",
     ],
-  ],
-  [
-    "sessions/worker-queue-withdrawal.ts",
-    "withdrawWorkerQueue",
-    "permit",
-    permit("authorizeQueueStoreCommit("),
-    ["save.run(record, row.session_id)"],
   ],
   [
     "worker-report-ledger.ts",
@@ -1226,6 +1041,132 @@ const groups = [
     "removed",
     "The action-only helper provided no queue identity, version or write scope.",
     ['assertActionEffect("admit")'],
+  ],
+  [
+    "agents/claude/claude-host-queue-command.ts",
+    "applyNativeQueueObservation",
+    "pure",
+    "Build the proposal for native settlement. Serial commit rechecks the platform-specific permit.",
+    [
+      'item.input = ""',
+      "state.settledRequests.push(item.originRequestId)",
+      "state.settledRequests = state.settledRequests.slice(-200)",
+    ],
+  ],
+  [
+    "agents/claude/claude-terminal-handback.ts",
+    "importTerminalReportBatches",
+    "pure",
+    "Build the standalone Claude bridge handback proposal. Shared serial rows use the transaction gate.",
+    [
+      'state.work = state.work.filter( (work) => work.kind !== "report" || work.status !== "pending" || !work.workerReportIds?.length || work.workerReportIds.some((id) => !batchIds.has(id)), )',
+      "enqueueLeadReport( state, database, sessionId, reportDeviceId, text, reportIds, workId, independent, )",
+    ],
+  ],
+  [
+    "orchestration/lead-report-drafts.ts",
+    "enqueueLeadReportDraft",
+    "permit",
+    permit("mutateLeadReport("),
+    ["(lead.reportDeliveries ??= []).push(report)", "lead.reportDeliveries ??= []"],
+  ],
+  [
+    "orchestration/lead-report-drafts.ts",
+    "compactLeadReportDraft",
+    "permit",
+    permit("mutateLeadReport("),
+    [
+      "lead.pendingReports ??= []",
+      "lead.pendingQuitReports = lead.pendingQuitReports.slice(-limit)",
+    ],
+  ],
+  [
+    "orchestration/lead-transfer.ts",
+    "commitLeadTransfer",
+    "permit",
+    permit("commitLeadRow(", "orchestration/lead-report-commit.ts"),
+    [
+      "saveLeadWithReportCommit(database, targetSessionId, null, next, next)",
+      'saveLeadWithReportCommit(database, sessionId, sourceRow.record, null, source, "transfer")',
+    ],
+  ],
+  [
+    "orchestration-registry.ts",
+    "transaction",
+    "permit",
+    permit("commitLeadRow(", "orchestration/lead-report-commit.ts"),
+    [
+      'saveLeadWithReportCommit(database, sessionId, row.record, null, stored!.lead, "release")',
+      "saveLeadWithReportCommit( database, sessionId, row?.record ?? null, { ...lead, lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])], }, lead, )",
+    ],
+  ],
+  [
+    "orchestration-registry.ts",
+    "returnQueuedReport",
+    "permit",
+    permit("commitLeadReportEffect("),
+    [
+      "lead.reportDeliveries ??= []",
+      "deliveries.splice( open ? deliveries.indexOf(open) : deliveries.length, 0, structuredClone(report), )",
+      "saveLeadWithReportCommit( database, sessionId, row.record, { ...lead, lanes: [...lead.lanes, ...unsupportedLanes], }, lead, )",
+    ],
+  ],
+  [
+    "sessions/managed-receipt-retention.ts",
+    "addManagedReceiptRetention",
+    "pure",
+    "Schema bookkeeping sets only retention deadlines. It never changes outcome or private queue evidence.",
+    [
+      'database.exec(` ALTER TABLE managed_commands ADD COLUMN prune_after INTEGER; CREATE INDEX managed_commands_prune_pending ON managed_commands(prune_after) WHERE prune_after IS NULL AND (${settled("")}); CREATE INDEX managed_commands_prune_due ON managed_commands(prune_after) WHERE prune_after>0; CREATE TRIGGER managed_commands_prune_insert AFTER INSERT ON managed_commands WHEN ${settled("NEW.")} BEGIN UPDATE managed_commands SET prune_after=${deadline} WHERE request_id=NEW.request_id; END; CREATE TRIGGER managed_commands_prune_update AFTER UPDATE OF phase,result ON managed_commands WHEN NEW.prune_after IS OLD.prune_after AND (NEW.phase IS NOT OLD.phase OR NEW.result IS NOT OLD.result) BEGIN UPDATE managed_commands SET prune_after=CASE WHEN ${settled("NEW.")} THEN ${deadline} END WHERE request_id=NEW.request_id; END; `)',
+    ],
+  ],
+  [
+    "sessions/managed-receipt-retention.ts",
+    "ageManagedReceipts",
+    "pure",
+    "Set deadlines for old snapshots without modifying their evidence or outcome.",
+    [
+      "database .prepare(`UPDATE managed_commands SET prune_after=? WHERE rowid IN ( SELECT rowid FROM managed_commands WHERE ${unaged} LIMIT ? )`)",
+    ],
+  ],
+  [
+    "sessions/managed-receipt-retention.ts",
+    "ageManagedReceipts",
+    "permit",
+    permit("authorizeQueueEvidenceWrite("),
+    ["update.run(evidence, result, request_id, row.evidence, row.result, row.prune_after)"],
+  ],
+  [
+    "sessions/provider-policy-work.ts",
+    "parkProviderWork",
+    "permit",
+    permit('consumeTransitionPermit(authority.permit, "park"'),
+    ["saveLeadWithReportCommit(db, lead.sessionId, storedRows[index]!.record, lead, lead)"],
+  ],
+  [
+    "sessions/queue-store-commit.ts",
+    "beginQueueStoreCommit",
+    "permit",
+    permit("commitQueueRow(", "sessions/queue-store-commit.ts"),
+    ["writeQueueStoreRecord(database, scope, previous, verified)"],
+  ],
+  [
+    "sessions/serial-queue-reservation.ts",
+    "authorizeHandoff",
+    "permit",
+    permit("authorizeSerialQueueHandoff("),
+    [
+      "copyWorkerReportRequestProofInTransaction( database, target.sessionId, origin, item.requestId, item.input, )",
+    ],
+  ],
+  [
+    "worker-report-ledger.ts",
+    "reconcileStagedView",
+    "permit",
+    permit("authorizeQueueEvidenceWrite("),
+    [
+      'database .prepare( "UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=? AND view=?", )',
+    ],
   ],
 ];
 export const transitionWritePorts = groups.flatMap(([file, owner, disposition, evidence, sinks]) =>

@@ -157,7 +157,8 @@ export const consumerMutations = {
     source: "packages/backend/src/sessions/serial-session-queue.ts",
     log: "local-queue-prepare-ticket-binding.json",
     file: "serial-session-queue.test.ts",
-    title: "binds a queue.prepare ticket to its exact item, request, device, revision, and boot",
+    title:
+      "rejects the wrong request at queue.prepare, then prepares and sends for the rightful request",
     message: "AssertionError: expected true to be false",
   },
   "queue.replay": {

@@ -1060,12 +1060,12 @@ describe("direct send draft", () => {
       const current = await access(...args);
       return { ...current, device: { ...current.device!, attachments: true, accessMode: "full" } };
     });
-    vi.spyOn(client, "sessionCapabilities").mockResolvedValue({
-      sessionId: "first",
+    vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+      sessionId,
       executionMode: "codex-managed",
       status: "idle",
       features: { send: { available: true }, attachments: { available: true } },
-    });
+    }));
     const request = client.request.bind(client);
     const posted = deferred<void>();
     const reply = deferred<unknown>();
@@ -1083,16 +1083,17 @@ describe("direct send draft", () => {
       found: false,
       requestId,
     }));
-    await act(async () => {
-      render(
-        <EmbeddedConversation
-          client={client}
-          sessionId="first"
-          locale="en-US"
-          onSessionChange={vi.fn()}
-        />,
-      );
-    });
+    const onSessionChange = vi.fn();
+    const conversation = (sessionId: string) => (
+      <EmbeddedConversation
+        client={client}
+        sessionId={sessionId}
+        locale="en-US"
+        onSessionChange={onSessionChange}
+      />
+    );
+    const view = render(conversation("first"));
+    await screen.findByText("first history");
     const input = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
     const ids = ["first.png", "second.png"];
     const chip = (name: string) => screen.queryByLabelText(name, { selector: "li" });
@@ -1127,6 +1128,10 @@ describe("direct send draft", () => {
       sendButton,
       requestId,
       writes,
+      async choose(sessionId: string) {
+        await act(async () => view.rerender(conversation(sessionId)));
+        expect(screen.getByText(sessionId + " history")).toBeVisible();
+      },
       async confirmNotDispatched(reason?: "attachment-unavailable") {
         receipts.mockResolvedValue({
           found: true,
@@ -1237,6 +1242,24 @@ describe("direct send draft", () => {
     expect(readPending(f.scope)).toEqual([]);
     expect(f.input).toHaveValue("");
     for (const name of f.ids) expect(f.chip(name)).toBeNull();
+    expect(f.writes).toHaveLength(1);
+  });
+
+  it("recovers a refused image draft after leaving before the transport fails", async () => {
+    const f = await openImageDraft();
+    await f.choose("second");
+    const next = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
+    fireEvent.change(next, { target: { value: "Other conversation draft" } });
+    await act(async () => f.reply.reject(new TypeError("connection closed")));
+    await f.confirmNotDispatched();
+    expect(next).toHaveValue("Other conversation draft");
+    for (const name of f.ids) expect(f.chip(name)).toBeNull();
+    await f.choose("first");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+    expect(screen.getByRole("textbox", { name: dictionaries["en-US"].message })).toHaveValue(
+      f.text,
+    );
+    for (const name of f.ids) expect(f.chip(name)).toBeVisible();
     expect(f.writes).toHaveLength(1);
   });
 

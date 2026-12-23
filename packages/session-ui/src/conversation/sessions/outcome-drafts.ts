@@ -175,6 +175,15 @@ export function useOutcomeDrafts(
     [],
   );
 
+  const accept = useCallback(
+    (entry: PendingControl, draft: OutcomeDraftRecord | undefined) => {
+      settleResources(draft?.resourceSelections);
+      if (entry.kind === "send" && entry.sessionId)
+        recordDetached(entry.sessionId, entry.requestId, draft?.attachmentIds);
+    },
+    [settleResources, recordDetached],
+  );
+
   const reset = useCallback(() => {
     latestInput.current.clear();
     setDetached(new Map());
@@ -185,6 +194,7 @@ export function useOutcomeDrafts(
     drafts,
     latestInput,
     detach,
+    accept,
     keep,
     keepAction,
     prune,

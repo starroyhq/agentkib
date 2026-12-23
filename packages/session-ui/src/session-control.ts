@@ -873,8 +873,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const restoreRefusedAttachments =
       draftSnapshot && submittedAttachments?.length && !continuationInput
         ? (reason?: NotDispatchedReason) => {
-            // A send that failed after navigation may still have its editor draft.
-            if (!detachedForOutcome) return false;
+            if (!detachedForOutcome && generation.current === g) return false;
             keepRefusedSend(
               id,
               { ...preview, text: submittedMessage, requestId },

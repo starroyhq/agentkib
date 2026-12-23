@@ -621,6 +621,7 @@ export function useSessionController<Words extends ControllerWords>(
     drafts: outcomeDrafts,
     latestInput,
     detach: detachOutcomeDraft,
+    accept: acceptOutcomeDraft,
     keep: keepOutcomeDraft,
     keepAction: keepActionOutcomeDraft,
     prune: pruneOutcomeDrafts,
@@ -1063,7 +1064,7 @@ export function useSessionController<Words extends ControllerWords>(
               : undefined;
             outcomeDrafts.current.delete(entry.requestId);
             sendPreviews.settleReceipt(scope, entry, result, client);
-            if (result.status === "accepted") settleResources(draft?.resourceSelections);
+            if (result.status === "accepted") acceptOutcomeDraft(entry, draft);
             const { reason, refusalHandled } = settleRefusedControl(
               entry,
               result,
@@ -1179,7 +1180,7 @@ export function useSessionController<Words extends ControllerWords>(
       awaitsReceiptResponse,
       setControlReady,
       recordInteractionOutcome,
-      settleResources,
+      acceptOutcomeDraft,
       stopAdmission.refuse,
     ],
   );
@@ -2281,7 +2282,7 @@ export function useSessionController<Words extends ControllerWords>(
       action,
       fields,
       draft,
-      modelRevision,
+      () => settingsRevisionForSend(committedModel.current, liveValue.current, generation.current),
       live,
       checked,
       session,
@@ -2576,8 +2577,6 @@ export function useSessionController<Words extends ControllerWords>(
       releaseAction();
     }
   }
-  const modelRevision = () =>
-    settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const stopWrite = stopAdmissionModel.guardedStopAdmission(
     stopAdmission,
     () =>

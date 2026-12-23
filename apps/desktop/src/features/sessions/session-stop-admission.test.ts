@@ -198,8 +198,9 @@ it("can stop a compacting turn while send is denied, and treats unknown revision
 });
 
 it("hides the stop control when the host has not granted stop capability", () => {
-  expect(stopVisible({ ...active, stopEnabled: false }, false)).toBe(false);
-  expect(stopVisible({ ...active, stopEnabled: false }, true)).toBe(false);
-  expect(stopVisible(active, true)).toBe(false);
-  expect(stopVisible(active, false)).toBe(true);
+  expect(stopVisible({ ...active, stopEnabled: false }, false, false, true)).toBe(false);
+  expect(stopVisible({ ...active, stopEnabled: false }, true, false, true)).toBe(false);
+  expect(stopVisible(active, false, true, false)).toBe(false);
+  expect(stopVisible(active, false, true, true)).toBe(true);
+  expect(stopVisible(active, false, false, true)).toBe(true);
 });

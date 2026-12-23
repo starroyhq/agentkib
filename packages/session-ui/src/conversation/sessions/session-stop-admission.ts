@@ -82,8 +82,18 @@ export function stopReadVerified(
   return current && contention === version && !blocked;
 }
 
-export function stopVisible(live: Live | undefined, streamReconnecting: boolean): boolean {
-  return !!live?.turnId && !streamReconnecting && live.stopEnabled === true;
+export function stopVisible(
+  live: Live | undefined,
+  streamReconnecting: boolean,
+  reconciling: boolean,
+  capabilityAvailable: boolean,
+): boolean {
+  return (
+    capabilityAvailable &&
+    !!live?.turnId &&
+    !streamReconnecting &&
+    (live.stopEnabled === true || reconciling)
+  );
 }
 
 export function stopTarget(

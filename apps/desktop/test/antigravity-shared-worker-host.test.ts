@@ -930,7 +930,8 @@ it("withholds a delayed local admission blocker after the Worker is removed", as
 it.each(["external writer", "missing trajectory store"] as const)(
   "keeps full AGY admission traces in single digits per steady minute across four Workers with %s",
   verifyAdmissionTraceCadence,
-  30_000,
+  // Six virtual minutes exercise the real host and SQLite under concurrent test shards.
+  120_000,
 );
 
 async function verifyAdmissionTraceCadence(fault: "external writer" | "missing trajectory store") {

@@ -1,3 +1,4 @@
+import type { DesktopReadDelivery } from "./read-delivery";
 import type { SendScopeAdmission } from "./send-scope-admission";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -269,6 +270,7 @@ export interface WebAccessOptions {
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scopeShadow?: SessionScopeShadow;
   sessionRequest?: (input: HostSessionRequest) => Promise<unknown>;
+  readDelivery?: DesktopReadDelivery;
   historyRequest?: (method: string, params: unknown) => Promise<unknown>;
   /** In-process request fakes can supply only the session targets they implement. */
   runtimeRequest?: SessionDispatch;

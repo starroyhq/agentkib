@@ -369,7 +369,12 @@ describe.each(["desktop", "paired"] as const)("%s queue read delivery", (transpo
         if (change !== "same authority") {
           expect(result).toEqual({
             status: 409,
-            body: { error: REMOTE_ERROR_CODES.accessChanged },
+            body: {
+              error:
+                change === "restarted runtime" && capabilities
+                  ? REMOTE_ERROR_CODES.staleBoot
+                  : REMOTE_ERROR_CODES.accessChanged,
+            },
           });
         } else if (capabilities) {
           expect(result).toMatchObject({
@@ -2112,32 +2117,40 @@ it.each([
   },
 );
 
-it("keeps paused evidence through the actual Codex queue client route", async () => {
-  await pair({ advancedControl: true });
-  runtime.mockImplementation(async (input) => {
-    if ((input as { operation?: string }).operation === "queue-list")
-      return {
-        paused: true,
-        requiresResume: true,
-        data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
-      };
-    return runtimeHandler(input);
-  });
-  const client = new WebClient();
-  vi.spyOn(client, "request").mockImplementation(async (path) => {
-    const result = await http(`/${path}`);
-    expect(result.status).toBe(200);
-    return result.data;
-  });
-  const expected: SessionQueue = {
-    sessionId: "session",
-    paused: true,
-    requiresResume: true,
-    data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
-  };
-  expect(await client.sessionQueue("session", "codex")).toEqual(expected);
-  expect(await service.localRequest("/codex/queue?sessionId=session")).toMatchObject({
-    status: 200,
-    body: expected,
-  });
-});
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+  [false, false],
+])(
+  "keeps paused=%s and requiresResume=%s independent on the legacy route",
+  async (paused, requiresResume) => {
+    await pair({ advancedControl: true });
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation?: string }).operation === "queue-list")
+        return {
+          paused,
+          requiresResume,
+          data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
+        };
+      return runtimeHandler(input);
+    });
+    const client = new WebClient();
+    vi.spyOn(client, "request").mockImplementation(async (path) => {
+      const result = await http(`/${path}`);
+      expect(result.status).toBe(200);
+      return result.data;
+    });
+    const expected: SessionQueue = {
+      sessionId: "session",
+      ...(paused && { paused: true }),
+      ...(requiresResume && { requiresResume: true }),
+      data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
+    };
+    expect(await client.sessionQueue("session", "codex")).toEqual(expected);
+    expect(await service.localRequest("/codex/queue?sessionId=session")).toEqual({
+      status: 200,
+      body: expected,
+    });
+  },
+);

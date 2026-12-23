@@ -132,7 +132,10 @@ function startAttachedBackend() {
       !quitWorkDecisionSchema.safeParse("quitWork" in params ? params.quitWork : undefined).success
     );
   }
-  function dispatch(request: unknown, send: (response: unknown) => Promise<void>): void {
+  function dispatch(
+    request: unknown,
+    send: (response: unknown, frame?: Buffer) => Promise<void>,
+  ): void {
     if (isLocalRuntimePower(request)) {
       void send(localRuntimePowerReply(request, diagnostics?.activity)).catch(() => undefined);
       return;
@@ -201,12 +204,12 @@ function startAttachedBackend() {
               method,
               params,
               () => deliveryReady && !closing,
-              () =>
+              (sessionParams) =>
                 backend.handleAsync({
                   jsonrpc: "2.0",
                   id,
                   method: RUNTIME_METHODS.sessionRequest,
-                  params,
+                  params: sessionParams,
                 }),
             )),
           };
@@ -235,8 +238,21 @@ function startAttachedBackend() {
             () => deliveryReady && !closing,
             () => backend.handleAsync(request),
             (value) => {
-              reply = { jsonrpc: "2.0", id: "id" in request ? request.id : null, ...value };
-              return send(reply);
+              const response = {
+                jsonrpc: "2.0",
+                id: "id" in request ? request.id : null,
+                ...value,
+              };
+              const json = JSON.stringify(response);
+              const frame = Buffer.from(`${json}\n`);
+              const snapshot: unknown = JSON.parse(json);
+              return {
+                bytes: frame,
+                handoff: () => {
+                  reply = snapshot;
+                  return send(snapshot, frame);
+                },
+              };
             },
           );
           return;
@@ -306,9 +322,9 @@ function startAttachedBackend() {
     );
   } else {
     const input = createInterface({ input: process.stdin });
-    const send = (response: unknown) =>
+    const send = (response: unknown, frame?: Buffer) =>
       new Promise<void>((resolve) =>
-        process.stdout.write(`${JSON.stringify(response)}\n`, () => resolve()),
+        process.stdout.write(frame ?? `${JSON.stringify(response)}\n`, () => resolve()),
       );
     input.on("line", (line) => {
       let request: unknown;

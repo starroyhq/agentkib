@@ -1,0 +1,569 @@
+const backend = "packages/backend/src/";
+const desktop = "apps/desktop/electron/";
+const codex = backend + "agents/codex/";
+const web = desktop + "main/web/";
+const coordination = backend + "sessions/read-delivery-coordination.ts";
+const service = backend + "sessions/read-delivery-service.ts";
+const scope = web + "session-projection.ts";
+const delivery = web + "read-delivery.ts";
+const source = backend + "sessions/read-delivery-source.ts";
+const target = codex + "codex-queue-read-binding.ts";
+const native = codex + "codex-native-queue-control.ts";
+const capabilities = codex + "codex-cold-capabilities.ts";
+
+const routeCase = (title) => ["test/codex-queue-read-route.test.ts", title];
+const endToEnd = (title) => ["test/queue-read-egress-regressions.test.ts", title];
+const fact = (title) => [
+  "test/codex-read-delivery-facts.test.ts",
+  `protected Codex delivery facts via paired HTTP > ${title}`,
+];
+const ledger = (title) => ["test/read-delivery-coordination.test.ts", title];
+const plan = (title) => ["electron/main/web/read-delivery-plan.test.ts", title];
+const projection = (title) => ["electron/main/web/read-delivery-projection.test.ts", title];
+const refusal = (title) => ["electron/main/web/read-request-errors.test.ts", title];
+const owner = (title) => [
+  "electron/main/web/host-admission.test.ts",
+  `host session-control admission by provider and device > ${title}`,
+];
+const runnerCase = (title) => [
+  "test/codex-queue-capability-projection.test.ts",
+  `Codex queue capability source agreement > ${title}`,
+];
+const nativeCase = (scenario) => [
+  "test/codex-auto-continue.test.ts",
+  `Codex automatic CLI continuation > observes the original native source when reading a hosted queue: ${scenario}`,
+];
+const limitCase = (title) => [
+  "test/codex-auto-continue.test.ts",
+  `a managed Codex turn that meets the usage limit > ${title}`,
+];
+const sizeCase = (scenario) => [
+  "test/codex-mixed-queue-size.test.ts",
+  `Codex hosted queue size over paired HTTP > preserves native oversize with ${scenario} hosted queue`,
+];
+const ipc = (title) => ["electron/main/ipc/conversation.test.ts", title];
+const runtime = (title) => ["test/local-runtime-service.test.ts", title];
+const transport = (kind, title) => [
+  "test/read-delivery-transport.test.ts",
+  `public Codex evidence via ${kind} > ${title}`,
+];
+const relay = (title) => [
+  "electron/main/web/relay/manager.test.ts",
+  `authenticated direct TLS routes > ${title}`,
+];
+
+function edge(id, dimension, consumer, binding, onLoss, allow, withhold, exception) {
+  return {
+    id,
+    dimension,
+    consumer: { path: consumer[0], site: consumer[1] },
+    binding,
+    onLoss,
+    ...(exception && { exception }),
+    anchors: [allow, withhold].map(([file, name], index) => ({
+      file,
+      name,
+      effect: index === 0 ? "allow" : "withhold",
+    })),
+  };
+}
+
+const noOldBody = "Discard the successful observation and cancel any unspent tickets.";
+const downgrade = endToEnd(
+  "authorization during queue reads via http > downgrade at prepare while reading capabilities",
+);
+const revoked = endToEnd(
+  "authorization during queue reads via http > revoke and archive at prepare while reading capabilities",
+);
+const healthyOwner = owner(
+  "consumes both LAN owner-wait observations together on codex when both current",
+);
+const staleOwner = owner(
+  "consumes both LAN owner-wait observations together on codex when stale owner wait",
+);
+const privateHome = (changed) =>
+  routeCase(
+    `private Codex queue proof before preparation > carries the original HOME after native reply, changed=${changed}`,
+  );
+const indexCase = (change) =>
+  routeCase(
+    `indexed owner-wait at final paired HTTP handoff > delivers queue-list only while the original index survived ${change}`,
+  );
+const finalPage = (role, outcome, url = "managed") =>
+  routeCase(
+    `paired HTTP final queue handoff > keeps the original ${role} proof on /${url}/queue: after ticket prepare, native reply, source=${outcome}`,
+  );
+const order = (mode, scenario) =>
+  endToEnd(
+    `paired queue delivery via ${mode} > preserves original recipient on codex with ${scenario}`,
+  );
+const ledgerStable = fact("uses the actual queue ledger at same ledger");
+const ledgerReplaced = (phase) => fact(`uses the actual queue ledger at ${phase}`);
+const stableGzip = ledger(
+  "writes final gzip headers and bytes only while the compressed read is current",
+);
+const staleGzip = ledger(
+  "writes final gzip headers and bytes only while the compressed read is invalidated",
+);
+const outputLimit = endToEnd(
+  "keeps the existing oversized WebSocket response without preparing its ticket",
+);
+
+// A row describes an actual consumer and the minimum scope/version it needs. Identical witnesses
+// may serve more than one row. Named tests are evidence for the listed transition, not for every
+// possible change to the facts grouped under that row.
+export const consumerEdges = [
+  edge(
+    "authorization.device",
+    "A",
+    [delivery, "bindReadRefusal("],
+    "Original paired device, permission, service boot and grant revision for success and refusal.",
+    "Revocation returns only access_ended. A changed grant cannot authorize the old result.",
+    downgrade,
+    revoked,
+  ),
+  edge(
+    "authorization.scope",
+    "A",
+    [scope, "readScopedCapabilities("],
+    "Selected scope route, session, provider and workspace. Scope proof and original grant remain current through prepare.",
+    "Reject a missing or superseded scope. Revoke takes precedence over directory and registry errors.",
+    endToEnd(
+      "original grant on the second directory read via http > codex/capabilities after prepare, row, revoked=false",
+    ),
+    endToEnd(
+      "original grant on the second directory read via http > codex/capabilities after prepare, row, revoked=true",
+    ),
+  ),
+  edge(
+    "authorization.retry",
+    "A",
+    [scope, "allowReadOnlyRefresh"],
+    "A still-admitted reader and the original scope, with only the specified full-to-read-only change.",
+    "Discard the old group before one new read. Never refresh a revoked, replaced or detached recipient.",
+    downgrade,
+    revoked,
+    "Only an otherwise unchanged reader and scope may retry with narrower controls.",
+  ),
+  edge(
+    "authorization.lan",
+    "A",
+    [web + "session-history.ts", "function ownerWaitQueue("],
+    "LAN legacy route, granted sender, registered workspace and owner device for that wait.",
+    "Withhold another device's item, and treat a lost registration or permission as an error rather than an empty list.",
+    owner("limits LAN queue reads and cancels to the requesting device's waiting item"),
+    owner(
+      "checks the original LAN grant after codex owner-wait indexed target lost (revoked=true)",
+    ),
+    "The LAN legacy list can expose only the caller's own wait. The managed list is unavailable there.",
+  ),
+  edge(
+    "request.identity",
+    "I",
+    [delivery, "assertReadResultSession("],
+    "Private request ID and role, requested session and operation, and the matching session asserted by the result.",
+    noOldBody,
+    order("http", "out of order"),
+    order("http", "swap results"),
+  ),
+  edge(
+    "request.required-roles",
+    "I",
+    [delivery, "expectOwnerWait()"],
+    "The capability request's planned primary role and its separately admitted LAN owner-wait role.",
+    "No candidate assembly if either observation is missing, duplicated, mislabeled or belongs to another request.",
+    plan(
+      "requires a separate observation for an empty owner page when capability projection uses it",
+    ),
+    plan("will not stage a capability response when the owner observation has wrong request"),
+    "A proven empty owner page still contributes one role. The ordinary capabilities route needs no unused owner proof.",
+  ),
+  edge(
+    "version.index",
+    "G",
+    [target, 'witness.observe("index"'],
+    "Session-local catalog identity, provider, visibility, archive, sidechain and availability, including an absent managed row.",
+    "The observation retires on a relevant commit and stays retired after restoration to the same value.",
+    indexCase("identical scan"),
+    indexCase("archive and restore"),
+  ),
+  edge(
+    "version.managed-record",
+    "G",
+    [target, "function observeCodexQueueTarget("],
+    "Relevant managed row, native and workspace identities, released/archived state, and unresolved commands in the session's write order.",
+    noOldBody,
+    indexCase("identical scan"),
+    indexCase("remove"),
+  ),
+  edge(
+    "version.resident-actions",
+    "G",
+    [codex + "session-provider.ts", "codexQueueCapabilityRunnerFacts("],
+    "Original resident runner and session; owning turn, run and compaction state, live reason, stop readiness, settings confirmation and native queue support.",
+    "Do not deliver old stop or steer authority after the round finishes. Independent ledger commits leave it valid.",
+    fact("retains capability after an unrelated ledger commit at prepare"),
+    fact("rejects an old running capability after the resident round completes at prepare"),
+  ),
+  edge(
+    "version.ledger-capabilities",
+    "G",
+    [target, "row?.snapshot?.settingsStaged === true"],
+    "Capability-only ledger predicates of the session: adoption, staged/start state, confirmed policy, goal presence/status and non-delete uncertainty.",
+    "A relevant write invalidates the old offer. A new, still admitted read can report the new restricted capability.",
+    fact("retains capability after an unrelated ledger commit at prepare"),
+    fact("invalidates a goal grant when the persisted goal changes after prepare"),
+  ),
+  edge(
+    "version.limit-actions",
+    "G",
+    [codex + "usage-limits.ts", "observeContinueCapabilities("],
+    "Capability-only cancel/continue predicates derived from the current hold and runtime boot. List reads use the hold independently for pause.",
+    "A changed arm/cancel predicate invalidates the old capability, even if a quota hold still exists.",
+    limitCase("stays usable, says when the limit resets, and continues on its own after it"),
+    limitCase("gives way to the person's message, and can be turned off"),
+  ),
+  edge(
+    "version.host-queue",
+    "G",
+    [codex + "codex-host-queue.ts", "readPlan("],
+    "Session-scoped host queue, boot, active work, pause source, relevant quota, and current native/hosted policy.",
+    "Discard the entire mixed page on target or source loss, preserving pending work and pause in storage.",
+    ledgerStable,
+    ledgerReplaced("prepare"),
+  ),
+  edge(
+    "version.personal-wait",
+    "G",
+    [native, "function readCodexOwnerWaitQueue"],
+    "Persisted or indexed original waiting request, device, owner, delivery phase, pause and runtime boot.",
+    "Do not reveal a stale personal row or reinterpret an unverifiable empty observation as proof of absence.",
+    healthyOwner,
+    staleOwner,
+  ),
+  edge(
+    "version.commit-order",
+    "G",
+    [coordination, "function takeReadDeliveries"],
+    "Read witness plus corresponding ordered writer commit, with publication or rollback under the same authority.",
+    "Unknown or relevant committed changes invalidate any affected observations, including ones without tickets yet.",
+    ledger(
+      "delivery order and ownership > keeps valid candidates through a confirmed rollback and an unrelated commit",
+    ),
+    ledger(
+      "read delivery coordination > retires an old unregistered candidate after an unknown commit and later committed",
+    ),
+  ),
+  edge(
+    "source.workspaces",
+    "S",
+    [target, "function codexQueueLocation("],
+    "Original registered and ledger workspace entries, their resolved physical identity, and the chosen workspace scope.",
+    "Refuse a moved target or an unresolvable workspace, even if the session ID is unchanged.",
+    indexCase("identical scan"),
+    indexCase("remove"),
+  ),
+  edge(
+    "source.home",
+    "S",
+    [target, "function codexQueueHome("],
+    "Configured and recorded HOME entry, canonical target and physical identity from the original read.",
+    "Refuse physical HOME replacement after READ or PREPARE without preparing a replacement result from the old observation.",
+    finalPage("HOME", "stable"),
+    finalPage("HOME", "replaced"),
+  ),
+  edge(
+    "source.execution-directory",
+    "S",
+    [target, "function captureCodexQueueRead("],
+    "Original verified execution directory entry and physical identity, rechecked again after native or close waits.",
+    "Discard the page, preserving the witnessed unverified reason when the original path refers to a new entity.",
+    finalPage("HOME", "stable"),
+    fact("keeps the execution directory refusal when a cold connection closes"),
+  ),
+  edge(
+    "source.native-directory",
+    "S",
+    [native, "function readNativeQueueThread("],
+    "Original native connection, native thread and physical directory. Alias comparison uses physical identity.",
+    "Do not splice pages from a second thread, sibling directory or descendant when it changes the physical source.",
+    nativeCase("physical directory alias"),
+    nativeCase("changed to sibling"),
+  ),
+  edge(
+    "source.resident-identity",
+    "S",
+    [native, "function assertResidentQueueBinding("],
+    "Resident connection and thread, the startup HOME and verified native directory, even when the native queue is unsupported.",
+    "Lists preserve the established source refusal. From an initially proven negative source, revoke dependent capability offers.",
+    runnerCase(
+      "resident Codex 0.147.0 > withdraws every dependent feature when the HOME is already invalid",
+    ),
+    runnerCase(
+      "resident Codex 0.167.0 > withdraws every dependent feature when the thread is already invalid",
+    ),
+    "A positively identified unsupported resident may skip only the native page operation.",
+  ),
+  edge(
+    "source.database-observation",
+    "S",
+    [target, "captureReadDeliveryStorage("],
+    "Actual shared catalog DB at opening and the Codex ledger observed before consumption, each with both parent directory and file identity or a proven absence.",
+    "Do not stage a candidate or take a ticket when an original database's physical identity is lost after the read.",
+    ledgerStable,
+    ledgerReplaced("read"),
+  ),
+  edge(
+    "source.managed-ledger",
+    "S",
+    [source, "function assertReadDeliverySource("],
+    "Physical ledger evidence from the original read carried through prepare and checked in the final commit gate, separately from row versions.",
+    "Missing or replaced ledger invalidates the page regardless of a current coordination file or unchanged directories.",
+    ledgerStable,
+    ledgerReplaced("handoff"),
+    "In-place unrelated commits are allowed while all session facts remain valid.",
+  ),
+  edge(
+    "source.index-file",
+    "S",
+    [backend + "store.ts", "function readIndexIdentity("],
+    "The opened catalog database and its original directory entry; separate from row-level visibility and session binding.",
+    "Disallow the originally read result after a physically replaced index, even when the opened database still has its old rows.",
+    fact("invalidates an opened index when its published file changes at prepare"),
+    fact("invalidates an opened index when its published file changes at handoff"),
+  ),
+  edge(
+    "read.full-or-partial",
+    "R",
+    [native, "function readNativeQueuePage("],
+    "A normal page, or a genuine temporary page failure with independently current host data and same-thread directory reconfirmation.",
+    "Fail closed for a definite refusal or a failed or mismatched native reconfirmation. A partial page cannot attest to completeness.",
+    nativeCase("stable source"),
+    nativeCase("failed directory recheck"),
+  ),
+  edge(
+    "read.oversize",
+    "R",
+    [codex + "codex-host-queue.ts", "readPlan("],
+    "Complete native result, explicit oversize, or proven partial result before mixing with scoped host items.",
+    "Return queue_too_large and prepare zero success tickets even when the host queue has its own pause or work.",
+    sizeCase("paused-empty"),
+    sizeCase("paused-with-item"),
+  ),
+  edge(
+    "read.personal-oversize",
+    "R",
+    [native, "function readCodexOwnerWaitQueue"],
+    "The original resident native page and the authorized personal waiting item share one bounded result.",
+    "A known overflow prevents publication of both sources even though the personal waiting item is confirmed.",
+    sizeCase("paused-empty"),
+    [
+      "test/codex-mixed-queue-size.test.ts",
+      "preserves native oversize when a resident queue also holds a personal waiting item",
+    ],
+  ),
+  edge(
+    "read.original-refusal",
+    "R",
+    [capabilities, "function projectQueueObservation"],
+    "The first typed refusal of the original entity, affecting the whole read or only its declared capability subset.",
+    "Retain the code while the original refusal remains current. A later negative or recovery cannot authorize the stale response.",
+    runnerCase(
+      "indexed personal waiting item > preserves the original source refusal when the directory is an absent",
+    ),
+    runnerCase(
+      "invalidates an original negative capability when its directory recovers before preparation",
+    ),
+  ),
+  edge(
+    "projection.rows",
+    "P",
+    [web + "read-delivery-projection.ts", "function matchesQueueRow("],
+    "Original row content and ID, attachments, action validity, optional item state, pause status and accepted incompleteness.",
+    "Reject a conflicting row or flags that are unsupported by the original page. No new ticket for a modified view.",
+    projection(
+      "keeps legitimate user text and derives the partial claim from the proven source and page",
+    ),
+    projection("rejects data and fields unrelated to the observed list"),
+  ),
+  edge(
+    "projection.capability-scope",
+    "P",
+    [web + "read-delivery-projection.ts", "function proveReadProjection("],
+    "Primary capability observation, current reader, and matching features. A valid negative source cannot support a positive dependent feature.",
+    "Prohibit a stale grant or unmatched capability. Retain independent authorized functions when their observations remain current.",
+    downgrade,
+    projection(
+      "allows a limited capability only when the projected queue features are unavailable",
+    ),
+  ),
+  edge(
+    "projection.nullable-location",
+    "N",
+    [web + "read-delivery-projection.ts", "function publicCapabilities("],
+    "Explicitly nullable execution location is a lawful Codex public state; every other field keeps its own validation.",
+    "Reject unexplained fields or nonpublic encodings; preserve the legitimate value when the source has the same null.",
+    transport("http", "keeps cold capabilities with a null execution location on codex"),
+    projection(
+      "accepts an explicitly unlocated runtime without weakening field or observation checks",
+    ),
+  ),
+  edge(
+    "disclosure.error-origin",
+    "N",
+    [service, "async #read("],
+    "Current private reply, original typed refusal, actual reader, and the public error contract.",
+    "Ordinary native errors map to a safe 500 even when their text resembles a public code. True revocation remains 401.",
+    refusal("preserves a previously unseen host code in the conflict category"),
+    transport("ws", "distinguishes private read failures by origin on managed"),
+    "Legacy classification applies only to an unprotected older host path; it cannot manufacture a witness for the current reply.",
+  ),
+  edge(
+    "disclosure.payload",
+    "N",
+    [web + "read-delivery-projection.ts", "function publicQueueRow("],
+    "Declared public field shapes and their observed data, excluding private identities and test-only or arbitrary error details.",
+    "Deny the entire output and construct an independent safe error at the original receiver.",
+    projection(
+      "keeps legitimate user text and derives the partial claim from the proven source and page",
+    ),
+    projection("rejects data and fields unrelated to the observed list"),
+  ),
+  edge(
+    "ticket.private-dispatch",
+    "T",
+    [service, "await dispatch({ host: record(params)?.host })"],
+    "The outer channel and original private request metadata, plus the strictly parsed inner host arguments.",
+    "A bad outer request or different connection cannot obtain a current ticket. RPC metadata does not become public session input.",
+    [
+      "test/attached-read-delivery-runtime.test.ts",
+      "receives and spends a prepared Codex queue read through the attached runtime",
+    ],
+    runtime("binds prepared Codex queue reads to their admitted runtime connection"),
+  ),
+  edge(
+    "ticket.prepare",
+    "T",
+    [service, "async #read("],
+    "Original scope, physical facts, candidate request and connection. Prepare binds that same observation to actual output bytes.",
+    "No valid preparation after expiration, late witness loss or wrong connection. Discard the staged output.",
+    privateHome(false),
+    privateHome(true),
+  ),
+  edge(
+    "ticket.group",
+    "T",
+    [coordination, "function takeReadDeliveries"],
+    "Expected complete role set, source identity, slot, binding and deadline for each role; every member matches before any is spent.",
+    "A mismatch in any member withholds the entire response and cannot spend a different group's valid slot.",
+    healthyOwner,
+    ledger("refuses a mismatched second binding without spending either compound response"),
+  ),
+  edge(
+    "ticket.immutable-payload",
+    "T",
+    [delivery, "function bindStagedReadProjection("],
+    "Immutable final body, status, compressed bytes, response headers or frame from the original request attempt.",
+    "Changed memory or destination cannot override the final bytes. No replay after one handoff attempt, even on write failure.",
+    plan("hands off the prepared projection independently of later in-memory response state"),
+    plan("does not attempt another transport write if the first write throws after beginning"),
+  ),
+  edge(
+    "exit.http",
+    "T",
+    [delivery, "function sendStagedHttpRead("],
+    "Original HTTP response, authority, request, immutable gzip or plaintext bytes and headers, resolved in the final synchronous section.",
+    "Discard the prebuilt successful body when any required fact expires; use the original live channel for any permissible refusal.",
+    stableGzip,
+    staleGzip,
+  ),
+  edge(
+    "exit.websocket",
+    "T",
+    [web + "managed-websocket.ts", "deliverStagedRead("],
+    "Original live socket, frame identifier, authorized paired request and final serialized frame.",
+    "No success after a socket change, authorization loss or oversize. Oversize withholds preparation and preserves the 502 frame contract.",
+    order("ws", "out of order"),
+    outputLimit,
+  ),
+  edge(
+    "exit.renderer",
+    "T",
+    [desktop + "main/ipc/conversation.ts", "options.assertTrustedRenderer(event)"],
+    "Original Electron sender window, frame and navigation generation, bound before the desktop Promise settles.",
+    "Do not resolve a reply to another document after the old sender navigates.",
+    ipc(
+      "rechecks the original renderer before settling a /codex/queue refusal after navigation=false",
+    ),
+    ipc(
+      "rechecks the original renderer before settling a /codex/queue refusal after navigation=true",
+    ),
+  ),
+  edge(
+    "exit.local-and-attached",
+    "T",
+    [web + "local-desktop.ts", "destination?.handoff(response)"],
+    "Actual desktop promise or trusted backend channel, fixed response object or frame, original originating request.",
+    "No return from a superseded protected local request or after publishing the handoff terminal outcome.",
+    order("desktop", "out of order"),
+    order("desktop", "swap tickets"),
+  ),
+  edge(
+    "exit.relay",
+    "T",
+    [web + "relay/forwarding.ts", "function forwardPairedIngress("],
+    "Original TLS ingress and its authorized HTTP response or upgraded WebSocket, with no reserialization outside the delivery gate.",
+    "Do not keep a response alive after the paired ingress loses the delivery permit.",
+    relay("settles queue reads at the real direct TLS HTTP response and WebSocket frame"),
+    relay("settles queue reads at the real relay TLS HTTP response and WebSocket frame"),
+  ),
+  edge(
+    "exit.finish",
+    "T",
+    [delivery, "function handoffReadOnce"],
+    "Once-only handoff state for the original response and final disposition used by request tracing.",
+    "After a failed handoff starts, terminate and record the actual failure without another transport write.",
+    stableGzip,
+    plan("does not attempt another transport write if the first write throws after beginning"),
+  ),
+];
+
+function anchorKey({ file, name }) {
+  return JSON.stringify([file, name]);
+}
+
+export const auditAnchors = [
+  ...new Map(
+    consumerEdges.flatMap(({ anchors }) => anchors.map((item) => [anchorKey(item), item])),
+  ).values(),
+];
+export const auditFiles = [...new Set(auditAnchors.map(({ file }) => file))];
+export const auditTitlePattern = `^(?:${[...new Set(auditAnchors.map(({ name }) => name))]
+  .map((name) => name.replace(/[.*+?^$${}()|[\]\\]/g, "\\$&"))
+  .join("|")})$`;
+
+function desktopRelative(file) {
+  return file.replaceAll("\\", "/").split("/apps/desktop/").at(-1);
+}
+
+export function matchConsumerAnchors(cases, edges = consumerEdges) {
+  const byName = new Map();
+  for (const item of cases) {
+    const key = anchorKey({ ...item, file: desktopRelative(item.file) });
+    const matches = byName.get(key) ?? [];
+    matches.push(item);
+    byName.set(key, matches);
+  }
+  return edges.map((edge) => ({
+    ...edge,
+    anchors: edge.anchors.map((anchor) => {
+      const matches = byName.get(anchorKey(anchor)) ?? [];
+      if (matches.length !== 1 || matches[0].status !== "passed") {
+        throw new Error(
+          `${edge.id}: ${anchor.file} > ${anchor.name} expected one passed anchor, got ${matches.map(({ status }) => status).join(", ") || "none"}`,
+        );
+      }
+      return { ...anchor, status: matches[0].status };
+    }),
+  }));
+}

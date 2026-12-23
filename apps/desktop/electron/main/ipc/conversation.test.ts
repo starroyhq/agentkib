@@ -83,9 +83,10 @@ function setup() {
     hub: hub as unknown as ConversationHub,
     assertTrustedRenderer,
   });
-  const invoke = (method: string, source: Sender, ...args: unknown[]) =>
+  // Electron invoke returns a rejected promise when the main handler throws synchronously.
+  const invoke = async (method: string, source: Sender, ...args: unknown[]) =>
     handlers.get(`agentkib:conversation:${method}`)!(
-      { sender: source as unknown as WebContents } as IpcMainInvokeEvent,
+      { sender: source as unknown as WebContents, senderFrame: {} } as IpcMainInvokeEvent,
       ...args,
     );
   const subscribe = (source = sender) =>
@@ -167,6 +168,33 @@ it("notifies a window that read the follow-up preference once per change, until 
   expect(fixture.sender.send).toHaveBeenCalledTimes(1);
 });
 
+it.each(
+  ["/codex/queue", "/api/web/v1/./codex/queue"].flatMap((path) =>
+    [false, true].map((navigate) => ({ path, navigate })),
+  ),
+)(
+  "rechecks the original renderer before settling a $path refusal after navigation=$navigate",
+  async ({ path, navigate }) => {
+    const fixture = setup();
+    type Refusal = { status: number; body: { error: string } };
+    let release!: (response: Refusal) => void;
+    const refusal = new Promise<Refusal>((resolve) => {
+      release = resolve;
+    });
+    fixture.localRequest.mockReturnValueOnce(refusal);
+    const pending = fixture.invoke("request", fixture.sender, `${path}?sessionId=fixture`);
+    if (navigate) fixture.sender.emit("did-start-navigation", {}, "http://local", false, true);
+
+    release({ status: 409, body: { error: "session-unavailable" } });
+    if (navigate) await expect(pending).rejects.toThrow("access_ended");
+    else
+      await expect(pending).resolves.toEqual({
+        status: 409,
+        body: { error: "session-unavailable" },
+      });
+  },
+);
+
 describe("conversation IPC history read cancellation", () => {
   function hold(fixture: ReturnType<typeof setup>) {
     fixture.localRequest.mockImplementation(
@@ -230,7 +258,9 @@ describe("conversation IPC history read cancellation", () => {
     await expect(
       fixture.invoke("request", fixture.sender, "/history/status", undefined, randomUUID()),
     ).rejects.toThrow("untrusted");
-    expect(() => fixture.invoke("cancel-read", fixture.sender, randomUUID())).toThrow("untrusted");
+    await expect(fixture.invoke("cancel-read", fixture.sender, randomUUID())).rejects.toThrow(
+      "untrusted",
+    );
     expect(fixture.localRequest).not.toHaveBeenCalled();
   });
 

@@ -1,4 +1,12 @@
 import {
+  bindReadRefusal,
+  deliverSessionJson,
+  hasStagedRead,
+  observeReadDelivery,
+  readFromSession,
+  sessionRequiresReadDelivery,
+} from "../read-delivery";
+import {
   HISTORY_SEARCH_METHODS,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
@@ -21,6 +29,7 @@ import {
   canDeleteOwnerWait,
   codexPermission,
   isCodexMode,
+  queueEntryText,
   type QueueEntry,
 } from "../session-capability-projection";
 import { correlatedControlOutcome, type ConversationResponse } from "../conversation-transport";
@@ -104,10 +113,11 @@ export function createScopedSessionReadPlan(svc: WebAccessService, hash: string)
     sessionId: string,
     registeredLan = false,
     codexOnly = false,
+    acceptGrantChange?: (stamp: string) => boolean,
   ) => {
     if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedReads) return;
     const authorize = () => {
-      const device = svc.grant(hash);
+      const device = svc.grant(hash, undefined, true);
       return {
         stamp: svc.grantStamp(hash),
         claim: {
@@ -123,15 +133,17 @@ export function createScopedSessionReadPlan(svc: WebAccessService, hash: string)
     const requestedGrant = svc.grantStamp(hash);
     rollout ??= scopedSessionReads();
     return rollout.then((enabled) => {
-      if (!enabled) return;
+      if (!enabled && !acceptGrantChange) return;
       // Only responses admitted by the old path can count toward observation.
-      if (res) svc.options.scopeShadow?.cancel(res);
+      if (enabled && res) svc.options.scopeShadow?.cancel(res);
       svc.grant(hash);
       const current = scopeRuntime();
       if (current?.boot !== boot || !supportsScopedHttpReads(current))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-      if (requestedGrant !== svc.grantStamp(hash))
+      const currentGrant = svc.grantStamp(hash);
+      if (requestedGrant !== currentGrant && !acceptGrantChange?.(currentGrant))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+      if (!enabled) return;
       const selection = beginScopedSessionRead({
         enabled,
         sessionId,
@@ -155,8 +167,15 @@ export function scopedSessionRead(
   sessionId: string,
   registeredLan = false,
   codexOnly = false,
+  acceptGrantChange?: (stamp: string) => boolean,
 ) {
-  return createScopedSessionReadPlan(svc, hash)(res, sessionId, registeredLan, codexOnly);
+  return createScopedSessionReadPlan(svc, hash)(
+    res,
+    sessionId,
+    registeredLan,
+    codexOnly,
+    acceptGrantChange,
+  );
 }
 
 export async function catalogSession(svc: WebAccessService, sessionId: string) {
@@ -403,107 +422,144 @@ export function matchSessionRead(
       const permission = lan ? "send" : "advancedControl";
       const device = svc.grant(hash, permission);
       const grantStamp = svc.grantStamp(hash);
-      const workspaceId = await queueScope(svc, sessionId, hash, legacyCodex);
-      if (svc.grant(hash, permission).id !== device.id)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-      const verifyQueueWorkspace = async (codexOnly = legacyCodex) => {
-        if ((await queueScope(svc, sessionId, hash, codexOnly)) !== workspaceId)
-          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-      };
-      const currentQueueGrant = () => {
-        const current = svc.grant(hash, permission);
+      const currentQueueGrant = (observeOnly = false) => {
+        const current = svc.grant(hash, permission, observeOnly);
         if (current.id !== device.id)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
         if (grantStamp !== svc.grantStamp(hash))
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
         return current;
       };
-      const result = lan
-        ? {
-            data: (await ownerWaitQueue(svc, sessionId, workspaceId)).filter(
-              (item) => item.ownerWaitDeviceId === device.id,
-            ),
-          }
-        : ((await svc
-            .runtime({ operation: "queue-list", sessionId })
-            .catch(async (error: unknown) => {
-              const reason = runtimeReadDetail(error);
-              const homeChanged =
-                reason === REMOTE_ERROR_CODES.codexHomeChanged ||
-                reason === REMOTE_ERROR_CODES.codexHomeUnavailable;
-              if (!homeChanged && reason !== REMOTE_ERROR_CODES.sessionReleased) throw error;
-              await verifyQueueWorkspace(true);
-              currentQueueGrant();
+      bindReadRefusal(res, () => currentQueueGrant(true));
+      const resolveQueueScope = (codexOnly: boolean) =>
+        sessionReads.withCurrentReadGrant(currentQueueGrant, async () =>
+          lan
+            ? { agent: "codex", workspace_id: await queueScope(svc, sessionId, hash, codexOnly) }
+            : sessionScope(svc, sessionId, hash, codexOnly),
+        );
+      const scope = await resolveQueueScope(legacyCodex);
+      const workspaceId = scope.workspace_id;
+      const delivery = observeReadDelivery(svc, {
+        sessionId,
+        workspaceId,
+        role: lan ? "owner-wait" : "queue",
+      });
+      res.once("close", () => delivery?.close());
+      try {
+        const verifyQueueWorkspace = async (codexOnly = legacyCodex) => {
+          const latest = await resolveQueueScope(codexOnly);
+          currentQueueGrant();
+          if (latest.workspace_id !== workspaceId || latest.agent !== scope.agent)
+            throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+        };
+        const read = lan
+          ? ownerWaitQueue(svc, sessionId, workspaceId, delivery).then((entries) => ({
+              data: entries.filter((item) => item.ownerWaitDeviceId === device.id),
+            }))
+          : readFromSession(
+              svc,
+              { operation: "queue-list", sessionId },
+              delivery,
+              undefined,
+              sessionRequiresReadDelivery(scope.agent),
+            );
+        const result = (await read.catch(async (error: unknown) => {
+          currentQueueGrant();
+          const reason =
+            error instanceof HttpError
+              ? (error.responseBody().reason ?? error.code)
+              : runtimeReadDetail(error);
+          const homeChanged =
+            reason === REMOTE_ERROR_CODES.codexHomeChanged ||
+            reason === REMOTE_ERROR_CODES.codexHomeUnavailable;
+          if (homeChanged || reason === REMOTE_ERROR_CODES.sessionReleased) {
+            await verifyQueueWorkspace(true);
+            currentQueueGrant();
+            if (!(error instanceof HttpError)) {
               if (homeChanged)
                 throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
               throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionReleased);
-            })) as {
-            data?: QueueEntry[];
-            reason?: string;
-            unconfirmedItemIds?: string[];
-          });
-      await verifyQueueWorkspace();
-      const current = currentQueueGrant();
-      if ("reason" in result && result.reason === "queue-too-large")
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueTooLarge);
-      const entries = result.data ?? [];
-      return svc.json(res, 200, {
-        sessionId,
-        ...(!legacyCodex
-          ? {
-              paused: snapshotField(result, "paused") === true,
-              requiresResume: snapshotField(result, "requiresResume") === true,
-              ...("unconfirmedItemIds" in result
-                ? { unconfirmedItemIds: result.unconfirmedItemIds }
-                : {}),
             }
-          : !lan
-            ? {
-                ...(snapshotField(result, "paused") === true && { paused: true }),
-                ...(snapshotField(result, "requiresResume") === true && { requiresResume: true }),
-              }
-            : {}),
-        data: entries.map((item) => ({
-          id: item.id,
-          ...(item.status && ["pending", "claimed", "dispatched", "unknown"].includes(item.status)
-            ? { status: item.status }
-            : {}),
-          ...(isOwnerWaitQueueEntry(item, workspaceId)
-            ? {
-                reason: item.reason,
-                actions: {
-                  update: { available: false, reason: item.reason },
-                  delete: { available: canDeleteOwnerWait(item, current.id) },
-                  ...(!lan ? { reorder: { available: false }, steer: { available: false } } : {}),
-                },
-              }
-            : !legacyCodex && item.actions
+          }
+          throw error;
+        })) as { data?: QueueEntry[]; reason?: string; unconfirmedItemIds?: string[] };
+        await verifyQueueWorkspace();
+        const current = currentQueueGrant();
+        if ("reason" in result && result.reason === "queue-too-large")
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueTooLarge);
+        const protectedRead =
+          !!svc.options.readDelivery && sessionRequiresReadDelivery(scope.agent);
+        if (protectedRead) delivery?.assertProtected();
+        delivery?.stage(res, () => {
+          currentQueueGrant(true);
+        });
+        const entries = result.data ?? [];
+        return await deliverSessionJson(
+          svc,
+          res,
+          200,
+          {
+            sessionId,
+            ...(!legacyCodex
               ? {
-                  actions: {
-                    ...item.actions,
-                    ...(item.actions.steer
-                      ? {
-                          steer: {
-                            available:
-                              item.actions.steer.available &&
-                              current.send === true &&
-                              (item.queueSteerDeviceId === undefined ||
-                                item.queueSteerDeviceId === current.id),
-                          },
-                        }
-                      : {}),
-                  },
+                  paused: snapshotField(result, "paused") === true,
+                  requiresResume: snapshotField(result, "requiresResume") === true,
+                  ...("unconfirmedItemIds" in result
+                    ? { unconfirmedItemIds: result.unconfirmedItemIds }
+                    : {}),
                 }
-              : {}),
-          hasAttachments: queueEntryHasAttachments(item),
-          text: (item.input ?? [])
-            .filter(
-              (input) => input.type === "text" && !input.text?.startsWith("User attached file "),
-            )
-            .map((input) => input.text ?? "")
-            .join("\n"),
-        })),
-      });
+              : !lan
+                ? {
+                    ...(snapshotField(result, "paused") === true && { paused: true }),
+                    ...(snapshotField(result, "requiresResume") === true && {
+                      requiresResume: true,
+                    }),
+                  }
+                : {}),
+            data: entries.map((item) => ({
+              id: item.id,
+              ...(item.status &&
+              ["pending", "claimed", "dispatched", "unknown"].includes(item.status)
+                ? { status: item.status }
+                : {}),
+              ...(isOwnerWaitQueueEntry(item, workspaceId)
+                ? {
+                    reason: item.reason,
+                    actions: {
+                      update: { available: false, reason: item.reason },
+                      delete: { available: canDeleteOwnerWait(item, current.id) },
+                      ...(!lan
+                        ? { reorder: { available: false }, steer: { available: false } }
+                        : {}),
+                    },
+                  }
+                : !legacyCodex && item.actions
+                  ? {
+                      actions: {
+                        ...item.actions,
+                        ...(item.actions.steer
+                          ? {
+                              steer: {
+                                available:
+                                  item.actions.steer.available &&
+                                  current.send === true &&
+                                  (item.queueSteerDeviceId === undefined ||
+                                    item.queueSteerDeviceId === current.id),
+                              },
+                            }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              hasAttachments: queueEntryHasAttachments(item),
+              text: queueEntryText(item),
+            })),
+          },
+          { protected: protectedRead },
+        );
+      } finally {
+        if (!hasStagedRead(res)) delivery?.close();
+      }
     };
   if (path.startsWith(REMOTE_ROUTE_PREFIXES.requests))
     return async () => {

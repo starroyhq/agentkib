@@ -1,3 +1,5 @@
+import type { LocalReadDelivery } from "./local-desktop";
+import { completeConversationJson } from "./read-delivery";
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import { unwrapPinnedSend } from "./send-scope-admission";
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
@@ -67,7 +69,6 @@ import {
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
-import { shadowCurrentDecision } from "./session-scope-shadow-http";
 import {
   closeStreamResponse,
   streamTerminationReason,
@@ -419,7 +420,7 @@ export class WebAccessService {
         true
     );
   }
-  private negotiateQueueAttachments(params: unknown) {
+  negotiateQueueAttachments(params: unknown) {
     if (snapshotField(params, "operation") === "capabilities" && this.supportsQueuedUploads)
       return { ...(params as Record<string, unknown>), queueAttachmentVersion: 1 };
     return params;
@@ -654,8 +655,14 @@ export class WebAccessService {
   }
 
   /** Called only after the Electron sender check; shares all command admission and receipts. */
-  localRequest(path: string, body?: unknown, upload?: Uint8Array, readSignal?: AbortSignal) {
-    return localRequest(this, path, body, upload, readSignal);
+  localRequest(
+    path: string,
+    body?: unknown,
+    upload?: Uint8Array,
+    readSignal?: AbortSignal,
+    destination?: LocalReadDelivery,
+  ) {
+    return localRequest(this, path, body, upload, readSignal, destination);
   }
 
   sendQueueVersion(executionMode?: string) {
@@ -969,11 +976,7 @@ export class WebAccessService {
     options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
     writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
-    this.options.scopeShadow?.complete(
-      res,
-      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
-    );
-    this.requestTraces.get(res)?.respond(status, data);
+    completeConversationJson(this, res, status, data, options?.capabilitiesOutsideScope);
   }
   /** @internal */
   grant(
@@ -1042,8 +1045,17 @@ export class WebAccessService {
     sessionId: string,
     registeredLan?: boolean,
     codexOnly?: boolean,
+    acceptGrantChange?: (stamp: string) => boolean,
   ) {
-    return scopedSessionRead(this, res, hash, sessionId, registeredLan, codexOnly);
+    return scopedSessionRead(
+      this,
+      res,
+      hash,
+      sessionId,
+      registeredLan,
+      codexOnly,
+      acceptGrantChange,
+    );
   }
   private runtimeCall(params: unknown, shareForScope = true): Promise<unknown> {
     const catalog = snapshotField(params, "operation") === "catalog";

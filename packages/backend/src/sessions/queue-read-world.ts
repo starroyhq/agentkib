@@ -111,6 +111,10 @@ class QueueReadWorld {
     return witness;
   }
 
+  hasReads(sessionId: string): boolean {
+    return this.#reads.has(sessionId);
+  }
+
   changed(domain: Domain, ids?: readonly string[]): void {
     if (!this.#reads.size || !this.#current()) return;
     const change = (reads?: Set<QueueReadWitness>) => {
@@ -141,6 +145,7 @@ export function openQueueReadWorld(dataDir: string) {
   roots.set(root, readers);
   return {
     read: (sessionId: string) => world.read(sessionId),
+    hasReads: (sessionId: string) => world.hasReads(sessionId),
     close() {
       world.close();
       if (!readers.size && roots.get(root) === readers) roots.delete(root);

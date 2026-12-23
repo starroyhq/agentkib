@@ -1,4 +1,6 @@
 import {
+  decodeReadRefusal,
+  HostReadRefusal,
   parseRemoteErrorCode,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -7,6 +9,23 @@ import {
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
+import { HttpError, HttpReadRefusal } from "./http-error";
+import { unwitnessedReadRefusal } from "./legacy-read-refusal";
+
+export function witnessedReadRefusal(error: unknown): HttpError | undefined {
+  if (error instanceof HttpError) return error;
+  const refusal =
+    error instanceof HostReadRefusal
+      ? error.refusal
+      : error instanceof RuntimeRequestError
+        ? decodeReadRefusal(error.data)
+        : undefined;
+  return refusal ? new HttpReadRefusal(refusal) : undefined;
+}
+
+export function protectedReadRefusal(error: unknown): HttpError | undefined {
+  return witnessedReadRefusal(error) ?? unwitnessedReadRefusal(error);
+}
 
 // A missing or unrecognized operation keeps the mutation's unknown-outcome timeout.
 const runtimeReads = new Set([

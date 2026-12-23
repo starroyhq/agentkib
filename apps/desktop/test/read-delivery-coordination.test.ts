@@ -11,14 +11,18 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, get, type ServerResponse } from "node:http";
+import { gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { build } from "vite";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   cancelReadDelivery,
+  consumeReadDeliveries,
   consumeReadDelivery,
   inspectReadDeliveryInstance,
   type ReadDeliveryTicket,
@@ -26,6 +30,21 @@ import {
 } from "../../../packages/backend/src/sessions/read-delivery-coordination";
 
 import * as runtimeLeases from "../../../packages/backend/src/managed-session-lock";
+
+import { prepareConversationJson } from "../electron/main/web/conversation-transport";
+import { HttpError } from "../electron/main/web/http-error";
+import {
+  bindStagedReadProjection,
+  SessionReadDelivery,
+  sendStagedHttpRead,
+} from "../electron/main/web/read-delivery";
+import { registeredReadDeliverySource } from "../electron/main/web/read-delivery-fixture";
+import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  readDeliveryTarget,
+} from "@agentkib/backend/read-delivery-ipc";
 
 const teardown: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -103,6 +122,219 @@ describe("read delivery coordination", () => {
     },
   );
 });
+
+it("spends a compound response once and leaves a healthy ticket untouched if another expires", () => {
+  const { dir, host } = fixture();
+  const receive = vi.fn();
+  const first = { binding: "capabilities", ticket: host.register("capabilities", host.observe()) };
+  let latest = true;
+  const second = { binding: "owner wait", ticket: host.register("owner wait", () => latest) };
+  host.write(() => {
+    latest = false;
+    return { outcome: "committed", value: undefined };
+  });
+  expect(() => consumeReadDeliveries(dir, host.instance, [first, second], receive)).toThrow();
+  expect(() => consumeReadDeliveries(dir, host.instance, [first, first], receive)).toThrow();
+  expect(receive).not.toHaveBeenCalled();
+
+  const updated = {
+    binding: "new owner wait",
+    ticket: host.register("new owner wait", host.observe()),
+  };
+  consumeReadDeliveries(dir, host.instance, [first, updated], receive);
+  expect(receive).toHaveBeenCalledOnce();
+  expect(() =>
+    consumeReadDelivery(dir, host.instance, first.ticket, first.binding, receive),
+  ).toThrow();
+  expect(() =>
+    consumeReadDelivery(dir, host.instance, updated.ticket, updated.binding, receive),
+  ).toThrow();
+});
+
+it("refuses a mismatched second binding without spending either compound response", () => {
+  const { dir, host } = fixture();
+  const receive = vi.fn();
+  const responses = ["first-response", "second-response"].map((response) =>
+    ["capabilities", "owner-wait"].map((role) => {
+      const binding = `${response}/${role}`;
+      return { binding, ticket: host.register(binding, host.observe()) };
+    }),
+  );
+  const [[first, second], [otherFirst, otherSecond]] = responses;
+  const mismatched = [first, { ...second, ticket: otherSecond.ticket }];
+
+  expect(() => consumeReadDeliveries(dir, host.instance, mismatched, receive)).toThrow();
+  expect(receive).not.toHaveBeenCalled();
+  for (const response of [
+    [first, second],
+    [otherFirst, otherSecond],
+  ]) {
+    consumeReadDeliveries(dir, host.instance, response, () => receive(response[0].binding));
+    expect(() => consumeReadDeliveries(dir, host.instance, response, receive)).toThrow();
+  }
+  expect(receive.mock.calls).toEqual([[first.binding], [otherFirst.binding]]);
+});
+
+it.each([
+  "current",
+  "invalidated",
+  "contended then released",
+  "still contended",
+  "header array replaced",
+] as const)(
+  "writes final gzip headers and bytes only while the compressed read is %s",
+  async (scenario) => {
+    const { dir, host } = fixture();
+    const payload = {
+      sessionId: "fixture",
+      data: [{ id: "queued", text: "Synthetic queue item ".repeat(1024), hasAttachments: false }],
+    };
+    const observed = {
+      sessionId: payload.sessionId,
+      data: payload.data.map(({ id, text }) => ({ id, input: [{ type: "text", text }] })),
+    };
+    const source = await registeredReadDeliverySource(dir, dir, {
+      sessionId: "fixture",
+      workspaceId: "fixture-workspace",
+    });
+    const originalHeader = ["immutable"];
+    let httpResponse: ServerResponse;
+    let valid = true;
+    let privateReads = 0;
+    let tickets = 0;
+    let release: (() => void) | undefined;
+    const lease = vi.spyOn(runtimeLeases, "acquirePortableFileLease");
+    teardown.push(() => {
+      release?.();
+      lease.mockRestore();
+    });
+    const guard = path.join(dir, "read-delivery", "guard.lock");
+    const delivery = new SessionReadDelivery(
+      {
+        dataDir: dir,
+        connect: () => ({
+          current: () => true,
+          async request<T>(method: string, params: unknown): Promise<T> {
+            if (method === READ_DELIVERY_READ) {
+              privateReads++;
+              return {
+                result: observed,
+                target: readDeliveryTarget(params),
+                candidate: {
+                  id: "fixture",
+                  instance: host.instance,
+                  target: readDeliveryTarget(params),
+                  source,
+                },
+              } as T;
+            }
+            if (method === READ_DELIVERY_PREPARE) {
+              tickets++;
+              if (scenario === "header array replaced") {
+                originalHeader[0] = "modified";
+                httpResponse.setHeader("X-Fixture-Header", ["immutable"]);
+              }
+              const ticket = host.register((params as { binding: string }).binding, () => valid);
+              if (scenario === "invalidated")
+                host.write(() => {
+                  valid = false;
+                  return { outcome: "committed", value: undefined };
+                });
+              if (scenario === "contended then released" || scenario === "still contended") {
+                release = runtimeLeases.acquirePortableFileLease(guard);
+                if (scenario === "contended then released")
+                  setImmediate(() => {
+                    release?.();
+                    release = undefined;
+                  });
+              }
+              return ticket as T;
+            }
+            if (method === READ_DELIVERY_CANCEL) return undefined as T;
+            throw new Error(`Unexpected private method ${method}`);
+          },
+        }),
+      },
+      { sessionId: "fixture", role: "queue", workspaceId: "fixture-workspace" },
+    );
+    const server = createServer((_request, response) => {
+      httpResponse = response;
+      response.setHeader("X-Fixture-Header", originalHeader);
+      void (async () => {
+        try {
+          await delivery.read(
+            { host: { request: { operation: "queue-list", sessionId: "fixture" } } },
+            async () => undefined,
+            true,
+          );
+          delivery.stage(response, () => {});
+          const prepared = prepareConversationJson(response, payload, true);
+          bindStagedReadProjection(response, 200, prepared);
+          await sendStagedHttpRead(response);
+        } catch (error) {
+          response.writeHead(error instanceof HttpError ? error.status : 500, {
+            "Content-Type": "application/json",
+          });
+          response.end(
+            JSON.stringify({ error: error instanceof HttpError ? error.code : "failed" }),
+          );
+        }
+      })();
+    });
+    teardown.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected a listening port");
+    const received = await new Promise<{
+      status: number | undefined;
+      headers: import("node:http").IncomingHttpHeaders;
+      body: Buffer;
+    }>((resolve, reject) => {
+      get(
+        { host: "127.0.0.1", port: address.port, headers: { "Accept-Encoding": "gzip" } },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.on("error", reject);
+          response.on("end", () =>
+            resolve({
+              status: response.statusCode,
+              headers: response.headers,
+              body: Buffer.concat(chunks),
+            }),
+          );
+        },
+      ).on("error", reject);
+    });
+    expect(privateReads).toBe(1);
+    expect(tickets).toBe(1);
+    if (scenario === "contended then released" || scenario === "still contended")
+      expect(
+        lease.mock.calls.some(
+          ([file], index) => file === guard && lease.mock.results[index]?.type === "throw",
+        ),
+      ).toBe(true);
+    if (
+      scenario === "current" ||
+      scenario === "contended then released" ||
+      scenario === "header array replaced"
+    ) {
+      expect(received.headers["x-fixture-header"]).toBe("immutable");
+      expect(received.status).toBe(200);
+      expect(received.headers["content-encoding"]).toBe("gzip");
+      expect(received.headers["content-length"]).toBe(String(received.body.length));
+      expect(received.headers.vary).toBe("Accept-Encoding");
+      expect(JSON.parse(gunzipSync(received.body).toString())).toEqual(payload);
+    } else {
+      expect(received.status).toBe(409);
+      expect(received.headers["content-encoding"]).toBeUndefined();
+      expect(JSON.parse(received.body.toString())).toEqual({
+        error: REMOTE_ERROR_CODES.sessionUnavailable,
+      });
+    }
+  },
+);
 
 describe("delivery order and ownership", () => {
   it("keeps valid candidates through a confirmed rollback and an unrelated commit", () => {

@@ -77,6 +77,7 @@ async function fixture(
     enabled: false,
     capability: true,
     refusalCapability: true,
+    runtimeBoot: boot,
     agent: "codex",
     workspaceId: allowed,
     registered: true,
@@ -95,7 +96,7 @@ async function fixture(
   let events: unknown[] = [];
   const scopeStamp = (): ScopeStamp => ({ boot, registry: 1, attribution: state.attribution });
   const scopeRuntime = () => ({
-    boot,
+    boot: state.runtimeBoot,
     capabilities: [
       ...(state.capability ? [SESSION_SCOPE_PROOF_CAPABILITY] : []),
       ...(state.refusalCapability ? [SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY] : []),
@@ -909,6 +910,72 @@ it("discards a restricted live proof superseded by the host watermark", async ()
     },
   });
 });
+
+it.each(
+  capabilitiesRoutes.flatMap((path) =>
+    [false, true].flatMap((scoped) =>
+      ["read-only", "upgrade", "other reader", "host changed", "scope denied"].map((change) => ({
+        path,
+        scoped,
+        change,
+      })),
+    ),
+  ),
+)(
+  "rechecks $change at the original $path rollout choice, scoped=$scoped",
+  async ({ path, scoped, change }) => {
+    const host = await fixture("full", false, [allowed], change === "upgrade" ? "read" : "full");
+    const rollout = await trackRollout(host);
+    if (scoped) await rollout.write("scoped");
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    const setting = vi.mocked(host.service.options.scopedSessionReads!);
+    const readSetting = setting.getMockImplementation()!;
+    setting.mockImplementation(async () => {
+      const enabled = await readSetting();
+      entered.resolve();
+      await finish.promise;
+      return enabled;
+    });
+    host.calls.mockClear();
+    const request = host.http(path);
+    try {
+      await expect(Promise.race([entered.promise, request])).resolves.toBeUndefined();
+      await host.service.request({
+        operation: "set-access",
+        id: host.deviceId,
+        access: change === "upgrade" ? "full" : "read",
+      });
+      if (change === "other reader")
+        vi.spyOn(host.service, "readerScope").mockReturnValue("account:other");
+      if (change === "host changed") host.state.runtimeBoot = "replacement-runtime";
+      if (change === "scope denied") host.state.denied = true;
+    } finally {
+      finish.resolve();
+    }
+    const response = await request;
+    const reads = host.calls.mock.calls
+      .filter(([{ host }]) => host.request.operation === "capabilities")
+      .map(([{ host }]) => !!host.scope);
+    expect(rollout.reads).toEqual([scoped]);
+    if (change === "read-only") {
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toMatchObject({ features: { send: { available: false } } });
+      expect(reads).toEqual([scoped]);
+    } else if (change === "scope denied") {
+      expect(response).toMatchObject(outsideScope);
+      expect(reads).toEqual(scoped ? [true] : []);
+    } else {
+      const denial =
+        change === "other reader" || change === "upgrade"
+          ? REMOTE_ERROR_CONTRACT.accessChanged
+          : REMOTE_ERROR_CONTRACT.staleBoot;
+      expect(response.status).toBe(denial.http.status);
+      expect(JSON.parse(response.body)).toEqual({ error: denial.code });
+      expect(reads).toEqual([]);
+    }
+  },
+);
 
 it("rejects a revoked capability request while the rollout setting is being read", async () => {
   const host = await fixture("full");

@@ -1,3 +1,4 @@
+import { requireReadDeliveryDirectory } from "@agentkib/backend/read-delivery-ipc";
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -123,7 +124,13 @@ it("observes a stopped host queue from an earlier boot without recovering its du
   const { queue: next, live } = open("next");
   const capabilities = {};
   next.addCapabilities(capabilities, sessionId, live, true);
-  const page = await next.readPlan(sessionId, 100, undefined, () => false)!.list(native);
+  const page = await next
+    .readPlan(sessionId, 100, undefined, () => false)!
+    .list(async () => ({
+      kind: "page",
+      page: { ...(await native()), nextCursor: null },
+      directory: requireReadDeliveryDirectory("native-directory", dir),
+    }));
 
   expect(old.serial.stateStore.peek(scope.key)).toEqual(before);
   expect(capabilities).toMatchObject({
@@ -132,6 +139,7 @@ it("observes a stopped host queue from an earlier boot without recovering its du
     "queue-add": { available: false },
   });
   expect(page).toMatchObject({
+    complete: true,
     paused: true,
     reason: "cancelled",
     data: [

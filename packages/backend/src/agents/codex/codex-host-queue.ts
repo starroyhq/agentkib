@@ -183,12 +183,14 @@ export class CodexHostQueue {
     const noNativeQueue = !!runner && hostQueueMode(runner) === "no-native-queue";
     return {
       scope,
+      ...(noNativeQueue && { withoutNative: runner.session }),
       list: async (readNative) => {
         const host = this.serial.list(id, 100, scope);
         const held = quotaHeld();
-        const native = noNativeQueue
-          ? { data: [], complete: true }
-          : await readNative().catch(() => ({ data: [], complete: false }));
+        const observed = noNativeQueue ? undefined : await readNative();
+        const page = observed?.kind === "page-unavailable" ? undefined : observed?.page;
+        if (page?.reason === "queue-too-large") return page;
+        const native = page ?? { data: [], complete: noNativeQueue };
         const data = [...visibleNativeRows(native, host.data), ...host.data];
         return {
           ...host,

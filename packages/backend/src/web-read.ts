@@ -1,3 +1,4 @@
+import { requireReadDeliveryObservation } from "./sessions/read-delivery-observation";
 import {
   codexCatalogActivityOwners,
   isSessionSummary,
@@ -724,23 +725,24 @@ export class WebReadRequests {
   }
 
   managedQueueList(value: unknown) {
-    return this.#runOperation(() => this.#managedQueueList(value));
-  }
-
-  async #managedQueueList(value: unknown) {
-    if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
-    const target = this.#serialQueueTarget(value.sessionId);
-    if (!target) return this.#codex.queue(value);
-    const queue = this.#serialQueue.list(value.sessionId);
-    if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
-    const disabled = { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
-    return {
-      ...queue,
-      data: queue.data.map((item) => ({
-        ...item,
-        actions: { update: disabled, delete: disabled },
-      })),
-    };
+    return this.#runOperation(async () => {
+      if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
+      const target = this.#serialQueueTarget(value.sessionId);
+      if (!target) {
+        requireReadDeliveryObservation();
+        return this.#codex.queue(value);
+      }
+      const queue = this.#serialQueue.list(value.sessionId);
+      if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
+      const disabled = { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
+      return {
+        ...queue,
+        data: queue.data.map((item) => ({
+          ...item,
+          actions: { update: disabled, delete: disabled },
+        })),
+      };
+    });
   }
 
   managedUnarchive(value: unknown) {
@@ -786,6 +788,8 @@ export class WebReadRequests {
       const { queueAttachmentVersion, ...request } = managedQuerySchema.parse(value);
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
+      if (request.operation === "capabilities" && provider === this.#codex)
+        requireReadDeliveryObservation();
       const result = await provider.query(request);
       if (
         request.operation !== "capabilities" ||

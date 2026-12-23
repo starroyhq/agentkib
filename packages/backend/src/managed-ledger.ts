@@ -14,6 +14,7 @@ import { codexAttributionChanged } from "./scope-versions";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { notifyManagedCommandResolution } from "./sessions/managed-command-resolutions";
 import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
+import { managedLedgerPath } from "./sessions/read-delivery-database";
 import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
@@ -48,8 +49,8 @@ export function openManagedLedger(
   create = false,
   busyTimeout = 3000,
 ): DatabaseSync | null {
-  const directory = path.join(dataDir, "codex-managed");
-  const file = path.join(directory, "executions.sqlite");
+  const file = managedLedgerPath(dataDir);
+  const directory = path.dirname(file);
   if (!existsSync(file) && !create) return null;
   if (create) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -215,8 +216,8 @@ function openManagedLedgerForRead(
   dataDir: string,
   mode: "retained" | "no-wait" = "retained",
 ): DatabaseSync | null {
-  const directory = path.join(dataDir, "codex-managed");
-  const file = path.join(directory, "executions.sqlite");
+  const file = managedLedgerPath(dataDir);
+  const directory = path.dirname(file);
   const reader = mode === "no-wait" ? undefined : managedLedgerReaders.get(path.resolve(dataDir));
   let identity: string;
   try {
@@ -1063,9 +1064,15 @@ export type UnknownManagedCommand = { requestId: string; evidence: Record<string
 export type UnknownManagedCommands = readonly UnknownManagedCommand[];
 export type PendingManagedCommand = UnknownManagedCommand & { phase: "prepared" | "dispatched" };
 
-function queryManagedCommands(dataDir: string, sessionId?: string, includePrepared = false) {
-  return (
-    withManagedLedgerReader(dataDir, (database) => {
+function queryManagedCommands(
+  dataDir: string,
+  sessionId?: string,
+  includePrepared = false,
+  mode?: "no-wait",
+) {
+  const commands = withManagedLedgerReader(
+    dataDir,
+    (database) => {
       // Old receipts remain readable; the next actual write performs schema migration.
       const columns = commandColumns(database);
       if (columns.size === 0) return [];
@@ -1095,15 +1102,18 @@ function queryManagedCommands(dataDir: string, sessionId?: string, includePrepar
           command: { requestId: row.request_id, evidence: isObject(value) ? value : null },
         };
       });
-    }) ?? []
+    },
+    mode,
   );
+  return commands ?? [];
 }
 
 export function readUnknownManagedCommands(
   dataDir: string,
   sessionId: string,
+  mode?: "no-wait",
 ): UnknownManagedCommand[] {
-  return queryManagedCommands(dataDir, sessionId).map(({ command }) => command);
+  return queryManagedCommands(dataDir, sessionId, false, mode).map(({ command }) => command);
 }
 
 export function readPendingManagedCommands(

@@ -1,58 +1,100 @@
 import path from "node:path";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { canonicalize, pathIdentity } from "../../paths";
-import { readManagedRecord, managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { canonicalize } from "../../paths";
+import {
+  readManagedRecord,
+  managedSessionHasUnknownCommands,
+  readUnknownManagedCommands,
+} from "../../managed-ledger";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
 import { directoryDeliveryIdentity } from "../../sessions/read-delivery-ipc";
+import {
+  captureReadDeliveryDirectories,
+  captureReadDeliveryScope,
+  captureReadDeliveryStorage,
+  readDeliveryObservation,
+} from "../../sessions/read-delivery-observation";
+import {
+  assertReadDeliveryDirectory,
+  observeReadDeliveryDirectory,
+  requireReadDeliveryDirectory,
+} from "../../sessions/read-delivery-source";
+import {
+  assertReadDeliveryDatabase,
+  managedLedgerPath,
+  observeReadDeliveryDatabase,
+} from "../../sessions/read-delivery-database";
 import type { BackendStore } from "../../store";
+import { codexGoalCapabilityFacts } from "./codex-goal-capabilities";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
-import { CodexLocationRefusal, type CodexLocationRefusalReason } from "./codex-control-location";
 
 type QueueReadHost = { dataDir: string; store: BackendStore; indexGeneration(): bigint };
 
 export type QueueDirectoryChecks = {
   assertHome(record: Pick<ManagedRecord, "home">): string;
-  cwd(record: ManagedRecord): string;
+  cwd(record: ManagedRecord, observeEntry?: (entry: string | undefined) => void): string;
   homeEntry(): string;
 };
 
-function codexDirectoryIdentity(entry: string, reason: CodexLocationRefusalReason) {
-  try {
-    return directoryDeliveryIdentity(entry, reason);
-  } catch {
-    throw new CodexLocationRefusal(reason);
-  }
-}
-
 export function codexPhysicalHome(home: string) {
-  return codexDirectoryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable);
+  return directoryDeliveryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable, "conflict");
 }
 
-export function codexQueueHome(record: Pick<ManagedRecord, "home">, checks: QueueDirectoryChecks) {
+export function codexQueueHome(
+  record: Pick<ManagedRecord, "home">,
+  checks: QueueDirectoryChecks,
+  observe = false,
+) {
   const homeEntry = path.resolve(checks.homeEntry());
+  if (observe)
+    captureReadDeliveryDirectories(
+      observeReadDeliveryDirectory("home", homeEntry),
+      observeReadDeliveryDirectory("registered-home", record.home),
+    );
   const home = checks.assertHome(record);
   const homeIdentity = codexPhysicalHome(home);
-  if (codexPhysicalHome(homeEntry) !== homeIdentity)
-    throw new CodexLocationRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
-  return { home, homeEntry, homeIdentity };
+  const directory = requireReadDeliveryDirectory("home", homeEntry);
+  const registeredHome = requireReadDeliveryDirectory("registered-home", record.home);
+  if (directory.identity !== homeIdentity || registeredHome.identity !== homeIdentity)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
+  return { home, homeEntry, homeIdentity, directory };
 }
 
 export function codexQueueLocation(
   host: Pick<QueueReadHost, "store">,
   record: ManagedRecord,
   checks: QueueDirectoryChecks,
+  observe = false,
 ) {
-  const { home, homeEntry, homeIdentity } = codexQueueHome(record, checks);
-  const cwd = checks.cwd({ ...record });
-  const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
-  if (pathIdentity(workspace) !== pathIdentity(record.workspace))
-    throw new CodexLocationRefusal("session-workspace-mismatch");
-  const key = JSON.stringify([
-    homeIdentity,
-    codexDirectoryIdentity(cwd, REMOTE_ERROR_CODES.codexSessionDirectoryUnverified),
-    codexDirectoryIdentity(workspace, "session-workspace-mismatch"),
-  ]);
-  return { home, homeEntry, cwd, workspace, homeIdentity, key };
+  const workspaceEntry = host.store.workspacePath(record.workspace_id);
+  const workspaceDirectory = requireReadDeliveryDirectory("workspace", workspaceEntry);
+  const registeredWorkspace = requireReadDeliveryDirectory(
+    "registered-workspace",
+    record.workspace,
+  );
+  if (workspaceDirectory.identity !== registeredWorkspace.identity)
+    throw new HostReadRefusal(
+      REMOTE_ERROR_CODES.nativeSessionWorkspaceMismatch,
+      "workspace-mismatch",
+    );
+  if (observe) {
+    captureReadDeliveryScope(record.id, record.workspace_id);
+    captureReadDeliveryDirectories(workspaceDirectory, registeredWorkspace);
+  }
+  const workspace = canonicalize(workspaceEntry);
+  const { home, homeEntry, homeIdentity, directory } = codexQueueHome(record, checks, observe);
+  let cwdEntry: string | undefined;
+  const cwd = checks.cwd({ ...record }, (entry) => {
+    cwdEntry = entry;
+    if (observe && entry)
+      captureReadDeliveryDirectories(observeReadDeliveryDirectory("execution-directory", entry));
+  });
+  const execution = requireReadDeliveryDirectory("execution-directory", cwdEntry ?? cwd);
+  if (execution.identity !== requireReadDeliveryDirectory("execution-directory", cwd).identity)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexSessionDirectoryUnverified, "ineligible");
+  if (observe) captureReadDeliveryDirectories(execution);
+  const key = JSON.stringify([homeIdentity, execution.identity, workspaceDirectory.identity]);
+  return { home, homeEntry, cwd, workspace, homeIdentity, directory, execution, key };
 }
 
 export function captureCodexQueueRead(
@@ -61,9 +103,9 @@ export function captureCodexQueueRead(
   checks: QueueDirectoryChecks,
   indexedGeneration?: bigint,
 ) {
-  const location = codexQueueLocation(host, record, checks);
+  const location = codexQueueLocation(host, record, checks, true);
   const nativeId = record.native_id;
-  if (!nativeId) throw new Error("native-session-unconfirmed");
+  if (!nativeId) throw new HostReadRefusal("native-session-unconfirmed", "ineligible");
   const key = JSON.stringify([record.id, record.workspace_id, nativeId, location.key]);
   return {
     ...location,
@@ -79,20 +121,21 @@ export function captureCodexQueueRead(
             latest.workspace_id !== record.workspace_id ||
             latest.archived !== record.archived))
       )
-        throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+        throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
       const current = codexQueueLocation(host, latest ?? record, checks);
       if (
         current.homeIdentity !== location.homeIdentity ||
         codexPhysicalHome(location.homeEntry) !== location.homeIdentity
       )
-        throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
-      if (current.key !== location.key) throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
-      if (latest && latest.released !== record.released)
-        throw new Error(
-          latest.released
-            ? REMOTE_ERROR_CODES.sessionReleased
-            : REMOTE_ERROR_CODES.sessionUnavailable,
-        );
+        throw new HostReadRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
+      assertReadDeliveryDirectory(location.execution);
+      if (current.key !== location.key)
+        throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+      if (latest && latest.released !== record.released) {
+        if (latest.released)
+          throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionReleased, "released");
+        throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+      }
     },
   };
 }
@@ -103,7 +146,26 @@ export function observeCodexQueueTarget(
   host: QueueReadHost,
   id: string,
   witness: QueueReadWitness,
+  capabilities = false,
 ) {
+  if (readDeliveryObservation.getStore()) {
+    const index = host.store.readDeliveryIndex;
+    if (!index?.database)
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+    const ledger = observeReadDeliveryDatabase(
+      "managed-ledger",
+      managedLedgerPath(path.resolve(host.dataDir)),
+    );
+    witness.observe("index", () => {
+      assertReadDeliveryDatabase(index);
+      return true;
+    });
+    witness.observe("ledger", () => {
+      assertReadDeliveryDatabase(ledger);
+      return true;
+    });
+    captureReadDeliveryStorage([index, ledger]);
+  }
   witness.observe("index", () => JSON.stringify(host.store.sessions.queueReadFacts(id)));
   witness.observe("registry", () => {
     const indexed = host.store.sessions.get(id);
@@ -129,6 +191,22 @@ export function observeCodexQueueTarget(
       managedSessionHasUnknownCommands(host.dataDir, id, "no-wait"),
     ]);
   });
+  if (capabilities) {
+    witness.observe("ledger", () => {
+      const row = readManagedRecord(host.dataDir, id, "no-wait") as ManagedRecord | null;
+      return JSON.stringify([
+        row?.adopted === true,
+        row?.snapshot?.status === "starting",
+        row?.snapshot?.settingsStaged === true,
+        row?.snapshot?.confirmedTurnPolicy,
+        row?.policy_id,
+        codexGoalCapabilityFacts(row?.goal),
+        readUnknownManagedCommands(host.dataDir, id, "no-wait").some(
+          (command) => command.evidence?.operation !== "delete",
+        ),
+      ]);
+    });
+  }
 }
 
 export function indexedCodexQueueSource(store: BackendStore, id: string) {

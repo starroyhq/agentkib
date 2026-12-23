@@ -1,4 +1,4 @@
-import { leadReportTransferAdapter } from "./agents/lead-report-transfer-adapter";
+import { routeLeadReportTransfer } from "./agents/lead-report-transfer-adapter";
 import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
@@ -2621,7 +2621,7 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
-      reportTransfer: leadReportTransferAdapter({
+      reportTransfer: routeLeadReportTransfer({
         provider: (id) => sessionProviderDeclaration(session(id)?.agent),
         bridge: () => this.#claudeBridge,
         managed: () => this.#claudeManaged,

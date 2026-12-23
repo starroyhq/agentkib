@@ -21,8 +21,10 @@ type RouteSources = {
   managedReports: MessageLeadReports;
 };
 
-export function leadReportTransferAdapter(sources: RouteSources): LeadReportTransferAdapter {
-  const resolve = (sessionId: string): Route | undefined => {
+function resolveLeadReportTransferRoute(
+  sources: RouteSources,
+): (sessionId: string) => Route | undefined {
+  return (sessionId) => {
     const { provider, usesDsh, dshReports, managedReports } = sources;
     const declaration = provider(sessionId);
     const connection = declaration?.connection?.kind;
@@ -35,6 +37,15 @@ export function leadReportTransferAdapter(sources: RouteSources): LeadReportTran
     if (declaration?.projectAgent?.lead)
       return { kind: "message", reports: managedReports, antigravity: connection === "acp" };
   };
+}
+
+export function routeLeadReportTransfer(sources: RouteSources): LeadReportTransferAdapter {
+  return leadReportTransferAdapter(resolveLeadReportTransferRoute(sources));
+}
+
+export function leadReportTransferAdapter(
+  resolve: (sessionId: string) => Route | undefined,
+): LeadReportTransferAdapter {
   return {
     isAntigravity(sessionId) {
       const route = resolve(sessionId);

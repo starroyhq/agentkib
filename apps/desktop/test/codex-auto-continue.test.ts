@@ -123,6 +123,7 @@ import {
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
 import { createLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
+import { queueReadFactsChanged } from "../../../packages/backend/src/sessions/queue-read-world";
 import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
@@ -147,6 +148,8 @@ import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 import { cleanups, fixture, forkId, nativeId } from "./fixtures/codex-auto-continue";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 
 function commandOperations(root: string, sessionId: string) {
   const database = openManagedLedger(root)!;
@@ -3220,7 +3223,7 @@ describe("a Codex Project Agent's thread", () => {
       reason: "usage-limit",
       scope: defaultLeadScope([f.summary.workspace_id]),
     });
-    registry.update(id, (lead) => {
+    seedLeadFixture(registry, id, (lead) => {
       lead.reportDeliveries = [{ reportId, text: "Retained Worker report" }];
     });
     await f.web.closeAsync();
@@ -4247,7 +4250,7 @@ describe("Codex queued messages", () => {
       // receipt is the display origin, so settling by request ID cannot find the card.
       const store = new ClaudeHostStateStore(f.root, String((await f.live()).runtimeBootId));
       const [stateKey] = store.keysWithPrefix(`serial-session-queue:${workerId}:`);
-      store.update(stateKey!, (state) => {
+      seedSerialQueueFixture(store, stateKey!, (state) => {
         const work = state.work.find(({ id }) => id === item!.id)!;
         expect(work.originRequestId).toBe(queued.requestId);
         work.originRequestId = editRequest;
@@ -4469,10 +4472,12 @@ describe("Codex queued messages", () => {
         await entered.promise;
         if (change === "queue text") {
           const original = store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input;
-          const edit = (input: unknown) =>
-            store.update(queueKey!, (state) => {
+          const edit = (input: unknown) => {
+            seedSerialQueueFixture(store, queueKey!, (state) => {
               state.work.find(({ id }) => id === itemId)!.input = input;
             });
+            queueReadFactsChanged(f.root, "queue", [sessionId]);
+          };
           edit([{ type: "text", text: "Edited while reading" }]);
           edit(original);
           expect(store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input).toEqual(

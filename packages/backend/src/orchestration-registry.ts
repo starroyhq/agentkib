@@ -20,6 +20,7 @@ import {
   commitLeadReportEffect,
   mutateLeadReport,
   openLeadReportDraft,
+  returnedReportDeliveries,
   saveLeadWithReportCommit,
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
@@ -954,15 +955,7 @@ export class LeadRegistry {
     const evidence = verify(structuredClone(lead));
     if (!evidence) return false;
     commitLeadReportEffect(lead, "return", evidence, () => {
-      const deliveries = (lead.reportDeliveries ??= []);
-      const open = deliveries.find(
-        ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
-      );
-      deliveries.splice(
-        open ? deliveries.indexOf(open) : deliveries.length,
-        0,
-        structuredClone(report),
-      );
+      lead.reportDeliveries = returnedReportDeliveries(lead, report);
     });
     if (this.recordsActivationWork) recordActivationReports(database, lead, previous);
     lead.revision++;
@@ -1116,12 +1109,18 @@ export class LeadRegistry {
         report,
         (current, index, database) => {
           const entry = current.reportDeliveries![index]!;
-          const permit = permitReportRemoval(database, current, entry, report, "retain");
+          const proposal = structuredClone(current);
+          const affected = proposal.reportDeliveries![index]!;
+          if (affected.attempted)
+            affected.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+          else pruneUnattemptedReports(proposal, departed, addLeadRecord);
+          const permit = permitReportRemoval(database, current, entry, report, "retain", {
+            next: proposal,
+            departed,
+          });
           if (!permit) return;
           commitLeadReportEffect(current, "clear", permit, () => {
-            if (entry.attempted)
-              entry.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
-            else pruneUnattemptedReports(current, departed, addLeadRecord);
+            Object.assign(current, proposal);
           });
           return true;
         },
@@ -1138,38 +1137,42 @@ export class LeadRegistry {
       );
       if (!stillDeparted.size || !awaitsProviderResume(entry)) return;
       const disposition = !entry.attempted ? "remove" : refused ? "renew" : "retain";
-      const permit = permitReportRemoval(database, current, entry, report, disposition);
+      const proposal = structuredClone(current);
+      const affected = proposal.reportDeliveries![index]!;
+      if (!affected.attempted) pruneUnattemptedReports(proposal, stillDeparted, addLeadRecord);
+      else if (!refused) {
+        proposal.reportDeliveries!.splice(index, 1);
+        retainReportTexts(proposal, [affected.text]);
+        addLeadRecord(proposal, "report-delivery", null, id, "retained", {
+          phase: "confirmation",
+          code: "control-outcome-unconfirmed",
+        });
+      } else {
+        delete affected.attempted;
+        pruneUnattemptedReports(proposal, stillDeparted, addLeadRecord);
+        if (proposal.reportDeliveries?.includes(affected)) {
+          // The original ID may already bind the old body in the receipt or report-view ledger.
+          addLeadRecord(
+            proposal,
+            "report-delivery",
+            null,
+            id,
+            "not-dispatched",
+            departedReportFailure,
+          );
+          affected.reportId = randomUUID();
+          delete affected.failure;
+          delete affected.attempts;
+          delete affected.retryAt;
+        }
+      }
+      const permit = permitReportRemoval(database, current, entry, report, disposition, {
+        next: proposal,
+        departed: stillDeparted,
+      });
       if (!permit) return;
       return commitLeadReportEffect(current, "clear", permit, () => {
-        if (!entry.attempted) {
-          pruneUnattemptedReports(current, stillDeparted, addLeadRecord);
-          return true;
-        }
-        if (!refused) {
-          current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
-          retainReportTexts(current, [entry.text]);
-          addLeadRecord(current, "report-delivery", null, id, "retained", {
-            phase: "confirmation",
-            code: "control-outcome-unconfirmed",
-          });
-          return true;
-        }
-        delete entry.attempted;
-        pruneUnattemptedReports(current, stillDeparted, addLeadRecord);
-        if (!current.reportDeliveries?.includes(entry)) return true;
-        // The original ID may already bind the old body in the receipt or report-view ledger.
-        addLeadRecord(
-          current,
-          "report-delivery",
-          null,
-          id,
-          "not-dispatched",
-          departedReportFailure,
-        );
-        entry.reportId = randomUUID();
-        delete entry.failure;
-        delete entry.attempts;
-        delete entry.retryAt;
+        Object.assign(current, proposal);
         return true;
       });
     });

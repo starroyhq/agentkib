@@ -15,7 +15,11 @@ import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { ReportDelivery } from "../report-delivery";
 import { transferWorkerReportViews } from "../worker-report-ledger";
 import { leadReportRequestId } from "./lead-report-identities";
-import { commitLeadReportEffect, mutateLeadReport } from "./lead-report-commit";
+import {
+  authorizeReportDraftEffect,
+  commitLeadReportEffect,
+  mutateLeadReport,
+} from "./lead-report-commit";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -24,7 +28,6 @@ import {
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { transitionAuthority } from "../sessions/transition-authority";
 import { stableJson } from "../sessions/control-fingerprint";
 
 function members(batch: LeadReportBatch): string[] {
@@ -299,25 +302,29 @@ export class LeadReportTransfers {
       deliveries,
       views,
     ]);
-    const authority = transitionAuthority({
-      kind: "report",
-      action: "transfer",
-      identity:
-        expected.length === original.length &&
-        original.every((report, index) => sameReportVersion(report, expected[index]!))
-          ? "match"
-          : "identity-changed",
-      source:
-        database.isTransaction && next.previousLeadSessionId === source.sessionId
-          ? "independent"
-          : "missing",
-      attempted: false,
-      hasTarget: false,
-      objectId,
-      writeSet: writes,
-    });
-    if (authority.effect !== "allow-transfer") throw new Error("control-outcome-unconfirmed");
-    commitLeadReportEffect(next, "transfer", { permit: authority.permit, objectId, writes }, () => {
+    const permit = authorizeReportDraftEffect(
+      database,
+      next,
+      {
+        action: "transfer",
+        identity:
+          expected.length === original.length &&
+          original.every((report, index) => sameReportVersion(report, expected[index]!))
+            ? "match"
+            : "identity-changed",
+        source:
+          database.isTransaction && next.previousLeadSessionId === source.sessionId
+            ? "independent"
+            : "missing",
+        attempted: false,
+        hasTarget: false,
+        objectId,
+        writeSet: writes,
+      },
+      { reportDeliveries: deliveries },
+    );
+    if (!permit) throw new Error("control-outcome-unconfirmed");
+    commitLeadReportEffect(next, "transfer", permit, () => {
       for (const { report, ids } of views) {
         transferWorkerReportViews(
           database,
@@ -427,23 +434,28 @@ export class LeadReportTransfers {
               scope: [current.sessionId, current.deviceId, current.createdAt, current.revision],
               writes,
             });
-            const authority = transitionAuthority({ kind: "report", ...facts });
-            if (authority.effect !== "allow-settle") return;
-            commitLeadReportEffect(
-              current,
-              "settle",
-              { permit: authority.permit, objectId: facts.objectId, writes },
-              () => {
-                if (state === "delivered") reports.splice(index, 1);
-                else {
-                  const report = reports[index]!;
-                  delete report.verifyTarget;
-                  if (!expected.mergedIds?.length) delete report.attempted;
-                  delete report.retryAt;
-                  delete report.failure;
-                }
-              },
-            );
+            const planned = { ...currentReport };
+            delete planned.verifyTarget;
+            if (!expected.mergedIds?.length) delete planned.attempted;
+            delete planned.retryAt;
+            delete planned.failure;
+            const permit = authorizeReportDraftEffect(database, current, facts, {
+              reportDeliveries:
+                state === "delivered"
+                  ? reports.filter((_, candidate) => candidate !== index)
+                  : reports.map((item, candidate) => (candidate === index ? planned : item)),
+            });
+            if (!permit) return;
+            commitLeadReportEffect(current, "settle", permit, () => {
+              if (state === "delivered") reports.splice(index, 1);
+              else {
+                const report = reports[index]!;
+                delete report.verifyTarget;
+                if (!expected.mergedIds?.length) delete report.attempted;
+                delete report.retryAt;
+                delete report.failure;
+              }
+            });
             return true;
           },
           true,

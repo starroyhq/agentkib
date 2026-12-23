@@ -3,10 +3,9 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
 import { truncateUtf8 } from "../session-event-values";
 import { userTodoChoiceLabel } from "./user-todo-actions";
-import { commitLeadReportEffect } from "./lead-report-commit";
+import { authorizeReportDraftEffect, commitLeadReportEffect } from "./lead-report-commit";
 import { recentUserTodoDecisions, type StoredUserTodo } from "./user-todo-store";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { transitionAuthority } from "../sessions/transition-authority";
 
 type BriefingRecord = { text: string; at?: number };
 export type BriefingEvidence = {
@@ -164,12 +163,11 @@ export function prependLeadTransferBriefing(
     ],
     writes,
   });
-  const decision = transitionAuthority({ kind: "report", ...facts });
-  if (decision.effect !== "allow-briefing") throw new Error("control-outcome-unconfirmed");
-  commitLeadReportEffect(
-    lead,
-    "briefing",
-    { permit: decision.permit, objectId: facts.objectId, writes },
-    () => (lead.reportDeliveries ??= []).unshift(briefing),
+  const permit = authorizeReportDraftEffect(database, lead, facts, {
+    reportDeliveries: [briefing, ...(lead.reportDeliveries ?? [])],
+  });
+  if (!permit) throw new Error("control-outcome-unconfirmed");
+  commitLeadReportEffect(lead, "briefing", permit, () =>
+    (lead.reportDeliveries ??= []).unshift(briefing),
   );
 }

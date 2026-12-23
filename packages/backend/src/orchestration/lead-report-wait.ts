@@ -3,16 +3,16 @@ import { reportDeliverySources, reportPartsSources } from "./report-sources";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { DatabaseSync } from "node:sqlite";
 import { permitReportRemoval, reportTransitionFacts } from "./report-transition-authority";
-import { transitionAuthority } from "../sessions/transition-authority";
 import { leadReportRequestId } from "./report-request-id";
-import { commitLeadReportEffect } from "./lead-report-commit";
+import { authorizeReportDraftEffect, commitLeadReportEffect } from "./lead-report-commit";
+import { planLeadAutoTurn, type LeadAutoTurnPlan } from "./lead-auto-turns";
 
 export function settleLeadReportDelivery(
   registry: LeadRegistry,
   owner: Lead,
   report: ReportDelivery,
   countTurn: boolean,
-  commitTurn: (current: Lead) => boolean,
+  commitTurn: (current: Lead, turn: LeadAutoTurnPlan) => boolean,
   verify?: (database: DatabaseSync) => void,
 ): "changed" | "delivered" | undefined {
   return registry.updateMatchingReport(
@@ -42,17 +42,16 @@ export function settleLeadReportDelivery(
         ],
         writes,
       });
-      const decision = transitionAuthority({ kind: "report", ...facts });
-      if (decision.effect !== "allow-settle") return;
-      const counted = commitLeadReportEffect(
-        current,
-        "settle",
-        { permit: decision.permit, objectId: facts.objectId, writes },
-        () => {
-          current.reportDeliveries!.splice(index, 1);
-          return countTurn && commitTurn(current);
-        },
-      );
+      const turn = countTurn ? planLeadAutoTurn(current) : undefined;
+      const permit = authorizeReportDraftEffect(database, current, facts, {
+        reportDeliveries: current.reportDeliveries!.filter((_, candidate) => candidate !== index),
+        turn,
+      });
+      if (!permit) return;
+      const counted = commitLeadReportEffect(current, "settle", permit, () => {
+        current.reportDeliveries!.splice(index, 1);
+        return turn ? commitTurn(current, turn) : false;
+      });
       return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
     },
     true,
@@ -133,7 +132,7 @@ export function reportDeliveryBoundary(
   registry: LeadRegistry,
   lead: Lead,
   report: ReportDelivery,
-  commitTurn: (current: Lead) => boolean,
+  commitTurn: (current: Lead, turn: LeadAutoTurnPlan) => boolean,
 ) {
   let verify: ((database: DatabaseSync) => void) | undefined;
   return {

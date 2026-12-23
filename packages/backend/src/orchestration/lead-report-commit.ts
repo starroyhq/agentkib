@@ -1,5 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
+import type { ReportDelivery } from "../report-delivery";
+import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import { registerManagedCommitter } from "../managed/transition-write-sink";
 import { stableJson } from "../sessions/control-fingerprint";
 import {
@@ -9,12 +11,12 @@ import {
   type ReportDraftAction,
   type TransitionPermit,
 } from "../sessions/transition-authority";
+import type { ReportTransitionFacts } from "./report-transition-authority";
+import type { LeadAutoTurnPlan } from "./lead-auto-turns";
 
 type StoredLead = Omit<Lead, "lanes"> & { lanes: unknown[] };
 export type ReportDraftEvidence = {
-  permit: TransitionPermit;
-  objectId: string;
-  writes: readonly string[];
+  readonly permit: TransitionPermit;
 };
 type ProvenDraftAction = "settle" | "return" | "transfer" | "briefing" | "clear" | "park";
 const requiresReportEvidence: ReadonlySet<ReportDraftAction> = new Set<ProvenDraftAction>([
@@ -26,7 +28,7 @@ const requiresReportEvidence: ReadonlySet<ReportDraftAction> = new Set<ProvenDra
   "park",
 ]);
 
-function reportState(lead: Readonly<StoredLead> | null) {
+export function reportDraftState(lead: Readonly<StoredLead> | null) {
   return {
     reportDeliveries: lead?.reportDeliveries ?? [],
     providerParkedReports: lead?.providerParkedReports ?? [],
@@ -42,12 +44,24 @@ function reportState(lead: Readonly<StoredLead> | null) {
   };
 }
 
+type ReportDraftState = ReturnType<typeof reportDraftState>;
+type ReportDraftExpectation = Partial<ReportDraftState> & { turn?: LeadAutoTurnPlan };
+type ReportCommitEvidence = {
+  database: DatabaseSync;
+  current: () => boolean;
+  scope: string;
+  expected: ReportDraftState;
+};
+const reportEvidence = new WeakMap<TransitionPermit, ReportCommitEvidence>();
+
 type Draft = {
   database: DatabaseSync;
   id: string;
   generation: string;
   original: string | null;
-  reports: ReturnType<typeof reportState>;
+  current: () => boolean;
+  reports: ReportDraftState;
+  poisoned?: true;
 };
 const drafts = new WeakMap<Readonly<StoredLead>, Draft>();
 
@@ -90,9 +104,9 @@ export function openLeadReportDraft(
   const origin = transferringFrom ? read.get(transferringFrom) : row;
   const previous =
     typeof origin?.record === "string" ? (JSON.parse(origin.record) as StoredLead) : null;
-  const reports = reportState(lead);
+  const reports = reportDraftState(lead);
   if (
-    !same(reports, reportState(previous)) ||
+    !same(reports, reportDraftState(previous)) ||
     (transferringFrom && (row || !previous || lead.previousLeadSessionId !== transferringFrom)) ||
     (!transferringFrom && previous && previous.createdAt !== lead.createdAt)
   )
@@ -102,6 +116,7 @@ export function openLeadReportDraft(
     id: lead.sessionId,
     generation: lead.createdAt,
     original: typeof row?.record === "string" ? row.record : null,
+    current: captureManagedWriteEpoch(database),
     reports: structuredClone(reports),
   });
 }
@@ -110,11 +125,66 @@ function assertDraft(database: DatabaseSync, lead: StoredLead): void {
   const draft = drafts.get(lead);
   if (
     draft?.database !== database ||
+    draft.poisoned ||
+    !draft.current() ||
     draft.id !== lead.sessionId ||
     draft.generation !== lead.createdAt ||
-    !same(draft.reports, reportState(lead))
+    !same(draft.reports, reportDraftState(lead))
   )
     throw new Error("managed-report-effect-required");
+}
+
+function reportScope(lead: Readonly<Lead>): string {
+  return stableJson([
+    lead.sessionId,
+    lead.createdAt,
+    lead.deviceId,
+    lead.revision,
+    reportDraftState(lead),
+  ]);
+}
+
+/** Attach a planned report projection to the permission before any effect runs. */
+export function authorizeReportDraftEffect(
+  database: DatabaseSync,
+  lead: Readonly<Lead>,
+  facts: ReportTransitionFacts & { action: ProvenDraftAction },
+  plan: ReportDraftExpectation,
+): ReportDraftEvidence | undefined {
+  if (!database.isTransaction) return;
+  const { turn, ...fields } = plan;
+  const before = reportDraftState(lead);
+  const expected = structuredClone({
+    ...before,
+    ...fields,
+    ...(turn && { ...turn, recentAutoTurns: turn.recentAutoTurns ?? [] }),
+  });
+  if (
+    (turn && (facts.action !== "settle" || !facts.writeSet.includes("report:turn:count"))) ||
+    expected.autoTurns !== before.autoTurns + Number(!!turn)
+  )
+    return;
+  const scope = reportScope(lead);
+  const objectId = stableJson([scope, facts.objectId, expected]);
+  const decision = transitionAuthority({ kind: "report", ...facts, objectId });
+  if (decision.effect !== `allow-${facts.action}` || !("permit" in decision) || !decision.permit)
+    return;
+  reportEvidence.set(decision.permit, {
+    database,
+    current: captureManagedWriteEpoch(database),
+    scope,
+    expected,
+  });
+  return { permit: decision.permit };
+}
+
+export function returnedReportDeliveries(lead: Readonly<Lead>, report: ReportDelivery) {
+  const deliveries = [...(lead.reportDeliveries ?? [])];
+  const open = deliveries.findIndex(
+    ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
+  );
+  deliveries.splice(open < 0 ? deliveries.length : open, 0, structuredClone(report));
+  return deliveries;
 }
 
 /** Seal a domain operation's delta on this draft. Unscoped caller changes cannot be included. */
@@ -133,14 +203,40 @@ export function commitLeadReportEffect<T>(
   evidence: ReportDraftEvidence,
   apply: () => T,
 ): T {
-  consumeTransitionPermit(evidence.permit, action, evidence.objectId, evidence.writes);
-  return applyLeadReportEffect(lead, action, apply);
+  const proof = reportEvidence.get(evidence.permit);
+  const draft = drafts.get(lead);
+  if (
+    !draft ||
+    proof?.database !== draft.database ||
+    !proof.current() ||
+    proof.scope !== reportScope(lead)
+  )
+    throw new Error("managed-report-effect-required");
+  assertDraft(draft.database, lead);
+  consumeTransitionPermit(
+    evidence.permit,
+    action,
+    evidence.permit.objectId,
+    evidence.permit.writeSet,
+  );
+  reportEvidence.delete(evidence.permit);
+  try {
+    return applyLeadReportEffect(lead, action, () => {
+      const result = apply();
+      const actual = reportDraftState(lead);
+      if (!proof.current() || !same(proof.expected, actual))
+        throw new Error("managed-report-effect-required");
+      return result;
+    });
+  } catch (error) {
+    draft.poisoned = true;
+    throw error;
+  }
 }
 
 function applyLeadReportEffect<T>(lead: Lead, action: ReportDraftAction, apply: () => T): T {
   const draft = drafts.get(lead);
   if (!draft) return apply();
-  if (!draft.database.isTransaction) throw new Error("managed-report-effect-required");
   assertDraft(draft.database, lead);
   const removedLanes =
     action === "prune" && draft.original
@@ -153,7 +249,7 @@ function applyLeadReportEffect<T>(lead: Lead, action: ReportDraftAction, apply: 
   if (action === "prune" && !removedLanes?.size) throw new Error("managed-report-effect-required");
   const previous = draft.reports;
   const result = apply();
-  const next = reportState(lead);
+  const next = reportDraftState(lead);
   const writes = reportDraftWrites(previous, next);
   if (writes.length) {
     const subject = stableJson([
@@ -193,19 +289,24 @@ export function saveLeadWithReportCommit(
   if (after === before) return;
   const draft = drafts.get(draftLead);
   const validBase =
-    draft && draft.database === database && draft.id === sessionId && draft.original === before;
+    draft &&
+    !draft.poisoned &&
+    draft.database === database &&
+    draft.current() &&
+    draft.id === sessionId &&
+    draft.original === before;
   const validDraft =
     validBase &&
     next &&
     next.sessionId === sessionId &&
     draft.generation === next.createdAt &&
-    same(draft.reports, reportState(next));
+    same(draft.reports, reportDraftState(next));
   const canRemove =
     validBase &&
     removal &&
     before &&
     draft.generation === draftLead.createdAt &&
-    same(draft.reports, reportState(draftLead));
+    same(draft.reports, reportDraftState(draftLead));
   drafts.delete(draftLead);
   if (!database.isTransaction || !(next ? validDraft : canRemove))
     throw new Error("managed-report-effect-required");

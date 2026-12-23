@@ -6,6 +6,7 @@ import { returnedLeadReportId } from "./lead-report-identities";
 import { leadReportPauseAllows, type QueuedReportRouting } from "../report-delivery";
 import { hasWorkerReportRequest, readWorkerReportRequestMembers } from "../worker-report-ledger";
 import { reportTransitionFacts } from "./report-transition-authority";
+import { authorizeReportDraftEffect, returnedReportDeliveries } from "./lead-report-commit";
 import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
 import { controlReceiptFingerprint, stableJson } from "../sessions/control-fingerprint";
 import { queueFact, readQueueFact, type QueueEvidenceRow } from "../sessions/queue-evidence-row";
@@ -266,9 +267,9 @@ export function retainReturnedLeadReport(
         ],
         writes: ["report:delivery:insert"],
       });
-      const decision = transitionAuthority({ kind: "report", ...facts });
-      if (decision.effect === "allow-return")
-        return { permit: decision.permit, objectId: facts.objectId, writes: facts.writeSet };
+      return authorizeReportDraftEffect(database, lead, facts, {
+        reportDeliveries: returnedReportDeliveries(lead, returned),
+      });
     },
   );
   if (!returnedToLead) throw new Error("control-outcome-unconfirmed");

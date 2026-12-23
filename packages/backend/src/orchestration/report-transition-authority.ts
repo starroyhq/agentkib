@@ -1,9 +1,9 @@
-import type { ReportDelivery } from "../report-delivery";
+import { retainReportTexts, type ReportDelivery } from "../report-delivery";
 import type { TransitionReportAction } from "../sessions/transition-authority";
 import { stableJson } from "../sessions/control-fingerprint";
-import { transitionAuthority } from "../sessions/transition-authority";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
+import { authorizeReportDraftEffect, reportDraftState } from "./lead-report-commit";
 
 export type ReportTransitionAction = TransitionReportAction;
 
@@ -61,12 +61,27 @@ function sameIds(actual: readonly string[], expected: readonly string[] | undefi
   );
 }
 
+function departedSources(
+  report: ReportDelivery,
+  lead: Readonly<Lead>,
+  departed: ReadonlySet<string>,
+) {
+  const hasDeparted = (id: string) =>
+    departed.has(id) && !lead.lanes.some((lane) => lane.id === id);
+  return (
+    report.sourceLaneIds?.some(hasDeparted) ||
+    report.parts?.some(({ sourceLaneIds }) => sourceLaneIds?.some(hasDeparted))
+  );
+}
+
 /**
  * The report writer uses this gate before choosing an effect. It proves the
  * immutable report identity first and leaves missing or contradictory evidence
  * in a hold state. Callers still perform their own provider-specific checks.
  */
-export function reportTransitionFacts(evidence: ReportTransitionEvidence): ReportTransitionFacts {
+export function reportTransitionFacts<A extends ReportTransitionAction>(
+  evidence: ReportTransitionEvidence & { action: A },
+): ReportTransitionFacts & { action: A } {
   const { report, action } = evidence;
   let identity: ReportIdentity = "match";
   if (report.reportId !== evidence.expectedReportId) identity = "stale-report";
@@ -106,7 +121,14 @@ export function permitReportRemoval(
   report: Readonly<ReportDelivery>,
   expected: Readonly<ReportDelivery>,
   disposition: "remove" | "retain" | "renew",
+  group?: { next: Readonly<Lead>; departed: ReadonlySet<string> },
 ) {
+  const deliveries = current.reportDeliveries ?? [];
+  const index = deliveries.findIndex((entry) => stableJson(entry) === stableJson(report));
+  if (index < 0 || deliveries.filter(({ reportId }) => reportId === report.reportId).length !== 1)
+    return;
+  if (group && !validDepartedReportGroup(current, index, disposition, group)) return;
+  if (!group && disposition !== "remove") return;
   const writes = [`report:delivery:${disposition}`];
   const facts = reportTransitionFacts({
     action: "clear",
@@ -119,7 +141,66 @@ export function permitReportRemoval(
     scope: [current.sessionId, current.createdAt, current.deviceId, current.revision],
     writes,
   });
-  const decision = transitionAuthority({ kind: "report", ...facts });
-  if (decision.effect === "allow-clear")
-    return { permit: decision.permit, objectId: facts.objectId, writes };
+  return authorizeReportDraftEffect(
+    database,
+    current,
+    facts,
+    group
+      ? reportDraftState(group.next)
+      : {
+          reportDeliveries: deliveries.filter((_, candidate) => candidate !== index),
+        },
+  );
+}
+
+function validDepartedReportGroup(
+  current: Readonly<Lead>,
+  index: number,
+  disposition: "remove" | "retain" | "renew",
+  { departed, next }: { next: Readonly<Lead>; departed: ReadonlySet<string> },
+) {
+  const before = current.reportDeliveries ?? [];
+  const active = next.reportDeliveries ?? [];
+  const primary = before[index]!;
+  if (primary.quitLaneId || !departedSources(primary, current, departed)) return false;
+  const affected = (report: ReportDelivery) =>
+    report === primary ||
+    (!report.attempted && !report.quitLaneId && departedSources(report, current, departed));
+  const oldById = new Map(before.map((item) => [item.reportId, item]));
+  const nextById = new Map(active.map((item) => [item.reportId, item]));
+  if (oldById.size !== before.length || nextById.size !== active.length) return false;
+  const retained = before.filter((item) => !affected(item));
+  const same = (a: unknown, b: unknown) => stableJson(a) === stableJson(b);
+  if (
+    !same(
+      retained,
+      active.filter((item) => {
+        const previous = oldById.get(item.reportId);
+        return previous && !affected(previous);
+      }),
+    )
+  )
+    return false;
+  const removed = before.filter((item) => !nextById.has(item.reportId));
+  const newlyRetained = structuredClone(current);
+  const archived = removed.filter(
+    (item) =>
+      !item.parts?.length || (item === primary && item.attempted && disposition === "retain"),
+  );
+  if (archived.length)
+    retainReportTexts(
+      newlyRetained,
+      archived.map(({ text }) => text),
+    );
+  return (
+    same(next.legacyUnconfirmedReports, newlyRetained.legacyUnconfirmedReports) &&
+    same(next.pendingReports, current.pendingReports) &&
+    same(next.pendingReportParts, current.pendingReportParts) &&
+    same(next.providerParkedReports, current.providerParkedReports) &&
+    same(next.pendingQuitReports, current.pendingQuitReports) &&
+    same(next.deliveringReports, current.deliveringReports) &&
+    next.reportRetryable === current.reportRetryable &&
+    same(next.recentAutoTurns, current.recentAutoTurns) &&
+    same(next.autoTurnWarning, current.autoTurnWarning)
+  );
 }

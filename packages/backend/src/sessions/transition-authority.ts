@@ -373,6 +373,34 @@ const reportDraftFields = {
 
 export type ReportDraftAction = keyof typeof reportDraftFields;
 
+function reportMembersInOrder(old: readonly ReportDelivery[], next: readonly ReportDelivery[]) {
+  const nextIds = new Set(next.map(({ reportId }) => reportId));
+  const oldIds = new Set(old.map(({ reportId }) => reportId));
+  return (
+    stableJson(
+      old.filter(({ reportId }) => nextIds.has(reportId)).map(({ reportId }) => reportId),
+    ) ===
+    stableJson(next.filter(({ reportId }) => oldIds.has(reportId)).map(({ reportId }) => reportId))
+  );
+}
+
+function parkedReportsRestored(before: ReportDraftState, after: ReportDraftState) {
+  const { providerParkedReports: old } = before;
+  const { providerParkedReports: next } = after;
+  const same = (a: unknown, b: unknown) => stableJson(a) === stableJson(b);
+  if (same(old, next)) return true;
+  const remaining = new Set(next.map(({ reportId }) => reportId));
+  const restored = old.filter(({ reportId }) => !remaining.has(reportId));
+  return (
+    same(
+      next,
+      old.filter(({ reportId }) => remaining.has(reportId)),
+    ) &&
+    same(after.reportDeliveries, [...restored, ...before.reportDeliveries]) &&
+    heldFields.every((field) => same(before[field], after[field]))
+  );
+}
+
 function reportDraftDeltaAllowed(
   action: ReportDraftAction,
   before: ReportDraftState,
@@ -386,6 +414,7 @@ function reportDraftDeltaAllowed(
   const changed = old.filter((item) => !same(item, nextReports.get(item.reportId)));
   const oldIds = new Set(old.map(({ reportId }) => reportId));
   const added = next.filter(({ reportId }) => !oldIds.has(reportId));
+  if (nextReports.size !== next.length) return false;
   switch (action) {
     case "attempt":
       return (
@@ -427,26 +456,46 @@ function reportDraftDeltaAllowed(
     case "return":
     case "briefing":
       return added.length === 1 && !changed.length;
-    case "collect":
-    case "seal":
+    case "seal": {
+      if (added.length || changed.length !== 1 || !reportMembersInOrder(old, next)) return false;
+      const original = changed[0]!;
+      const sealed = nextReports.get(original.reportId);
       return (
-        (action === "collect" || !added.length) &&
-        changed.every(
-          (item) =>
-            !item.attempted &&
-            !item.verifyTarget &&
-            Number.isFinite(item.notBefore) &&
-            nextReports.has(item.reportId),
-        )
+        !original.attempted &&
+        !original.verifyTarget &&
+        Number.isFinite(original.notBefore) &&
+        !!sealed &&
+        sealed.notBefore === undefined &&
+        sealed.batchDeadline === original.notBefore
       );
-    case "resume":
+    }
+    case "collect":
       return changed.every(
         (item) =>
           !item.attempted &&
           !item.verifyTarget &&
-          item.failure?.code === "usage-limit" &&
-          (nextReports.has(item.reportId) ||
-            next.some((merged) => merged.parts?.some(({ text }) => text === item.text))),
+          Number.isFinite(item.notBefore) &&
+          nextReports.has(item.reportId),
+      );
+    case "resume":
+      return (
+        parkedReportsRestored(before, after) &&
+        changed.every(
+          (item) =>
+            !item.attempted &&
+            !item.verifyTarget &&
+            item.failure?.code === "usage-limit" &&
+            (nextReports.has(item.reportId) ||
+              next.some((merged) => merged.parts?.some(({ text }) => text === item.text))),
+        )
+      );
+    case "count":
+      return after.autoTurns === before.autoTurns + 1;
+    case "resetCount":
+      return (
+        after.autoTurns === 0 &&
+        same(after.recentAutoTurns, []) &&
+        after.autoTurnWarning === undefined
       );
     case "prune":
       return (

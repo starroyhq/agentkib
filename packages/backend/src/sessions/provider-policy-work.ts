@@ -2,8 +2,10 @@ import { commitQueueStoreChange } from "./queue-store-commit";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import {
+  authorizeReportDraftEffect,
   commitLeadReportEffect,
   openLeadReportDraft,
+  reportDraftState,
   saveLeadWithReportCommit,
 } from "../orchestration/lead-report-commit";
 import { observeAttempt, permits } from "./evidence-adjudication";
@@ -640,19 +642,23 @@ export function parkProviderWork(
       proposal.pendingReports,
       proposal.pendingReportParts,
     ]);
-    const authority = transitionAuthority({
-      kind: "report",
-      action: "park",
-      identity: "match",
-      source: db.isTransaction ? "independent" : "missing",
-      attempted: false,
-      hasTarget: false,
-      objectId,
-      writeSet: writes,
-    });
-    if (authority.effect !== "allow-park") throw new Error("control-outcome-unconfirmed");
     openLeadReportDraft(db, lead);
-    commitLeadReportEffect(lead, "park", { permit: authority.permit, objectId, writes }, () =>
+    const permit = authorizeReportDraftEffect(
+      db,
+      lead,
+      {
+        action: "park",
+        identity: "match",
+        source: db.isTransaction ? "independent" : "missing",
+        attempted: false,
+        hasTarget: false,
+        objectId,
+        writeSet: writes,
+      },
+      reportDraftState(proposal),
+    );
+    if (!permit) throw new Error("control-outcome-unconfirmed");
+    commitLeadReportEffect(lead, "park", permit, () =>
       Object.assign(lead, proposal, { resumeOnMessage: proposal.resumeOnMessage }),
     );
     lead.revision++;

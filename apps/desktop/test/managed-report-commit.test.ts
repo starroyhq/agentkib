@@ -1,0 +1,147 @@
+// @vitest-environment node
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import {
+  LeadRegistry,
+  defaultLeadScope,
+} from "../../../packages/backend/src/orchestration-registry";
+import {
+  commitLeadReportEffect,
+  mutateLeadReport,
+  type ReportDraftEvidence,
+} from "../../../packages/backend/src/orchestration/lead-report-commit";
+import { permitReportRemoval } from "../../../packages/backend/src/orchestration/report-transition-authority";
+import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
+import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestration/lead-report-wait";
+import { sealReportBatch } from "../../../packages/backend/src/report-delivery";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+
+const temporary: string[] = [];
+afterEach(() => {
+  for (const root of temporary.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+const first = { reportId: "first", text: "original first draft", notBefore: 2_000 };
+const second = { reportId: "second", text: "distinct second draft" };
+const parked = { reportId: "parked", text: "retained until explicit restore" };
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "agentkib-report-write-"));
+  temporary.push(root);
+  const registry = new LeadRegistry(root, "boot");
+  const { sessionId } = registry.create({
+    sessionId: "lead",
+    deviceId: "device",
+    createdAt: "2026-12-04T12:00:00.000Z",
+    scope: defaultLeadScope(["workspace"]),
+    paused: true,
+    reason: "user-paused",
+  });
+  seedLeadFixture(registry, sessionId, (lead) => {
+    lead.reportDeliveries = [first, second];
+    lead.providerParkedReports = [parked];
+  });
+  const reread = () => new LeadRegistry(root, "boot").get(sessionId)!;
+  return { registry, sessionId, reread, before: reread() };
+}
+
+it.each(["matching", "different", "earlier revision", "same revision after rollback"] as const)(
+  "applies a report removal only to its permitted item and transaction (%s)",
+  (kind) => {
+    const { registry, sessionId, reread, before } = fixture();
+    let old: ReportDraftEvidence | undefined;
+    if (kind === "earlier revision") {
+      registry.updateReports(sessionId, (lead, _keys, database) => {
+        old = permitReportRemoval(database, lead, lead.reportDeliveries![0]!, first, "remove");
+      });
+    } else if (kind === "same revision after rollback") {
+      registry.updateMatchingReport(before, first, (lead, index, database) => {
+        old = permitReportRemoval(database, lead, lead.reportDeliveries![index]!, first, "remove");
+        return undefined;
+      });
+      expect(reread()).toEqual(before);
+    }
+    if (kind.includes("revision")) expect(old).toBeDefined();
+    const afterPreparation = reread();
+    const perform = () =>
+      registry.updateReports(sessionId, (lead, _keys, database) => {
+        const evidence =
+          old ?? permitReportRemoval(database, lead, lead.reportDeliveries![0]!, first, "remove");
+        expect(evidence).toBeDefined();
+        commitLeadReportEffect(lead, "clear", evidence!, () => {
+          lead.reportDeliveries!.splice(kind === "different" ? 1 : 0, 1);
+        });
+      });
+    if (kind === "matching") {
+      perform();
+      expect(reread()).toMatchObject({ reportDeliveries: [second], revision: before.revision + 1 });
+    } else {
+      expect(perform).toThrow("managed-report-effect-required");
+      expect(reread()).toEqual(afterPreparation);
+    }
+  },
+);
+
+it.each(["matching", "swap remaining", "extra turns"] as const)(
+  "commits only the expected ordinary settlement delta (%s)",
+  (kind) => {
+    const { registry, reread, before } = fixture();
+    const settle = () =>
+      settleLeadReportDelivery(registry, before, first, true, (current, turn) => {
+        const milestone = countLeadAutoTurn(current, turn);
+        if (kind === "swap remaining") current.reportDeliveries = [first];
+        if (kind === "extra turns") current.autoTurns += 2;
+        return milestone;
+      });
+    if (kind === "matching") {
+      expect(settle()).toBe("delivered");
+      expect(reread()).toMatchObject({ reportDeliveries: [second], autoTurns: 1 });
+    } else {
+      expect(settle).toThrow("managed-report-effect-required");
+      expect(reread()).toEqual(before);
+    }
+  },
+);
+
+it.each([
+  "restore parked",
+  "discard parked",
+  "seal open",
+  "repeat seal",
+  "reorder while sealing",
+] as const)("preserves the exact member transitions of resume or seal (%s)", (kind) => {
+  const { registry, sessionId, reread, before } = fixture();
+  const perform = () =>
+    registry.update(sessionId, (lead) => {
+      if (kind.includes("parked")) {
+        mutateLeadReport(lead, "resume", () => {
+          if (kind === "restore parked")
+            lead.reportDeliveries!.unshift(...lead.providerParkedReports!);
+          delete lead.providerParkedReports;
+        });
+        return;
+      }
+      mutateLeadReport(lead, "seal", () => {
+        sealReportBatch(lead.reportDeliveries![0]!);
+        if (kind === "reorder while sealing") lead.reportDeliveries!.reverse();
+      });
+      if (kind === "repeat seal")
+        mutateLeadReport(lead, "seal", () => sealReportBatch(lead.reportDeliveries![0]!));
+    });
+  if (kind === "restore parked") {
+    perform();
+    expect(reread().reportDeliveries).toEqual([parked, first, second]);
+    expect(reread().providerParkedReports).toBeUndefined();
+  } else if (kind === "seal open" || kind === "repeat seal") {
+    perform();
+    expect(reread().reportDeliveries).toEqual([
+      { reportId: first.reportId, text: first.text, batchDeadline: first.notBefore },
+      second,
+    ]);
+  } else {
+    expect(perform).toThrow("managed-report-effect-required");
+    expect(reread()).toEqual(before);
+  }
+});

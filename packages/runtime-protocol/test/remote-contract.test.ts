@@ -1839,3 +1839,15 @@ test("uses an optional count and eligibility timestamp for blocked Lead reports"
   assert.deepEqual(withReportWait.lead.reportWait, { count: 2, since: 1796370000000 });
   assert.equal("reportWait" in beforeReportWait.lead, false);
 });
+
+test("projects an optional Worker verification deadline and permits old hosts to omit it", () => {
+  const { withAdmissionRetry, beforeAdmissionRetry } = fixture.projectAgentOverview;
+  const { workerField, optional, value } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.admissionRetryAt;
+  assert.equal(workerField, "admissionRetryAt");
+  assert.equal(optional, true);
+  assert.equal(value.type, "integer");
+  assert.equal(withAdmissionRetry.lead.workers[0][workerField], 1796370000000);
+  assert.equal(workerField in beforeAdmissionRetry.lead.workers[0], false);
+  const { sessionId, status } = withAdmissionRetry.lead.workers[0];
+  assert.deepEqual({ sessionId, status }, beforeAdmissionRetry.lead.workers[0]);
+});

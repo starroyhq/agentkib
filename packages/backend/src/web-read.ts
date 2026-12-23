@@ -285,6 +285,8 @@ export class WebReadRequests {
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeTurn: (sessionId) => ({
+        watchActivity: (attemptId) =>
+          this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
@@ -463,11 +465,11 @@ export class WebReadRequests {
     this.#resultObserver = observer;
   }
 
-  #observeLane(notify: (observer: LaneObserver) => void): void {
+  #observeLane<T>(notify: (observer: LaneObserver) => T): T | undefined {
     const observer = this.#laneObserver;
     if (!observer) return;
     try {
-      notify(observer);
+      return notify(observer);
     } catch {
       /* A lead's bookkeeping must not disturb its lane. */
     }

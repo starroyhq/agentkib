@@ -2,14 +2,22 @@ import { createHash } from "node:crypto";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   PROJECT_AGENT_LOCAL_OWNER,
+  authorizedLeadWorkspaces,
   projectAgentId,
   type ProjectAgentRequestScope,
 } from "../orchestration-request";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { isObject } from "../orchestration-worker-state";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { OrchestrationService } from "../orchestration-service";
 import type { LaneHost } from "./lane-host";
 import { resolvedLeadDeletions } from "./deleted-leads";
+import type { WorkerAdmissionObservation } from "./worker-admission-observation";
+import {
+  projectAgentOverviewResponse,
+  withWorkerAdmissionClock,
+  workerAdmissionDeadline,
+} from "./worker-admission-clock";
 import { sameWorker, workerReadLaneMatches } from "./worker-reads";
 
 /** Only the trusted desktop bridge can request recovery evidence. */
@@ -28,6 +36,7 @@ export async function recheckLocalWorker(
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
   if (!provider) return { status: "unsupported" } as const;
+  host.workerAdmission?.forget(lead, lane);
   const result = await provider(sessionId, lane.workspaceId, assigned, {
     assignment: { leadId: lead.sessionId, laneId: lane.id },
     receiptDeviceId: scope.deviceId,
@@ -36,7 +45,11 @@ export async function recheckLocalWorker(
   return result;
 }
 
-type RecoveryHost = { registry: LeadRegistry; lanes: LaneHost };
+type RecoveryHost = {
+  registry: LeadRegistry;
+  lanes: LaneHost;
+  workerAdmission?: WorkerAdmissionObservation;
+};
 
 function readRecoveryLead(host: RecoveryHost, expected: Lead, expectPausedTakeover = false) {
   try {
@@ -88,6 +101,22 @@ function recoveryScope(boot: string, lead: Lead, lane: Lane) {
 
 type Overview = Record<string, unknown> | null;
 
+export async function readProjectAgentOverview(
+  host: RecoveryHost & Pick<OrchestrationService, "leadEligibility" | "overview">,
+  scope: ProjectAgentRequestScope,
+  workspaceId: string | undefined,
+  params: Record<string, unknown>,
+) {
+  const statusRequest = params.operation === "lead-status";
+  const eligibility = await host.leadEligibility(scope.sessionId, workspaceId);
+  const workspaces = statusRequest ? authorizedLeadWorkspaces(params) : scope.assignmentWorkspaces;
+  const overview = () => host.overview(scope.sessionId, workspaceId, workspaces);
+  const lead = statusRequest
+    ? await projectLocalWorkerRecovery(host, scope, overview)
+    : await overview();
+  return projectAgentOverviewResponse(lead, eligibility);
+}
+
 /** The local card keeps passive recovery evidence tied to the assignment it read with. */
 export async function projectLocalWorkerRecovery(
   host: RecoveryHost,
@@ -122,19 +151,26 @@ export async function projectLocalWorkerRecovery(
       const check = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
       const assigned = activeRecoveryAssignment(host, lead, lane);
       if (!check || !assigned()) return { row, lane };
-      try {
-        const result = await check(lane.sessionId, lane.workspaceId, assigned, {
+      // A blocked summary is scoped to the passive sample. The explicit action reads afresh.
+      const inspect = () =>
+        check(lane.sessionId, lane.workspaceId, assigned, {
           summary: true,
           assignment: { leadId: lead.sessionId, laneId: lane.id },
           receiptDeviceId: scope.deviceId,
         });
+      try {
+        const retrying = workerAdmissionDeadline in row || typeof row.admissionRetryAt === "number";
+        const { result, retryAfter } = host.workerAdmission
+          ? await host.workerAdmission.recoverySummary(lead, lane, inspect)
+          : { result: await inspect(), retryAfter: undefined };
+        if (!result) return { row, lane, retrying };
         if (
           row.status === "idle" &&
           ((result.status === "verified" && result.attachment === "resident") ||
             (result.status === "blocked" && result.blocker.reason === "binding-unverified"))
         )
           return { row, lane };
-        return { row, lane, result };
+        return { row, lane, result, retryAfter };
       } catch {
         return { row, lane };
       }
@@ -142,11 +178,15 @@ export async function projectLocalWorkerRecovery(
   );
   const current = readCurrent();
   if (!current) return null;
-  const workers = results.flatMap(({ row, lane, result }) => {
+  const workers = results.flatMap(({ row, lane, result, retrying, retryAfter }) => {
     if (!lane || !current.lanes.some((worker) => sameWorker(worker, lane))) return [];
     // Disabled providers keep their registered row and removal action.
-    if (!result || !workerReadLaneMatches(host.lanes, current, lane) || !isObject(row))
-      return [row];
+    if (!workerReadLaneMatches(host.lanes, current, lane) || !isObject(row)) return [row];
+    const recheck = {
+      recoveryRecheck: true,
+      recoveryScope: recoveryScope(host.registry.bootId, lead, lane),
+    };
+    if (!result) return [retrying ? { ...row, ...recheck } : row];
     const blocked =
       row.status === "idle" &&
       result.status === "blocked" &&
@@ -169,11 +209,11 @@ export async function projectLocalWorkerRecovery(
             },
           }),
         }),
-        recoveryRecheck: true,
-        recoveryScope: recoveryScope(host.registry.bootId, lead, lane),
+        ...recheck,
+        ...(retryAfter !== undefined && { [workerAdmissionDeadline]: retryAfter }),
         recoveryEvidence: result,
       },
     ];
   });
-  return { ...overview, workers };
+  return withWorkerAdmissionClock({ ...overview, workers });
 }

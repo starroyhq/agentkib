@@ -62,11 +62,13 @@ import {
   withWorkerSendTrace,
 } from "../../../packages/backend/src/control-delivery-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import { PROJECT_AGENT_LOCAL_OWNER } from "../../../packages/backend/src/orchestration-request";
 import {
   projectLocalWorkerRecovery,
   recheckLocalWorker,
 } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
 import {
+  LocalRuntimeTrace,
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
   type AntigravityAdmissionTrace,
@@ -785,6 +787,362 @@ function fixture(
     hasTrajectory: (id: string) => existsSync(path.join(slotDir, "conversations", id + ".db")),
   };
 }
+
+async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
+  let externalWriter = false;
+  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  const run = Commands.prototype.run;
+  vi.spyOn(Commands.prototype, "run").mockImplementation(
+    function (this: Commands, executable, args, options) {
+      if (executable !== "/bin/ps") return run.call(this, executable, args, options);
+      return Promise.resolve({
+        bytes: Buffer.from(`1 0 /sbin/launchd\n${externalWriter ? "200 1 /fixture/agy\n" : ""}`),
+        success: true,
+        truncated: false,
+        error: "",
+        exitCode: 0,
+      });
+    },
+  );
+  const groups = [];
+  for (const [index, count] of counts.entries()) {
+    const workers = [];
+    for (let lane = 0; lane < count; lane++) {
+      const created = await f.create();
+      expect(created.accepted).toBe(true);
+      await f.finishTurn(created.sessionId);
+      workers.push(created.sessionId);
+    }
+    groups.push({ lead: `trace-lead-${index}`, workers });
+  }
+  const isLead = (id: string) => groups.some(({ lead }) => id === lead);
+  const session = workerCatalogSession(
+    f.web.store,
+    (id) => (isLead(id) ? workspaceId : null),
+    () => null,
+  );
+  const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+  const role = projectAgentRoleAdapters({
+    session,
+    antigravityEnabled: true,
+    web: async (read) => read(f.web),
+  });
+  const orchestration = new OrchestrationService(
+    f.data,
+    provider.host.runtimeBootId,
+    {
+      session,
+      projectAgentPlatform: "darwin",
+      antigravityAcpEnabled: true,
+      workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
+      managed: async () => true,
+      events: async () => [],
+      live: (id) => f.web.projectAgentWorkerSendLive(id),
+      observe: (id) => provider.workerLive(id),
+      projectAgentRole: (id, who, snapshot, purpose) =>
+        isLead(id)
+          ? Promise.resolve({ executionSide: "agentkib" })
+          : role(id, who, snapshot, purpose),
+      workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
+      control: (value, _intent, _interaction, beforeWorkerDispatch) =>
+        f.web.managedControl(value, false, { delegated: true, beforeWorkerDispatch }),
+    },
+    isLead,
+  );
+  onTestFinished(() => orchestration.close());
+  for (const { lead, workers } of groups)
+    await orchestration.assignWorkers({ sessionId: lead, deviceId, workspaceId, workers });
+  return {
+    groups,
+    provider,
+    orchestration,
+    readRole: role,
+    setExternalWriter(value: boolean) {
+      externalWriter = value;
+    },
+    local: (lead: string) =>
+      projectLocalWorkerRecovery(
+        orchestration,
+        { deviceId: PROJECT_AGENT_LOCAL_OWNER, sessionId: lead, workspaceId },
+        () => orchestration.overview(lead, workspaceId),
+      ),
+    paired: (lead: string) => orchestration.overview(lead, workspaceId, [workspaceId]),
+  };
+}
+
+it.each([
+  ["replace", "native-store-unverified"],
+  ["remove", "native-store-unverified"],
+  ["retire", "connection-unverified"],
+  ["disconnect", "connection-unverified"],
+] as const)("backs off a verified local shared Worker blocker after %s", async (fault, reason) => {
+  const f = fixture(false, false, undefined, true);
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  expect(await fleet.local(lead)).toMatchObject({ workers: [{ sessionId, status: "idle" }] });
+  const nativeId = f.nativeId(sessionId!);
+  if (fault === "replace") f.replaceTrajectory(nativeId);
+  else if (fault === "remove") f.removeTrajectory(nativeId);
+  else if (fault === "retire") f.retireSlotLease();
+  else f.disconnect();
+  const frames = [...f.writes];
+  const epoch = Date.now();
+  let elapsed = 120_000;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  vi.spyOn(globalThis.performance, "now").mockImplementation(() => elapsed);
+  vi.spyOn(Date, "now").mockImplementation(() => epoch + elapsed);
+  const live = vi.spyOn(fleet.provider, "workerLive");
+  const role = vi.spyOn(fleet.provider, "workerRefusal");
+  const recovery = vi.spyOn(fleet.provider, "recheckAssignedWorker");
+  const admission = {
+    sessionId,
+    status: "unavailable",
+    recoveryRecheck: true,
+    recoveryEvidence: { status: "blocked", blocker: { reason } },
+    admissionRetryAt: Date.now() + 1000,
+  };
+  expect(await fleet.local(lead)).toMatchObject({ workers: [admission] });
+  expect(recovery).toHaveBeenCalledTimes(1);
+  const counts = [live, role, recovery].map((probe) => probe.mock.calls.length);
+  elapsed += 700;
+  const [local, again] = await Promise.all([fleet.local(lead), fleet.local(lead)]);
+  for (const view of [local, again]) expect(view).toMatchObject({ workers: [admission] });
+  expect([live, role, recovery].map((probe) => probe.mock.calls.length)).toEqual(counts);
+  const paired = await fleet.paired(lead);
+  const [worker] = paired!.workers as Array<Record<string, unknown>>;
+  expect(worker).not.toHaveProperty("recoveryEvidence");
+  expect(worker).not.toHaveProperty("recoveryScope");
+  expect(worker).not.toHaveProperty("recoveryRecheck");
+  await expect(
+    recheckLocalWorker(
+      fleet.orchestration,
+      { deviceId: "paired-device", sessionId: lead },
+      sessionId,
+    ),
+  ).rejects.toThrow("workspace_not_authorized");
+  expect(recovery).toHaveBeenCalledTimes(1);
+  await expect(
+    recheckLocalWorker(
+      fleet.orchestration,
+      { deviceId: PROJECT_AGENT_LOCAL_OWNER, sessionId: lead },
+      sessionId,
+    ),
+  ).resolves.toMatchObject({ status: "blocked", blocker: { reason } });
+  expect(recovery).toHaveBeenCalledTimes(2);
+  expect(f.writes).toEqual(frames);
+});
+
+it("withholds a delayed local admission blocker after the Worker is removed", async () => {
+  const f = fixture(false, false, undefined, true);
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  f.replaceTrajectory(f.nativeId(sessionId!));
+  const before = [...f.writes];
+  const received = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const recheck = fleet.provider.recheckAssignedWorker.bind(fleet.provider);
+  vi.spyOn(fleet.provider, "recheckAssignedWorker").mockImplementationOnce(async (...args) => {
+    const evidence = await recheck(...args);
+    received.resolve();
+    await finish.promise;
+    return evidence;
+  });
+  const pending = fleet.local(lead);
+  await received.promise;
+  try {
+    fleet.orchestration.removeWorker(lead, sessionId!);
+  } finally {
+    finish.resolve();
+  }
+  expect(await pending).toMatchObject({ workers: [] });
+  expect(await fleet.paired(lead)).toMatchObject({ workers: [] });
+  expect(f.writes).toEqual(before);
+});
+
+it.each(["external writer", "missing trajectory store"] as const)(
+  "keeps full AGY admission traces in single digits per steady minute across four Workers with %s",
+  verifyAdmissionTraceCadence,
+  // Six virtual minutes exercise the real host and SQLite under concurrent test shards.
+  120_000,
+);
+
+async function verifyAdmissionTraceCadence(fault: "external writer" | "missing trajectory store") {
+  const f = fixture(false, false, undefined, true);
+  const fleet = await admissionFleet(f, [2, 2]);
+  const { groups, orchestration } = fleet;
+  const epoch = Date.now();
+  let elapsed = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  vi.spyOn(globalThis.performance, "now").mockImplementation(() => elapsed);
+  vi.spyOn(Date, "now").mockImplementation(() => epoch + elapsed);
+  if (fault === "external writer") {
+    fleet.setExternalWriter(true);
+  } else {
+    expect(f.confirmExit()).toBe(true);
+    for (const { workers } of groups) {
+      for (const id of workers) f.removeTrajectory(f.nativeId(id));
+    }
+  }
+  const frames = [...f.writes];
+  const rows = groups.flatMap(({ workers }) =>
+    workers.map((id) => ({ id, workspace_id: workspaceId, agent: "antigravity" })),
+  );
+  const leadRows = new Map(
+    groups.map(({ lead }) => [lead, JSON.stringify([lead, workspaceId, "claude-code"])]),
+  );
+  const poll = async () => {
+    const [views] = await Promise.all([
+      Promise.all(
+        groups.map(async ({ lead }) => Promise.all([fleet.local(lead), fleet.paired(lead)])),
+      ),
+      orchestration.catchUp(),
+    ]);
+    for (const [index, pair] of views.entries()) {
+      const workers = groups[index]!.workers.map((sessionId) => ({
+        sessionId,
+        status: "unavailable",
+      }));
+      for (const view of pair) expect(view).toMatchObject({ workers });
+    }
+    const catalog = orchestration.catalogLeadSummaries(rows, leadRows, new Map());
+    expect(catalog.map(([, view]) => view.workers)).toEqual(
+      groups.map(({ workers }) =>
+        workers.map((id) => JSON.stringify([id, workspaceId, "antigravity"])),
+      ),
+    );
+    for (const { lead } of groups) orchestration.notificationReportWait(lead, [workspaceId]);
+    expect(orchestration.roles().size).toBe(groups.length + rows.length);
+  };
+  for (const second of [0, 1, 3, 7, 15, 31, 63, 127, 255, 511]) {
+    elapsed = second * 1000;
+    await poll();
+  }
+
+  const observe = vi.spyOn(fleet.provider, "workerLive");
+  const record = LocalRuntimeTrace.prototype.record;
+  const intake: Array<{ time: number; stage: AntigravityAdmissionTrace["stage"] }> = [];
+  vi.spyOn(LocalRuntimeTrace.prototype, "record").mockImplementation(
+    function (this: LocalRuntimeTrace, event) {
+      if (event.kind === "antigravity-worker-admission")
+        intake.push({ time: elapsed, stage: event.stage });
+      record.call(this, event);
+    },
+  );
+  const firstSecond = 800;
+  const minutes = 6;
+  const diagnostics = startLocalRuntimeDiagnostics(f.data);
+  try {
+    for (let second = firstSecond; second < firstSecond + 60 * minutes; second += 1) {
+      elapsed = second * 1000;
+      await poll();
+    }
+  } finally {
+    await diagnostics.close();
+  }
+  const persisted = localRuntimeTracePaths(f.data).flatMap((file) =>
+    existsSync(file)
+      ? readFileSync(file, "utf8")
+          .trimEnd()
+          .split("\n")
+          .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+      : [],
+  );
+  expect(persisted.filter((row) => row?.kind === "dropped")).toEqual([]);
+  expect(
+    persisted.flatMap((row) => (row?.kind === "antigravity-worker-admission" ? [row.stage] : [])),
+  ).toEqual(intake.map(({ stage }) => stage));
+  const windows = Array.from(
+    { length: minutes },
+    (_, i) =>
+      intake.filter(({ time }) => Math.floor((time / 1000 - firstSecond) / 60) === i).length,
+  );
+  const slidingPeak = Math.max(
+    0,
+    ...intake.map(
+      ({ time: start }) =>
+        intake.filter(({ time }) => time >= start && time < start + 60_000).length,
+    ),
+  );
+  expect(slidingPeak, `minute counts: ${windows.join(", ")}`).toBeLessThan(10);
+  expect(windows.filter((count) => count > 0).length).toBeGreaterThanOrEqual(3);
+  expect(intake.some(({ stage }) => stage === "writer-evidence")).toBe(true);
+  expect(new Set(observe.mock.calls.map(([id]) => id))).toEqual(
+    new Set(groups.flatMap(({ workers }) => workers)),
+  );
+  expect(f.writes).toEqual(frames);
+
+  // An explicit dispatch independently rechecks current writer and trajectory evidence.
+  fleet.setExternalWriter(false);
+  const {
+    lead,
+    workers: [sessionId],
+  } = groups[0]!;
+  const dispatch = await orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "The lead requests one turn after passive backoff",
+  });
+  if (fault === "missing trajectory store") {
+    expect(JSON.parse(dispatch.text)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.writes).toEqual(frames);
+    return;
+  }
+  expect(JSON.parse(dispatch.text)).toMatchObject({ accepted: true });
+  expect(
+    f.writes.slice(frames.length).filter(({ method }) => method === "session/prompt"),
+  ).toHaveLength(1);
+  await f.finishTurn(sessionId!);
+}
+
+it.each([
+  ["current probe", "session-open-elsewhere"],
+  ["copied value", undefined],
+  ["different Worker", undefined],
+  ["launch change", undefined],
+  ["launch unavailable", "antigravity-acp-disabled"],
+  ["retired binding", "session-unavailable"],
+  ["dispatch", undefined],
+] as const)(
+  "only reuses a proven passive Worker refusal for the current probe (%s)",
+  async (evidence, reason) => {
+    const f = fixture(false, false, undefined, true);
+    const fleet = await admissionFleet(f, [2]);
+    const [sessionId, other] = fleet.groups[0]!.workers as [string, string];
+    fleet.setExternalWriter(true);
+    const live = await fleet.provider.workerLive(sessionId);
+    expect(live).toMatchObject({ status: "unsupported", reason: "session-open-elsewhere" });
+    fleet.setExternalWriter(false);
+    const probe = vi.spyOn(fleet.provider, "workerRefusal");
+    if (evidence === "launch change" || evidence === "launch unavailable") {
+      const current = fleet.provider.host.launchRevision?.() ?? 0;
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(
+        evidence === "launch change" ? current + 1 : undefined,
+      );
+    }
+    if (evidence === "retired binding") {
+      const current = f.binding(sessionId);
+      if (current.status !== "active") throw new Error("Expected active binding");
+      expect(retireManagedBinding(f.data, current.binding).status).toBe("retired");
+    }
+    const id = evidence === "different Worker" ? other : sessionId;
+    const value = evidence === "copied value" ? { ...live } : live;
+    const purpose = evidence === "dispatch" ? "dispatch" : "observe";
+    expect((await fleet.readRole(id, "worker", value, purpose)).reason).toBe(reason);
+    if (evidence === "current probe") {
+      expect(probe).not.toHaveBeenCalled();
+      expect((await fleet.readRole(id, "worker", value, purpose)).reason).toBeUndefined();
+    }
+    expect(probe).toHaveBeenCalledExactlyOnceWith(id);
+  },
+);
 
 it("advances directory activity for a delegated shared turn only on native opening and settlement", async () => {
   const f = fixture();
@@ -5643,6 +6001,8 @@ it.each([
           managed: async () => true,
           events: async () => [],
           live: (id) => web.projectAgentWorkerSendLive(id),
+          // Supervision uses the provider's read-only snapshot in the real host.
+          observe: (id) => provider.workerLive(id),
           control: (request, _intent, _interaction, verify) =>
             web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: verify }),
           restart: (request, verify) =>
@@ -5953,6 +6313,7 @@ it.each([
       expect(queueRows()).toEqual(beforeRead);
       await cold.catchUp();
       expect(f.writes).toEqual(frames);
+      expect(queueRows()).toEqual(beforeRead);
       const peer = await web.sessionProviderCreate("antigravity", {
         operation: "antigravity-create",
         requestId: randomUUID(),

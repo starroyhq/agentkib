@@ -226,6 +226,14 @@ export type WorkerOutage = {
   firstCliProbe?: number;
 };
 
+export function recordedWorkerOutage(reportedTurns: readonly string[]): WorkerOutage | undefined {
+  const key = [...reportedTurns].reverse().find((item) => /^offline:\d+$/.test(item));
+  if (!key) return;
+  const since = Number(key.slice("offline:".length));
+  if (!reportedTurns.includes(`online:${since}`))
+    return { since, reported: true, reason: "live-unavailable", userOnly: false };
+}
+
 export function observeWorkerOutage(
   live: Record<string, unknown> | null,
   previous: WorkerOutage | undefined,

@@ -281,6 +281,8 @@ type NewLead = Omit<
   | "pendingReports"
 >;
 
+const WORKER_ASSIGNMENT_FROM = `FROM orchestration_leads, json_each(orchestration_leads.record, '$.lanes') AS lane
+  WHERE CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END = ?`;
 const TABLE =
   "CREATE TABLE IF NOT EXISTS orchestration_leads(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)";
 const RESTART_TABLE =
@@ -581,6 +583,25 @@ export class LeadRegistry {
       return typeof row?.record === "string" ? this.#readRecord(row.record, true).lead : null;
     };
     return snapshot ? read(snapshot) : withManagedLedgerReader(this.dataDir, read, "no-wait");
+  }
+
+  /** Read-only assignment evidence for notifications on the native write path. */
+  observeWorkerAssignment(sessionId: string): { lead: Lead; lane: Lane } | null {
+    return withManagedLedgerReader(
+      this.dataDir,
+      (database) => {
+        if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
+          return null;
+        const rows = database
+          .prepare(`SELECT record ${WORKER_ASSIGNMENT_FROM} LIMIT 2`)
+          .all(sessionId);
+        if (rows.length !== 1 || typeof rows[0]?.record !== "string") return null;
+        const { lead } = this.#readRecord(rows[0].record, true);
+        const lane = lead.lanes.find((item) => item.sessionId === sessionId);
+        return lane && lead.reason !== "authorization-changed" ? { lead, lane } : null;
+      },
+      "no-wait",
+    );
   }
 
   /** Read the lead at the serial queue's existing write boundary without opening another writer. */
@@ -1278,12 +1299,7 @@ export class LeadRegistry {
   }
 
   #hasWorker(database: DatabaseSync, sessionId: string): boolean {
-    return !!database
-      .prepare(
-        `SELECT 1 FROM orchestration_leads, json_each(orchestration_leads.record, '$.lanes') AS lane
-         WHERE CASE WHEN lane.type = 'object' THEN json_extract(lane.value, '$.sessionId') END = ? LIMIT 1`,
-      )
-      .get(sessionId);
+    return !!database.prepare(`SELECT 1 ${WORKER_ASSIGNMENT_FROM} LIMIT 1`).get(sessionId);
   }
 
   create(lead: NewLead) {

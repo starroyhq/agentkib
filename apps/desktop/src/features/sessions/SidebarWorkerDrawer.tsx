@@ -13,6 +13,7 @@ import {
 import { AlertTriangle, ArrowDown, ArrowLeft, ChevronUp, Plus, Settings } from "lucide-react";
 import {
   extractProjectAgentFailure,
+  projectAgentOverviewClock,
   SessionContinuationDot,
   sessionGroupActivity,
   type SessionManagementRowMenuProps,
@@ -278,7 +279,10 @@ export function SidebarWorkerDrawer({
         if (!value || typeof value !== "object" || !("lead" in value)) return clearRecovery();
         const lead = (value as { lead?: Partial<ProjectAgentState> | null }).lead;
         if (!lead || !Array.isArray(lead.workers)) return clearRecovery();
-        const workersMap = new Map(lead.workers.map((item) => [item.sessionId, item]));
+        const retryClock = projectAgentOverviewClock(value);
+        const workersMap = new Map(
+          lead.workers.map((item) => [item.sessionId, { ...item, retryClock }]),
+        );
         setLeadStatus({
           leadId: activeLeadId,
           workers: workersMap,

@@ -49,6 +49,7 @@ import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravi
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
+import { watchAntigravityTurnActivity } from "./worker-turn-activity";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -81,7 +82,14 @@ type ReportableSend = {
   onNativeUserMessage?: (id: string) => void;
   onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
 };
+type ReportableTurn = ReportableSend & {
+  startedAt: number;
+  nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
+  prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
+  activity?: ReturnType<typeof watchAntigravityTurnActivity>;
+};
 type AntigravityTurnObserver = {
+  watchActivity?(attemptId: string): (() => void) | undefined;
   started?(requestId: string): void;
   waiting(turnId: string): void;
   ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
@@ -141,11 +149,7 @@ export class AntigravityManagedRunner {
   #planProgress: SessionPlanProgress | null = null;
   #recordActivity?: AntigravityActivityWriter;
   #promptActivity?: AntigravityPromptActivity;
-  #reportableTurn?: ReportableSend & {
-    startedAt: number;
-    nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
-    prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
-  };
+  #reportableTurn?: ReportableTurn;
   #streamText = "";
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
@@ -816,7 +820,7 @@ export class AntigravityManagedRunner {
         [...this.#items.values()].some(
           (item) => item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
         );
-      const reportableTurn = reporting && {
+      const reportableTurn: ReportableTurn | undefined = reporting && {
         ...reporting,
         startedAt,
         nativeStart: observeAcpWorkerTaskStart(() =>
@@ -830,6 +834,12 @@ export class AntigravityManagedRunner {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         reportableTurn?.queued?.started(acpIdText(id));
+        if (reportableTurn)
+          reportableTurn.activity = watchAntigravityTurnActivity(
+            reportableTurn.accepted,
+            () => this.#reportableTurn === reportableTurn && this.#turnId === acpIdText(id),
+            this.observeTurn?.watchActivity?.(reportableTurn.requestId),
+          );
         this.#reportableTurn = reportableTurn;
         if (this.#recordActivity && this.#shared)
           this.#promptActivity = new AntigravityPromptActivity(
@@ -1044,7 +1054,11 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
+      const activity = !replay && this.#cancellingAt === null && this.#reportableTurn?.activity;
+      const freshReply =
+        activity && activity.replyEvidence(update, this.#items, this.#shared?.activityHistory);
       this.#applyUpdate(update, replay);
+      if (freshReply) activity.observe();
       if (!replay && this.#promptActivity && this.#cancellingAt === null)
         this.#promptActivity.observeUpdate(update, event.inputPosition);
       else if (!replay && this.#turnId === null)
@@ -1078,7 +1092,10 @@ export class AntigravityManagedRunner {
       if (event.request.sessionId !== this.sessionId)
         throw new Error("ACP permission session mismatch");
       if (!replay) {
-        if (this.#cancellingAt === null) this.#permission(event.id, event.request);
+        if (this.#cancellingAt === null) {
+          this.#permission(event.id, event.request);
+          this.#reportableTurn?.activity?.observe();
+        }
         changed = this.#cancellingAt === null;
       }
     } else if (event.type === "permission-cancelled") {
@@ -1186,7 +1203,9 @@ export class AntigravityManagedRunner {
     const turn = this.#reportableTurn;
     if (!replay && turn?.prompt) {
       turn.prompt.observe(update);
-      turn.nativeStart(turn.prompt.match());
+      const echo = turn.prompt.match();
+      turn.nativeStart(echo);
+      if (echo && this.#cancellingAt === null) turn.activity?.observe();
     }
     if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
       if (update.sessionUpdate === "config_option_update") this.#readConfig(update);

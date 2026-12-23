@@ -1721,6 +1721,98 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(drawer.getByRole("button", { name: "重新核验" })).toBeVisible();
   });
 
+  it.each([-3_600_000, 3_600_000])(
+    "keeps the drawer recheck deadline on monotonic time after a wall-clock jump of %d ms",
+    async (jump) => {
+      vi.useFakeTimers();
+      try {
+        const hostNow = Date.parse("2026-12-23T08:00:00Z");
+        vi.setSystemTime(hostNow);
+        const lead = makeSession({
+          id: "lead-retry",
+          agent: "claude-code",
+          orchestration: { role: "lead", workers: 1, paused: false },
+        });
+        const worker = makeSession({
+          id: "retry-worker",
+          agent: "antigravity",
+          orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+        });
+        claudeRequest.mockResolvedValueOnce({
+          hostNow,
+          lead: {
+            sessionId: lead.id,
+            workers: [
+              {
+                sessionId: worker.id,
+                name: "worker-1",
+                status: "unavailable",
+                admissionRetryAt: hostNow + 4_000,
+              },
+            ],
+          },
+        });
+        hub.sessions = [lead, worker];
+        hub.selected = lead;
+        useSessionViewStore.setState({ workerDrawerOpen: true });
+        const { container } = renderDirectory();
+        await act(async () => {});
+        const retry = () => container.querySelector("[data-worker-admission-retry]");
+        expect(retry()).toHaveTextContent(/4秒(?:钟)?后重新核验/);
+        vi.setSystemTime(hostNow + jump);
+        await act(async () => vi.advanceTimersByTimeAsync(1_000));
+        expect(retry()).toHaveTextContent(/3秒(?:钟)?后重新核验/);
+        await act(async () => vi.advanceTimersByTimeAsync(3_000));
+        expect(retry()).toBeNull();
+        expect(
+          claudeRequest.mock.calls.filter(([params]) => params.operation === "lead-status"),
+        ).toHaveLength(1);
+      } finally {
+        cleanup();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("shows Stop when the host confirms the current turn is waiting for approval", async () => {
+    const lead = makeSession({
+      id: "lead-with-approval",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 1, paused: true },
+    });
+    const worker = makeSession({
+      id: "worker-with-approval",
+      agent: "antigravity",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-1" },
+    });
+    claudeRequest.mockResolvedValueOnce({
+      hostNow: 1_000,
+      lead: {
+        sessionId: lead.id,
+        paused: true,
+        workers: [
+          {
+            sessionId: worker.id,
+            name: "worker-1",
+            status: "awaiting-approval",
+            stopEnabled: true,
+            admissionRetryAt: 61_000,
+            eligibility: { actions: { stop: true }, availability: { available: true } },
+          },
+        ],
+      },
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const { container } = renderDirectory();
+    await act(async () => {});
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    expect(drawer.querySelector('[data-worker-status="waiting"]')).toBeVisible();
+    expect(within(drawer).getByRole("button", { name: "停止" })).toBeEnabled();
+    expect(drawer.querySelector("[data-worker-admission-retry]")).toBeNull();
+  });
+
   it("refreshes worker live status and stop button while drawer stays open as worker starts and stops running", async () => {
     const lead = makeSession({
       id: "lead-live-status",

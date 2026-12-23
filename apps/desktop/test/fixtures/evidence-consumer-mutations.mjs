@@ -1,5 +1,7 @@
 // Each observation was re-run at measuredHead. The output head separately proves
 // the same regular witness is registered and passes on the current implementation.
+import { currentMutationWitnesses } from "./evidence-consumer-mutation-status.mjs";
+
 export const consumerMutations = {
   "private.admit": {
     stage: "this-round",
@@ -624,6 +626,7 @@ export function addConsumerMutationRecords(edges, report) {
       );
     if (runs.length !== 1 || runs[0].status !== "passed")
       throw new Error(`${edge.id}: mutation witness did not pass on the unmodified implementation`);
-    return { ...edge, mutation };
+    const status = currentMutationWitnesses[edge.id];
+    return { ...edge, mutation: { ...mutation, ...status } };
   });
 }

@@ -3271,7 +3271,7 @@ export class DshBridge {
       reason = "dsh-create-model-not-applied";
     }
     const outcome = reason
-      ? this.#created(requestId, "not-dispatched", { reason })
+      ? this.#created(requestId, "not-dispatched", { reason, sessionId: id })
       : this.#created(requestId, "accepted", {
           sessionId: id,
           ...(policyId ? { policyId } : {}),

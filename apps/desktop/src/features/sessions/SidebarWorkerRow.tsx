@@ -1,6 +1,7 @@
 import { useState, type DragEvent } from "react";
 import { Square } from "lucide-react";
 import {
+  ProjectAgentAdmissionRetry,
   ProjectAgentWorkerRecovery,
   projectAgentCopy,
   projectAgentWorkerUnavailableText,
@@ -290,16 +291,25 @@ export function SidebarWorkerRow({
       )}
     </div>
   );
-  if (!recovery || readOnly || exiting || workerProviderDisabled) return row;
+  const showRetry = statusKind === "unavailable" && detail?.admissionRetryAt !== undefined;
+  const canRecheck = recovery && !readOnly && !exiting && !workerProviderDisabled;
+  if (!showRetry && !canRecheck) return row;
   return (
     <>
       {row}
-      <div className="px-3 pb-1.5">
-        <ProjectAgentWorkerRecovery
-          locale={locale}
-          evidence={recovery.evidence}
-          action={recovery.action}
-        />
+      <div className="px-3">
+        {showRetry && (
+          <ProjectAgentAdmissionRetry locale={locale} retryAt={detail.admissionRetryAt} />
+        )}
+        {canRecheck && (
+          <div className="pb-1.5">
+            <ProjectAgentWorkerRecovery
+              locale={locale}
+              evidence={recovery.evidence}
+              action={recovery.action}
+            />
+          </div>
+        )}
       </div>
     </>
   );

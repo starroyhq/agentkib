@@ -11,6 +11,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
+import { ProjectAgentAdmissionRetry } from "../../project-agent-admission-retry";
 import {
   formatShortRelativeTime,
   workerModelSummary,
@@ -631,6 +632,12 @@ export function ProjectAgentWorkerRow({
               {shortTime}
             </span>
           )}
+        </div>
+      )}
+
+      {isUnavailable && worker.admissionRetryAt !== undefined && (
+        <div className="pl-[25px]">
+          <ProjectAgentAdmissionRetry locale={locale} retryAt={worker.admissionRetryAt} />
         </div>
       )}
 

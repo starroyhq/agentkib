@@ -182,6 +182,10 @@ import {
   type WorkerStopResult,
 } from "./orchestration-tool-results";
 import { currentWorkerSendRequestId } from "./control-delivery-trace";
+import {
+  matchesAssignedWorkspace,
+  WorkerAdmissionObservation,
+} from "./orchestration/worker-admission-observation";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -342,6 +346,7 @@ const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
 export class OrchestrationService {
   readonly registry: LeadRegistry;
   readonly userTodos: UserTodoService;
+  readonly workerAdmission: WorkerAdmissionObservation;
   #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
   #endpoints = new LeadEndpointRegistry();
@@ -363,10 +368,8 @@ export class OrchestrationService {
   #catchUp: ReturnType<typeof setInterval> | undefined;
   #catchingUp: Promise<void> | undefined;
   #missingTerminalSamples = new Map<string, number>();
-
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<string, LeadUsageHold>();
-
   constructor(
     dataDir: string,
     bootId: string,
@@ -393,6 +396,7 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes);
     this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
@@ -429,7 +433,7 @@ export class OrchestrationService {
       workspace: (id) => this.lanes.session(id)?.workspaceId,
       leadEnabled: (id) => this.#enabledLead(id),
       workerEnabled: (agent) => this.#enabledProvider(agent),
-      matchesAssignedWorkspace: (lane) => this.#matchesAssignedWorkspace(lane),
+      matchesAssignedWorkspace: (lane) => matchesAssignedWorkspace(this.lanes, lane),
       inAssignedWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
       leadReachable: (id) => this.isLeadCapable(id),
       leadLimitNeedsUser: (id) => this.#leadNeedsUser(id),
@@ -750,6 +754,7 @@ export class OrchestrationService {
     this.#endedUsageHolds.delete(sessionId);
     this.#reportWake.schedule(sessionId);
     this.#notifications.remove(sessionId);
+    this.workerAdmission.reset(sessionId);
     await this.#endpoints.revoke(sessionId);
   }
 
@@ -771,6 +776,7 @@ export class OrchestrationService {
     );
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
+    this.workerAdmission.reset(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);
   }
 
@@ -896,6 +902,7 @@ export class OrchestrationService {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
+    this.workerAdmission.reset(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
     if (recheckQuota) void this.#checkReportRecovery(sessionId).catch(() => undefined);
     else this.#kickReports(sessionId, Date.now(), true, true);
@@ -1116,7 +1123,7 @@ export class OrchestrationService {
     const endedAt =
       occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
     if (outcome === "usage-limit") {
-      if (!this.#matchesAssignedWorkspace(owner.lane)) return;
+      if (!matchesAssignedWorkspace(this.lanes, owner.lane)) return;
       this.#clearStall(owner.lane.id, turnId, historyTurnId);
       this.#quotaReports.observe(
         this.registry,
@@ -1254,8 +1261,10 @@ export class OrchestrationService {
     if (!this.registry.taskStarted(sessionId, requestId, turnId, updateTitle) && !continuation)
       return;
     const owner = this.registry.leadOfLane(sessionId);
-    if (turnId && owner)
+    if (turnId && owner) {
+      this.workerAdmission.forget(owner.lead, owner.lane);
       this.#reviews.start(owner.lead.sessionId, owner.lane, requestId, continuation);
+    }
     this.delegationChanged();
   }
 
@@ -1278,7 +1287,8 @@ export class OrchestrationService {
         enabledLead: (id) => this.#enabledLead(id),
         requireHistoryStart: (lane) => lane.agent === "devin",
         inAssignedWorkspace: (lane, live) => this.#inAssignedWorkspace(lane, live),
-        state: (id, intent) => this.#state(id, intent),
+        state: (lead, lane, intent) =>
+          this.workerAdmission.supervise(lead, lane, () => this.#state(lane.sessionId, intent)),
         isUpgradeInterruption: (id, turnId) => this.isUpgradeInterruption(id, turnId),
         supervise: (...args) => this.#supervise(...args),
         report: (id, reports, at) => this.#reportBatch(id, reports, at),
@@ -1331,17 +1341,7 @@ export class OrchestrationService {
   }
 
   #inAssignedWorkspace(lane: Lane, live?: Record<string, unknown> | null): boolean {
-    return this.#enabledProvider(lane.agent) && this.#matchesAssignedWorkspace(lane, live);
-  }
-
-  #matchesAssignedWorkspace(lane: Lane, live?: Record<string, unknown> | null): boolean {
-    if (typeof live?.workspaceId === "string" && live.workspaceId !== lane.workspaceId)
-      return false;
-    const session = this.lanes.session(lane.sessionId);
-    return (
-      !session ||
-      (session.workspaceId === lane.workspaceId && session.agent === (lane.agent ?? "codex"))
-    );
+    return this.#enabledProvider(lane.agent) && matchesAssignedWorkspace(this.lanes, lane, live);
   }
 
   #supervise(
@@ -1587,7 +1587,7 @@ export class OrchestrationService {
       fresh = this.registry.updateReports(leadId, (lead, keys, database) => {
         const lanes = new Map(
           lead.lanes
-            .filter((lane) => this.#matchesAssignedWorkspace(lane))
+            .filter((lane) => matchesAssignedWorkspace(this.lanes, lane))
             .map((lane) => [lane.id, lane]),
         );
         const ready: LaneReport[] = [];
@@ -1716,7 +1716,8 @@ export class OrchestrationService {
     batch: ReportDelivery,
   ): void {
     for (const lane of lead.lanes) {
-      if (!this.#enabledProvider(lane.agent) || !this.#matchesAssignedWorkspace(lane)) continue;
+      if (!this.#enabledProvider(lane.agent) || !matchesAssignedWorkspace(this.lanes, lane))
+        continue;
       const watch = this.#workerWatch.get(lane.id);
       for (const extra of [...(watch?.longCommands ?? []), watch?.progress?.notice]) {
         if (!extra?.text || !canAppendReportPart(batch, extra.text) || keys.has(lane, extra.key))
@@ -1757,7 +1758,7 @@ export class OrchestrationService {
       return lead.lanes.some((lane) => lane.id === quitLaneId && this.#inAssignedWorkspace(lane));
     return (
       sourceLaneIds?.every((id) =>
-        lead.lanes.some((lane) => lane.id === id && this.#matchesAssignedWorkspace(lane)),
+        lead.lanes.some((lane) => lane.id === id && matchesAssignedWorkspace(this.lanes, lane)),
       ) ?? true
     );
   }
@@ -2043,11 +2044,10 @@ export class OrchestrationService {
       this.lanes,
       this.#enabledLead(sessionId),
       {
-        matchesWorkspace: (lane, live) => this.#matchesAssignedWorkspace(lane, live),
+        matchesWorkspace: (lane, live) => matchesAssignedWorkspace(this.lanes, lane, live),
         enabledProvider: (agent) => this.#enabledProvider(agent),
-        readState: (id) => this.#readState(id),
-        eligibility: (lane, live) =>
-          this.#workerEligibility(lane.sessionId, lane.agent, "dispatch", live),
+        readState: (lead, lane) =>
+          this.workerAdmission.overview(lead, lane, authorizedWorkspaceIds !== undefined),
         settings: (lane, live) => this.#settingsSummary(lane, live),
         leadLimitNeedsUser: (id) => this.#leadNeedsUser(id),
         reportWait: (lead, ids) => this.#notifications.reportWait(lead, ids),
@@ -2129,6 +2129,7 @@ export class OrchestrationService {
     this.#workerSamples.clear();
     this.#reportWake.clear();
     this.#notifications.clear();
+    this.workerAdmission.clear();
     this.#endedUsageHolds.clear();
     await this.#endpoints.close();
   }
@@ -3010,6 +3011,7 @@ export class OrchestrationService {
     if (laterRetry !== null) return this.#restartRateLimit(lead, lane, laterRetry);
     if (pendingRequestId) return unknownWorkerRestart(pendingRequestId);
     if (outcome.reason === "worker-restart-user-only") return this.#restartUserOnly(lead, lane);
+    if (outcome.controlOutcome === "accepted") this.workerAdmission.forget(lead, lane);
     const result = outcome.controlOutcome;
     const reason = workerToolReason(outcome.reason);
     if (reserved) {

@@ -10,6 +10,7 @@ import { isObject } from "../orchestration-worker-state";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "./lane-host";
 import { resolvedLeadDeletions } from "./deleted-leads";
+import type { WorkerAdmissionObservation } from "./worker-admission-observation";
 import { sameWorker, workerReadLaneMatches } from "./worker-reads";
 
 /** Only the trusted desktop bridge can request recovery evidence. */
@@ -28,6 +29,7 @@ export async function recheckLocalWorker(
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
   if (!provider) return { status: "unsupported" } as const;
+  host.workerAdmission?.forget(lead, lane);
   const result = await provider(sessionId, lane.workspaceId, assigned, {
     assignment: { leadId: lead.sessionId, laneId: lane.id },
     receiptDeviceId: scope.deviceId,
@@ -36,7 +38,11 @@ export async function recheckLocalWorker(
   return result;
 }
 
-type RecoveryHost = { registry: LeadRegistry; lanes: LaneHost };
+type RecoveryHost = {
+  registry: LeadRegistry;
+  lanes: LaneHost;
+  workerAdmission?: WorkerAdmissionObservation;
+};
 
 function readRecoveryLead(host: RecoveryHost, expected: Lead, expectPausedTakeover = false) {
   try {
@@ -122,6 +128,8 @@ export async function projectLocalWorkerRecovery(
       const check = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
       const assigned = activeRecoveryAssignment(host, lead, lane);
       if (!check || !assigned()) return { row, lane };
+      // While a full Worker observation is deferred, keep the explicit recheck available.
+      if (typeof row.admissionRetryAt === "number") return { row, lane, retrying: true };
       try {
         const result = await check(lane.sessionId, lane.workspaceId, assigned, {
           summary: true,
@@ -142,11 +150,15 @@ export async function projectLocalWorkerRecovery(
   );
   const current = readCurrent();
   if (!current) return null;
-  const workers = results.flatMap(({ row, lane, result }) => {
+  const workers = results.flatMap(({ row, lane, result, retrying }) => {
     if (!lane || !current.lanes.some((worker) => sameWorker(worker, lane))) return [];
     // Disabled providers keep their registered row and removal action.
-    if (!result || !workerReadLaneMatches(host.lanes, current, lane) || !isObject(row))
-      return [row];
+    if (!workerReadLaneMatches(host.lanes, current, lane) || !isObject(row)) return [row];
+    const recheck = {
+      recoveryRecheck: true,
+      recoveryScope: recoveryScope(host.registry.bootId, lead, lane),
+    };
+    if (!result) return [retrying ? { ...row, ...recheck } : row];
     const blocked =
       row.status === "idle" &&
       result.status === "blocked" &&
@@ -169,8 +181,7 @@ export async function projectLocalWorkerRecovery(
             },
           }),
         }),
-        recoveryRecheck: true,
-        recoveryScope: recoveryScope(host.registry.bootId, lead, lane),
+        ...recheck,
         recoveryEvidence: result,
       },
     ];

@@ -81,8 +81,13 @@ import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-no
 import { sessionDeleteRequiresManage } from "../electron/main/web/session-capability-projection";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import {
+  projectLocalWorkerRecovery,
+  recheckLocalWorker,
+} from "../../../packages/backend/src/orchestration/cold-worker-recovery";
+import {
   assignedWorkersInput,
   authorizedLeadWorkspaces,
+  PROJECT_AGENT_LOCAL_OWNER,
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
@@ -293,6 +298,157 @@ function service(
   cleanups.push(() => created.close());
   return created;
 }
+
+it("bounds passive AGY probes across Leads and concurrent authorized reads", async () => {
+  const wallBase = 1_796_370_000_000;
+  let now = 0;
+  const monotonic = vi.spyOn(performance, "now").mockImplementation(() => now);
+  const wall = vi.spyOn(Date, "now").mockImplementation(() => wallBase + now);
+  cleanups.push(() => {
+    monotonic.mockRestore();
+    wall.mockRestore();
+  });
+  const leads = [LEAD, "claude-other"];
+  const workers = ["agy-a", "agy-b", "agy-c", "agy-d"];
+  const healthy = "agy-healthy";
+  const counts = new Map<string, number>();
+  const roleProbes = new Map<string, number>();
+  const available = new Set<string>([healthy]);
+  const observe = async (id: string) => {
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    return {
+      sessionId: id,
+      workspaceId: "w1",
+      status: available.has(id) ? "idle" : "unsupported",
+      ...(available.has(id) ? {} : { reason: codes.sessionOpenElsewhere }),
+    };
+  };
+  const recoveryProbes = new Map<string, number>();
+  const { lanes } = host({
+    workerRecovery: {
+      antigravity: async (id) => {
+        recoveryProbes.set(id, (recoveryProbes.get(id) ?? 0) + 1);
+        return { status: "blocked", blocker: { reason: "binding-unverified" } };
+      },
+    },
+    antigravityAcpEnabled: true,
+    observe,
+    live: observe,
+    projectAgentRole: async (id, role, __, purpose) => {
+      if (role === "lead") return { executionSide: "agentkib" };
+      if (purpose !== "assign") roleProbes.set(id, (roleProbes.get(id) ?? 0) + 1);
+      return {
+        executionSide: "agentkib",
+        ...(purpose !== "assign" && !available.has(id) && { reason: codes.sessionOpenElsewhere }),
+      };
+    },
+  });
+  const baseSession = lanes.session;
+  lanes.session = (id) =>
+    workers.includes(id) || id === healthy
+      ? { agent: "antigravity", workspaceId: "w1", title: null }
+      : baseSession(id);
+  const root = directory();
+  const create = (boot: string) =>
+    service(lanes, root, boot, undefined, (id) => leads.includes(id));
+  let subject = create("before-restart");
+  for (const [index, sessionId] of leads.entries()) {
+    await subject.assignWorkers({
+      ...OWNER,
+      sessionId,
+      workers: workers.slice(index * 2, index * 2 + 2).concat(index === 0 ? [healthy] : []),
+    });
+  }
+  counts.clear();
+  roleProbes.clear();
+  const panels = async () => {
+    const result = await Promise.all([
+      subject.catchUp(wallBase + now),
+      ...leads.flatMap((id) => [
+        subject.overview(id),
+        subject.overview(id, "w1", ["w1"]),
+        subject.overview(id, "w1", ["w1"]),
+      ]),
+    ]);
+    subject.roles();
+    subject.catalogLeadSummaries([], new Map(leads.map((id) => [id, null])), new Map());
+    for (const id of leads) subject.notificationReportWait(id, ["w1"]);
+    const local = await projectLocalWorkerRecovery(
+      subject,
+      {
+        sessionId: LEAD,
+        deviceId: PROJECT_AGENT_LOCAL_OWNER,
+        workspaceId: "w1",
+      },
+      result[1],
+    );
+    return local as {
+      workers: Array<{ sessionId: string; status: string; admissionRetryAt?: number }>;
+    };
+  };
+
+  const initial = await panels();
+  expect(initial.workers.find((w) => w.sessionId === workers[0])).toMatchObject({
+    admissionRetryAt: wallBase + 1_000,
+  });
+  for (now = 1_000; now < 60_000; now += 1_000) await panels();
+  expect(workers.map((id) => counts.get(id))).toEqual([6, 6, 6, 6]);
+  expect(workers.map((id) => roleProbes.get(id))).toEqual([6, 6, 6, 6]);
+  for (const at of [63_000, 127_000, 255_000, 511_000, 811_000]) {
+    now = at;
+    await panels();
+  }
+  const previous = workers.map((id) => counts.get(id));
+  for (now = 812_000; now < 871_000; now += 1_000) await panels();
+  expect(workers.map((id) => counts.get(id))).toEqual(previous);
+  expect((await panels()).workers.find((w) => w.sessionId === workers[0])?.admissionRetryAt).toBe(
+    wallBase + 1_111_000,
+  );
+  expect((await panels()).workers.find((w) => w.sessionId === healthy)).not.toHaveProperty(
+    "admissionRetryAt",
+  );
+  expect(counts.get(healthy)).toBeGreaterThan(60);
+  expect(workers.every((id) => !recoveryProbes.has(id))).toBe(true);
+
+  // The local action rechecks immediately, independently of the automatic schedule.
+  await expect(
+    recheckLocalWorker(
+      subject,
+      { sessionId: LEAD, deviceId: PROJECT_AGENT_LOCAL_OWNER, workspaceId: "w1" },
+      workers[0],
+    ),
+  ).resolves.toMatchObject({ status: "blocked" });
+  await expect(
+    recheckLocalWorker(
+      subject,
+      { sessionId: LEAD, deviceId: "remote-device", workspaceId: "w1" },
+      workers[0],
+    ),
+  ).rejects.toThrow(codes.workspaceNotAuthorized);
+  expect(recoveryProbes.get(workers[0]!)).toBe(1);
+  expect((await panels()).workers.find((w) => w.sessionId === workers[0])?.admissionRetryAt).toBe(
+    wallBase + now + 1000,
+  );
+
+  subject.removeWorker(LEAD, workers[0]!);
+  await subject.assignWorkers({ ...OWNER, workers: [workers[0]!] });
+  const recreated = await panels();
+  expect(recreated.workers.find((w) => w.sessionId === workers[0])?.admissionRetryAt).toBe(
+    wallBase + now + 1000,
+  );
+  expect(counts.get(workers[1]!)).toBe(previous[1]);
+  await subject.close();
+  available.add(workers[0]!);
+  subject = create("after-restart");
+  const rebuilt = await panels();
+  expect(rebuilt.workers.find((w) => w.sessionId === workers[0])).toMatchObject({ status: "idle" });
+  expect(rebuilt.workers.find((w) => w.sessionId === workers[0])).not.toHaveProperty(
+    "admissionRetryAt",
+  );
+  expect(rebuilt.workers.find((w) => w.sessionId === workers[1])?.admissionRetryAt).toBe(
+    wallBase + now + 1000,
+  );
+});
 
 const parse = (result: { text: string }) => JSON.parse(result.text);
 

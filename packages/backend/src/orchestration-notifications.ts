@@ -18,7 +18,6 @@ import {
   type CatalogLeadSummaries,
 } from "./sessions/catalog-lead-summaries";
 import { waitingItems } from "./worker-report-parts";
-import { AdmissionBackoff } from "./orchestration-admission-backoff";
 
 /** A session's part in delegation, as session lists show it. */
 export type SessionRole =
@@ -31,7 +30,6 @@ export type SessionRole =
       reports: number;
       reportsUnavailable?: true;
       reportWait?: LeadReportWait;
-      admissionRetryAt?: number;
       requiresUser?: true;
       recovering?: true;
       autoTurnWarning?: Lead["autoTurnWarning"];
@@ -161,7 +159,6 @@ export function leadHasOccupiedReports(lead: Lead): boolean {
 export class OrchestrationNotifications {
   #preparing = new Map<string, Map<string, number>>();
   #unavailableSince = new Map<string, number>();
-  #admission = new AdmissionBackoff();
 
   constructor(private readonly source: NotificationSource) {}
 
@@ -213,7 +210,6 @@ export class OrchestrationNotifications {
     if (laneId === undefined) {
       this.#preparing.delete(leadId);
       this.#unavailableSince.delete(leadId);
-      this.#admission.reset(leadId);
     } else {
       const preparing = this.#preparing.get(leadId);
       if (preparing?.delete(laneId) && !preparing.size) this.#preparing.delete(leadId);
@@ -223,7 +219,6 @@ export class OrchestrationNotifications {
   clear(): void {
     this.#preparing.clear();
     this.#unavailableSince.clear();
-    this.#admission.clear();
   }
 
   roles(hiddenAssignments?: Set<string>): Map<string, SessionRole> {
@@ -254,9 +249,6 @@ export class OrchestrationNotifications {
         if (managedBlocked) role.requiresUser = true;
         const wait = this.reportWait(lead);
         if (wait) role.reportWait = wait;
-        const admission = this.#admission.peek(lead.sessionId);
-        if (admission && !admission.available && admission.retryAt !== null)
-          role.admissionRetryAt = admission.retryAt;
       } catch {
         // Failed supervision reads do not erase persisted assignments.
       }
@@ -365,8 +357,7 @@ export class OrchestrationNotifications {
   private reportWaitTimings(lead: Lead) {
     try {
       const id = lead.sessionId;
-      const admission = this.#admission.observe(id, () => this.source.leadReachable(id));
-      const unavailableSince = admission.available
+      const unavailableSince = this.source.leadReachable(id)
         ? undefined
         : (this.#unavailableSince.get(id) ?? Date.now());
       if (unavailableSince === undefined) this.#unavailableSince.delete(id);

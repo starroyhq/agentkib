@@ -240,6 +240,8 @@ export interface ProjectAgentState {
     sessionId: string;
     status: string;
     stateReason?: RemoteErrorCode;
+    /** Earliest passive recheck, in Unix epoch milliseconds. In-memory per host boot. */
+    admissionRetryAt?: number;
     /** Local desktop only. The host revalidates the current assignment on click. */
     recoveryRecheck?: true;
     recoveryScope?: string;

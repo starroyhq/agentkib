@@ -687,6 +687,36 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
   },
 );
 
+it("shows the Worker recheck time in desktop and paired Web, filtering expired and missing hints", async () => {
+  const now = Date.now();
+  const status = agent({
+    workers: [
+      {
+        sessionId: "waiting",
+        name: "Waiting Worker",
+        status: "unavailable",
+        admissionRetryAt: now + 300_000,
+      },
+      {
+        sessionId: "expired",
+        name: "Expired Worker",
+        status: "unavailable",
+        admissionRetryAt: now - 300_000,
+      },
+      { sessionId: "old-host", name: "Old Host Worker", status: "unavailable" },
+    ],
+  });
+  request.mockResolvedValueOnce(status);
+  const desktop = render(<DesktopPanel />);
+  expect(await screen.findByText("Check again in 5 minutes")).toBeVisible();
+  expect(desktop.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
+  desktop.unmount();
+  projectAgent.mockResolvedValueOnce(status);
+  const web = render(<WebPanel device={{ accessMode: "full", manage: true }} />);
+  expect(await screen.findByText("Check again in 5 minutes")).toBeVisible();
+  expect(web.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
+});
+
 it("keeps recovery controls local to the full desktop management card", async () => {
   const status = agent({
     workers: [

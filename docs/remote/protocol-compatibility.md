@@ -146,6 +146,8 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 ## 继续 Worker 的上一件任务
 
+项目 Agent 概览里的 `lead.workers[].admissionRetryAt` 可选，使用 Unix epoch 毫秒。它表示宿主下次可能自动复核该工位的最早时刻。字段缺失或过期时，客户端可以隐藏重试时间提示。此值仅供展示，不授予派工或接回资格。宿主重启后重新观测，不保留上一次重试时间。旧客户端可忽略此字段。
+
 项目 Agent 概览里的 `lead.workers[].continuation` 是可选能力。字段缺失时隐藏入口，`null` 时置灰。有值时把 `turnId`、`runtimeBootId`、Worker 会话 ID 和新的 UUID 一起提交给既有的 `POST /api/web/v1/managed/project-agent`，操作名为 `continue-worker`。可选 `locale` 决定这条「继续」的语言。桌面使用对应的 `lead-worker-continue` 主机操作。
 
 回包带同一个 `requestId` 和 `controlOutcome`。结果未知时，通过 Worker 会话的发送回执核对这个请求号。宿主会复核用户权限、指派、运行代及上一轮，并在正常发送路径派发。旧宿主的概览不带该能力，旧客户端可忽略它。

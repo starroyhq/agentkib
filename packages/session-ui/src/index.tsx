@@ -729,6 +729,7 @@ export {
   type ProjectAgentCopy,
 } from "./project-agent-copy";
 export { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
+export { ProjectAgentAdmissionRetry } from "./project-agent-admission-retry";
 export {
   ProjectAgentWorkerRecovery,
   useProjectAgentRecoveryOrder,

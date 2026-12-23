@@ -53,7 +53,7 @@ type WorkerScan = {
   enabledLead(id: string): boolean;
   requireHistoryStart(lane: Lane): boolean;
   inAssignedWorkspace(lane: Lane, live?: WorkerLive): boolean;
-  state(id: string, intent?: "supervision"): Promise<WorkerLive>;
+  state(lead: Lead, lane: Lane, intent?: "supervision"): Promise<WorkerLive>;
   isUpgradeInterruption(id: string, turnId: string): boolean;
   supervise(
     lane: Lane,
@@ -143,7 +143,7 @@ export async function scanWorkers(
         }
         const sample = { current: true };
         scan.samples.set(lane.id, sample);
-        const live = await scan.state(lane.sessionId, "supervision");
+        const live = await scan.state(lead, lane, "supervision");
         if (scan.closed()) return;
         if (!scan.inAssignedWorkspace(lane, live)) {
           scan.watch.delete(lane.id);
@@ -275,7 +275,7 @@ export async function scanWorkers(
                 .filter((turnId) => !scan.isUpgradeInterruption(lane.sessionId, turnId)),
             at,
             async () => {
-              const latest = await scan.state(lane.sessionId, "supervision");
+              const latest = await scan.state(lead, lane, "supervision");
               return scan.inAssignedWorkspace(lane, latest) ? latest : null;
             },
             (current) => scan.supervise(lane, current, lead.scope.stallMinutes, at, sample.current),
@@ -286,7 +286,7 @@ export async function scanWorkers(
           check.reports.some(({ key }) => key?.startsWith("stall:"))
         ) {
           // Catch-up can spend time reading history after taking the live sample.
-          const latest = await scan.state(lane.sessionId, "supervision");
+          const latest = await scan.state(lead, lane, "supervision");
           if (scan.closed()) return;
           if (!scan.inAssignedWorkspace(lane, latest)) {
             scan.watch.delete(lane.id);
@@ -307,7 +307,7 @@ export async function scanWorkers(
       scan.report(lead.sessionId, eligible, now);
       scan.quota.settled(eligible);
       for (const { lane, reports } of recoveries) {
-        const latest = await scan.state(lane.sessionId);
+        const latest = await scan.state(lead, lane);
         if (scan.closed()) return;
         if (canRecoverWorkerTaskTerminal(latest) && scan.inAssignedWorkspace(lane, latest)) {
           const checkedAt = Date.now();

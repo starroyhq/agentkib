@@ -7,14 +7,22 @@ import { pendingReportCount } from "../report-delivery";
 import type { LeadReportWait } from "./lead-report-wait";
 import { workerContinuation } from "./worker-continue";
 import { workerNoticeView } from "./worker-notice";
+import { sameWorker } from "./worker-reads";
 
 type Live = Record<string, unknown> | null;
 
 type OverviewSource = {
   matchesWorkspace(lane: Lane, live?: Live): boolean;
   enabledProvider(agent: Lane["agent"]): boolean;
-  readState(id: string): Promise<{ live: Live; reason?: string }>;
-  eligibility(lane: Lane, live: Live): Promise<ProjectAgentWorkerEligibility>;
+  readState(
+    lead: Lead,
+    lane: Lane,
+  ): Promise<{
+    live: Live;
+    reason?: string;
+    eligibility?: ProjectAgentWorkerEligibility;
+    retryAt?: number;
+  }>;
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
@@ -31,7 +39,7 @@ export async function leadOverview(
   workspaceId?: string,
   authorizedWorkspaceIds?: readonly string[],
 ): Promise<Record<string, unknown> | null> {
-  const lead = registry.get(sessionId);
+  const lead = registry.observeLead(sessionId);
   if (!lead) return null;
   const authorized = authorizedWorkspaceIds && new Set(authorizedWorkspaceIds);
   const resolveWorkspace = () => lanes.session(sessionId)?.workspaceId ?? workspaceId;
@@ -46,13 +54,15 @@ export async function leadOverview(
     : lead.lanes;
   const rows = await Promise.all(
     candidates.map(async (lane) => {
-      const { live, reason: stateReason } =
-        enabled && source.enabledProvider(lane.agent)
-          ? await source.readState(lane.sessionId)
-          : { live: null, reason: undefined };
+      const {
+        live,
+        reason: stateReason,
+        eligibility,
+        retryAt,
+      } = enabled && source.enabledProvider(lane.agent)
+        ? await source.readState(lead, lane)
+        : { live: null };
       if (authorized && !source.matchesWorkspace(lane, live)) return;
-      const eligibility =
-        enabled && lanes.projectAgentRole ? await source.eligibility(lane, live) : undefined;
       const stopEnabled =
         eligibility &&
         !eligibility.availability.available &&
@@ -67,6 +77,7 @@ export async function leadOverview(
           sessionId: lane.sessionId,
           status: workerStatus(live, "panel"),
           ...(stateReason ? { stateReason } : {}),
+          ...(retryAt !== undefined && { admissionRetryAt: retryAt }),
           // Whether a turn runs that the person can stop from the panel.
           stopEnabled,
           ...(eligibility && { eligibility }),
@@ -83,13 +94,25 @@ export async function leadOverview(
       };
     }),
   );
-  const current = authorized ? registry.get(sessionId) : lead;
-  if (!current || current.createdAt !== lead.createdAt || !canReadLead()) return null;
+  const current = registry.observeLead(sessionId);
+  if (
+    !current ||
+    current.createdAt !== lead.createdAt ||
+    current.deviceId !== lead.deviceId ||
+    !canReadLead()
+  )
+    return null;
   const currentLanes = new Map(current.lanes.map((lane) => [lane.id, lane]));
   const visibleIds = new Set<string>();
   const visible = rows.flatMap((row) => {
     const lane = row && currentLanes.get(row.lane.id);
-    if (!row || !lane || (authorized && !source.matchesWorkspace(lane, row.live))) return [];
+    if (
+      !row ||
+      !lane ||
+      !sameWorker(lane, row.lane) ||
+      (authorized && !source.matchesWorkspace(lane, row.live))
+    )
+      return [];
     visibleIds.add(lane.id);
     return [
       {

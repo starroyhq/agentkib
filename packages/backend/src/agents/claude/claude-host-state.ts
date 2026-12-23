@@ -113,6 +113,12 @@ import {
   dispatchedQueueItem,
   type ClaudeHostWorkCompletion,
 } from "./claude-host-work-completion";
+import {
+  isProtectedSerialCompletion,
+  rejectProtectedSerialCompletion,
+  settleSerialDispatch,
+  type SerialSettlement,
+} from "./claude-serial-settlement";
 import { recoverGoalUsage } from "./claude-goal-usage";
 import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
 import {
@@ -504,8 +510,6 @@ export class ClaudeHostStateStore {
         });
         if (change) changedLeads.add(change.lead_id);
       });
-      // A new pause can precede the turn's quota result. Removing the final scheduled
-      // item retires the queue pause, unless a quota continuation already needs it.
       normalizeClaudeScheduleStop(
         state,
         this.scheduling.requireQueueConfirmation,
@@ -541,9 +545,7 @@ export class ClaudeHostStateStore {
   publishQueueChange(sessionId: string): void {
     try {
       this.scheduling.scheduleChanged?.(sessionId);
-    } catch {
-      // A notification cannot change committed work. The scheduler also scans without it.
-    }
+    } catch {}
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
@@ -1159,7 +1161,6 @@ export class ClaudeHostStateStore {
     return this.#transaction(
       sessionId,
       (state) => {
-        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
         if (state.paused && state.reason !== "cancelled") return false;
         if (
           !state.work.some(
@@ -1202,7 +1203,6 @@ export class ClaudeHostStateStore {
         clearClaudeSchedulePause(state);
         resumeClaudeScheduleQueue(state, false);
       }
-      // A quota, explicit pause or unresolved write still takes priority over this continuation.
       if (interrupted) {
         const id = claudeLoginContinuationId(interrupted.turnId);
         if (!state.work.some((work) => work.id === id))
@@ -1258,9 +1258,7 @@ export class ClaudeHostStateStore {
   recoverReleasedPause(sessionId: string): void {
     try {
       if (this.peek(sessionId)?.reason === "released") this.recoverObservedPause(sessionId);
-    } catch {
-      // The scheduler rechecks independently of the accepted send.
-    }
+    } catch {}
   }
 
   /** Prevent the scheduler from using the gap between interrupting the turn and closing the host. */
@@ -1477,6 +1475,7 @@ export class ClaudeHostStateStore {
     return this.#transaction(
       sessionId,
       (state, database, settle) => {
+        rejectProtectedSerialCompletion(database, state, requestId, this.scheduling.fenceSerialAcp);
         if (authorize?.(state, database) === false) return false;
         const work = dispatchedQueueItem(state, requestId, queueWorkerId, result);
         if (work && queueWorkerId) settle(work.id, "sent", queueWorkerId);
@@ -1493,5 +1492,8 @@ export class ClaudeHostStateStore {
       undefined,
       true,
     );
+  }
+  settleSerialDispatch(settlement: SerialSettlement) {
+    return settleSerialDispatch(this.#transaction.bind(this), this.scheduling, settlement);
   }
 }

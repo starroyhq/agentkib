@@ -678,6 +678,39 @@ it("marks only a scheduled quota continuation on the Worker start observer", asy
   ]);
 });
 
+it.each(["dispatched", "resolved"] as const)(
+  "does not let generic completion clear a protected serial claim in phase %s",
+  async (phase) => {
+    const { directory, sessionId, store } = await fixture();
+    const item = queued({
+      status: "dispatched",
+      dispatchedAt: Date.now(),
+      originRequestId: randomUUID(),
+    });
+    store.update(sessionId, (state) => state.work.push(item));
+    claimManagedCommand(directory, item.requestId, sessionId, "serial-send", "device-a", {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace",
+      runtimeBootId: store.bootId,
+      expectedRevision: 0,
+    });
+    dispatchManagedCommand(directory, item.requestId);
+    if (phase === "resolved")
+      finishManagedCommand(directory, item.requestId, {
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    const before = store.peek(sessionId);
+
+    expect(() => store.complete(sessionId, item.requestId, { success: true, usage: null })).toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(store.peek(sessionId)).toEqual(before);
+  },
+);
+
 it.each([
   ["start", "sent"],
   ["restart", "sent"],

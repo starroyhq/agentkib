@@ -446,15 +446,28 @@ export function settleRefusedQueueWork(
   return { lead, wake };
 }
 
+export type SerialSettlement = {
+  original: ClaudeHostWork;
+  request: ScheduledSend;
+  target: PersonalQueueScope;
+  result: Record<string, unknown>;
+  attempt: SettlementObservation;
+  rejection: ReturnType<typeof scheduleRejection>;
+  reason: unknown;
+  heldByLead: boolean;
+};
+
 function settleCurrentSerialAttempt(
   state: ClaudeHostState,
   database: DatabaseSync,
-  original: ClaudeHostWork,
-  request: ScheduledSend,
-  target: PersonalQueueScope,
-  result: Record<string, unknown>,
-  attempt: SettlementObservation,
+  { original, request, target, result, attempt }: SerialSettlement,
 ): "accepted" | "rotated" | "unresolved" | "superseded" {
+  if (
+    request.requestId !== original.requestId ||
+    request.deviceId !== original.deviceId ||
+    request.sessionId !== target.sessionId
+  )
+    return "superseded";
   const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
   if (
     !item ||
@@ -534,51 +547,26 @@ function settleCurrentSerialAttempt(
   return "rotated";
 }
 
-export function settleSerialQueue(
-  store: Pick<import("../agents/claude/claude-host-state").ClaudeHostStateStore, "complete">,
-  key: string,
-  original: ClaudeHostWork,
-  request: ScheduledSend,
-  target: PersonalQueueScope,
-  result: Record<string, unknown>,
-  attempt: SettlementObservation,
-  rejection: ReturnType<typeof scheduleRejection>,
-  reason: unknown,
-  heldByLead: boolean,
-): {
-  verdict: ReturnType<typeof settleCurrentSerialAttempt>;
-  rejection: ReturnType<typeof scheduleRejection>;
-  schedulePaused: boolean;
-} {
-  const settlement: { verdict: ReturnType<typeof settleCurrentSerialAttempt> } = {
-    verdict: "superseded",
-  };
+export function adjudicateSerialSettlement(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  settlement: SerialSettlement,
+) {
+  const verdict = settleCurrentSerialAttempt(state, database, settlement);
+  let { rejection } = settlement;
   let schedulePaused = false;
-  store.complete(
-    key,
-    original.requestId,
-    { success: true, usage: null },
-    target.sessionId,
-    (state, database) => {
-      const verdict = (settlement.verdict = settleCurrentSerialAttempt(
-        state,
-        database,
-        original,
-        request,
-        target,
-        result,
-        attempt,
-      ));
-      if (verdict === "accepted") return true;
-      if (verdict !== "superseded") {
-        if (verdict === "unresolved") rejection = "unknown";
-        const paused = recordQueueDispatchPause(state, rejection, reason, false, heldByLead);
-        schedulePaused = paused || attempt.revoked || verdict === "unresolved";
-      }
-      return false;
-    },
-  );
-  return { ...settlement, rejection, schedulePaused };
+  if (verdict !== "accepted" && verdict !== "superseded") {
+    if (verdict === "unresolved") rejection = "unknown";
+    const paused = recordQueueDispatchPause(
+      state,
+      rejection,
+      settlement.reason,
+      false,
+      settlement.heldByLead,
+    );
+    schedulePaused = paused || settlement.attempt.revoked || verdict === "unresolved";
+  }
+  return { verdict, rejection, schedulePaused };
 }
 
 export function assertQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {

@@ -69,8 +69,8 @@ import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/se
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { goalRefusal, preflightReason } from "./dsh-control-refusals";
 import { acquirePortableFileLease } from "../../managed-session-lock";
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
-  finishManagedCommand,
   managedSessionHasUnknownCommands,
   observeManagedCommandCompletion,
   readUnknownManagedCommands,
@@ -648,7 +648,6 @@ class BridgeHttpError extends Error {
     super(code);
   }
 }
-
 /**
  * Converts one page of DSH history records into conversation items. Tool calls pair with their
  * results by call ID; injected context and hidden reasoning never reach this point.
@@ -3277,7 +3276,7 @@ export class DshBridge {
           sessionId: id,
           ...(policyId ? { policyId } : {}),
         });
-    finishManagedCommand(this.options.dataDir, requestId, outcome);
+    finishManagedCommandWithAuthority(this.options.dataDir, outcome, this.options.bootId);
     this.#unknownSince.delete(requestId);
     if (!listed) this.#unknownSessions.delete(String(command.evidence.nativeSessionId));
     return outcome;
@@ -3701,10 +3700,14 @@ export class DshBridge {
       outcome: "accepted" | "not-dispatched" | "unknown",
       reason?: string,
     ) => {
-      finishManagedCommand(this.options.dataDir, requestId, {
-        ...this.#result(id, requestId, outcome, reason),
-        ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
-      });
+      finishManagedCommandWithAuthority(
+        this.options.dataDir,
+        {
+          ...this.#result(id, requestId, outcome, reason),
+          ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
+        },
+        this.options.bootId,
+      );
       this.#unknownSince.delete(requestId);
       updates.add(operation === "settings" ? "settings" : "history");
     };
@@ -3805,12 +3808,16 @@ export class DshBridge {
           continue;
         if (reason === "aborted") {
           const turnId = turnIdOf(turn)!;
-          finishManagedCommand(this.options.dataDir, command.requestId, {
-            ...this.#result(id, command.requestId, "accepted"),
-            turnId,
-            completed: true,
-            completionObserved: true,
-          });
+          finishManagedCommandWithAuthority(
+            this.options.dataDir,
+            {
+              ...this.#result(id, command.requestId, "accepted"),
+              turnId,
+              completed: true,
+              completionObserved: true,
+            },
+            this.options.bootId,
+          );
           this.#unknownSince.delete(command.requestId);
           updates.add("history");
         } else {

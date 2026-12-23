@@ -39,7 +39,7 @@ import {
   unavailableSessionSnapshot,
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
-import { reconcileCodexCompletion } from "./session-stream/terminal-evidence";
+import { reconcileCodexCompletion, type CodexEndState } from "./session-stream/terminal-evidence";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -108,7 +108,7 @@ interface Source {
   removedItemIds: Set<string>;
   removedTurnIds: Set<string>;
   nativeRemovalScope?: string;
-  inheritedCodexTurns?: Set<string>;
+  codexCompletionTracking?: CodexEndState;
   blocks: SessionBlockProjection;
   completeHistory?: CompleteHistoryCoverage;
   historyCacheEpoch?: string;

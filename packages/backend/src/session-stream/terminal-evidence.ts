@@ -8,12 +8,57 @@ import { timestamp } from "../timestamps";
 import type { SessionStreamSnapshot } from "../session-stream-reconciliation";
 
 type Item = Record<string, unknown>;
-type RetirementState = { removedItemIds: Set<string>; inheritedCodexTurns?: Set<string> };
+export type CodexEndState = { inherited: Set<string>; overflowed?: true };
+type RetirementState = {
+  removedItemIds: Set<string>;
+  codexCompletionTracking?: CodexEndState;
+};
 const MAX_INHERITED_CODEX_TURNS = 128;
 
 function outcome(item: Item): unknown {
   const meta = item.turn_meta;
   return meta && typeof meta === "object" && "outcome" in meta ? meta.outcome : undefined;
+}
+
+function imageIdentity(image: unknown): { id: string; mimeType?: unknown } | undefined {
+  if (
+    image &&
+    typeof image === "object" &&
+    "id" in image &&
+    typeof image.id === "string" &&
+    image.id.trim()
+  )
+    return { id: image.id, mimeType: "mimeType" in image ? image.mimeType : undefined };
+}
+
+function matchingAttachments(known: Item, item: Item): boolean {
+  // Sent-file records do not always expose a stable identity. Native image references
+  // identify a source in the host's image registry and can be compared without opening it.
+  if (
+    [known, item].some(
+      ({ attachments }) =>
+        attachments !== undefined && (!Array.isArray(attachments) || attachments.length > 0),
+    )
+  )
+    return false;
+  const count = item.attachment_count === undefined ? 0 : item.attachment_count;
+  const previousCount = known.attachment_count === undefined ? 0 : known.attachment_count;
+  const current = item.images === undefined ? [] : item.images;
+  const previous = known.images === undefined ? [] : known.images;
+  if (
+    count !== previousCount ||
+    !Array.isArray(current) ||
+    current.length !== count ||
+    !Array.isArray(previous) ||
+    previous.length !== count
+  )
+    return false;
+  for (const [index, image] of current.entries()) {
+    const left = imageIdentity(image);
+    const right = imageIdentity(previous[index]);
+    if (!left || !right || left.id !== right.id || left.mimeType !== right.mimeType) return false;
+  }
+  return true;
 }
 
 function matchingPersistedText(known: Item | undefined, item: Item): boolean {
@@ -33,8 +78,7 @@ function matchingPersistedText(known: Item | undefined, item: Item): boolean {
     typeof item.timestamp === "string" &&
     known.timestamp === item.timestamp &&
     timestamp(item.timestamp, true) !== null &&
-    !item.attachment_count &&
-    !known.attachment_count
+    matchingAttachments(known, item)
   );
 }
 
@@ -47,7 +91,7 @@ export function reconcileCodexCompletion(
   const { items, live, blockSourceScope } = next;
   const mode = live.executionMode;
   const codex = mode === "codex-managed" || mode === "codex-follower";
-  if (!codex && !state.inheritedCodexTurns?.size) return items;
+  if (!codex && !state.codexCompletionTracking) return items;
   const sameSource =
     codex &&
     previous.live.executionMode === mode &&
@@ -55,8 +99,10 @@ export function reconcileCodexCompletion(
     previous.live.sourceSessionId === live.sourceSessionId &&
     previous.blockSourceScope === blockSourceScope;
 
-  const inherited = state.inheritedCodexTurns ?? new Set<string>();
+  const tracking = state.codexCompletionTracking ?? { inherited: new Set<string>() };
+  const { inherited } = tracking;
   const prior = new Map<string, Item>();
+  const previousEnds = new Set<string>();
   const conflicts = new Set(next.ambiguousCodexTurnIds);
   for (const item of previous.items) {
     const turn = item.turn_id;
@@ -64,7 +110,7 @@ export function reconcileCodexCompletion(
     const status = outcome(item);
     if (status === "completed") {
       prior.set(turn, item);
-      if (isCodexTurnEndEvent(item)) inherited.add(turn);
+      if (isCodexTurnEndEvent(item)) previousEnds.add(turn);
     }
     if (status === "aborted" || status === "failed") conflicts.add(turn);
   }
@@ -97,7 +143,12 @@ export function reconcileCodexCompletion(
     });
   }
 
-  const retained = new Set(items.filter(isCodexTurnEndEvent).map((item) => item.id));
+  const retained = new Set(
+    items.filter(isCodexTurnEndEvent).map((item) => {
+      inherited.delete(String(item.turn_id));
+      return item.id;
+    }),
+  );
   const markers = new Map<number, Item>();
   const active = (turn: string) =>
     live.status !== "idle" && (live.turnId === turn || live.transcriptTurnId === turn);
@@ -137,7 +188,7 @@ export function reconcileCodexCompletion(
   };
   // A bounded page may leave an older marker on the open client even after it
   // has scrolled out of the host snapshot. Track its ID until evidence supersedes it.
-  for (const turn of inherited) {
+  for (const turn of new Set([...inherited, ...previousEnds])) {
     if (
       !sameSource ||
       next.completeItems ||
@@ -149,11 +200,25 @@ export function reconcileCodexCompletion(
       retire(turn);
   }
   for (const turn of next.ambiguousCodexTurnIds ?? []) retire(turn);
+  // Even after tracking was evicted, a native terminal on another carrier
+  // explicitly supersedes the stable standalone ID for its turn.
+  if (sameSource && tracking.overflowed) {
+    for (const item of items) {
+      const status = outcome(item);
+      if (
+        typeof item.turn_id === "string" &&
+        (status === "completed" || status === "aborted" || status === "failed")
+      )
+        retire(item.turn_id);
+    }
+  }
+  if (!sameSource) tracking.overflowed = undefined;
   for (const turn of inherited) {
     if (inherited.size <= MAX_INHERITED_CODEX_TURNS) break;
-    retire(turn);
+    inherited.delete(turn);
+    tracking.overflowed = true;
   }
-  state.inheritedCodexTurns = inherited.size ? inherited : undefined;
+  state.codexCompletionTracking = inherited.size || tracking.overflowed ? tracking : undefined;
   for (const id of retained) if (typeof id === "string") state.removedItemIds.delete(id);
 
   if (!markers.size) return items;

@@ -12,7 +12,7 @@ import {
   type TransitionPermit,
 } from "../sessions/transition-authority";
 import type { ReportTransitionFacts } from "./report-transition-authority";
-import type { LeadAutoTurnPlan } from "./lead-auto-turns";
+import type { LeadAutoTurnPlan } from "./lead-auto-turn-plan";
 
 type StoredLead = Omit<Lead, "lanes"> & { lanes: unknown[] };
 export type ReportDraftEvidence = {

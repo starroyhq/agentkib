@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { permitReportRemoval, reportTransitionFacts } from "./report-transition-authority";
 import { leadReportRequestId } from "./report-request-id";
 import { authorizeReportDraftEffect, commitLeadReportEffect } from "./lead-report-commit";
-import { planLeadAutoTurn, type LeadAutoTurnPlan } from "./lead-auto-turns";
+import { planLeadAutoTurn, type LeadAutoTurnPlan } from "./lead-auto-turn-plan";
 
 export function settleLeadReportDelivery(
   registry: LeadRegistry,

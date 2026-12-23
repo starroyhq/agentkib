@@ -138,6 +138,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     canSend: boolean;
     captureControlEvidence?: () => ControlEvidenceCheck;
     canStop: boolean;
+    stopVisible?: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
@@ -342,8 +343,6 @@ export function SessionComposer({
     capabilities?.sessionId === selected &&
     capabilities.features.attachments?.available
   );
-  // DeepSeek Harness runs a message naming one of its commands itself; the host refuses the
-  // ones that need full access to a device without it, so the menu leaves them out.
   const fullAccess = access?.device?.accessMode === "full";
   const addActionsScope = JSON.stringify([
     selected,
@@ -359,13 +358,11 @@ export function SessionComposer({
     showLimitedPlan && capabilities?.sessionId === selected
       ? capabilities.features.settings
       : undefined;
-  // Restricted devices can receive the native mode in a live snapshot without its own session ID.
   const observedSettings =
     live?.sessionId === selected &&
     (!live.settings?.sessionId || live.settings.sessionId === selected)
       ? live.settings
       : undefined;
-  // Older restricted hosts do not expose a mode directory. The settings action verifies this on write.
   const offeredModes =
     observedSettings?.options?.collaborationModes?.map((item) => item.id) ??
     (["default", "plan"] as const);
@@ -501,7 +498,6 @@ export function SessionComposer({
   // A command typed without an argument opens AgentKib's control for it, as a button would.
   const controls = useRef<ComposerControlsHandle>(null);
   const limitedUsage = useRef<ContextUsageHandle>(null);
-  // Plan shortcuts use the same readiness as the visible plan control.
   const [reportedPlan, setPlanState] = useState<ComposerPlanState>({
     on: false,
     available: false,
@@ -1090,7 +1086,10 @@ export function SessionComposer({
       sessionProviderDeclaration(current?.agent),
     );
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
-  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
+  const stopping =
+    !localCommandReady &&
+    !runningReady &&
+    (stopAllowed || serialStopTarget || !!session.stopVisible);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useEffect(() => {
     const first = firstMessage.current;

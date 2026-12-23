@@ -11,6 +11,13 @@ import {
 } from "./session-send-admission";
 import { matchesControlWorkspace, type SessionRefresh } from "../../session-read-retry";
 import { sameAccessScope } from "./session-online-degradation";
+import {
+  stopMatchesDisplay,
+  stopPermit,
+  type PendingStopEntry,
+  type StopAdmissionTicket,
+  type StopObservation,
+} from "./session-stop-admission";
 
 export function useDeferredSessionRefresh(
   generation: RefObject<number>,
@@ -25,11 +32,14 @@ export function useDeferredSessionRefresh(
   >(undefined);
   const workspaceEpoch = useRef(0);
   const [fencedVisit, setFencedVisit] = useState<number>();
+  const [, publishStopPermit] = useState<ReturnType<typeof stopPermit>>();
   const authorityEpoch = useRef(0);
   const admission = useRef<{ visit: number; state: SendAdmission }>({
     visit: generation.current,
     state: { version: 0 },
   });
+  const outstandingStops = useRef(new Map<string, NonNullable<StopObservation["pending"]>>());
+  const stopRequests = useRef(new Map<string, string>());
   const observedReads = useRef(
     new WeakMap<
       Live,
@@ -39,14 +49,26 @@ export function useDeferredSessionRefresh(
   const catalogBinding = useRef<{ visit: number; workspace: string; missing: boolean }>(undefined);
   const recoverBinding = useRef<SessionRefresh>(undefined);
   const activeAdmission = useCallback(() => {
-    if (admission.current.visit !== generation.current)
-      admission.current = { visit: generation.current, state: { version: 0 } };
+    if (admission.current.visit !== generation.current) {
+      const pending = outstandingStops.current.get(selection.current);
+      admission.current = {
+        visit: generation.current,
+        state: { version: 0, ...(pending && { stop: { pending, awaitingBaseline: true } }) },
+      };
+    }
     return admission.current.state;
-  }, [generation]);
+  }, [generation, selection]);
   const applyAdmission = useCallback(
     (event: AdmissionEvent) => {
-      const next = reduceSendAdmission(activeAdmission(), event);
+      const previous = activeAdmission();
+      const next = reduceSendAdmission(previous, event);
       admission.current.state = next;
+      if (next.stop?.pending !== previous.stop?.pending) {
+        if (next.stop?.pending) outstandingStops.current.set(selection.current, next.stop.pending);
+        else outstandingStops.current.delete(selection.current);
+      }
+      const permit = stopPermit(next);
+      if (permit !== stopPermit(previous)) publishStopPermit(permit);
       setFencedVisit(
         next.fence || next.transportLost || next.live?.permitted === false
           ? generation.current
@@ -60,7 +82,7 @@ export function useDeferredSessionRefresh(
       }
       return next;
     },
-    [generation, activeAdmission, setControlReady],
+    [generation, selection, activeAdmission, setControlReady],
   );
   const captureScope = useCallback(() => {
     const visit = generation.current,
@@ -96,6 +118,69 @@ export function useDeferredSessionRefresh(
       );
     };
   };
+  const captureStop = (
+    displayed: Live | undefined,
+    entries: readonly PendingStopEntry[],
+  ): StopAdmissionTicket | undefined => {
+    const target = stopPermit(activeAdmission());
+    const visit = captureScope();
+    const access = accessRef.current;
+    if (
+      !target ||
+      !stopMatchesDisplay(target, displayed) ||
+      displayed?.sessionId !== selection.current ||
+      !matchesControlWorkspace(catalog.current, displayed) ||
+      access?.status !== "approved" ||
+      access.protocolVersion !== 2 ||
+      !access.experimentalEnabled ||
+      !access.device?.send ||
+      entries.some(
+        (entry) =>
+          entry.kind === "stop" &&
+          entry.sessionId === displayed.sessionId &&
+          (stopRequests.current.get(entry.requestId) ?? target.turnId) === target.turnId,
+      )
+    )
+      return;
+    let started = false;
+    return {
+      ...target,
+      begin(requestId) {
+        if (
+          started ||
+          !visit() ||
+          !sameAccessScope(access, accessRef.current) ||
+          !accessRef.current?.device?.send ||
+          stopPermit(activeAdmission()) !== target
+        )
+          return false;
+        started = true;
+        // Keep turn correlation for unknown receipts within this controller.
+        // An older turn's receipt still needs settlement, independently of the new turn.
+        const currentIds = new Set(entries.map((entry) => entry.requestId));
+        for (const id of stopRequests.current.keys())
+          if (!currentIds.has(id)) stopRequests.current.delete(id);
+        stopRequests.current.set(requestId, target.turnId);
+        applyAdmission({ type: "stop-started", target, requestId });
+        return true;
+      },
+    };
+  };
+  const invalidateStopEvidence = useCallback(() => {
+    applyAdmission({ type: "stop-invalidated" });
+  }, [applyAdmission]);
+  const verifyStopPresentation = useCallback(() => {
+    applyAdmission({ type: "stop-presentation-complete" });
+  }, [applyAdmission]);
+  const refuseStop = useCallback(
+    (sessionId: string, requestId: string) => {
+      stopRequests.current.delete(requestId);
+      if (sessionId === selection.current) applyAdmission({ type: "stop-refused", requestId });
+      else if (outstandingStops.current.get(sessionId)?.requestId === requestId)
+        outstandingStops.current.delete(sessionId);
+    },
+    [applyAdmission, selection],
+  );
   const invalidateControlEvidence = useCallback(
     (reason: "busy" | "authority" | "workspace" = "busy") => {
       applyAdmission({ type: "invalidate", reason });
@@ -121,6 +206,8 @@ export function useDeferredSessionRefresh(
       publish: boolean,
       source: LiveAdmissionSource,
       completeSnapshot: boolean,
+      stopVerified: boolean,
+      replayed: boolean,
     ) => {
       if (next.sessionId !== selection.current) return false;
       const current = activeAdmission();
@@ -146,12 +233,17 @@ export function useDeferredSessionRefresh(
         (source === "stream" && completeSnapshot) ||
         (source === "read" && started !== undefined && started.live === current.live);
       const evidence = liveAdmissionEvidence(next, source, currentWholeState);
+      if (replayed) evidence.stop = undefined;
       const accepted = applyAdmission({
         type: "live",
         evidence,
         started: started?.live,
         publish,
         currentOwnerGeneration,
+        startedStop: started && { observation: started.stop },
+        liveResponse: source === "read" ? next : undefined,
+        completeSnapshot,
+        stopVerified,
       });
       if (accepted.live !== evidence) return false;
       if (
@@ -258,12 +350,13 @@ export function useDeferredSessionRefresh(
       deferredRefresh.current = undefined;
       // A fresh stream can independently restore a transport-only disconnect.
       if (!presentationOnly && !reconnecting) {
+        applyAdmission({ type: "stop-refresh" });
         refreshRequired.current = true;
         setControlReady(false);
       }
       return flight;
     },
-    [setControlReady],
+    [applyAdmission, setControlReady],
   );
   const onBusyRead = useCallback(
     (wake: number, visit: number, recover: () => void) => {
@@ -286,6 +379,12 @@ export function useDeferredSessionRefresh(
     beginRefresh,
     finishControlRefresh,
     captureControlEvidence,
+    stopAdmission: {
+      capture: captureStop,
+      invalidate: invalidateStopEvidence,
+      refuse: refuseStop,
+      verifyPresentation: verifyStopPresentation,
+    },
     captureScope,
     sendFenced: fencedVisit === generation.current,
     activeAdmission,

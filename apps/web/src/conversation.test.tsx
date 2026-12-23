@@ -1098,14 +1098,18 @@ describe("direct send draft", () => {
     const ids = ["first.png", "second.png"];
     const chip = (name: string) => screen.queryByLabelText(name, { selector: "li" });
     const sendButton = () => screen.getByRole("button", { name: "Send" });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Add attachments", { selector: "input" })).toBeEnabled(),
+    );
     await act(async () => {
       fireEvent.change(input, { target: { value: text } });
       fireEvent.paste(input, {
         clipboardData: { files: ids.map((name) => new File([name], name, { type: "image/png" })) },
       });
     });
+    expect(bridge.uploadAttachment).toHaveBeenCalledTimes(ids.length);
+    await waitFor(() => expect(sendButton()).toBeEnabled());
     await act(async () => {
-      expect(sendButton()).toBeEnabled();
       fireEvent.click(sendButton());
       await posted.promise;
     });

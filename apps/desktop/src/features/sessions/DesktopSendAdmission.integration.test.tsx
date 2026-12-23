@@ -2,6 +2,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { forgetPending, pendingScope, readPending, rememberPending } from "@agentkib/session-ui";
 import {
   ApiError,
@@ -160,6 +161,7 @@ async function open(
     };
   };
   let holdCapabilities: (() => Promise<void>) | undefined;
+  let stopCapability = true;
   let notifyControl: (() => void) | undefined;
   let notifyStreamUnavailable: (() => void) | undefined;
   let emitLive: ((patch: Partial<Live>) => void) | undefined;
@@ -256,7 +258,7 @@ async function open(
           status: shownLive.status,
           features: {
             send: { available: true },
-            stop: { available: true },
+            stop: { available: stopCapability },
             attachments: { available: true },
             context: { available: true },
             steer: { available: observedLive.status === "running" },
@@ -405,6 +407,11 @@ async function open(
     calls,
     writes,
     stops,
+    invalidateCapabilities: () =>
+      publishSessionInvalidation(client, shownLive.sessionId, ["capabilities"]),
+    setStopCapability: (available: boolean) => {
+      stopCapability = available;
+    },
     steers,
     queueAppends,
     queueDeletes,
@@ -1490,6 +1497,83 @@ it("stops the verified Codex turn while the history refresh fails, once per turn
   await act(async () => host.view.result.current.control("stop"));
   expect(host.stops).toHaveLength(1);
 });
+
+it("keeps the same accepted stop disabled through a later snapshot and enables the next turn", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const revision = displayOnlyCodex.shown.revision + 1;
+  await act(async () =>
+    host.publishSnapshot({
+      status: "running",
+      revision,
+      turnId: "alpha",
+      stopEnabled: true,
+      sendEnabled: false,
+    }),
+  );
+  expect(host.view.result.current.canStop).toBe(true);
+  await act(async () => host.view.result.current.control("stop"));
+  await act(async () => host.publishSnapshot({ revision: revision + 1 }));
+  expect(host.view.result.current.stopVisible).toBe(true);
+  expect(host.view.result.current.canStop).toBe(false);
+  await act(async () => host.view.result.current.control("stop"));
+  expect(host.stops.map(({ turnId }) => turnId)).toEqual(["alpha"]);
+  await act(async () => host.publishSnapshot({ revision: revision + 2, turnId: "beta" }));
+  expect(host.view.result.current.canStop).toBe(true);
+  await act(async () => host.view.result.current.control("stop"));
+  expect(host.stops.map(({ turnId }) => turnId)).toEqual(["alpha", "beta"]);
+});
+
+it.each([
+  ["explicit invalidation", false],
+  ["explicit invalidation", true],
+  ["replacement turn", false],
+  ["replacement turn", true],
+] as const)(
+  "requires a fresh follower stop capability after %s (available: %s)",
+  async (change, available) => {
+    const host = await open(
+      { ...displayOnlyCodex, agent: "claude-code", executionMode: "claude-follower" },
+      async () => ({ status: "accepted" }),
+    );
+    const revision = displayOnlyCodex.shown.revision + 1;
+    await act(async () =>
+      host.publishSnapshot({
+        status: "running",
+        revision,
+        turnId: "alpha",
+        stopEnabled: true,
+        sendEnabled: false,
+      }),
+    );
+    expect(host.view.result.current.canStop).toBe(true);
+    const beforeInvalidation = host.view.result.current.control;
+    const check = host.holdCapabilityCheck();
+    try {
+      const turn = change === "replacement turn" ? "beta" : "alpha";
+      await act(async () => {
+        if (turn === "alpha") {
+          host.invalidateCapabilities();
+          // A still-mounted handler can run before React publishes the new capability state.
+          await beforeInvalidation("stop");
+        } else host.publishSnapshot({ revision: revision + 1, turnId: turn });
+      });
+      await check.entered;
+      expect(host.view.result.current.stopVisible).toBe(true);
+      expect(host.view.result.current.canStop).toBe(false);
+      await act(async () => host.view.result.current.control("stop"));
+      expect(host.stops).toEqual([]);
+
+      host.setStopCapability(available);
+      await act(async () => check.release());
+      expect(host.view.result.current.canStop).toBe(available);
+      expect(host.view.result.current.stopVisible).toBe(available);
+      await act(async () => host.view.result.current.control("stop"));
+      expect(host.stops.map(({ turnId }) => turnId)).toEqual(available ? [turn] : []);
+    } finally {
+      check.release();
+    }
+  },
+);
 
 it("rejects a stale stop click without stopping the replacement turn", async () => {
   const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 import type { ScheduledSend } from "./scheduled-send-proof";
@@ -16,7 +17,10 @@ export type QueueSettlementPermit = {
   request: ScheduledSend;
   nextId: string;
 };
-const settlementTransactions = new WeakMap<TransitionPermit, DatabaseSync>();
+const settlementTransactions = new WeakMap<
+  TransitionPermit,
+  { database: DatabaseSync; live: () => boolean }
+>();
 
 let settlementAuthorityRegistered = false;
 
@@ -26,7 +30,10 @@ export function registerQueueSettlementAuthority() {
   settlementAuthorityRegistered = true;
   return (database: DatabaseSync, decision: QueueSettlementPermit): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
-    settlementTransactions.set(decision.permit, database);
+    settlementTransactions.set(decision.permit, {
+      database,
+      live: captureManagedWriteEpoch(database),
+    });
     return Object.freeze(decision);
   };
 }
@@ -56,6 +63,7 @@ export function consumeQueueSettlementPermit(
 ): void {
   const item = before.work.find(({ id }) => id === itemId);
   const current = after.work.find(({ id }) => id === itemId);
+  const issued = settlementTransactions.get(proof.permit);
   const expected =
     proof.transition === "settle-delivery"
       ? "succeeded"
@@ -66,8 +74,8 @@ export function consumeQueueSettlementPermit(
     !item ||
     current?.status !== expected ||
     proof.target.key !== scope ||
-    settlementTransactions.get(proof.permit) !== database ||
-    !database.isTransaction ||
+    issued?.database !== database ||
+    !issued.live() ||
     current.requestId !== (expected === "pending" ? proof.nextId : item.requestId)
   )
     throw new Error("transition-permit-mismatch");
@@ -87,6 +95,7 @@ const refusedWithdrawals = new WeakMap<
     database: DatabaseSync;
     scope: string;
     owner: string;
+    live: () => boolean;
   }
 >();
 const withdrawalWrites = ["queue:item:remove", "queue:item:retain-receipt"] as const;
@@ -117,7 +126,12 @@ export function registerQueueWithdrawalAuthority() {
       writes: withdrawalWrites,
     });
     if (decision.effect !== "allow-queue-change") throw new Error("control-outcome-unconfirmed");
-    refusedWithdrawals.set(decision.permit, { database, scope, owner });
+    refusedWithdrawals.set(decision.permit, {
+      database,
+      scope,
+      owner,
+      live: captureManagedWriteEpoch(database),
+    });
     return { itemId: item.id, subject, permit: decision.permit };
   };
 }
@@ -134,6 +148,7 @@ export function consumeQueueRefusedWithdrawal(
     !item ||
     !database.isTransaction ||
     prior?.database !== database ||
+    !prior.live() ||
     prior.scope !== scope ||
     prior.owner !== withdrawalOwner(scope, state, item)
   )

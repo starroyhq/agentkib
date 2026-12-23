@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import { stableJson } from "./control-fingerprint";
 import type { SerialQueuePreparation } from "./serial-queue-requests";
@@ -14,7 +15,7 @@ const writeSets = {
   handoff: ["queue:item:dispatch"],
 } as const;
 
-const issuedFor = new WeakMap<TransitionPermit, DatabaseSync>();
+const issuedFor = new WeakMap<TransitionPermit, { database: DatabaseSync; live: () => boolean }>();
 let authorityRegistered = false;
 
 /** The scheduler owns attestation of permits derived from live queue evidence. */
@@ -23,7 +24,7 @@ export function registerQueueScheduleAuthority() {
   authorityRegistered = true;
   return (database: DatabaseSync, permit: TransitionPermit) => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
-    issuedFor.set(permit, database);
+    issuedFor.set(permit, { database, live: captureManagedWriteEpoch(database) });
     return permit;
   };
 }
@@ -44,7 +45,8 @@ export function consumeQueueSchedulePermit(
   intent: QueueScheduleIntent,
 ): void {
   const item = state.work.find(({ id }) => id === intent.itemId);
-  if (!item || issuedFor.get(intent.permit) !== database || !database.isTransaction)
+  const issued = issuedFor.get(intent.permit);
+  if (!item || issued?.database !== database || !issued.live())
     throw new Error("transition-permit-mismatch");
   const action = intent.action === "claim" ? "prepare" : "handoff";
   consumeTransitionPermit(

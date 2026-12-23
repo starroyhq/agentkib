@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import { registerManagedCommitter } from "../managed/transition-write-sink";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { journalRow, migrationSignature, originalDshQueueOwner } from "./dsh-queue-origin";
@@ -61,7 +62,10 @@ type NativeQueueStoreIntent = {
   observed: string;
   permit: TransitionPermit;
 };
-const nativeQueueWrites = new WeakMap<TransitionPermit, DatabaseSync>();
+const nativeQueueWrites = new WeakMap<
+  TransitionPermit,
+  { database: DatabaseSync; live: () => boolean }
+>();
 
 function nativeQueueEffectSubject(
   scope: SerialQueueScope,
@@ -101,7 +105,7 @@ export function authorizeNativeQueueEffect(
     writes: [`queue:item:${action}`],
   });
   if (decision.effect !== "allow-queue-change") throw refusals();
-  nativeQueueWrites.set(decision.permit, database);
+  nativeQueueWrites.set(decision.permit, { database, live: captureManagedWriteEpoch(database) });
   return { ...change, permit: decision.permit };
 }
 
@@ -112,11 +116,13 @@ function consumeNativeQueueEffect(
   intent: NativeQueueStoreIntent,
 ) {
   const item = state.work.find(({ id }) => id === intent.itemId);
+  const issued = nativeQueueWrites.get(intent.permit);
   if (
     !item ||
     !isNativeQueue(intent.native) ||
     intent.native.key !== scope ||
-    nativeQueueWrites.get(intent.permit) !== database
+    issued?.database !== database ||
+    !issued.live()
   )
     throw refusals();
   const action = intent.action === "retire" ? "withdraw" : "recover";
@@ -186,6 +192,21 @@ const isNativeQueue = (scope: SerialQueueScope) =>
 const refusals = () => new Error("control-outcome-unconfirmed");
 const has = (value: object, key: string) => Object.hasOwn(value, key);
 const matches = (before: unknown, after: unknown) => isDeepStrictEqual(before, after);
+
+export function updateQueueStoreDraft<T>(
+  scope: string,
+  state: ClaudeHostState,
+  mutate: (state: ClaudeHostState) => T,
+): T {
+  const { version, revision } = state;
+  const result = mutate(state);
+  if (
+    scope.startsWith(serialQueuePrefix) &&
+    (state.version !== version || state.revision !== revision)
+  )
+    throw refusals();
+  return result;
+}
 
 function fieldsOnly<T extends object>(before: T, after: T, fields: readonly (keyof T)[]) {
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].every((key) => {
@@ -662,16 +683,33 @@ export function beginQueueStoreCommit(
       : !matches(JSON.parse(previous), initial))
   )
     throw refusals();
+  const serial = scope.startsWith(serialQueuePrefix);
+  const live = serial ? captureManagedWriteEpoch(database) : () => database.isTransaction;
+  // A stage that depends on a receipt or another row must still have valid facts
+  // when applying the write. Retain snapshots instead of caller-owned drafts.
+  const checks: (() => boolean)[] = [];
+  let lastStage = live;
+  let revision = initial.revision;
   let verified = JSON.stringify(initial);
   let committed = false;
   return {
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
-      if (committed || !database.isTransaction) throw refusals();
+      if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
-      if (scope.startsWith(serialQueuePrefix)) {
+      if (record === verified) return;
+      if (serial) {
         const persisted = JSON.parse(verified) as ClaudeHostState;
         const before = draft(persisted);
         const after = draft(JSON.parse(record) as ClaudeHostState);
+        const nextRevision = state.revision;
+        if (
+          state.version !== 1 ||
+          !Array.isArray(state.work) ||
+          !Number.isSafeInteger(nextRevision) ||
+          nextRevision < revision ||
+          nextRevision > revision + (intent?.action === "normalize" ? 2 : 1)
+        )
+          throw refusals();
         if (!matches(before, after)) {
           if (!intent || !validQueueEffect(database, scope, before, after, intent))
             throw refusals();
@@ -692,12 +730,17 @@ export function beginQueueStoreCommit(
             if (intent.itemId !== intent.proof.itemId) throw refusals();
             consumeQueueRefusedWithdrawal(database, scope, persisted, intent.proof);
           }
+          const stagedIntent = structuredClone(intent);
+          checks.push(() => validQueueEffect(database, scope, before, after, stagedIntent));
         }
+        revision = nextRevision;
+        lastStage = captureManagedWriteEpoch(database);
       }
       verified = record;
     },
     commit() {
-      if (committed || !database.isTransaction) throw refusals();
+      if (committed || !live() || !lastStage() || !checks.every((check) => check()))
+        throw refusals();
       committed = true;
       return writeQueueStoreRecord(database, scope, previous, verified);
     },

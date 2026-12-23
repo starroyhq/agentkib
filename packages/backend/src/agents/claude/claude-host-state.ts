@@ -2,6 +2,7 @@ import {
   authorizeNativeQueueEffect,
   beginQueueStoreCommit,
   deleteQueueStoreRecord,
+  updateQueueStoreDraft,
   type QueueStoreIntent,
 } from "../../sessions/queue-store-commit";
 import { registerManagedRecordGuard } from "../../managed/transition-write-sink";
@@ -430,7 +431,7 @@ export class ClaudeHostStateStore {
   }
 
   update<T>(sessionId: string, mutate: (state: ClaudeHostState) => T): T {
-    return this.#update(sessionId, (state) => mutate(state));
+    return this.#update(sessionId, (state) => updateQueueStoreDraft(sessionId, state, mutate));
   }
 
   /** Migration may publish only the exact copy and cursor recorded in its journal. */

@@ -1,4 +1,19 @@
 import type { DatabaseSync } from "node:sqlite";
+import { beginSqliteWrite } from "../sqlite-lock-timing";
+import { installManagedWriteEpoch } from "./managed-write-epoch";
+
+export function beginManagedLedgerWrite(database: DatabaseSync): void {
+  installManagedWriteEpoch(database);
+  beginSqliteWrite(database, "managed-ledger");
+  // A second connection may have created a protected table since this one opened.
+  try {
+    registerManagedRecordGuard(database);
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 type ManagedRecordTable = "orchestration_leads" | "claude_host_states";
 type ConsumeTicket = (
   ticket: object,

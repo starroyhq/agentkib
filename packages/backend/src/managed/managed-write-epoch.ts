@@ -1,0 +1,137 @@
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+
+type Connection = {
+  epoch: number;
+  nextMarker: number;
+  insert: StatementSync;
+  exists: StatementSync;
+};
+
+const connections = new WeakMap<DatabaseSync, Connection>();
+
+const sqlToken =
+  /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|;|[\w$]+|[^\s]/giu;
+
+function endsEpoch(sql: string): boolean {
+  let first = true;
+  let rollback = false;
+  let multiple = false;
+  let create = false;
+  let trigger = false;
+  let triggerStep = false;
+  for (const { 0: token } of sql.matchAll(sqlToken)) {
+    if (token.startsWith("--") || token.startsWith("/*")) continue;
+    const word = token.toUpperCase();
+    if (trigger) {
+      if (triggerStep && word === "END") trigger = false;
+      triggerStep = word === "BEGIN" || token === ";";
+      continue;
+    }
+    if (create && word !== "TEMP" && word !== "TEMPORARY") {
+      trigger = word === "TRIGGER";
+      create = false;
+      if (trigger) continue;
+    }
+    if (rollback) {
+      if (word === "TRANSACTION") continue;
+      if (word !== "TO") return true;
+      rollback = false;
+    }
+    if (token === ";") {
+      first = true;
+      multiple = true;
+      continue;
+    }
+    if (!first) continue;
+    first = false;
+    create = word === "CREATE";
+    // A standalone SAVEPOINT and RELEASE may open and close the outer
+    // transaction without BEGIN/COMMIT. In a batch, a SAVEPOINT after another
+    // statement could start a new transaction before the final isTransaction read.
+    if (
+      word === "BEGIN" ||
+      word === "COMMIT" ||
+      word === "END" ||
+      (multiple && word === "SAVEPOINT")
+    )
+      return true;
+    rollback = word === "ROLLBACK";
+  }
+  return rollback;
+}
+
+/** Observe transaction control on this connection, including prepared statements. */
+export function installManagedWriteEpoch(database: DatabaseSync): void {
+  if (connections.has(database)) return;
+  if (database.isTransaction) throw new Error("transition-permit-mismatch");
+  const exec = database.exec.bind(database);
+  const prepare = database.prepare.bind(database);
+  exec("CREATE TEMP TABLE IF NOT EXISTS managed_write_markers (id INTEGER PRIMARY KEY)");
+  const state: Connection = {
+    epoch: 0,
+    nextMarker: 0,
+    insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
+    exists: prepare("SELECT 1 FROM temp.managed_write_markers WHERE id=?"),
+  };
+  function tracked<T>(run: () => T, boundary: boolean) {
+    // Check before running. Even a failed multi-statement exec may have committed
+    // its first statement and begun another transaction before reporting failure.
+    const previous = database.isTransaction;
+    if (boundary) state.epoch++;
+    try {
+      return run();
+    } finally {
+      const current = database.isTransaction;
+      if (!boundary && previous !== current) state.epoch++;
+      if (!current && (boundary || previous)) exec("DELETE FROM temp.managed_write_markers");
+    }
+  }
+  database.exec = (sql) => tracked(() => exec(sql), endsEpoch(sql));
+  database.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (
+      /^\s*(?:--[^\n]*\s*|\/\*[\s\S]*?\*\/\s*|;\s*)*(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/iu.test(
+        statement.sourceSQL,
+      )
+    ) {
+      const boundary = endsEpoch(statement.sourceSQL);
+      const all = statement.all.bind(statement);
+      const get = statement.get.bind(statement);
+      const run = statement.run.bind(statement);
+      statement.all = ((...args: Parameters<typeof all>) =>
+        tracked(() => all(...args), boundary)) as typeof all;
+      statement.get = ((...args: Parameters<typeof get>) =>
+        tracked(() => get(...args), boundary)) as typeof get;
+      statement.run = ((...args: Parameters<typeof run>) =>
+        tracked(() => run(...args), boundary)) as typeof run;
+      const iterate = statement.iterate.bind(statement);
+      statement.iterate = ((...args: Parameters<typeof iterate>) => {
+        // Iteration executes lazily, so it needs the fence when first advanced.
+        return (function* () {
+          const iterator = iterate(...args);
+          const first = tracked(() => iterator.next(), boundary);
+          if (!first.done) yield first.value;
+          yield* iterator;
+        })();
+      }) as typeof iterate;
+    }
+    return statement;
+  };
+  connections.set(database, state);
+}
+
+/** Ties a draft to a live write transaction and the savepoint that contains the marker. */
+export function captureManagedWriteEpoch(database: DatabaseSync): () => boolean {
+  const state = connections.get(database);
+  if (!state || !database.isTransaction) throw new Error("transition-permit-mismatch");
+  const { epoch } = state;
+  const id = ++state.nextMarker;
+  state.insert.run(id);
+  return () => {
+    try {
+      return database.isTransaction && state.epoch === epoch && Boolean(state.exists.get(id));
+    } catch {
+      return false;
+    }
+  };
+}

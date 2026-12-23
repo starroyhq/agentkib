@@ -187,7 +187,7 @@ function accessScopeKey(access: Access | undefined): string | undefined {
  * Checks whether an approved access payload preserves the exact same scope,
  * including older hosts that omit `protocolVersion`.
  */
-function sameAccessScope(current: Access | undefined, next: Access): boolean {
+export function sameAccessScope(current: Access | undefined, next: Access | undefined): boolean {
   const currentKey = accessScopeKey(current);
   const nextKey = accessScopeKey(next);
   return currentKey !== undefined && currentKey === nextKey;

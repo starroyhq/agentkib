@@ -432,6 +432,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
+  isPresentationRefresh: () => boolean;
   controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
@@ -567,6 +568,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   accessRef,
   liveValue,
   controlReadyRef,
+  isPresentationRefresh,
   controlReconciliationPending,
   historyReferencesValue,
   generation,
@@ -643,6 +645,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   ) {
     const settingsRefused = kind === "send" && extra?.draft?.settingsRefused === true;
     const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
+    const foregroundSend = kind === "send" && !hostAdmission && isPresentationRefresh();
     const currentAccess = accessRef.current;
     const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
@@ -650,8 +653,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       !access ||
       !live ||
       !online ||
-      (!hostAdmission && !controlReady) ||
-      (hostAdmission &&
+      (!hostAdmission && (!controlReady || !controlReadyRef.current)) ||
+      ((hostAdmission || foregroundSend) &&
         (live.sessionId !== selected ||
           currentAccess?.status !== "approved" ||
           currentAccess.protocolVersion !== 2 ||
@@ -1001,7 +1004,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !hostAdmission &&
         kind === "send" &&
         !workspaceResumeTickets &&
-        (live.executionMode === "claude-managed" || extra?.draft)
+        (live.executionMode === "claude-managed" || extra?.draft || foregroundSend)
       ) {
         const admissionRefused = () =>
           new ApiError(409, "session-state-unavailable", "not-dispatched");
@@ -1135,7 +1138,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 ? {
                     ...sendFields,
                     // Compatibility: Omit queue opt-in unless the host advertises it.
-                    ...(access.sendQueueVersion === 1 && { allowQueue: true }),
+                    ...(!foregroundSend && access.sendQueueVersion === 1 && { allowQueue: true }),
                     ...(workspaceResumeTickets && { workspaceResumeTickets }),
                   }
                 : kind === "stop"

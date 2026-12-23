@@ -10104,6 +10104,72 @@ describe("Codex automatic CLI continuation", () => {
     });
   });
 
+  it("reads live, history and capabilities without validating unrelated managed records", async () => {
+    const f = fixture();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const sessionId = f.summary.id;
+    const row = readManagedRecord(f.root, sessionId)!;
+    for (let index = 0; index < 32; index++) {
+      saveManagedRecord(f.root, { ...row, id: randomUUID(), workspace_id: `unrelated-${index}` });
+    }
+    Object.assign(f.readers, { codexThreadWritten: () => false });
+    const workspacePath = vi.spyOn(f.store, "workspacePath");
+    expect(await f.web.request({ operation: "live", sessionId })).toMatchObject({ sessionId });
+    expect(await f.web.request({ operation: "events", sessionId, limit: 10 })).toHaveProperty(
+      "events",
+    );
+    expect(
+      await f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+    ).toHaveProperty("features");
+    expect(workspacePath.mock.calls.filter(([id]) => id.startsWith("unrelated-"))).toEqual([]);
+  });
+
+  it.each(["unrelated insert", "selected binding changed"] as const)(
+    "revalidates the selected history after %s during native I/O",
+    async (change) => {
+      const f = fixture(true);
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const sessionId = f.summary.id;
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      const pending = Promise.withResolvers<void>();
+      const readStarted = Promise.withResolvers<void>();
+      const readNative = f.readers.eventsForNative.bind(f.readers);
+      vi.spyOn(f.readers, "eventsForNative").mockImplementationOnce(async (...args) => {
+        const page = await readNative(...args);
+        readStarted.resolve();
+        await pending.promise;
+        return page;
+      });
+      const history = f.web.request({ operation: "events", sessionId, limit: 10 });
+      try {
+        await expect(
+          Promise.race([
+            readStarted.promise.then(() => "reading"),
+            history.then(() => "delivered"),
+          ]),
+        ).resolves.toBe("reading");
+        const row = readManagedRecord(f.root, sessionId)!;
+        saveManagedRecord(
+          f.root,
+          change === "unrelated insert"
+            ? { ...row, id: randomUUID(), native_id: randomUUID() }
+            : { ...row, cwd: path.join(f.workspace, "different-target") },
+        );
+      } finally {
+        pending.resolve();
+      }
+      if (change === "unrelated insert") await expect(history).resolves.toHaveProperty("events");
+      else await expect(history).rejects.toThrow("session-unavailable");
+    },
+  );
+
   it.each(["send", "resume", "refused resume", "resume with observer failure"] as const)(
     "publishes queue ownership only after a settled Codex %s",
     async (operation) => {

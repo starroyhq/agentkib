@@ -1,4 +1,4 @@
-import { ApiError, REMOTE_ERROR_CODES, type Live } from "@agentkib/web-client";
+import { ApiError, REMOTE_ERROR_CODES, type Live, type WebClient } from "@agentkib/web-client";
 
 export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");
@@ -107,6 +107,22 @@ export function readHistoryAndLive<T>(history: Promise<T>, live: Promise<Live>) 
   ]);
 }
 
+export function readRefreshLive(
+  client: WebClient,
+  id: string,
+  signal: AbortSignal | undefined,
+  isCurrentPresentationRead: () => boolean,
+  publish: (state: Live) => void,
+) {
+  return (signal ? client.live(id, signal) : client.live(id)).then((state) => {
+    if (isCurrentPresentationRead()) {
+      checkLiveSession(state, id);
+      publish(state);
+    }
+    return state;
+  });
+}
+
 /** Admission contention only retries observation, never a scan or command. */
 export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
@@ -135,6 +151,7 @@ export type SessionRefresh = (
   preserveHistory?: boolean,
   initial?: boolean,
   signal?: AbortSignal,
+  foreground?: boolean,
 ) => Promise<void>;
 
 export async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {

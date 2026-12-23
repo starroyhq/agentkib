@@ -111,8 +111,10 @@ async function open(
   let now = 0;
   let sending = false;
   let holdLive: Promise<void> | undefined;
+  let holdHistory: (() => Promise<void>) | undefined;
   let holdCapabilities: (() => Promise<void>) | undefined;
   let notifyControl: (() => void) | undefined;
+  let notifyStreamUnavailable: (() => void) | undefined;
   let emitLive: ((patch: Partial<Live>) => void) | undefined;
   let emitItem: ((item: ConversationEvent) => void) | undefined;
   const events: ConversationEvent[] = [];
@@ -188,7 +190,12 @@ async function open(
             },
           ],
         });
-      if (operation === "events") return respond({ events: [...events], warnings: [] });
+      if (operation === "events") {
+        const hold = holdHistory;
+        holdHistory = undefined;
+        if (hold) await hold();
+        return respond({ events: [...events], warnings: [] });
+      }
       if (operation === "managed/queue")
         return respond({
           sessionId: shownLive.sessionId,
@@ -222,6 +229,7 @@ async function open(
       if (id) {
         let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
+        notifyStreamUnavailable = () => handlers.event("unavailable", "{}");
         const emit = (type: "state" | "item-upsert", payload: Partial<Live> | ConversationEvent) =>
           handlers.event(
             "session-event",
@@ -302,6 +310,17 @@ async function open(
     queueAppends,
     view,
     send,
+    disconnectStream: () => notifyStreamUnavailable!(),
+    refocusDuringHistoryRead() {
+      const entered = deferred<void>();
+      const leave = deferred<void>();
+      holdHistory = () => {
+        entered.resolve();
+        return leave.promise;
+      };
+      window.dispatchEvent(new Event("focus"));
+      return { entered: entered.promise, release: leave.resolve };
+    },
     sendRecovery() {
       sending = true;
       return view.result.current.control("send", undefined, undefined, undefined, undefined, {
@@ -341,6 +360,35 @@ async function open(
 }
 
 const desktopScenarios = scenarios.filter(({ client }) => client === "desktop");
+
+it.each([
+  "unchanged",
+  "live denies sending",
+  "access denies sending",
+  "stream unavailable",
+] as const)(
+  "keeps current send admission during a slow foreground history read (%s)",
+  async (change) => {
+    const scenario = desktopScenarios.find(({ id }) => id === "display-only-while-codex")!;
+    const host = await open(scenario, async () => ({ status: "accepted" }));
+    if (change === "live denies sending") host.setHostLive({ sendEnabled: false, revision: 9 });
+    if (change === "access denies sending") host.revokeSend();
+    const before = host.view.result.current.control;
+    const pending = host.refocusDuringHistoryRead();
+    try {
+      await act(() => pending.entered);
+      if (change === "unchanged") expect(host.view.result.current.controlReady).toBe(true);
+      if (change === "stream unavailable") act(host.disconnectStream);
+      await act(async () => {
+        await (change === "unchanged" ? host.sendRecovery() : before("send"));
+      });
+      expect(host.writes).toHaveLength(change === "unchanged" ? 1 : 0);
+      if (change !== "unchanged") expect(host.view.result.current.message).toBe(draft);
+    } finally {
+      await act(async () => pending.release());
+    }
+  },
+);
 
 it("carries the clicked Claude runtime boot through desktop IPC without a queue scope", async () => {
   const scenario = desktopScenarios.find(

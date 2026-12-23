@@ -27,7 +27,7 @@ import {
 } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
-import { readManagedRecords, type ManagedRecord } from "./agents/codex/managed-records";
+import { readManagedCatalogRecord, type ManagedRecord } from "./agents/codex/managed-records";
 import {
   hasManagedCatalogWorkspace,
   managedRecordSchema,
@@ -991,9 +991,7 @@ export class WebReadRequests {
   async #request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
     const request = requestSchema.parse(value);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       const child = request.operation === "subagent-events" ? request : null;
       if (managed) return this.#codex.managedSubagents(managed, child);
       const source = await this.sessions.resolve(request.sessionId);
@@ -1031,9 +1029,7 @@ export class WebReadRequests {
     if (request.operation === "resources") return this.#resources(request.sessionId);
     if (request.operation === "session-directory") return this.#sessionDirectory(request.sessionId);
     if (request.operation === "session-image") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       if (managed) return this.#codex.managedImage(managed, request);
       const generation = this.indexGeneration();
       const summary = this.store.sessions.get(request.sessionId);
@@ -1052,9 +1048,7 @@ export class WebReadRequests {
       return result;
     }
     if (request.operation === "events") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       if (managed) return this.#codex.managedEvents(managed, request);
     }
     const generation = this.indexGeneration();
@@ -1069,10 +1063,14 @@ export class WebReadRequests {
       const catalog = includeCodex
         ? readManagedCatalog(this.dataDir)
         : { records: [], complete: true };
-      // The full managed catalog is still used below to detect conflicting aliases.
+      const workspaceChecks = new Map<
+        string,
+        { id: string; workspace: string; matches: boolean }
+      >();
       const managed = catalog.records.filter(
         (record) =>
-          visibleWorkspace(record.workspace_id) && hasManagedCatalogWorkspace(this.store, record),
+          visibleWorkspace(record.workspace_id) &&
+          hasManagedCatalogWorkspace(this.store, record, workspaceChecks),
       );
       finishCatalogReadStage("ledger", ledgerStartedAt);
       const allWorkspaces = selection
@@ -1175,7 +1173,13 @@ export class WebReadRequests {
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
       const paths = new Map(registrations.map(({ id, path }) => [id, path]));
-      if (workspaces.some(({ id, path }) => registered.has(id) && paths.get(id) !== path))
+      if (
+        workspaces.some(({ id, path }) => registered.has(id) && paths.get(id) !== path) ||
+        [...workspaceChecks.values()].some(
+          ({ id, workspace, matches }) =>
+            hasManagedCatalogWorkspace(this.store, { workspace_id: id, workspace }) !== matches,
+        )
+      )
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       const catalogProviders = {
         codex: this.#codex,
@@ -1242,9 +1246,8 @@ export class WebReadRequests {
           throw error;
         });
     } else {
-      managedRecord = readManagedRecords(this.dataDir, this.store).find(
-        (item) => item.id === request.sessionId,
-      );
+      managedRecord =
+        readManagedCatalogRecord(this.dataDir, this.store, request.sessionId) ?? undefined;
       if (!managedRecord?.native_id) throw new Error("session-unavailable");
       const workspace = this.store.workspacePath(managedRecord.workspace_id);
       result = await this.sessions.eventsForNative(
@@ -1261,18 +1264,19 @@ export class WebReadRequests {
       this.indexGeneration() !== generation ||
       !indexEnabled(this.dataDir) ||
       (!summary &&
-        (!managedRecord ||
-          !readManagedRecords(this.dataDir, this.store).some(
-            (item) =>
-              item.id === request.sessionId &&
-              item.native_id === managedRecord.native_id &&
-              item.workspace_id === managedRecord.workspace_id,
-          ))) ||
+        (!managedRecord || !this.#sameManagedHistorySource(request.sessionId, managedRecord))) ||
       (summary && !this.store.sessions.get(request.sessionId))
     )
       throw new Error("session-unavailable");
     if (result instanceof ActiveTurnHistoryBusy) throw result;
     return result;
+  }
+
+  #sameManagedHistorySource(sessionId: string, initial: ManagedRecord) {
+    const current = readManagedCatalogRecord(this.dataDir, this.store, sessionId);
+    return (
+      current?.native_id === initial.native_id && current?.workspace_id === initial.workspace_id
+    );
   }
 
   async projectAgentWorkerSendLive(sessionId: string): Promise<Record<string, unknown>> {

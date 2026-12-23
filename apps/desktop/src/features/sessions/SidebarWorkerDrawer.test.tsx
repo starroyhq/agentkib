@@ -20,6 +20,7 @@ import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
 import { WORKER_REMOVE_MIME } from "./worker-drawer-dnd";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+import { deferred } from "@/test/deferred";
 
 vi.mock("@/features/home/home-query", async (original) => ({
   ...(await original<typeof import("@/features/home/home-query")>()),
@@ -845,6 +846,73 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
         sessionId: lead.id,
         worker: worker.id,
       }),
+    );
+  });
+
+  it("keeps another Worker's removal and row actions available while the first removal is pending", async () => {
+    const user = userEvent.setup();
+    const lead = makeSession({
+      id: "lead-independent-removals",
+      title: "并行移除主控",
+      orchestration: { role: "lead", workers: 2, paused: false },
+    });
+    const workerA = makeSession({
+      id: "worker-remove-a",
+      title: "待移除 A",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-a" },
+    });
+    const workerB = makeSession({
+      id: "worker-remove-b",
+      title: "待移除 B",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-b" },
+    });
+    const removals = new Map<string, ReturnType<typeof deferred<{ ok: true }>>>();
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return { lead: null };
+      if (params.operation === "lead-worker-remove") {
+        const pending = deferred<{ ok: true }>();
+        removals.set(params.worker as string, pending);
+        return pending.promise;
+      }
+      return { ok: true };
+    });
+    hub.sessions = [lead, workerA, workerB];
+    hub.selected = lead;
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    await user.click(within(drawer).getByRole("button", { name: "Worker (2)" }));
+
+    const openAndConfirmRemoval = async (workerName: string) => {
+      await user.click(
+        within(drawer).getByRole("button", {
+          name: workerDrawerCopy["zh-CN"].workerMenuLabel(workerName),
+        }),
+      );
+      await user.click(await screen.findByRole("menuitem", { name: "移出" }));
+      const dialog = await screen.findByRole("alertdialog");
+      await user.click(within(dialog).getByRole("button", { name: "移出" }));
+    };
+
+    await openAndConfirmRemoval("待移除 A");
+    await waitFor(() => expect(removals.has(workerA.id)).toBe(true));
+    expect(within(drawer).getByText(workerDrawerCopy["zh-CN"].removingWorker)).toBeVisible();
+    expect(drawer.querySelector(`[data-worker-row="${workerA.id}"]`)).toHaveAttribute(
+      "data-worker-removing",
+      "true",
+    );
+
+    await openAndConfirmRemoval("待移除 B");
+    await waitFor(() => expect(removals.has(workerB.id)).toBe(true));
+    expect(removals.size).toBe(2);
+
+    removals.get(workerA.id)!.resolve({ ok: true });
+    removals.get(workerB.id)!.resolve({ ok: true });
+    await waitFor(() =>
+      expect(drawer.querySelector(`[data-worker-row="${workerA.id}"]`)).not.toHaveAttribute(
+        "data-worker-removing",
+        "true",
+      ),
     );
   });
 

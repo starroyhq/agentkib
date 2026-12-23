@@ -71,7 +71,8 @@ export function SidebarWorkerDrawer({
   workerCandidateSessions,
   dropState,
   dropRefusal,
-  operationBusy,
+  assignmentBusy,
+  removingWorkerIds,
   statusRevision,
   onSelectSession,
   onOpenSettings,
@@ -97,7 +98,8 @@ export function SidebarWorkerDrawer({
   workerCandidateSessions: ConversationSessionSummary[];
   dropState: "idle" | "valid" | "invalid";
   dropRefusal?: string;
-  operationBusy: boolean;
+  assignmentBusy: boolean;
+  removingWorkerIds: ReadonlySet<string>;
   statusRevision: number;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: (leadSessionId: string) => void;
@@ -574,7 +576,7 @@ export function SidebarWorkerDrawer({
   const isEmpty = count === 0;
   const activity =
     !isDisabled && count > 0 ? sessionGroupActivity(displayModel.workers, locale) : undefined;
-  const assignDisabled = isDisabled ? true : !displayModel.canOpenAssign || operationBusy;
+  const assignDisabled = isDisabled ? true : !displayModel.canOpenAssign || assignmentBusy;
   const dropBannerText =
     !isDisabled && displayModel.kind === "candidate" ? copy.makeLeadAndAdd : copy.addAsWorker;
   const locateLead =
@@ -683,7 +685,13 @@ export function SidebarWorkerDrawer({
                 providerDisabled={bodyModel.providerDisabled}
                 exiting={bodyExiting}
                 access={access}
-                busy={!bodyExiting && (operationBusy || stoppingWorkerId === worker.id)}
+                busy={
+                  !bodyExiting &&
+                  (assignmentBusy ||
+                    stoppingWorkerId === worker.id ||
+                    removingWorkerIds.has(worker.id))
+                }
+                removing={!bodyExiting && removingWorkerIds.has(worker.id)}
                 onSelect={bodyExiting ? noop : () => onSelectSession(worker.id)}
                 onStop={
                   bodyExiting

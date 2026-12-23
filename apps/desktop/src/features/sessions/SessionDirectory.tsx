@@ -960,7 +960,8 @@ export function SessionDirectory({
         workerCandidateSessions={ownerLeadGroup?.sessions ?? []}
         dropState={workerDrop.drawerDropState}
         dropRefusal={workerDrop.dropRefusal}
-        operationBusy={workerDrop.operationBusy}
+        assignmentBusy={workerDrop.assignmentBusy}
+        removingWorkerIds={workerDrop.removingWorkerIds}
         statusRevision={drawerStatusRevision}
         onSelectSession={(id) => hub.select(id)}
         onOpenSettings={(leadSessionId) => {

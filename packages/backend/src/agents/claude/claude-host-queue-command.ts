@@ -22,6 +22,10 @@ import type { QueuedWithdrawalProof } from "../../sessions/personal-queue-attemp
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state-record";
 import { clearResolvedPause, recordQueueDispatchPause } from "../../sessions/serial-queue-dispatch";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
+import {
+  isHeldAgyDraft,
+  heldQueueWithdrawalFingerprint,
+} from "../../sessions/agy-legacy-queue-hold";
 
 type Settle = (id: string, status: "sent" | "not-dispatched" | "unknown", worker?: string) => void;
 export type HostQueueCommand = [
@@ -68,6 +72,7 @@ export function localHostQueueCommand(
     fingerprint,
     deviceId: value.deviceId as string,
   };
+  let preserveDraft = false;
   const apply = (state: ClaudeHostState, database: DatabaseSync, settle: Settle) => {
     const previous = replayControlReceiptInTransaction(
       database,
@@ -91,14 +96,34 @@ export function localHostQueueCommand(
               item.status === "pending",
           )
         : undefined;
-    const queueProof = localQueueProofWriter(
-      database,
-      state.work,
-      receiptSessionId,
-      workspaceId,
-      receipt?.executionMode,
-      value,
+    preserveDraft = !!(
+      deleting &&
+      scope &&
+      deleting.deviceId === storedCommand.deviceId &&
+      fingerprint ===
+        heldQueueWithdrawalFingerprint(
+          scope,
+          {
+            ...storedCommand,
+            revision: receipt?.expectedRevision,
+          },
+          deleting.id,
+        ) &&
+      isHeldAgyDraft(database, state.work, deleting, {
+        ...scope,
+        executionMode: serialQueueExecutionModes[scope.agent],
+      })
     );
+    const queueProof = preserveDraft
+      ? undefined
+      : localQueueProofWriter(
+          database,
+          state.work,
+          receiptSessionId,
+          workspaceId,
+          receipt?.executionMode,
+          value,
+        );
     const payload = mutate(state, database);
     if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
     const result = {
@@ -117,6 +142,7 @@ export function localHostQueueCommand(
       result.accepted &&
       result.controlOutcome === "accepted" &&
       deleting &&
+      !preserveDraft &&
       (deleting.status === "cancelled" || !state.work.includes(deleting))
     )
       settle(deleting.id, "not-dispatched", receiptSessionId);
@@ -125,11 +151,15 @@ export function localHostQueueCommand(
     });
     receiptWrite.finish({
       result,
-      evidence: { ...evidence, ...queueProof(state.work, result, fingerprint, evidence) },
+      evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },
     });
     return result;
   };
-  return { apply, requestId, intent: scope && queueCommandIntent(scope, value) };
+  return {
+    apply,
+    requestId,
+    intent: scope && (() => queueCommandIntent(scope, value, preserveDraft)),
+  };
 }
 
 export type NativeQueueObservation =

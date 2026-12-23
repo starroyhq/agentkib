@@ -11,6 +11,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { bindWorkerReportMessageInTransaction } from "../worker-report-ledger";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { heldAgyDraftIds, type HeldAgyQueueScope } from "./agy-legacy-queue-hold";
 import { active, claudeScheduleBlocksWork } from "../agents/claude/claude-schedule-recovery";
 import {
   firstClaudeQueueWork,
@@ -283,14 +284,19 @@ export const pendingQueueReport = (state: ClaudeHostState) =>
   );
 
 /** A queued send is a FIFO boundary for reports already in this session's schedule. */
+export type QueueSelection = { key: string; scope?: HeldAgyQueueScope };
+
 export function firstQueueBeforeAutomaticWork(
   database: DatabaseSync,
   sessionId: string,
   state: ClaudeHostState,
   reportsPaused?: (sessionId: string) => boolean,
   workerSessionId = sessionId,
+  scope?: HeldAgyQueueScope,
 ): ClaudeHostWork | undefined {
-  const queued = firstClaudeQueueWork(database, workerSessionId, state.work);
+  const held = scope && heldAgyDraftIds(database, state.work, state.work, scope);
+  const eligible = held && ((item: ClaudeHostWork) => !held.has(item.id));
+  const queued = firstClaudeQueueWork(database, workerSessionId, state.work, eligible);
   if (!queued?.originRequestId || claudeScheduleBlocksWork(state, "report")) return queued;
   const report = pendingQueueReport(state);
   if (!report || state.work.indexOf(report) > state.work.indexOf(queued)) return queued;

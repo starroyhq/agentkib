@@ -5,6 +5,7 @@ import {
   type QueueSettlementPermit,
 } from "./queue-settlement-permit";
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
+import { isHeldAgyDraft } from "./agy-legacy-queue-hold";
 import { observeAttempt, permits } from "./evidence-adjudication";
 import {
   consumeTransitionPermit,
@@ -116,8 +117,10 @@ export function serialPendingOriginsVerified(
   const pending = state.work.filter(({ status }) => status === "pending");
   if (!pending.length) return true;
   const facts = queueEvidenceSnapshot(database, state.work, scope);
-  return pending.every((item) =>
-    serialQueueItemMayAdvance(database, state.work, item, scope, facts),
+  return pending.every(
+    (item) =>
+      serialQueueItemMayAdvance(database, state.work, item, scope, facts) ||
+      isHeldAgyDraft(database, state.work, item, scope, facts),
   );
 }
 

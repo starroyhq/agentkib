@@ -89,6 +89,7 @@ import {
   enqueueLeadReport,
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
+  type QueueSelection,
 } from "../../sessions/queue-personal-send";
 import {
   freshClaudeHostState,
@@ -588,7 +589,7 @@ export class ClaudeHostStateStore {
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
-        ? this.#firstQueue(database, sessionId, state)
+        ? this.#firstQueue(database, state, { key: sessionId, scope })
         : undefined;
       if (queued) return serialCandidateAvailable(database, state, queued, scope);
       let item = pending("report") ?? pending("continue");
@@ -849,13 +850,14 @@ export class ClaudeHostStateStore {
     return pausedClaudeWorkerItems(database, workerId, [item]).has(item.id);
   }
 
-  #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
+  #firstQueue(database: DatabaseSync, state: ClaudeHostState, binding: QueueSelection) {
     return firstQueueBeforeAutomaticWork(
       database,
-      sessionId,
+      binding.key,
       state,
       this.scheduling.userDelegationPaused,
-      this.scheduling.workerSessionId?.(sessionId),
+      this.scheduling.workerSessionId?.(binding.key),
+      binding.scope,
     );
   }
 
@@ -874,12 +876,12 @@ export class ClaudeHostStateStore {
     const { item, frozenProof, workerTaskRequestId } = this.#transaction(
       scope.key,
       (state, database) => {
-        const item = this.#scheduledClaim(
-          database,
-          scope.key,
+        const item = scheduledWorkToClaim(
           state,
           request.itemId,
           request.deviceId,
+          () => this.#firstQueue(database, state, { key: scope.key, scope: target }),
+          this.#scheduleConditions(database, scope.key),
         );
         assertSerialQueueCandidate(database, state, item, target);
         const frozenProof = target && freezeQueuedProof(database, item, target);
@@ -926,7 +928,7 @@ export class ClaudeHostStateStore {
       state,
       itemId,
       deviceId,
-      () => this.#firstQueue(database, key, state),
+      () => this.#firstQueue(database, state, { key }),
       this.#scheduleConditions(database, key),
     );
   }

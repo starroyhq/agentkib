@@ -27,7 +27,16 @@ import {
   knowsActivationWork,
 } from "./provider-activation-work";
 import { isQueuedAcpAttachmentReference } from "../acp-prompt-attachments";
-import { stableJson } from "./control-fingerprint";
+import {
+  claudeCommandFingerprintInput,
+  controlReceiptFingerprint,
+  stableJson,
+} from "./control-fingerprint";
+import {
+  heldAgyDraftIds,
+  isHeldAgyDraft,
+  heldQueueWithdrawalFingerprint,
+} from "./agy-legacy-queue-hold";
 import {
   consumeTransitionPermit,
   transitionAuthority,
@@ -46,6 +55,7 @@ export type QueueStoreIntent =
       itemId: string;
       codexWithdrawal?: true;
       control?: ControlBinding;
+      preserveDraft?: true;
       proof?: QueueRefusedWithdrawal;
     }
   | { action: "edit"; itemId: string; control: ControlBinding }
@@ -142,11 +152,13 @@ type ControlBinding = {
   bootId: string;
   revision: number | undefined;
   operation: string;
+  fingerprint: string;
 };
 
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,
+  preserveDraft = false,
 ): QueueStoreIntent | undefined {
   const { operation, requestId, queuedSubmissionId, deviceId, runtimeBootId, expectedRevision } =
     request;
@@ -163,6 +175,7 @@ export function queueCommandIntent(
     deviceId,
     bootId: runtimeBootId,
     operation,
+    fingerprint: controlReceiptFingerprint(claudeCommandFingerprintInput(request)),
     revision:
       !isNativeQueue(scope) && typeof expectedRevision === "number" ? expectedRevision : undefined,
   };
@@ -175,7 +188,12 @@ export function queueCommandIntent(
         : undefined;
     case "queue-delete":
       return typeof queuedSubmissionId === "string"
-        ? { action: "withdraw", itemId: queuedSubmissionId, control }
+        ? {
+            action: "withdraw",
+            itemId: queuedSubmissionId,
+            control,
+            ...(preserveDraft && { preserveDraft: true }),
+          }
         : undefined;
     case "queue-pause":
       return { action: "pause", control };
@@ -248,6 +266,7 @@ function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
   if (
     row?.phase !== "resolved" ||
     row.claim_version !== 1 ||
+    row.fingerprint !== binding.fingerprint ||
     row.session_id !== scope.sessionId ||
     row.device_id !== deviceId ||
     evidence?.workspaceId !== scope.workspaceId ||
@@ -436,12 +455,17 @@ function validQueueEffect(
         return false;
     }
   } else if (action === "withdraw" && removed.length) {
-    if (!control && !intent.proof) return false;
+    if ((!control && !intent.proof) || intent.preserveDraft) return false;
     if (added.length || changed.length || removed.length !== 1 || removed[0]?.id !== intent.itemId)
       return false;
     const item = removed[0];
     if (
       !item ||
+      (control &&
+        isHeldAgyDraft(database, before.work, item, {
+          ...control.scope,
+          executionMode: serialQueueExecutionModes[control.scope.agent],
+        })) ||
       (item.status === "dispatched" && !intent.codexWithdrawal) ||
       (control && item.status !== "pending" && item.status !== "unknown")
     )
@@ -496,7 +520,37 @@ function validQueueEffect(
             return false;
           break;
         case "resume":
-          if (!fieldsOnly(prior, item, ["requiresUpgradeResume"]) || item.requiresUpgradeResume)
+          if (
+            !fieldsOnly(prior, item, ["requiresUpgradeResume"]) ||
+            item.requiresUpgradeResume ||
+            (control &&
+              isHeldAgyDraft(database, before.work, prior, {
+                ...control.scope,
+                executionMode: serialQueueExecutionModes[control.scope.agent],
+              }))
+          )
+            return false;
+          break;
+        case "withdraw":
+          if (
+            !control ||
+            !intent.preserveDraft ||
+            !receipt ||
+            control.operation !== "queue-delete" ||
+            control.deviceId !== prior.deviceId ||
+            receipt.result.completed !== true ||
+            receipt.result.queuedSubmission !== undefined ||
+            receipt.evidence.queueProofV1 !== undefined ||
+            control.fingerprint !==
+              heldQueueWithdrawalFingerprint(control.scope, control, item.id) ||
+            !isHeldAgyDraft(database, before.work, prior, {
+              ...control.scope,
+              executionMode: serialQueueExecutionModes[control.scope.agent],
+            }) ||
+            item.status !== "cancelled" ||
+            item.outcomeUnconfirmed !== true ||
+            !fieldsOnly(prior, item, ["status", "outcomeUnconfirmed"])
+          )
             return false;
           break;
         case "edit":
@@ -646,17 +700,17 @@ function validQueueEffect(
           return false;
       }
     }
-    if (
-      action === "reorder" &&
-      (!matches(
-        before.work.filter((work) => work.status !== "pending"),
-        after.work.filter((work) => work.status !== "pending"),
-      ) ||
-        before.work.some(
-          (work, index) => work.status !== "pending" && work.id !== after.work[index]?.id,
-        ))
-    )
-      return false;
+    if (action === "reorder") {
+      const held =
+        control &&
+        heldAgyDraftIds(database, before.work, before.work, {
+          ...control.scope,
+          executionMode: serialQueueExecutionModes[control.scope.agent],
+        });
+      const movable = (work: ClaudeHostWork) => work.status === "pending" && !held?.has(work.id);
+      if (before.work.some((work, index) => !movable(work) && work.id !== after.work[index]?.id))
+        return false;
+    }
   }
   return (
     (action !== "normalize" || after.bootId === before.bootId || after.bootId === intent.bootId) &&

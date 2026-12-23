@@ -43,6 +43,11 @@ import {
   notifyWorkerDispatchHistory,
 } from "../orchestration/worker-dispatch-ledger";
 import { privateQueueFirstAttempt } from "./queue-private-evidence";
+import {
+  heldAgyDraftIds,
+  isHeldQueueWithdrawalRequest,
+  usesHeldAgyDrafts,
+} from "./agy-legacy-queue-hold";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
@@ -158,6 +163,7 @@ const uploadSupport = z.object({
 });
 const sessionForQueueKey = (key: string) =>
   key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"));
+const heldQueueReason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
 const nativeQueueEmpty = (scope: QueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
 const ready = (live: State, retryQuota = false) =>
@@ -428,34 +434,50 @@ export class SerialSessionQueue {
     const codex = this.codex !== undefined;
     const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
+    const target = serialQueueReceiptScope(scope);
+    const rows = (state?.work ?? [])
+      .filter(isPendingWork)
+      .slice(0, Math.min(100, Math.max(1, limit)));
+    const heldDrafts =
+      usesHeldAgyDrafts(target) && state && rows.length
+        ? withManagedLedgerReader(this.#store.dataDir, (database) =>
+            heldAgyDraftIds(database, state.work, rows, target),
+          )
+        : undefined;
     return {
       sessionId,
       paused: state?.paused ?? false,
       requiresResume: state?.paused ?? false,
       reason: state?.reason ?? null,
-      data: (state?.work ?? [])
-        .filter(isPendingWork)
-        .slice(0, Math.min(100, Math.max(1, limit)))
-        .map((item) => {
-          const access = serialQueueItemAccess(item, structured, codex);
-          return {
-            ...submission(item),
-            hasAttachments: access.hasAttachments,
-            ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
-            actions: {
-              update:
-                !stale && item.status === "pending" && !access.protectedUpload
+      data: rows.map((item) => {
+        const access = serialQueueItemAccess(item, structured, codex);
+        const held = heldDrafts?.has(item.id) ?? false;
+        return {
+          ...submission(item),
+          ...(held && {
+            status: "unknown" as const,
+            reason: heldQueueReason,
+          }),
+          hasAttachments: access.hasAttachments,
+          ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
+          actions: {
+            update: held
+              ? { available: false, reason: heldQueueReason }
+              : !stale && item.status === "pending" && !access.protectedUpload
+                ? { available: true }
+                : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+            delete:
+              stale || access.unconfirmed
+                ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
+                : item.status === "pending" || item.status === "unknown"
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-              delete:
-                stale || access.unconfirmed
-                  ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
-                  : item.status === "pending" || item.status === "unknown"
-                    ? { available: true }
-                    : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-            },
-          };
-        }),
+            ...(held && {
+              reorder: { available: false, reason: heldQueueReason },
+            }),
+          },
+        };
+      }),
     };
   }
 
@@ -468,12 +490,15 @@ export class SerialSessionQueue {
     const scope = this.scope(sessionId);
     if (!scope) return;
     const state = this.#state(scope);
-    const work = state?.work.filter(isPendingWork) ?? [];
+    const target = serialQueueReceiptScope(scope);
     const backlog =
-      work.length > 0 &&
-      withManagedLedgerReader(this.#store.dataDir, (database) =>
-        hasEligibleQueueWork(database, sessionId, work),
-      ) !== false;
+      !!state?.work.some(isPendingWork) &&
+      withManagedLedgerReader(this.#store.dataDir, (database) => {
+        const pending = state.work.filter(isPendingWork);
+        const held = heldAgyDraftIds(database, state.work, pending, target);
+        const work = pending.filter(({ id }) => !held.has(id));
+        return hasEligibleQueueWork(database, sessionId, work);
+      }) !== false;
     const workerQueue = workerQueuePause(state);
     return { workerQueueBacklog: backlog, ...(workerQueue && { workerQueue }) };
   }
@@ -654,9 +679,12 @@ export class SerialSessionQueue {
         )
           return refusal(REMOTE_ERROR_CODES.workerQueuePaused);
         mutated = true;
+        const target = serialQueueReceiptScope(scope);
+        let snapshot: Set<string> | undefined;
+        const held = ({ id }: ClaudeHostWork) =>
+          (snapshot ??= heldAgyDraftIds(database, state.work, state.work, target)).has(id);
         const verified = (item: ClaudeHostWork) =>
-          codex ||
-          serialQueueItemMayAdvance(database, state.work, item, serialQueueReceiptScope(scope));
+          codex || serialQueueItemMayAdvance(database, state.work, item, target);
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
@@ -733,7 +761,8 @@ export class SerialSessionQueue {
           state.reason = null;
           delete state.queueResumeRequired;
           delete state.userScheduleStopped;
-          for (const item of state.work) delete item.requiresUpgradeResume;
+          for (const item of state.work)
+            if (!item.requiresUpgradeResume || !held(item)) delete item.requiresUpgradeResume;
           return {};
         }
         if (request.operation === "queue-reorder") {
@@ -746,7 +775,7 @@ export class SerialSessionQueue {
           )
             return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
           const orderedIds = requestedIds.slice(nativeReorderPrefix?.length);
-          const pending = state.work.filter((work) => work.status === "pending");
+          const pending = state.work.filter((work) => work.status === "pending" && !held(work));
           const pendingById = new Map(pending.map((work) => [work.id, work]));
           if (
             orderedIds.length !== pending.length ||
@@ -766,8 +795,9 @@ export class SerialSessionQueue {
           }
           authorizeSerialQueueChange(database, scope.key, state, "edit", pending, orderedIds);
           let index = 0;
+          const positions = new Set(pending);
           state.work = state.work.map((work) =>
-            work.status === "pending" ? pendingById.get(orderedIds[index++]!)! : work,
+            positions.has(work) ? pendingById.get(orderedIds[index++]!)! : work,
           );
           return {};
         }
@@ -779,6 +809,19 @@ export class SerialSessionQueue {
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
         const access = serialQueueItemAccess(item, structured, codex);
+        if (held(item)) {
+          if (
+            request.operation !== "queue-delete" ||
+            beforeQueueWithdrawal ||
+            request.deviceId !== item.deviceId ||
+            !isHeldQueueWithdrawalRequest(scope, request, item.id)
+          )
+            return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+          authorizeSerialQueueEdit(database, scope.key, state, item, request);
+          item.status = "cancelled";
+          item.outcomeUnconfirmed = true;
+          return {};
+        }
         if (access.unconfirmed || !verified(item))
           return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
         if (beforeQueueWithdrawal) {

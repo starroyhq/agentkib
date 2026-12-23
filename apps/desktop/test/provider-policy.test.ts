@@ -396,7 +396,7 @@ describe("local Provider policy settings", () => {
           .prepare("INSERT INTO claude_host_states VALUES (?,?)")
           .run(
             `serial-session-queue:${id}:key`,
-            JSON.stringify({ revision: 1, paused: false, work: queue }),
+            JSON.stringify({ version: 1, revision: 1, paused: false, work: queue }),
           );
         database
           .prepare("INSERT INTO managed_usage_limits VALUES (?,?)")

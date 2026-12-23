@@ -6,6 +6,7 @@ import type { QueueReadWitness } from "../../sessions/queue-read-world";
 import { directoryDeliveryIdentity } from "../../sessions/read-delivery-ipc";
 import type { BackendStore } from "../../store";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
+import { CodexLocationRefusal, type CodexLocationRefusalReason } from "./codex-control-location";
 
 type QueueReadHost = { dataDir: string; store: BackendStore; indexGeneration(): bigint };
 
@@ -15,8 +16,16 @@ export type QueueDirectoryChecks = {
   homeEntry(): string;
 };
 
+function codexDirectoryIdentity(entry: string, reason: CodexLocationRefusalReason) {
+  try {
+    return directoryDeliveryIdentity(entry, reason);
+  } catch {
+    throw new CodexLocationRefusal(reason);
+  }
+}
+
 export function codexPhysicalHome(home: string) {
-  return directoryDeliveryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable);
+  return codexDirectoryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable);
 }
 
 export function codexQueueHome(record: Pick<ManagedRecord, "home">, checks: QueueDirectoryChecks) {
@@ -24,7 +33,7 @@ export function codexQueueHome(record: Pick<ManagedRecord, "home">, checks: Queu
   const home = checks.assertHome(record);
   const homeIdentity = codexPhysicalHome(home);
   if (codexPhysicalHome(homeEntry) !== homeIdentity)
-    throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
+    throw new CodexLocationRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
   return { home, homeEntry, homeIdentity };
 }
 
@@ -37,11 +46,11 @@ export function codexQueueLocation(
   const cwd = checks.cwd({ ...record });
   const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
   if (pathIdentity(workspace) !== pathIdentity(record.workspace))
-    throw new Error("session-workspace-mismatch");
+    throw new CodexLocationRefusal("session-workspace-mismatch");
   const key = JSON.stringify([
     homeIdentity,
-    directoryDeliveryIdentity(cwd, REMOTE_ERROR_CODES.codexSessionDirectoryUnverified),
-    directoryDeliveryIdentity(workspace, "session-workspace-mismatch"),
+    codexDirectoryIdentity(cwd, REMOTE_ERROR_CODES.codexSessionDirectoryUnverified),
+    codexDirectoryIdentity(workspace, "session-workspace-mismatch"),
   ]);
   return { home, homeEntry, cwd, workspace, homeIdentity, key };
 }

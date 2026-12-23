@@ -11,6 +11,7 @@ import {
 } from "./codex-queue-read-binding";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
 import { ownerWaitBindingReason, type CodexOwnerWait } from "./owner-wait";
+import { codexLocationReason } from "./codex-control-location";
 
 const coldOperations = [
   "send",
@@ -62,18 +63,6 @@ type QueueConnection = {
   retirementFailed?: boolean;
 };
 
-const codexQueueBindingReasons = new Set<string>([
-  "session-workspace-mismatch",
-  REMOTE_ERROR_CODES.codexHomeChanged,
-  REMOTE_ERROR_CODES.codexHomeUnavailable,
-  REMOTE_ERROR_CODES.codexSessionDirectoryMissing,
-  REMOTE_ERROR_CODES.codexSessionDirectoryNotDirectory,
-  REMOTE_ERROR_CODES.codexSessionDirectoryUnsafe,
-  REMOTE_ERROR_CODES.codexSessionDirectoryUnverified,
-  "codex-session-directory-unavailable",
-  REMOTE_ERROR_CODES.codexContextOutsideWorkspace,
-]);
-
 function observeCodexQueueLocation(
   host: QueueHost,
   source: ManagedRecord,
@@ -82,11 +71,7 @@ function observeCodexQueueLocation(
   try {
     return { location: codexQueueLocation(host, source, checks) };
   } catch (error) {
-    const reason =
-      error instanceof Error && codexQueueBindingReasons.has(error.message)
-        ? error.message
-        : REMOTE_ERROR_CODES.sessionUnavailable;
-    return { reason };
+    return { reason: codexLocationReason(error) };
   }
 }
 

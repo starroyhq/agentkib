@@ -11347,7 +11347,7 @@ it.each(
         db
           .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',?)
         WHERE request_id=?`)
-          .run(expectedRevision + 1, predecessor).changes,
+          .run(BigInt(expectedRevision) + 1n, predecessor).changes,
       ).toBe(1);
     else {
       const { replacementDispatchId } =

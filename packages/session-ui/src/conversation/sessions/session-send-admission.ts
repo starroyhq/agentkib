@@ -1,3 +1,4 @@
+import { liveControlOwnerIdentity } from "../../agents/session-turn-controls";
 import type { Live } from "@agentkib/web-client";
 
 export type AdmissionFence = "busy" | "authority" | "workspace" | "unlisted" | "inconsistent";
@@ -46,17 +47,9 @@ export function liveAdmissionEvidence(
   live: Live,
   source: LiveAdmissionSource,
 ): LiveAdmissionEvidence {
-  const owner = JSON.stringify([
-    live.runtimeBootId,
-    live.executionMode,
-    live.execution?.owner,
-    live.connectionGeneration,
-    live.executionLocation,
-    live.sendScope?.bindingId,
-  ]);
   const revision = Number.isSafeInteger(live.revision) && live.revision >= 0 ? live.revision : null;
   return {
-    owner,
+    owner: liveControlOwnerIdentity(live),
     revision,
     permitted:
       revision !== null && live.sendEnabled && live.activity !== "compacting" && !live.cancelling,

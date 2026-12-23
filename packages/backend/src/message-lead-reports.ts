@@ -1185,7 +1185,7 @@ export class MessageLeadReports {
         return append("report-queue-update-refused");
       }
     }
-    if (canSend && !canSend()) throw preControlFailure("report-authorization-changed");
+    if (verifyAgy && canSend && !canSend()) throw preControlFailure("report-authorization-changed");
     if (dataDir && reportId) {
       const bound = bindWorkerReportMessage(
         dataDir,

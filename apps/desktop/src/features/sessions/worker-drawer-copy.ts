@@ -39,7 +39,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "设为项目 Agent",
     leadWorkersCountLabel: (count) => `${count} 个 Worker`,
     workerUnavailable: "状态未知",
-    removingWorker: "移除中",
+    removingWorker: "正在移出",
     lastReported: (time) => `${time} 汇报`,
   },
   "zh-Hant": {
@@ -59,7 +59,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "設為專案 Agent",
     leadWorkersCountLabel: (count) => `${count} 個 Worker`,
     workerUnavailable: "狀態未知",
-    removingWorker: "移除中",
+    removingWorker: "正在移出",
     lastReported: (time) => `${time} 回報`,
   },
   "ja-JP": {
@@ -80,7 +80,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "プロジェクト Agent にする",
     leadWorkersCountLabel: (count) => `ワーカー ${count} 件`,
     workerUnavailable: "状態不明",
-    removingWorker: "削除中",
+    removingWorker: "外しています",
     lastReported: (time) => `${time} に報告`,
   },
   "en-US": {

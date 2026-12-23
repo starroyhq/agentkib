@@ -21,6 +21,7 @@ import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+import { getDesktopWorkerRemoval, workerRemovalBlocked } from "./worker-removal";
 import {
   canLocallyAssignToDrawer,
   WORKER_ASSIGN_MIME,
@@ -151,10 +152,7 @@ export function useWorkerDrawerDrop({
   const assignCheckRef = useRef<CachedAssignCheck | null>(null);
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
-  const [removingWorkerIds, setRemovingWorkerIds] = useState<ReadonlySet<string>>(() => new Set());
-  // Removal only mutates the lead's local assignment ledger. Keep its progress per worker so a
-  // slow or unavailable worker cannot disable unrelated rows or assignment sorting.
-  const removingWorkerIdsRef = useRef<Set<string>>(new Set());
+  const workerRemoval = getDesktopWorkerRemoval();
   const modelKindRef = useRef(model.kind);
   const drawerOpenRef = useRef(drawerOpen);
   const ownerLeadId =
@@ -349,7 +347,7 @@ export function useWorkerDrawerDrop({
 
   const startRemoveDrag = useCallback(
     (event: DragEvent, leadId: string, worker: ConversationSessionSummary) => {
-      if (removingWorkerIdsRef.current.has(worker.id)) {
+      if (workerRemovalBlocked(workerRemoval.getLead(leadId), worker.id)) {
         event.preventDefault();
         return;
       }
@@ -366,7 +364,7 @@ export function useWorkerDrawerDrop({
         // Synthetic tests may supply a partial dataTransfer object.
       }
     },
-    [],
+    [workerRemoval],
   );
 
   const canAcceptCurrentAssign = useCallback((): boolean => {
@@ -584,14 +582,13 @@ export function useWorkerDrawerDrop({
       worker: ConversationSessionSummary,
       detail?: ProjectAgentState["workers"][number],
     ): Promise<void> => {
-      if (removingWorkerIdsRef.current.has(worker.id) || !dialogs) return;
-      if (!hasProjectAgentControl()) return;
-
-      removingWorkerIdsRef.current.add(worker.id);
-      setRemovingWorkerIds(new Set(removingWorkerIdsRef.current));
+      if (!dialogs || !hasProjectAgentControl()) return;
       try {
         const title = displaySessionTitle(worker.title, tr);
-        const liveDetail = detail ?? getWorkerDetail?.(leadId, worker.id);
+        const liveDetail =
+          detail ??
+          getWorkerDetail?.(leadId, worker.id) ??
+          worker.indexedSessionIds?.map((id) => getWorkerDetail?.(leadId, id)).find(Boolean);
         const liveStatus = liveDetail?.status;
         const catalogStatus = worker.continuation?.status;
         const isActiveStatus = (value: string | undefined) =>
@@ -608,32 +605,34 @@ export function useWorkerDrawerDrop({
         const description = `${baseDescription} ${
           hasRunningTurn ? copy.removeRunningNote : copy.removePendingNote
         }`;
-        const accepted = await dialogs.confirm({
-          title: management.removeWorker,
-          description,
-          tone: "destructive",
-          confirmLabel: management.removeWorker,
-          cancelLabel: management.cancel,
+        await workerRemoval.run({
+          leadId,
+          workerId: worker.id,
+          confirm: () =>
+            dialogs.confirm({
+              title: management.removeWorker,
+              description,
+              tone: "destructive",
+              confirmLabel: management.removeWorker,
+              cancelLabel: management.cancel,
+            }),
+          canSubmit: () => mountedRef.current,
+          submit: async () => {
+            // This operation releases the assignment ledger entry. The session and its runner stay.
+            await requestProjectAgentControl({
+              operation: "lead-worker-remove",
+              sessionId: leadId,
+              worker: liveDetail?.sessionId ?? worker.id,
+            });
+            await onChanged();
+            onStatusChanged?.();
+          },
         });
-        if (!accepted || !mountedRef.current) return;
-
-        // The host removal operation updates only the delegation ledger synchronously. Do not
-        // chain runner shutdown timeouts here or imply that the worker's session assets are gone.
-        await requestProjectAgentControl({
-          operation: "lead-worker-remove",
-          sessionId: leadId,
-          worker: worker.id,
-        });
-        await onChanged();
-        onStatusChanged?.();
       } catch (error) {
         if (mountedRef.current) {
           const parsed = extractProjectAgentFailure(error, locale);
           void dialogs.notify({ description: parsed.phrase });
         }
-      } finally {
-        removingWorkerIdsRef.current.delete(worker.id);
-        if (mountedRef.current) setRemovingWorkerIds(new Set(removingWorkerIdsRef.current));
       }
     },
     [
@@ -646,6 +645,7 @@ export function useWorkerDrawerDrop({
       onChanged,
       onStatusChanged,
       tr,
+      workerRemoval,
     ],
   );
 
@@ -668,7 +668,7 @@ export function useWorkerDrawerDrop({
         finishWorkerDrag();
         return;
       }
-      if (removingWorkerIdsRef.current.has(drag.worker.id)) {
+      if (workerRemovalBlocked(workerRemoval.getLead(drag.leadId), drag.worker.id)) {
         event.dataTransfer.dropEffect = "none";
         setUpperRemoveActive(false);
         return;
@@ -677,7 +677,7 @@ export function useWorkerDrawerDrop({
       event.dataTransfer.dropEffect = "move";
       setUpperRemoveActive(true);
     },
-    [finishWorkerDrag, isRemoveDragStillLive],
+    [finishWorkerDrag, isRemoveDragStillLive, workerRemoval],
   );
 
   const handleUpperDragLeave = useCallback((event: DragEvent) => {
@@ -711,7 +711,6 @@ export function useWorkerDrawerDrop({
         : undefined,
     upperRemoveActive,
     assignmentBusy,
-    removingWorkerIds,
     startAssignDrag,
     startRemoveDrag,
     finishWorkerDrag,

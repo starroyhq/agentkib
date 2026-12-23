@@ -37,6 +37,7 @@ import { SidebarWorkerRow, type WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useSessionViewStore } from "./session-view-store";
 import { useWorkerDrawerMotion, type WorkerDrawerSnapshot } from "./useWorkerDrawerMotion";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+import { useWorkerRemoval } from "./worker-removal";
 import {
   isDrawerProviderDisabled,
   type DrawerProviderAccess,
@@ -73,7 +74,6 @@ export function SidebarWorkerDrawer({
   dropState,
   dropRefusal,
   assignmentBusy,
-  removingWorkerIds,
   statusRevision,
   onSelectSession,
   onOpenSettings,
@@ -100,7 +100,6 @@ export function SidebarWorkerDrawer({
   dropState: "idle" | "valid" | "invalid";
   dropRefusal?: string;
   assignmentBusy: boolean;
-  removingWorkerIds: ReadonlySet<string>;
   statusRevision: number;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: (leadSessionId: string) => void;
@@ -124,6 +123,7 @@ export function SidebarWorkerDrawer({
   const { locale, tr } = useI18n();
   const dialogs = useOptionalAppDialogs();
   const copy = workerDrawerCopy[locale];
+  const { lead: removalForLead } = useWorkerRemoval();
 
   const expanded = useSessionViewStore((state) => state.workerDrawerOpen);
   const savedHeight = useSessionViewStore((state) => state.workerDrawerHeight);
@@ -676,6 +676,7 @@ export function SidebarWorkerDrawer({
                     },
                   }
                 : undefined;
+            const removal = removalForLead(bodyModel.ownerLead.id).active.get(worker.id);
             return (
               <SidebarWorkerRow
                 key={worker.id}
@@ -691,11 +692,9 @@ export function SidebarWorkerDrawer({
                 access={access}
                 busy={
                   !bodyExiting &&
-                  (assignmentBusy ||
-                    stoppingWorkerId === worker.id ||
-                    removingWorkerIds.has(worker.id))
+                  (assignmentBusy || stoppingWorkerId === worker.id || removal !== undefined)
                 }
-                removing={!bodyExiting && removingWorkerIds.has(worker.id)}
+                removing={!bodyExiting && removal === "removing"}
                 onSelect={bodyExiting ? noop : () => onSelectSession(worker.id)}
                 onStop={
                   bodyExiting

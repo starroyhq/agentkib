@@ -73,6 +73,10 @@ export class WorkerAdmissionBackoff<T> {
     };
   }
 
+  observation(leadId: string, assignment: string): object | undefined {
+    return this.#leads.get(leadId)?.get(assignment)?.state;
+  }
+
   reset(leadId: string, assignment?: string): void {
     if (assignment === undefined) this.#leads.delete(leadId);
     else {

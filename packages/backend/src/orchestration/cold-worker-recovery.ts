@@ -128,14 +128,20 @@ export async function projectLocalWorkerRecovery(
       const check = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
       const assigned = activeRecoveryAssignment(host, lead, lane);
       if (!check || !assigned()) return { row, lane };
-      // While a full Worker observation is deferred, keep the explicit recheck available.
-      if (typeof row.admissionRetryAt === "number") return { row, lane, retrying: true };
-      try {
-        const result = await check(lane.sessionId, lane.workspaceId, assigned, {
+      // A blocked summary is scoped to the passive sample. The explicit action reads afresh.
+      const inspect = () =>
+        check(lane.sessionId, lane.workspaceId, assigned, {
           summary: true,
           assignment: { leadId: lead.sessionId, laneId: lane.id },
           receiptDeviceId: scope.deviceId,
         });
+      try {
+        const retrying = typeof row.admissionRetryAt === "number";
+        const result =
+          retrying && host.workerAdmission
+            ? await host.workerAdmission.recoverySummary(lead, lane, inspect)
+            : await inspect();
+        if (!result) return { row, lane, retrying };
         if (
           row.status === "idle" &&
           ((result.status === "verified" && result.attachment === "resident") ||

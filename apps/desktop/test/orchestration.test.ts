@@ -408,7 +408,9 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
     "admissionRetryAt",
   );
   expect(counts.get(healthy)).toBeGreaterThan(60);
-  expect(workers.every((id) => !recoveryProbes.has(id))).toBe(true);
+  expect(recoveryProbes.get(workers[0]!)).toBe(previous[0]);
+  expect(recoveryProbes.get(workers[1]!)).toBe(previous[1]);
+  expect(recoveryProbes.has(workers[2]!)).toBe(false);
 
   // The local action rechecks immediately, independently of the automatic schedule.
   await expect(
@@ -425,7 +427,7 @@ it("bounds passive AGY probes across Leads and concurrent authorized reads", asy
       workers[0],
     ),
   ).rejects.toThrow(codes.workspaceNotAuthorized);
-  expect(recoveryProbes.get(workers[0]!)).toBe(1);
+  expect(recoveryProbes.get(workers[0]!)).toBe(previous[0]! + 1);
   expect((await panels()).workers.find((w) => w.sessionId === workers[0])?.admissionRetryAt).toBe(
     wallBase + now + 1000,
   );

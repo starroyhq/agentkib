@@ -7,6 +7,7 @@ import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import { readWorkerState, workerToolReason } from "../orchestration-tool-results";
 import { workerReason, workerStatus } from "../orchestration-worker-state";
 import { readWorkerRole, workerEligibility } from "../project-agent-eligibility";
+import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { LaneHost } from "./lane-host";
 import { WorkerAdmissionBackoff } from "./worker-admission-backoff";
 import { sameWorker } from "./worker-reads";
@@ -37,6 +38,7 @@ export function matchesAssignedWorkspace(
 /** Shares passive AGY probes across overview and supervision. Commands always validate independently. */
 export class WorkerAdmissionObservation {
   #backoff = new WorkerAdmissionBackoff<Sample>();
+  #recoverySummaries = new WeakMap<object, Promise<AntigravityRecoveryCheck | undefined>>();
 
   constructor(
     private readonly registry: LeadRegistry,
@@ -113,6 +115,26 @@ export class WorkerAdmissionObservation {
       ...sample,
       ...(facts && { eligibility: workerEligibility(lane.agent, facts, sample.live) }),
     };
+  }
+
+  async recoverySummary(lead: Lead, lane: Lane, check: () => Promise<AntigravityRecoveryCheck>) {
+    const assignment = key(lead, lane);
+    const observation = this.#backoff.observation(lead.sessionId, assignment);
+    if (!observation) return check();
+    const previous = this.#recoverySummaries.get(observation);
+    if (!previous) {
+      const pending = Promise.resolve().then(check);
+      this.#recoverySummaries.set(observation, pending);
+      const result = await pending;
+      return this.#backoff.observation(lead.sessionId, assignment) === observation
+        ? result
+        : undefined;
+    }
+    const result = await previous;
+    return this.#backoff.observation(lead.sessionId, assignment) === observation &&
+      result?.status === "blocked"
+      ? result
+      : undefined;
   }
 
   reset(leadId: string, laneId?: string) {

@@ -1,9 +1,12 @@
+import { consumerMutations } from "./evidence-consumer-mutations.mjs";
+
 const queue = "serial-session-queue.test.ts";
 const agy = "antigravity-shared-worker-host.test.ts";
 const migration = "dsh-queue-migration.test.ts";
 const report = "provider-policy.test.ts";
 const lfTransfer = "orchestration-lead-transfer.test.ts";
 const ordinary = "lead-report-evidence.test.ts";
+const ownership = "queue-evidence-ownership.test.ts";
 
 export const queueGraphAnchor = {
   file: queue,
@@ -57,7 +60,7 @@ export const consumerEdges = [
     "回滚、缺尾或叉链均不发布候选，不准编辑、移项、重排或恢复。",
     queue,
     "reconstructs the current send edition: current",
-    "reconstructs the current send edition: same text rollback",
+    "reconstructs the current send edition: orphaned event",
   ),
   edge(
     "private.migration",
@@ -155,9 +158,19 @@ export const consumerEdges = [
     "SerialSessionQueue.control / enqueuePersonalSend",
     "O、I、D、原入队操作、设备、客户端消息号、原修订、指纹与会话范围",
     "拒绝新提案。原项、原回执与已有约束一并保留。",
-    agy,
-    "queue lineage successor send / queue / healthy",
-    "queue lineage successor send / reject twice / reclaim missing middle",
+    queue,
+    "reconstructs the current queue-add edition: current",
+    "validates the proposed item identifier and original receipt together",
+  ),
+  edge(
+    "queue.reserve-numbers",
+    "admit",
+    "queueIdsAvailable / queueCommandNumberReferenced",
+    "事务中合并原始命令、队项和日志以及残存尾、前驱、版本、实际尝试和撤回的反向关联",
+    "任何仍有人引用的号码都不能被无关的命令和新意图重用。",
+    ownership,
+    "keeps an exact number occupied from an isolated private tail reference",
+    "withholds a withdrawn command number when only its root tail still exists",
   ),
   edge(
     "queue.publish",
@@ -251,7 +264,7 @@ export const consumerEdges = [
     "不清当前正文、不记结清，也不推出后项。已经发出的一帧仍按实保留。",
     agy,
     "Decision callback clean",
-    "Decision callback replacement",
+    "Decision callback other physical source",
   ),
   edge(
     "queue.withdraw",
@@ -261,7 +274,7 @@ export const consumerEdges = [
     "无撤回、无清理，不能依据单向撤回或仅认领判断旧写权归零。",
     queue,
     "withdraws a delegated queue row only after resolving both sources (proven unwritten)",
-    "withdraws a delegated queue row only after resolving both sources (private acceptance)",
+    "withdraws a delegated queue row only after resolving both sources (claim with mismatched input)",
   ),
   edge(
     "queue.clean-attachments",
@@ -286,6 +299,26 @@ export const consumerEdges = [
       name: "original-attempt-only-legacy-withdrawal",
       meaning: "合法取消只少对新 W 的指针且 D 等于 D₀ 时，可用独立旧保管证据。",
     },
+  ),
+  edge(
+    "queue.legacy-acp-admission",
+    "prepare",
+    "provenPriorAdmission / released ACP send encoder",
+    "唯一旧 O、原始 v4 D、同设备和工作区、生产编码及现稿",
+    "不能用当前模式或正文猜旧原请求，不能以兼容分支跳过撤回反证。",
+    queue,
+    "honors released antigravity admission without restoring a withdrawn intention",
+    "seals antigravity's first upgraded attempt: revision before listing",
+  ),
+  edge(
+    "queue.legacy-text-withdrawal",
+    "withdraw",
+    "priorWithdrawalBlocks before accepting an old queue root",
+    "原主控、O/I、已结号与同域独立 W，只用可复核的原目标",
+    "原请求保留、零候选、零派送，独立新稿正常。",
+    queue,
+    "honors released deepseek-harness admission without restoring a withdrawn intention",
+    "honors released antigravity admission without restoring a withdrawn intention",
   ),
   edge(
     "queue.resume",
@@ -392,7 +425,7 @@ export const consumerEdges = [
     "保留既有剪除事实和现存副本，不发布无归属项。",
     migration,
     "adjudicates valid after cut and reopens the committed successor",
-    "adjudicates no journal row after cut and reopens the committed successor",
+    "rechecks the reserved item immediately before and after a native cut",
   ),
   edge(
     "migration.prepare",
@@ -432,7 +465,7 @@ export const consumerEdges = [
     "旧签名无法替代已变正文的 E。失去本版出处时保留正文及已有派送事实。",
     migration,
     "binds migrated custody to the current edit (0, none)",
-    "binds migrated custody to the current edit (1, substitute body)",
+    "binds migrated custody to the current edit (0, reorder attachments)",
     {
       name: "unedited-native-migration-original",
       meaning: "未编辑迁移项可按原签名和日志证实源正文，无须不存在的队列编辑回执。",
@@ -486,7 +519,7 @@ export const consumerEdges = [
     "不提交已失权设置，读到其他目标或目录证据不能给当前管理写开门。",
     agy,
     "allows same-workspace healthy controls after an unrelated settled create refusal (warm settings)",
-    "rejects resident settings when the shared Worker database disappears",
+    "settles settings cleanup and its receipt: replacement before the next option",
   ),
   edge(
     "agy.original-control",
@@ -545,8 +578,8 @@ export const consumerEdges = [
     "真实汇报请求、原修订、指纹、即时与持久回执及现属主",
     "新反证优先。保报告、不计轮、不重投。",
     report,
-    "AGY live report transition durable=true immediate=true scope=advanced live",
-    "AGY live report transition durable=true immediate=true scope=after verified reply",
+    "settles an AGY queued report only with complete custody: live complete",
+    "settles an AGY queued report only with complete custody: live queueProofV1",
   ),
   edge(
     "report.history-replay",
@@ -555,8 +588,8 @@ export const consumerEdges = [
     "同 O/E、精确原队列操作、修订、编码指纹、队项及有序报告投影",
     "不能根据局部正文、后继修订或单个回执重新派送。",
     report,
-    "AGY live report transition durable=true immediate=true scope=advanced live",
-    "AGY live report transition durable=true immediate=true scope=after verified reply",
+    "settles an AGY queued report only with complete custody: reopened complete",
+    "settles an AGY queued report only with complete custody: reopened queueProofV1",
   ),
   edge(
     "report.history-settle",
@@ -566,7 +599,7 @@ export const consumerEdges = [
     "不能删除本版或宣告送达，保留原汇报证据。",
     report,
     "AGY report scope delivers independent new reports: first batch",
-    "AGY report scope reads legacy middle missing without withdrawing or waking",
+    "AGY report scope reads legacy edit without withdrawing or waking",
   ),
   edge(
     "report.legacy-reopen",
@@ -646,7 +679,7 @@ export const consumerEdges = [
     "旧编辑企图保号待核。正常直接忙拒可独立入队。",
     report,
     "AGY report scope delivers independent new reports: busy send refused",
-    "AGY report scope reads legacy edit without withdrawing or waking",
+    "AGY report scope reads legacy update refused without withdrawing or waking",
   ),
   edge(
     "report.transfer-commit-attempted",
@@ -655,8 +688,8 @@ export const consumerEdges = [
     "移交写事务中的原主、原报告、当前版本与历史回执",
     "只保留一份待核稿与原目标。",
     lfTransfer,
-    "revalidates the first AGY transfer commit for an already attempted report",
-    "keeps the original AGY lead when it still owns a queued report",
+    "revalidates the first AGY transfer commit for an attempted report with unchanged evidence",
+    "revalidates the first AGY transfer commit for an attempted report with a newly added hard hold",
   ),
   edge(
     "report.transfer-commit-queued",
@@ -665,8 +698,18 @@ export const consumerEdges = [
     "移交写事务中的原始队列托管、成员和证明",
     "不得将旧项授予新主，失证保留原权属。",
     lfTransfer,
-    "revalidates the first AGY transfer commit for an enumerated queued report",
-    "never withdraws or wakes a fenced AGY report after reopening, while an independent one can proceed",
+    "revalidates the first AGY transfer commit for an enumerated report with unchanged evidence",
+    "revalidates the first AGY transfer commit for an enumerated report with a newly added hard hold",
+  ),
+  edge(
+    "report.transfer-first-offer",
+    "dispatch",
+    "MessageLeadReports.#readAgyDelivery / transferredReport",
+    "首次取件和事务交权均绑定接收代、原交接、成员、本文和精确请求号",
+    "接收方保留正文，零新投递，也不借已移交投影重新派发既有尝试。",
+    lfTransfer,
+    "delivers a transferred unattempted AGY report only with its handoff: complete",
+    "delivers a transferred unattempted AGY report only with its handoff: lost before queue commit",
   ),
   edge(
     "report.defer",
@@ -705,6 +748,7 @@ export const reportGraphAnchors = frozenReports.map((state) => ({
 }));
 export const auditAnchors = [
   ...consumerEdges.flatMap(({ anchors }) => anchors),
+  ...Object.values(consumerMutations).map(({ file, title }) => ({ file, title })),
   queueGraphAnchor,
   ...reportGraphAnchors,
 ];

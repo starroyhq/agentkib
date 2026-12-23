@@ -14,6 +14,11 @@ import {
   consumerEdges,
   verifyConsumerAnchors,
 } from "./fixtures/evidence-consumer-audit.mjs";
+import { resolveConsumerLocations } from "./fixtures/evidence-consumer-locations.mjs";
+import {
+  addConsumerMutationRecords,
+  consumerMutations,
+} from "./fixtures/evidence-consumer-mutations.mjs";
 
 it("collects every named evidence anchor in the ordinary desktop project", async () => {
   const require = createRequire(import.meta.url);
@@ -98,6 +103,59 @@ it("binds each adjudication consumer to explicit healthy and withholding asserti
     expect(new Set(edge.anchors.map(({ title }) => title)).size, edge.id).toBe(2);
     if (edge.exception) expect(edge.exception.meaning.trim(), edge.id).not.toBe("");
   }
+});
+
+it("resolves the actual implementation gates for all evidence consumers", () => {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  const readSource = (file: string) => readFileSync(join(root, file), "utf-8");
+  const located = resolveConsumerLocations(consumerEdges, readSource);
+  for (const edge of located) {
+    expect(edge.implementation.length, edge.id).toBeGreaterThan(0);
+    for (const { file, line, statement } of edge.implementation) {
+      expect(readSource(file).split(/\r?\n/)[line - 1]?.trim(), edge.id).toBe(statement);
+    }
+  }
+});
+
+it.each(["missing", "ambiguous"])(
+  "rejects a %s implementation gate when recording an action",
+  (status) => {
+    const root = fileURLToPath(new URL("../../..", import.meta.url));
+    const readSource = (file: string) => readFileSync(join(root, file), "utf-8");
+    const first = resolveConsumerLocations(consumerEdges, readSource)[0]!.implementation[0]!;
+    const edited = (file: string) => {
+      const source = readSource(file);
+      if (file !== first.file) return source;
+      return status === "missing"
+        ? source.replace(first.statement, "")
+        : `${source}\n${first.statement}\n`;
+    };
+    expect(() => resolveConsumerLocations(consumerEdges, edited)).toThrow("private.admit");
+  },
+);
+
+it("binds each mutation observation to a regular passing witness for its evidence edge", () => {
+  expect(consumerEdges.map(({ id }) => id).sort()).toEqual(Object.keys(consumerMutations).sort());
+
+  const resultByFile = new Map<string, Set<string>>();
+  for (const { file, title } of Object.values(consumerMutations)) {
+    const previous = resultByFile.get(file) ?? new Set<string>();
+    previous.add(title);
+    resultByFile.set(file, previous);
+  }
+  const report = {
+    testResults: Array.from(resultByFile, ([file, titles]) => ({
+      name: `/desktop/test/${file}`,
+      assertionResults: Array.from(titles, (title) => ({ title, status: "passed" })),
+    })),
+  };
+  for (const { mutation } of addConsumerMutationRecords(consumerEdges, report)) {
+    expect(mutation?.message).toMatch(/AssertionError|expected|Error:/i);
+    expect(mutation?.log).toMatch(/\.(log|json)$/);
+  }
+  expect(() => addConsumerMutationRecords(consumerEdges, { testResults: [] })).toThrow(
+    "mutation witness did not pass",
+  );
 });
 
 // A stale selector, a skipped case, an ambiguous case and a failed case must

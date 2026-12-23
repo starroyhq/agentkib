@@ -4,6 +4,8 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveConsumerLocations } from "../test/fixtures/evidence-consumer-locations.mjs";
+import { addConsumerMutationRecords } from "../test/fixtures/evidence-consumer-mutations.mjs";
 import {
   auditFiles,
   auditTitlePattern,
@@ -58,7 +60,12 @@ try {
   );
   if (runner.error) throw runner.error;
   const report = JSON.parse(readFileSync(raw, "utf-8"));
-  const edges = verifyConsumerAnchors(report);
+  const edges = addConsumerMutationRecords(
+    resolveConsumerLocations(verifyConsumerAnchors(report), (file) =>
+      readFileSync(join(root, file), "utf-8"),
+    ),
+    report,
+  );
   if (runner.status !== 0 || !report.success)
     throw new Error("Vitest did not complete successfully");
   if (JSON.stringify(sourceIdentity()) !== JSON.stringify(identity))

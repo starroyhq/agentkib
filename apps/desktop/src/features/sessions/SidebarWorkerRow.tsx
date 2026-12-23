@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { Square } from "lucide-react";
+import { LoaderCircle, Square } from "lucide-react";
 import {
   ProjectAgentAdmissionRetry,
   ProjectAgentWorkerRecovery,
@@ -45,6 +45,7 @@ export function SidebarWorkerRow({
   exiting = false,
   access,
   busy,
+  removing = false,
   onSelect,
   onStop,
   onEditRole,
@@ -63,6 +64,7 @@ export function SidebarWorkerRow({
   exiting?: boolean;
   access?: DrawerProviderAccess;
   busy: boolean;
+  removing?: boolean;
   onSelect: () => void;
   onStop: () => void;
   onEditRole: () => void;
@@ -147,6 +149,7 @@ export function SidebarWorkerRow({
       data-has-actions={readOnly || exiting ? undefined : "true"}
       data-menu-open={!exiting && menuOpen ? "true" : undefined}
       data-session-menu-row
+      data-worker-removing={removing ? "true" : undefined}
       className={cn(
         "worker-drawer-row relative flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
       )}
@@ -190,7 +193,20 @@ export function SidebarWorkerRow({
           showIndicator ? (statusKind === "idle" ? "unread" : statusKind) : undefined
         }
       >
-        {showIndicator &&
+        {removing ? (
+          <span
+            role="status"
+            aria-label={copy.removingWorker}
+            className="inline-flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"
+          >
+            <LoaderCircle
+              className="size-3 animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            <span className="truncate">{copy.removingWorker}</span>
+          </span>
+        ) : (
+          showIndicator &&
           (statusKind === "unavailable" ? (
             <span
               role="img"
@@ -205,7 +221,8 @@ export function SidebarWorkerRow({
               waiting={statusKind === "waiting"}
               unread={isUnread}
             />
-          ))}
+          ))
+        )}
       </span>
 
       {!readOnly && !exiting && (

@@ -27,4 +27,3 @@
 - `pnpm --filter @agentkib/desktop exec vitest run test/evidence-adjudication.test.ts test/claude-host-state.test.ts --reporter=dot`：158 项通过。
 - `pnpm exec oxfmt --check packages/backend/src apps/desktop/test/evidence-adjudication.test.ts`：通过。
 - 远端 PR #1197 已创建，等待全平台门禁。片 0 与 #1190 既有审计未重写，片 1 当前未触碰 report 事务和 AGY 原生适配器。
-

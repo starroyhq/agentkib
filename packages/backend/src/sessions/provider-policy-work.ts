@@ -1,3 +1,4 @@
+import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import { adjudicateAttempt, observeAttempt, permits } from "./evidence-adjudication";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
@@ -399,6 +400,7 @@ function retireActivationQueue(
     // Compatibility: pre-activation receipts can omit the current request envelope.
     // Their associated receipt still needs a resolved, matching claim and no native counterevidence.
     const queueScope = {
+      historicalSettlement: true as const,
       key,
       sessionId: id,
       workspaceId,
@@ -417,9 +419,15 @@ function retireActivationQueue(
       scope,
       consistent ? "P" : "M",
     );
+    const queuePrivateEvidence =
+      typeof workspaceId === "string"
+        ? readQueuePrivateEvidence(db, item, { ...queueScope, workspaceId })
+        : undefined;
     const canReplace =
       observation.result !== "unwritten" ||
-      (typeof queueScope.workspaceId === "string" &&
+      (queuePrivateEvidence?.status === "verified" &&
+        queuePrivateEvidence.latestAttempt === item.requestId &&
+        typeof queueScope.workspaceId === "string" &&
         serialQueueReplacementIsVerifiable(db, queue.work, item, {
           ...queueScope,
           workspaceId: queueScope.workspaceId,

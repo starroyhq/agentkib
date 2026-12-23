@@ -8,6 +8,11 @@ import {
 } from "./fixtures/persist-scheduled-claim";
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { observeCodexStart } from "../../../packages/backend/src/agents/codex/codex-worker-command";
+import {
+  admitAcpSend,
+  admitManagedControl,
+  antigravityManagedControlSchema,
+} from "../../../packages/backend/src/sessions/control-admission";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -364,35 +369,42 @@ function persistHistoricalQueue(
   f: Awaited<ReturnType<typeof fixture>>,
   text: string,
   originalRequestId = randomUUID(),
+  operation: "queue-add" | "send" = "queue-add",
 ) {
   const { sessionId, directory, queue } = f;
   const key = queue.scope(sessionId)!.key;
   const deviceId = "device-a";
   const runtimeBootId = queue.bootId;
   const expectedRevision = 4;
-  const id = randomUUID();
+  const id = operation === "send" ? originalRequestId : randomUUID();
   const attempt = randomUUID();
   const command = {
-    operation: "queue-add",
+    operation,
     sessionId,
     requestId: originalRequestId,
     deviceId,
     runtimeBootId,
     expectedRevision,
     experimentalEnabled: true,
-    serialQueueTarget: key,
+    ...(operation === "queue-add" && { serialQueueTarget: key }),
     text,
   };
+  const encoded =
+    operation === "queue-add"
+      ? claudeCommandFingerprintInput(command)
+      : f.mode === "dsh-follower"
+        ? stableDshWireValue({ ...command, runtimeBootId: undefined })
+        : stableJson(command);
   persistScheduledClaimFixture(
     directory,
     originalRequestId,
     sessionId,
-    controlReceiptFingerprint(claudeCommandFingerprintInput(command)),
+    controlReceiptFingerprint(encoded),
     deviceId,
     {
-      operation: "queue-add",
+      operation,
       workspaceId: "workspace",
-      executionMode: "antigravity-acp-managed",
+      executionMode: f.mode,
       runtimeBootId,
       expectedRevision,
     },
@@ -404,6 +416,7 @@ function persistHistoricalQueue(
     requestId: originalRequestId,
     sessionId,
     runtimeBootId,
+    ...(operation === "send" && { status: "queued" }),
     queuedSubmission: {
       id,
       requestId: attempt,
@@ -3039,11 +3052,12 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     "seals pre-upgrade Antigravity reservations before scheduled dispatch (%s)",
     async (scenario) => {
       const f = await fixture("antigravity");
-      const pending = ["First pending", "Second pending", "Confirmed refusal"];
+      const pending = ["First pending", "Second pending"];
       const inputs = [
         "Already accepted",
         "Outcome unknown",
         ...pending,
+        "Confirmed refusal",
         "Dispatched without receipt",
         "Unknown without receipt",
       ];
@@ -3131,8 +3145,9 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(parked.work.slice(0, 4).map(({ requestId }) => requestId)).toEqual(
         work.slice(0, 4).map(({ requestId }) => requestId),
       );
-      const recover = scenario === "healthy";
-      expect(parked.work[4]!.requestId !== work[4]!.requestId).toBe(recover);
+      // The pre-activation envelope can be read, but lacks the request version
+      // and input needed to authorize a new reservation.
+      expect(parked.work[4]!.requestId).toBe(work[4]!.requestId);
       expect(parked.work[4]!.input).toEqual(work[4]!.input);
       expect(parked.settledRequests).not.toContain(work[4]!.originRequestId);
       expect(parked.settledRequests).toContain(work[0]!.originRequestId);
@@ -3145,9 +3160,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         { status: "cancelled", outcomeUnconfirmed: true },
         { status: "pending", requiresUpgradeResume: true },
         { status: "pending", requiresUpgradeResume: true },
-        recover
-          ? { status: "pending", requiresUpgradeResume: true }
-          : { status: "cancelled", outcomeUnconfirmed: true, requestId: work[4]!.requestId },
+        { status: "cancelled", outcomeUnconfirmed: true, requestId: work[4]!.requestId },
         { status: "cancelled", outcomeUnconfirmed: true, requestId: work[5]!.requestId },
         { status: "cancelled", outcomeUnconfirmed: true, requestId: work[6]!.requestId },
       ]);
@@ -3165,16 +3178,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       restarted.invalidate("device-a");
       expect(await restarted.scheduleList()).toMatchObject([{ paused: true, next: null }]);
       expect(f.send).not.toHaveBeenCalled();
-      if (!recover) {
-        expect(restarted.list(f.sessionId).data.some(({ id }) => id === work[4]!.id)).toBe(false);
-        expect(
-          await f.control(restarted)("queue-delete", {
-            queuedSubmissionId: work[4]!.id,
-          }),
-        ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-      }
+      expect(restarted.list(f.sessionId).data.some(({ id }) => id === work[4]!.id)).toBe(false);
+      expect(
+        await f.control(restarted)("queue-delete", {
+          queuedSubmissionId: work[4]!.id,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
       await f.control(restarted)("queue-resume");
-      if (!recover) pending.pop();
       for (let index = 2; index < 2 + pending.length; index++) {
         const request = await f.prepare(restarted);
         expect(request).toMatchObject({
@@ -3186,10 +3196,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       isolate();
       expect(await f.open("after-recovery").scheduleList()).toEqual([]);
       expect(f.requests.map(({ text }) => text)).toEqual(pending);
-      if (!recover) {
-        expect(store.peek(key!)!.work[4]).toEqual(parked.work[4]);
-        expect(store.peek(key!)!.settledRequests).not.toContain(work[4]!.originRequestId);
-      }
+      expect(store.peek(key!)!.work[4]).toEqual(parked.work[4]);
+      expect(store.peek(key!)!.settledRequests).not.toContain(work[4]!.originRequestId);
 
       await f.control(restarted)("queue-add", { text: "Added after activation" });
       isolate();
@@ -4752,7 +4760,7 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
     const before = readControlReceipt(f.directory, { requestId: orig, deviceId: "device-a" });
     const opened = f.open("upgraded");
     const shown = opened.list(f.sessionId).data.some((t) => t.id === q.id);
-    expect(shown).toBe(kind === "plain");
+    expect(shown).toBe(false);
     expect((await opened.scheduleList())[0]?.paused).toBe(true);
     expect(f.send).not.toHaveBeenCalled();
     await f.control(opened)("queue-resume");
@@ -4775,7 +4783,7 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
     };
     expect(raw()).toEqual(originalRow);
     expect(initialReceipt).toEqual(before);
-    if (!["plain", "accepted"].includes(kind)) {
+    if (kind !== "accepted") {
       expect.soft(q.status).toEqual("cancelled");
       expect.soft(q.outcomeUnconfirmed).toBe(true);
       expect.soft(status(end)).toMatchObject({ body: true, settled: false, pending: true });
@@ -4784,10 +4792,8 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
     expect
       .soft(!!parked.settledRequests?.includes(work[4].originRequestId))
       .toEqual(kind === "accepted");
-    expect.soft(orig !== q.requestId).toBe(kind === "plain");
-    expect
-      .soft(f.requests.map((x) => x.text))
-      .toEqual(kind === "plain" ? pending : pending.slice(0, 2));
+    expect.soft(q.requestId).toBe(orig);
+    expect.soft(f.requests.map((x) => x.text)).toEqual(pending.slice(0, 2));
   },
 );
 
@@ -4955,7 +4961,7 @@ it.each([
   const before = readControlReceipt(f.directory, { requestId: orig, deviceId: "device-a" });
   const opened = f.open("upgraded");
   const shown = opened.list(f.sessionId).data.some((t) => t.id === q.id);
-  expect(shown).toBe(kind === "plain");
+  expect(shown).toBe(false);
   expect((await opened.scheduleList())[0]?.paused).toBe(true);
   expect(f.send).not.toHaveBeenCalled();
   await f.control(opened)("queue-resume");
@@ -4978,7 +4984,7 @@ it.each([
   };
   expect(raw()).toEqual(originalRow);
   expect(initialReceipt).toEqual(before);
-  if (!["plain", "accepted", "same"].includes(kind)) {
+  if (!["accepted", "same"].includes(kind)) {
     expect.soft(q.status).toEqual("cancelled");
     expect.soft(q.outcomeUnconfirmed).toBe(true);
     expect.soft(status(end)).toMatchObject({ body: true, settled: false, pending: true });
@@ -4987,10 +4993,8 @@ it.each([
   expect
     .soft(!!parked.settledRequests?.includes(work[4].originRequestId))
     .toEqual(["same", "accepted"].includes(kind));
-  expect.soft(orig !== q.requestId).toBe(kind === "plain");
-  expect
-    .soft(f.requests.map((x) => x.text))
-    .toEqual(kind === "plain" ? pending : pending.slice(0, 2));
+  expect.soft(q.requestId).toBe(orig);
+  expect.soft(f.requests.map((x) => x.text)).toEqual(pending.slice(0, 2));
 });
 
 it.each(["full", "missing", "unknown", "new"])("Decision Historical %s", async (mode) => {
@@ -6384,18 +6388,28 @@ it.each(["dispatch", "replace again"] as const)(
     const original = persistHistoricalQueue(f, "Original", origin);
     const admitted = original.queuedSubmission;
     const key = f.queue.scope(f.sessionId)!.key;
-    f.send.mockResolvedValueOnce({
+    // Both the refusal and the random v4 successor came from the released
+    // writer, before either hop could carry a private proof.
+    const predecessor = queuedSendRequest(
+      {
+        sessionId: f.sessionId,
+        deviceId: "device-a",
+        requestId: admitted.requestId,
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: 4,
+      },
+      "Original",
+    );
+    recordScheduledSendClaim(f, predecessor, "antigravity-acp-managed", true);
+    finishManagedCommand(f.directory, admitted.requestId, {
       accepted: false,
       completed: false,
       controlOutcome: "not-dispatched",
       reason: "session-busy",
+      requestId: admitted.requestId,
+      sessionId: f.sessionId,
+      runtimeBootId: f.queue.bootId,
     });
-    const refused = await f.queue.schedule(await f.prepare());
-    expect(refused.controlOutcome).toBe("not-dispatched");
-    const recorded = f.queue.stateStore.peek(key)!.work[0]!;
-    expect(recorded.requestId).not.toBe(admitted.requestId);
-    expect(recorded.requestId[14]).toBe("8");
-    // Old hosts allocated a random v4 without persisting a predecessor link.
     const oldReplacement = randomUUID();
     f.queue.stateStore.update(key, (state) => {
       state.work[0]!.requestId = oldReplacement;
@@ -6448,6 +6462,237 @@ it.each(["dispatch", "replace again"] as const)(
     expect(readControlReceipt(f.directory, credential)).toMatchObject({ ack: original });
   },
 );
+
+describe("released serial queue evidence", () => {
+  it.each(["deepseek-harness", "antigravity"] as const)(
+    "honors released %s admission without restoring a withdrawn intention",
+    async (agent) => {
+      for (const state of ["unchanged", "withdrawn", "independent"] as const) {
+        const f = await fixture(agent);
+        const origin = randomUUID();
+        const ack = persistHistoricalQueue(f, "Released user input", origin, "send");
+        const key = f.queue.scope(f.sessionId)!.key;
+        const db = openManagedLedger(f.directory, true)!;
+        onTestFinished(() => db.close());
+        const command = (id: string) =>
+          db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id);
+        if (agent === "antigravity") {
+          // Exercise the live ACP admission encoder too. Old releases persisted its
+          // fingerprint but allocated a random v4 and carried no private proof.
+          f.live({ status: "running" });
+          const request = {
+            operation: "send",
+            sessionId: f.sessionId,
+            deviceId: "device-a",
+            requestId: randomUUID(),
+            runtimeBootId: f.queue.bootId,
+            expectedRevision: 4,
+            experimentalEnabled: true,
+            text: "Encoding witness",
+            allowQueue: true,
+          };
+          const accepted = await admitAcpSend(
+            request,
+            f.sessionId,
+            f.queue,
+            true,
+            undefined,
+            undefined,
+            (direct, apply) =>
+              admitManagedControl(
+                {
+                  dataDir: f.directory,
+                  controlSessions: new Map(),
+                  isSessionObserved: () => false,
+                  runnerForSession: () => undefined,
+                },
+                direct,
+                antigravityManagedControlSchema,
+                apply,
+              ),
+            async () => {
+              throw new Error("Unexpected direct write");
+            },
+          );
+          expect(accepted).toMatchObject({ accepted: true });
+          const { allowQueue: _allowQueue, ...direct } = request;
+          expect(command(request.requestId)?.fingerprint).toBe(
+            controlReceiptFingerprint(stableJson(direct)),
+          );
+          f.queue.stateStore.update(key, (queue) => {
+            queue.work = queue.work.filter(({ id }) => id === ack.queuedSubmission.id);
+          });
+          f.live({ status: "idle" });
+        }
+        const withdrawal = randomUUID();
+        if (state !== "unchanged") {
+          // This is the old stored W envelope: the independently settled ID is
+          // durable even though the old receipt does not carry a target field.
+          persistScheduledClaimFixture(
+            f.directory,
+            withdrawal,
+            f.sessionId,
+            controlReceiptFingerprint(
+              claudeCommandFingerprintInput({
+                operation: "queue-delete",
+                sessionId: f.sessionId,
+                requestId: withdrawal,
+                deviceId: "device-a",
+                expectedRevision: 4,
+                experimentalEnabled: true,
+                queuedSubmissionId: ack.queuedSubmission.id,
+                serialQueueTarget: key,
+              }),
+            ),
+            "device-a",
+            {
+              operation: "queue-delete",
+              workspaceId: "workspace",
+              executionMode: f.mode,
+              runtimeBootId: f.queue.bootId,
+            },
+          );
+          finishManagedCommand(f.directory, withdrawal, {
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+            requestId: withdrawal,
+            sessionId: f.sessionId,
+            runtimeBootId: f.queue.bootId,
+          });
+          f.queue.stateStore.update(key, (queue) => {
+            if (state === "independent") queue.work = [];
+            queue.settledRequests.push(origin);
+          });
+          if (state === "independent")
+            expect(await f.control()("queue-add", { text: "Independent new input" })).toMatchObject(
+              { accepted: true },
+            );
+        }
+        const prior = command(withdrawal);
+        const reopened = f.open("after-old-withdrawal");
+        const resume = await f.control(reopened)("queue-resume");
+        expect.soft(resume.accepted, state).toBe(state !== "withdrawn");
+        const [session] = await reopened.scheduleList();
+        if (session?.next) await reopened.schedule(await f.prepare(reopened));
+        expect
+          .soft(
+            f.requests.map(({ requestId, text }) => [requestId, text]),
+            state,
+          )
+          .toEqual(
+            state === "withdrawn"
+              ? []
+              : state === "unchanged"
+                ? [[ack.queuedSubmission.requestId, "Released user input"]]
+                : [[expect.any(String), "Independent new input"]],
+          );
+        expect(command(withdrawal)).toEqual(prior);
+        if (state === "withdrawn")
+          expect(reopened.stateStore.peek(key)!.work[0]).toMatchObject({
+            requestId: ack.queuedSubmission.requestId,
+            input: "Released user input",
+          });
+      }
+    },
+  );
+
+  it.each(
+    (["deepseek-harness", "antigravity"] as const).flatMap((agent) =>
+      (
+        [
+          "healthy",
+          "revision before listing",
+          "fingerprint after ticket",
+          "revision after write",
+          "fingerprint after write",
+        ] as const
+      ).map((change) => ({ agent, change })),
+    ),
+  )("seals $agent's first upgraded attempt: $change", async ({ agent, change }) => {
+    const f = await fixture(agent);
+    const admission = persistHistoricalQueue(f, "Released user input", randomUUID(), "send");
+    const { id, requestId } = admission.queuedSubmission;
+    const key = f.queue.scope(f.sessionId)!.key;
+    const db = openManagedLedger(f.directory, true)!;
+    onTestFinished(() => db.close());
+    const row = (id: string) =>
+      db
+        .prepare("SELECT fingerprint,evidence,result FROM managed_commands WHERE request_id=?")
+        .get(id);
+    let refusalRequest!: Parameters<typeof scheduledSendFingerprint>[0];
+    f.send.mockImplementationOnce(async (request) => {
+      refusalRequest = request;
+      observeScheduledPreflightRefusal(requestId);
+      return {
+        requestId,
+        sessionId: f.sessionId,
+        runtimeBootId: request.runtimeBootId,
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        reason: "unsupported-model",
+      };
+    });
+    const first = await f.queue.schedule(await f.prepare());
+    expect(first).toMatchObject({ controlOutcome: "not-dispatched", schedulePaused: true });
+    const archived = row(requestId);
+    expect(archived?.fingerprint).toBe(scheduledSendFingerprint(refusalRequest, f.mode));
+    expect(f.requests).toEqual([]);
+    const changeRow = () => {
+      if (change.startsWith("revision")) {
+        db.prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5) WHERE request_id=?",
+        ).run(requestId);
+      } else {
+        const fingerprint = scheduledSendFingerprint(
+          { ...refusalRequest, text: "A different edition" },
+          f.mode,
+        );
+        db.prepare("UPDATE managed_commands SET fingerprint=? WHERE request_id=?").run(
+          fingerprint,
+          requestId,
+        );
+      }
+    };
+    if (change === "revision before listing") changeRow();
+    const reopened = f.open("upgraded-reopen");
+    const resume = await f.control(reopened)("queue-resume");
+    expect(resume.accepted).toBe(change !== "revision before listing");
+    if (resume.accepted) {
+      const ticket = await f.prepare(reopened);
+      if (change === "fingerprint after ticket") changeRow();
+      if (change.endsWith("after write")) {
+        f.send.mockImplementationOnce(async (request, beforeWrite) =>
+          acceptScheduledFixture(f.directory, request, "workspace", f.mode, beforeWrite, () => {
+            f.requests.push(request);
+            changeRow();
+          }),
+        );
+      }
+      const result = await reopened.schedule(ticket);
+      expect(result.accepted).toBe(change === "healthy");
+    }
+    const shouldWrite = change === "healthy" || change.endsWith("after write");
+    expect(f.requests.map(({ requestId, text }) => [requestId, text])).toEqual(
+      shouldWrite ? [[replacementDispatchId(id, requestId), "Released user input"]] : [],
+    );
+    expect(reopened.stateStore.peek(key)!.work[0]).toMatchObject({
+      requestId: replacementDispatchId(id, requestId),
+      input: change === "healthy" ? "" : "Released user input",
+    });
+    if (change !== "healthy") {
+      const after = f.open("after-evidence-loss");
+      expect((await after.scheduleList())[0]?.next ?? null).toBeNull();
+    }
+    expect(JSON.parse(String(archived?.evidence)).queueProofV1).toMatchObject({
+      kind: "dispatch",
+      itemId: id,
+      previousRequestId: admission.requestId,
+      editionRequestId: admission.requestId,
+    });
+  });
+});
 
 type PrivateQueueOrigin = "send" | "queue-add";
 

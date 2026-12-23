@@ -57,6 +57,7 @@ type Scope = {
   executionMode: string;
   key?: string;
   nativeId?: string;
+  historicalSettlement?: true;
 };
 type Envelope = Scope & {
   requestId: string;
@@ -72,6 +73,9 @@ type Verified = {
   inputDigest?: string;
   latestAttempt?: string;
   migration?: z.infer<typeof migrationShape>;
+  /** The released writer did not store the first reservation commitment. */
+  unsealedLegacyRoot?: QueueEvidenceRow;
+  legacyRoot?: true;
 };
 type Rejected = { status: "legacy" | "invalid" };
 export type QueuePrivateEvidence = Verified | Rejected;
@@ -263,8 +267,60 @@ function unwritten(row: QueueEvidenceRow, e: Envelope): boolean {
   );
 }
 
+function readScopedQueueState(db: DatabaseSync, key: string | undefined) {
+  if (!key) return;
+  const row = db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(key);
+  return readQueueFact(typeof row?.record === "string" ? row.record : null);
+}
+
+function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, origin: Envelope) {
+  const settled = readScopedQueueState(db, scope.key)?.settledRequests;
+  if (Array.isArray(settled) && (settled.includes(item.id) || settled.includes(origin.requestId)))
+    return true;
+  const rows = db
+    .prepare(`SELECT result,phase,evidence FROM managed_commands WHERE session_id=?
+    AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END='queue-delete'`)
+    .iterate(scope.sessionId);
+  for (const row of rows) {
+    const evidence = readQueueFact(typeof row.evidence === "string" ? row.evidence : null);
+    if (
+      (typeof evidence?.workspaceId === "string" && evidence.workspaceId !== scope.workspaceId) ||
+      (typeof evidence?.executionMode === "string" &&
+        evidence.executionMode !== scope.executionMode)
+    )
+      continue;
+    const result = readQueueFact(typeof row.result === "string" ? row.result : null);
+    if (
+      row.phase === "resolved" &&
+      result?.accepted === false &&
+      result.controlOutcome === "not-dispatched"
+    )
+      continue;
+    const proof = queueFact(evidence?.queueProofV1);
+    const withdrawal = queueFact(evidence?.queuedWithdrawal);
+    // An independent target can exclude this item. An unbound older withdrawal
+    // cannot: the list of settled IDs is bounded and may already have been pruned.
+    if (
+      proof?.kind === "withdraw" &&
+      typeof proof.itemId === "string" &&
+      proof.itemId !== item.id &&
+      (withdrawal === undefined || withdrawal.itemId === proof.itemId)
+    )
+      continue;
+    if (
+      proof === undefined &&
+      typeof withdrawal?.itemId === "string" &&
+      withdrawal.itemId !== item.id
+    )
+      continue;
+    return true;
+  }
+  return false;
+}
+
 /** Recover only a prior admission whose exact input is still independently reproducible. */
-function hasProvenPriorAdmission(
+function provenPriorAdmission(
+  db: DatabaseSync,
   rows: { row: QueueEvidenceRow; e?: Facts; result?: Facts }[],
   item: Facts,
   scope: Scope,
@@ -276,7 +332,7 @@ function hasProvenPriorAdmission(
     typeof item.input !== "string" ||
     item.requiresAttachments !== false
   )
-    return false;
+    return;
   // A reopened old draft cannot use its original wire digest to erase a later committed
   // edit or withdrawal. Old receipts without a reconstructible relationship stay held.
   if (
@@ -288,19 +344,26 @@ function hasProvenPriorAdmission(
           result.controlOutcome !== "not-dispatched"),
     )
   )
-    return false;
+    return;
   const envelope = rowEnvelope(origin.row, origin.e);
   if (
     !envelope ||
     !hasLocalEnvelope(envelope) ||
     envelope.deviceId !== item.deviceId ||
+    envelope.deviceId !== item.originDeviceId ||
     envelope.sessionId !== scope.sessionId ||
     envelope.workspaceId !== scope.workspaceId ||
     envelope.executionMode !== scope.executionMode
   )
-    return false;
-  const first = localAdmission(origin.row, envelope, String(item.id));
-  if (first?.[14] !== "4") return false;
+    return;
+  const itemId = String(item.id);
+  const first = localAdmission(origin.row, envelope, itemId);
+  if (
+    !id.safeParse(first).success ||
+    first?.[14] !== "4" ||
+    priorWithdrawalBlocks(db, item, scope, envelope)
+  )
+    return;
   const { operation, expectedRevision, runtimeBootId, publicInputHash } = origin.e;
   const request = {
     operation,
@@ -313,21 +376,26 @@ function hasProvenPriorAdmission(
     text: item.input,
     ...(typeof publicInputHash === "string" && { publicInputHash }),
   };
-  if (operation === "queue-add" && scope.key)
-    return (
-      envelope.fingerprint ===
-      controlReceiptFingerprint(
-        claudeCommandFingerprintInput({ ...request, serialQueueTarget: scope.key }),
-      )
-    );
-  if (operation === "send") {
-    const encode =
-      scope.executionMode === "dsh-follower"
-        ? stableDshWireValue({ ...request, runtimeBootId: undefined })
-        : stableJson({ ...request, allowQueue: true });
-    return envelope.fingerprint === controlReceiptFingerprint(encode);
-  }
-  return false;
+  const encoded =
+    operation === "queue-add" && scope.key
+      ? claudeCommandFingerprintInput({ ...request, serialQueueTarget: scope.key })
+      : operation === "send"
+        ? scope.executionMode === "dsh-follower"
+          ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+          : stableJson(request)
+        : undefined;
+  if (encoded === undefined || envelope.fingerprint !== controlReceiptFingerprint(encoded)) return;
+  const content = inputDigest(item.input, item.requiresAttachments);
+  const seal = commitment(
+    envelope,
+    { kind: "legacy-admission", itemId, inputDigest: content },
+    envelope.requestId,
+    first,
+    envelope.requestId,
+    content,
+    null,
+  );
+  return { envelope, row: origin.row, first, content, seal };
 }
 
 /** Rebuild the whole path and compare every connected record, including older editions. */
@@ -350,18 +418,23 @@ export function readQueuePrivateEvidence(
       e &&
       Object.keys(e).some((key) => key.startsWith("queueProofV") || key.startsWith("queueTailV")),
   );
-  if (!versioned.length) {
-    const newReservation = decoded.some(
-      ({ row, result }) =>
-        queueFact(result?.queuedSubmission)?.requestId ===
-          privateQueueFirstAttempt(itemId, row.request_id) ||
-        actualAttempt === privateQueueFirstAttempt(itemId, row.request_id),
-    );
-    if (newReservation) return invalid;
-    // DSH migrations also require the independent native journal, signed body and cut receipt.
-    if (scope.executionMode === "dsh-follower" && item.dshQueueMigration !== undefined)
-      return preProof;
-    return hasProvenPriorAdmission(decoded, item, scope) ? preProof : invalid;
+  const legacyRow = decoded.find(
+    ({ row, e }) => row.request_id === item.originRequestId && e?.queueProofV1 === undefined,
+  );
+  const legacy = legacyRow && provenPriorAdmission(db, decoded, item, scope);
+  const historicalMigration =
+    scope.executionMode === "dsh-follower" && item.dshQueueMigration !== undefined;
+  if (!versioned.length && !legacy) return historicalMigration ? preProof : invalid;
+  const unrecordedLegacyAttempt =
+    legacy && decoded.some(({ row }) => row.request_id === actualAttempt && row !== legacy.row);
+  if (
+    !versioned.length &&
+    legacy &&
+    (actualAttempt !== legacy.first || (unrecordedLegacyAttempt && scope.historicalSettlement))
+  ) {
+    // Pre-existing random v4 reservations can only consume their own ID under
+    // the old lineage check. A derived v8 requires the committed new chain.
+    return actualAttempt[14] === "4" ? preProof : invalid;
   }
   if (
     versioned.some(({ e }) =>
@@ -386,6 +459,7 @@ export function readQueuePrivateEvidence(
   for (const { row, e, result } of decoded) {
     const parsed = proofShape.safeParse(e?.queueProofV1);
     if (!parsed.success) {
+      if (row === legacy?.row) continue;
       if (
         e?.queueProofV1 !== undefined ||
         e?.queueTailV1 !== undefined ||
@@ -415,32 +489,48 @@ export function readQueuePrivateEvidence(
       events.push({ envelope, row, proof });
     }
   }
-  if (!foundRoot) return invalid;
-  const { envelope: root, row: rootRow, proof, tail } = foundRoot;
+  if (foundRoot && legacy) return invalid;
+  const root = foundRoot?.envelope ?? legacy?.envelope;
+  if (!root) return invalid;
   const origin = root.requestId;
-  const migration = proof.migration;
-  let attempt = privateQueueFirstAttempt(itemId, origin);
+  const proof = foundRoot?.proof;
+  const migration = proof?.migration;
+  const legacyTail = legacy && root.evidence.queueTailV1;
+  const startTail = legacy && { requestId: origin, digest: legacy.seal };
+  const initializedLegacy =
+    legacyTail === undefined ? startTail : tailShape.safeParse(legacyTail).data;
+  const tail = foundRoot?.tail ?? initializedLegacy;
+  let attempt = legacy?.first ?? privateQueueFirstAttempt(itemId, origin);
   let editionRequestId = origin;
-  let content = proof.inputDigest ?? migration?.signature;
-  let latestDigest = proof.digest;
+  let content = proof?.inputDigest ?? migration?.signature ?? legacy?.content;
+  let latestDigest = proof?.digest ?? legacy?.seal;
   let latestRequestId = origin;
   let latestAttempt: string | undefined;
   let lastDispatch: { row: QueueEvidenceRow; envelope: Envelope } | undefined;
   let editor: string | undefined;
-  const { digest: _rootDigest, ...rootEvent } = proof;
   if (
+    !tail ||
     !content ||
-    (migration
-      ? proof.inputDigest !== undefined ||
-        (scope.nativeId !== undefined && root.evidence.nativeId !== scope.nativeId)
-      : !hasLocalEnvelope(root) ||
-        !["send", "queue-add"].includes(String(root.evidence.operation)) ||
-        localAdmission(rootRow, root, itemId) !== attempt) ||
-    root.deviceId !== item.deviceId ||
-    root.deviceId !== item.originDeviceId ||
-    commitment(root, rootEvent, origin, attempt, origin, content, null) !== latestDigest
+    !latestDigest ||
+    (legacy && legacyTail === undefined && events.length > 0) ||
+    (legacy && legacyTail !== undefined && events.length === 0)
   )
     return invalid;
+  if (proof && foundRoot) {
+    const { digest: _rootDigest, ...rootEvent } = proof;
+    if (
+      (migration
+        ? proof.inputDigest !== undefined ||
+          (scope.nativeId !== undefined && root.evidence.nativeId !== scope.nativeId)
+        : !hasLocalEnvelope(root) ||
+          !["send", "queue-add"].includes(String(root.evidence.operation)) ||
+          localAdmission(foundRoot.row, root, itemId) !== attempt) ||
+      root.deviceId !== item.deviceId ||
+      root.deviceId !== item.originDeviceId ||
+      commitment(root, rootEvent, origin, attempt, origin, content, null) !== latestDigest
+    )
+      return invalid;
+  }
   const next = new Map(events.map((entry) => [entry.proof.previousRequestId, entry]));
   if (next.size !== events.length) return invalid;
   const seen = new Set([origin]);
@@ -520,10 +610,31 @@ export function readQueuePrivateEvidence(
     latestAttempt,
     migration,
     inputDigest: content,
+    ...(legacy && { legacyRoot: true as const }),
+    ...(legacy && legacyTail === undefined && { unsealedLegacyRoot: legacy.row }),
   };
 }
 
 function advance(db: DatabaseSync, chain: Verified, requestId: string, nextDigest: string) {
+  if (chain.unsealedLegacyRoot) {
+    // Install the first tail with the first event, without inventing an old proof.
+    const row = chain.unsealedLegacyRoot;
+    const changed = db
+      .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1',json(?))
+      WHERE request_id=? AND session_id=? AND device_id=?
+        AND fingerprint=? AND result=? AND evidence=? AND phase='resolved' AND claim_version=1`)
+      .run(
+        JSON.stringify({ requestId, digest: nextDigest }),
+        row.request_id,
+        row.session_id,
+        row.device_id,
+        row.fingerprint,
+        row.result,
+        row.evidence,
+      ).changes;
+    if (changed !== 1) throw new Error("control-outcome-unconfirmed");
+    return;
+  }
   const changed = db
     .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1',json(?))
     WHERE request_id=? AND session_id=? AND device_id=? AND CASE WHEN json_valid(evidence) THEN
@@ -715,7 +826,13 @@ export function localQueueProofWriter(
     original && queueFact(original.dshQueueMigration)
       ? dshNativeId(db, sessionId, original.originRequestId)
       : undefined;
-  const scope = { sessionId, workspaceId, executionMode: executionMode ?? "", nativeId };
+  const scope = {
+    sessionId,
+    workspaceId,
+    executionMode: executionMode ?? "",
+    nativeId,
+    key: typeof request.serialQueueTarget === "string" ? request.serialQueueTarget : undefined,
+  };
   const chain = original && readQueuePrivateEvidence(db, original, scope);
   const frozen = original && { id: original.id, requestId: original.requestId };
   return (work: readonly Facts[], result: Facts, fingerprint: string, evidence: Facts): Facts => {
@@ -734,7 +851,8 @@ export function localQueueProofWriter(
       return queueRootEvidence(envelope, item, submission.requestId);
     }
     if (!frozen || (operation !== "queue-update" && operation !== "queue-delete")) return {};
-    if (chain?.status !== "verified") throw new Error("control-outcome-unconfirmed");
+    if (chain?.status !== "verified" || (chain.legacyRoot && operation === "queue-update"))
+      throw new Error("control-outcome-unconfirmed");
     const item =
       operation === "queue-update" ? work.find((entry) => entry.id === frozen.id) : frozen;
     if (!item) throw new Error("control-outcome-unconfirmed");

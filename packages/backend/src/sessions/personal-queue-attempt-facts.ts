@@ -33,6 +33,7 @@ export type PersonalQueueScope = {
   executionMode: string;
   key?: string;
   nativeId?: string;
+  historicalSettlement?: true;
 };
 const uuid = z.uuid();
 
@@ -393,6 +394,8 @@ export function serialQueueReplacementIsVerifiable(
   item: RecordValue,
   scope: PersonalQueueScope,
 ) {
+  // Older reservations whose history cannot be sealed can consume the same ID only.
+  if (readQueuePrivateEvidence(db, item, scope).status !== "verified") return false;
   if (!verifiesAcpLineage(scope)) return dshQueueReplacementIsVerifiable(db, work, item, scope);
   if (typeof item.id !== "string") return false;
   const history = queueEvidenceSnapshot(db, work, scope);

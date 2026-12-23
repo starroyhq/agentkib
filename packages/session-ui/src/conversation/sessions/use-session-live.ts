@@ -84,6 +84,7 @@ interface LiveSyncOptions {
   nativeCoverage: RefObject<NativeCoverage>;
   history: Pick<ReturnType<typeof useSessionHistoryRead>, "complete" | "failed">;
   streamEpoch: number;
+  workspaceEpoch: RefObject<number>;
   liveDelivery: RefObject<number>;
   access: Access | undefined;
   selected: string;
@@ -140,6 +141,7 @@ export function useSessionLive({
   setAccess,
   setPage,
   streamEpoch,
+  workspaceEpoch,
   liveDelivery,
   setLiveContentVersion,
   setUsageEpoch,
@@ -162,6 +164,7 @@ export function useSessionLive({
     releaseControlReconciliation();
     const id = selected;
     const g = generation.current;
+    const workspace = workspaceEpoch.current;
     let store = createConversationStore<Live>(id);
     const resume =
       warmNavigation.current.resume?.generation === g ? warmNavigation.current.resume : undefined;
@@ -191,7 +194,11 @@ export function useSessionLive({
     // Keep identities across a gap reset so an authoritative replacement can
     // remove the previously rendered native tail without touching older pages.
     let sourceItems: ConversationEvent[] = nativeCoverage.current.items;
-    const current = () => !closed && g === generation.current && selection.current === id;
+    const current = () =>
+      !closed &&
+      g === generation.current &&
+      selection.current === id &&
+      workspace === workspaceEpoch.current;
     const selectedSettingsWrite = () => {
       const write = settingsInFlight?.current;
       return write?.sessionId === id && write.generation === g ? write : undefined;
@@ -969,6 +976,7 @@ export function useSessionLive({
     selection,
     generation,
     streamEpoch,
+    workspaceEpoch,
     liveDelivery,
     readBusy,
     refreshWake,

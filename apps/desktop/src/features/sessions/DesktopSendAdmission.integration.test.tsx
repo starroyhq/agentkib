@@ -118,13 +118,13 @@ async function open(
   let catalogWorkspace = "workspace";
   let now = 0;
   let sending = false;
-  const pendingReads: Partial<Record<"live" | "events", () => Promise<void>>> = {};
-  function holdNextRead(kind: "live" | "events") {
+  const pendingReads: Partial<Record<"live" | "events", () => Promise<Live | undefined>>> = {};
+  function holdNextRead(kind: "live" | "events", observed?: Live) {
     const entered = deferred<void>();
     const leave = deferred<void>();
     pendingReads[kind] = () => {
       entered.resolve();
-      return leave.promise;
+      return leave.promise.then(() => observed);
     };
     return { entered: entered.promise, release: leave.resolve, fail: leave.reject };
   }
@@ -186,7 +186,10 @@ async function open(
       if (operation === "live" || operation === "events") {
         const hold = pendingReads[operation];
         delete pendingReads[operation];
-        if (hold) await hold();
+        if (hold) {
+          const observed = await hold();
+          if (observed) return respond(observed);
+        }
       }
       if (operation === "access") return respond(access);
       if (operation === "live") {
@@ -291,7 +294,7 @@ async function open(
               seq: 0,
               cursor: "cursor",
               type: "snapshot",
-              payload: { live: shownLive },
+              payload: { live: observedLive },
             }),
           );
       });
@@ -577,6 +580,26 @@ it.each(["workspace", undefined])(
     }
   },
 );
+
+it("discards a control-change response observed before a workspace rebind", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const obsolete = host.holdNextRead("live", host.view.result.current.live);
+  await act(async () => {
+    host.notifyControl();
+    await obsolete.entered;
+  });
+  host.setCatalogWorkspace("second");
+  host.setHostLive({ workspaceId: "second", revision: 11 });
+  try {
+    await act(async () => host.view.result.current.refresh(false, true));
+    expect(host.view.result.current.live?.workspaceId).toBe("second");
+  } finally {
+    await act(async () => obsolete.release());
+  }
+  expect(host.view.result.current.live?.workspaceId).toBe("second");
+  await act(host.sendRecovery);
+  expect(host.writes).toEqual([expect.objectContaining({ expectedRevision: 11 })]);
+});
 
 it("requires a live projection for the new workspace before restoring send admission", async () => {
   const host = await open({ ...displayOnlyCodex, workspaceId: "workspace" }, async () => ({

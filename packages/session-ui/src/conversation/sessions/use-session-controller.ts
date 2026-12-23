@@ -276,6 +276,7 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const [streamEpoch, setStreamEpoch] = useState(() => retention?.streamEpoch ?? 0);
   const renewStream = useCallback(() => {
+    streamReady.current = false;
     if (retention) {
       warmStreams.discardParked();
       setStreamEpoch(++retention.streamEpoch);
@@ -873,7 +874,7 @@ export function useSessionController<Words extends ControllerWords>(
       const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
       // Fence stale control callbacks before publishing React state.
       excludedIds.current = excluded;
-      observeWorkspace(catalogSessions.current, visible);
+      if (observeWorkspace(catalogSessions.current, visible)) renewStream();
       catalogSessions.current = visible;
       reconcileSessionContinuationCatalog(client, visible);
       observeForkNavigation();
@@ -890,6 +891,7 @@ export function useSessionController<Words extends ControllerWords>(
       leaveSession,
       observeForkNavigation,
       observeWorkspace,
+      renewStream,
       warmStreams,
       desktop,
       isSessionListed,
@@ -1299,8 +1301,7 @@ export function useSessionController<Words extends ControllerWords>(
             historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
             workspaceAtRead === workspaceEpoch.current;
           const fenceRead = () => {
-            if (!currentRead() || !currentRefresh()) return;
-            invalidateControlEvidence();
+            if (currentRead() && currentRefresh()) invalidateControlEvidence();
           };
           const historyPromise = readHistory(id, g, historyCacheEpoch, undefined, signal).then(
             (historyRead) => {
@@ -1352,7 +1353,6 @@ export function useSessionController<Words extends ControllerWords>(
           );
           if (!currentRefresh() || selection.current !== id) return;
           if (!currentRead()) {
-            // A replaced cache or workspace needs a fresh read by the current fence owner.
             await restart(preserveHistory || contention !== readContention.current.version);
             return;
           }
@@ -1414,8 +1414,7 @@ export function useSessionController<Words extends ControllerWords>(
           if ((e instanceof ApiError && e.code === "operation_busy") || isStaleCatalogRead(e)) {
             if (g !== generation.current || epoch !== readinessEpoch.current) return;
             invalidateControlEvidence();
-            // Only retry this read, under the fence it originally acquired. A
-            // newer selection, refresh or uncertain control cancels its recovery.
+            // Retry observation under the original fence.
             net.noteHostBusy(g);
             deferredRefresh.current = {
               generation: g,
@@ -1457,7 +1456,6 @@ export function useSessionController<Words extends ControllerWords>(
       hasDurablePending,
       beginRefresh,
       fail,
-      clear,
       client,
       isLan,
       reconcilePending,
@@ -1472,7 +1470,6 @@ export function useSessionController<Words extends ControllerWords>(
       beginCatalogRead,
       renewStream,
       desktop,
-      sessionImages,
       invalidateControlEvidence,
       finishControlRefresh,
     ],
@@ -1858,6 +1855,7 @@ export function useSessionController<Words extends ControllerWords>(
     nativeCoverage,
     history,
     streamEpoch,
+    workspaceEpoch,
     liveDelivery,
     access,
     selected,
@@ -1901,13 +1899,11 @@ export function useSessionController<Words extends ControllerWords>(
       generation.current++;
       continuationDraft.current = undefined;
       readinessEpoch.current++;
-      // The new selection owns its baseline read; unknown outcomes stay session-scoped.
       refreshRequired.current = false;
       approvalRetry.current = undefined;
       selection.current = id;
       setSelectionVisit(generation.current);
       setSelected(id);
-      // Stamp selection authority so later access checks cannot repopulate stale history.
       selectedWindowRevision.current = verifiedWindowRevision.current;
       nativeCoverage.current = { items: [], authoritativeTurnIds: [], removedTurnIds: [] };
       const cachedPage = canRetainPage() ? pageCache.get(id) : undefined;
@@ -1942,11 +1938,14 @@ export function useSessionController<Words extends ControllerWords>(
       setControlReady(false);
       streamReady.current = false;
       setError(false);
+      const workspace = workspaceEpoch.current;
+      const currentSelection = () =>
+        g === generation.current && workspace === workspaceEpoch.current;
       const readSelection = async () => {
-        if (g !== generation.current || selection.current !== id) return;
+        if (!currentSelection()) return;
         net.startRevalidationWatch(g);
         const wake = refreshWake.current;
-        let historyScope: { epoch?: string } | undefined;
+        const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
         let busyHandled = false;
         const handleOpeningBusy = () => {
           if (busyHandled) return;
@@ -1956,11 +1955,9 @@ export function useSessionController<Words extends ControllerWords>(
         try {
           const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
-          const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
-          historyScope = { epoch: historyCacheEpoch };
           const epoch = readinessEpoch.current;
           const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
-            if (g !== generation.current || selection.current !== id) return historyRead;
+            if (!currentSelection()) return historyRead;
             if (historyRead?.type === "busy") {
               if (historyCacheEpoch === nativeCoverage.current.historyCacheEpoch)
                 handleOpeningBusy();
@@ -2000,7 +1997,7 @@ export function useSessionController<Words extends ControllerWords>(
           if (
             !historyRead ||
             (historyRead.type !== "page" && historyRead.type !== "failed") ||
-            g !== generation.current ||
+            !currentSelection() ||
             historyCacheEpoch !== nativeCoverage.current.historyCacheEpoch ||
             epoch !== readinessEpoch.current
           )
@@ -2012,7 +2009,10 @@ export function useSessionController<Words extends ControllerWords>(
           setOnline(true);
           setControlReady(controlsAvailable());
         } catch (e) {
-          if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
+          if (
+            currentSelection() &&
+            historyCacheEpoch === nativeCoverage.current.historyCacheEpoch
+          ) {
             if (e instanceof ApiError && e.code === "operation_busy") handleOpeningBusy();
             else fail(e, g);
           }

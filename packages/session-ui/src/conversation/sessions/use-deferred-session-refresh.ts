@@ -33,10 +33,10 @@ export function useDeferredSessionRefresh(
       if (!id) return;
       const previous = before.find((row) => row.id === id);
       const current = after.find((row) => row.id === id);
-      if (previous && current && previous.workspace_id !== current.workspace_id) {
-        workspaceEpoch.current++;
-        invalidateControlEvidence();
-      }
+      if (!previous || !current || previous.workspace_id === current.workspace_id) return;
+      workspaceEpoch.current++;
+      invalidateControlEvidence();
+      return true;
     },
     [selection, invalidateControlEvidence],
   );

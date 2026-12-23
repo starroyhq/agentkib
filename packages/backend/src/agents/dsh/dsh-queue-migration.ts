@@ -584,7 +584,6 @@ export class DshQueueMigration {
       state.queueResumeRequired = true;
       state.reason = unconfirmedQueuePause;
     }
-    state.revision++;
     save(
       db,
       key,

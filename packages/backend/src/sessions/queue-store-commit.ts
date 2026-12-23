@@ -727,17 +727,19 @@ export function beginQueueStoreCommit(
   initial: ClaudeHostState,
 ) {
   if (!database.isTransaction) throw refusals();
+  const serial = scope.startsWith(serialQueuePrefix);
   const current = database
     .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
     .get(scope);
   if (
     current?.record !== previous ||
+    (serial &&
+      (initial.version !== 1 || !Number.isSafeInteger(initial.revision) || initial.revision < 0)) ||
     (previous === undefined
       ? initial.work.length !== 0 || (initial.settledRequests?.length ?? 0) !== 0
       : !matches(JSON.parse(previous), initial))
   )
     throw refusals();
-  const serial = scope.startsWith(serialQueuePrefix);
   const live = serial ? captureManagedWriteEpoch(database) : () => database.isTransaction;
   // A stage that depends on a receipt or another row must still have valid facts
   // when applying the write. Retain snapshots instead of caller-owned drafts.

@@ -43,6 +43,7 @@ export class ManagedCodexEventBridge {
     readonly ignore?: (value: unknown) => boolean,
     readonly ignoreActivity?: (fact: ManagedActivityFact) => boolean,
     activityEvidence?: CodexActivityEvidence,
+    readonly applyReadFacts: <T>(apply: () => T) => T = (apply) => apply(),
   ) {
     this.activity = new ManagedCodexActivity(activityEvidence);
     session.on("notification", (value: unknown) => this.#enqueue(value));
@@ -53,6 +54,11 @@ export class ManagedCodexEventBridge {
   async snapshot(runtimeBootId: string, controls: boolean): Promise<JsonObject> {
     await this.#pending;
     return this.state.snapshot(runtimeBootId, controls && this.session.connected);
+  }
+
+  /** Drain events already accepted by this connection without scheduling a checkpoint. */
+  observedEventsSettled(): Promise<void> {
+    return this.#pending;
   }
 
   async settingsSnapshot(runtimeBootId: string) {
@@ -69,12 +75,13 @@ export class ManagedCodexEventBridge {
   }
 
   acceptStartedTurn(turn: JsonObject, expectedRevision?: number) {
-    if (typeof turn.id !== "string" || turn.status !== "inProgress") return;
+    const { id } = turn;
+    if (typeof id !== "string" || turn.status !== "inProgress") return;
     const revision = this.state.revision;
     if (expectedRevision === undefined) {
       if (this.state.status !== "idle" || this.state.lastTurnId === turn.id) return;
     } else if (this.state.turnId !== null || revision !== expectedRevision) return;
-    this.state.acceptStartedTurn(turn.id, revision);
+    this.applyReadFacts(() => this.state.acceptStartedTurn(id, revision));
     return this.activity.opened(turn, Date.now());
   }
 
@@ -135,7 +142,7 @@ export class ManagedCodexEventBridge {
       const priorTurn = this.state.turnId;
       const maintenance =
         isObject(value) && value.method === "turn/started" && this.state.pendingCompactionStart;
-      const result = this.state.apply(value);
+      const result = this.applyReadFacts(() => this.state.apply(value));
       if (result.reply) this.#reply(result.reply);
       if (result.changed) {
         const method = isObject(value) ? value.method : null;
@@ -197,8 +204,8 @@ export class ManagedCodexEventBridge {
     this.#pending = this.#pending.catch(async () => {
       this.#cancelCheckpoint();
       this.#streamDirty = false;
-      this.state.fail("invalid-codex-event");
       try {
+        this.applyReadFacts(() => this.state.fail("invalid-codex-event"));
         await this.persist(this.state);
       } catch {
         // A stale ledger is never overwritten while recording a failed bridge.

@@ -5,14 +5,24 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { Agent as HttpsAgent, request, Server as TlsServer, type Server } from "node:https";
 import { Transform, type Duplex } from "node:stream";
 import { createServer as createTcpServer, connect, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
 import { WebSocket } from "ws";
+import { openReadDeliveryAuthority } from "@agentkib/backend/read-delivery-coordination";
+import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  readDeliveryTarget,
+} from "@agentkib/backend/read-delivery-ipc";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import { approveLegacyBrowser } from "../legacy-pairing-fixture";
+import { registeredReadDeliverySource } from "../read-delivery-fixture";
 import { WebAccessService } from "../service";
 import {
   DEFAULT_RELAY_BROKER,
@@ -787,7 +797,7 @@ describe("relay TLS channels and certificate lifecycle", () => {
     const frpc = join(path, "frpc-stubborn");
     await writeFile(
       frpc,
-      '#!/usr/bin/env node\nif(process.argv.includes("--version")) console.log("0.68.0"); else { process.on("SIGTERM",()=>{}); setInterval(()=>{},1000); }\n',
+      '#!/usr/bin/env node\nif(process.argv.includes("--version")) console.log("0.68.0"); else { process.on("SIGTERM",()=>{}); console.log("SIGTERM handler installed"); setInterval(()=>{},1000); }\n',
       { mode: 0o700 },
     );
     const manager = new RelayManager({
@@ -804,14 +814,28 @@ describe("relay TLS channels and certificate lifecycle", () => {
       vi.fn(async () => new Response(JSON.stringify(assignment))),
     );
     vi.spyOn(internal, "probe").mockResolvedValue();
+    const ready = new Map<"control" | "preview", Promise<unknown[]>>();
+    const spawnFrpc = internal.spawnFrpc.bind(internal);
+    vi.spyOn(internal, "spawnFrpc").mockImplementation((channel, generation) => {
+      spawnFrpc(channel, generation);
+      const stdout = internal.children.get(channel)?.stdout;
+      if (!stdout) throw new Error(`Missing frpc fixture process for ${channel}`);
+      // Attach before the child can announce that its signal handler is installed.
+      const lines = createInterface({ input: stdout });
+      ready.set(channel, once(lines, "line"));
+      stops.push(async () => lines.close());
+    });
     await manager.start();
     expect(manager.status.phase).toBe("ready");
     const children = [...internal.children.values()];
     expect(await readFile(join(path, "frpc-control.toml"), "utf8")).toContain(
       registration.credential,
     );
-    // 等 node 装好 SIGTERM 处理器，否则 SIGTERM 会直接杀掉它。
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect([...ready.keys()].sort()).toEqual(["control", "preview"]);
+    expect(await Promise.all(ready.values())).toEqual([
+      ["SIGTERM handler installed"],
+      ["SIGTERM handler installed"],
+    ]);
     await manager.stop();
     expect(children.map((child) => child.signalCode)).toEqual(["SIGKILL", "SIGKILL"]);
     // 带凭据的 frpc 配置不留在磁盘上。
@@ -1302,6 +1326,157 @@ describe("authenticated direct TLS routes", () => {
     }
     expect(traces.filter(({ kind }) => kind === "control-delivery")).toEqual(expected);
   });
+  it.each(["direct", "relay"] as const)(
+    "settles queue reads at the real %s TLS HTTP response and WebSocket frame",
+    async (transport) => {
+      isolatedPrivateListeners();
+      const { path, key, cert } = await certificate();
+      const sessionId = "codex:fixture";
+      const source = await registeredReadDeliverySource(path, path, {
+        sessionId,
+        workspaceId: "fixture",
+      });
+      const authority = openReadDeliveryAuthority(path);
+      stops.push(async () => authority.close());
+      const pathToQueue = `/managed/queue?sessionId=${sessionId}`;
+      const queue = { data: [{ id: "fixture", input: [{ type: "text", text: "Fixture queue" }] }] };
+      const sessions = [{ id: sessionId, agent: "codex", workspace_id: "fixture" }];
+      let invalidate = false;
+      const service = new WebAccessService({
+        dataDir: path,
+        staticDir: path,
+        verifiedCodex: true,
+        workspaceRequest: async () => [{ id: "fixture", name: "Fixture", path }],
+        sessionRequest: async ({ host }) => {
+          if (host.request.operation !== "catalog") throw new Error("Unexpected non-private read");
+          return { sessions };
+        },
+        readDelivery: {
+          dataDir: path,
+          connect: () => ({
+            current: () => true,
+            async request<T>(method: string, params: unknown): Promise<T> {
+              if (method === READ_DELIVERY_READ)
+                return {
+                  result: queue,
+                  target: readDeliveryTarget(params),
+                  candidate: {
+                    id: randomUUID(),
+                    instance: authority.instance,
+                    target: readDeliveryTarget(params),
+                    source,
+                  },
+                } as T;
+              if (method === READ_DELIVERY_PREPARE) {
+                let current = true;
+                const ticket = authority.register(
+                  (params as { binding: string }).binding,
+                  () => current,
+                );
+                if (invalidate)
+                  authority.write(() => {
+                    current = false;
+                    return { outcome: "committed", value: undefined };
+                  });
+                return ticket as T;
+              }
+              if (method === READ_DELIVERY_CANCEL) return undefined as T;
+              throw new Error(`Unexpected private method ${method}`);
+            },
+          }),
+        },
+      });
+      stops.push(() => service.shutdown());
+      await service.initialize();
+      const { port } = await localTarget();
+      // Keep a dummy forwarding target open. Queue reads must reach the service via the
+      // original TLS response, and WebSocket reads must use the original TLS socket.
+      const reservation = createHttpServer();
+      await new Promise<void>((done) => reservation.listen(0, "127.0.0.1", done));
+      const servicePort = (reservation.address() as { port: number }).port;
+      await new Promise<void>((done) => reservation.close(() => done()));
+      await service.request({
+        operation: "configure",
+        enabled: true,
+        port: servicePort,
+        externalOrigin: "",
+        experimentalEnabled: true,
+        allowedWorkspaceIds: ["fixture"],
+      });
+      const host = registration.controlHost;
+      const origin = `https://${host}`;
+      await service.setRelayOrigins(origin, `https://${registration.previewHost}`);
+      const target = { host: "127.0.0.1" as const, port: servicePort };
+      const { manager, internal } = setup(path, {
+        target,
+        controlServer: service.server,
+        directAddresses: () => ["192.168.20.10"],
+      });
+      internal.key = key;
+      internal.certificate = cert;
+      await internal.startTls("control", 1);
+      await internal.checkDirectAddresses(1);
+      const tlsPort =
+        transport === "direct"
+          ? manager.directConnection!.candidates[0]!.controlPort
+          : (internal.servers.get("control")!.address() as { port: number }).port;
+      const bootstrap = (route: string, cookie = "") =>
+        requestRoute(tlsPort, cert, host, host, { path: `/api/web/v1${route}`, cookie });
+      // Access and pairing still use the ordinary upstream, so route them to the real
+      // service before binding the protected reads to their receiving endpoint.
+      const login = await bootstrap("/access");
+      const cookie = login.headers["set-cookie"]![0].split(";")[0];
+      const { code } = await service.request({ operation: "generate-code", access: "full" });
+      const paired = await requestRoute(tlsPort, cert, host, host, {
+        path: "/api/web/v1/pair",
+        cookie,
+        csrfToken: JSON.parse(login.body).csrfToken,
+        body: { code: code?.value, name: "Queue fixture device" },
+      });
+      expect(paired.status).toBe(200);
+      const csrfToken = JSON.parse((await bootstrap("/access", cookie)).body).csrfToken;
+      target.port = port;
+      const agent = new HttpsAgent({ servername: host, ca: cert });
+      const sockets = [0, 1].map(
+        () =>
+          new WebSocket(`wss://127.0.0.1:${tlsPort}/api/web/v1/socket`, {
+            agent,
+            headers: { Host: host, Origin: origin, Cookie: cookie },
+          }),
+      );
+      try {
+        await Promise.all(sockets.map((socket) => once(socket, "open")));
+        const readWebSocket = async (socket: WebSocket) => {
+          const id = randomUUID();
+          const received = once(socket, "message");
+          socket.send(JSON.stringify({ id, path: pathToQueue, csrfToken, protocolVersion: 2 }));
+          const [bytes] = await received;
+          const result = JSON.parse(String(bytes));
+          expect(result.id).toBe(id);
+          return { status: result.status, body: result.body };
+        };
+        const readHttp = async () => {
+          const { status, body, headers } = await bootstrap(pathToQueue, cookie);
+          expect(headers["content-type"]).toMatch(/^application\/json/);
+          return { status, body: JSON.parse(body) };
+        };
+        const stable = { status: 200, body: { data: [{ id: "fixture", text: "Fixture queue" }] } };
+        const stale = { status: 409, body: { error: REMOTE_ERROR_CODES.sessionUnavailable } };
+        expect(await readHttp()).toMatchObject(stable);
+        expect(await readWebSocket(sockets[0])).toMatchObject(stable);
+        invalidate = true;
+        expect(await readHttp()).toEqual(stale);
+        expect(await readWebSocket(sockets[0])).toEqual(stale);
+        invalidate = false;
+        const fresh = await Promise.all(sockets.map(readWebSocket));
+        expect(fresh).toMatchObject([stable, stable]);
+      } finally {
+        for (const socket of sockets) socket.terminate();
+        agent.destroy();
+      }
+    },
+  );
+
   it("removes disappeared addresses and their active stream without closing the public route", async () => {
     isolatedPrivateListeners();
     const { path, key, cert } = await certificate();

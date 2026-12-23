@@ -1,3 +1,4 @@
+import type { SessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import type { ClaudeBridge } from "./claude/claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { MessageLeadReports } from "../message-lead-reports";
@@ -11,9 +12,29 @@ type Route =
   | { kind: "claude"; bridge: ClaudeBridge | undefined; managed: ClaudeManagedReadOwner }
   | { kind: "message"; reports: MessageLeadReports; antigravity?: boolean };
 
-export function leadReportTransferAdapter(
-  resolve: (sessionId: string) => Route | undefined,
-): LeadReportTransferAdapter {
+type RouteSources = {
+  provider(id: string): SessionProviderDeclaration | undefined;
+  bridge(): ClaudeBridge | undefined;
+  managed(): ClaudeManagedReadOwner | undefined;
+  usesDsh(id: string): boolean;
+  dshReports: MessageLeadReports;
+  managedReports: MessageLeadReports;
+};
+
+export function leadReportTransferAdapter(sources: RouteSources): LeadReportTransferAdapter {
+  const resolve = (sessionId: string): Route | undefined => {
+    const { provider, usesDsh, dshReports, managedReports } = sources;
+    const declaration = provider(sessionId);
+    const connection = declaration?.connection?.kind;
+    const bridge = sources.bridge();
+    const managed = sources.managed();
+    if (managed && (connection === "terminal-bridge" || bridge?.handles(sessionId)))
+      return { kind: "claude", bridge, managed };
+    if (usesDsh(sessionId) || connection === "plugin-bridge")
+      return { kind: "message", reports: dshReports };
+    if (declaration?.projectAgent?.lead)
+      return { kind: "message", reports: managedReports, antigravity: connection === "acp" };
+  };
   return {
     isAntigravity(sessionId) {
       const route = resolve(sessionId);

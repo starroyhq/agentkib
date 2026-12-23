@@ -7,11 +7,13 @@ import {
   oldestIncompleteHistoryTurn,
   retainHistoryForSource,
   type NativeCoverage,
+  type HistoryReadAttempt,
 } from "@agentkib/conversation-state";
 import type { ConversationEventPage } from "@agentkib/web-client";
 import {
   mergeRefreshedHistoryEvents,
-  type historyBeforeRefresh,
+  historyBeforeRefresh,
+  recordRefreshedHistory,
 } from "../../session-controller-history";
 
 type HistoryPagination = NonNullable<NativeCoverage["historyPagination"]>;
@@ -44,7 +46,37 @@ export function retainHistoryPageState(
     : next;
 }
 
-export function mergeRefreshedHistoryPage(
+export function projectRefreshedHistory(
+  previous: ConversationEventPage | undefined,
+  incoming: ConversationEventPage,
+  attempt: HistoryReadAttempt,
+  coverage: NativeCoverage,
+  currentCoverage: NativeCoverage,
+  preserveHistory: boolean,
+  sameDelivery: boolean,
+) {
+  // A newer latest read owns the projection. Earlier-page reads only own their cursor.
+  if ((coverage.historyPagination?.latestReadOrder ?? 0) > attempt.id) return previous;
+  const fresh = historyBeforeRefresh(coverage, previous, incoming, sameDelivery, attempt);
+  const result = mergeRefreshedHistoryPage(
+    previous,
+    fresh,
+    coverage,
+    preserveHistory,
+    sameDelivery,
+  );
+  const cursor = recordRefreshedHistory(
+    coverage,
+    previous,
+    result,
+    fresh.page,
+    attempt.id,
+    sameDelivery,
+  );
+  return withHistoryCoverage(result, cursor, currentCoverage);
+}
+
+function mergeRefreshedHistoryPage(
   previous: ConversationEventPage | undefined,
   {
     page: history,
@@ -79,7 +111,7 @@ export function mergeRefreshedHistoryPage(
   };
 }
 
-export function withHistoryCoverage(
+function withHistoryCoverage(
   page: ConversationEventPage,
   nextCursor: ConversationEventPage["next_cursor"],
   coverage: NativeCoverage,

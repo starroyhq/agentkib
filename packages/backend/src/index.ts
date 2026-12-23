@@ -62,6 +62,7 @@ import { planSessionMcpConnection } from "./mcp-continuation";
 import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp-connection";
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
+import { queryWithDeleteProtection as roleQuery } from "./sessions/capability-delete-protection";
 import type { WebReadRequests } from "./web-read";
 import { dshLeadReports } from "./agents/dsh/dsh-host-queue";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
@@ -335,6 +336,7 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
+  #roleSource = () => this.#orchestration;
   #catalogScope = () => this.#scope.stamp();
   #catalogIndex = () => this.#sessionIndex?.generation();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
@@ -2619,17 +2621,13 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
-      reportTransfer: leadReportTransferAdapter((id) => {
-        const provider = sessionProviderDeclaration(session(id)?.agent);
-        const terminal =
-          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
-        if (this.#claudeManaged && terminal)
-          return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
-        if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
-          return { kind: "message", reports: this.#dshLeadReports };
-        const antigravity = provider?.connection?.kind === "acp";
-        if (provider?.projectAgent?.lead)
-          return { kind: "message", reports: this.#codexLeadReports, antigravity };
+      reportTransfer: leadReportTransferAdapter({
+        provider: (id) => sessionProviderDeclaration(session(id)?.agent),
+        bridge: () => this.#claudeBridge,
+        managed: () => this.#claudeManaged,
+        usesDsh: (id) => !!dsh(id),
+        dshReports: this.#dshLeadReports,
+        managedReports: this.#codexLeadReports,
       }),
       leadTransferred: (source, target) => {
         this.#claudeBridge?.leadChanged(source);
@@ -3187,7 +3185,7 @@ export class TypeScriptBackend {
     if (params.operation === "settings-state")
       return this.#withWebRead((owner) => owner.managedSettingsState(params));
     if (["capabilities", "inspect"].includes(String(params.operation)))
-      return this.#withWebRead((owner) => owner.managedQuery(params));
+      return this.#withWebRead((owner) => roleQuery(owner, params, this.#roleSource));
     if (params.operation === "create")
       return this.#withWebRead((owner) => owner.sessionProviderCreate("codex", params));
     if (params.operation === "release")
@@ -3307,7 +3305,7 @@ export class TypeScriptBackend {
     if (params.operation === "queue-list")
       return this.#withWebRead((owner) => owner.managedQueueList(params));
     if (["capabilities", "inspect"].includes(String(params.operation)))
-      return this.#withWebRead((owner) => owner.managedQuery(params));
+      return this.#withWebRead((owner) => roleQuery(owner, params, this.#roleSource));
     if (params.operation === "resume")
       return this.#withWebRead((owner) => owner.managedResume(params, restrictPolicy));
     if (params.operation === "unarchive")

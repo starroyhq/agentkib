@@ -1,5 +1,6 @@
 import {
   REMOTE_ROUTE,
+  REMOTE_ERROR_CONTRACT,
   SEND_WHILE_RUNNING_CHANGED,
   withoutClaudeUpdateStreamSummary,
 } from "@agentkib/runtime-protocol";
@@ -9,7 +10,9 @@ import type { WebAccessService } from "../web/service";
 import type { ConversationHub } from "../conversation-hub";
 import type { SessionStreamEvent } from "../../generated/runtime-protocol";
 import { requireObject, requireString, optionalString } from "./validation";
-import { isHistoryReadConversationPath } from "../web/conversation-transport";
+import { isHistoryReadConversationPath, isReadDeliveryPath } from "../web/conversation-transport";
+import { HttpError } from "../web/http-error";
+import type { LocalReadDelivery } from "../web/local-desktop";
 import { desktopReadStateAcceptance } from "./read-state-acceptance";
 
 const MAX_UNACKNOWLEDGED_EVENTS = 256;
@@ -170,14 +173,48 @@ export function registerConversationIpc(options: {
   });
   ipcMain.handle(
     "agentkib:conversation:request",
-    async (event, path: unknown, body: unknown, requestId: unknown) => {
+    (event, path: unknown, body: unknown, requestId: unknown) => {
       options.assertTrustedRenderer(event);
       const route = requireString(path, "path");
       if (requestId === undefined) {
         if (`/${route.replace(/^\//, "")}` === REMOTE_ROUTE.sendWhileRunningPreference)
           watch(event.sender);
+        const sender = event.sender;
+        if (body === undefined && isReadDeliveryPath(route)) {
+          const state = watch(sender);
+          const generation = state.generation;
+          const frame = event.senderFrame;
+          const scope = ["ipc", String(sender.id), randomUUID(), route];
+          const authorize = () => {
+            if (
+              sender.isDestroyed() ||
+              !frame ||
+              event.senderFrame !== frame ||
+              watched.get(sender) !== state ||
+              state.generation !== generation
+            )
+              throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+            options.assertTrustedRenderer(event);
+          };
+          return new Promise<Parameters<LocalReadDelivery["handoff"]>[0]>((resolve, reject) => {
+            let handedOff = false;
+            const handoff: LocalReadDelivery["handoff"] = (response) => {
+              if (handedOff) return;
+              handedOff = true;
+              resolve(response);
+            };
+            void options.service
+              .localRequest(route, undefined, undefined, undefined, { scope, authorize, handoff })
+              .then((response) => {
+                if (handedOff) return;
+                authorize();
+                handoff(response);
+              })
+              .catch(reject);
+          });
+        }
         const dispatch = () => options.service.localRequest(route, body);
-        return captureReadState?.(event.sender, route, body, dispatch) ?? dispatch();
+        return captureReadState?.(sender, route, body, dispatch) ?? dispatch();
       }
       const nonce = requestNonce(requestId, "invalid_history_read_request");
       if (!isHistoryReadConversationPath(route)) throw new Error("history_read_route_required");
@@ -190,12 +227,10 @@ export function registerConversationIpc(options: {
       const controller = new AbortController();
       requests.set(nonce, controller);
       reads.set(sender, requests);
-      try {
-        return await options.service.localRequest(route, body, undefined, controller.signal);
-      } finally {
+      return options.service.localRequest(route, body, undefined, controller.signal).finally(() => {
         if (requests.get(nonce) === controller) requests.delete(nonce);
         if (reads.get(sender) === requests && !requests.size) reads.delete(sender);
-      }
+      });
     },
   );
   ipcMain.handle("agentkib:conversation:cancel-read", (event, requestId: unknown) => {

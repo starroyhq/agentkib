@@ -35,6 +35,7 @@ function checkout(job) {
 }
 
 const branches = ["checks", "desktop", "safety", "macos", "web"];
+const deliveryAudit = "node apps/desktop/scripts/audit-read-delivery-consumers.mjs";
 
 test("DSH runs the isolation check and official contracts on Intel macOS", async () => {
   const { jobs } = await readYaml("../workflows/dsh-bridge-compatibility.yml");
@@ -109,7 +110,11 @@ test("only a successful docs scope skips quality branches before dependency inst
       ["macos", "web"].includes(name) ? "false" : "true",
     );
     assert.ok(job.steps.indexOf(checkout(job)) < job.steps.indexOf(setup[0]));
-    assert.ok(job.steps.every((step) => step.if === undefined));
+    const conditionalSteps = job.steps.filter((step) => step.if !== undefined);
+    assert.deepEqual(
+      conditionalSteps.map((step) => [step.run?.trim(), expression(step.if)]),
+      name === "desktop" ? [[deliveryAudit, "matrix.shard == 1"]] : [],
+    );
   }
 });
 
@@ -126,6 +131,8 @@ test("ordinary desktop shards and serial safety projects retain all original qua
   );
   assert.ok(desktopCommands.indexOf(backendBuild) >= 0);
   assert.ok(desktopCommands.indexOf(backendBuild) < desktopCommands.indexOf(desktopTest));
+  assert.equal(desktopCommands.filter((command) => command === deliveryAudit).length, 1);
+  assert.ok(desktopCommands.indexOf(desktopTest) < desktopCommands.indexOf(deliveryAudit));
 
   assert.equal(jobs.safety.strategy, undefined);
   const safetyCommands = commands(jobs.safety);

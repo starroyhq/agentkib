@@ -6,6 +6,7 @@ import {
   acceptScheduledFixture,
   persistScheduledClaimFixture,
 } from "./fixtures/persist-scheduled-claim";
+import { requireReadDeliveryDirectory } from "@agentkib/backend/read-delivery-ipc";
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { observeCodexStart } from "../../../packages/backend/src/agents/codex/codex-worker-command";
 import {
@@ -344,7 +345,11 @@ function codexReports(
     list: (quotaHeld: boolean) =>
       queue
         .readPlan(f.sessionId, 100, undefined, () => quotaHeld)!
-        .list(async () => ({ data: [], complete: true, nextCursor: null })),
+        .list(async () => ({
+          kind: "page",
+          page: { data: [], complete: true, nextCursor: null },
+          directory: requireReadDeliveryDirectory("native-directory", f.directory),
+        })),
     queue: (text: string, report?: { beforeDispatch(): void }) =>
       queue.control(
         {

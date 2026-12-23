@@ -694,7 +694,7 @@ const groups = [
     ],
   ],
   [
-    "orchestration-registry.ts",
+    "report-delivery.ts",
     "migrateReportDelivery",
     "pure",
     "Normalize a detached decoded lead for projection. This helper performs no storage, queue or native write.",

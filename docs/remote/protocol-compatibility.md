@@ -51,6 +51,8 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 
 失败响应可以附带登记过的 `reason`。契约里的 `http.reasonFor` 指明这个原因所配对的旧 `error`；桌面桥和 Web API 通过 `ApiError.reason` 读取。主机运行时读取到达时限时，响应为 504、`error=outcome_unknown`、`reason=runtime_read_timeout`。历史索引到达时限时，响应为 408、`error=history_request_cancelled`、`reason=history_read_timeout`。切换界面中止历史读取时，响应只有 `history_request_cancelled`。新的客户端先判断 `controlOutcome`，再按 `reason` 或 `error` 选择恢复条件。
 
+受保护的队列与能力读取有一条扩展规则。宿主可为明确拒绝附带结构化读取凭证，公开响应的 `error` 和状态仍按已有语义分类。拒因与公开码不同时，`reason` 保留宿主验证过的不透明原码。客户端以公开状态和 `error` 判断失效，对未登记的 `reason` 使用通用提示。异常文本、路径及来源标识不属于此扩展。能力仍可用正常响应表达当前功能不可用，相关 `available` 为 `false`，原因沿用同一来源拒因。
+
 审批或回答已失效时，宿主继续返回 HTTP 409 和 `interaction_expired`。只有 Provider 明确报告这项已在别处处理，或宿主已接受同会话、同轮次、同等待项的另一份决定，才附带 `interaction-handled-elsewhere`。通用失效仍沿用现有原因。客户端可刷新等待项状态，原决定不自动重发。旧客户端沿用 `interaction_expired` 的处理，旧宿主省略新原因。共享样例见 [interaction-refusals.json](../../packages/runtime-protocol/test/fixtures/interaction-refusals.json)。
 
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。原生会话正忙时可附 `session-busy`，让客户端保留当前历史并提示稍后重读。短暂读取争用使用已有的 409 `operation_busy`，分页游标陈旧仍使用 409 `stale_cursor`。TLS v1 仍使用 `request-failed`，可附相同的读取原因。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。

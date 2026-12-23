@@ -85,47 +85,73 @@ export function inspectReadDeliveryInstance(dataDir: string): string {
   return storage.locked(() => readyTable(storage).instance);
 }
 
-function takeReadDelivery<T>(
+export type BoundReadDeliveryTicket = {
+  ticket: ReadDeliveryTicket;
+  binding: string;
+};
+
+function takeReadDeliveries<T>(
   dataDir: string,
   expectedInstance: string,
-  ticket: ReadDeliveryTicket,
-  binding: string,
+  entries: readonly BoundReadDeliveryTicket[],
   handoff: (() => T) | undefined,
 ): T | undefined {
   if (
-    !ticket ||
     !readDeliveryInstancePattern.test(expectedInstance) ||
-    ticket.instance !== expectedInstance ||
-    !Number.isSafeInteger(ticket.slot) ||
-    ticket.slot < 0 ||
-    ticket.slot >= readDeliverySlotCount ||
-    !Number.isSafeInteger(ticket.serial) ||
-    ticket.serial < 1 ||
-    !readDeliveryBindingPattern.test(ticket.salt)
+    !entries.length ||
+    entries.length > readDeliverySlotCount ||
+    new Set(entries.map(({ ticket }) => ticket?.slot)).size !== entries.length
   )
     throw new ReadDeliveryError("stale");
+  for (const { ticket } of entries) {
+    if (
+      !ticket ||
+      ticket.instance !== expectedInstance ||
+      !Number.isSafeInteger(ticket.slot) ||
+      ticket.slot < 0 ||
+      ticket.slot >= readDeliverySlotCount ||
+      !Number.isSafeInteger(ticket.serial) ||
+      ticket.serial < 1 ||
+      !readDeliveryBindingPattern.test(ticket.salt)
+    )
+      throw new ReadDeliveryError("stale");
+  }
   const storage = storageFor(dataDir);
   return storage.locked(() => {
     const table = readyTable(storage);
-    const slot = table.slots[ticket.slot];
-    if (
-      table.instance !== expectedInstance ||
-      !slot ||
-      slot.state !== "valid" ||
-      slot.serial !== ticket.serial ||
-      slot.binding !== digest(ticket.salt, storage.bindingIdentity(expectedInstance), binding) ||
-      !isLive(slot, clock())
-    )
-      throw new ReadDeliveryError("stale");
-    table.slots[ticket.slot] = null;
+    if (table.instance !== expectedInstance) throw new ReadDeliveryError("stale");
+    const identity = storage.bindingIdentity(expectedInstance);
+    const now = clock();
+    for (const { ticket, binding } of entries) {
+      const slot = table.slots[ticket.slot];
+      if (
+        !slot ||
+        slot.state !== "valid" ||
+        slot.serial !== ticket.serial ||
+        slot.binding !== digest(ticket.salt, identity, binding) ||
+        !isLive(slot, now)
+      )
+        throw new ReadDeliveryError("stale");
+    }
+    // The projection is only as current as its oldest observation. Validate every slot before
+    // changing any, then consume them together in one write under the same lock.
+    for (const { ticket } of entries) table.slots[ticket.slot] = null;
     try {
       storage.writeTable(table);
     } catch {
       throw new ReadDeliveryError("unavailable");
     }
-    // A handoff can throw after attempting delivery. The exact slot has already been spent.
     return handoff?.();
   });
+}
+
+export function consumeReadDeliveries<T>(
+  dataDir: string,
+  expectedInstance: string,
+  entries: readonly BoundReadDeliveryTicket[],
+  handoff: () => T,
+): T {
+  return takeReadDeliveries(dataDir, expectedInstance, entries, handoff) as T;
 }
 
 /** Spend one ticket and synchronously hand off its immutable result under the short lock. */
@@ -136,7 +162,7 @@ export function consumeReadDelivery<T>(
   binding: string,
   handoff: () => T,
 ): T {
-  return takeReadDelivery(dataDir, expectedInstance, ticket, binding, handoff) as T;
+  return consumeReadDeliveries(dataDir, expectedInstance, [{ ticket, binding }], handoff);
 }
 
 export function cancelReadDelivery(
@@ -145,7 +171,7 @@ export function cancelReadDelivery(
   ticket: ReadDeliveryTicket,
   binding: string,
 ): void {
-  takeReadDelivery(dataDir, expectedInstance, ticket, binding, undefined);
+  takeReadDeliveries(dataDir, expectedInstance, [{ ticket, binding }], undefined);
 }
 
 class Authority implements ReadDeliveryAuthority {

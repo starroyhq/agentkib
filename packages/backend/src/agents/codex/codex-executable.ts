@@ -7,7 +7,7 @@ import {
   resolveCommand,
   resolveCommands,
 } from "../../command-resolution";
-import { pathIdentity } from "../../paths";
+import { canonicalize, pathIdentity } from "../../paths";
 
 /**
  * Where the Codex desktop app keeps the CLI it runs, inside its bundle. ChatGPT.app 26.1106
@@ -64,6 +64,41 @@ export function codexExecutables(environment: NodeJS.ProcessEnv): string[] {
       return true;
     },
   );
+}
+
+/** A version search also depends on possible winners that did not exist at observation time. */
+export function codexExecutableLookup(environment: NodeJS.ProcessEnv) {
+  const names = commandFileNames("codex", environment);
+  const entries = commandSearchDirectories(environment).flatMap((root) =>
+    names.map((name) => path.resolve(root, name)),
+  );
+  if (process.platform === "darwin")
+    for (const directory of applicationDirectories(environment))
+      entries.push(...DESKTOP_CLIS.map((file) => path.resolve(directory, file)));
+  return entries;
+}
+
+/** On Linux a new Node installation can add a lookup location absent from the initial PATH. */
+export function codexDynamicLookupRoot(environment: NodeJS.ProcessEnv) {
+  const home = commandEnvironment(environment, "HOME");
+  return process.platform === "linux" && home !== undefined
+    ? [path.resolve(home, ".nvm/versions/node")]
+    : [];
+}
+
+/** The installed desktop launcher can stay unchanged while its bundled binary is replaced. */
+export function codexBundledExecutableEntries(candidates: readonly string[]): string[] {
+  if (process.platform !== "darwin") return [];
+  return candidates.flatMap((entry) => {
+    try {
+      const executable = canonicalize(entry);
+      return executable.endsWith("/codex-cli/bin/codex")
+        ? [path.resolve(path.dirname(executable), "../CodexCLI.app/Contents/MacOS/codex")]
+        : [];
+    } catch {
+      return [];
+    }
+  });
 }
 
 /**

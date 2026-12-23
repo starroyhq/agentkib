@@ -361,6 +361,27 @@ function fixture(
 }
 
 describe("managed directory ownership", () => {
+  it("withdraws an alias when the previously verified rollout changes under the same path", async () => {
+    const f = fixture();
+    const ref = f.owner.native_id!;
+    f.saveOwners([f.owner]);
+    const rollout = f.addNative(ref, "vscode");
+    f.sync();
+    const read = () => f.web.request({ operation: "catalog" });
+    await expect(read()).resolves.toMatchObject({
+      sessions: [
+        expect.objectContaining({
+          id: f.owner.id,
+          indexedSessionIds: [f.store.sessions.id("codex", ref)],
+        }),
+      ],
+    });
+    const prior = readFileSync(rollout, "utf8");
+    writeFileSync(rollout, prior.replace(ref, "11111111-2222-4333-8444-555555555555"));
+    const updated = (await read()) as Catalog;
+    expect(updated.sessions.find(({ id }) => id === f.owner.id)?.indexedSessionIds).toEqual([]);
+  });
+
   it("suppresses a hidden managed alias without requesting its rollout or workspace facts", async () => {
     const f = fixture();
     const nested = path.join(f.workspace, "nested");

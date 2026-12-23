@@ -1,3 +1,4 @@
+import type { ControlEvidenceCheck } from "./conversation/sessions/session-send-admission";
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,
@@ -33,6 +34,7 @@ import {
   type WorkspaceResumeIntent,
   type WorkspaceResumeTickets,
 } from "./agents/codex/workspace-resume";
+import { sameAccessScope } from "./conversation/sessions/session-online-degradation";
 import { canSubmitGoalDraft } from "./session-composer-capabilities";
 import { capabilityAccessBinding } from "./use-session-capabilities";
 import { answerRequestBody } from "./interaction-model";
@@ -42,6 +44,7 @@ import type {
   InteractionOutcome,
 } from "./interaction-outcomes";
 import {
+  matchesControlWorkspace,
   readBeforeSend,
   refreshRefusedSend,
   retryBusyRead,
@@ -432,6 +435,8 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   accessRef: RefObject<Access | undefined>;
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
+  isPresentationRefresh: () => boolean;
+  captureControlEvidence: () => ControlEvidenceCheck;
   controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
@@ -567,6 +572,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
   accessRef,
   liveValue,
   controlReadyRef,
+  isPresentationRefresh,
+  captureControlEvidence,
   controlReconciliationPending,
   historyReferencesValue,
   generation,
@@ -616,6 +623,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
       nativeDecision?: unknown;
+      admissionAtClick?: ControlEvidenceCheck;
       confirmWorkspaceResume?: (
         intent: WorkspaceResumeIntent,
         stillCurrent: () => boolean,
@@ -643,25 +651,24 @@ export function createSessionControl<Pending extends SessionControlPending>({
   ) {
     const settingsRefused = kind === "send" && extra?.draft?.settingsRefused === true;
     const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
+    const foregroundSend = kind === "send" && !hostAdmission && isPresentationRefresh();
     const currentAccess = accessRef.current;
+    const currentEvidence = extra?.admissionAtClick ?? captureControlEvidence();
     const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
       (!settingsRefused && mutating.current && !stopWhileSending) ||
       !access ||
       !live ||
       !online ||
-      (!hostAdmission && !controlReady) ||
-      (hostAdmission &&
-        (live.sessionId !== selected ||
-          currentAccess?.status !== "approved" ||
+      (!hostAdmission && (!controlReady || !controlReadyRef.current)) ||
+      (kind === "send" &&
+        (!currentEvidence({ send: !extra?.confirmWorkspaceResume && !settingsRefused }) ||
+          !matchesControlWorkspace(catalogSessions.current, live) ||
+          live.sessionId !== selected ||
+          !currentAccess?.device?.send ||
           currentAccess.protocolVersion !== 2 ||
           !currentAccess.experimentalEnabled ||
-          !currentAccess.device?.send ||
-          currentAccess.bootId !== access.bootId ||
-          currentAccess.device.id !== access.device?.id ||
-          currentAccess.historySearchScope !== access.historySearchScope ||
-          currentAccess.accountLogin?.accountId !== access.accountLogin?.accountId ||
-          currentAccess.accountLogin?.bound !== access.accountLogin?.bound)) ||
+          !sameAccessScope(access, currentAccess))) ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
       blocksOutcome(selected, kind) ||
@@ -765,6 +772,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const id = selected;
     const sentSession = sessions.find((session) => session.id === id);
     const sentWorkspaceId = sentSession?.workspace_id ?? undefined;
+    const currentDirectoryBinding = () =>
+      catalogSessions.current.some(
+        (row) =>
+          row.id === id &&
+          row.agent === sentSession?.agent &&
+          row.workspace_id === sentWorkspaceId &&
+          row.availability === "readable",
+      );
     const composerAtSend = sendDraftVersion.current;
     const presentationId = crypto.randomUUID();
     let requestId = presentationId;
@@ -785,6 +800,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           g === generation.current &&
           selection.current === id &&
           !mutating.current &&
+          currentEvidence() &&
           !excludedIds.current.has(id) &&
           controlReadyRef.current &&
           streamReady.current &&
@@ -832,7 +848,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
     )
       return;
     if (!settingsRefused) {
-      mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
+      mutating.current =
+        kind === "send" ? "send" : mutating.current === "send" ? "send-and-stop" : true;
       setBusy(mutating.current);
       setNotice(undefined);
       readinessEpoch.current++;
@@ -995,13 +1012,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       let expectedRevision = live.revision;
-      let sentState = live;
+      let sentState = live,
+        departed = false;
       // Compatibility: Preserve the client preflight when the host does not admit the send.
       if (
         !hostAdmission &&
         kind === "send" &&
         !workspaceResumeTickets &&
-        (live.executionMode === "claude-managed" || extra?.draft)
+        (live.executionMode === "claude-managed" || extra?.draft || foregroundSend)
       ) {
         const admissionRefused = () =>
           new ApiError(409, "session-state-unavailable", "not-dispatched");
@@ -1071,20 +1089,27 @@ export function createSessionControl<Pending extends SessionControlPending>({
         )
           throw admissionRefused();
         if (latest) {
+          departed = requiresRead && !sameVisit && currentEvidence({ send: true, departed: true });
           sentState = latest;
           expectedRevision =
             settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
         }
       }
       const attempt = async () => {
-        const operation = kind;
+        if (
+          kind === "send" &&
+          (!currentEvidence({ send: !workspaceResumeTickets, departed }) ||
+            !matchesControlWorkspace(catalogSessions.current, sentState) ||
+            (sentSession && !currentDirectoryBinding()))
+        )
+          throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (hasWriteRefusal(kind))
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (durableReceipt) {
           try {
             if (!scope) throw new Error("missing_device_scope");
             activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-            rememberPending(scope, { ...pending, kind: operation, requestId });
+            rememberPending(scope, { ...pending, kind, requestId });
             if (kind === "send")
               keepOutcomeDraft(
                 id,
@@ -1097,7 +1122,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                   historyReferences,
                   onRefused: handleRefusal,
                 },
-                operation === "send" ? previewForRequest(true) : undefined,
+                kind === "send" ? previewForRequest(true) : undefined,
               );
             durablePending.current = readPending(scope);
           } catch {
@@ -1135,7 +1160,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 ? {
                     ...sendFields,
                     // Compatibility: Omit queue opt-in unless the host advertises it.
-                    ...(access.sendQueueVersion === 1 && { allowQueue: true }),
+                    ...(!foregroundSend && access.sendQueueVersion === 1 && { allowQueue: true }),
                     ...(workspaceResumeTickets && { workspaceResumeTickets }),
                   }
                 : kind === "stop"
@@ -1161,11 +1186,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       };
       const sameSendWorkspace = (state: Live | undefined) =>
         state?.workspaceId === undefined || state.workspaceId === sentWorkspaceId;
-      const sameAccess = (value: Access | undefined) =>
-        capabilityAccessBinding(value) === accessBinding &&
-        value?.historySearchScope === access.historySearchScope &&
-        value?.accountLogin?.accountId === access.accountLogin?.accountId &&
-        value?.accountLogin?.bound === access.accountLogin?.bound;
+      const sameAccess = (value: Access | undefined) => sameAccessScope(access, value);
       const stillCurrent = () =>
         g === generation.current &&
         selection.current === id &&
@@ -1174,14 +1195,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !excludedIds.current.has(id) &&
         sameAccess(accessRef.current) &&
         (kind !== "send" ||
-          (sameSendWorkspace(sentState) && sameSendWorkspace(liveValue.current))) &&
-        catalogSessions.current.some(
-          (row) =>
-            row.id === id &&
-            row.agent === sentSession.agent &&
-            row.workspace_id === sentWorkspaceId &&
-            row.availability === "readable",
-        );
+          (currentEvidence() &&
+            sameSendWorkspace(sentState) &&
+            sameSendWorkspace(liveValue.current))) &&
+        currentDirectoryBinding();
       const sameState = (next: Live) =>
         sameModelSendState(sentState, next) &&
         sentState.transcriptTurnId === next.transcriptTurnId &&

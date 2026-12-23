@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CONTRACT, type RuntimeRpcError } from "@agentkib/runtime-protocol";
+import {
+  HostReadRefusal,
+  REMOTE_ERROR_CONTRACT,
+  type RuntimeRpcError,
+} from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { TaskAdmissionError } from "./task-executor";
 
@@ -18,6 +22,14 @@ export class RpcFault extends Error {
     super(message);
   }
 }
+
+const declaredRpcFailures = new WeakSet<object>();
+
+/** In-process provenance for explicit protocol faults before serialization. */
+export function isDeclaredRpcFailure(error: unknown): boolean {
+  return !!error && typeof error === "object" && declaredRpcFailures.has(error);
+}
+
 export function rpcFailure(id: unknown, error: unknown) {
   const fault =
     error instanceof RpcFault
@@ -25,20 +37,20 @@ export function rpcFailure(id: unknown, error: unknown) {
       : new RpcFault(
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "AgentKib command failed",
-          {
-            detail: error instanceof Error ? error.message : "Backend operation failed",
-            ...(error instanceof TaskAdmissionError && { stage: "not-dispatched" }),
-          },
+          error instanceof HostReadRefusal
+            ? error.rpcData()
+            : {
+                detail: error instanceof Error ? error.message : "Backend operation failed",
+                ...(error instanceof TaskAdmissionError && { stage: "not-dispatched" }),
+              },
         );
-  return {
-    jsonrpc: "2.0" as const,
-    id,
-    error: {
-      code: fault.code,
-      message: fault.message,
-      ...(fault.data === undefined ? {} : { data: fault.data }),
-    },
+  const reply = {
+    code: fault.code,
+    message: fault.message,
+    ...(fault.data === undefined ? {} : { data: fault.data }),
   };
+  if (error instanceof RpcFault) declaredRpcFailures.add(reply);
+  return { jsonrpc: "2.0" as const, id, error: reply };
 }
 
 export function invalidParams(detail: string): never {

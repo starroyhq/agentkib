@@ -1,13 +1,20 @@
 import type { z } from "zod";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { messageText } from "../../session-events";
 import { within } from "../../files";
 import { acquireManagedSessionLease } from "../../managed-session-lock";
-import { canonicalize } from "../../paths";
 import type { managedControlSchema } from "../../sessions/control-admission";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
-import { assertReadDeliverySource } from "../../sessions/read-delivery-ipc";
-import { captureReadDeliverySource } from "../../sessions/read-delivery-observation";
+import {
+  captureReadDeliveryDirectories,
+  captureReadDeliveryScope,
+  setReadDeliverySourceKind,
+} from "../../sessions/read-delivery-observation";
+import {
+  assertReadDeliveryDirectory,
+  requireReadDeliveryDirectory,
+  type ReadDeliveryDirectoryIdentity,
+} from "../../sessions/read-delivery-source";
 import type { BackendStore } from "../../store";
 import { CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
@@ -22,14 +29,17 @@ import {
 import {
   OWNER_WAIT_PAUSED,
   OWNER_WAIT_REASON,
-  ownerWaitBindingReason,
+  assertOwnerWaitBinding,
   type CodexOwnerWait,
 } from "./owner-wait";
 
 type NativeQueueRunner = {
   homeIdentity: string;
+  nativeDirectory?: ReadDeliveryDirectoryIdentity;
   session: CodexAppServerSession;
   queueVerified: boolean | null;
+  retiring?: boolean;
+  retirementFailed?: boolean;
   state: { nativeId: string | null };
 };
 
@@ -54,16 +64,32 @@ type NativeQueueOptions<Runner extends NativeQueueRunner> = QueueDirectoryChecks
 
 type NativeQueuePage = Awaited<ReturnType<typeof readManagedQueue>>;
 type QueueReadResult = Omit<NativeQueuePage, "reason"> & { reason?: string | null };
+const nativePageReadProof = Symbol("verified native queue page unavailable");
+type NativeQueueObservation =
+  | { kind: "page"; page: NativeQueuePage; directory: ReadDeliveryDirectoryIdentity }
+  | { kind: "owner-wait"; page: NativeQueuePage; directory?: never }
+  | {
+      kind: "page-unavailable";
+      error: unknown;
+      directory: ReadDeliveryDirectoryIdentity;
+      confirmation: ReadDeliveryDirectoryIdentity;
+      [nativePageReadProof]: true;
+    };
+type NativeQueueConnection = {
+  session: CodexAppServerSession;
+  directory: ReadDeliveryDirectoryIdentity;
+};
 
 export type HostedCodexQueueRead = {
   scope: { nativeId: string; workspaceId: string };
-  list(readNative: () => Promise<NativeQueuePage>): Promise<QueueReadResult>;
+  withoutNative?: CodexAppServerSession;
+  list(readNative: () => Promise<NativeQueueObservation>): Promise<QueueReadResult>;
 };
 type CloseColdReader = () => Promise<void>;
 
 type ColdQueueReader = {
   key: string;
-  ready: Promise<CodexAppServerSession>;
+  ready: Promise<NativeQueueConnection | undefined>;
   readers: number;
   close?: CloseColdReader;
   closing?: Promise<void>;
@@ -124,11 +150,10 @@ export class CodexColdQueueReads {
   async read(
     sessionId: string,
     key: string,
-    open: (setClose: (close: CloseColdReader) => void) => Promise<CodexAppServerSession>,
-    nativeId: string,
-    limit: number,
-    refresh: () => Promise<NativeQueuePage>,
-  ): Promise<NativeQueuePage> {
+    open: (setClose: (close: CloseColdReader) => void) => Promise<NativeQueueConnection>,
+    readPage: (connection: NativeQueueConnection) => Promise<NativeQueueObservation>,
+    refresh: () => Promise<NativeQueueObservation>,
+  ): Promise<NativeQueueObservation> {
     let reader = this.#readers.get(sessionId);
     while (reader?.closing && !this.#writers.has(sessionId)) {
       await reader.closing;
@@ -139,28 +164,38 @@ export class CodexColdQueueReads {
       await writer;
       return refresh();
     }
-    if (reader && reader.key !== key) throw new Error("session-managed-by-another-runtime");
+    if (reader && reader.key !== key)
+      throw new HostReadRefusal("session-managed-by-another-runtime", "temporary");
     const current: ColdQueueReader = reader ?? {
       key,
       readers: 0,
-      ready: Promise.resolve().then(() => {
-        if (current.writer) throw new Error("session-runner-unavailable");
-        return open((close) => {
-          current.close = close;
-        });
-      }),
+      ready: Promise.resolve().then(() =>
+        current.writer
+          ? undefined
+          : open((close) => {
+              current.close = close;
+            }),
+      ),
     };
     if (!reader) this.#readers.set(sessionId, current);
     current.readers++;
+    let preservingRefusal = false;
     try {
       const session = await current.ready;
       // Reuse the connection, but take an independent snapshot for each caller.
-      const page = await readManagedQueue(session, nativeId, limit);
-      if (!current.writer) return page;
+      if (session) {
+        const page = await readPage(session);
+        if (!current.writer) return page;
+      }
     } catch (error) {
-      if (!current.writer) throw error;
+      preservingRefusal = error instanceof HostReadRefusal;
+      if (preservingRefusal || !current.writer) throw error;
     } finally {
-      if (--current.readers === 0) await this.#close(sessionId, current);
+      if (--current.readers === 0) {
+        const closing = this.#close(sessionId, current);
+        if (preservingRefusal) await closing.catch(() => {});
+        else await closing;
+      }
     }
     await current.writer;
     return refresh();
@@ -177,44 +212,99 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
 ): Promise<QueueReadResult> {
   const waiting = options.ownerWait.observe(request.sessionId);
   const personalWait = waiting && !waiting.worker ? waiting : undefined;
-  if (request.ownerWaitOnly && !personalWait) return { data: [], complete: true, nextCursor: null };
-
   const stored = managedRecordInWorkspace(host.dataDir, host.store, request.sessionId);
+  if (request.ownerWaitOnly && !personalWait) {
+    if (stored?.archived) throw new HostReadRefusal("session-archived", "ineligible");
+    if (!stored && !indexedCodexQueueSource(host.store, request.sessionId))
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+    const workspaceId =
+      stored?.workspace_id ?? host.store.sessions.get(request.sessionId)?.workspace_id;
+    if (!workspaceId)
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+    captureReadDeliveryScope(request.sessionId, workspaceId);
+    setReadDeliverySourceKind("owner-wait-empty");
+    return { data: [], complete: true, nextCursor: null };
+  }
+
   const indexedGeneration = stored ? undefined : host.indexGeneration();
   const originalHome = personalWait ? codexQueueHome(personalWait, options) : undefined;
-  if (originalHome) captureReadDeliverySource(originalHome);
+  if (originalHome) captureReadDeliveryDirectories(originalHome.directory);
   const record =
     stored ?? (personalWait && (await options.inactiveRecord(request.sessionId, null)));
   if (!record || (!stored && !indexedCodexQueueSource(host.store, request.sessionId)))
-    throw new Error("session-unavailable");
-  if (record.archived) throw new Error("session-archived");
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  if (record.archived) throw new HostReadRefusal("session-archived", "ineligible");
   const binding = captureCodexQueueRead(host, record, options, indexedGeneration);
-  captureReadDeliverySource(binding);
   if (originalHome && binding.homeIdentity !== originalHome.homeIdentity)
-    throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
   if (
     hosted &&
     (hosted.scope.nativeId !== binding.nativeId || hosted.scope.workspaceId !== record.workspace_id)
   )
-    throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
 
   // The hosted plan applies the display limit after merging both queues.
   const resident = options.runner(request.sessionId);
-  if (resident?.session.connected && resident.homeIdentity !== binding.homeIdentity)
-    throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
+  const residentDirectory =
+    !request.ownerWaitOnly && resident?.session.connected
+      ? assertResidentQueueBinding(resident, binding, binding.nativeId)
+      : undefined;
+  if (hosted?.withoutNative && (!residentDirectory || resident?.session !== hosted.withoutNative))
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  if (residentDirectory && resident) {
+    observeResidentRead(witness, resident, () => options.runner(request.sessionId));
+    captureReadDeliveryDirectories(residentDirectory);
+  }
+  setReadDeliverySourceKind(residentDirectory ? "native" : "registered");
   const nativeRequest = hosted ? { ...request, limit: undefined } : request;
-  const read = () =>
-    personalWait
-      ? readCodexOwnerWaitQueue(nativeRequest, host, options, record, binding, personalWait)
-      : readBoundCodexNativeQueue(nativeRequest, host, options, record, binding);
+  const read = async (): Promise<NativeQueueObservation> => {
+    if (personalWait)
+      return {
+        kind: "owner-wait",
+        page: await readCodexOwnerWaitQueue(
+          nativeRequest,
+          host,
+          options,
+          record,
+          binding,
+          personalWait,
+        ),
+      };
+    const outcome = await readBoundCodexNativeQueue(
+      nativeRequest,
+      host,
+      options,
+      record,
+      binding,
+      !!hosted,
+      witness,
+    );
+    if (outcome.directory) {
+      captureReadDeliveryDirectories(outcome.directory);
+      if (outcome.kind === "page-unavailable") captureReadDeliveryDirectories(outcome.confirmation);
+      setReadDeliverySourceKind(outcome.kind === "page-unavailable" ? "partial" : "native");
+    }
+    return outcome;
+  };
+  const assertCurrent = () => {
+    if (originalHome) assertReadDeliveryDirectory(originalHome.directory);
+    if (residentDirectory && resident) {
+      if (resident !== options.runner(request.sessionId) || !resident.session.connected)
+        throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+      assertResidentQueueBinding(resident, binding, binding.nativeId);
+    }
+    binding.assertCurrent();
+  };
   let page: QueueReadResult;
   try {
-    page = await (hosted ? hosted.list(read) : read());
-  } finally {
-    assertReadDeliverySource(originalHome);
-    binding.assertCurrent();
+    page = await (hosted ? hosted.list(read) : read().then(requireQueuePage));
+  } catch (error) {
+    if (!(error instanceof HostReadRefusal)) assertCurrent();
+    throw error;
   }
-  if (!witness.current()) throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+  assertCurrent();
+  if (!witness.current())
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
   return page;
 }
 
@@ -226,8 +316,7 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
   binding: CodexQueueReadBinding,
   waiting: NonNullable<ReturnType<CodexOwnerWait["observe"]>>,
 ): Promise<NativeQueuePage> {
-  const reason = ownerWaitBindingReason(waiting, source, options.assertHome);
-  if (reason) throw new Error(reason);
+  assertOwnerWaitBinding(waiting, source, options.assertHome);
   const paused = options.ownerWait.paused(waiting);
   const runner = options.runner(request.sessionId);
   const native =
@@ -237,11 +326,12 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
     runner.state.nativeId === binding.nativeId
       ? await readResidentQueue(
           request.sessionId,
-          binding.nativeId,
+          binding,
           Math.max(1, (request.limit ?? 100) - 1),
           runner,
           options,
-        )
+          false,
+        ).then(requireQueuePage)
       : undefined;
   const current = options.ownerWait.observe(request.sessionId);
   if (
@@ -252,10 +342,11 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
     current.delivering !== waiting.delivering ||
     current.bootId !== waiting.bootId ||
     current.worker ||
-    options.ownerWait.paused(current) !== paused ||
-    ownerWaitBindingReason(current, source, options.assertHome)
+    options.ownerWait.paused(current) !== paused
   )
-    throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  assertOwnerWaitBinding(current, source, options.assertHome);
+  if (native?.reason === "queue-too-large") return native;
   return {
     complete: native?.complete ?? true,
     nextCursor: null,
@@ -286,15 +377,123 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
 
 async function readResidentQueue<Runner extends NativeQueueRunner>(
   sessionId: string,
-  nativeId: string,
+  binding: CodexQueueReadBinding,
   limit: number,
   runner: Runner,
   options: NativeQueueOptions<Runner>,
+  allowPartial: boolean,
 ) {
-  const page = await readManagedQueue(runner.session, nativeId, limit);
+  const directory = assertResidentQueueBinding(runner, binding, binding.nativeId);
+  const page = await readNativeQueuePage(
+    { session: runner.session, directory },
+    binding,
+    limit,
+    allowPartial,
+  );
   if (options.runner(sessionId) !== runner || !runner.session.connected)
-    throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
   return page;
+}
+
+function requireQueuePage(observation: NativeQueueObservation): NativeQueuePage {
+  if (observation.kind === "page-unavailable") throw observation.error;
+  return observation.page;
+}
+
+export function assertResidentQueueBinding(
+  runner: Pick<
+    NativeQueueRunner,
+    "homeIdentity" | "state" | "nativeDirectory" | "retiring" | "retirementFailed"
+  >,
+  binding: Pick<CodexQueueReadBinding, "homeIdentity" | "workspace">,
+  nativeId: string | null | undefined,
+): ReadDeliveryDirectoryIdentity {
+  if (runner.homeIdentity !== binding.homeIdentity)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
+  if (!nativeId || runner.state.nativeId !== nativeId)
+    throw new HostReadRefusal("native-session-unconfirmed", "ineligible");
+  if (runner.retiring)
+    throw new HostReadRefusal(
+      runner.retirementFailed
+        ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+        : REMOTE_ERROR_CODES.sessionRetiring,
+    );
+
+  const directory = runner.nativeDirectory;
+  if (!directory)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexSessionDirectoryUnverified, "ineligible");
+  assertReadDeliveryDirectory(directory);
+  if (!within(directory.canonical, binding.workspace))
+    throw new HostReadRefusal("codex-context-outside-workspace", "ineligible");
+  return directory;
+}
+
+async function readNativeQueueThread(
+  session: CodexAppServerSession,
+  { nativeId, workspace }: CodexQueueReadBinding,
+  role: "native-directory" | "native-confirmation" = "native-directory",
+) {
+  const response = await session.request("thread/read", {
+    threadId: nativeId,
+    includeTurns: false,
+  });
+  const thread = isObject(response) ? response.thread : null;
+  if (!isObject(thread) || thread.id !== nativeId)
+    throw new HostReadRefusal("thread-identity-mismatch", "ineligible");
+  if (typeof thread.cwd !== "string")
+    throw new HostReadRefusal("codex-context-outside-workspace", "ineligible");
+  const directory = requireReadDeliveryDirectory(role, thread.cwd);
+  if (!within(directory.canonical, workspace))
+    throw new HostReadRefusal("codex-context-outside-workspace", "ineligible");
+  return directory;
+}
+
+async function readNativeQueuePage(
+  { session, directory }: NativeQueueConnection,
+  binding: CodexQueueReadBinding,
+  limit: number,
+  allowPartial: boolean,
+): Promise<NativeQueueObservation> {
+  assertReadDeliveryDirectory(directory);
+  let page;
+  try {
+    page = await readManagedQueue(session, binding.nativeId, limit);
+  } catch (error) {
+    if (!allowPartial || error instanceof HostReadRefusal) throw error;
+    const current = await readNativeQueueThread(session, binding, "native-confirmation");
+    if (current.identity !== directory.identity)
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.codexSessionDirectoryUnverified, "ineligible");
+    assertReadDeliveryDirectory(directory);
+    binding.assertCurrent();
+    return {
+      kind: "page-unavailable",
+      error,
+      directory,
+      confirmation: current,
+      [nativePageReadProof]: true,
+    };
+  }
+  assertReadDeliveryDirectory(directory);
+  return { kind: "page", page, directory };
+}
+
+function observeResidentRead(
+  witness: QueueReadWitness,
+  selected: NativeQueueRunner,
+  current: () => NativeQueueRunner | undefined,
+): void {
+  witness.observe("queue", () => {
+    const runner = current();
+    return runner === selected && runner.session.connected
+      ? JSON.stringify([
+          runner.state.nativeId,
+          runner.queueVerified,
+          runner.homeIdentity,
+          runner.retiring,
+          runner.retirementFailed,
+        ])
+      : false;
+  });
 }
 
 async function readBoundCodexNativeQueue<Runner extends NativeQueueRunner>(
@@ -303,21 +502,30 @@ async function readBoundCodexNativeQueue<Runner extends NativeQueueRunner>(
   options: NativeQueueOptions<Runner>,
   record: ManagedRecord,
   binding: CodexQueueReadBinding,
-): Promise<NativeQueuePage> {
-  const { home, cwd, workspace, nativeId, key } = binding;
+  allowPartial: boolean,
+  witness: QueueReadWitness,
+): Promise<NativeQueueObservation> {
+  const { home, cwd, key } = binding;
   binding.assertCurrent();
-  if (record.released) throw new Error(REMOTE_ERROR_CODES.sessionReleased);
+  if (record.released) throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionReleased, "released");
   let runner = options.runner(request.sessionId);
   if (runner && !runner.session.connected) {
     await options.closeRunner(request.sessionId, runner);
     runner = undefined;
   }
   if (runner?.session.connected) {
-    if (runner.homeIdentity !== binding.homeIdentity)
-      throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
-    if (nativeId !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
-    if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
-    return readResidentQueue(request.sessionId, nativeId, request.limit ?? 100, runner, options);
+    assertResidentQueueBinding(runner, binding, binding.nativeId);
+    observeResidentRead(witness, runner, () => options.runner(request.sessionId));
+    if (runner.queueVerified === false)
+      throw new HostReadRefusal("unsupported-codex-cli-version", "ineligible");
+    return readResidentQueue(
+      request.sessionId,
+      binding,
+      request.limit ?? 100,
+      runner,
+      options,
+      allowPartial,
+    );
   }
 
   // Overlapping readers can share a connection only within this captured binding.
@@ -340,7 +548,7 @@ async function readBoundCodexNativeQueue<Runner extends NativeQueueRunner>(
         release = acquireManagedSessionLease(host.dataDir, request.sessionId);
         binding.assertCurrent();
         const executable = options.executable();
-        if (!executable) throw new Error("codex-cli-unavailable");
+        if (!executable) throw new HostReadRefusal("codex-cli-unavailable", "temporary");
         host.assertOpen();
         session = await CodexAppServerSession.start(
           executable,
@@ -356,25 +564,19 @@ async function readBoundCodexNativeQueue<Runner extends NativeQueueRunner>(
         );
         host.assertOpen();
         binding.assertCurrent();
-        if (!session.connected) throw new Error("session-runner-unavailable");
-        const response = await session.request("thread/read", {
-          threadId: nativeId,
-          includeTurns: false,
-        });
-        const thread = isObject(response) ? response.thread : null;
-        if (!isObject(thread) || thread.id !== nativeId)
-          throw new Error("thread-identity-mismatch");
-        if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
-          throw new Error("codex-context-outside-workspace");
-        return session;
+        if (!session.connected)
+          throw new HostReadRefusal("session-runner-unavailable", "temporary");
+        const directory = await readNativeQueueThread(session, binding);
+        return { session, directory };
       } catch (error) {
-        await close();
+        const closing = close();
+        if (error instanceof HostReadRefusal) await closing.catch(() => {});
+        else await closing;
         throw error;
       }
     },
-    nativeId,
-    request.limit ?? 100,
-    () => readBoundCodexNativeQueue(request, host, options, record, binding),
+    (session) => readNativeQueuePage(session, binding, request.limit ?? 100, allowPartial),
+    () => readBoundCodexNativeQueue(request, host, options, record, binding, allowPartial, witness),
   );
 }
 

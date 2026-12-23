@@ -1,4 +1,24 @@
-import { ApiError, REMOTE_ERROR_CODES, type Live } from "@agentkib/web-client";
+import {
+  ApiError,
+  REMOTE_ERROR_CODES,
+  type Access,
+  type ConversationSessionSummary,
+  type Live,
+  type WebClient,
+} from "@agentkib/web-client";
+import type { PreloadedProbeAccess } from "./conversation/sessions/session-online-degradation";
+
+export function endedSessionAccess(): Access {
+  return { status: "ended", csrfToken: "", bootId: "", experimentalEnabled: false };
+}
+
+export function matchesControlWorkspace(
+  catalog: readonly ConversationSessionSummary[],
+  state: Live | undefined,
+) {
+  const workspace = catalog.find((row) => row.id === state?.sessionId)?.workspace_id;
+  return workspace == null || state?.workspaceId == null || workspace === state.workspaceId;
+}
 
 export function checkLiveSession(live: Live, sessionId: string): void {
   if (live.sessionId !== sessionId) throw new ApiError(409, "session-state-unavailable");
@@ -80,6 +100,17 @@ export function watchForPendingApproval(
   };
 }
 
+export function isControlAccessRefusal(error: ApiError) {
+  return (
+    error.status === 401 ||
+    error.status === 403 ||
+    error.code === REMOTE_ERROR_CODES.accessEnded ||
+    error.code === REMOTE_ERROR_CODES.accessChanged ||
+    error.code === REMOTE_ERROR_CODES.staleBoot ||
+    error.code === "incompatible_protocol"
+  );
+}
+
 export function isBusyRead(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return false;
@@ -97,23 +128,35 @@ export function busyReadBackoffMs(attempt: number): number {
 
 // A busy live read cannot schedule a new refresh until the selected history
 // read settles. Its sibling may have a definite history failure.
-export function readHistoryAndLive<T>(history: Promise<T>, live: Promise<Live>) {
+export function readHistoryAndLive<T>(
+  history: Promise<T>,
+  live: Promise<Live>,
+  onBusy: () => void,
+) {
   return Promise.all([
     history,
     live.catch((error: unknown) => {
-      if (error instanceof ApiError && isBusyRead(error)) return error;
+      if (error instanceof ApiError && isBusyRead(error)) {
+        onBusy();
+        return error;
+      }
       throw error;
     }),
   ]);
 }
 
 /** Admission contention only retries observation, never a scan or command. */
-export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function retryBusyRead<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+  onBusy?: () => void,
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try {
       return await read();
     } catch (error) {
+      if (!signal?.aborted && isBusyRead(error)) onBusy?.();
       if (!shouldRetryBusyRead(attempt, error) || signal?.aborted) throw error;
       await new Promise<void>((resolve, reject) => {
         const abort = () => {
@@ -130,11 +173,18 @@ export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSig
   }
 }
 
+export type SessionRefreshEvidence = {
+  foreground?: boolean;
+  approvalTrigger?: Live;
+  preloadedAccess?: PreloadedProbeAccess;
+};
+
 export type SessionRefresh = (
   manual?: boolean,
   preserveHistory?: boolean,
   initial?: boolean,
   signal?: AbortSignal,
+  evidence?: SessionRefreshEvidence,
 ) => Promise<void>;
 
 export async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {

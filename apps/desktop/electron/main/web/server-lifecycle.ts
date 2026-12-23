@@ -1,3 +1,11 @@
+import { shadowCurrentDecision } from "./session-scope-shadow-http";
+import {
+  currentReadRefusal,
+  discardStagedRead,
+  handoffReadOnce,
+  hasReadRefusal,
+  readHandoffStarted,
+} from "./read-delivery";
 import {
   REMOTE_CAPABILITIES,
   parseRemoteErrorCode,
@@ -7,7 +15,7 @@ import {
   REMOTE_ROUTE_BASE,
   type ScopeWorkspace,
 } from "@agentkib/runtime-protocol";
-import { createServer } from "node:http";
+import { createServer, ServerResponse } from "node:http";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { ArtifactService, ArtifactError } from "./artifacts";
@@ -29,11 +37,12 @@ import {
 import {
   LocalConversationResponse,
   responseControlOutcome,
+  writeConversationJson,
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
 import { snapshotField } from "./catalog-stream";
-import { pairedControlTransport } from "./relay/forwarding";
+import { pairedControlIngress, pairedControlTransport } from "./relay/forwarding";
 import { DEFAULT_RELAY_BROKER, RelayManager } from "./relay/manager";
 import { validateWebConfig } from "./web-access-config";
 import { type WebDevice, type ActionOutcome, digest } from "./service-types";
@@ -84,7 +93,7 @@ export async function start(svc: WebAccessService, connectRelay = true, wakeSche
       req.url,
       res,
       control,
-      pairedControlTransport(req.socket),
+      pairedControlIngress(req)?.transport ?? pairedControlTransport(req.socket),
     );
     void svc.handle(req, res, control).catch((error) => {
       respondControlError(svc, res, control, error);
@@ -113,17 +122,22 @@ export async function start(svc: WebAccessService, connectRelay = true, wakeSche
           response,
           error,
           error instanceof HttpError ? error.status : 500,
-          error instanceof HttpError ? { error: error.code } : undefined,
+          error instanceof HttpError ? error.responseBody() : undefined,
         );
         throw error;
       }
       return response.statusCode === 200;
+    },
+    rejectDelivery: (response, status, body, error) => {
+      svc.options.scopeShadow?.complete(response, shadowCurrentDecision(status, body));
+      svc.requestTraces.error(response, error, status, body);
     },
     dispatch: async (request, response, control, transport) => {
       svc.requestTraces.observe(request.method, request.url, response, control, transport);
       try {
         await svc.handle(request, response, control);
       } catch (error) {
+        if (hasReadRefusal(response)) throw error;
         respondControlError(svc, response, control, error);
       }
     },
@@ -171,20 +185,38 @@ function respondControlError(
   svc: WebAccessService,
   res: ConversationResponse,
   control: ActionOutcome,
-  error: unknown,
+  failure: unknown,
 ) {
+  discardStagedRead(res);
+  if (readHandoffStarted(res)) {
+    res.destroy();
+    return;
+  }
+  const isProtected = hasReadRefusal(res);
+  if (
+    isProtected &&
+    (res.destroyed ||
+      (res instanceof ServerResponse && pairedControlIngress(res.req)?.current() === false))
+  ) {
+    res.destroy();
+    return;
+  }
+  const error = currentReadRefusal(res, failure);
   const known =
     error instanceof HttpError ||
     error instanceof ArtifactError ||
     error instanceof AttachmentError;
   const status = known ? error.status : 500;
   const body = {
-    error: known ? error.code : REMOTE_ERROR_CODES.requestFailed,
-    ...((error instanceof HttpError || error instanceof AttachmentError) &&
-      error.reason && { reason: error.reason }),
+    ...(error instanceof HttpError
+      ? error.responseBody()
+      : {
+          error: known ? error.code : REMOTE_ERROR_CODES.requestFailed,
+          ...(error instanceof AttachmentError && error.reason && { reason: error.reason }),
+        }),
     ...responseControlOutcome(control),
   };
-  svc.requestTraces.error(res, error, status, body);
+  if (!isProtected) svc.requestTraces.error(res, error, status, body);
   if (res.headersSent) {
     res.end();
     return;
@@ -192,7 +224,11 @@ function respondControlError(
   if (known && error.status === 429) recordRateRejection(svc, control);
   if (error instanceof HttpError && error.retryAfter !== undefined)
     res.setHeader("Retry-After", String(error.retryAfter));
-  svc.json(res, status, body);
+  if (isProtected) {
+    handoffReadOnce(res, () => writeConversationJson(res, status, body, false));
+    svc.options.scopeShadow?.complete(res, shadowCurrentDecision(status, body));
+    svc.requestTraces.error(res, error, status, body);
+  } else svc.json(res, status, body);
 }
 
 function recordRateRejection(svc: WebAccessService, control: ActionOutcome) {
@@ -327,6 +363,7 @@ export function startRelay(svc: WebAccessService, inviteCode?: string, reenroll?
     reenroll,
     stateDirectory: join(svc.options.dataDir, "relay", digest(config.brokerUrl).slice(0, 24)),
     target: targets.control,
+    controlServer: svc.server,
     preview: targets.preview,
     directAddresses: () => svc.addresses.map(({ address }) => address),
     onOrigins: ({ publicUrl, previewUrl }) => {
@@ -609,10 +646,8 @@ export async function readFiles(
   if (path !== REMOTE_ROUTE.artifacts && path !== REMOTE_ROUTE.artifactsResolve)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const sessionId = svc.field(url.searchParams.get("sessionId"));
-  const catalog = (await svc.scopeCatalog()) as {
-    sessions: { id: string; workspace_id: string }[];
-  };
-  if (!catalog.sessions.some((s) => s.id === sessionId && s.workspace_id === workspaceId))
+  const session = await svc.catalogSession(sessionId);
+  if (session?.id !== sessionId || session.workspace_id !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionWorkspaceMismatch);
   const directory = await sessionDirectory(svc, sessionId);
   if (path === REMOTE_ROUTE.artifactsResolve)

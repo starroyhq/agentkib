@@ -8,6 +8,7 @@ import {
 export * from "./generated/remote-contract";
 export * from "./desktop-appearance";
 export * from "./remote-error";
+export * from "./protected-read-refusal";
 export * from "./agents";
 export * from "./session-providers";
 export * from "./provider-policy";

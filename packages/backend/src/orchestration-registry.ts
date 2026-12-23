@@ -20,6 +20,10 @@ import {
 import { leadReportAttemptId, leadReportRequestId } from "./orchestration/lead-report-identities";
 import { LeadReportUnclaimed } from "./message-lead-reports";
 import {
+  prepareRoleReadPublication,
+  protectedRoleBindings,
+} from "./orchestration/role-read-observation";
+import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
   retainReleasedWorkerTasks,
@@ -101,7 +105,7 @@ import {
   retainReportTexts,
   reportRetryDelay,
   type LeadReportCanSend,
-  takeHeldReports,
+  migrateReportDelivery,
   withheldReportNotice,
   type ReportDelivery,
   type ReportFailure,
@@ -398,6 +402,11 @@ export class LeadRegistry {
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
       const previousRoles = roleSnapshot(stored?.lead ?? null);
+      const previousRoleBindings = protectedRoleBindings(
+        sessionId,
+        stored?.lead ?? null,
+        stored?.unsupportedLanes,
+      );
       const previousReadAuthority = leadReadAuthority(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
@@ -467,7 +476,13 @@ export class LeadRegistry {
         });
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
+      const publishReadRoles = prepareRoleReadPublication(
+        this.dataDir,
+        previousRoleBindings,
+        protectedRoleBindings(sessionId, lead, stored?.unsupportedLanes),
+      );
       commitReadDeliveryFacts(database, this.dataDir, () => {
+        publishReadRoles();
         if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
       });
       if (leadReadAuthority(lead) !== previousReadAuthority)
@@ -526,7 +541,9 @@ export class LeadRegistry {
       addLeadRecord(lead, "resume", null, null, "default-auto-turn-limit-removed");
       lead.revision++;
     }
-    migrateReportDelivery(lead);
+    migrateReportDelivery(lead, (kind, outcome, failure) =>
+      addLeadRecord(lead, kind, null, null, outcome, failure),
+    );
     return { lead, unsupportedLanes };
   }
 
@@ -1309,6 +1326,7 @@ export class LeadRegistry {
     try {
       const result = commitLeadTransfer(
         database,
+        this.dataDir,
         request,
         context,
         (id) => this.#hasWorker(database, id),
@@ -1397,39 +1415,6 @@ function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>
     retainReportTexts(lead, [report.text]);
     return [withheldReportNotice(lead, report)];
   });
-}
-
-function migrateReportDelivery(lead: Lead): void {
-  lead.pendingReports ??= [];
-  const uncertain = lead.deliveringReports ?? [];
-  delete lead.deliveringReports;
-  if (lead.reason === "report-undelivered" && !lead.reportRetryable)
-    uncertain.push(...takeHeldReports(lead).map(({ text }) => text));
-  for (const report of lead.pendingQuitReports ?? []) {
-    if (report.attempted) uncertain.push(report.text);
-    else
-      (lead.reportDeliveries ??= []).push({
-        reportId: randomUUID(),
-        text: report.text,
-        quitLaneId: report.laneId,
-      });
-  }
-  delete lead.pendingQuitReports;
-  if (uncertain.length) {
-    retainReportTexts(lead, uncertain);
-    addLeadRecord(lead, "report-delivery", null, null, "retained", {
-      phase: "confirmation",
-      code: "legacy-outcome-unknown",
-    });
-  }
-  if (lead.reason === "report-undelivered") {
-    lead.paused = false;
-    lead.reason = null;
-    addLeadRecord(lead, "resume", null, null, "report-retry-enabled");
-  }
-  if (!lead.paused && lead.pendingReports.length)
-    (lead.reportDeliveries ??= []).push(...takeHeldReports(lead));
-  delete lead.reportRetryable;
 }
 
 export function defaultLeadScope(workspaceIds: string[]): LeadScope {

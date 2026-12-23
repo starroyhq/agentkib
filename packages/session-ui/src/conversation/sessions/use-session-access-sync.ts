@@ -2,7 +2,11 @@ import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction 
 import type { Access, ResolvedHistoryReference, WebClient } from "@agentkib/web-client";
 import { pendingScope, readPending, type PendingControl } from "./pending-controls";
 import type { createSessionImageScope } from "./session-image-scope";
-import type { PreloadedProbeAccess, SessionAccessCoordination } from "./session-online-degradation";
+import {
+  sameAccessScope,
+  type PreloadedProbeAccess,
+  type SessionAccessCoordination,
+} from "./session-online-degradation";
 import { acceptSessionDegradationScope } from "./session-control-notice";
 
 export interface SessionAccessSyncOptions {
@@ -17,6 +21,7 @@ export interface SessionAccessSyncOptions {
   retention: { readonly revision: number; acceptAccess: (access: Access) => void } | undefined;
   sessionImages: ReturnType<typeof createSessionImageScope>;
   coordination: SessionAccessCoordination;
+  noteAuthorityChanged: () => void;
   clear: () => void;
   setAccess: Dispatch<SetStateAction<Access | undefined>>;
   setPendingOutcomes: Dispatch<SetStateAction<PendingControl[]>>;
@@ -37,6 +42,7 @@ export function useSessionAccessSync({
   retention,
   sessionImages,
   coordination,
+  noteAuthorityChanged,
   clear,
   setAccess,
   setPendingOutcomes,
@@ -78,6 +84,7 @@ export function useSessionAccessSync({
             continue;
           }
           const old = accessRef.current;
+          if (old?.status === "approved" && !sameAccessScope(old, next)) noteAuthorityChanged();
           if (
             old &&
             (old.historySearchScope !== next.historySearchScope ||

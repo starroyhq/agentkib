@@ -653,3 +653,39 @@ export function pendingReportCount(lead: Lead, laneIds?: ReadonlySet<string>): n
   return pendingReportSources(lead).filter((sources) => sources.every((id) => laneIds.has(id)))
     .length;
 }
+
+export function migrateReportDelivery(
+  lead: Lead,
+  record: (kind: "report-delivery" | "resume", outcome: string, failure?: ReportFailure) => void,
+): void {
+  lead.pendingReports ??= [];
+  const uncertain = lead.deliveringReports ?? [];
+  delete lead.deliveringReports;
+  if (lead.reason === "report-undelivered" && !lead.reportRetryable)
+    uncertain.push(...takeHeldReports(lead).map(({ text }) => text));
+  for (const report of lead.pendingQuitReports ?? []) {
+    if (report.attempted) uncertain.push(report.text);
+    else
+      (lead.reportDeliveries ??= []).push({
+        reportId: randomUUID(),
+        text: report.text,
+        quitLaneId: report.laneId,
+      });
+  }
+  delete lead.pendingQuitReports;
+  if (uncertain.length) {
+    retainReportTexts(lead, uncertain);
+    record("report-delivery", "retained", {
+      phase: "confirmation",
+      code: "legacy-outcome-unknown",
+    });
+  }
+  if (lead.reason === "report-undelivered") {
+    lead.paused = false;
+    lead.reason = null;
+    record("resume", "report-retry-enabled");
+  }
+  if (!lead.paused && lead.pendingReports.length)
+    (lead.reportDeliveries ??= []).push(...takeHeldReports(lead));
+  delete lead.reportRetryable;
+}

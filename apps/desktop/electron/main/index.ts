@@ -1,3 +1,4 @@
+import { desktopReadDelivery } from "./web/read-delivery";
 import { conversationCatalogPatch } from "@agentkib/web-client";
 import { DesktopAccountService } from "./account/service";
 import { detectComputerName } from "./account/computer-name";
@@ -496,6 +497,7 @@ async function startApplication(): Promise<void> {
         {},
       ),
     sessionRequest: (params) => requestWhenRuntimeReady(RUNTIME_METHODS.sessionRequest, params),
+    readDelivery: desktopReadDelivery(profile.dataDir, selectedRuntimeHost, () => runtimeHandshake),
     supportsCatalogScope: true,
     catalogRegistry: () => catalogScopeReader(runtimeHandshake, scopeReplica()),
     verifiedCodex: process.platform === "darwin",
@@ -1345,7 +1347,6 @@ function registerHomeIpc(): void {
 }
 
 const MEMORY_STATUSES = new Set(["pending", "approved", "rejected", "invalidated"]);
-
 function assertTrustedRenderer(event: IpcMainInvokeEvent): void {
   if (mainWindow && event.sender === mainWindow.webContents) return;
   if (nativeShell?.ownsWebContents(event.sender)) return;

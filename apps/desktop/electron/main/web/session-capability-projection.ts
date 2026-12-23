@@ -48,6 +48,24 @@ export type QueueEntry = {
   queueSteerDeviceId?: string;
 };
 
+export function queueEntryHasAttachments(item: QueueEntry): boolean {
+  return (
+    item.hasAttachments === true ||
+    (item.input ?? []).some(
+      (input) =>
+        input.type !== "text" ||
+        input.text?.split("\n").some((line) => line.startsWith("User attached file ")),
+    )
+  );
+}
+
+export function queueEntryText(item: Pick<QueueEntry, "input">): string {
+  return (item.input ?? [])
+    .filter((input) => input.type === "text" && !input.text?.startsWith("User attached file "))
+    .map((input) => input.text ?? "")
+    .join("\n");
+}
+
 export const isCodexMode = (mode: unknown) => mode === "codex-managed" || mode === "codex-follower";
 
 export function canDeleteOwnerWait(item: QueueEntry, deviceId: string) {

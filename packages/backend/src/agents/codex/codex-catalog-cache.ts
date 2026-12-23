@@ -1,5 +1,8 @@
 import { statSync } from "node:fs";
 import { codexCredentialVersion } from "./codex-send-auth";
+import { observeReadDeliveryDirectory } from "../../sessions/read-delivery-source";
+
+type LoadCatalog<T> = (observed: (value: T) => void) => Promise<T>;
 
 /**
  * The last model catalog Codex returned, per CLI build, login file version and directory.
@@ -34,29 +37,53 @@ export class CodexCatalogCache<T> {
     return this.#entries.get(key)?.value;
   }
 
-  read(key: string, load: () => Promise<T>): Promise<T> {
+  read(
+    key: string,
+    load: LoadCatalog<T>,
+    publish?: (store: () => void, value: T) => Promise<void> | undefined,
+  ): Promise<T> {
     const entry = this.#entries.get(key);
-    if (!entry) return this.#load(key, load);
+    if (!entry) return this.#load(key, load, publish);
     // Keep the most recently used key last, so eviction drops the oldest one.
     this.#entries.delete(key);
     this.#entries.set(key, entry);
     if (this.now() - entry.at >= this.freshMs)
-      this.#load(key, load).catch(() => {
+      this.#load(key, load, publish).catch(() => {
         // The last catalog stays in place until a refresh succeeds.
       });
     return Promise.resolve(entry.value);
+  }
+
+  /** A control preflight waits its turn and always makes a new native request. */
+  refresh(
+    key: string,
+    load: LoadCatalog<T>,
+    publish: (store: () => void, value: T) => Promise<void> | undefined,
+  ): Promise<T> {
+    return this.#load(key, load, publish, true);
   }
 
   clear(): void {
     this.#entries.clear();
   }
 
-  #load(key: string, load: () => Promise<T>): Promise<T> {
+  #load(
+    key: string,
+    load: LoadCatalog<T>,
+    publish: ((store: () => void, value: T) => Promise<void> | undefined) | undefined,
+    force = false,
+  ): Promise<T> {
     const running = this.#loading.get(key);
-    if (running) return running;
-    const pending = Promise.resolve()
-      .then(() => this.#readWithSlot(load))
-      .then((value) => {
+    if (running && !force) return running;
+    // Queue a forced read behind the current load and publication, including a failed load.
+    const ready = running
+      ? running.then(
+          () => {},
+          () => {},
+        )
+      : Promise.resolve();
+    const settle = (value: T) => {
+      const store = () => {
         this.#entries.delete(key);
         this.#entries.set(key, { value, at: this.now() });
         while (this.#entries.size > this.maxEntries) {
@@ -64,9 +91,29 @@ export class CodexCatalogCache<T> {
           if (oldest === undefined) break;
           this.#entries.delete(oldest);
         }
-        return value;
-      })
-      .finally(() => this.#loading.delete(key));
+      };
+      if (!publish) store();
+      return Promise.resolve(publish?.(store, value)).then(() => value);
+    };
+    let observation: Promise<T> | undefined;
+    const observe = (value: T) => {
+      // A native observation can be conclusive before process cleanup.
+      // The next forced load still waits for both cleanup and publication.
+      observation ??= settle(value);
+      void observation.catch(() => {});
+    };
+    const pending = ready
+      .then(() => this.#readWithSlot(() => load(observe)))
+      .then(
+        (value) => observation ?? settle(value),
+        (error: unknown) => {
+          if (observation) return observation;
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (this.#loading.get(key) === pending) this.#loading.delete(key);
+      });
     this.#loading.set(key, pending);
     return pending;
   }
@@ -88,12 +135,14 @@ export class CodexCatalogCache<T> {
 /** A catalog also belongs to the login generation under which the CLI listed it. */
 export function codexCatalogKey(executable: string, home: string, cwd: string): string {
   const info = statSync(executable);
+  const cwdProof = observeReadDeliveryDirectory("execution-directory", cwd);
   return JSON.stringify([
     executable,
     info.mtimeMs,
     info.size,
     home,
     cwd,
+    cwdProof,
     codexCredentialVersion(home),
   ]);
 }

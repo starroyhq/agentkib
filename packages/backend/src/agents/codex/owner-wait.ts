@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { z } from "zod";
+import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   beginManagedLedgerWrite,
   notifyManagedCommandResolution,
@@ -37,17 +38,25 @@ export type OwnerWaitEntry = {
   worker?: DeferredCodexSendOwner;
 };
 
+export function assertOwnerWaitBinding(
+  waiting: OwnerWaitEntry,
+  record: ManagedRecord,
+  assertHome: (record: ManagedRecord) => string,
+): void {
+  if (record.archived) throw new HostReadRefusal("session-archived", "ineligible");
+  if (waiting.nativeId !== record.native_id || waiting.workspaceId !== record.workspace_id)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  if (pathIdentity(waiting.home) !== pathIdentity(assertHome(record)))
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.codexHomeChanged);
+}
+
 export function ownerWaitBindingReason(
   waiting: OwnerWaitEntry,
   record: ManagedRecord,
   assertHome: (record: ManagedRecord) => string,
 ): string | undefined {
-  if (record.archived) return "session-archived";
-  if (waiting.nativeId !== record.native_id || waiting.workspaceId !== record.workspace_id)
-    return "session-unavailable";
   try {
-    if (pathIdentity(waiting.home) !== pathIdentity(assertHome(record)))
-      return "codex-home-changed";
+    assertOwnerWaitBinding(waiting, record, assertHome);
   } catch (error) {
     return error instanceof Error ? error.message : "codex-home-unavailable";
   }

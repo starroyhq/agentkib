@@ -1,4 +1,15 @@
 import {
+  assertReadResultSession,
+  bindReadRefusal,
+  deliverSessionJson,
+  hasStagedRead,
+  observeReadDelivery,
+  readFromSession,
+  sessionRequiresReadDelivery,
+  type SessionReadDelivery,
+  type RefreshReadDelivery,
+} from "./read-delivery";
+import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -13,8 +24,10 @@ import {
 import { projectContextUsage } from "@agentkib/backend/context-usage";
 import { isAbsolute } from "node:path";
 import { ArtifactError } from "./artifacts";
+import { accessLevelOf } from "./accounts-admin";
 import { hasPendingRows } from "./session-control-reasons";
 import { HttpError } from "./http-error";
+import { protectedReadRefusal } from "./read-request-errors";
 import { settleClaudeAttachments } from "./claude-attachment-receipts";
 import { ScopedSessionReadError, type ScopedSessionRead } from "./session-read-exit";
 import * as sessionReads from "./session-read-routes";
@@ -894,106 +907,258 @@ export async function readSessionCapabilities(
   const serviceEpoch = svc.serviceGrantEpoch;
   const lan = svc.options.mode === "lan";
   const tier = lan ? "lan" : svc.isFullAccess(device) ? "full" : "allowlist";
+  let selectedGrant = { device, stamp };
+  if (operation === "capabilities")
+    bindReadRefusal(res, () => {
+      const latest = assertDevice(device);
+      if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      if (
+        selectedGrant.stamp !== svc.grantStamp(hash) &&
+        !isReadOnlyDowngrade(device, stamp, latest)
+      )
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    });
   const pending =
     operation === "capabilities" &&
     !sessionReads.preservesCapabilityResponse(url.pathname.slice(REMOTE_ROUTE_BASE.length), tier) &&
-    svc.scopedSessionRead(res, hash, sessionId, true, codexOnly || lan);
-  const scoped = pending && (await pending);
-  if (scoped) {
-    const current = svc.grant(hash);
+    svc.scopedSessionRead(res, hash, sessionId, true, codexOnly || lan, (currentStamp) => {
+      const current = assertDevice(device);
+      if (!isReadOnlyDowngrade(device, stamp, current)) return false;
+      selectedGrant = { device: current, stamp: currentStamp };
+      return true;
+    });
+  const scoped =
+    pending &&
+    (await sessionReads.withCurrentReadGrant(
+      () => assertDevice(device),
+      () => pending,
+    ));
+  if (scoped) return readScopedCapabilities(scoped, selectedGrant.device, selectedGrant.stamp);
+  return readCatalogCapabilities(selectedGrant.device, selectedGrant.stamp, true);
+
+  function assertDevice(expected: WebDevice) {
+    const current = svc.grant(hash, permission, true);
+    if (current.id !== expected.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    return current;
+  }
+
+  function isReadOnlyDowngrade(before: WebDevice, beforeStamp: string, current: WebDevice) {
+    return (
+      operation === "capabilities" &&
+      before.advancedControl === true &&
+      accessLevelOf(current) === "read" &&
+      beforeStamp !== svc.grantStamp(hash) &&
+      boot === svc.bootId &&
+      reader === svc.readerScope() &&
+      serviceEpoch === svc.serviceGrantEpoch
+    );
+  }
+
+  async function readScopedCapabilities(
+    plan: ScopedSessionRead,
+    device: WebDevice,
+    stamp: string,
+    previousBinding?: { agent: string; workspaceId: string },
+    allowReadOnlyRefresh = true,
+  ): Promise<void> {
+    const current = assertDevice(device);
     const params = {
       operation,
       sessionId,
       experimentalEnabled: svc.controlsEnabled(sessionId, current),
     };
+    const delivery = observeReadDelivery(svc, {
+      sessionId,
+      role: "capabilities",
+      requireStandaloneDelete:
+        params.experimentalEnabled && requiresStandaloneDelete(svc, hash, current),
+    });
+    if (
+      !delivery &&
+      codexOnly &&
+      params.experimentalEnabled &&
+      requiresStandaloneDelete(svc, hash, current)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
+    res.once("close", () => delivery?.close());
+    let binding = previousBinding;
+    let canRefresh = allowReadOnlyRefresh;
+    const refresh: RefreshReadDelivery = async (error) => {
+      const latest = assertDevice(device);
+      if (
+        !canRefresh ||
+        res.destroyed ||
+        !isReadOnlyDowngrade(device, stamp, latest) ||
+        !(
+          (error instanceof ScopedSessionReadError && error.refusal === "access-changed") ||
+          (error instanceof HttpError && error.code === REMOTE_ERROR_CODES.accessChanged)
+        )
+      )
+        return false;
+      canRefresh = false;
+      const next = plan.refresh?.();
+      if (!next) return false;
+      delivery?.close();
+      await readScopedCapabilities(next, latest, svc.grantStamp(hash), binding, false);
+      return true;
+    };
     try {
-      const reply = await scoped.execute((claim) => svc.runtime(params, undefined, claim));
+      const reply = await plan.execute((claim) =>
+        readFromSession(svc, params, delivery, claim, codexOnly || lan),
+      );
+      if (
+        previousBinding &&
+        (previousBinding.agent !== reply.binding.agent ||
+          previousBinding.workspaceId !== reply.binding.workspaceId)
+      )
+        throw new ScopedSessionReadError("scope-changed");
+      binding = reply.binding;
+      if (sessionRequiresReadDelivery(binding.agent)) delivery?.assertProtected();
       return await respondSessionCapabilities(
         svc,
         res,
         hash,
         sessionId,
-        { agent: reply.binding.agent, workspace_id: reply.binding.workspaceId },
+        { agent: binding.agent, workspace_id: binding.workspaceId },
         current,
-        reply.result,
+        assertReadResultSession(reply.result, sessionId),
         true,
         reply.assertCurrent,
-        scoped,
+        plan,
+        delivery,
+        refresh,
       );
     } catch (error) {
+      if (await refresh(error)) return;
       throw sessionReads.mapScopeFailure(error);
+    } finally {
+      if (!hasStagedRead(res)) delivery?.close();
     }
   }
-  return readCatalogCapabilities(device, stamp, true);
 
   async function readCatalogCapabilities(
     device: WebDevice,
     stamp: string,
     allowReadOnlyRefresh: boolean,
   ): Promise<void> {
-    const session = await svc.catalogSession(sessionId);
+    const currentGrant = () => assertDevice(device);
+    const session = await sessionReads.withCurrentReadGrant(currentGrant, () =>
+      svc.catalogSession(sessionId),
+    );
+    const currentDevice = currentGrant();
     const codex = session?.agent === "codex";
     if (!session || (codexOnly && !codex))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const allowed = (device: WebDevice) =>
-      svc.options.mode === "lan" && codex
-        ? lanCodexScopeAllowed(svc, sessionId, session.workspace_id)
-        : svc.workspaceAllowed(session.workspace_id, device);
-    const currentDevice = svc.grant(hash, permission);
-    if (!(await allowed(currentDevice)) && (!codex || svc.isFullAccess(currentDevice)))
+      sessionReads.withCurrentReadGrant(currentGrant, () =>
+        svc.options.mode === "lan" && codex
+          ? lanCodexScopeAllowed(svc, sessionId, session.workspace_id)
+          : svc.workspaceAllowed(session.workspace_id, device),
+      );
+    const inScope = await allowed(currentDevice);
+    const admitted = currentGrant();
+    if (!inScope && (!codex || svc.isFullAccess(admitted)))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     const request = {
       operation,
       sessionId,
-      experimentalEnabled: svc.controlsEnabled(sessionId, svc.grant(hash, permission)),
+      experimentalEnabled: svc.controlsEnabled(sessionId, admitted),
     };
     const claude = session.agent === "claude-code";
     const claudeRequest = claude ? svc.claudeSessionRequest : undefined;
     if (claude && !claudeRequest)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
-    const result = await svc.runtime(request, claudeRequest?.(request));
-    const latest = svc.grant(hash, permission);
-    const stillAllowed = await allowed(latest);
-    const assertDevice = () => {
-      const current = svc.grant(hash, permission);
-      if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-      return current;
-    };
+    const requireStandaloneDelete =
+      inScope && request.experimentalEnabled && requiresStandaloneDelete(svc, hash, admitted);
+    const delivery =
+      codex && operation === "capabilities"
+        ? observeReadDelivery(svc, {
+            sessionId,
+            role: "capabilities",
+            requireStandaloneDelete,
+          })
+        : undefined;
+    if (codex && operation === "capabilities" && requireStandaloneDelete && !delivery)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
+    res.once("close", () => delivery?.close());
     const assertCurrent = () => {
-      assertDevice();
+      currentGrant();
       if (stamp !== svc.grantStamp(hash))
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
     };
-    const current = assertDevice();
-    if (!stillAllowed && (!codex || operation === "inspect" || svc.isFullAccess(current)))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-    if (
-      allowReadOnlyRefresh &&
-      operation === "capabilities" &&
-      stillAllowed &&
-      device.advancedControl === true &&
-      current.advancedControl !== true &&
-      stamp !== svc.grantStamp(hash) &&
-      boot === svc.bootId &&
-      reader === svc.readerScope() &&
-      serviceEpoch === svc.serviceGrantEpoch
-    )
-      // Keep the authorized read working after a control downgrade with a fresh result.
-      return readCatalogCapabilities(current, svc.grantStamp(hash), false);
-    assertCurrent();
-    if (operation === "inspect") return svc.json(res, 200, result);
-    return respondSessionCapabilities(
-      svc,
-      res,
-      hash,
-      sessionId,
-      session,
-      latest,
-      result,
-      stillAllowed,
-      assertCurrent,
-    );
+    const mayRefresh = (candidate: WebDevice) =>
+      allowReadOnlyRefresh && isReadOnlyDowngrade(device, stamp, candidate);
+    try {
+      let result;
+      try {
+        result = delivery
+          ? await readFromSession(svc, request, delivery, undefined, true)
+          : await svc.runtime(request, claudeRequest?.(request));
+      } catch (error) {
+        const current = currentGrant();
+        if (mayRefresh(current) && (await allowed(current))) {
+          const confirmed = currentGrant();
+          if (mayRefresh(confirmed)) {
+            delivery?.close();
+            return await readCatalogCapabilities(confirmed, svc.grantStamp(hash), false);
+          }
+        }
+        assertCurrent();
+        throw protectedReadRefusal(error) ?? error;
+      }
+      const latest = currentGrant();
+      delivery?.assertProtected();
+      const stillAllowed = await allowed(latest);
+      const current = currentGrant();
+      if (!stillAllowed && (!codex || operation === "inspect" || svc.isFullAccess(current)))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      if (stillAllowed && mayRefresh(current)) {
+        delivery?.close();
+        return await readCatalogCapabilities(current, svc.grantStamp(hash), false);
+      }
+      const refresh: RefreshReadDelivery = async (error) => {
+        if (
+          res.destroyed ||
+          !(error instanceof HttpError) ||
+          error.code !== REMOTE_ERROR_CODES.accessChanged
+        )
+          return false;
+        const current = currentGrant();
+        if (!mayRefresh(current) || !(await allowed(current))) return false;
+        const confirmed = currentGrant();
+        if (!mayRefresh(confirmed)) return false;
+        await readCatalogCapabilities(confirmed, svc.grantStamp(hash), false);
+        return true;
+      };
+      assertCurrent();
+      if (operation === "inspect") return svc.json(res, 200, result);
+      return await respondSessionCapabilities(
+        svc,
+        res,
+        hash,
+        sessionId,
+        session,
+        latest,
+        assertReadResultSession(result, sessionId),
+        stillAllowed,
+        assertCurrent,
+        undefined,
+        delivery,
+        refresh,
+      );
+    } finally {
+      if (!hasStagedRead(res)) delivery?.close();
+    }
   }
+}
+
+function requiresStandaloneDelete(svc: WebAccessService, hash: string, device: WebDevice) {
+  return (
+    hash !== "desktop-local" &&
+    svc.options.mode !== "lan" &&
+    device.organize === true &&
+    device.manage !== true
+  );
 }
 
 async function respondSessionCapabilities(
@@ -1005,8 +1170,10 @@ async function respondSessionCapabilities(
   latest: WebDevice,
   result: unknown,
   stillAllowed: boolean,
-  assertCurrent?: () => void,
+  assertCurrent: () => void,
   scoped?: ScopedSessionRead,
+  delivery?: SessionReadDelivery,
+  refresh?: RefreshReadDelivery,
 ) {
   const codex = session.agent === "codex";
   const verified =
@@ -1016,6 +1183,7 @@ async function respondSessionCapabilities(
         ? svc.options.verifiedDevinManaged === true
         : session.agent === "antigravity" || svc.options.verifiedClaudeManaged === true;
   let lanOwnerWait: QueueEntry | undefined;
+  let assertOwnerWaitCurrent: (() => void) | undefined;
   if (
     svc.options.mode === "lan" &&
     codex &&
@@ -1024,48 +1192,79 @@ async function respondSessionCapabilities(
     svc.controlsEnabled(sessionId, latest) &&
     snapshotField(result, "ownerWaitQueue") === true
   ) {
+    delivery?.expectOwnerWait();
+    const assertOwnerWaitGrant = () => {
+      if (latest.id !== svc.grant(hash, REMOTE_CAPABILITIES.device.send, true).id)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    };
+    assertOwnerWaitCurrent = assertOwnerWaitGrant;
     let entries;
     if (scoped) {
       const params = { operation: "queue-list", sessionId, ownerWaitOnly: true };
       const queue = await scoped.execute((claim) =>
-        svc.runtime(params, undefined, {
-          ...claim,
-          expect: { workspaceId: session.workspace_id },
-        }),
+        readFromSession(
+          svc,
+          params,
+          delivery,
+          {
+            ...claim,
+            expect: { workspaceId: session.workspace_id },
+          },
+          true,
+        ),
       );
       queue.assertCurrent();
+      assertOwnerWaitCurrent = () => {
+        assertOwnerWaitGrant();
+        queue.assertCurrent();
+      };
       if (queue.binding.workspaceId !== session.workspace_id)
         throw new ScopedSessionReadError("scope-changed");
       entries = ((queue.result as { data?: QueueEntry[] }).data ?? []).filter((entry) =>
         isOwnerWaitQueueEntry(entry, session.workspace_id),
       );
     } else {
-      entries = await ownerWaitQueue(svc, sessionId, session.workspace_id);
-      if ((await queueScope(svc, sessionId, hash)) !== session.workspace_id)
+      const authorize = () => {
+        assertOwnerWaitGrant();
+        assertCurrent();
+      };
+      entries = await sessionReads.withCurrentReadGrant(authorize, () =>
+        ownerWaitQueue(svc, sessionId, session.workspace_id, delivery),
+      );
+      const workspaceId = await sessionReads.withCurrentReadGrant(authorize, () =>
+        queueScope(svc, sessionId, hash),
+      );
+      if (workspaceId !== session.workspace_id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
     }
     lanOwnerWait = entries.find((item) => item.ownerWaitDeviceId === latest.id);
-    if (latest.id !== svc.grant(hash, REMOTE_CAPABILITIES.device.send).id)
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+    assertOwnerWaitGrant();
   }
-  const access = {
-    lan: svc.options.mode === "lan",
-    controlsEnabled: svc.controlsEnabled(sessionId, latest),
-    supportsQueuedUploads: svc.supportsQueuedUploads,
-    fullAccess: svc.isFullAccess(latest),
-    deleteRestricted:
-      hash !== "desktop-local" &&
-      svc.options.mode !== "lan" &&
-      latest.organize === true &&
-      latest.manage !== true &&
-      stillAllowed &&
-      snapshotField(snapshotField(snapshotField(result, "features"), "delete"), "available") ===
-        true &&
-      sessionDeleteRequiresManage(
+  const controlsEnabled = svc.controlsEnabled(sessionId, latest);
+  const requireStandalone =
+    stillAllowed && requiresStandaloneDelete(svc, hash, latest) && (!codex || controlsEnabled);
+  const checkDelete =
+    requireStandalone &&
+    snapshotField(snapshotField(snapshotField(result, "features"), "delete"), "available") === true;
+  let deleteRestricted = false;
+  if (checkDelete) {
+    if (codex) {
+      if (!delivery) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionUnavailable);
+      deleteRestricted = !delivery.standaloneDeleteAllowed(sessionId, session.workspace_id);
+    } else {
+      deleteRestricted = sessionDeleteRequiresManage(
         await svc.scopeCatalog().catch(() => undefined),
         sessionId,
         session.workspace_id,
-      ),
+      );
+    }
+  }
+  const access = {
+    lan: svc.options.mode === "lan",
+    controlsEnabled,
+    supportsQueuedUploads: svc.supportsQueuedUploads,
+    fullAccess: svc.isFullAccess(latest),
+    deleteRestricted,
   };
   const projected =
     session.agent === "codex"
@@ -1080,8 +1279,17 @@ async function respondSessionCapabilities(
     ...projected,
     ...(planProgress && { planProgress: { live } }),
   };
-  assertCurrent?.();
-  return svc.json(res, 200, response, { capabilitiesOutsideScope: !stillAllowed });
+  const authorize = () => {
+    assertCurrent();
+    assertOwnerWaitCurrent?.();
+  };
+  authorize();
+  if (codex) delivery?.assertProtected();
+  delivery?.stage(res, authorize, refresh, session.workspace_id, requireStandalone);
+  return deliverSessionJson(svc, res, 200, response, {
+    capabilitiesOutsideScope: !stillAllowed,
+    protected: codex && !!svc.options.readDelivery,
+  });
 }
 
 export async function projectLive(

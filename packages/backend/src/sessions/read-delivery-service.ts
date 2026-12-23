@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES, RUNTIME_METHODS } from "@agentkib/runtime-protocol";
+import {
+  decodeReadRefusal,
+  HostReadRefusal,
+  REMOTE_ERROR_CODES,
+  RUNTIME_METHODS,
+} from "@agentkib/runtime-protocol";
+import { assertProjectedCapability, readDeliveryNow as now } from "./read-delivery-capability";
 import { protectPrivateDataDirectory } from "../private-data-path";
+import { isDeclaredRpcFailure, rpcFailure } from "../rpc";
 import {
   cancelReadDelivery,
   openReadDeliveryAuthority,
@@ -10,13 +17,27 @@ import {
 import {
   assertReadDeliverySource,
   handoffReadDelivery,
+  matchesReadDeliveryTarget,
   readDeliveryBinding,
+  readDeliveryDeleteAvailable,
+  sameReadDeliveryDeleteProof,
+  readDeliveryResultMatchesSession,
+  readDeliveryTarget,
   READ_DELIVERY_CANCEL,
   READ_DELIVERY_PREPARE,
   READ_DELIVERY_READ,
   type ReadDeliveryCandidate,
+  type ReadDeliveryDeleteProof,
+  type ReadDeliveryTarget,
+  type ReadDeliverySource,
 } from "./read-delivery-ipc";
-import { readDeliveryObservation, type ReadDeliveryObservation } from "./read-delivery-observation";
+import {
+  closeReadDeliveryObservation,
+  readDeliveryObservation,
+  readDeliveryObservationCurrent,
+  readDeliverySource,
+  type ReadDeliveryObservation,
+} from "./read-delivery-observation";
 import {
   readDeliveryBindingPattern,
   readDeliverySlotCount,
@@ -35,19 +56,19 @@ type Handoff = {
   readonly current: () => boolean;
   readonly expire: number;
   readonly evidence: ReadDeliveryObservation;
+  readonly source: ReadDeliverySource;
+  readonly target: ReadDeliveryTarget;
+  readonly deleteProof?: ReadDeliveryDeleteProof;
   prepared?: { ticket: ReadDeliveryTicket; binding: string };
 };
 
 type Reply = { result?: unknown; error?: unknown };
+type DispatchRead = (params: { host: unknown }) => Promise<Reply>;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
-}
-
-function now(): number {
-  return Number(process.hrtime.bigint() / 1_000_000n);
 }
 
 function requireCurrent(current: () => boolean): void {
@@ -89,16 +110,42 @@ export function isDirectReadDelivery(method: string, params: unknown): boolean {
 }
 
 function readFailure(error: unknown): Reply {
+  if (error instanceof HostReadRefusal) return { error: rpcFailure(null, error).error };
   const detail =
-    error instanceof Error &&
-    [
-      "invalid-request",
-      REMOTE_ERROR_CODES.codexHomeChanged,
-      REMOTE_ERROR_CODES.codexHomeUnavailable,
-    ].some((reason) => reason === error.message)
-      ? error.message
+    error instanceof Error && error.message === "invalid-request"
+      ? "invalid-request"
       : REMOTE_ERROR_CODES.sessionUnavailable;
   return { error: { code: -32000, message: "AgentKib command failed", data: { detail } } };
+}
+
+function safeReadDispatchFailure(error: unknown): Reply {
+  const structured = decodeReadRefusal(record(error)?.data);
+  if (structured) return readFailure(new HostReadRefusal(structured.code, structured.category));
+  return { error: rpcFailure(null, new Error("Backend operation failed")).error };
+}
+
+async function withinCollectionBudget<T>(dispatch: () => Promise<T>, expire: number): Promise<T> {
+  const remaining = expire - now();
+  if (remaining <= 0)
+    throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reply = await Promise.race([
+      dispatch(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible")),
+          remaining,
+        );
+        timer.unref();
+      }),
+    ]);
+    if (now() >= expire)
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+    return reply;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export class ReadDeliveryService {
@@ -121,7 +168,7 @@ export class ReadDeliveryService {
     method: PrivateMethod,
     params: unknown,
     admitted: () => boolean,
-    dispatch: () => Promise<Reply>,
+    dispatch: DispatchRead,
   ): Promise<Reply> {
     try {
       requireCurrent(admitted);
@@ -140,8 +187,13 @@ export class ReadDeliveryService {
       const { binding } = input;
       if (typeof binding !== "string" || !readDeliveryBindingPattern.test(binding))
         throw new Error("invalid-request");
+      if (!matchesReadDeliveryTarget(input.target, handoff.target))
+        throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
       try {
-        assertReadDeliverySource(handoff.evidence.source);
+        requireCurrent(() => sameReadDeliveryDeleteProof(input.deleteProof, handoff.deleteProof));
+        assertReadDeliverySource(handoff.source, handoff.target);
+        if (handoff.evidence.capability)
+          requireCurrent(() => readDeliveryObservationCurrent(handoff.evidence));
         requireCurrent(handoff.current);
         const ticket = this.authority.register(
           binding,
@@ -163,40 +215,64 @@ export class ReadDeliveryService {
   async direct<T>(
     admitted: () => boolean,
     dispatch: () => Promise<Reply>,
-    send: (reply: Reply) => T,
-  ): Promise<T> {
+    prepare: (reply: Reply) => {
+      bytes: Uint8Array;
+      current?: () => boolean;
+      handoff: () => T;
+    },
+  ): Promise<T | undefined> {
     const originalAuthority = this.authority.observe();
     const instance = this.authority.instance;
-    const evidence: ReadDeliveryObservation = {};
+    const expire = now() + readDeliveryTtlMs;
+    const evidence: ReadDeliveryObservation = { collectionDeadline: expire };
     let handingOff = false;
     try {
-      const reply = await readDeliveryObservation.run(evidence, dispatch);
-      requireCurrent(admitted);
-      if (!reply.error && evidence.witness) {
-        assertReadDeliverySource(evidence.source);
+      const reply = await readDeliveryObservation.run(evidence, () =>
+        withinCollectionBudget(dispatch, expire),
+      );
+      if (!admitted()) return;
+      const protectedRead = evidence.required || Boolean(evidence.witness);
+      const outbox = prepare(
+        protectedRead && reply.error ? safeReadDispatchFailure(reply.error) : reply,
+      );
+      const authorize = () => requireCurrent(() => admitted() && (outbox.current?.() ?? true));
+      authorize();
+      if (!reply.error && protectedRead) {
+        const scoped = record(reply.result)?.scope !== undefined;
+        assertProjectedCapability(evidence, reply.result, scoped);
+        requireCurrent(() => readDeliveryObservationCurrent(evidence));
+        const observed = () => readDeliveryObservationCurrent(evidence, true);
+        const source = readDeliverySource(evidence);
+        assertReadDeliverySource(source);
         const id = randomUUID();
-        const binding = readDeliveryBinding([id], Buffer.from(JSON.stringify(reply)));
-        const current = () => originalAuthority() && admitted() && evidence.witness!.current();
-        const ticket = this.authority.register(binding, current);
+        const binding = readDeliveryBinding(
+          [id, source.sessionId, source.workspaceId],
+          outbox.bytes,
+        );
+        const current = () => originalAuthority() && admitted() && observed();
+        const ticket = this.authority.register(binding, current, undefined, expire);
         return handoffReadDelivery(
           this.dataDir,
-          { id, instance, source: evidence.source },
+          { id, instance, source },
           ticket,
           binding,
-          () => requireCurrent(admitted),
+          authorize,
           () => {
             handingOff = true;
-            return send(reply);
+            return outbox.handoff();
           },
         );
       }
+      requireCurrent(() => now() < expire);
       handingOff = true;
-      return send(reply);
+      return outbox.handoff();
     } catch (error) {
       if (handingOff) throw error;
-      return send(readFailure(error));
+      if (now() >= expire) return;
+      const refusal = prepare(readFailure(error));
+      if (admitted() && (refusal.current?.() ?? true)) return refusal.handoff();
     } finally {
-      evidence.witness?.close();
+      closeReadDeliveryObservation(evidence);
     }
   }
 
@@ -204,60 +280,101 @@ export class ReadDeliveryService {
     client: object,
     params: unknown,
     admitted: () => boolean,
-    dispatch: () => Promise<Reply>,
+    dispatch: DispatchRead,
   ): Promise<Reply> {
-    const request = record(record(record(params)?.host)?.request);
-    if (
-      typeof request?.sessionId !== "string" ||
-      (request.operation !== "queue-list" && request.operation !== "capabilities")
-    )
-      throw new Error("invalid-request");
+    const target = readDeliveryTarget(params);
+    if (!target) throw new Error("invalid-request");
     this.#sweep();
     if (this.#candidates.size + this.#collecting >= readDeliverySlotCount)
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     const originalAuthority = this.authority.observe();
     const instance = this.authority.instance;
     const expire = now() + readDeliveryTtlMs;
-    const evidence: ReadDeliveryObservation = {};
+    const evidence: ReadDeliveryObservation = {
+      collectionDeadline: expire,
+      ...(target.deleteProtection === "same-ticket-v1" && { needsDeleteProtection: true }),
+    };
     let retained = false;
     this.#collecting++;
     try {
-      const reply = await readDeliveryObservation.run(evidence, dispatch);
-      if (reply.error) return reply;
-      requireCurrent(admitted);
-      if (!evidence.witness) return { result: { result: reply.result } };
-      assertReadDeliverySource(evidence.source);
-      const current = () => {
-        if (!admitted() || now() >= expire || !originalAuthority() || !evidence.witness?.current())
-          return false;
+      // The delivery ID belongs to the private envelope. Application routing
+      // sees only the existing strict host params, on either runtime transport.
+      const reply = await readDeliveryObservation.run(evidence, async (): Promise<Reply> => {
         try {
-          assertReadDeliverySource(evidence.source);
+          return await withinCollectionBudget(
+            () => dispatch({ host: record(params)?.host }),
+            expire,
+          );
+        } catch (error) {
+          return rpcFailure(null, error);
+        }
+      });
+      requireCurrent(admitted);
+      if (reply.error)
+        return isDeclaredRpcFailure(reply.error) ? reply : safeReadDispatchFailure(reply.error);
+      const scoped = record(record(params)?.host)?.scope !== undefined;
+      requireCurrent(() =>
+        readDeliveryResultMatchesSession(reply.result, target.sessionId, scoped),
+      );
+      if (!evidence.witness) {
+        if (evidence.required)
+          throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+        return { result: { result: reply.result, target } };
+      }
+      assertProjectedCapability(evidence, reply.result, scoped);
+      const id = randomUUID();
+      const needsProof =
+        target.deleteProtection === "same-ticket-v1" &&
+        readDeliveryDeleteAvailable(scoped ? record(reply.result)?.result : reply.result);
+      requireCurrent(() => target.role !== "capabilities" || target.deleteProtection !== undefined);
+      requireCurrent(() => Boolean(evidence.deleteProtection) === needsProof);
+      const deleteProof = evidence.deleteProtection && {
+        candidateId: id,
+        decision: evidence.deleteProtection.decision,
+      };
+      const source = readDeliverySource(evidence);
+      assertReadDeliverySource(source, target);
+      const current = () => {
+        if (
+          !admitted() ||
+          now() >= expire ||
+          !originalAuthority() ||
+          !readDeliveryObservationCurrent(evidence, true)
+        )
+          return false;
+        // Prepared protected capabilities carry the physical source to the actual
+        // delivery guard. Ordinary writes need only inspect published semantics.
+        if (evidence.capability) return true;
+        try {
+          assertReadDeliverySource(source);
           return true;
         } catch {
           return false;
         }
       };
+      requireCurrent(() => readDeliveryObservationCurrent(evidence));
       requireCurrent(current);
-      const id = randomUUID();
-      const handoff = { client, instance, expire, evidence, current };
+      const handoff = { client, instance, expire, evidence, current, target, source, deleteProof };
       this.#candidates.set(id, handoff);
       const candidate: ReadDeliveryCandidate = {
         id,
         instance,
-        ...(evidence.source && { source: evidence.source }),
+        target,
+        source,
+        ...(deleteProof && { deleteProof }),
       };
       retained = true;
-      return { result: { result: reply.result, candidate } };
+      return { result: { result: reply.result, target, candidate } };
     } finally {
       this.#collecting--;
-      if (!retained) evidence.witness?.close();
+      if (!retained) closeReadDeliveryObservation(evidence);
     }
   }
 
   #forget(id: string, handoff: Handoff, cancel = true): void {
     if (this.#candidates.get(id) !== handoff) return;
     this.#candidates.delete(id);
-    handoff.evidence.witness?.close();
+    closeReadDeliveryObservation(handoff.evidence);
     if (cancel && handoff.prepared) {
       try {
         const { ticket, binding } = handoff.prepared;

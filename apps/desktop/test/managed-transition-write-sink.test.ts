@@ -255,7 +255,7 @@ it.each([
   }
 });
 
-it.each(["normal", "reset revision", "jump revision", "change version"])(
+it.each(["normal", "reset revision", "cancel revision advance", "jump revision", "change version"])(
   "owns the serial queue revision and format independently of the update callback: %s",
   (change) => {
     const root = fixtureRoot();
@@ -267,6 +267,7 @@ it.each(["normal", "reset revision", "jump revision", "change version"])(
     const update = () =>
       store.update(key, (draft) => {
         if (change === "reset revision") draft.revision = 0;
+        if (change === "cancel revision advance") draft.revision--;
         if (change === "jump revision") draft.revision++;
         if (change === "change version") Reflect.set(draft, "version", 2);
       });

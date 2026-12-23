@@ -271,6 +271,8 @@ function applyLeadReportEffect<T>(lead: Lead, action: ReportDraftAction, apply: 
     if (decision.effect !== "allow-report-draft-effect")
       throw new Error("managed-report-effect-required");
     consumeTransitionPermit(decision.permit, action, subject, writes);
+    if (!draft.current()) throw new Error("managed-report-effect-required");
+    draft.current = captureManagedWriteEpoch(draft.database);
     draft.reports = structuredClone(next);
   }
   return result;

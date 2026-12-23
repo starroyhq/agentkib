@@ -165,6 +165,45 @@ it.each(["matching", "swap remaining", "extra turns"] as const)(
   },
 );
 
+it.each(["release", "rollback"] as const)(
+  "keeps the report write bound to the savepoint where it consumed the permission (%s)",
+  (finish) => {
+    const { root, sessionId, reread, before } = fixture();
+    const database = openManagedLedger(root)!;
+    try {
+      beginManagedLedgerWrite(database);
+      const entry = database.prepare("SELECT record FROM orchestration_leads WHERE session_id=?");
+      const raw = entry.get(sessionId)!.record as string;
+      const draft = structuredClone(before);
+      openLeadReportDraft(database, draft);
+      const evidence = permitReportRemoval(
+        database,
+        draft,
+        draft.reportDeliveries![0]!,
+        first,
+        "remove",
+      );
+      expect(evidence).toBeDefined();
+      database.exec("SAVEPOINT apply_report");
+      commitLeadReportEffect(draft, "clear", evidence!, () => draft.reportDeliveries!.shift());
+      if (finish === "rollback") database.exec("ROLLBACK TO apply_report");
+      database.exec("RELEASE apply_report");
+      draft.revision++;
+      const save = () => saveLeadWithReportCommit(database, sessionId, raw, draft, draft);
+      if (finish === "release") save();
+      else expect(save).toThrow("managed-report-effect-required");
+      database.exec("COMMIT");
+      expect(reread()).toEqual(
+        finish === "release"
+          ? { ...before, reportDeliveries: [second], revision: before.revision + 1 }
+          : before,
+      );
+    } finally {
+      database.close();
+    }
+  },
+);
+
 it.each([
   "restore parked",
   "discard parked",

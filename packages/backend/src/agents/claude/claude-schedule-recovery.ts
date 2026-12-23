@@ -17,6 +17,7 @@ import {
 import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 import { claudeAuthPause } from "./claude-dispatch-auth";
+import { transitionAuthority } from "../../sessions/transition-authority";
 
 export type TaskStartObserver = (
   sessionId: string,
@@ -481,10 +482,16 @@ export function recoverClaudeScheduleBoot(
   if (state.bootId === bootId) return;
   const unfinished = state.work.some(active) || state.goal?.status === "active";
   for (const item of state.work) {
+    const activation = transitionAuthority({
+      kind: "activation",
+      status: item.status === "dispatched" ? "dispatched" : "claimed",
+      durable: preserveUnprovenClaims ? "unknown" : "none",
+      requireConfirmation: requireQueueConfirmation && preserveUnprovenClaims,
+    });
     if (item.status === "claimed") {
       // A serial ACP queue has no durable distinction between a permit and in-flight preflight.
-      item.status = preserveUnprovenClaims ? "unknown" : "pending";
-      if (preserveUnprovenClaims) {
+      item.status = activation.effect === "activation-hold" ? "unknown" : "pending";
+      if (activation.effect === "activation-hold") {
         if (!state.paused) state.reason = unconfirmedQueuePause;
         state.paused = true;
         state.queueResumeRequired = true;

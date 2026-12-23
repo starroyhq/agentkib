@@ -208,7 +208,7 @@ function classify(
     transitionAuthority({
       kind: "facts",
       facts: { ...permits, H: candidate.personalQueue === "unverified" ? "X" : "P" },
-      action: "ordinary",
+      action: "recover",
     }).effect !== "allow"
   )
     return blocked("old-outcome-unconfirmed");

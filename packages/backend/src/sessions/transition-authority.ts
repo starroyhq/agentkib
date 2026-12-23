@@ -22,13 +22,15 @@ export type TransitionIntent =
   | {
       kind: "facts";
       facts: Readonly<EvidenceVector>;
-      action: "ordinary" | "replace";
+      action: TransitionAction;
+      proposal?: "ordinary" | "replace";
       proposalValid?: boolean;
     }
   | {
       kind: "attempt";
       observations: readonly AttemptEvidence[];
       facts: Pick<EvidenceVector, "H" | "B" | "G" | "W">;
+      action: TransitionAction;
       proposalValid?: boolean;
     }
   | {
@@ -36,7 +38,25 @@ export type TransitionIntent =
       stage: DeliveryStage;
       verdict: AttemptTransition;
       revoked: boolean;
+    }
+  | {
+      kind: "activation";
+      status: "claimed" | "dispatched";
+      durable: "settled" | "successor" | "unwritten" | "unknown" | "none";
+      requireConfirmation: boolean;
     };
+
+export type TransitionAction =
+  | "admit"
+  | "edit"
+  | "prepare"
+  | "claim"
+  | "handoff"
+  | "settle"
+  | "renumber"
+  | "withdraw"
+  | "retain"
+  | "recover";
 
 export type TransitionEffect =
   | "allow"
@@ -46,13 +66,15 @@ export type TransitionEffect =
   | "reject"
   | "preserve"
   | "retire-attempt"
-  | "wait-for-resume";
+  | "wait-for-resume"
+  | "activation-hold";
 
-export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> = {
-  effect: TransitionEffect;
-  verdict?: T;
-  transition?: DeliveryTransition;
-};
+export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> =
+  {
+    effect: TransitionEffect;
+    verdict?: T;
+    transition?: DeliveryTransition;
+  };
 
 const effectForVerdict: Readonly<Record<AttemptTransition, TransitionEffect>> = {
   accepted: "settle-delivery",
@@ -61,7 +83,9 @@ const effectForVerdict: Readonly<Record<AttemptTransition, TransitionEffect>> = 
   reject: "reject",
 };
 
-const effectForEvidence: Readonly<Record<"allow" | "retain" | "replace" | "reject", TransitionEffect>> = {
+const effectForEvidence: Readonly<
+  Record<"allow" | "retain" | "replace" | "reject", TransitionEffect>
+> = {
   allow: "allow",
   replace: "reserve-successor",
   retain: "hold",
@@ -79,6 +103,9 @@ export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "delivery" }>,
 ): Omit<TransitionDecision, "verdict"> & { transition: DeliveryTransition };
 export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "activation" }>,
+): Omit<TransitionDecision, "verdict">;
+export function transitionAuthority(
   intent: TransitionIntent,
 ): TransitionDecision<AttemptTransition | EvidenceVerdict> {
   if (intent.kind === "delivery") {
@@ -86,11 +113,23 @@ export function transitionAuthority(
     return { effect: transition, transition };
   }
 
+  if (intent.kind === "activation") {
+    if (intent.durable === "settled") return { effect: "settle-delivery" };
+    if (intent.durable === "successor") return { effect: "reserve-successor" };
+    if (intent.requireConfirmation || intent.durable === "unknown")
+      return { effect: "activation-hold" };
+    if (intent.status === "dispatched") return { effect: "activation-hold" };
+    return { effect: "allow" };
+  }
+
   if (intent.kind === "facts") {
-    const verdict = adjudicateEvidence(intent.facts, intent.action, intent.proposalValid);
+    const verdict = adjudicateEvidence(
+      intent.facts,
+      intent.proposal ?? (intent.action === "renumber" ? "replace" : "ordinary"),
+      intent.proposalValid,
+    );
     return { effect: effectForEvidence[verdict], verdict };
   }
   const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);
   return { effect: effectForVerdict[verdict], verdict };
 }
-

@@ -270,6 +270,7 @@ function adjudicateAcpReportAttempt(
   const settled = transitionAuthority({
     kind: "attempt",
     observations,
+    action: "settle",
     facts: {
       ...permits,
       H: proof === "matches" ? "P" : proof === "conflict" ? "X" : "M",
@@ -685,6 +686,7 @@ export class MessageLeadReports {
             }),
           ],
           facts: permits,
+          action: "recover",
         }).verdict === "replace" &&
         workerReportAttemptProof(database, sessionId, requestId, reportEvidence(target, batch)) ===
           "matches"

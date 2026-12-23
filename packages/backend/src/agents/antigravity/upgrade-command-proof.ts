@@ -55,6 +55,7 @@ export function hasAntigravityAcceptanceCounterevidence(
       kind: "attempt",
       observations: [observeAttempt(result, observation, scope, "P", { localQueue: queueControl })],
       facts: permits,
+      action: "handoff",
     }).verdict !== "accepted"
   );
 }

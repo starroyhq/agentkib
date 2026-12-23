@@ -296,6 +296,7 @@ function settleActivationReport(
     observations: [
       observeAttempt(result ?? undefined, evidence ?? undefined, scope, validEnvelope ? "P" : "M"),
     ],
+    action: "handoff",
     facts: {
       ...permits,
       H:
@@ -440,6 +441,7 @@ function retireActivationQueue(
     const verdict = transitionAuthority({
       kind: "attempt",
       observations: [observation],
+      action: "recover",
       facts: {
         ...permits,
         H: personalOriginVerified ? "P" : "X",

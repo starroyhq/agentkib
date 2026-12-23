@@ -1,8 +1,5 @@
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
-import {
-  observeAttempt,
-  permits,
-} from "./evidence-adjudication";
+import { observeAttempt, permits } from "./evidence-adjudication";
 import { transitionAuthority } from "./transition-authority";
 import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
@@ -256,8 +253,8 @@ export function assertSerialQueueWrite(
       ? "M"
       : "P";
   if (
-    transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "ordinary" })
-      .effect !== "allow"
+    transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==
+    "allow"
   )
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
@@ -326,6 +323,7 @@ function scheduledSettlement(
     verdict: transitionAuthority({
       kind: "attempt",
       observations,
+      action: "settle",
       facts: {
         ...permits,
         H: serialQueueItemMayAdvance(database, state.work, item, target) ? "P" : "X",
@@ -370,7 +368,7 @@ function unusedSerialAttempt(
   const G = item.outcomeUnconfirmed ? "M" : item.withdrawnBy ? "F" : "P";
   const R = readScheduledClaim(database, item.requestId) ? "X" : "P";
   return (
-    transitionAuthority({ kind: "facts", facts: { ...permits, H, G, R }, action: "ordinary" })
+    transitionAuthority({ kind: "facts", facts: { ...permits, H, G, R }, action: "claim" })
       .effect === "allow"
   );
 }

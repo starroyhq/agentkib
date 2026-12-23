@@ -869,7 +869,7 @@ export const consumerEdges = [
   edge(
     "ticket.private-dispatch",
     "T",
-    [service, "await dispatch({ host: record(params)?.host })"],
+    [service, "withinCollectionBudget("],
     "The outer channel and original private request metadata, plus the strictly parsed inner host arguments.",
     "A bad outer request or different connection cannot obtain a current ticket. RPC metadata does not become public session input.",
     [

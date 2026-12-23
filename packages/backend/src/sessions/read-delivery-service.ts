@@ -124,18 +124,14 @@ function safeReadDispatchFailure(error: unknown): Reply {
   return { error: rpcFailure(null, new Error("Backend operation failed")).error };
 }
 
-async function dispatchWithinCollectionBudget(
-  dispatch: DispatchRead,
-  params: { host: unknown },
-  expire: number,
-): Promise<Reply> {
+async function withinCollectionBudget<T>(dispatch: () => Promise<T>, expire: number): Promise<T> {
   const remaining = expire - now();
   if (remaining <= 0)
     throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
-      dispatch(params),
+    const reply = await Promise.race([
+      dispatch(),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible")),
@@ -144,6 +140,9 @@ async function dispatchWithinCollectionBudget(
         timer.unref();
       }),
     ]);
+    if (now() >= expire)
+      throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
+    return reply;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -224,10 +223,13 @@ export class ReadDeliveryService {
   ): Promise<T | undefined> {
     const originalAuthority = this.authority.observe();
     const instance = this.authority.instance;
-    const evidence: ReadDeliveryObservation = { collectionDeadline: now() + readDeliveryTtlMs };
+    const expire = now() + readDeliveryTtlMs;
+    const evidence: ReadDeliveryObservation = { collectionDeadline: expire };
     let handingOff = false;
     try {
-      const reply = await readDeliveryObservation.run(evidence, dispatch);
+      const reply = await readDeliveryObservation.run(evidence, () =>
+        withinCollectionBudget(dispatch, expire),
+      );
       if (!admitted()) return;
       const protectedRead = evidence.required || Boolean(evidence.witness);
       const outbox = prepare(
@@ -248,12 +250,7 @@ export class ReadDeliveryService {
           outbox.bytes,
         );
         const current = () => originalAuthority() && admitted() && observed();
-        const ticket = this.authority.register(
-          binding,
-          current,
-          undefined,
-          evidence.capability ? evidence.collectionDeadline : undefined,
-        );
+        const ticket = this.authority.register(binding, current, undefined, expire);
         return handoffReadDelivery(
           this.dataDir,
           { id, instance, source },
@@ -266,10 +263,12 @@ export class ReadDeliveryService {
           },
         );
       }
+      requireCurrent(() => now() < expire);
       handingOff = true;
       return outbox.handoff();
     } catch (error) {
       if (handingOff) throw error;
+      if (now() >= expire) return;
       const refusal = prepare(readFailure(error));
       if (admitted() && (refusal.current?.() ?? true)) return refusal.handoff();
     } finally {
@@ -302,9 +301,8 @@ export class ReadDeliveryService {
       // sees only the existing strict host params, on either runtime transport.
       const reply = await readDeliveryObservation.run(evidence, async (): Promise<Reply> => {
         try {
-          return await dispatchWithinCollectionBudget(
-            dispatch,
-            { host: record(params)?.host },
+          return await withinCollectionBudget(
+            () => dispatch({ host: record(params)?.host }),
             expire,
           );
         } catch (error) {

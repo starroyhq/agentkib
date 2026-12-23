@@ -22,6 +22,7 @@ import type { DeleteProtectionDecision } from "./read-delivery-ipc";
 type ExternalReadEvidence<T> = { proof: T; current: () => boolean };
 
 export type ReadDeliveryObservation = {
+  closed?: true;
   witness?: QueueReadWitness;
   capability?: CapabilityReadClaim;
   capabilityRequired?: true;
@@ -52,7 +53,7 @@ export const readDeliveryObservation = new AsyncLocalStorage<ReadDeliveryObserva
 /** Transfer the original witness at provider exit, including after asynchronous native reads. */
 export function closeOrTransferQueueRead(witness: QueueReadWitness): void {
   const observation = readDeliveryObservation.getStore();
-  if (!observation || observation.witness) witness.close();
+  if (!observation || observation.closed || observation.witness) witness.close();
   else observation.witness = witness;
 }
 
@@ -146,7 +147,7 @@ export function captureReadDeliveryDeleteProtection(
   evidence: NonNullable<ReadDeliveryObservation["deleteProtection"]>,
 ): void {
   const observation = readDeliveryObservation.getStore();
-  if (!observation?.needsDeleteProtection || observation.deleteProtection) {
+  if (!observation?.needsDeleteProtection || observation.closed || observation.deleteProtection) {
     evidence.close();
     throw executableEvidenceUnavailable();
   }
@@ -154,6 +155,8 @@ export function captureReadDeliveryDeleteProtection(
 }
 
 export function closeReadDeliveryObservation(observation: ReadDeliveryObservation): void {
+  if (observation.closed) return;
+  observation.closed = true;
   observation.witness?.close();
   observation.deleteProtection?.close();
 }

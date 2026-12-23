@@ -45,6 +45,7 @@ import {
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
 import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
+import { checkedCodexExecutionDirectory } from "../../../packages/backend/src/agents/codex/codex-execution-directory";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -9168,10 +9169,15 @@ describe("Codex automatic CLI continuation", () => {
       assertHome: () => f.home,
       homeEntry: () => f.home,
       userHomeEntries: () => [f.home, f.root],
-      cwd: () => f.workspace,
+      cwd: (_record, _observeEntry, observeSafety) =>
+        checkedCodexExecutionDirectory(f.workspace, { HOME: f.root }, observeSafety),
     };
     expect(() => codexQueueLocation({ store: f.store }, record, checks)).not.toThrow();
-    const unsafe = { ...checks, cwd: () => f.root };
+    const unsafe = {
+      ...checks,
+      cwd: (_record, _observeEntry, observeSafety) =>
+        checkedCodexExecutionDirectory(f.root, { HOME: f.root }, observeSafety),
+    };
     expect(() => codexQueueLocation({ store: f.store }, record, unsafe)).toThrow(
       expect.objectContaining({
         refusal: expect.objectContaining({ code: REMOTE_ERROR_CODES.codexSessionDirectoryUnsafe }),

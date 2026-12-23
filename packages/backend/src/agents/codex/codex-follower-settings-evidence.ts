@@ -1,13 +1,20 @@
 import path from "node:path";
+import { canonicalize, lexicalPathIdentity } from "../../paths";
 import {
   assertReadDeliveryExecutables,
   executableEvidenceUnavailable,
   observeReadDeliveryExecutables,
+  observeReadDeliveryFile,
 } from "../../sessions/read-delivery-executable";
 import {
   captureReadDeliverySettings,
   readDeliveryObservation,
 } from "../../sessions/read-delivery-observation";
+import {
+  assertReadDeliveryDirectory,
+  requireReadDeliveryDirectory,
+  type ReadDeliveryDirectoryIdentity,
+} from "../../sessions/read-delivery-source";
 import type { CodexAppServerReader } from "./codex-app-server";
 import { CodexCatalogCache } from "./codex-catalog-cache";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
@@ -55,6 +62,8 @@ type CatalogSource = Readonly<{
   stamp: string;
   request: CatalogInput;
   proof: ReturnType<typeof observeReadDeliveryExecutables>;
+  directory: ReadDeliveryDirectoryIdentity;
+  configs: readonly ConfigInput[];
   owner: CatalogOwner;
   state: { result?: CatalogState; content?: object; pending?: CatalogResult };
 }>;
@@ -67,6 +76,28 @@ type CatalogResult = Readonly<{
 
 function catalogInputs({ executable, home, cwd, settings }: CatalogInput) {
   return JSON.stringify([executable, home, cwd, settings.modelProvider]);
+}
+
+type ConfigInput = ReturnType<typeof sampleConfigInput>;
+
+function sampleConfigInput(file: string) {
+  const sample = observeReadDeliveryFile(file);
+  let destination = file;
+  if (sample.physical) destination = sample.physical;
+  else if (sample.absent) {
+    // Existing parent aliases identify the same absent file as well as an existing one.
+    try {
+      destination = path.join(canonicalize(path.dirname(file)), path.basename(file));
+    } catch {
+      // The cwd and logical file entry still bind a missing or inaccessible parent.
+    }
+  }
+  return {
+    proof: sample.proof,
+    destination: lexicalPathIdentity(destination),
+    entity: sample.stat && `${sample.stat.dev}:${sample.stat.ino}`,
+    stamp: sample.targetStamp ?? sample.proof[0]?.[1],
+  };
 }
 
 /** A model list may be reused, but only its producer may admit or replace it. */
@@ -89,25 +120,29 @@ export class CodexFollowerSettingsEvidence {
 
   source(request: CatalogInput): CatalogSource {
     const { executable, home, cwd } = request;
-    const paths = [
-      executable,
-      cwd,
-      ...codexBundledExecutableEntries([executable]),
-      path.join(home, "config.toml"),
-      path.join(cwd, ".codex", "config.toml"),
-    ];
+    const paths = [executable, ...codexBundledExecutableEntries([executable])];
+    const directory = requireReadDeliveryDirectory("execution-directory", cwd);
     const credentials = sampleCodexCredentialFile(home);
     if (!credentials.proof || (!credentials.absent && !credentials.stat?.isFile()))
       throw executableEvidenceUnavailable();
     let proof: CatalogSource["proof"];
+    let configs: CatalogSource["configs"];
     try {
-      proof = Object.freeze([...observeReadDeliveryExecutables(paths), ...credentials.proof]);
+      configs = [
+        sampleConfigInput(path.join(home, "config.toml")),
+        sampleConfigInput(path.join(cwd, ".codex", "config.toml")),
+      ];
+      proof = Object.freeze([
+        ...observeReadDeliveryExecutables(paths),
+        ...configs.flatMap((config) => config.proof),
+        ...credentials.proof,
+      ]);
     } catch {
       throw executableEvidenceUnavailable();
     }
-    this.#invalidateChangedSources(proof);
+    this.#invalidateChangedSources(proof, configs);
     const key = catalogInputs(request);
-    const stamp = JSON.stringify(proof);
+    const stamp = JSON.stringify([proof, directory.identity, directory.canonical]);
     const existing = this.#sources.get(key)?.deref();
     if (existing?.observed?.stamp === stamp) return existing.observed;
     const owner: CatalogOwner = existing ?? {};
@@ -119,6 +154,8 @@ export class CodexFollowerSettingsEvidence {
         settings: Object.freeze({ modelProvider: request.settings.modelProvider }),
       }),
       proof,
+      directory,
+      configs,
       owner,
       state: {},
     });
@@ -137,15 +174,27 @@ export class CodexFollowerSettingsEvidence {
   }
 
   /** A shared physical input changes every source that observed that input. */
-  #invalidateChangedSources(proof: CatalogSource["proof"]): void {
+  #invalidateChangedSources(
+    proof: CatalogSource["proof"],
+    configs: CatalogSource["configs"],
+  ): void {
     const current = new Map(proof);
     for (const reference of this.#sources.values()) {
       const owner = reference.deref();
       const observed = owner?.observed;
       if (!owner || !observed) continue;
-      const changed = observed.proof.some(
-        ([entry, stamp]) => current.has(entry) && current.get(entry) !== stamp,
-      );
+      const changed =
+        observed.proof.some(
+          ([entry, stamp]) => current.has(entry) && current.get(entry) !== stamp,
+        ) ||
+        observed.configs.some((before) =>
+          configs.some(
+            (now) =>
+              (before.destination === now.destination ||
+                (before.entity !== undefined && before.entity === now.entity)) &&
+              before.stamp !== now.stamp,
+          ),
+        );
       if (changed) {
         owner.observed = undefined;
         owner.published = undefined;
@@ -161,7 +210,11 @@ export class CodexFollowerSettingsEvidence {
     if (protectedRead)
       captureReadDeliverySettings({
         proof: source.proof,
-        current: () => this.#current(source) && currentReadback() && currentCatalog(),
+        current: () =>
+          this.#current(source) &&
+          this.#directoryCurrent(source) &&
+          currentReadback() &&
+          currentCatalog(),
       });
 
     return async () => {
@@ -219,6 +272,15 @@ export class CodexFollowerSettingsEvidence {
     return source.owner.observed === source && source.owner.published === source;
   }
 
+  #directoryCurrent(source: CatalogSource): boolean {
+    try {
+      assertReadDeliveryDirectory(source.directory);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   #contentsCurrent(source: CatalogSource, result: CatalogResult): boolean {
     return (
       this.#current(source) &&
@@ -230,6 +292,7 @@ export class CodexFollowerSettingsEvidence {
   #assertSource(source: CatalogSource): void {
     if (!this.#current(source)) throw executableEvidenceUnavailable();
     assertReadDeliveryExecutables(source.proof);
+    assertReadDeliveryDirectory(source.directory);
   }
 
   #read(source: CatalogSource, force = false): Promise<CatalogResult> {

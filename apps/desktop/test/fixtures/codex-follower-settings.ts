@@ -17,7 +17,8 @@ export function settingsFixture(snapshotDirectory?: (f: ReturnType<typeof fixtur
   let elapsed = 0;
   const now = vi.spyOn(Date, "now").mockImplementation(() => realTime() + elapsed);
   const f = fixture(true);
-  vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
+  if (process.platform !== "darwin")
+    vi.spyOn(codexFollowerLocks, "acquireCodexFollowerOperationLock").mockReturnValue(() => {});
   const executable = join(f.root, "tools", "Codex.app", "Contents", "Resources", "codex");
   mkdirSync(dirname(executable), { recursive: true });
   writeFileSync(executable, "catalog-program fixture");

@@ -25,7 +25,7 @@ export async function readProtectedCapability<T extends { sessionId: string }>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     if (observation) {
-      if (observation.capability || observation.witness) throw unavailable();
+      if (observation.closed || observation.capability || observation.witness) throw unavailable();
       observation.witness = witness;
       observation.capability = { sessionId };
     }

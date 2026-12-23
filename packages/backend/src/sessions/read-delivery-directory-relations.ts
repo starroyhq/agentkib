@@ -35,7 +35,7 @@ const predicates = {
   "alias-home-agreement": "equals",
   "alias-cwd-in-workspace": "contains",
   "alias-managed-cwd-agreement": "equals",
-  "execution-directory-not-user-home": "different",
+  "execution-directory-is-user-home": "equals",
 } as const;
 type Relation = keyof typeof predicates;
 type Operand = ReadDeliveryDirectoryState & { readonly entry: string };
@@ -71,9 +71,7 @@ function matches(relation: Relation, left: Operand, right: Operand): boolean {
     right.state === "directory" &&
     (predicates[relation] === "equals"
       ? lexicalPathIdentity(left.canonical) === lexicalPathIdentity(right.canonical)
-      : predicates[relation] === "different"
-        ? lexicalPathIdentity(left.canonical) !== lexicalPathIdentity(right.canonical)
-        : withinIdentity(lexicalPathIdentity(right.canonical), lexicalPathIdentity(left.canonical)))
+      : withinIdentity(lexicalPathIdentity(right.canonical), lexicalPathIdentity(left.canonical)))
   );
 }
 
@@ -148,7 +146,9 @@ export function assertReadDeliveryDirectoryRelations(
   };
   for (const claim of proof) {
     if (!claim || !Object.hasOwn(predicates, claim.relation)) throw unavailable();
-    if (matches(claim.relation, confirm(claim.left), confirm(claim.right)) !== claim.matches)
-      throw unavailable();
+    // The excluded home contributes only equality, so another unrelated home is equivalent.
+    const left = confirm(claim.left);
+    const right = confirm(claim.right);
+    if (matches(claim.relation, left, right) !== claim.matches) throw unavailable();
   }
 }

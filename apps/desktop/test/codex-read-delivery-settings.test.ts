@@ -1,10 +1,12 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
 import { CodexFollowerSettingsEvidence } from "../../../packages/backend/src/agents/codex/codex-follower-settings-evidence";
+import { acquireCodexFollowerOperationLock } from "../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
 import {
   readDeliveryObservation,
   type ReadDeliveryObservation,
@@ -307,6 +309,22 @@ it("reloads a model catalog after the physical cwd is replaced", async () => {
   expect(f.methods.filter((method) => method === "model/list")).toHaveLength(2);
 });
 
+it("keeps a catalog source valid when an unrelated cwd file changes", async () => {
+  const f = settingsFixture();
+  const initial = await f.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.summary.id,
+  });
+  expect(initial.models).toMatchObject([{ id: "model-a" }]);
+  writeFileSync(join(f.workspace, "ordinary.txt"), "unrelated");
+  const current = await f.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.summary.id,
+  });
+  expect(current.models).toMatchObject([{ id: "model-a" }]);
+  expect(f.methods.filter((method) => method === "model/list")).toHaveLength(1);
+});
+
 it("invalidates all sources sharing HOME config while isolating project config", async () => {
   const f = settingsFixture();
   const evidence = new CodexFollowerSettingsEvidence(f.root, {
@@ -338,6 +356,44 @@ it("invalidates all sources sharing HOME config while isolating project config",
   expect(changed.key).not.toBe(second.key);
   expect(evidence.matches(first, first.request)).toBe(false);
   expect(evidence.matches(second, second.request)).toBe(false);
+});
+
+it("invalidates sources that reach the same config through a physical alias", async () => {
+  const f = settingsFixture();
+  const homeConfig = join(f.home, "config.toml");
+  writeFileSync(homeConfig, "initial");
+  const otherWorkspace = join(f.root, "aliased-project");
+  mkdirSync(join(otherWorkspace, ".codex"), { recursive: true });
+  symlinkSync(homeConfig, join(otherWorkspace, ".codex", "config.toml"));
+  const evidence = new CodexFollowerSettingsEvidence(f.root, {
+    requestMany: async () => [{ config: { model_provider: "openai" } }, { data: [supportedModel] }],
+  });
+  const request = (cwd: string) => ({
+    executable: f.executable,
+    home: f.home,
+    cwd,
+    settings: { modelProvider: "openai" as const },
+  });
+  const first = evidence.source(request(f.workspace));
+  const second = evidence.source(request(otherWorkspace));
+  writeFileSync(homeConfig, "changed");
+  evidence.source(request(otherWorkspace));
+  expect(evidence.matches(first, first.request)).toBe(false);
+  expect(evidence.matches(second, second.request)).toBe(false);
+});
+
+it.skipIf(process.platform !== "darwin")("uses the native follower lock on macOS", () => {
+  const root = mkdtempSync(join(tmpdir(), "ak-codex-lock-test-"));
+  try {
+    const endpoint = join(root, "ipc.sock");
+    const release = acquireCodexFollowerOperationLock(endpoint, "fixture-thread");
+    expect(() => acquireCodexFollowerOperationLock(endpoint, "fixture-thread")).toThrow();
+    release();
+    const next = acquireCodexFollowerOperationLock(endpoint, "fixture-thread");
+    next();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it.each(["auth.json", "config.toml"] as const)(

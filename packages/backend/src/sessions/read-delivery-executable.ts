@@ -23,15 +23,20 @@ function readFileEvidence(entry: string): {
   stamp: string;
   stat?: BigIntStats;
   absent?: true;
+  physical?: string;
+  targetStamp?: string;
 } {
   try {
     const link = lstatSync(entry, { bigint: true });
     const physical = canonicalize(entry);
     const target = statSync(physical, { bigint: true });
     if (canonicalize(entry) !== physical) throw executableEvidenceUnavailable();
+    const targetIdentity = fileIdentity(target);
     return {
-      stamp: JSON.stringify([physical, fileIdentity(link), fileIdentity(target)]),
+      stamp: JSON.stringify([physical, fileIdentity(link), targetIdentity]),
       stat: target,
+      physical,
+      targetStamp: JSON.stringify(targetIdentity),
     };
   } catch (error) {
     const code = error instanceof Error && "code" in error ? error.code : undefined;
@@ -45,9 +50,9 @@ function readFileEvidence(entry: string): {
 /** Return the version input and the handoff proof from the same physical sample. */
 export function observeReadDeliveryFile(file: string) {
   const entry = path.resolve(file);
-  const { stamp, stat, absent } = readFileEvidence(entry);
+  const { stamp, stat, absent, physical, targetStamp } = readFileEvidence(entry);
   const proof: ReadDeliveryExecutables = Object.freeze([Object.freeze([entry, stamp] as const)]);
-  return { proof, stat, absent: absent === true };
+  return { proof, stat, absent: absent === true, physical, targetStamp };
 }
 
 export function executableEvidenceUnavailable() {

@@ -45,6 +45,8 @@ it("enforces the collection budget at the real read-delivery service boundary", 
   const f = fixture(true);
   const service = openReadDeliveryService(f.root);
   const pending = Promise.withResolvers<unknown>();
+  let calls = 0;
+  let finished = false;
   try {
     const reply = service.request(
       {},
@@ -55,12 +57,60 @@ it("enforces the collection budget at the real read-delivery service boundary", 
       },
       () => true,
       async () => {
-        await pending.promise;
+        calls++;
+        if (calls === 1) await pending.promise;
+        finished = true;
         return { result: { sessionId: f.summary.id, features: {} } };
       },
     );
     await vi.advanceTimersByTimeAsync(10_001);
     await expect(reply).resolves.toMatchObject({ error: expect.anything() });
+    expect(calls).toBe(1);
+    expect(finished).toBe(false);
+    const next = await service.request(
+      {},
+      READ_DELIVERY_READ,
+      {
+        deliveryRequestId: randomUUID(),
+        host: { request: { operation: "capabilities", sessionId: f.summary.id } },
+      },
+      () => true,
+      async () => ({ result: { sessionId: f.summary.id, features: {} } }),
+    );
+    expect(next.error).toBeUndefined();
+    expect(calls).toBe(1);
+    pending.resolve(undefined);
+  } finally {
+    service.close();
+    vi.useRealTimers();
+  }
+});
+
+it("enforces the same collection budget for desktop direct delivery", async () => {
+  vi.useFakeTimers();
+  const f = fixture(true);
+  const service = openReadDeliveryService(f.root);
+  const pending = Promise.withResolvers<unknown>();
+  let handed: unknown;
+  try {
+    const direct = service.direct(
+      () => true,
+      async () => {
+        await pending.promise;
+        return { result: "late" };
+      },
+      (reply) => ({
+        bytes: new TextEncoder().encode(JSON.stringify(reply)),
+        handoff: () => {
+          handed = reply;
+          return reply;
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(10_001);
+    const result = await direct;
+    expect(result).toBeUndefined();
+    expect(handed).toBeUndefined();
     pending.resolve(undefined);
   } finally {
     service.close();

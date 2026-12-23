@@ -100,7 +100,10 @@ import {
   rememberPending,
   type PendingControl,
 } from "./pending-controls";
-import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
+import {
+  useAcceptedControlNotice,
+  usePendingSessionOutcomes,
+} from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import {
   hasIdleSendProjection,
@@ -131,6 +134,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
+import * as stopAdmissionModel from "./session-stop-admission";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
@@ -208,6 +212,7 @@ import {
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
 import type { SessionDegradationDraft } from "../../agents/session-degradation";
 import * as turnControls from "../../agents/session-turn-controls";
+import { controllerDisplayFields } from "./session-controller-display";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -428,6 +433,7 @@ export function useSessionController<Words extends ControllerWords>(
     beginRefresh,
     finishControlRefresh,
     captureControlEvidence,
+    stopAdmission,
     captureScope,
     sendFenced,
     activeAdmission,
@@ -451,6 +457,7 @@ export function useSessionController<Words extends ControllerWords>(
   } = useDeferredSessionRefresh(generation, selection, accessRef, setControlReady, catalogSessions);
   const { setLive, liveValue, controlProjection, approvalRetry } = useSessionLiveProjection(
     observeLive,
+    stopAdmission.invalidate,
     client,
     sessionImages,
     publishLive,
@@ -473,7 +480,6 @@ export function useSessionController<Words extends ControllerWords>(
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
-    // Resolve history and pagination before publishing so React cannot replay their updates.
     const next = typeof update === "function" ? update(pageValue.current) : update;
     pageValue.current = next;
     const coverage = nativeCoverage.current;
@@ -491,7 +497,6 @@ export function useSessionController<Words extends ControllerWords>(
     const nextState = historyPageState(next, pagination);
     publishPage((state) => retainHistoryPageState(state, nextState));
   }, []);
-  // The byte- and count-bounded cache fills the reader while its fresh history loads.
   const [pageCache] = useState(
     () => retention?.pageCache ?? createTranscriptPageCache<ConversationEventPage>(),
   );
@@ -511,7 +516,6 @@ export function useSessionController<Words extends ControllerWords>(
     },
     [pageCache, canRetainPage, warmStreams],
   );
-  // Route teardown must park the stream before its passive subscription cleanup.
   useLayoutEffect(() => {
     if (!retention) return;
     return () => {
@@ -519,15 +523,12 @@ export function useSessionController<Words extends ControllerWords>(
       retention.publishLive(undefined);
     };
   }, [retention, parkSelectedSession]);
-  // The last accepted catalog, so the program-started sessions option can re-filter it.
   const catalogWorkspaceIds = useRef<ReadonlySet<string>>(new Set());
   const catalogRecords = useRef<ConversationSessionSummary[] | undefined>(undefined);
   const [ownShowExecution, setShowExecution] = useState(false);
-  // A host that owns the directory option passes it in; the Web catalog keeps its own.
   const showExecution = controlledShowExecution ?? ownShowExecution;
   const showExecutionValue = useRef(showExecution);
   const excludedIds = useRef<ReadonlySet<string>>(new Set());
-  // Manual refresh and catalog notifications share an order older responses cannot undo.
   const catalogReadOrder = useRef(0);
   const catalogReadUpdates = useRef<
     Map<string, ConversationCatalogPatch["updates"][number]> | undefined
@@ -541,7 +542,6 @@ export function useSessionController<Words extends ControllerWords>(
     const readable = sessions.filter((session) => session.availability === "readable");
     readableSessionIds.current = new Set(readable.map((session) => session.id));
     setPendingSessions((previous) => {
-      // Derived badges stay separate from durable unknown receipts and readable summaries.
       const next: Record<string, boolean> = {};
       for (const session of readable) {
         const pending = session.pendingInteraction ?? previous[session.id];
@@ -789,7 +789,6 @@ export function useSessionController<Words extends ControllerWords>(
     parkSelectedSession();
     warmNavigation.current.resume = undefined;
     cancelForkNavigation();
-    // On Web, an empty directory can mount before its initial catalog resolves.
     if (desktop || selection.current) {
       generation.current++;
       readinessEpoch.current++;
@@ -837,14 +836,12 @@ export function useSessionController<Words extends ControllerWords>(
           : previous;
       if (patch) records = applyScopedCatalogPatch(records, patch, catalogWorkspaceIds.current);
       const readableEvidence = readableCatalogEvidence(records, !!snapshot, patch);
-      // The desktop observer already reconciled the snapshot in its current read scope.
       records = mergeCatalogSessions(
         observed ? [] : (prior ?? []),
         records,
         snapshot?.incompleteSources,
         snapshot?.complete === false && !snapshot.incompleteSources?.length,
       );
-      // Web distinguishes an incomplete first snapshot from a usable directory.
       const usable =
         desktop || snapshot?.complete !== false || previous !== undefined || records.length > 0;
       const readable = new Set(
@@ -860,7 +857,6 @@ export function useSessionController<Words extends ControllerWords>(
       const selectedId = selection.current;
       const visibility = { execution: showExecutionValue.current, selectedId, previous };
       const { excluded, visible } = catalogVisibility(records, isSessionListed, visibility);
-      // Fence stale control callbacks before publishing React state.
       excludedIds.current = excluded;
       if (observeWorkspace(visible, snapshot?.complete !== false, verifying)) renewStream();
       catalogSessions.current = visible;
@@ -1006,7 +1002,6 @@ export function useSessionController<Words extends ControllerWords>(
         refreshFlight.current?.generation === visit &&
         refreshFlight.current.readiness === epoch &&
         !refreshFlight.current.presentationOnly;
-      // Read again so other components sharing this tab's scope see the same fence.
       durablePending.current = readPending(scope);
       const newestInputs = newestPendingInputIds(durablePending.current);
       const pending = durablePending.current.filter(
@@ -1021,8 +1016,6 @@ export function useSessionController<Words extends ControllerWords>(
       let resolvedSettingsRequest: string | undefined;
       await Promise.all(
         pending.map(async (entry) => {
-          // An awaited write is still in progress. Reconcile it after its response is lost,
-          // or after its visit/runtime changes, rather than blocking on its own receipt.
           if (awaitsReceiptResponse(entry.requestId) || outcomeReads.current.has(entry.requestId))
             return;
           outcomeReads.current.add(entry.requestId);
@@ -1070,7 +1063,10 @@ export function useSessionController<Words extends ControllerWords>(
             outcomeDrafts.current.delete(entry.requestId);
             sendPreviews.settleReceipt(scope, entry, result, client);
             if (result.status === "accepted") settleResources(draft?.resourceSelections);
-            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched) draft?.onRefused?.();
+            if (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched)
+              entry.kind === "stop" && entry.sessionId
+                ? stopAdmission.refuse(entry.sessionId, entry.requestId)
+                : draft?.onRefused?.();
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1183,6 +1179,7 @@ export function useSessionController<Words extends ControllerWords>(
       setControlReady,
       recordInteractionOutcome,
       settleResources,
+      stopAdmission.refuse,
     ],
   );
   const refresh = useCallback<SessionRefresh>(
@@ -1236,7 +1233,6 @@ export function useSessionController<Words extends ControllerWords>(
           epoch === readinessEpoch.current &&
           accessRef.current?.status === "approved"
         ) {
-          // The newer catalog access read may have been discarded with its stream.
           await restart(preserveHistory);
           return;
         }
@@ -1335,6 +1331,12 @@ export function useSessionController<Words extends ControllerWords>(
               setLive(state, undefined, false, {
                 source: "read",
                 started,
+                stopVerified: stopAdmissionModel.stopReadVerified(
+                  currentRefresh(),
+                  contention,
+                  readContention.current.version,
+                  !!controlReconciliationPending.current,
+                ),
                 publish: !!(
                   flight.presentationOnly &&
                   streamReady.current &&
@@ -1358,6 +1360,17 @@ export function useSessionController<Words extends ControllerWords>(
             historyRead.type === "failed" &&
             !matchesPendingApproval(controlProjection.current, state, id, approvalTrigger)
           ) {
+            stopAdmissionModel.observeStopAfterHistoryFailure(
+              state,
+              observeLive,
+              activeAdmission(),
+              stopAdmissionModel.stopReadVerified(
+                currentRefresh(),
+                contention,
+                readContention.current.version,
+                !!controlReconciliationPending.current,
+              ),
+            );
             if (!approvalTrigger) {
               approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
                 approvalRetry.current = undefined;
@@ -1369,7 +1382,8 @@ export function useSessionController<Words extends ControllerWords>(
                 )
                   void refreshCurrent(false, true, false, signal, { approvalTrigger: trigger });
               });
-              approvalRetry.current?.(controlProjection.current);
+              if (approvalRetry.current) approvalRetry.current(controlProjection.current);
+              else stopAdmission.verifyPresentation();
             }
             return;
           }
@@ -1408,7 +1422,6 @@ export function useSessionController<Words extends ControllerWords>(
           if ((e instanceof ApiError && e.code === "operation_busy") || isStaleCatalogRead(e)) {
             if (g !== generation.current || epoch !== readinessEpoch.current) return;
             invalidateControlEvidence();
-            // Retry observation under the original fence.
             net.noteHostBusy(g);
             deferredRefresh.current = {
               generation: g,
@@ -1416,7 +1429,6 @@ export function useSessionController<Words extends ControllerWords>(
               sessionId: selection.current,
               resume: () => (net.startRevalidationWatch(g), void restart(true)),
             };
-            // Consume a settlement that arrived while the busy response was in transit.
             if (
               wake !== refreshWake.current ||
               (contention !== readContention.current.version &&
@@ -1488,8 +1500,6 @@ export function useSessionController<Words extends ControllerWords>(
   }, [refresh, net]);
   useEffect(() => {
     if (access?.status !== "pending") return;
-    // Pending pairing precedes authenticated subscriptions. This checks only
-    // the grant transition; conversation state always arrives as native events.
     const timer = setInterval(
       () =>
         void syncAccess()
@@ -1524,8 +1534,6 @@ export function useSessionController<Words extends ControllerWords>(
             accessRef.current.protocolVersion !== 2
           )
             return false;
-          // Navigation invalidates reads, but does not consume a global catalog
-          // notification. Re-read under the current generation and authorization.
           crossedNavigation = true;
           dirty = true;
           return true;
@@ -1597,13 +1605,9 @@ export function useSessionController<Words extends ControllerWords>(
               await reconcilePending();
               retryAfterControl = false;
               if (active() && g === generation.current)
-                // Management receipts have their own consumer, including creation
-                // without a selected session. Reconnects must reconcile those too.
                 publishSessionInvalidation(client, "", ["receipts"]);
             } catch (error) {
               if (active() && !retryInvalidated(g)) {
-                // Read contention is not an uncertain command outcome. Wait for a
-                // settlement/catalog event without fencing the selected conversation.
                 if (
                   (error instanceof ApiError && error.code === "operation_busy") ||
                   isStaleCatalogRead(error)
@@ -1790,7 +1794,6 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
       } catch (error) {
-        // Older hosts have no transport-fence abandonment endpoint.
         if (!(error instanceof ApiError && error.status === 404)) throw error;
       }
       if (scope !== durableScope.current) return;
@@ -1874,6 +1877,7 @@ export function useSessionController<Words extends ControllerWords>(
     setPage,
     readSettingsControls,
     onControlChanged: (sessionId) => {
+      stopAdmission.invalidate();
       void reconcilePending(sessionId).catch((error) => fail(error));
     },
   });
@@ -2075,8 +2079,6 @@ export function useSessionController<Words extends ControllerWords>(
     try {
       await client.request("pair", { code, name: name.trim() || "Web" });
       if (g !== generation.current) return;
-      // The host consumed the code. A later status-refresh failure must not
-      // invite resubmitting that one-time code as though pairing was rejected.
       setCode("");
       await refresh();
     } catch (e) {
@@ -2120,31 +2122,8 @@ export function useSessionController<Words extends ControllerWords>(
         ...previous,
         [selected]: live.approvals.length > 0 || !!live.questions?.length,
       }));
-    const pendingReceipt = receipt.current;
-    if (notice !== "accepted" || !pendingReceipt || pendingReceipt.sessionId !== selected) return;
-    if (
-      [
-        "running",
-        "awaiting-approval",
-        "waiting-approval",
-        "awaiting-input",
-        "waiting-input",
-      ].includes(live.status) &&
-      live.turnId
-    ) {
-      if (!pendingReceipt.turnId || pendingReceipt.turnId === live.turnId) {
-        pendingReceipt.turnId = live.turnId;
-        pendingReceipt.observedActive = true;
-      }
-    } else if (
-      live.status === "idle" &&
-      pendingReceipt.observedActive &&
-      (!live.turnId || live.turnId === pendingReceipt.turnId)
-    ) {
-      receipt.current = undefined;
-      setNotice(undefined);
-    }
-  }, [live, selected, notice, setNotice]);
+  }, [live, selected]);
+  useAcceptedControlNotice(receipt, live, selected, notice, setNotice);
   const terminalBinding = useRef<
     { sessionId: string; mode?: string; generation?: string } | undefined
   >(undefined);
@@ -2615,6 +2594,10 @@ export function useSessionController<Words extends ControllerWords>(
     controlReadyRef,
     isPresentationRefresh: () => refreshFlight.current?.presentationOnly === true,
     captureControlEvidence,
+    stopAdmission: stopAdmissionModel.guardedStopAdmission(
+      stopAdmission,
+      () => isSettingsWriteActive(selected) || !!controlReconciliationPending.current,
+    ),
     controlReconciliationPending,
     generation,
     readinessEpoch,
@@ -2778,15 +2761,15 @@ export function useSessionController<Words extends ControllerWords>(
   }
   const turnProvider = sessionProviderDeclaration(current?.agent);
   const currentWorkspace = workspaces?.find((w) => w.id === current?.workspace_id);
-  const currentTitle = displaySessionTitle(current?.title, t.untitled);
-  const formatCatalogTime = (value?: string | null) =>
-    value && Number.isFinite(Date.parse(value))
-      ? new Date(value).toLocaleString(locale)
-      : c.unknown;
-  const sourceTitle = (id: string) => {
-    const source = sessions.find((s) => s.id === id);
-    return source ? displaySessionTitle(source.title, t.untitled) : desktop ? id : undefined;
-  };
+  const { currentTitle, formatCatalogTime, sourceTitle } = controllerDisplayFields({
+    current,
+    sessions,
+    locale,
+    desktop,
+    untitled: t.untitled,
+    unknown: c.unknown,
+    displaySessionTitle,
+  });
   const dshStatus =
     current?.agent === "deepseek-harness" && live?.sessionId === selected
       ? dshNativeStatusDisplay(live, locale)
@@ -2795,8 +2778,19 @@ export function useSessionController<Words extends ControllerWords>(
     ? savingSettingsFor === selected
     : selectedSettingsNotice?.status === "writing";
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
+  const stopReady =
+    (!!stopAdmission.capture(live, durablePending.current) ||
+      (controlReady && !!live?.turnId && live.stopEnabled === true)) &&
+    !controlReconciliationPending.current;
   const { canSend, canStop } = turnControls.sessionControlAvailability({
-    ...turnControls.sessionTurnReadiness(access, live, controlReady, online, busyMutation),
+    ...turnControls.sessionTurnReadiness(
+      access,
+      live,
+      controlReady,
+      online,
+      busyMutation,
+      stopReady,
+    ),
     access,
     live,
     capabilities,
@@ -2807,7 +2801,7 @@ export function useSessionController<Words extends ControllerWords>(
       (!settingsWriteActive || modelWriting) &&
       !degradationEvidence.writeRefusal &&
       !blocksOutcome(selected, "send"),
-    canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
+    canWriteStop: !settingsWriteActive,
   });
   const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
   const addHistoryReference = historyReferenceDraft({
@@ -2955,6 +2949,11 @@ export function useSessionController<Words extends ControllerWords>(
     sourceTitle,
     canSend,
     canStop,
+    stopVisible: stopAdmissionModel.stopVisible(
+      live,
+      streamReconnecting,
+      !!controlReconciliationPending.current,
+    ),
     liveText,
     leaveSession,
   };

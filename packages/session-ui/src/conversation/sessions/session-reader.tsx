@@ -139,6 +139,7 @@ type ReaderSession = ReadState["session"] &
     loadingEarlier?: boolean;
     historyPaginationReady?: boolean;
     canSend: boolean;
+    stopVisible?: boolean;
     captureControlEvidence?: () => ControlEvidenceCheck;
     message: string;
     setMessage: (value: string) => void;
@@ -260,6 +261,7 @@ function SessionReaderContent({
     noticeReason,
     canSend,
     canStop,
+    stopVisible,
     message,
     setMessage,
     control,
@@ -1007,6 +1009,7 @@ function SessionReaderContent({
                     )
                   }
                   canStop={canStop}
+                  stopVisible={stopVisible}
                   onChange={setMessage}
                   onSend={async () => control("send")}
                   onStop={() => void control("stop")}
@@ -1015,10 +1018,12 @@ function SessionReaderContent({
                       <SessionOutcomeAction
                         session={session}
                         actions={
-                          canStop ? ["send", "approve", "answer"] : ["stop", "approve", "answer"]
+                          stopVisible
+                            ? ["send", "approve", "answer"]
+                            : ["stop", "approve", "answer"]
                         }
                       />
-                      {canStop ? (
+                      {stopVisible ? (
                         action
                       ) : writeLockLabel ? (
                         <ComposerPrimaryStatus label={writeLockLabel} />

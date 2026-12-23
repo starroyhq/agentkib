@@ -1,4 +1,5 @@
 import type { ControlEvidenceCheck } from "./conversation/sessions/session-send-admission";
+import type { SessionStopAdmission } from "./conversation/sessions/session-stop-admission";
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,
@@ -86,6 +87,7 @@ import {
 } from "./conversation/sessions/session-control-notice";
 export {
   classifyInteractionRefusal,
+  clearNoticeOnHealthyRefresh,
   retryDraftItems,
   trackSessionInput,
   type ControlNotice,
@@ -231,19 +233,6 @@ export function isQueuedSendAcknowledgement(
     value?.status === "waiting-for-owner" ||
     value?.reason === "codex-waiting-for-owner"
   );
-}
-
-export function clearNoticeOnHealthyRefresh<
-  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
->(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
-  const clear =
-    previous.notice === "uncertain" ||
-    (previous.notice === "notDispatched" &&
-      previous.reason === "codex-desktop-ipc-unavailable" &&
-      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
-  return clear
-    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
-    : previous;
 }
 
 type SendPreviewEntry = {
@@ -437,6 +426,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   controlReadyRef: RefObject<boolean>;
   isPresentationRefresh: () => boolean;
   captureControlEvidence: () => ControlEvidenceCheck;
+  stopAdmission: SessionStopAdmission;
   controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
@@ -574,6 +564,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   controlReadyRef,
   isPresentationRefresh,
   captureControlEvidence,
+  stopAdmission,
   controlReconciliationPending,
   historyReferencesValue,
   generation,
@@ -655,12 +646,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const currentAccess = accessRef.current;
     const currentEvidence = extra?.admissionAtClick ?? captureControlEvidence();
     const stopWhileSending = kind === "stop" && mutating.current === "send";
+    const stop = kind === "stop" ? stopAdmission.capture(live, durablePending.current) : undefined;
     if (
       (!settingsRefused && mutating.current && !stopWhileSending) ||
       !access ||
       !live ||
       !online ||
-      (!hostAdmission && (!controlReady || !controlReadyRef.current)) ||
+      (kind !== "stop" && !hostAdmission && (!controlReady || !controlReadyRef.current)) ||
       (kind === "send" &&
         (!currentEvidence({ send: !extra?.confirmWorkspaceResume && !settingsRefused }) ||
           !matchesControlWorkspace(catalogSessions.current, live) ||
@@ -732,8 +724,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return;
     if (
       kind === "stop" &&
-      (!access.experimentalEnabled ||
-        !access.device?.send ||
+      (!stop ||
+        !sameAccessScope(access, currentAccess) ||
         live.stopEnabled !== true ||
         !sessionStopCapabilityAllows(
           live,
@@ -742,10 +734,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
           sessionProviderDeclaration(
             catalogSessions.current.find((item) => item.id === selected)?.agent,
           ),
-        ) ||
-        !live.turnId)
-    )
+        ))
+    ) {
+      setNotice("notDispatched", undefined, "stop");
       return;
+    }
     if (
       kind === "answer" &&
       (!question ||
@@ -1011,7 +1004,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         }
       }
-      let expectedRevision = live.revision;
+      let expectedRevision = stop?.revision ?? live.revision;
       let sentState = live,
         departed = false;
       // Compatibility: Preserve the client preflight when the host does not admit the send.
@@ -1096,6 +1089,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       const attempt = async () => {
+        if (stop && !stop.begin(requestId))
+          throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (
           kind === "send" &&
           (!currentEvidence({ send: !workspaceResumeTickets, departed }) ||
@@ -1164,7 +1159,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                     ...(workspaceResumeTickets && { workspaceResumeTickets }),
                   }
                 : kind === "stop"
-                  ? { turnId: live.turnId }
+                  ? { turnId: stop!.turnId }
                   : kind === "approve"
                     ? {
                         turnId: approval!.turnId,
@@ -1412,6 +1407,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       const refused =
         (e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) ||
         interactionStale !== undefined;
+      if (refused && stop) stopAdmission.refuse(id, requestId);
       if (refused) sendPreviews.drop(requestId, scope, id);
       else {
         const uncertainPreview = previewForRequest(false);

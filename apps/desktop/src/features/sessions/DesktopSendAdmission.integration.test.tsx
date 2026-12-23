@@ -1461,6 +1461,84 @@ it("holds a v1 send until this session's unknown settings write is settled", asy
   expect(host.writes).toHaveLength(1);
 });
 
+it("stops the verified Codex turn while the history refresh fails, once per turn", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const revision = displayOnlyCodex.shown.revision + 1;
+  act(() =>
+    host.publishLive({
+      status: "running",
+      revision,
+      turnId: "current-turn",
+      stopEnabled: true,
+      sendEnabled: false,
+    }),
+  );
+  expect(host.view.result.current.canStop).toBe(true);
+  const history = host.holdNextRead("events");
+  const refreshing = act(async () => {
+    const refresh = host.view.result.current.refresh();
+    await history.entered;
+    history.fail(new ApiError(500, "history-read-failed"));
+    await refresh;
+  });
+  await refreshing;
+  expect(host.view.result.current.controlReady).toBe(false);
+  expect(host.view.result.current.canSend).toBe(false);
+  expect(host.view.result.current.canStop).toBe(true);
+  await act(async () => host.view.result.current.control("stop"));
+  expect(host.stops).toMatchObject([{ turnId: "current-turn", expectedRevision: revision }]);
+  await act(async () => host.view.result.current.control("stop"));
+  expect(host.stops).toHaveLength(1);
+});
+
+it("rejects a stale stop click without stopping the replacement turn", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const revision = displayOnlyCodex.shown.revision + 1;
+  act(() =>
+    host.publishLive({
+      status: "running",
+      revision,
+      turnId: "original-turn",
+      stopEnabled: true,
+      sendEnabled: false,
+    }),
+  );
+  expect(host.view.result.current.canStop).toBe(true);
+  const stale = host.view.result.current.control;
+  act(() => host.publishLive({ revision: revision + 1, turnId: "replacement-turn" }));
+  await act(async () => stale("stop"));
+  expect(host.stops).toHaveLength(0);
+  expect(host.view.result.current.notice).toBe("notDispatched");
+  await act(async () => host.view.result.current.control("stop"));
+  expect(host.stops).toMatchObject([
+    { turnId: "replacement-turn", expectedRevision: revision + 1 },
+  ]);
+});
+
+it("withdraws stop at control invalidation before the live lookup returns", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const revision = displayOnlyCodex.shown.revision + 1;
+  act(() =>
+    host.publishLive({
+      status: "running",
+      revision,
+      turnId: "original-turn",
+      stopEnabled: true,
+      sendEnabled: false,
+    }),
+  );
+  expect(host.view.result.current.canStop).toBe(true);
+  const stale = host.view.result.current.control;
+  const reading = host.holdNextRead("live");
+  act(() => host.notifyControl());
+  await reading.entered;
+  await act(async () => stale("stop"));
+  expect(host.stops).toHaveLength(0);
+  act(() => host.setHostLive({ stopEnabled: false, revision: revision + 1 }));
+  await act(async () => reading.release());
+  expect(host.view.result.current.canStop).toBe(false);
+});
+
 it.each([
   { phase: "first attempt", retry: false, stopFirst: true },
   { phase: "retry", retry: true, stopFirst: false },

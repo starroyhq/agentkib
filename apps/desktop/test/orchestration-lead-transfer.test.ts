@@ -515,6 +515,7 @@ describe("Project Agent lead transfer", () => {
         sessionId,
         workspaceId,
         status: queueReady ? "idle" : "running",
+        sendEnabled: true,
         revision: 4,
         runtimeBootId: bootId,
       });
@@ -571,6 +572,11 @@ describe("Project Agent lead transfer", () => {
                 .run(transferRequest.requestId).changes,
             ).toBe(1);
           if (ordinary && !refuseOnce && result.accepted === true) {
+            const key = queue.scope(target)!.key;
+            queue.stateStore.update(key, (state) => {
+              for (const item of state.work)
+                if (item.id !== result.queuedSubmission?.id) item.status = "succeeded";
+            });
             // Queue admission is durable before the report pump has accepted custody.
             // The real scheduler must not offer this row during the wait.
             queueReady = true;
@@ -834,6 +840,14 @@ describe("Project Agent lead transfer", () => {
           );
           expect(current.reportDeliveries).toMatchObject(healthyRetry ? [] : [report]);
           expect(current.autoTurns).toBe(healthyRetry ? 2 : 1);
+          if (healthyRetry || committedBeforeLoss) {
+            queueReady = true;
+            const scheduled = (await queue.scheduleList()).find(
+              ({ sessionId }) => sessionId === target,
+            )?.next;
+            const admitted = queue.list(target).data.find(({ text }) => text === report.text);
+            expect(scheduled?.requestId ?? null).toBe(healthyRetry ? admitted?.requestId : null);
+          }
           expect(native).not.toHaveBeenCalled();
           return;
         }

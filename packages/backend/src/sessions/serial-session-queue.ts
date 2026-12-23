@@ -69,7 +69,6 @@ import {
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { queueEvidenceSnapshot, queueIdsAvailable } from "./queue-evidence-snapshot";
-import { serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
 import {
   beforeScheduledControlWrite,
   observeControlClaim,
@@ -92,6 +91,7 @@ import {
   scheduledSendFingerprint,
   sameQueuedDispatchAttempt,
   serialPendingOriginsVerified,
+  serialQueueItemMayAdvance,
   settleRefusedQueueWork,
   settleSerialQueue,
 } from "./serial-queue-dispatch";
@@ -613,6 +613,9 @@ export class SerialSessionQueue {
     if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
       throw new Error("stale-or-disabled-control");
     const codex = this.codex !== undefined;
+    const antigravity = executionModes[scope.agent] === executionModes.antigravity;
+    if (antigravity && (beforeQueueWithdrawal || (report && request.operation === "queue-update")))
+      return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     const acpAdd =
       !structured &&
@@ -695,7 +698,7 @@ export class SerialSessionQueue {
         mutated = true;
         const verified = (item: ClaudeHostWork) =>
           codex ||
-          serialPersonalQueueIsVerified(database, state.work, item, serialQueueReceiptScope(scope));
+          serialQueueItemMayAdvance(database, state.work, item, serialQueueReceiptScope(scope));
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
@@ -786,7 +789,7 @@ export class SerialSessionQueue {
             const facts = queueEvidenceSnapshot(database, state.work, target);
             if (
               !pending.every((item) =>
-                serialPersonalQueueIsVerified(database, state.work, item, target, facts),
+                serialQueueItemMayAdvance(database, state.work, item, target, facts),
               )
             )
               return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
@@ -822,6 +825,8 @@ export class SerialSessionQueue {
           ? queuedLeadReportOrigin(database, scope.sessionId, item.id, item.originRequestId)
           : undefined;
         if (canTrackReport) {
+          if (antigravity && origin !== undefined)
+            return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
           if (
             report &&
             (origin?.generation !== leadGeneration ||
@@ -891,6 +896,7 @@ export class SerialSessionQueue {
         if (!structured || origin !== undefined) item.originRequestId = request.requestId;
         item.editedByDeviceId = request.deviceId;
         if (
+          codex &&
           isActionPause(state) &&
           state.work.find(({ status }) => status === "pending") === item &&
           !state.queueResumeRequired
@@ -1031,6 +1037,9 @@ export class SerialSessionQueue {
   }
 
   async observeSettings(sessionId: string, pending: Promise<unknown>): Promise<unknown> {
+    // The serial ACP/DSH pause stores only a reason. A settings acknowledgement
+    // cannot prove that the original item, generation and cause still match.
+    if (!this.codex) return pending;
     const scope = this.scope(sessionId);
     const reply = await pending;
     if (
@@ -1042,15 +1051,8 @@ export class SerialSessionQueue {
       reply.accepted === true &&
       isActionPause(this.#state(scope) ?? { paused: false, reason: null })
     )
-      this.#store.update(scope.key, (state, database) => {
-        if (
-          !isActionPause(state) ||
-          state.queueResumeRequired ||
-          (!this.codex &&
-            !serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope)))
-        )
-          return;
-        clearResolvedPause(state);
+      this.#store.update(scope.key, (state) => {
+        if (isActionPause(state) && !state.queueResumeRequired) clearResolvedPause(state);
       });
     return reply;
   }

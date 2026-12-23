@@ -398,12 +398,20 @@ describe("DSH queue migration journal", () => {
         expect(registry.remove("lead")).toBe(true);
         expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
       }
-      if (phase === "consumed" || phase === "discarded")
-        f.migration.notePresence(
-          f.target,
-          f.copy.requestId,
-          phase === "consumed" ? "consumed" : "absent",
-        );
+      if (phase === "consumed") f.migration.notePresence(f.target, f.copy.requestId, "consumed");
+      if (phase === "discarded") {
+        // Older hosts discarded a copy on absence. Its reservation must still survive.
+        const db = openManagedLedger(f.root, true)!;
+        try {
+          db.prepare(
+            `UPDATE dsh_queue_migrations
+               SET record=json_set(record,'$.phase','discarded','$.copy',json('null'))
+             WHERE scope=? AND request_id=?`,
+          ).run(f.target.key, f.copy.requestId);
+        } finally {
+          db.close();
+        }
+      }
       const { reopened, journal: next } = f.restart();
       expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase, queueId: reserved });
       expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
@@ -1308,7 +1316,16 @@ describe("DSH queue migration journal", () => {
       expect(next.claimCut(f.target, f.copy)).toBe(false);
       expect(connection.copy).not.toHaveBeenCalled();
       expect(connection.cut).not.toHaveBeenCalled();
-      expect(connection.presence.mock.calls).toEqual(otherMigration ? [[otherMigration, 3]] : []);
+      expect(connection.presence.mock.calls).toEqual(
+        otherMigration
+          ? [
+              [otherMigration, 3],
+              [otherMigration, 3],
+            ]
+          : [],
+      );
+      if (otherMigration)
+        expect(next.read(f.target, otherMigration)).toMatchObject({ phase: "copied" });
       expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
       expect(next.read(f.target, f.copy.requestId)).toMatchObject({
         phase: "cutting",
@@ -1676,6 +1693,132 @@ describe("DSH queue migration journal", () => {
       reason: unconfirmedQueuePause,
       work: [{ status: "pending", originRequestId: f.copy.requestId }],
     });
+  });
+
+  it("keeps a copied draft while native absence cannot prove consumption or custody", () => {
+    const f = journal();
+    f.admit();
+    expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+    f.migration.notePresence(f.target, f.copy.requestId, "absent");
+    f.advance(600_000);
+    const { reopened, journal: next } = f.restart();
+    next.notePresence(f.target, f.copy.requestId, "absent");
+    expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "copied", copy: f.copy });
+    expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+
+    next.notePresence(f.target, f.copy.requestId, "consumed");
+    expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "consumed", copy: null });
+    expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+  });
+
+  it("preserves a recovering migration draft until a real cut receipt and an explicit resume", async () => {
+    const f = journal();
+    f.admit();
+    expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+    const claim = f.migration.claimCut(f.target, f.copy);
+    expect(claim).not.toBe(false);
+    if (!claim) throw new Error("missing original cut claim");
+    f.migration.notePresence(f.target, f.copy.requestId, "absent");
+    f.advance(10_000);
+    f.migration.notePresence(f.target, f.copy.requestId, "absent");
+
+    const nativeWrites: unknown[] = [];
+    const send = vi.fn<ConstructorParameters<typeof SerialSessionQueue>[4]>(
+      async (request, beforeWrite) =>
+        acceptScheduledFixture(
+          f.root,
+          queuedSendRequest(
+            {
+              requestId: String(request.requestId),
+              sessionId: String(request.sessionId),
+              deviceId: String(request.deviceId),
+              runtimeBootId: String(request.runtimeBootId),
+              expectedRevision: Number(request.expectedRevision),
+            },
+            request.input ?? request.text,
+          ),
+          f.target.workspaceId,
+          "dsh-follower",
+          beforeWrite,
+          () => nativeWrites.push(request.input),
+        ),
+    );
+    const queue = new SerialSessionQueue(
+      f.root,
+      "after",
+      () => ({ ...f.target, agent: "deepseek-harness" }),
+      async () => ({
+        sessionId: f.target.sessionId,
+        workspaceId: f.target.workspaceId,
+        runtimeBootId: "after",
+        revision: 4,
+        queuedCount: 0,
+        status: "idle",
+        sendEnabled: true,
+      }),
+      send,
+    );
+    const resume = () =>
+      queue.control({
+        requestId: randomUUID(),
+        operation: "queue-resume",
+        sessionId: f.target.sessionId,
+        deviceId: "device-a",
+        runtimeBootId: "after",
+        expectedRevision: 4,
+        experimentalEnabled: true,
+      });
+    const migration = new DshQueueMigration(queue.stateStore);
+    const source = () => migration.read(f.target, f.copy.requestId);
+    const [draft] = queue.list(f.target.sessionId).data;
+    expect(source()).toMatchObject({ cutCursor: null });
+    expect(await resume()).toMatchObject({
+      accepted: false,
+      reason: "control-outcome-unconfirmed",
+    });
+    expect((await queue.scheduleList())[0]?.next).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    // An older host could remove the pause despite the unresolved source.
+    queue.stateStore.update(queue.scope(f.target.sessionId)!.key, (state) => {
+      state.paused = false;
+      state.reason = null;
+      delete state.queueResumeRequired;
+    });
+    expect((await queue.scheduleList())[0]?.next).toBeNull();
+    expect(queue.list(f.target.sessionId).paused).toBe(false);
+    expect(migration.finishCut(f.target, claim, 4)).toBe(true);
+    expect(migration.finishCut(f.target, claim, 4)).toBe(true);
+    expect(source()).toMatchObject({ cutCursor: 4 });
+    expect(queue.list(f.target.sessionId)).toMatchObject({
+      paused: true,
+      data: [{ id: draft!.id, clientUserMessageId: f.copy.requestId }],
+    });
+    expect((await queue.scheduleList())[0]?.next).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    expect(await resume()).toMatchObject({ accepted: true });
+    const [scheduled] = await queue.scheduleList();
+    expect(scheduled?.next?.itemId).toBe(draft!.id);
+    const dispatch = {
+      requestId: scheduled!.next!.requestId,
+      itemId: scheduled!.next!.itemId,
+      sessionId: f.target.sessionId,
+      deviceId: "device-a",
+      runtimeBootId: "after",
+      expectedRevision: 4,
+    };
+    const prepared = await queue.schedule({ ...dispatch, operation: "schedule-prepare" });
+    expect(
+      await queue.schedule({
+        ...dispatch,
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(nativeWrites).toEqual([f.copy.content]);
+    expect(queue.list(f.target.sessionId).data).toEqual([]);
   });
 
   it("makes persistently unknown cuts visible and paused at the deadline after restart", async () => {

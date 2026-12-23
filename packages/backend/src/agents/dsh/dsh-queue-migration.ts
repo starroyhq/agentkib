@@ -351,9 +351,12 @@ export class DshQueueMigration {
         return "blocked";
       }
       if (row.phase === "reclaimed") {
-        // Replaying the confirmation of the initial publication is readback only.
-        if (claimed.phase !== "reclaimed")
-          return row.cutCursor === cutCursor ? "published" : "blocked";
+        if (claimed.phase !== "reclaimed") {
+          if (row.cutCursor === cutCursor) return "published";
+          // The original RPC may resolve after the paused draft was published.
+          // Only that exact, still-held cut can add proof. Leave the pause intact.
+          if (claimed.phase !== "cutting" || row.cutCursor !== null) return "blocked";
+        }
         if (
           !hasReclaimedCopy(db, state, target, row, copy) ||
           originalDshQueueOwner(db, target, copy.requestId, copy.id) !== row.deviceId
@@ -361,6 +364,11 @@ export class DshQueueMigration {
           return "blocked";
         if (row.cutCursor !== null && cutCursor < row.cutCursor) return "blocked";
         if (row.cutCursor !== cutCursor) {
+          if (row.cutCursor === null) {
+            if (!state.paused) state.reason = unconfirmedQueuePause;
+            state.paused = true;
+            state.queueResumeRequired = true;
+          }
           const current = state.work.find(({ id }) => id === row.queueId)!;
           current.dshQueueMigration = { requestId: row.requestId, cursor: cutCursor };
           save(db, target.key, { ...row, cutCursor });
@@ -417,15 +425,17 @@ export class DshQueueMigration {
           save(db, target.key, { ...row, absentSince: null, unknownSince: null });
         return;
       }
-      if (presence === "consumed" || row.phase === "copied") {
+      if (presence === "consumed") {
         save(db, target.key, {
           ...row,
-          phase: presence === "consumed" ? "consumed" : "discarded",
+          phase: "consumed",
           copy: null,
           unknownSince: null,
         });
         return;
       }
+      // An absent native item does not prove that another writer will keep its only copy.
+      if (row.phase === "copied") return;
       if (row.absentSince === null || row.absentSince > at)
         save(db, target.key, { ...row, absentSince: at, unknownSince: null });
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)

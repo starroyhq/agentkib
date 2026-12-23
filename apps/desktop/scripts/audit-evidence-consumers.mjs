@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   auditFiles,
   auditTitlePattern,
+  reportGraphAnchors,
   verifyConsumerAnchors,
 } from "../test/fixtures/evidence-consumer-audit.mjs";
 
@@ -16,6 +17,8 @@ const root = fileURLToPath(new URL("../../..", import.meta.url));
 const temporary = mkdtempSync(join(tmpdir(), "agentkib-evidence-audit-"));
 const raw = join(temporary, "vitest.json");
 const graph = join(temporary, "queue-transition-graph.json");
+const reportGraph = join(temporary, "report-graph");
+mkdirSync(reportGraph);
 const output = process.argv[2];
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf-8" }).trim();
 function sourceIdentity() {
@@ -44,7 +47,11 @@ try {
     ],
     {
       cwd: desktop,
-      env: { ...process.env, AGENTKIB_QUEUE_TRANSITION_RECORD: graph },
+      env: {
+        ...process.env,
+        AGENTKIB_QUEUE_TRANSITION_RECORD: graph,
+        AGENTKIB_REPORT_TRANSITION_RECORD: reportGraph,
+      },
       stdio: "inherit",
     },
   );
@@ -56,6 +63,36 @@ try {
   if (JSON.stringify(sourceIdentity()) !== JSON.stringify(identity))
     throw new Error("Source identity changed while the consumer audit was running");
   const traversal = JSON.parse(readFileSync(graph, "utf-8"));
+  const frozenReportEdges = reportGraphAnchors.flatMap(({ title }) => {
+    const state = title.match(/^AGY report scope reads (.+) without withdrawing or waking$/)?.[1];
+    if (!state) throw new Error(`Unknown report graph anchor ${title}`);
+    const file = join(reportGraph, `${state.replaceAll(" ", "-")}.json`);
+    const edges = JSON.parse(readFileSync(file, "utf-8"));
+    const expected = new Set(
+      [0, 1].flatMap((restart) =>
+        ["observe", "recheck", "withdraw"].map((action) => `${restart}/${action}`),
+      ),
+    );
+    for (const { restart, from, action, to, effects } of edges) {
+      if (
+        !expected.delete(`${restart}/${action}`) ||
+        from !== state ||
+        to !== state ||
+        effects.controls !== 0 ||
+        effects.nativeWrites !== 0 ||
+        effects.notifications !== 0 ||
+        effects.queueChanged !== false ||
+        effects.reportChanged !== false ||
+        effects.turns !== 0
+      )
+        throw new Error(
+          `Invalid frozen report transition ${JSON.stringify({ restart, from, action, to, effects })}`,
+        );
+    }
+    if (expected.size)
+      throw new Error(`Missing frozen report transition ${state}: ${[...expected]}`);
+    return edges;
+  });
   const record = {
     head: identity.head,
     tree: identity.tree,
@@ -67,11 +104,12 @@ try {
     ).size,
     edges,
     traversal,
+    frozenReportEdges,
   };
   if (output)
     writeFileSync(resolve(output), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
   console.log(
-    `${record.actionCount} consumer boundaries, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions passed`,
+    `${record.actionCount} consumer boundaries, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions and ${frozenReportEdges.length} frozen report transitions passed`,
   );
 } finally {
   rmSync(temporary, { recursive: true, force: true });

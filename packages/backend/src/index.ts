@@ -2627,9 +2627,9 @@ export class TypeScriptBackend {
           return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
         if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
           return { kind: "message", reports: this.#dshLeadReports };
-        const acp = provider?.connection?.kind === "acp";
+        const antigravity = provider?.connection?.kind === "acp";
         if (provider?.projectAgent?.lead)
-          return { kind: "message", reports: this.#codexLeadReports, acp };
+          return { kind: "message", reports: this.#codexLeadReports, antigravity };
       }),
       leadTransferred: (source, target) => {
         this.#claudeBridge?.leadChanged(source);

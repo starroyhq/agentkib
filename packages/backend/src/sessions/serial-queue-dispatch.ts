@@ -15,10 +15,11 @@ import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { settleWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
-import type {
-  QueuedLeadReport,
-  QueuedLeadReportAuthority,
+import {
+  type QueuedLeadReport,
+  type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
+import { agyQueuedReportIsFrozen } from "../orchestration/agy-report-custody";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -79,6 +80,21 @@ export function clearResolvedPause(state: ClaudeHostState): void {
   state.reason = state.paused ? "cancelled" : null;
 }
 
+export function serialQueueItemMayAdvance(
+  database: DatabaseSync,
+  work: readonly ClaudeHostWork[],
+  item: ClaudeHostWork,
+  scope: PersonalQueueScope,
+  facts?: ReturnType<typeof queueEvidenceSnapshot>,
+): boolean {
+  return (
+    item.dshQueueMigration?.cursor !== null &&
+    (scope.executionMode !== "antigravity-acp-managed" ||
+      !agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId)) &&
+    serialPersonalQueueIsVerified(database, work, item, scope, facts)
+  );
+}
+
 export function serialPendingOriginsVerified(
   database: DatabaseSync,
   state: ClaudeHostState,
@@ -88,7 +104,7 @@ export function serialPendingOriginsVerified(
   if (!pending.length) return true;
   const facts = queueEvidenceSnapshot(database, state.work, scope);
   return pending.every((item) =>
-    serialPersonalQueueIsVerified(database, state.work, item, scope, facts),
+    serialQueueItemMayAdvance(database, state.work, item, scope, facts),
   );
 }
 
@@ -205,7 +221,7 @@ export function assertSerialQueueWrite(
   state: ClaudeHostState,
   item: ClaudeHostWork,
 ) {
-  const H = serialPersonalQueueIsVerified(database, state.work, item, {
+  const H = serialQueueItemMayAdvance(database, state.work, item, {
     key,
     sessionId: request.sessionId,
     nativeId,
@@ -297,7 +313,7 @@ function scheduledSettlement(
       observations,
       {
         ...permits,
-        H: serialPersonalQueueIsVerified(database, state.work, item, target) ? "P" : "X",
+        H: serialQueueItemMayAdvance(database, state.work, item, target) ? "P" : "X",
         B: attempt.source?.(database, declarations) ?? (physicalClaim ? "M" : "P"),
         G: !row && registrationRequired ? "M" : "P",
       },
@@ -343,7 +359,7 @@ export function assertSerialPreflight(
       ? (snapshot.work as ClaudeHostWork[])
       : [];
   const item = work.find((entry) => entry && sameQueuedDispatchAttempt(entry, original));
-  if (item?.status !== "claimed" || !serialPersonalQueueIsVerified(database, work, item, scope))
+  if (item?.status !== "claimed" || !serialQueueItemMayAdvance(database, work, item, scope))
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
@@ -353,11 +369,7 @@ function unusedSerialAttempt(
   item: ClaudeHostWork,
   scope: PersonalQueueScope | undefined,
 ) {
-  const H = !scope
-    ? "M"
-    : serialPersonalQueueIsVerified(database, state.work, item, scope)
-      ? "P"
-      : "X";
+  const H = !scope ? "M" : serialQueueItemMayAdvance(database, state.work, item, scope) ? "P" : "X";
   const G = item.outcomeUnconfirmed ? "M" : item.withdrawnBy ? "F" : "P";
   const R = readScheduledClaim(database, item.requestId) ? "X" : "P";
   return adjudicateEvidence({ ...permits, H, G, R }, "ordinary") === "allow";

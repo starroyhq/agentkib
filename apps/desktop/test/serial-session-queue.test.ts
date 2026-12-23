@@ -759,7 +759,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     f.queue.stopUserQueue(f.sessionId);
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "unsupported-model" });
     await f.queue.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
-    expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "cancelled" });
+    expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "unsupported-model" });
     expect(await f.control()("queue-resume")).toMatchObject({ accepted: true });
     expect(await f.queue.scheduleList()).toMatchObject([
       { paused: false, next: expect.anything() },
@@ -2025,7 +2025,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal message"]);
   });
 
-  it.each(["none", "private unknown", "durable contradiction"] as const)(
+  it.each(["none", "private unknown", "durable contradiction", "withdrawal observed"] as const)(
     "keeps the report draft when late denial has unresolved execution (%s)",
     async (fact) => {
       const f = await fixture("antigravity");
@@ -2057,6 +2057,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         controlOutcome: "not-dispatched",
       };
       let conflict: ReturnType<typeof receipt>;
+      const withdrawalId = randomUUID();
       f.send.mockImplementationOnce(async (request, mark) => {
         if (fact !== "none") {
           claimManagedCommand(
@@ -2077,11 +2078,39 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         }
         registry.remove(f.sessionId);
         expect(mark).toThrow();
+        if (fact === "withdrawal observed") {
+          claimManagedCommand(
+            f.directory,
+            withdrawalId,
+            f.sessionId,
+            "old-withdrawal",
+            permit.deviceId,
+            {
+              operation: "queue-delete",
+              executionMode: "antigravity-acp-managed",
+              workspaceId: "workspace",
+              runtimeBootId: permit.runtimeBootId,
+              queuedWithdrawal: {
+                originRequestId: origin,
+                itemId: permit.itemId,
+                initialRequestId: permit.requestId,
+                attemptRequestId: permit.requestId,
+              },
+            },
+          );
+          finishManagedCommand(f.directory, withdrawalId, {
+            ...envelope,
+            requestId: withdrawalId,
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+          });
+        }
         if (fact !== "none")
           finishManagedCommand(
             f.directory,
             permit.requestId,
-            fact === "private unknown" ? unwritten : { ...envelope, accepted: true },
+            fact === "durable contradiction" ? { ...envelope, accepted: true } : unwritten,
           );
         conflict = receipt(permit.requestId);
         return unwritten;
@@ -2101,6 +2130,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         });
       expect(receipt(origin)).toEqual(original);
       expect(receipt(permit.requestId)).toEqual(conflict);
+      if (fact === "withdrawal observed") {
+        expect(receipt(withdrawalId)).toMatchObject({ phase: "resolved" });
+        expect((await f.queue.scheduleList())[0]?.next).toBeNull();
+      }
       expect(f.requests).toEqual([]);
     },
   );
@@ -2309,30 +2342,34 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     ]);
   });
 
-  it.each(["verified", "changed", "older receipt"] as const)(
-    "keeps an edited queued report tied to its %s generation after restart",
-    async (scenario) => {
+  it.each(["report control", "person editing a report", "old report receipt"] as const)(
+    "excludes AGY report updates from the serial queue (%s)",
+    async (path) => {
       const f = await fixture("antigravity");
-      const { registry, lead } = registerLead(f);
+      registerLead(f);
       const control = f.control();
       const requestId = randomUUID();
-      const text = "Report";
+      const editId = randomUUID();
+      const text = "Original";
+      const report = { beforeDispatch: vi.fn() };
       await expect(
         control(
           "queue-add",
           { requestId, text },
-          scenario === "older receipt" ? undefined : { beforeDispatch() {} },
+          path === "person editing a report" ? report : undefined,
         ),
       ).resolves.toMatchObject({ accepted: true });
       const [item] = f.queue.list(f.sessionId).data;
-      await expect(
-        control("queue-update", {
-          queuedSubmissionId: item!.id,
-          text: "Edited",
-          deviceId: "editor",
-        }),
-      ).resolves.toMatchObject({ accepted: true });
-      if (scenario === "older receipt") {
+      const edit = () =>
+        control(
+          "queue-update",
+          { requestId: editId, queuedSubmissionId: item!.id, text: "Edited", deviceId: "editor" },
+          path === "report control" ? report : undefined,
+        );
+
+      if (path === "old report receipt") {
+        // Recreate pre-sealing history by attaching ownership only after the edit.
+        await expect(edit()).resolves.toMatchObject({ accepted: true });
         rememberWorkerReport(f.directory, f.sessionId, { reportId: requestId, text });
         expect(
           bindWorkerReportMessage(
@@ -2343,27 +2380,44 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
             text,
           ),
         ).toBe(true);
-      }
-      if (scenario === "changed") {
-        registry.remove(f.sessionId);
-        registry.create({ ...lead, createdAt: "2026-12-07T00:01:00.000Z" });
+
+        const reopened = f.open("next-boot");
+        const original = reopened.list(f.sessionId).data;
+        await expect(f.control(reopened)("queue-resume")).resolves.toMatchObject({
+          accepted: false,
+        });
+        await expect(
+          f.control(reopened)("queue-delete", {
+            queuedSubmissionId: item!.id,
+          }),
+        ).resolves.toMatchObject({ accepted: false });
+        expect((await reopened.scheduleList())[0]?.next).toBeNull();
+        expect(reopened.list(f.sessionId).data).toEqual(original);
+        expect(reopened.list(f.sessionId).data).toMatchObject([{ text: "Edited" }]);
+        expect(f.requests).toEqual([]);
+        return;
       }
 
-      const reopened = f.open("next-boot");
-      reopened.list(f.sessionId);
-      await f.control(reopened)("queue-resume");
-      const result = await reopened.schedule(await f.prepare(reopened));
-      expect(result).toMatchObject(
-        scenario === "verified"
-          ? { accepted: true }
-          : {
-              accepted: false,
-              controlOutcome: "not-dispatched",
-              reason: REMOTE_ERROR_CODES.accessChanged,
-            },
-      );
-      expect(f.requests.map(({ text }) => text)).toEqual(scenario === "verified" ? ["Edited"] : []);
-      expect(reopened.list(f.sessionId).data).toEqual([]);
+      report.beforeDispatch.mockClear();
+      await expect(edit()).resolves.toMatchObject({
+        accepted: false,
+        reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail,
+      });
+      expect(report.beforeDispatch).not.toHaveBeenCalled();
+      expect(f.queue.list(f.sessionId).data).toMatchObject([
+        { id: item!.id, text, status: "pending" },
+      ]);
+      if (path === "report control") {
+        expect(
+          readControlReceipt(f.directory, {
+            requestId: editId,
+            deviceId: "editor",
+          }),
+        ).toMatchObject({ found: false });
+      }
+      expect(f.requests).toEqual([]);
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual([text]);
     },
   );
 
@@ -4208,7 +4262,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
   );
 
   it.each(["edit", "settings"])(
-    "holds a refused item across restart until a confirmed %s",
+    "keeps a refused item across restart after %s until explicitly resumed",
     async (change) => {
       const f = await fixture();
       await f.control()("queue-add", { text: "Unsupported settings" });
@@ -4236,7 +4290,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         expect(restarted.list(f.sessionId).paused).toBe(true);
         await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
       }
-      expect(restarted.list(f.sessionId).paused).toBe(false);
+      expect(restarted.list(f.sessionId)).toMatchObject({
+        paused: true,
+        reason: "unsupported-effort",
+      });
+      expect((await restarted.scheduleList())[0]?.next).toBeNull();
+      expect(f.requests).toEqual([]);
+      expect(await f.control(restarted)("queue-resume")).toMatchObject({ accepted: true });
+      expect(await restarted.schedule(await f.prepare(restarted))).toMatchObject({
+        accepted: true,
+      });
+      expect(f.requests.map(({ text }) => text)).toEqual([
+        change === "edit" ? "Changed" : "Unsupported settings",
+      ]);
     },
   );
 
@@ -6049,8 +6115,7 @@ it.each(
   }
   const after = f.queue.stateStore.peek(key)!;
   const allowed =
-    (action === "settings" && source === "healthy") ||
-    (action === "explicit resume" && (source === "healthy" || source === "person stopped"));
+    action === "explicit resume" && (source === "healthy" || source === "person stopped");
   expect(after.paused).toBe(!allowed);
   expect(after.work).toEqual(before.work);
   expect(after.settledRequests).toEqual(before.settledRequests);

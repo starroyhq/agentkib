@@ -8,6 +8,12 @@ import {
   type LeadReportTarget,
   type LeadReportTransferState,
 } from "./orchestration/lead-report-transfer-types";
+import {
+  agyQueuedReportIsFrozen,
+  agyReportHasWithdrawal,
+  hasAgyQueuedReport,
+} from "./orchestration/agy-report-custody";
+import { serialQueueKey } from "./sessions/serial-queue-requests";
 import { messageText } from "./session-events";
 import {
   leadReportAttemptId,
@@ -41,7 +47,6 @@ import {
   appendWorkerReportMessage,
   bindWorkerReportMessage,
   hasWorkerReportRequest,
-  originalWorkerReportQueueText,
   readWorkerReportMessageIds,
   workerReportAttemptProof,
 } from "./worker-report-ledger";
@@ -160,9 +165,8 @@ type TransferFact = {
   requestId?: string;
   attemptId?: string;
 };
-type RefusedMerge = { itemId: string; text: string };
 
-type AcpReportAttempt = TransferFact & { operation?: "send" | "queue-add" | "queue-update" };
+type AcpReportAttempt = TransferFact & { operation?: "send" | "queue-add" };
 
 type LiveAgyReport = Readonly<{
   operation: string;
@@ -198,8 +202,6 @@ function adjudicateAcpReportAttempt(
   batch: LeadReportBatch,
   row: QueueEvidenceRow,
   live?: LiveAgyReport & { reply: Record<string, unknown> },
-  projection: "exact" | "edit-tail" | "queue-ancestor" = "exact",
-  refusedMerge?: RefusedMerge,
 ): AcpReportAttempt | "unwritten" {
   const { requestId, sessionId } = target;
   const evidence = readQueueFact(row.evidence);
@@ -211,7 +213,7 @@ function adjudicateAcpReportAttempt(
     row.claim_version !== 1 ||
     row.session_id !== sessionId ||
     row.device_id !== deviceId ||
-    (operation !== "send" && operation !== "queue-add" && operation !== "queue-update") ||
+    (operation !== "send" && operation !== "queue-add") ||
     (live &&
       (operation !== live.operation ||
         row.fingerprint !== live.fingerprint ||
@@ -248,37 +250,14 @@ function adjudicateAcpReportAttempt(
   const immediate = queueFact(live?.reply.queuedSubmission);
   const observations = [asReceipt(result, evidence)];
   if (live) observations.push(asReceipt(live.reply));
-  const acceptsQueuedProof = operation !== "send" && submission !== undefined;
-  const requiredProjection =
-    operation === "queue-update" && acceptsQueuedProof && projection === "edit-tail"
-      ? "edit-tail"
-      : operation === "queue-add" && acceptsQueuedProof && projection === "queue-ancestor"
-        ? "queue-ancestor"
-        : "exact";
-  const proof = workerReportAttemptProof(
-    database,
-    sessionId,
-    requestId,
-    report,
-    requiredProjection,
-  );
+  const proof = workerReportAttemptProof(database, sessionId, requestId, report);
   if (
     !live &&
     !matchesHistoricalAgyReportCommand(
       evidence!,
       result,
       { ...target, deviceId, fingerprint: row.fingerprint },
-      refusedMerge?.text ??
-        originalWorkerReportQueueText(
-          database,
-          sessionId,
-          requestId,
-          report,
-          requiredProjection,
-          submission,
-          evidence?.workspaceId,
-        ),
-      refusedMerge?.itemId,
+      batch.text,
     )
   )
     return { state: "unknown" };
@@ -309,6 +288,46 @@ function adjudicateAcpReportAttempt(
   )
     return { state: "unknown" };
   return { state: "queued", itemId, requestId, attemptId, operation };
+}
+
+/** Positive queue acceptance is useful only while the matching item actually has custody. */
+function hasAgyReportCustody(
+  database: DatabaseSync,
+  target: LeadReportTarget,
+  batch: LeadReportBatch,
+  fact: AcpReportAttempt,
+  workspaceId: unknown,
+): boolean {
+  if (
+    typeof workspaceId !== "string" ||
+    !fact.itemId ||
+    fact.requestId !== target.requestId ||
+    !fact.attemptId
+  )
+    return false;
+  const key = serialQueueKey(target.sessionId, {
+    agent: "antigravity",
+    workspaceId,
+    nativeId: target.sessionId,
+  });
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get())
+    return false;
+  const stored = database
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(key);
+  const state = readQueueFact(typeof stored?.record === "string" ? stored.record : null);
+  if (!Array.isArray(state?.work)) return false;
+  const owners = state.work.map(queueFact).filter((item) => item?.id === fact.itemId);
+  const item = owners[0];
+  return (
+    owners.length === 1 &&
+    item?.kind === "queue" &&
+    item.status === "pending" &&
+    item.requestId === fact.attemptId &&
+    item.originRequestId === target.requestId &&
+    item.input === batch.text &&
+    !agyQueuedReportIsFrozen(database, target.sessionId, fact.itemId, target.requestId)
+  );
 }
 
 function historicalReportGeneration(
@@ -363,14 +382,14 @@ function readAcpReportTransfer(
   target: LeadReportTarget,
   deviceId: string,
   batch: LeadReportBatch,
-  queueAncestor = true,
   held?: ReadonlySet<string>,
 ): TransferFact {
   if (hasHeldReportAttempt(database, target, batch)) return { state: "unknown" };
   const get = database.prepare(
     "SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,result,evidence FROM managed_commands WHERE request_id=?",
   );
-  if (get.get(leadReportWithdrawalId(target.requestId))) return { state: "unknown" };
+  if (agyReportHasWithdrawal(database, target.sessionId, target.requestId))
+    return { state: "unknown" };
   for (let attempt = 0; ; attempt++) {
     const requestId = leadReportAttemptId(target.requestId, attempt);
     if (held?.has(requestId)) return { state: "unknown" };
@@ -388,9 +407,16 @@ function readAcpReportTransfer(
       deviceId,
       batch,
       row,
-      undefined,
-      queueAncestor ? "queue-ancestor" : "exact",
     );
+    if (
+      agyReportHasWithdrawal(
+        database,
+        target.sessionId,
+        requestId,
+        attemptFact !== "unwritten" ? attemptFact.itemId : undefined,
+      )
+    )
+      return { state: "unknown" };
     if (attemptFact !== "unwritten") return attemptFact;
   }
 }
@@ -463,12 +489,11 @@ export class MessageLeadReports {
     deviceId: string,
     baseId: string,
     batch: LeadReportBatch,
-    refusedMerge?: RefusedMerge,
   ): { requestId: string; operation?: AcpReportAttempt["operation"] } {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
     const attempt = withManagedLedgerReader(dataDir, (database) =>
-      this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch, undefined, refusedMerge),
+      this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch),
     );
     if (!attempt) throw new Error("control-outcome-unconfirmed");
     return attempt;
@@ -481,13 +506,20 @@ export class MessageLeadReports {
     baseId: string,
     batch: LeadReportBatch,
     fresh?: string,
-    refusedMerge?: RefusedMerge,
   ): { requestId: string; operation?: AcpReportAttempt["operation"] } | undefined {
-    if (hasHeldReportAttempt(database, { sessionId, requestId: baseId }, batch)) return;
+    if (
+      hasHeldReportAttempt(database, { sessionId, requestId: baseId }, batch) ||
+      agyReportHasWithdrawal(database, sessionId, baseId)
+    )
+      return;
     const get = database.prepare("SELECT * FROM managed_commands WHERE request_id=?");
     for (let ordinal = 0; ; ordinal++) {
       const requestId = leadReportAttemptId(baseId, ordinal);
-      if (this.#heldAttempts.has(requestId)) return;
+      if (
+        this.#heldAttempts.has(requestId) ||
+        agyReportHasWithdrawal(database, sessionId, requestId)
+      )
+        return;
       if (requestId === fresh && ordinal > 0) return { requestId };
       const row = get.get(requestId) as QueueEvidenceRow | undefined;
       if (row) {
@@ -497,12 +529,19 @@ export class MessageLeadReports {
           deviceId,
           batch,
           row,
-          undefined,
-          "edit-tail",
-          refusedMerge,
         );
         if (verdict === "unwritten") continue;
-        if (verdict.state === "delivered" || verdict.state === "queued")
+        if (
+          verdict.state === "delivered" ||
+          (verdict.state === "queued" &&
+            hasAgyReportCustody(
+              database,
+              { sessionId, requestId },
+              batch,
+              verdict,
+              readQueueFact(row.evidence)?.workspaceId,
+            ))
+        )
           return { requestId, operation: verdict.operation };
         return;
       }
@@ -531,10 +570,7 @@ export class MessageLeadReports {
     reply: Record<string, unknown>,
     scope: LiveAgyReport,
     reachedWriteGuard: boolean,
-    expectedItem?: string,
-    localMerge?: LeadReportBatch,
     onSettlement?: (verify: (database: DatabaseSync) => void) => void,
-    refusedMerge?: RefusedMerge,
   ) {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
@@ -548,7 +584,7 @@ export class MessageLeadReports {
       const held = hasHeldReportAttempt(database, target, batch);
       const retainsPredecessors =
         baseId === requestId ||
-        this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch, requestId, refusedMerge)
+        this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch, requestId)
           ?.requestId === requestId;
       if (row) {
         if (
@@ -558,18 +594,17 @@ export class MessageLeadReports {
         )
           attempt = row;
         if (held || !retainsPredecessors) return { state: "unknown" } as const;
-        const metadata = { ...scope, reply };
-        const own = adjudicateAcpReportAttempt(
-          database,
-          target,
-          deviceId,
-          batch,
-          row,
-          metadata,
-          scope.operation === "queue-update" ? "edit-tail" : "exact",
-        );
-        if (own === "unwritten" || !localMerge || own.state !== "queued") return own;
-        return adjudicateAcpReportAttempt(database, target, deviceId, localMerge, row, metadata);
+        const fact = adjudicateAcpReportAttempt(database, target, deviceId, batch, row, {
+          ...scope,
+          reply,
+        });
+        if (
+          fact !== "unwritten" &&
+          fact.state === "queued" &&
+          !hasAgyReportCustody(database, target, batch, fact, scope.workspaceId)
+        )
+          return { state: "unknown" } as const;
+        return fact;
       }
       return !held &&
         retainsPredecessors &&
@@ -597,10 +632,7 @@ export class MessageLeadReports {
         : undefined;
     };
     const accepted = (fact: ReturnType<typeof read> | null) =>
-      fact &&
-      fact !== "unwritten" &&
-      (fact.state === "delivered" ||
-        (fact.state === "queued" && (!expectedItem || fact.itemId === expectedItem)));
+      fact && fact !== "unwritten" && (fact.state === "delivered" || fact.state === "queued");
     const fact = withManagedLedgerReader(dataDir, (database) => read(database, true));
     if (fact === "unwritten") {
       if (!attempt) {
@@ -701,10 +733,35 @@ export class MessageLeadReports {
     if (id) return { id, text, mergedIds };
   }
 
-  async transferQueued(sessionId: string): Promise<readonly LeadReportBatch[]> {
+  #matchesBatch(sessionId: string, expected: LeadReportBatch, row: Record<string, unknown>) {
+    const batch = this.#batch(sessionId, row);
+    return batch && leadReportBatchMatches({ ...expected, independent: undefined }, batch);
+  }
+
+  async transferQueued(
+    sessionId: string,
+    antigravity = false,
+  ): Promise<readonly LeadReportBatch[]> {
     const queue = await this.controls.queue(sessionId);
     if (!queue?.data || queue.nextCursor) throw new Error("report-queue-unavailable");
-    return queue.data.flatMap((row) => this.#batch(sessionId, row) ?? []);
+    if (!antigravity) return queue.data.flatMap((row) => this.#batch(sessionId, row) ?? []);
+    if (!completeQueue(queue)) throw new Error("report-queue-unavailable");
+    const dataDir = this.controls.dataDir?.();
+    if (!dataDir) throw new Error("report-receipt-unavailable");
+    const rows = withManagedLedgerReader(dataDir, (database) =>
+      queue.data.map((row) => {
+        const requestId =
+          typeof row.clientUserMessageId === "string" ? row.clientUserMessageId : undefined;
+        if (typeof row.id !== "string") throw new Error("control-outcome-unconfirmed");
+        return { row, report: hasAgyQueuedReport(database, sessionId, row.id, requestId) };
+      }),
+    );
+    if (!rows) throw new Error("report-receipt-unavailable");
+    return rows.flatMap(({ row, report }) => {
+      const batch = this.#batch(sessionId, row);
+      if (!batch && report) throw new Error("control-outcome-unconfirmed");
+      return batch ?? [];
+    });
   }
 
   async checkTransferredReport(
@@ -718,111 +775,74 @@ export class MessageLeadReports {
     onVerification?: (verify: (database: DatabaseSync) => boolean) => void,
   ): Promise<LeadReportTransferState> {
     const { sessionId, requestId } = target;
-    const heldAttempts = this.#heldAttempts;
-    const factFrom = (database: DatabaseSync, source = target, ancestor = true) =>
-      readAcpReportTransfer(database, source, deviceId, expected, ancestor, heldAttempts);
-    try {
-      const readAcp = (): TransferFact => {
-        const dataDir = this.controls.dataDir?.();
-        return (
-          (dataDir && withManagedLedgerReader(dataDir, (database) => factFrom(database))) || {
-            state: "unknown",
-          }
-        );
-      };
-      let acp = verifyAcp ? readAcp() : undefined;
-      let proofTarget = target;
-      if (acp?.state === "delivered") {
-        const observed = acp;
-        onVerification?.((database) => isDeepStrictEqual(factFrom(database), observed));
-        return "delivered";
+    if (verifyAcp) {
+      if (withdraw) return "unknown";
+      const dataDir = this.controls.dataDir?.();
+      if (!dataDir) return "unknown";
+      const inspect = (database: DatabaseSync) =>
+        readAcpReportTransfer(database, target, deviceId, expected, this.#heldAttempts);
+      try {
+        const observed = withManagedLedgerReader(dataDir, inspect);
+        if (!observed || observed.state === "unknown") return "unknown";
+        if (observed.state === "queued") {
+          const queue = await this.controls.queue(sessionId);
+          if (!completeQueue(queue)) return "unknown";
+          const rows = queue.data.filter(
+            ({ id, clientUserMessageId }) =>
+              id === observed.itemId || clientUserMessageId === observed.requestId,
+          );
+          const row = rows[0];
+          if (
+            rows.length !== 1 ||
+            !row ||
+            row.id !== observed.itemId ||
+            row.clientUserMessageId !== observed.requestId ||
+            row.requestId !== observed.attemptId ||
+            messageText(row.input) !== expected.text ||
+            (row.status !== "pending" && row.status !== undefined) ||
+            !this.#matchesBatch(sessionId, expected, row) ||
+            !isDeepStrictEqual(withManagedLedgerReader(dataDir, inspect), observed)
+          )
+            return "unknown";
+          // Positive custody can block transfer. It never grants permission to withdraw.
+          return "withdrawable";
+        }
+        onVerification?.((database) => isDeepStrictEqual(inspect(database), observed));
+        return observed.state;
+      } catch {
+        return "unknown";
       }
-      if (acp?.state === "unknown") return "unknown";
+    }
+
+    try {
       const receiptReader = this.controls.transferReceipt ?? this.controls.receipt;
-      const removal = acp
-        ? { requestId: leadReportWithdrawalId(requestId) }
-        : await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
-            receiptReader,
-            deleting: true,
-          });
-      if ("operation" in removal && removal.operation === "queue-delete") return "clear";
-      const delivery = acp
-        ? { requestId }
-        : await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
+      const removal = await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
+        receiptReader,
+        deleting: true,
+      });
+      if (removal.operation === "queue-delete") return "clear";
+      const delivery = await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
       if (delivery.operation === "send") return "delivered";
       const live = withdraw ? await this.controls.live(sessionId) : undefined;
       const queue = await this.controls.queue(sessionId);
-      const matchesBatch = (entry: Record<string, unknown>) => {
+      const row = queue?.data?.find((entry) => {
         const batch = this.#batch(sessionId, entry);
         return batch && (batch.id === reportId || batch.mergedIds?.includes(reportId));
-      };
-      const matches = acp ? queue?.data?.filter(matchesBatch) : undefined;
-      if (matches && matches.length > 1) return "unknown";
-      const row = matches ? matches[0] : queue?.data?.find(matchesBatch);
-      if (acp) {
-        const current = readAcp();
-        if (
-          current.state !== acp.state ||
-          current.itemId !== acp.itemId ||
-          current.requestId !== acp.requestId ||
-          current.attemptId !== acp.attemptId
-        )
-          return "unknown";
-        if (!completeQueue(queue)) return "unknown";
-        // A merge atomically moves the old queue row to the latest edit's request.
-        if (
-          current.state === "queued" &&
-          row &&
-          row.id === current.itemId &&
-          typeof row.clientUserMessageId === "string" &&
-          row.clientUserMessageId !== current.requestId
-        ) {
-          proofTarget = { sessionId, requestId: row.clientUserMessageId };
-          const updated = this.controls.dataDir?.();
-          const moved =
-            updated &&
-            withManagedLedgerReader(updated, (database) =>
-              readAcpReportTransfer(
-                database,
-                proofTarget,
-                deviceId,
-                expected,
-                false,
-                this.#heldAttempts,
-              ),
-            );
-          if (!moved || moved.state !== "queued" || moved.itemId !== current.itemId)
-            return "unknown";
-          acp = moved;
-        }
-      }
+      });
       if (!row) {
-        if (acp?.state === "queued") return "unknown";
         if (queue?.data?.some((entry) => entry.clientUserMessageId === delivery.requestId))
           return "unknown";
         if (delivery.operation) return queue?.data && !queue.nextCursor ? "delivered" : "unknown";
-        if (acp) {
-          const observed = acp;
-          onVerification?.((database) => isDeepStrictEqual(factFrom(database), observed));
-        }
         return "clear";
       }
-      const batch = this.#batch(sessionId, row);
       if (
-        !batch ||
-        (acp &&
-          (acp.state !== "queued" ||
-            row.id !== acp.itemId ||
-            row.clientUserMessageId !== acp.requestId ||
-            row.requestId !== acp.attemptId)) ||
-        !leadReportBatchMatches({ ...expected, independent: undefined }, batch) ||
+        !this.#matchesBatch(sessionId, expected, row) ||
         (row.status !== "pending" && row.status !== undefined)
       )
         return "unknown";
       if (!withdraw) return "withdrawable";
       if (typeof row.id !== "string" || !live || (mayWithdraw && !mayWithdraw())) return "unknown";
-      const observed = acp;
-      const withdrawal = {
+      const reply = await this.controls.control({
         operation: "queue-delete",
         sessionId,
         deviceId,
@@ -831,99 +851,8 @@ export class MessageLeadReports {
         expectedRevision: live.revision,
         runtimeBootId: live.runtimeBootId,
         experimentalEnabled: true,
-      };
-      const fingerprint = observed
-        ? agyReportControlFingerprint(withdrawal, live.workspaceId)
-        : undefined;
-      let applied = false;
-      const reply = await this.controls.control(
-        withdrawal,
-        observed && {
-          beforeDispatch: () => undefined,
-          beforeQueueWithdrawal(database, item) {
-            if (mayWithdraw && !mayWithdraw(database))
-              throw new Error("control-outcome-unconfirmed");
-            const current = readAcpReportTransfer(
-              database,
-              target,
-              deviceId,
-              expected,
-              true,
-              heldAttempts,
-            );
-            const source =
-              proofTarget === target
-                ? current
-                : readAcpReportTransfer(
-                    database,
-                    proofTarget,
-                    deviceId,
-                    expected,
-                    false,
-                    heldAttempts,
-                  );
-            if (
-              current.state !== "queued" ||
-              current.itemId !== item.id ||
-              source.state !== "queued" ||
-              source.itemId !== item.id ||
-              source.requestId !== item.originRequestId ||
-              source.attemptId !== item.requestId ||
-              item.id !== observed.itemId ||
-              item.originRequestId !== observed.requestId ||
-              item.requestId !== observed.attemptId ||
-              messageText(item.input) !== expected.text
-            )
-              throw new Error("control-outcome-unconfirmed");
-            applied = true;
-          },
-        },
-      );
-      if (
-        acp &&
-        (!applied ||
-          reply.requestId !== removal.requestId ||
-          reply.sessionId !== sessionId ||
-          reply.runtimeBootId !== live.runtimeBootId ||
-          reply.controlOutcome !== "accepted")
-      )
-        return "unknown";
-      if (reply.accepted !== true) return "unknown";
-      if (observed) {
-        onVerification?.((database) => {
-          const removalReceipt = database
-            .prepare(
-              "SELECT fingerprint,evidence,result FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved' AND claim_version=1",
-            )
-            .get(removal.requestId, sessionId, deviceId);
-          const evidence = readQueueFact(
-            typeof removalReceipt?.evidence === "string" ? removalReceipt.evidence : null,
-          );
-          const result = readQueueFact(
-            typeof removalReceipt?.result === "string" ? removalReceipt.result : null,
-          );
-          const scope = {
-            requestId: removal.requestId,
-            sessionId,
-            deviceId,
-            operation: "queue-delete",
-            executionMode: "antigravity-acp-managed",
-            runtimeBootId: live.runtimeBootId,
-            workspaceId: live.workspaceId,
-            expectedRevision: live.revision,
-          };
-          const proof = adjudicateAttempt([observeAttempt(result, evidence, scope)], permits);
-          return (
-            !hasHeldReportAttempt(database, target, expected) &&
-            removalReceipt?.fingerprint === fingerprint &&
-            evidence?.operation === "queue-delete" &&
-            result?.requestId === removal.requestId &&
-            result.sessionId === sessionId &&
-            proof === "accepted"
-          );
-        });
-      }
-      return "clear";
+      });
+      return reply.accepted === true ? "clear" : "unknown";
     } catch {
       return "unknown";
     }
@@ -937,14 +866,13 @@ export class MessageLeadReports {
     reportId: string | undefined,
     options: LeadReportOptions | undefined,
     verifyAgy: boolean,
-    appendAfter?: { requestId: string; reason: string; merge?: RefusedMerge },
+    appendAfter?: { requestId: string; reason: string },
   ): Promise<boolean> {
     const control = async (
       live: Record<string, unknown>,
       value: Record<string, unknown>,
       expectedQueuedText?: string,
       batch?: LeadReportBatch,
-      localMerge?: LeadReportBatch,
     ) => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
       if (verifyAgy) this.#unclaimedRefusals.delete(String(value.requestId));
@@ -982,7 +910,7 @@ export class MessageLeadReports {
       const matchesIntent = (database: DatabaseSync) =>
         !scope ||
         !batch ||
-        (!hasHeldReportAttempt(database, target, localMerge ?? batch) &&
+        (!hasHeldReportAttempt(database, target, batch) &&
           workerReportAttemptProof(
             database,
             sessionId,
@@ -990,15 +918,8 @@ export class MessageLeadReports {
             reportEvidence(target, batch),
           ) === "matches" &&
           (baseId === target.requestId ||
-            this.#readAgyDelivery(
-              database,
-              sessionId,
-              deviceId,
-              baseId!,
-              batch,
-              target.requestId,
-              appendAfter?.merge,
-            )?.requestId === target.requestId));
+            this.#readAgyDelivery(database, sessionId, deviceId, baseId!, batch, target.requestId)
+              ?.requestId === target.requestId));
       let refusal: { error: unknown } | undefined;
       let reachedWriteGuard = false;
       const result = await this.controls.control(request, {
@@ -1037,10 +958,7 @@ export class MessageLeadReports {
           result,
           scope,
           reachedWriteGuard,
-          typeof value.queuedSubmissionId === "string" ? value.queuedSubmissionId : undefined,
-          localMerge,
           canSend.onSettlement,
-          appendAfter?.merge,
         );
       if (refusal && result?.accepted !== true && result?.controlOutcome === "not-dispatched")
         throw refusal.error;
@@ -1054,7 +972,7 @@ export class MessageLeadReports {
       throw new Error("report-authorization-changed");
     const delivery = baseId
       ? verifyAgy && batch
-        ? this.#agyDelivery(sessionId, deviceId, baseId, batch, appendAfter?.merge)
+        ? this.#agyDelivery(sessionId, deviceId, baseId, batch)
         : await this.#delivery(sessionId, deviceId, baseId, {
             withdrawWaiting: async (requestId) => {
               try {
@@ -1082,7 +1000,6 @@ export class MessageLeadReports {
             baseId,
             batch,
             undefined,
-            appendAfter?.merge,
           );
           if (
             !current ||
@@ -1092,7 +1009,7 @@ export class MessageLeadReports {
             throw new LeadReportOutcomeUnconfirmed();
         });
       }
-      if (options?.independent || delivery.operation === "queue-update") {
+      if (!verifyAgy && (options?.independent || delivery.operation === "queue-update")) {
         // If the queue update's response was lost, our in-memory text could predate it.
         this.#waiting.delete(sessionId);
       }
@@ -1118,7 +1035,9 @@ export class MessageLeadReports {
       !appendAfter &&
       (live.executionMode === "codex-managed" || live.executionMode === "codex-follower");
     const waiting =
-      independent || appendAfter || codexAdmission ? undefined : this.#waiting.get(sessionId);
+      verifyAgy || independent || appendAfter || codexAdmission
+        ? undefined
+        : this.#waiting.get(sessionId);
     const queue =
       (!busy && !appendAfter && !codexAdmission) || waiting
         ? await this.controls.queue(sessionId).catch(() => null)
@@ -1132,37 +1051,20 @@ export class MessageLeadReports {
         : "queue-add";
     const dataDir = this.controls.dataDir?.();
     const requestId = delivery?.requestId ?? randomUUID();
-    const append = (reason: string, merge?: RefusedMerge) =>
+    const append = (reason: string) =>
       this.#send(sessionId, deviceId, text, canSend, reportId, options, verifyAgy, {
         requestId,
         reason,
-        merge,
       });
     if (waiting && complete) {
       const row = queue.data.at(-1);
-      const members =
-        verifyAgy && dataDir && batch
-          ? readWorkerReportMessageIds(dataDir, sessionId, waiting.requestId, waiting.text)
-          : undefined;
       if (
         typeof row?.id === "string" &&
         row.clientUserMessageId === waiting.requestId &&
         (row.status === undefined || row.status === "pending") &&
-        messageText(row.input) === waiting.text &&
-        (!verifyAgy ||
-          (members?.length &&
-            batch &&
-            ![batch.id, ...(batch.mergedIds ?? [])].some((id) => members.includes(id))))
+        messageText(row.input) === waiting.text
       ) {
         const joined = `${waiting.text}\n\n${text}`;
-        const merged =
-          members?.length && batch
-            ? {
-                id: members[0]!,
-                text: joined,
-                mergedIds: [...members.slice(1), batch.id, ...(batch.mergedIds ?? [])],
-              }
-            : undefined;
         if (dataDir && reportId)
           appendWorkerReportMessage(
             dataDir,
@@ -1172,19 +1074,6 @@ export class MessageLeadReports {
             options?.reportIds ?? [reportId],
             joined,
           );
-        if (
-          verifyAgy &&
-          dataDir &&
-          batch &&
-          !bindWorkerReportMessage(
-            dataDir,
-            sessionId,
-            { type: "request", id: requestId },
-            [batch.id, ...(batch.mergedIds ?? [])],
-            batch.text,
-          )
-        )
-          throw new Error("control-outcome-unconfirmed");
         const updated = await control(
           live,
           {
@@ -1195,11 +1084,10 @@ export class MessageLeadReports {
           },
           waiting.text,
           batch,
-          merged,
         );
         if (updated?.accepted === true) {
           this.#waiting.set(sessionId, {
-            requestId: verifyAgy ? requestId : waiting.requestId,
+            requestId: waiting.requestId,
             text: joined,
           });
           return true;
@@ -1209,7 +1097,7 @@ export class MessageLeadReports {
           (updated.reason ?? updated.error) === REMOTE_ERROR_CODES.queueItemUnavailableDetail
         ) {
           this.#waiting.delete(sessionId);
-          return append("report-queue-update-refused", { itemId: row.id, text: joined });
+          return append("report-queue-update-refused");
         }
         if (updated?.accepted !== false || updated.controlOutcome === "unknown")
           throw new Error(String(updated?.reason ?? updated?.error ?? "report-undelivered"));
@@ -1269,9 +1157,11 @@ export class MessageLeadReports {
       throw new Error(reason);
     }
     if (ownerWaitStatus(result)) throw new Error("control-outcome-unconfirmed");
-    if (operation === "queue-add" && !independent)
-      this.#waiting.set(sessionId, { requestId, text });
-    else this.#waiting.delete(sessionId);
+    if (!verifyAgy) {
+      if (operation === "queue-add" && !independent)
+        this.#waiting.set(sessionId, { requestId, text });
+      else this.#waiting.delete(sessionId);
+    }
     return false;
   }
 }

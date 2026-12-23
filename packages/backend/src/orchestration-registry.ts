@@ -954,12 +954,27 @@ export class LeadRegistry {
       this.#refusedReports.delete(this.#refusedReports.values().next().value!);
   }
 
-  pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
+  pruneDepartedReportSources(lead: Lead, report: ReportDelivery, freezeAttempt = false): boolean {
     if (report.quitLaneId) return false;
     const departed = new Set(
       report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
     );
     if (!departed.size) return false;
+    if (freezeAttempt) {
+      this.updateMatchingReport(
+        lead,
+        report,
+        (current, index) => {
+          const entry = current.reportDeliveries![index]!;
+          if (entry.attempted)
+            entry.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+          else pruneUnattemptedReports(current, departed);
+          return true;
+        },
+        true,
+      );
+      return true;
+    }
     const id = report.reportId;
     const refused = this.#refusedReports.has(id);
     this.update(lead.sessionId, (current) => {

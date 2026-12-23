@@ -1854,7 +1854,14 @@ export class OrchestrationService {
           (briefing || this.#assignedReport(current, report));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
-            if (this.registry.pruneDepartedReportSources(lead, report)) {
+            const provider = sessionProviderDeclaration(this.lanes.session(leadId)?.agent);
+            if (
+              this.registry.pruneDepartedReportSources(
+                lead,
+                report,
+                provider?.connection?.kind === "acp",
+              )
+            ) {
               this.delegationChanged();
               continue;
             }

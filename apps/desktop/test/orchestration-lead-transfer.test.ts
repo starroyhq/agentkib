@@ -11,6 +11,13 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
+import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/lead-report-transfer-adapter";
+import { agyReportControlFingerprint } from "../../../packages/backend/src/orchestration/report-sources";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import {
   LeadRegistry,
   defaultLeadScope,
@@ -1060,6 +1067,216 @@ describe("Project Agent lead transfer", () => {
     await transfers.recheck(registry.get(target)!);
     expect(nextReport()).toMatchObject({ reportId: fenced.reportId, text: fenced.text });
     expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it("keeps the original AGY lead when it still owns a queued report", async () => {
+    const queued = { id: "old-queued-report", text: "Still held by the original queue" };
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(async () => "withdrawable");
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(
+      registry,
+      { isAntigravity: () => true, queued: async () => [queued], check },
+      ready,
+    );
+    const before = lead(source);
+
+    await expect(
+      transfers.transfer(new LeadReportPumps(), input(), context(), briefEvidence, () => true),
+    ).rejects.toThrow("control-outcome-unconfirmed");
+
+    expect(lead(source)).toEqual(before);
+    expect(lead(target)).toBeUndefined();
+    expect(check.mock.calls.map((call) => call[3])).toEqual([false]);
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  it("never withdraws or wakes a fenced AGY report after reopening, while an independent one can proceed", async () => {
+    const old = {
+      reportId: "old-queued-report",
+      text: "The original report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "original-request" },
+    } satisfies ReportDelivery;
+    const independent = {
+      reportId: "ordinary-report",
+      text: "An independent report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "independent-request" },
+    } satisfies ReportDelivery;
+    registry.transfer(input(), context(), (_original, next) => {
+      next.reportDeliveries = [old, independent];
+    });
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (_target, id, _device, withdraw, _expected, _mayWithdraw, witness) => {
+        if (id === independent.reportId || withdraw) {
+          witness?.(() => true);
+          return "clear";
+        }
+        return "withdrawable";
+      },
+    );
+    const ready = vi.fn();
+    const adapter = { isAntigravity: () => true, queued: async () => [], check };
+    await new LeadReportTransfers(registry, adapter, ready).recheck(lead(target)!);
+    await new LeadReportTransfers(new LeadRegistry(root, "after-restart"), adapter, ready).recheck(
+      lead(target)!,
+    );
+
+    expect(lead(target)?.reportDeliveries).toEqual([
+      old,
+      { reportId: independent.reportId, text: independent.text },
+    ]);
+    expect(check.mock.calls.map((call) => call[3])).toEqual([false, false, false]);
+    expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it.each([
+    ["an already attempted report", false, "revision"],
+    ["an enumerated queued report", true, "revision"],
+    ["an attempted report with a removed receipt", false, "missing"],
+    ["an enumerated report with a removed receipt", true, "missing"],
+    ["an attempted report with unchanged evidence", false, "healthy"],
+    ["an enumerated report with unchanged evidence", true, "healthy"],
+  ] as const)(
+    "revalidates the first AGY transfer commit for %s",
+    async (_name, enumerated, evidence) => {
+      const report = {
+        reportId: randomUUID(),
+        text: "Preserve this version",
+        attempted: true,
+      } as const;
+      if (!enumerated)
+        registry.update(source, (entry) => {
+          entry.reportDeliveries = [report];
+        });
+      const { reportId, text } = report;
+      const workspaceId = "workspace-a";
+      const original = {
+        operation: "send",
+        sessionId: source,
+        requestId: reportId,
+        text,
+        deviceId,
+        expectedRevision: 4,
+        runtimeBootId: bootId,
+        experimentalEnabled: true,
+      };
+      rememberWorkerReport(root, source, report);
+      expect(
+        bindWorkerReportMessage(root, source, { type: "request", id: reportId }, [reportId], text),
+      ).toBe(true);
+      claimManagedCommand(
+        root,
+        reportId,
+        source,
+        agyReportControlFingerprint(original, workspaceId),
+        deviceId,
+        {
+          operation: original.operation,
+          executionMode: "antigravity-acp-managed",
+          workspaceId,
+          runtimeBootId: bootId,
+          expectedRevision: original.expectedRevision,
+          projectAgentLeadCreatedAt: createdAt,
+        },
+      );
+      finishManagedCommand(root, reportId, {
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+        sessionId: source,
+        requestId: reportId,
+        runtimeBootId: bootId,
+      });
+      const nativeControl = vi.fn(async () => ({ accepted: true }));
+      const reports = new MessageLeadReports({
+        dataDir: () => root,
+        live: async () => ({}),
+        queue: async () => ({
+          data: enumerated ? [{ id: "stale-row", clientUserMessageId: reportId, input: text }] : [],
+          total: enumerated ? 1 : 0,
+        }),
+        control: nativeControl,
+      });
+      const adapter = leadReportTransferAdapter(() => ({
+        kind: "message",
+        reports,
+        antigravity: true,
+      }));
+      const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+      const before = lead(source)!;
+      const plan = await transfers.plan(before, () => undefined);
+      expect(enumerated ? plan.batches[0]?.state : plan.attempted.get(reportId)?.state).toBe(
+        "delivered",
+      );
+      if (evidence === "revision")
+        database
+          .prepare(
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5) WHERE request_id=?",
+          )
+          .run(reportId);
+      else if (evidence === "missing")
+        database.prepare("DELETE FROM managed_commands WHERE request_id=?").run(reportId);
+      expect(
+        registry.transfer(input(), context(), (original, next, snapshot) =>
+          transfers.prepare(plan, original, next, snapshot),
+        ),
+      ).toMatchObject({ accepted: true });
+
+      expect(lead(target)?.reportDeliveries).toEqual(
+        evidence === "healthy"
+          ? []
+          : [
+              expect.objectContaining({
+                reportId,
+                text,
+                verifyTarget: { sessionId: source, requestId: reportId },
+                failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+              }),
+            ],
+      );
+      expect(nativeControl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an AGY hard hold when a later read would clear the old ordinary target", async () => {
+    registry.transfer(input(), context(), (_original, next) => {
+      next.reportDeliveries = [
+        {
+          reportId: "held",
+          text: "Kept for verification",
+          attempted: true,
+          verifyTarget: { sessionId: source, requestId: "claimed-request" },
+        },
+      ];
+    });
+    const current = lead(target)!;
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (_target, _id, _device, _withdraw, _expected, _mayWithdraw, witness) => {
+        witness?.(() => true);
+        registry.update(target, (next) => {
+          next.reportDeliveries![0]!.failure = { phase: "confirmation", code: "outcome-unknown" };
+        });
+        return "clear";
+      },
+    );
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(
+      registry,
+      { isAntigravity: () => true, queued: async () => [], check },
+      ready,
+    );
+    await transfers.recheck(current);
+    await transfers.recheck(lead(target)!);
+
+    expect(ready).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledOnce();
+    expect(lead(target)?.reportDeliveries).toEqual([
+      {
+        ...current.reportDeliveries![0]!,
+        failure: { phase: "confirmation", code: "outcome-unknown" },
+      },
+    ]);
   });
 
   it("keeps the briefing and fenced report intact ahead of the reordered quota backlog", () => {

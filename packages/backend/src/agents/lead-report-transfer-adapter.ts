@@ -9,16 +9,21 @@ import {
 
 type Route =
   | { kind: "claude"; bridge: ClaudeBridge | undefined; managed: ClaudeManagedReadOwner }
-  | { kind: "message"; reports: MessageLeadReports; acp?: boolean };
+  | { kind: "message"; reports: MessageLeadReports; antigravity?: boolean };
 
 export function leadReportTransferAdapter(
   resolve: (sessionId: string) => Route | undefined,
 ): LeadReportTransferAdapter {
   return {
+    isAntigravity(sessionId) {
+      const route = resolve(sessionId);
+      return route?.kind === "message" && route.antigravity === true;
+    },
     async queued(sessionId) {
       const route = resolve(sessionId);
       if (!route) throw new Error("report-target-unavailable");
-      if (route.kind === "message") return route.reports.transferQueued(sessionId);
+      if (route.kind === "message")
+        return route.reports.transferQueued(sessionId, route.antigravity);
       const terminal = route.bridge?.reportTransferBinding(sessionId)?.queued() ?? [];
       const managed = route.managed.reportTransferBinding(sessionId).queued();
       const batches = [...terminal];
@@ -45,17 +50,19 @@ export function leadReportTransferAdapter(
       try {
         const route = resolve(target.sessionId);
         if (!route) return "unknown";
-        if (route.kind === "message")
+        if (route.kind === "message") {
+          if (withdraw && route.antigravity) return "unknown";
           return route.reports.checkTransferredReport(
             target,
             reportId,
             deviceId,
             withdraw,
             expected,
-            route.acp,
+            route.antigravity,
             mayWithdraw,
             onVerification,
           );
+        }
         const terminal = route.bridge?.reportTransferBinding(target.sessionId);
         const managed = route.managed.reportTransferBinding(target.sessionId);
         const read = (remove: boolean) =>

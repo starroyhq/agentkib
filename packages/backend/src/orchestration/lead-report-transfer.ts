@@ -42,9 +42,17 @@ type VerifyReportSource = (database: DatabaseSync) => boolean;
 type Plan = {
   batches: PlannedBatch[];
   attempted: Map<string, Pick<PlannedBatch, "state" | "verify">>;
+  antigravity: boolean;
 };
 
 const unconfirmed = { phase: "confirmation", code: "control-outcome-unconfirmed" } as const;
+const held = { phase: "confirmation", code: "legacy-outcome-unknown" } as const;
+
+function canCheckReport(report: ReportDelivery, antigravity: boolean): boolean {
+  return (
+    awaitsProviderResume(report) && (!antigravity || report.failure?.code !== "outcome-unknown")
+  );
+}
 
 export class LeadReportTransfers {
   #rechecking = new Set<string>();
@@ -128,6 +136,7 @@ export class LeadReportTransfers {
   }
 
   async plan(source: Lead, assertWithinDeadline: () => void): Promise<Plan> {
+    const antigravity = this.adapter.isAntigravity?.(source.sessionId) === true;
     const queued = await this.adapter.queued(source.sessionId);
     assertWithinDeadline();
     const batches: PlannedBatch[] = [];
@@ -150,7 +159,7 @@ export class LeadReportTransfers {
     };
     const retained = new Set<string>();
     for (const report of source.reportDeliveries ?? [])
-      if (!awaitsProviderResume(report))
+      if (!canCheckReport(report, antigravity))
         for (const id of members(reportBatch(report))) retained.add(id);
     for (const batch of queued) {
       if (members(batch).some((id) => retained.has(id)))
@@ -163,7 +172,7 @@ export class LeadReportTransfers {
     }
     for (const report of source.reportDeliveries ?? []) {
       if (!report.attempted || report.verifyTarget) continue;
-      if (!awaitsProviderResume(report)) {
+      if (!canCheckReport(report, antigravity)) {
         attempted.set(report.reportId, { state: "unknown" });
         continue;
       }
@@ -173,10 +182,12 @@ export class LeadReportTransfers {
       };
       attempted.set(report.reportId, await observe(target, reportBatch(report)));
     }
-    return { batches, attempted };
+    return { batches, attempted, antigravity };
   }
 
   prepare(plan: Plan, source: Readonly<Lead>, next: Lead, database: DatabaseSync): void {
+    if (plan.antigravity !== (this.adapter.isAntigravity?.(source.sessionId) === true))
+      throw new Error("control-outcome-unconfirmed");
     const original = next.reportDeliveries ?? [];
     const idsInBatch = new Set(plan.batches.flatMap(({ batch }) => members(batch)));
     if (original.some((report) => report.verifyTarget && idsInBatch.has(report.reportId)))
@@ -199,7 +210,13 @@ export class LeadReportTransfers {
         if (idsInBatch.has(report.reportId)) return [];
         if (!report.attempted) return preserve(report, [report.reportId]);
         const outcome = plan.attempted.get(report.reportId);
-        const state = outcome?.verify?.(database) === false ? "unknown" : outcome?.state;
+        const sourceVerified = outcome?.verify?.(database);
+        if (plan.antigravity && outcome?.state === "withdrawable")
+          throw new Error("control-outcome-unconfirmed");
+        const state =
+          sourceVerified === false || (plan.antigravity && sourceVerified !== true)
+            ? "unknown"
+            : outcome?.state;
         const stillOwned = this.registry.ownsReportVersion(source, report, database, true);
         if (state === "delivered" && stillOwned) return [];
         if (state === "clear" && stillOwned) {
@@ -213,7 +230,11 @@ export class LeadReportTransfers {
               sessionId: source.sessionId,
               requestId: leadReportRequestId(report.reportId, source),
             },
-            failure: awaitsProviderResume(report) ? unconfirmed : report.failure,
+            failure: plan.antigravity
+              ? held
+              : awaitsProviderResume(report)
+                ? unconfirmed
+                : report.failure,
           },
           [report.reportId],
         );
@@ -221,7 +242,11 @@ export class LeadReportTransfers {
       ...plan.batches.flatMap(({ batch, target, state, verify }) => {
         if (hasHeldReportAttempt(database, target, batch))
           throw new Error("control-outcome-unconfirmed");
-        if (verify?.(database) === false) state = "unknown";
+        const sourceVerified = verify?.(database);
+        if (plan.antigravity && (state === "withdrawable" || state === "unknown"))
+          throw new Error("control-outcome-unconfirmed");
+        if (sourceVerified === false || (plan.antigravity && sourceVerified !== true))
+          state = "unknown";
         if (state === "delivered") return [];
         const ids = members(batch);
         const previous = original.filter((report) => ids.includes(report.reportId));
@@ -236,7 +261,7 @@ export class LeadReportTransfers {
           ...(batch.independent && { kind: "lead-briefing" as const }),
           ...(state !== "clear" && {
             verifyTarget: { ...target, ...(ids.length > 1 && { reportIds: ids }) },
-            failure: unconfirmed,
+            failure: plan.antigravity ? held : unconfirmed,
           }),
         };
         return preserve(report, ids);
@@ -246,7 +271,7 @@ export class LeadReportTransfers {
 
   /** The bridge removes its old copy after this returns. Keep the new copy fenced until then. */
   acceptsReturned(oldSessionId: string, reports: readonly LeadReportBatch[]): boolean {
-    if (!reports.length) return false;
+    if (!reports.length || this.adapter.isAntigravity?.(oldSessionId)) return false;
     const entries = this.registry.list().flatMap(({ reportDeliveries }) => reportDeliveries ?? []);
     return reports.every((batch) =>
       entries.some(
@@ -269,9 +294,10 @@ export class LeadReportTransfers {
     try {
       for (const report of lead.reportDeliveries) {
         const { reportId, verifyTarget: target } = report;
+        if (!target) continue;
+        const antigravity = this.adapter.isAntigravity?.(target.sessionId) === true;
         if (
-          !target ||
-          !awaitsProviderResume(report) ||
+          !canCheckReport(report, antigravity) ||
           !this.registry.ownsReportVersion(lead, report, undefined, true)
         )
           continue;
@@ -290,6 +316,7 @@ export class LeadReportTransfers {
           witness,
         );
         if (state === "withdrawable") {
+          if (antigravity || this.adapter.isAntigravity?.(target.sessionId)) continue;
           if (!this.registry.ownsReportVersion(lead, report, undefined, true)) continue;
           verify = undefined;
           state = await this.adapter.check(
@@ -309,9 +336,16 @@ export class LeadReportTransfers {
           lead,
           report,
           (current, index, database) => {
-            if (hasHeldReportAttempt(database, target, expected) || verify?.(database) === false)
-              return;
+            const sourceVerified = verify?.(database);
             const reports = current.reportDeliveries!;
+            if (
+              !canCheckReport(reports[index]!, antigravity) ||
+              hasHeldReportAttempt(database, target, expected) ||
+              sourceVerified === false ||
+              (antigravity && sourceVerified !== true) ||
+              (!antigravity && this.adapter.isAntigravity?.(target.sessionId))
+            )
+              return;
             if (state === "delivered") reports.splice(index, 1);
             else {
               const report = reports[index]!;

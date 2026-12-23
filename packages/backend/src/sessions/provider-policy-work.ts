@@ -16,6 +16,7 @@ import {
 } from "./personal-queue-attempt-facts";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
+import { agyReportHasWithdrawal } from "../orchestration/agy-report-custody";
 import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import {
@@ -236,17 +237,27 @@ function settleActivationReport(
       members.every((id) => typeof id === "string" && id.length > 0) &&
       new Set(members).size === members.length);
   const row = targetValid ? personalQueueClaim(db, target.requestId) : undefined;
+  const evidence = receiptObject(row?.evidence ?? null);
+  const result = receiptObject(row?.result ?? null);
+  const submission = result?.queuedSubmission as { id?: unknown } | undefined;
+  const withdrawn =
+    targetValid &&
+    agyReportHasWithdrawal(
+      db,
+      target.sessionId,
+      target.requestId,
+      typeof submission?.id === "string" ? submission.id : undefined,
+    );
   if (
     exclusive &&
     !row &&
+    !withdrawn &&
     !report.verifyTarget &&
     !report.attempted &&
     !report.failure &&
     !report.attempts
   )
     return true;
-  const evidence = receiptObject(row?.evidence ?? null);
-  const result = receiptObject(row?.result ?? null);
   const sameLead = target.sessionId === lead.sessionId;
   const scope: ControlAttemptScope = {
     requestId: target.requestId,
@@ -260,9 +271,7 @@ function settleActivationReport(
     row.claim_version === 1 &&
     row.session_id === target.sessionId &&
     row.device_id === lead.deviceId &&
-    (evidence?.operation === "send" ||
-      evidence?.operation === "queue-add" ||
-      evidence?.operation === "queue-update") &&
+    (evidence?.operation === "send" || evidence?.operation === "queue-add") &&
     reportAttemptScopeMatches(evidence ?? undefined, result ?? undefined, {
       workspaceId: session(target.sessionId)?.workspace_id,
       createdAt: sameLead ? lead.createdAt : undefined,
@@ -294,9 +303,14 @@ function settleActivationReport(
   );
   // An old lead's queue admission can still own this batch. Only the transfer
   // verifier can reconcile that queue; its acceptance alone does not settle delivery.
-  if (verdict === "accepted" && (!report.verifyTarget || evidence?.operation === "send"))
-    return false;
-  if (verdict === "replace" && !report.attempts) return true;
+  if (!withdrawn && verdict === "accepted" && evidence?.operation === "send") return false;
+  if (
+    !withdrawn &&
+    verdict === "replace" &&
+    (evidence?.operation === "send" || evidence?.operation === "queue-add") &&
+    !report.attempts
+  )
+    return true;
   report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
   return true;
 }

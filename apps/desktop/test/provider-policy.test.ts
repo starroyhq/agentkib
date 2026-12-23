@@ -38,7 +38,10 @@ import {
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "../../../packages/backend/src/message-lead-reports";
-import { leadReportRequestId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import {
+  leadReportRequestId,
+  leadReportWithdrawalId,
+} from "../../../packages/backend/src/orchestration/lead-report-identities";
 import {
   leadReportDeliveryArgs,
   reportDeliveryBoundary,
@@ -1110,7 +1113,11 @@ it.each([
   });
   const target = { sessionId, requestId };
   const batch = { id: requestId, text };
-  const adapter = leadReportTransferAdapter(() => ({ kind: "message", reports, acp: true }));
+  const adapter = leadReportTransferAdapter(() => ({
+    kind: "message",
+    reports,
+    antigravity: true,
+  }));
   expect(await adapter.check(target, requestId, deviceId, false, batch)).toBe(test.expectedState);
   expect(control).not.toHaveBeenCalled();
   if (test.expectedState === "withdrawable")
@@ -1247,257 +1254,124 @@ it.each(
   }
 });
 
-it.each([
-  "unchanged",
-  "edited-at-control",
-  "proof-lost-at-control",
-  "recipient-changed-at-control",
-  "recipient-held-before-withdrawal",
-  "recipient-held-after-withdrawal",
-  "proof-edited-before-readback",
-  "merge refused before update",
-  "ack-lost",
-  "three-part",
-])(
-  "rechecks $0 merged AGY report in the host's serial queue withdrawal transaction",
+it.each(["ordinary", "busy send refused", "first batch"])(
+  "AGY report scope delivers independent new reports: %s",
   async (scenario) => {
     const root = dataDir();
     const sessionId = "source-lead";
     const workspaceId = "ws";
     const deviceId = "device-a";
-    const live = vi.fn(async () => ({
-      sessionId,
-      workspaceId,
-      status: "running",
-      revision: 4,
-      runtimeBootId: "boot",
-    }));
-    const dispatch = vi.fn(async () => ({ accepted: true }));
-    const queue = new SerialSessionQueue(
-      root,
-      "boot",
-      () => ({
-        agent: "antigravity",
-        workspaceId,
-        nativeId: sessionId,
-      }),
-      live,
-      dispatch,
-    );
-    const registry = new LeadRegistry(root, "boot");
-    let recipient: Lead | undefined;
-    const holdRecipient = () =>
-      expect(
-        registry.delayReportDelivery(recipient!, recipient!.reportDeliveries![0]!, Date.now(), {
-          phase: "confirmation",
-          code: "legacy-outcome-unknown",
-        }),
-      ).toBe(true);
+    const boot = "boot";
+    const createdAt = "2026-12-01T00:00:00.000Z";
+    const registry = new LeadRegistry(root, boot);
     registry.create({
       sessionId,
       deviceId,
-      createdAt: "2026-12-01T00:00:00.000Z",
+      createdAt,
       scope: defaultLeadScope([workspaceId]),
       paused: false,
       reason: null,
     });
-    const control = async (
-      request: Record<string, unknown>,
-      report?: Parameters<SerialSessionQueue["control"]>[2],
-    ) => {
-      if (request.operation === "queue-update" && scenario === "merge refused before update") {
-        const row = queue.list(sessionId).data[0]!;
-        expect(
-          await queue.control({
-            ...request,
-            operation: "queue-update",
-            requestId: randomUUID(),
-            queuedSubmissionId: row.id,
-            text: "Independent edit",
-          }),
-        ).toMatchObject({ accepted: true });
-      }
-      if (request.operation === "queue-delete" && scenario !== "unchanged") {
-        if (scenario === "recipient-held-before-withdrawal") holdRecipient();
-        if (scenario === "edited-at-control") {
-          const row = queue.list(sessionId).data[0]!;
-          expect(
-            await queue.control({
-              ...request,
-              operation: "queue-update",
-              requestId: randomUUID(),
-              text: "An edited report",
-            }),
-          ).toMatchObject({ accepted: true });
-          expect(queue.list(sessionId).data[0]!.id).toBe(row.id);
-        }
-        if (scenario === "proof-lost-at-control") {
-          const db = openManagedLedger(root)!;
-          try {
-            db.prepare("DELETE FROM worker_report_messages WHERE proof_id=?").run(firstId);
-          } finally {
-            db.close();
-          }
-        }
-        if (scenario === "recipient-changed-at-control") {
-          registry.update("receiving-lead", (lead) => {
-            lead.reportDeliveries![0]!.sourceLaneIds = ["new-route"];
-          });
-        }
-      }
-      const result = await queue.control(request, false, report);
-      if (request.operation === "queue-update" && scenario === "proof-edited-before-readback") {
-        const db = openManagedLedger(root)!;
-        try {
-          expect(
-            db
-              .prepare("UPDATE managed_commands SET fingerprint='wrong' WHERE request_id=?")
-              .run(String(request.requestId)).changes,
-          ).toBe(1);
-        } finally {
-          db.close();
-        }
-      }
-      if (request.operation === "queue-delete" && scenario === "recipient-held-after-withdrawal")
-        holdRecipient();
-      if (request.operation === "queue-delete" && scenario === "ack-lost")
-        throw new Error("synthetic reply loss after queue control committed");
-      return result;
-    };
-    const reports = new MessageLeadReports({
-      dataDir: () => root,
-      live,
-      queue: async () => queue.list(sessionId),
-      control,
-      receipt: leadReportReceiptReader(() => root),
-      transferReceipt: leadReportTransferReceiptReader(() => root),
+    const live = async () => ({
+      sessionId,
+      workspaceId,
+      status: scenario === "busy send refused" ? "idle" : "running",
+      revision: 4,
+      runtimeBootId: boot,
     });
-    const adapter = leadReportTransferAdapter(() => ({ kind: "message", reports, acp: true }));
-    const firstId = randomUUID();
-    const secondId = randomUUID();
-    const members = [
-      [firstId, "First"],
-      [secondId, "Second"],
-      ...(scenario === "three-part" ? [[randomUUID(), "Third"]] : []),
-    ] as [string, string][];
-    const offered = vi.fn(control);
+    const native = vi.fn(async () => ({ accepted: true }));
+    const queue = new SerialSessionQueue(
+      root,
+      boot,
+      () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
+      live,
+      native,
+    );
+    const control = vi.fn(async (request: Record<string, unknown>, report?: LeadReportDispatch) => {
+      if (request.operation !== "send") return queue.control(request, false, report);
+      claimManagedCommand(
+        root,
+        String(request.requestId),
+        sessionId,
+        agyReportControlFingerprint(request, workspaceId),
+        deviceId,
+        {
+          operation: "send",
+          workspaceId,
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: boot,
+          expectedRevision: 4,
+          projectAgentLeadCreatedAt: createdAt,
+        },
+      );
+      const reply = {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+        requestId: request.requestId,
+        sessionId,
+        runtimeBootId: boot,
+        completed: false,
+      };
+      finishManagedCommand(root, String(request.requestId), reply);
+      return reply;
+    });
     const producer = new MessageLeadReports({
       dataDir: () => root,
       live,
       queue: async () => queue.list(sessionId),
-      control: offered,
+      control,
     });
-    for (const [index, [reportId, text]] of members.entries()) {
-      rememberWorkerReport(root, sessionId, { reportId, text });
-      const written = producer.send(
+    const reports = [randomUUID(), randomUUID(), randomUUID()];
+    for (const [index, id] of reports.entries())
+      rememberWorkerReport(root, sessionId, {
+        reportId: id,
+        text: ["First", "Second", "Third"][index]!,
+      });
+    const [first, second, third] = reports;
+    const batched = scenario === "first batch";
+    const firstText = batched ? "First\n\nSecond" : "First";
+    const firstMembers = batched ? [first!, second!] : [first!];
+    await expect(
+      producer.send(
         sessionId,
         deviceId,
-        text,
+        firstText,
         () => true,
-        reportId,
-        undefined,
-        true,
-      );
-      if (index > 0 && scenario === "proof-edited-before-readback") {
-        await expect(written).rejects.toThrow("control-outcome-unconfirmed");
-        const [batch] = await adapter.queued(sessionId);
-        expect(batch).toMatchObject({ id: firstId, text: "First\n\nSecond" });
-        expect(
-          await adapter.check({ sessionId, requestId: firstId }, firstId, deviceId, false, batch!),
-        ).toBe("unknown");
-        await expect(
-          reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
-        ).rejects.toThrow("control-outcome-unconfirmed");
-        expect(offered).toHaveBeenCalledTimes(2);
-        expect(dispatch).not.toHaveBeenCalled();
-        return;
-      }
-      if (index > 0 && scenario === "merge refused before update") {
-        await expect(written).resolves.toBe(false);
-        expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual([
-          "Independent edit",
-          "Second",
-        ]);
-        expect(offered.mock.calls.map(([request]) => request.operation)).toEqual([
-          "queue-add",
-          "queue-update",
-          "queue-add",
-        ]);
-        expect(offered.mock.calls[2]?.[0].requestId).not.toBe(reportId);
-        expect(dispatch).not.toHaveBeenCalled();
-        return;
-      }
-      expect(await written).toBe(index !== 0);
-    }
-    const last = members.at(-1)!;
-    for (const [id, text] of members.slice(1))
-      expect(await reports.send(sessionId, deviceId, text, () => true, id, undefined, true)).toBe(
-        true,
-      );
-    expect(offered).toHaveBeenCalledTimes(members.length);
-    const [batch] = await adapter.queued(sessionId);
-    expect(batch).toEqual({
-      id: firstId,
-      mergedIds: members.slice(1).map(([id]) => id),
-      text: members.map(([, text]) => text).join("\n\n"),
-    });
-    const item = queue.list(sessionId).data[0]!;
-    expect(item.clientUserMessageId).toBe(last[0]);
-    const target = { sessionId, requestId: firstId };
-    if (scenario === "recipient-changed-at-control" || scenario.startsWith("recipient-held")) {
-      const current = registry.create({
-        sessionId: "receiving-lead",
-        deviceId,
-        createdAt: "2026-12-01T00:00:00.000Z",
-        scope: defaultLeadScope([workspaceId]),
-        paused: true,
-        reason: "user-paused",
-        reportDeliveries: [
-          {
-            reportId: firstId,
-            text: batch!.text,
-            verifyTarget: { ...target, reportIds: [firstId, secondId] },
-          },
-        ],
-      });
-      recipient = current;
-      const ready = vi.fn();
-      const transfer = new LeadReportTransfers(registry, adapter, ready);
-      await transfer.recheck(current);
-      expect(registry.observeLead(current.sessionId)?.reportDeliveries).toEqual([
+        first,
         {
-          ...current.reportDeliveries?.[0],
-          ...(scenario === "recipient-changed-at-control"
-            ? { sourceLaneIds: ["new-route"] }
-            : { attempts: 1, failure: { phase: "confirmation", code: "legacy-outcome-unknown" } }),
+          reportIds: firstMembers,
         },
-      ]);
-      expect(ready).not.toHaveBeenCalled();
-      expect(queue.list(sessionId).data).toEqual(
-        scenario === "recipient-held-after-withdrawal" ? [] : [item],
-      );
-      if (scenario === "recipient-changed-at-control") return;
-      await transfer.recheck(new LeadRegistry(root, "reopened").observeLead(current.sessionId));
-      expect(queue.list(sessionId).data).toEqual(
-        scenario === "recipient-held-after-withdrawal" ? [] : [item],
-      );
-      expect(ready).not.toHaveBeenCalled();
-      expect(dispatch).not.toHaveBeenCalled();
-      return;
-    }
-    expect(await adapter.check(target, batch!.id, deviceId, false, batch!)).toBe("withdrawable");
-    expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe(
-      scenario === "unchanged" || scenario === "three-part" ? "clear" : "unknown",
+        true,
+      ),
+    ).resolves.toBe(false);
+    const original = queue.list(sessionId).data[0];
+    const next = batched ? third : second;
+    const text = batched ? "Third" : "Second";
+    await expect(
+      producer.send(sessionId, deviceId, text, () => true, next, undefined, true),
+    ).resolves.toBe(false);
+    expect(control.mock.calls.map(([request]) => request.operation)).toEqual(
+      scenario === "busy send refused"
+        ? ["send", "queue-add", "queue-add"]
+        : ["queue-add", "queue-add"],
     );
-    if (scenario === "unchanged" || scenario === "ack-lost" || scenario === "three-part")
-      expect(queue.list(sessionId).data).toEqual([]);
-    else
-      expect(queue.list(sessionId).data).toMatchObject([
-        { id: item.id, text: scenario === "edited-at-control" ? "An edited report" : batch!.text },
-      ]);
-    if (scenario === "ack-lost")
-      expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe("unknown");
-    expect(dispatch).not.toHaveBeenCalled();
+    expect(control.mock.calls.at(-1)?.[0]).toMatchObject({ requestId: next, text });
+    expect(queue.list(sessionId).data).toEqual([original, expect.objectContaining({ text })]);
+    const db = openManagedLedger(root)!;
+    try {
+      const views = db
+        .prepare("SELECT report_ids FROM worker_report_messages WHERE session_id=? ORDER BY rowid")
+        .all(sessionId);
+      expect(views.map(({ report_ids }) => JSON.parse(String(report_ids)))).toEqual(
+        scenario === "busy send refused"
+          ? [firstMembers, firstMembers, [next]]
+          : [firstMembers, [next]],
+      );
+    } finally {
+      db.close();
+    }
+    expect(native).not.toHaveBeenCalled();
   },
 );
 
@@ -2126,7 +2000,7 @@ it.each([
       const source = { sessionId, requestId: reportId };
       const real = leadReportTransferAdapter(() => ({
         kind: "message",
-        acp: true,
+        antigravity: true,
         reports: adapter(),
       }));
       // The source leaves before the original callback returns, then the report
@@ -2200,7 +2074,7 @@ it.each([
     const transfer = leadReportTransferAdapter(() => ({
       kind: "message",
       reports: adapter(),
-      acp: true,
+      antigravity: true,
     }));
     expect(
       await transfer.check({ sessionId, requestId: reportId }, reportId, deviceId, false, batch),
@@ -2223,247 +2097,403 @@ it.each([
   },
 );
 
-it.each([
-  "one-ok",
-  "one-rev",
-  "one-body",
-  "one-missing-rev",
-  "late-rev",
-  "late-body",
-  "two-ok",
-  "two-rev",
-  "two-body",
-  "tail-rev",
-  "tail-body",
-  "commit-ok",
-  "commit-rev",
-  "commit-late-rev",
-  "commit-body",
-  "commit-missing-rev",
-  "commit-missing-projection",
-  "commit-missing-work",
-  "commit-held",
-])("AGY report original queue proof %s", async (k) => {
-  const root = dataDir();
-  const sessionId = "source-lead";
-  const deviceId = "device-a";
-  const workspaceId = "ws";
-  const boot = "boot";
-  const multi = /two|tail|commit/.test(k);
-  const late = k.startsWith("late");
-  const bad = !k.endsWith("ok");
-  const common = {
-    deviceId,
-    createdAt: "2026-12-01T00:00:00.000Z",
-    scope: defaultLeadScope([workspaceId]),
-  };
-  const registry = new LeadRegistry(root, boot);
-  registry.create({ ...common, sessionId, paused: false, reason: null });
-  const live = vi.fn(async () => ({
-    sessionId,
-    workspaceId,
-    status: "running",
-    revision: 4,
-    runtimeBootId: boot,
-  }));
-  const dispatch = vi.fn(async () => ({ accepted: true }));
-  const queue = new SerialSessionQueue(
-    root,
-    boot,
-    () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
-    live,
-    dispatch,
-  );
-  const ids = multi ? [randomUUID(), randomUUID()] : [randomUUID()];
-  const first = ids[0]!;
-  const calls: Record<string, unknown>[] = [];
-  let changed = 0;
-  const contradict = () => {
-    const db = openManagedLedger(root)!;
-    try {
-      const i = /^tail|^commit/.test(k) ? 1 : 0;
-      const ref = calls[i]!;
-      const id = ids[i]!;
-      const row = db.prepare("select * from managed_commands where request_id=?").get(id)!;
-      expect(ref.operation).toBe(i ? "queue-update" : "queue-add");
-      expect(ref.requestId).toBe(id);
-      expect(JSON.parse(String(row.evidence)).expectedRevision).toBe(4);
-      expect(ref.expectedRevision).toBe(4);
-      expect(row.fingerprint).toBe(agyReportControlFingerprint(ref, workspaceId));
-      expect(ref.text).toBe(i ? "First\n\nSecond" : "First");
-      if (!bad || k === "commit-held") return;
-      const alter = agyReportControlFingerprint(
-        { ...ref, text: i ? "Other\n\nSecond" : "Other" },
-        workspaceId,
-      );
-      expect(alter).not.toBe(row.fingerprint);
-      if (k === "commit-missing-work") {
-        changed += Number(db.prepare("DELETE FROM claude_host_states").run().changes);
-        return;
-      }
-      if (k === "commit-missing-projection") {
-        changed += Number(
-          db
-            .prepare(`DELETE FROM worker_report_messages WHERE proof_id=? AND rowid=(
-            SELECT MAX(rowid) FROM worker_report_messages WHERE proof_id=?)`)
-            .run(id, id).changes,
-        );
-        return;
-      }
-      const alteredClaim = k.endsWith("body")
-        ? db.prepare("UPDATE managed_commands SET fingerprint=? WHERE request_id=?").run(alter, id)
-        : k.endsWith("missing-rev")
-          ? db
-              .prepare(
-                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.expectedRevision') WHERE request_id=?",
-              )
-              .run(id)
-          : db
-              .prepare(
-                "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5) WHERE request_id=?",
-              )
-              .run(id);
-      changed += Number(alteredClaim.changes);
-    } finally {
-      db.close();
-    }
-  };
-  const control = async (req: Record<string, unknown>, report?: LeadReportDispatch) => {
-    if (late && req.operation === "queue-delete") contradict();
-    calls.push(structuredClone(req));
-    return queue.control(req, false, report);
-  };
-  const make = () =>
-    new MessageLeadReports({
+it.each(
+  ["active", "parked"].flatMap((storage) =>
+    ["complete", "no queue segment", "no reply ID", "no queue row"].map((loss) => ({
+      storage,
+      loss,
+    })),
+  ),
+)(
+  "AGY report scope preserves $storage queue custody after two restarts: $loss",
+  async ({ storage, loss }) => {
+    const root = dataDir();
+    const sessionId = "agy-lead";
+    const workspaceId = "ws";
+    const deviceId = "device-a";
+    const boot = "boot";
+    const reportId = randomUUID();
+    const text = "Original report";
+    const report = { reportId, text, attempted: true };
+    const registry = new LeadRegistry(root, boot);
+    registry.create({
+      deviceId,
+      sessionId,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      scope: defaultLeadScope([workspaceId]),
+      paused: false,
+      reason: null,
+      ...(storage === "active"
+        ? { reportDeliveries: [report] }
+        : { providerParkedReports: [report] }),
+    });
+    const live = async () => ({
+      sessionId,
+      workspaceId,
+      status: "running",
+      revision: 4,
+      runtimeBootId: boot,
+    });
+    const native = vi.fn(async () => ({ accepted: true }));
+    const queue = new SerialSessionQueue(
+      root,
+      boot,
+      () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
+      live,
+      native,
+    );
+    const control = vi.fn((request: Record<string, unknown>, guard?: LeadReportDispatch) =>
+      queue.control(request, false, guard),
+    );
+    const producer = new MessageLeadReports({
       dataDir: () => root,
       live,
       queue: async () => queue.list(sessionId),
       control,
-      receipt: leadReportReceiptReader(() => root),
-      transferReceipt: leadReportTransferReceiptReader(() => root),
     });
-  const producer = make();
-  for (const [i, id] of ids.entries()) {
-    const text = i ? "Second" : "First";
-    const entry = { reportId: id, text };
-    if (i === 1 && k.startsWith("commit")) {
-      registry.update(sessionId, (lead) => {
-        lead.reportDeliveries = [entry];
-      });
-      const send = async (r: LeadRegistry, service: MessageLeadReports) => {
-        const lead = r.observeLead(sessionId)!;
-        const pending = lead.reportDeliveries![0]!;
-        expect(r.beginReportAttempt(lead, pending)).toBeDefined();
-        rememberWorkerReport(root, sessionId, pending);
-        const gate = reportDeliveryBoundary(r, lead, pending);
-        const args = leadReportDeliveryArgs(
-          sessionId,
-          deviceId,
-          pending,
-          Object.assign(() => r.ownsReportVersion(lead, pending, undefined, true), gate),
-          undefined,
-          lead.createdAt,
-        );
-        const [id, device, body, canSend, reportId] = args;
-        const value = await service.send(id, device, body, canSend, reportId, undefined, true);
-        return { value, gate, lead, pending };
-      };
-      expect((await send(registry, producer)).value).toBe(true);
-      const lateCommit = k === "commit-late-rev";
-      if (!lateCommit) contradict();
-      const reopened = new LeadRegistry(root, boot);
-      const resumed = send(reopened, make());
-      const changedBeforeCommit = k === "commit-held";
-      const corrupted = bad && !changedBeforeCommit && !lateCommit;
-      const settle = vi.fn(() => false);
-      if (corrupted) await expect(resumed).rejects.toThrow("control-outcome-unconfirmed");
-      else {
-        const result = await resumed;
-        expect(result.value).toBe(true);
-        if (changedBeforeCommit)
-          expect(
-            reopened.delayReportDelivery(result.lead, result.pending, Date.now(), {
-              phase: "confirmation",
-              code: "legacy-outcome-unknown",
-            }),
-          ).toBe(true);
-        if (lateCommit) {
-          contradict();
-          expect(() => result.gate.settle(settle)).toThrow("control-outcome-unconfirmed");
-        } else
-          expect(result.gate.settle(settle)).toBe(changedBeforeCommit ? undefined : "delivered");
+    rememberWorkerReport(root, sessionId, report);
+    await producer.send(sessionId, deviceId, text, () => true, reportId, undefined, true);
+    const db = openManagedLedger(root)!;
+    try {
+      if (loss === "no queue row") db.prepare("DELETE FROM claude_host_states").run();
+      if (loss === "no queue segment" || loss === "no reply ID") {
+        const paths =
+          loss === "no queue segment"
+            ? "'$.queuedSubmission'"
+            : "'$.queuedSubmission', '$.requestId'";
+        expect(
+          db
+            .prepare(
+              `UPDATE managed_commands SET result=json_remove(result,${paths}) WHERE request_id=?`,
+            )
+            .run(reportId).changes,
+        ).toBe(1);
       }
-      const adapter = leadReportTransferAdapter(() => ({
-        kind: "message",
-        reports: make(),
-        acp: true,
-      }));
-      const outcome = await adapter.check({ sessionId, requestId: first }, first, deviceId, false, {
-        id: first,
-        mergedIds: ids.slice(1),
-        text: "First\n\nSecond",
-      });
-      const stored = new LeadRegistry(root, boot).observeLead(sessionId)!.reportDeliveries;
-      expect(changed).toBe(Number(corrupted || lateCommit));
-      expect(calls.map(({ operation }) => operation)).toEqual(["queue-add", "queue-update"]);
-      expect(dispatch).not.toHaveBeenCalled();
-      expect(outcome).toBe(bad ? "unknown" : "withdrawable");
-      expect(settle).toHaveBeenCalledTimes(Number(!bad));
-      if (bad) expect(stored).toMatchObject([{ reportId: id, text: "Second" }]);
-      else expect(stored).toEqual([]);
-      return;
+    } finally {
+      db.close();
     }
-    rememberWorkerReport(root, sessionId, entry);
-    expect(await producer.send(sessionId, deviceId, text, () => true, id, undefined, true)).toBe(
-      i === 1,
-    );
-  }
-  const report: ReportDelivery = {
-    reportId: first,
-    text: multi ? "First\n\nSecond" : "First",
-    ...(multi && { attempted: true }),
-    verifyTarget: { sessionId, requestId: first, ...(multi && { reportIds: ids }) },
-    failure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+    const store = {
+      sessions: { get: () => ({ agent: "antigravity", title: null, workspace_id: workspaceId }) },
+      close: vi.fn(),
+    };
+    for (const generation of ["new", "newer"]) {
+      initializeProviderWork(root, store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
+      const current = new LeadRegistry(root, generation).observeLead(sessionId)!;
+      expect(current.reportDeliveries ?? []).toEqual([]);
+      expect(current.providerParkedReports).toMatchObject([
+        {
+          ...report,
+          failure: { code: "legacy-outcome-unknown" },
+        },
+      ]);
+      expect(current.providerParkedReports).toHaveLength(1);
+      expect(current.autoTurns).toBe(0);
+    }
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(native).not.toHaveBeenCalled();
+  },
+);
+
+it("AGY report scope preserves an attempted departed report and lets an unrelated report send", async () => {
+  const root = dataDir();
+  const leadId = "lead";
+  const deviceId = "device-a";
+  const createdAt = "2026-12-01T00:00:00.000Z";
+  const old = {
+    reportId: randomUUID(),
+    text: "Retained",
+    sourceLaneIds: ["departed"],
+    attempted: true,
   };
-  const dest = "receiving-lead",
-    destMeta = { ...common, transferredAt: "2026-12-02T00:00:00.000Z" };
-  const db = openManagedLedger(root)!;
+  const recent = { reportId: randomUUID(), text: "Independent" };
+  const offer = vi.fn(async () => false);
+  const orchestrator = new OrchestrationService(
+    root,
+    "host",
+    {
+      projectAgentPlatform: "darwin",
+      antigravityAcpEnabled: true,
+      control: vi.fn(async () => ({ accepted: true })),
+      session: () => ({ agent: "antigravity", title: null, workspaceId: "ws" }),
+      live: async () => ({}),
+      events: async () => [],
+      workspaces: () => [{ id: "ws", name: "Workspace" }],
+    },
+    () => true,
+    offer,
+  );
+  const lead = orchestrator.registry.create({
+    sessionId: leadId,
+    deviceId,
+    createdAt,
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope(["ws"]),
+    reportDeliveries: [old, recent],
+  });
+  orchestrator.registry.noteReportRefusal(old);
   try {
-    transferWorkerReportViews(
-      db,
-      sessionId,
-      dest,
-      report,
-      ids,
-      leadReportRequestId(first, destMeta),
+    await orchestrator.catchUp();
+    const current = orchestrator.registry.observeLead(lead.sessionId)!;
+    expect(current.reportDeliveries).toEqual([
+      {
+        ...old,
+        failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+      },
+    ]);
+    expect(offer.mock.calls).toHaveLength(1);
+    expect(offer).toHaveBeenCalledWith(
+      leadId,
+      deviceId,
+      recent.text,
+      expect.any(Function),
+      recent.reportId,
     );
+    await orchestrator.catchUp(Date.now() + 5 * 60_000);
+    expect(offer).toHaveBeenCalledTimes(1);
   } finally {
-    db.close();
+    await orchestrator.close();
   }
-  registry.create({
-    ...destMeta,
-    sessionId: dest,
-    paused: true,
-    reason: "user-paused",
+});
+
+it("stores ordinary report delay and cannot overwrite a hard hold", () => {
+  const root = dataDir();
+  const registry = new LeadRegistry(root, "host");
+  const report = { reportId: randomUUID(), text: "Original" };
+  const lead = registry.create({
+    sessionId: "lead",
+    deviceId: "device-a",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope(["ws"]),
     reportDeliveries: [report],
   });
-  if (!late) contradict();
-  const reg = new LeadRegistry(root, boot);
-  const ready = vi.fn();
-  const adapter = leadReportTransferAdapter(() => ({
-    kind: "message",
-    reports: make(),
-    acp: true,
-  }));
-  await new LeadReportTransfers(reg, adapter, ready).recheck(reg.observeLead(dest)!);
-  const stored = new LeadRegistry(root, boot).observeLead(dest)!.reportDeliveries![0]!;
-  const actual = [
-    queue.list(sessionId).data.length,
-    !!stored.verifyTarget,
-    ready.mock.calls.length,
-    dispatch.mock.calls.length,
-  ];
-  expect(changed).toBe(Number(bad));
-  expect(stored.text).toBe(report.text);
-  expect(actual).toEqual(bad ? [1, true, 0, 0] : [0, false, 1, 0]);
+  const now = Date.now();
+  const failure = { phase: "availability", code: "session-unavailable" } as const;
+  expect(registry.delayReportDelivery(lead, report, now, failure)).toBe(true);
+  expect(registry.observeLead(lead.sessionId)?.reportDeliveries?.[0]).toMatchObject({
+    attempts: 1,
+    retryAt: expect.any(Number),
+    failure,
+  });
+  expect(registry.observeLead(lead.sessionId)!.reportDeliveries![0]!.retryAt).toBeGreaterThan(now);
+  expect(
+    registry.delayReportDelivery(lead, report, now, {
+      phase: "confirmation",
+      code: "legacy-outcome-unknown",
+    }),
+  ).toBe(true);
+  const held = registry.observeLead(lead.sessionId)!.reportDeliveries;
+  expect(registry.delayReportDelivery(lead, report, now, failure)).toBe(false);
+  expect(registry.observeLead(lead.sessionId)?.reportDeliveries).toEqual(held);
 });
+
+it.each(["single", "legacy edit", "legacy middle missing", "legacy withdrawal"])(
+  "AGY report scope reads %s without withdrawing or waking",
+  async (scenario) => {
+    const root = dataDir();
+    const sessionId = "source-lead";
+    const workspaceId = "ws";
+    const deviceId = "device-a";
+    const boot = "boot";
+    const first = randomUUID();
+    const other = randomUUID();
+    const editId = randomUUID();
+    const third = randomUUID();
+    const lastEdit = randomUUID();
+    const withdrawal = leadReportWithdrawalId(first);
+    const live = async () => ({
+      sessionId,
+      workspaceId,
+      status: "running",
+      revision: 4,
+      runtimeBootId: boot,
+    });
+    const native = vi.fn(async () => ({ accepted: true }));
+    const registry = new LeadRegistry(root, boot);
+    const lead = {
+      deviceId,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      scope: defaultLeadScope([workspaceId]),
+      paused: false,
+      reason: null,
+    };
+    registry.create({ ...lead, sessionId });
+    const queue = new SerialSessionQueue(
+      root,
+      boot,
+      () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
+      live,
+      native,
+    );
+    const control = vi.fn((request: Record<string, unknown>, report?: LeadReportDispatch) =>
+      queue.control(request, false, report),
+    );
+    const open = () =>
+      new MessageLeadReports({
+        dataDir: () => root,
+        live,
+        queue: async () => queue.list(sessionId),
+        control,
+      });
+    rememberWorkerReport(root, sessionId, { reportId: first, text: "First" });
+    await open().send(sessionId, deviceId, "First", () => true, first, undefined, true);
+    const item = queue.list(sessionId).data[0]!;
+    const edited = scenario.startsWith("legacy m") || scenario === "legacy edit";
+    const removed = scenario === "legacy withdrawal";
+    const receipt = (
+      requestId: string,
+      operation: "queue-update" | "queue-delete",
+      text: string,
+    ) => {
+      const request = {
+        operation,
+        requestId,
+        sessionId,
+        deviceId,
+        expectedRevision: 4,
+        runtimeBootId: boot,
+        experimentalEnabled: true,
+        queuedSubmissionId: item.id,
+        ...(operation === "queue-update" && { text }),
+      };
+      claimManagedCommand(
+        root,
+        requestId,
+        sessionId,
+        agyReportControlFingerprint(request, workspaceId),
+        deviceId,
+        {
+          operation,
+          workspaceId,
+          executionMode: "antigravity-acp-managed",
+          expectedRevision: 4,
+          runtimeBootId: boot,
+          projectAgentLeadCreatedAt: lead.createdAt,
+        },
+      );
+      finishManagedCommand(root, requestId, {
+        requestId,
+        sessionId,
+        runtimeBootId: boot,
+        accepted: true,
+        controlOutcome: "accepted",
+        ...(operation === "queue-update" && {
+          completed: false,
+          queuedSubmission: {
+            id: item.id,
+            requestId: item.requestId,
+            clientUserMessageId: requestId,
+            status: "pending",
+          },
+        }),
+      });
+    };
+    const text = edited ? "First\n\nSecond\n\nThird" : "First";
+    if (edited) {
+      rememberWorkerReport(root, sessionId, { reportId: other, text: "Second" });
+      rememberWorkerReport(root, sessionId, { reportId: third, text: "Third" });
+      if (scenario !== "legacy middle missing") receipt(editId, "queue-update", "First\n\nSecond");
+      receipt(lastEdit, "queue-update", text);
+      expect(
+        bindWorkerReportMessage(
+          root,
+          sessionId,
+          { type: "request", id: lastEdit },
+          [first, other, third],
+          text,
+        ),
+      ).toBe(true);
+    }
+    if (removed) receipt(withdrawal, "queue-delete", "");
+    if (edited || removed) {
+      const db = openManagedLedger(root)!;
+      try {
+        const stored = db
+          .prepare(
+            "SELECT session_id, record FROM claude_host_states WHERE json_array_length(record,'$.work')>0",
+          )
+          .get()!;
+        const state = JSON.parse(String(stored.record));
+        if (edited) Object.assign(state.work[0], { originRequestId: lastEdit, input: text });
+        if (removed) state.work = [];
+        db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+          JSON.stringify(state),
+          stored.session_id,
+        );
+      } finally {
+        db.close();
+      }
+    }
+    if (edited) {
+      await expect(
+        open().send(sessionId, deviceId, "Third", () => true, lastEdit, undefined, true),
+      ).rejects.toThrow("control-outcome-unconfirmed");
+    }
+    const target = { sessionId, requestId: first };
+    const members = edited ? [first, other, third] : [first];
+    const batch = { id: first, text, mergedIds: members.slice(1) };
+    const recipient = registry.create({
+      ...lead,
+      sessionId: "recipient",
+      reportDeliveries: [
+        { reportId: first, text, verifyTarget: { ...target, reportIds: members } },
+      ],
+    });
+    const adapter = leadReportTransferAdapter(() => ({
+      kind: "message",
+      reports: open(),
+      antigravity: true,
+    }));
+    const ready = vi.fn();
+    const edges = [];
+    for (let restart = 0; restart < 2; restart++) {
+      const reopened = new LeadRegistry(root, boot);
+      const before = reopened.observeLead(recipient.sessionId)!;
+      const priorQueue = queue.list(sessionId);
+      const priorControls = control.mock.calls.length;
+      const priorPrompts = native.mock.calls.length;
+      const actions = {
+        observe: () => adapter.check(target, first, deviceId, false, batch),
+        recheck: () => new LeadReportTransfers(reopened, adapter, ready).recheck(before),
+        withdraw: () => open().checkTransferredReport(target, first, deviceId, true, batch, true),
+      };
+      for (const [action, next] of Object.entries(actions)) {
+        const result = await next();
+        if (action === "observe")
+          expect(result).toBe(scenario === "single" ? "withdrawable" : "unknown");
+        if (action === "withdraw") expect(result).toBe("unknown");
+        const after = reopened.observeLead(recipient.sessionId)!;
+        const effects = {
+          controls: control.mock.calls.length - priorControls,
+          nativeWrites: native.mock.calls.length - priorPrompts,
+          notifications: ready.mock.calls.length,
+          queueChanged: JSON.stringify(queue.list(sessionId)) !== JSON.stringify(priorQueue),
+          reportChanged:
+            JSON.stringify(after.reportDeliveries) !== JSON.stringify(before.reportDeliveries),
+          turns: after.autoTurns - before.autoTurns,
+        };
+        expect(effects).toEqual({
+          controls: 0,
+          nativeWrites: 0,
+          notifications: 0,
+          queueChanged: false,
+          reportChanged: false,
+          turns: 0,
+        });
+        edges.push({ restart, from: scenario, action, to: scenario, effects });
+      }
+    }
+    expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual(removed ? [] : [text]);
+    expect(control.mock.calls.map(([request]) => request.operation)).toEqual(["queue-add"]);
+    expect(ready).not.toHaveBeenCalled();
+    const graphDirectory = process.env.AGENTKIB_REPORT_TRANSITION_RECORD;
+    if (graphDirectory)
+      writeFileSync(
+        path.join(graphDirectory, `${scenario.replaceAll(" ", "-")}.json`),
+        JSON.stringify(edges),
+      );
+    expect(native).not.toHaveBeenCalled();
+  },
+);

@@ -2,6 +2,7 @@ const queue = "serial-session-queue.test.ts";
 const agy = "antigravity-shared-worker-host.test.ts";
 const migration = "dsh-queue-migration.test.ts";
 const report = "provider-policy.test.ts";
+const lfTransfer = "orchestration-lead-transfer.test.ts";
 const ordinary = "lead-report-evidence.test.ts";
 
 export const queueGraphAnchor = {
@@ -76,7 +77,7 @@ export const consumerEdges = [
     "不得执行新动作。原号重放限于同主体和同请求的只读回执。",
     queue,
     "checks candidate, take-table, resume, and receipt replay on a unchanged snapshot",
-    "checks candidate, take-table, resume, and receipt replay on a lost-admission snapshot",
+    "replays queue refusals from SQLite after a restart makes the operations valid",
     {
       name: "exact-original-receipt-replay",
       meaning: "同一主体、操作、原号和指纹仅可读原回执，即使最新队项的派送资格已经丧失。",
@@ -434,18 +435,18 @@ export const consumerEdges = [
     "同 O/E、精确原队列操作、修订、编码指纹、队项及有序报告投影",
     "不能根据局部正文、后继修订或单个回执重新派送。",
     report,
-    "AGY report original queue proof commit-ok",
-    "AGY report original queue proof commit-rev",
+    "AGY live report transition durable=true immediate=true scope=advanced live",
+    "AGY live report transition durable=true immediate=true scope=after verified reply",
   ),
   edge(
     "report.history-settle",
     "clear",
-    "MessageLeadReports.#validateAgyReply on restored merged queue report",
+    "已截肢 · MessageLeadReports.#readAgyDelivery 阻断复读旧拼接批",
     "精确末次编辑请求、原范围、组内成员、全量编码控制正文及原修订",
     "不能删除本版或宣告送达，保留原汇报证据。",
     report,
-    "AGY report original queue proof commit-ok",
-    "AGY report original queue proof commit-late-rev",
+    "AGY report scope delivers independent new reports: first batch",
+    "AGY report scope reads legacy middle missing without withdrawing or waking",
   ),
   edge(
     "report.legacy-reopen",
@@ -464,18 +465,18 @@ export const consumerEdges = [
     "原主控及接收方、最初原队请求与编辑、成员顺序、精确修订和原指纹",
     "判待核，不给实撤授权。",
     report,
-    "AGY report original queue proof one-ok",
-    "AGY report original queue proof one-rev",
+    "AGY report scope reads single without withdrawing or waking",
+    "AGY report scope reads legacy edit without withdrawing or waking",
   ),
   edge(
     "report.transfer-withdraw",
     "withdraw",
-    "LeadReportTransfers.recheck / actual serial queue withdrawal transaction",
+    "已截肢 · LeadReportTransfers.recheck / AGY 只读门",
     "写事务内的现属主、精确原请求与指纹、当前推进资格、队项及有序成员",
     "留队项、正文及核验目标，危险旧决定无实撤效果。",
     report,
-    "AGY report original queue proof two-ok",
-    "AGY report original queue proof late-body",
+    "AGY report scope reads single without withdrawing or waking",
+    "AGY report scope reads legacy middle missing without withdrawing or waking",
   ),
   edge(
     "report.transfer-clear-marker",
@@ -500,12 +501,52 @@ export const consumerEdges = [
   edge(
     "report.transfer-wake",
     "wake",
-    "LeadReportTransfers.recheck / post-transaction ready callback",
+    "已截肢 · AGY 撤回驱动的 ready 回调",
     "当前事务中同版报告的实际提交成功效果",
     "旧决定、失败或待核不能唤醒后续递送。已合法撤回事实继续保留。",
     report,
-    "rechecks unchanged merged AGY report in the host's serial queue withdrawal transaction",
-    "rechecks recipient-held-after-withdrawal merged AGY report in the host's serial queue withdrawal transaction",
+    "AGY report scope reads single without withdrawing or waking",
+    "AGY report scope reads legacy withdrawal without withdrawing or waking",
+  ),
+  edge(
+    "report.post-admission-merge",
+    "edit",
+    "已截肢 · MessageLeadReports 从 AGY 路由去除旧尾项更新",
+    "AGY 独立汇报号、有序成员及首次交托后的完整队项",
+    "不改旧队项，不预登记拼接关系。",
+    report,
+    "AGY report scope delivers independent new reports: first batch",
+    "AGY report scope delivers independent new reports: ordinary",
+  ),
+  edge(
+    "report.merge-refusal-append",
+    "renumber",
+    "已截肢 · AGY 不以拼接失败为新的换号来源",
+    "区分旧 queue-update 与仍合法的首次直发忙拒",
+    "旧编辑企图保号待核。正常直接忙拒可独立入队。",
+    report,
+    "AGY report scope delivers independent new reports: busy send refused",
+    "AGY report scope reads legacy edit without withdrawing or waking",
+  ),
+  edge(
+    "report.transfer-commit-attempted",
+    "clear",
+    "LeadReportTransfers.prepare / 原已尝试稿",
+    "移交写事务中的原主、原报告、当前版本与历史回执",
+    "只保留一份待核稿与原目标。",
+    lfTransfer,
+    "revalidates the first AGY transfer commit for an already attempted report",
+    "keeps the original AGY lead when it still owns a queued report",
+  ),
+  edge(
+    "report.transfer-commit-queued",
+    "clear",
+    "LeadReportTransfers.prepare / 已枚举原队列批次",
+    "移交写事务中的原始队列托管、成员和证明",
+    "不得将旧项授予新主，失证保留原权属。",
+    lfTransfer,
+    "revalidates the first AGY transfer commit for an enumerated queued report",
+    "never withdraws or wakes a fenced AGY report after reopening, while an independent one can proceed",
   ),
   edge(
     "report.defer",
@@ -514,7 +555,7 @@ export const consumerEdges = [
     "当前原汇报、保留核验目标、新失败证据的优先级",
     "普通退避不能覆盖待核、解标或恢复写。",
     report,
-    "AGY report transfer transition delivered / unrelated hold",
+    "stores ordinary report delay and cannot overwrite a hard hold",
     "AGY report transfer transition delivered / ordinary delay after hold",
   ),
 ];
@@ -537,7 +578,16 @@ export function verifyConsumerAnchors(report, edges = consumerEdges) {
   }));
 }
 
-export const auditAnchors = [...consumerEdges.flatMap(({ anchors }) => anchors), queueGraphAnchor];
+const frozenReports = ["single", "legacy edit", "legacy middle missing", "legacy withdrawal"];
+export const reportGraphAnchors = frozenReports.map((state) => ({
+  file: report,
+  title: `AGY report scope reads ${state} without withdrawing or waking`,
+}));
+export const auditAnchors = [
+  ...consumerEdges.flatMap(({ anchors }) => anchors),
+  queueGraphAnchor,
+  ...reportGraphAnchors,
+];
 export const auditFiles = [...new Set(auditAnchors.map(({ file }) => `test/${file}`))];
 export const auditTitlePattern = `(?:${[...new Set(auditAnchors.map(({ title }) => title))]
   .map((title) => title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))

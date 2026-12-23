@@ -25,6 +25,7 @@ export function leadReportBatchMatches(
 }
 
 export interface LeadReportTransferAdapter {
+  isAntigravity?(sessionId: string): boolean;
   queued(sessionId: string): Promise<readonly LeadReportBatch[]>;
   check(
     target: LeadReportTarget,

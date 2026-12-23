@@ -6,8 +6,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
 import type { ReportDelivery } from "./report-delivery";
-import { queueFact, readQueueFact } from "./sessions/queue-evidence-row";
-import { serialQueueKey } from "./sessions/serial-queue-requests";
 
 type WorkerReportProof = {
   type: "native-message" | "request";
@@ -255,148 +253,12 @@ export function hasWorkerReportRequest(
     .get(sessionId, editedQueueItemId);
 }
 
-/** Recover an admission prefix from its first projection, preserving the original wire bytes. */
-function originalQueueAdmissionText(
-  database: DatabaseSync,
-  key: readonly [string, string],
-  report: ReportDelivery,
-): string | undefined {
-  const first = database
-    .prepare(
-      "SELECT fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? ORDER BY rowid LIMIT 1",
-    )
-    .get(...key);
-  if (typeof first?.fingerprint !== "string" || typeof first.report_ids !== "string") return;
-  const members: unknown = JSON.parse(first.report_ids);
-  const expected = report.verifyTarget?.reportIds ?? [report.reportId];
-  if (!Array.isArray(members) || new Set(expected).size !== expected.length) return;
-  if (
-    first.fingerprint === fingerprint(report.text) &&
-    ((!members.length && expected.length === 1 && report.reportId === key[1]) ||
-      isDeepStrictEqual(members, expected))
-  )
-    return report.text;
-  if (
-    !members.length ||
-    members.length >= expected.length ||
-    !isDeepStrictEqual(members, expected.slice(0, members.length))
-  )
-    return;
-  return uniqueReportPrefix(report.text, first.fingerprint);
-}
-
-function uniqueReportPrefix(text: string, expectedDigest: string): string | undefined {
-  // Coalescing joins raw inputs with two LF bytes. The projection hashes normalized, trimmed
-  // text. Advance that digest once through the batch and reject ambiguous original boundaries.
-  // The serial control decoder bounds the full input before it can become a report batch.
-  if (text.length > 64 * 1024) return;
-  const hash = createHash("sha256");
-  const start = text.length - text.trimStart().length;
-  let written = start;
-  let boundary: number | undefined;
-  for (const whitespace of text.matchAll(/\s+/g)) {
-    const separator = whitespace[0].indexOf("\n\n");
-    if (separator < 0 || whitespace.index < written) continue;
-    hash.update(text.slice(written, whitespace.index).replaceAll("\r\n", "\n"));
-    written = whitespace.index;
-    if (hash.copy().digest("hex") !== expectedDigest) continue;
-    if (boundary !== undefined || whitespace[0].indexOf("\n\n", separator + 1) !== -1) return;
-    boundary = whitespace.index + separator;
-  }
-  return boundary === undefined ? undefined : text.slice(0, boundary);
-}
-
-export function originalWorkerReportQueueText(
-  database: DatabaseSync,
-  sessionId: string,
-  requestId: string,
-  report: ReportDelivery,
-  role: "exact" | "edit-tail" | "queue-ancestor",
-  submission: Record<string, unknown> | undefined,
-  workspaceId: unknown,
-): string | undefined {
-  if (role === "exact") return report.text;
-  try {
-    if (role === "queue-ancestor")
-      return originalQueueAdmissionText(database, [sessionId, requestId], report);
-    if (
-      typeof workspaceId !== "string" ||
-      !workspaceId ||
-      typeof submission?.id !== "string" ||
-      typeof submission.requestId !== "string" ||
-      submission.clientUserMessageId !== requestId
-    )
-      return;
-    const key = serialQueueKey(sessionId, {
-      workspaceId,
-      agent: "antigravity",
-      nativeId: sessionId,
-    });
-    const stored = database
-      .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-      .get(key);
-    const state = readQueueFact(typeof stored?.record === "string" ? stored.record : null);
-    if (state?.version !== 1 || !Array.isArray(state.work)) return;
-    const owners = state.work.map(queueFact).filter((entry) => entry?.id === submission.id);
-    const owner = owners.length === 1 && owners[0];
-    if (
-      !owner ||
-      owner.kind !== "queue" ||
-      typeof owner.originRequestId !== "string" ||
-      owner.requestId !== submission.requestId ||
-      typeof owner.input !== "string"
-    )
-      return;
-
-    const exactMembers = database.prepare(
-      "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
-    );
-    const currentBody = owner.input;
-    const current = exactMembers.get(sessionId, owner.originRequestId, fingerprint(currentBody));
-    const currentIds: unknown =
-      typeof current?.report_ids === "string" && JSON.parse(current.report_ids);
-    const merged = database
-      .prepare(
-        "SELECT fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint<>? ORDER BY rowid LIMIT 1",
-      )
-      .get(sessionId, requestId, fingerprint(report.text));
-    const originalIds: unknown =
-      typeof merged?.report_ids === "string" && JSON.parse(merged.report_ids);
-    const expected = report.verifyTarget?.reportIds ?? [report.reportId];
-    if (
-      !Array.isArray(currentIds) ||
-      !Array.isArray(originalIds) ||
-      new Set(currentIds).size !== currentIds.length ||
-      currentIds.some((id) => typeof id !== "string" || !id) ||
-      originalIds.length <= expected.length ||
-      !isDeepStrictEqual(originalIds.slice(-expected.length), expected) ||
-      !isDeepStrictEqual(currentIds.slice(0, originalIds.length), originalIds) ||
-      typeof merged?.fingerprint !== "string"
-    )
-      return;
-    // A later merge can extend the same item. The original request's first full projection
-    // fixes its prefix even when its report is no longer the tail of the current item.
-    const originalBody =
-      owner.originRequestId === requestId && currentIds.length === originalIds.length
-        ? currentBody
-        : uniqueReportPrefix(currentBody, merged.fingerprint);
-    if (
-      originalBody?.endsWith(`\n\n${report.text}`) &&
-      fingerprint(originalBody) === merged.fingerprint
-    )
-      return originalBody;
-  } catch {
-    // Partial or corrupt source evidence cannot establish the original queue command.
-  }
-}
-
 /** Compare an activation attempt to its original report body inside the same ledger snapshot. */
 export function workerReportAttemptProof(
   database: DatabaseSync,
   sessionId: string,
   requestId: string,
   report: ReportDelivery,
-  role: "exact" | "edit-tail" | "queue-ancestor" = "exact",
 ): "missing" | "matches" | "conflict" {
   if (!hasWorkerReportRequest(database, sessionId, requestId)) return "missing";
   const exact = database.prepare(
@@ -410,37 +272,9 @@ export function workerReportAttemptProof(
       const expected = report.verifyTarget?.reportIds ?? [report.reportId];
       // An empty view can prove an unaliased body, but cannot identify a transferred alias.
       const plain = !report.verifyTarget || report.verifyTarget.requestId === report.reportId;
-      if (
-        role !== "edit-tail" &&
-        ((!ids.length && expected.length === 1 && plain) || isDeepStrictEqual(ids, expected))
-      )
+      if ((!ids.length && expected.length === 1 && plain) || isDeepStrictEqual(ids, expected))
         return "matches";
-      // A queue edit keeps an own-body proof and atomically copies the exact merged
-      // body under the edit's request. Require the own IDs to be a strict tail.
-      if (role === "edit-tail" && isDeepStrictEqual(ids, expected)) {
-        const merged = database
-          .prepare(
-            "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint<>? ORDER BY rowid LIMIT 1",
-          )
-          .get(...key, fingerprint(report.text));
-        if (typeof merged?.report_ids === "string") {
-          const all: unknown = JSON.parse(merged.report_ids);
-          if (
-            Array.isArray(all) &&
-            all.length > ids.length &&
-            new Set(all).size === all.length &&
-            all.every((id) => typeof id === "string") &&
-            isDeepStrictEqual(all.slice(-ids.length), ids)
-          )
-            return "matches";
-        }
-      }
     }
-    if (
-      role === "queue-ancestor" &&
-      originalQueueAdmissionText(database, key, report) !== undefined
-    )
-      return "matches";
   } catch {
     // Damaged existing proof cannot be substituted with the older missing-proof format.
   }

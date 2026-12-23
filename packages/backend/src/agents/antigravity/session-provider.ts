@@ -1,3 +1,4 @@
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
 import { readAntigravityWorkerQueue, readAntigravityWorkerSnapshot } from "./worker-read-snapshot";
@@ -37,7 +38,6 @@ import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
   dispatchManagedCommand,
-  finishManagedCommand,
   managedSessionHasUnknownCommands,
   managedSessionHasPendingCommands,
   replayManagedCommand,
@@ -1451,7 +1451,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
-      finishManagedCommand(this.host.dataDir, request.requestId, result);
+      finishManagedCommandWithAuthority(this.host.dataDir, result, runtimeBootId);
       finishReport(true);
       return result;
     } catch (error) {

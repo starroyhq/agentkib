@@ -1,3 +1,4 @@
+import type { SessionRefresh } from "../../session-read-retry";
 import {
   useCallback,
   useEffect,
@@ -187,7 +188,7 @@ function accessScopeKey(access: Access | undefined): string | undefined {
  * Checks whether an approved access payload preserves the exact same scope,
  * including older hosts that omit `protocolVersion`.
  */
-function sameAccessScope(current: Access | undefined, next: Access): boolean {
+export function sameAccessScope(current: Access | undefined, next: Access | undefined): boolean {
   const currentKey = accessScopeKey(current);
   const nextKey = accessScopeKey(next);
   return currentKey !== undefined && currentKey === nextKey;
@@ -922,14 +923,7 @@ export function useOnlineDegradationSync(
     | "controlsAvailableRef"
     | "isAccessTicketCurrent"
   >,
-  refresh: (
-    manual?: boolean,
-    preserveHistory?: boolean,
-    initial?: boolean,
-    signal?: AbortSignal,
-    approvalTrigger?: never,
-    preloadedAccess?: PreloadedProbeAccess,
-  ) => Promise<void>,
+  refresh: SessionRefresh,
   fail: (error: unknown, g?: number) => void,
 ) {
   useEffect(
@@ -944,8 +938,8 @@ export function useOnlineDegradationSync(
           if (!net.isAccessTicketCurrent(preloaded.ticket)) return;
           net.warmStreams.discardParked();
           net.setControlReady(false);
-          void refresh(false, false, false, undefined, undefined, preloaded).catch((error) =>
-            fail(error, g),
+          void refresh(false, false, false, undefined, { preloadedAccess: preloaded }).catch(
+            (error) => fail(error, g),
           );
         },
       }),

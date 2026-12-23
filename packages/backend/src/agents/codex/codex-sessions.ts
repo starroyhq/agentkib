@@ -558,7 +558,8 @@ export class CodexSessions {
     nativeRefs: Iterable<string>,
     rolloutHome?: string,
     onTranscript?: ListingSelection["onTranscript"],
-    sameDirectory = (left: string, right: string) => pathIdentity(left) === pathIdentity(right),
+    sameDirectory = (left: string, right: string) =>
+      left === right || pathIdentity(left) === pathIdentity(right),
   ): Map<string, { id: string; cwd: string }> {
     return this.#verifyIndexed(
       nativeRefs,
@@ -974,7 +975,7 @@ export class CodexSessions {
         )
           continue;
         const cwd = String(row.k2);
-        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted);
+        const collection = ownership.collection(nativeRef, cwd, row.k14, targeted && !acrossScopes);
         if (
           workspaceIdentity !== null &&
           (collection !== null ||

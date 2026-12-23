@@ -1,3 +1,4 @@
+import { setImmediate as nextIoTurn } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
   REMOTE_ERROR_CODES,
@@ -301,7 +302,12 @@ export class SessionCatalogRead {
         generation,
         version,
         continuations,
-        promise: Promise.resolve()
+        // Let already scheduled session reads and their scope checks run
+        // before starting a full display projection on the same event loop.
+        promise: (options.display || options.caller === "stream-reconcile"
+          ? nextIoTurn()
+          : Promise.resolve()
+        )
           .then(read)
           .then((value) => {
             if (version.activity !== this.#activity)

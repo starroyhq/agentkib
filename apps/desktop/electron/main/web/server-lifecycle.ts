@@ -646,10 +646,8 @@ export async function readFiles(
   if (path !== REMOTE_ROUTE.artifacts && path !== REMOTE_ROUTE.artifactsResolve)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const sessionId = svc.field(url.searchParams.get("sessionId"));
-  const catalog = (await svc.scopeCatalog()) as {
-    sessions: { id: string; workspace_id: string }[];
-  };
-  if (!catalog.sessions.some((s) => s.id === sessionId && s.workspace_id === workspaceId))
+  const session = await svc.catalogSession(sessionId);
+  if (session?.id !== sessionId || session.workspace_id !== workspaceId)
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionWorkspaceMismatch);
   const directory = await sessionDirectory(svc, sessionId);
   if (path === REMOTE_ROUTE.artifactsResolve)

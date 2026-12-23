@@ -1,6 +1,11 @@
 import { useEffect, useRef } from "react";
+import type { Access, Live } from "@agentkib/web-client";
 
 const FOREGROUND_REFRESH_COALESCE_MS = 250;
+
+export function hasIdleSendProjection(access: Access | undefined, live: Live | undefined) {
+  return access?.device?.send === true && live?.status === "idle" && live.sendEnabled === true;
+}
 
 export function subscribeSessionForegroundRefresh(refresh: () => void) {
   let lastRefresh = -Infinity;

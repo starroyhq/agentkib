@@ -85,7 +85,10 @@ import {
   type QueueReadWitness,
 } from "../../sessions/queue-read-world";
 import { writeReadDeliveryFacts } from "../../sessions/read-delivery-write";
-import { closeOrTransferQueueRead } from "../../sessions/read-delivery-observation";
+import {
+  closeOrTransferQueueRead,
+  requireReadDeliveryObservation,
+} from "../../sessions/read-delivery-observation";
 import { matchCodexFollowerDirectory } from "./codex-follower-directory";
 import {
   requireReadDeliveryDirectory,
@@ -297,6 +300,7 @@ import {
 } from "./owner-wait";
 import {
   managedRecordInWorkspace,
+  readManagedCatalogRecord,
   readManagedRecords,
   startupUnconfirmed,
   type ManagedRecord,
@@ -2549,7 +2553,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   queue(value: unknown) {
-    return this.#nativeQueue(managedQueueSchema.parse(value), true);
+    const request = managedQueueSchema.parse(value);
+    requireReadDeliveryObservation();
+    return this.#nativeQueue(request, true);
   }
 
   async #nativeQueue(request: z.infer<typeof managedQueueSchema>, allowHosted = false) {
@@ -3028,10 +3034,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   async #managedSettingsState(request: SettingsRead, waitForCatalog = false) {
     await this.#retireAccountRunner(request.sessionId);
-    const stored = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (item) => item.id === request.sessionId,
-    );
-    const record = stored ?? (await this.#inactiveRecord(request.sessionId));
+    const stored = readManagedCatalogRecord(this.host.dataDir, this.host.store, request.sessionId);
+    const record = stored ?? (await this.#inactiveRecord(request.sessionId, null));
     const runner = this.#managedRunners.get(request.sessionId);
     if (runner?.credentials.changed())
       return {
@@ -3353,9 +3357,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   async #query(request: SessionQuery, witness?: QueueReadWitness) {
-    const record = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (item) => item.id === request.sessionId,
-    );
+    const record = readManagedCatalogRecord(this.host.dataDir, this.host.store, request.sessionId);
     if (request.operation === "capabilities") {
       if (!witness) throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
       const runner = this.#managedRunners.get(request.sessionId);
@@ -7448,17 +7450,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     worker?: WorkerLiveRead,
   ): Promise<Record<string, unknown>> {
     await this.#retireAccountRunner(sessionId);
-    // The unattended Worker read only looks up its own row. Ordinary live reads keep their
-    // catalog recovery path.
+    // Ordinary live reads retain the catalog scope. Worker reads can resolve older assignments.
     const row = worker ? readManagedRecord(this.host.dataDir, sessionId) : null;
     const managed = worker
       ? row && managedRecordSchema.parse(row)
-      : readManagedRecords(this.host.dataDir, this.host.store).find(
-          (record) => record.id === sessionId,
-        );
+      : readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
     if (!managed) {
       try {
-        const record = await this.#inactiveRecord(sessionId, worker ? null : undefined);
+        const record = await this.#inactiveRecord(sessionId, null);
         const inactive = await this.#coldLive(record, experimentalEnabled, worker);
         return (
           (await this.#desktopFollower.live(record, inactive, experimentalEnabled, worker)) ??
@@ -7602,9 +7601,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
    * read neither verifies nor starts anything. Null means the registered root.
    */
   managedSessionDirectory(sessionId: string): { cwd: string | null } | undefined {
-    const managed = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
+    const managed = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
     if (managed) {
       let cwd = managed.cwd;
       // Older ledgers kept only the root; the native rollout header has the directory.
@@ -7619,9 +7616,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   async context(sessionId: string) {
-    const managed = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
+    const managed = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
     let workspaceId: string;
     let workspace: string;
     let nativeId: string | null;
@@ -7644,7 +7639,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("unverified-session-identity");
     }
     if (!nativeId) return { available: false, reason: "native-session-unverified" };
-    const executionCwd = this.#managedCwd(managed ?? (await this.#inactiveRecord(sessionId)));
+    const executionCwd = this.#managedCwd(managed ?? (await this.#inactiveRecord(sessionId, null)));
     const executable = this.#codexReader();
     if (!executable) throw new Error("codex-cli-unavailable");
     let codexHome: string;
@@ -7678,19 +7673,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   async resources(sessionId: string) {
-    const stored = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
-    const managed = stored ?? (await this.#inactiveRecord(sessionId));
+    const stored = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
+    const managed = stored ?? (await this.#inactiveRecord(sessionId, null));
     const workspace = canonicalize(this.host.store.workspacePath(managed.workspace_id));
     if (pathIdentity(workspace) !== pathIdentity(canonicalize(managed.workspace)))
       throw new Error("session-workspace-mismatch");
     const codexHome = this.#assertManagedHome(managed);
     const executionCwd = this.#managedCwd(managed);
     const skills = await this.#readCodexSkills(executionCwd, codexHome);
-    const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
+    const latest = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
     if (
       stored &&
       (!latest ||
@@ -7776,10 +7767,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   async goal(sessionId: string) {
-    const stored = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
-    const managed = stored ?? (await this.#inactiveRecord(sessionId));
+    const stored = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
+    const managed = stored ?? (await this.#inactiveRecord(sessionId, null));
     const workspace = canonicalize(this.host.store.workspacePath(managed.workspace_id));
     if (pathIdentity(workspace) !== pathIdentity(canonicalize(managed.workspace)))
       throw new Error("session-workspace-mismatch");
@@ -7852,9 +7841,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ...(reason ? { reason } : {}),
       };
 
-    const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === sessionId,
-    );
+    const latest = readManagedCatalogRecord(this.host.dataDir, this.host.store, sessionId);
     if (
       !latest ||
       latest.workspace_id !== managed.workspace_id ||
@@ -8099,9 +8086,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         };
       }
     }
-    const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
-      (record) => record.id === request.sessionId,
-    );
+    const latest = readManagedCatalogRecord(this.host.dataDir, this.host.store, request.sessionId);
     if (
       !latest ||
       latest.workspace_id !== managed.workspace_id ||

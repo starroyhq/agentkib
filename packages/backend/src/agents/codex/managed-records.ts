@@ -37,6 +37,14 @@ export function managedRecordInWorkspace(dataDir: string, store: BackendStore, s
   return record.success && matchesWorkspace(store, record.data) ? record.data : null;
 }
 
+export function readManagedCatalogRecord(dataDir: string, store: BackendStore, sessionId: string) {
+  const raw = readManagedRecord(dataDir, sessionId, "catalog");
+  if (!raw) return null;
+  const record = managedRecordSchema.safeParse(raw);
+  if (!record.success) throw new Error("Invalid managed Codex session record");
+  return matchesWorkspace(store, record.data) ? record.data : null;
+}
+
 export function readManagedRecords(
   dataDir: string,
   store: BackendStore,

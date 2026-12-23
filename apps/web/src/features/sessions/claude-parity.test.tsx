@@ -75,6 +75,14 @@ function captureSendDeadline() {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 const available = { available: true };
 const unavailable = { available: false };
 const copy = sessionCopyForSurface("zh-CN", "web");
@@ -95,6 +103,7 @@ function createHost({
   sendAdmissionVersion = undefined as number | undefined,
   events = history,
   holdSettings = undefined as Promise<"accepted" | "not-dispatched"> | undefined,
+  onMutation = undefined as ((request: Record<string, unknown>) => void) | undefined,
 } = {}) {
   const settings: SessionSettings = {
     sessionId: "session",
@@ -211,7 +220,9 @@ function createHost({
     if (path === "managed/settings-prepare") return Response.json(state.settings);
     if (init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-      state.mutations.push({ path, ...body });
+      const request = { path, ...body };
+      state.mutations.push(request);
+      onMutation?.(request);
       if (path === "managed/adopt") {
         state.live = {
           ...state.live,
@@ -1376,6 +1387,70 @@ describe("Claude Remote parity", () => {
       }
     },
   );
+
+  it("keeps the original send revoked when live admission recovers during a model write", async () => {
+    const settingsReply = deferred<"accepted">();
+    const settingsEntered = deferred<void>();
+    const sendEntered = deferred<void>();
+    const host = createHost({
+      sendAdmissionVersion: 1,
+      holdSettings: settingsReply.promise,
+      onMutation(request) {
+        if (request.operation === "settings") settingsEntered.resolve();
+        if (request.path === "send") sendEntered.resolve();
+      },
+    });
+    await openSession();
+    const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
+    const input = screen.getByRole("textbox", { name: "发送消息" });
+    const send = () => screen.getByRole("button", { name: "发送" });
+    const draft = "Keep this draft after checking the model";
+    fireEvent.change(input, { target: { value: draft } });
+    await chooseModel("Second Claude");
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await act(async () => {
+      fireEvent.click(send());
+      await settingsEntered.promise;
+    });
+    expect(host.state.mutations).toEqual([
+      expect.objectContaining({ operation: "settings", model: "second-model" }),
+    ]);
+    const waitingButton = send();
+    expect(waitingButton).toHaveAttribute("aria-busy", "true");
+    const modelWriteFinished = new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (waitingButton.getAttribute("aria-busy") === "true") return;
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(waitingButton, { attributes: true, attributeFilter: ["aria-busy"] });
+    });
+
+    try {
+      await act(async () => {
+        host.state.live = { ...host.state.live, revision: 2, sendEnabled: false };
+        stream.snapshot(host.state.live);
+      });
+      await act(async () => {
+        host.state.live = { ...host.state.live, revision: 3, sendEnabled: true };
+        stream.snapshot(host.state.live);
+      });
+    } finally {
+      await act(async () => settingsReply.resolve("accepted"));
+    }
+    await modelWriteFinished;
+    expect(send()).not.toHaveAttribute("aria-busy", "true");
+    expect(host.state.mutations).toHaveLength(1);
+    expect(input).toHaveValue(draft);
+
+    expect(send()).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(send());
+      await sendEntered.promise;
+    });
+    expect(host.state.mutations).toHaveLength(2);
+    expect(host.state.mutations[1]).toMatchObject({ path: "send", text: draft });
+  });
 
   it("gets the host's current revision just before sending without a settings edit", async () => {
     const host = createHost();

@@ -18,7 +18,7 @@ import {
   type CatalogLeadSummaries,
 } from "./sessions/catalog-lead-summaries";
 import { waitingItems } from "./worker-report-parts";
-import { AdmissionBackoff, type AdmissionBackoffState } from "./orchestration-admission-backoff";
+import { AdmissionBackoff } from "./orchestration-admission-backoff";
 
 /** A session's part in delegation, as session lists show it. */
 export type SessionRole =

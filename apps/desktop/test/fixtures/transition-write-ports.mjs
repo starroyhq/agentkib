@@ -917,7 +917,7 @@ const groups = [
     "permit",
     permit("authorizeSerialQueueChange("),
     [
-      'state.work = state.work.map((work) => work.status === "pending" ? pendingById.get(orderedIds[index++]!)! : work, )',
+      "state.work = state.work.map((work) => positions.has(work) ? pendingById.get(orderedIds[index++]!)! : work, )",
     ],
   ],
   [

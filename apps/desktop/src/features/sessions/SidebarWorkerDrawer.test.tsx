@@ -15,6 +15,7 @@ import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types"
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useDesktopNewSessionAccess } from "./new-session/desktop-new-session-access";
 import { SessionDirectory } from "./SessionDirectory";
+import { SidebarWorkerRow } from "./SidebarWorkerRow";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
@@ -849,71 +850,201 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     );
   });
 
-  it("keeps another Worker's removal and row actions available while the first removal is pending", async () => {
-    const user = userEvent.setup();
-    const lead = makeSession({
-      id: "lead-independent-removals",
-      title: "并行移除主控",
-      orchestration: { role: "lead", workers: 2, paused: false },
-    });
-    const workerA = makeSession({
-      id: "worker-remove-a",
-      title: "待移除 A",
-      orchestration: { role: "worker", leadId: lead.id, name: "worker-a" },
-    });
-    const workerB = makeSession({
-      id: "worker-remove-b",
-      title: "待移除 B",
-      orchestration: { role: "worker", leadId: lead.id, name: "worker-b" },
-    });
-    const removals = new Map<string, ReturnType<typeof deferred<{ ok: true }>>>();
-    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
-      if (params.operation === "lead-status") return { lead: null };
-      if (params.operation === "lead-worker-remove") {
-        const pending = deferred<{ ok: true }>();
-        removals.set(params.worker as string, pending);
-        return pending.promise;
+  it.each(["fresh", "cached"] as const)(
+    "blocks a duplicate removal through the assignment dialog with %s candidates",
+    async (source) => {
+      const user = userEvent.setup();
+      const lead = makeSession({
+        id: "lead-independent-removals",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const workerA = makeSession({
+        id: "worker-remove-a",
+        title: "待移出 A",
+        indexedSessionIds: ["old-worker-a"],
+        orchestration: { role: "worker", leadId: lead.id, name: "worker-a" },
+      });
+      const workerB = makeSession({
+        id: "worker-remove-b",
+        title: "待移出 B",
+        indexedSessionIds: ["old-worker-b"],
+        orchestration: { role: "worker", leadId: lead.id, name: "worker-b" },
+      });
+      const options = {
+        capable: true,
+        remaining: 1,
+        candidates: [
+          { sessionId: workerA.id, reason: null },
+          { sessionId: "old-worker-a", assigned: true, reason: null },
+          { sessionId: "old-worker-b", assigned: true, reason: null },
+        ],
+      };
+      const reads = Array.from({ length: 4 }, () => deferred<typeof options>());
+      const readStarted = reads.map(() => deferred<void>());
+      let readsStarted = 0;
+      const a = deferred<{ ok: true }>();
+      const b = deferred<{ ok: true }>();
+      const aStarted = deferred<void>();
+      const bStarted = deferred<void>();
+      const removals: unknown[] = [];
+      claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+        if (params.operation === "lead-status") return { lead: null };
+        if (params.operation === "lead-assignment-options") {
+          const index = readsStarted++;
+          readStarted[index]?.resolve();
+          return reads[index]?.promise ?? options;
+        }
+        if (params.operation === "lead-worker-remove") {
+          removals.push(params.worker);
+          if (params.worker === "old-worker-b") {
+            bStarted.resolve();
+            return b.promise;
+          }
+          if (params.worker === workerA.id) {
+            aStarted.resolve();
+            return a.promise;
+          }
+        }
+        return { ok: true };
+      });
+      const first = makeSession({ id: "ordinary-first", title: "普通甲" });
+      const second = makeSession({ id: "ordinary-second", title: "普通乙" });
+      hub.sessions = [lead, workerA, workerB, second, first];
+      hub.selected = lead;
+
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const assign = () => within(drawer).getByRole("button", { name: "指派 Worker" });
+      const openRemoval = async () => {
+        await user.click(
+          within(drawer).getByRole("button", {
+            name: workerDrawerCopy["zh-CN"].workerMenuLabel("待移出 A"),
+          }),
+        );
+        await user.click(await screen.findByRole("menuitem", { name: "移出" }));
+        return screen.getByRole("alertdialog");
+      };
+
+      await user.click(within(drawer).getByRole("button", { name: "Worker (2)" }));
+      if (source === "cached") {
+        await user.click(assign());
+        await readStarted[0].promise;
+        await act(async () => reads[0].resolve(options));
+        expect(screen.getByRole("button", { name: workerA.title, pressed: true })).toBeEnabled();
+        await user.keyboard("{Escape}");
       }
-      return { ok: true };
-    });
-    hub.sessions = [lead, workerA, workerB];
-    hub.selected = lead;
 
-    const { container } = renderDirectory();
-    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
-    await user.click(within(drawer).getByRole("button", { name: "Worker (2)" }));
+      const canceled = await openRemoval();
+      const rowA = drawer.querySelector<HTMLElement>(`[data-worker-row="${workerA.id}"]`)!;
+      expect(rowA).not.toHaveAttribute("data-worker-removing");
+      expect(within(rowA).queryByRole("status", { name: "正在移出" })).toBeNull();
+      expect(removals).toEqual([]);
+      await user.click(within(canceled).getByRole("button", { name: "取消" }));
+      expect(removals).toEqual([]);
 
-    const openAndConfirmRemoval = async (workerName: string) => {
+      const confirmation = await openRemoval();
+      await user.click(within(confirmation).getByRole("button", { name: "移出" }));
+      await aStarted.promise;
+      const ordinaryRow = screen.getByRole("button", { name: first.title });
+      fireEvent.keyDown(ordinaryRow, { key: "ArrowUp", altKey: true });
+      const order = useSessionViewStore.getState().sessionOrder["ws-a"] ?? [];
+      expect(order.indexOf(first.id)).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf(first.id)).toBeLessThan(order.indexOf(second.id));
+      await user.click(assign());
+      const readIndex = source === "fresh" ? 0 : 1;
+      await readStarted[readIndex].promise;
+      if (source === "fresh") await act(async () => reads[0].resolve(options));
+      const candidateA = screen.getByRole("button", { name: workerA.title, pressed: true });
+      expect(candidateA).toBeDisabled();
+      await user.click(candidateA);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(removals).toEqual([workerA.id]);
+
+      const candidateB = screen.getByRole("button", { name: workerB.title, pressed: true });
+      expect(candidateB).toBeEnabled();
+      await user.click(candidateB);
       await user.click(
-        within(drawer).getByRole("button", {
-          name: workerDrawerCopy["zh-CN"].workerMenuLabel(workerName),
+        within(screen.getByRole("alertdialog")).getByRole("button", { name: "移出" }),
+      );
+      await bStarted.promise;
+      expect(removals).toEqual([workerA.id, "old-worker-b"]);
+
+      await act(async () => b.reject(new Error("worker-not-assigned")));
+      await readStarted[readIndex + 1].promise;
+      await act(async () => reads[readIndex + 1].resolve(options));
+      expect(screen.getByRole("button", { name: workerB.title, pressed: true })).toBeEnabled();
+      expect(screen.getByRole("button", { name: workerA.title, pressed: true })).toBeDisabled();
+
+      await act(async () => a.resolve({ ok: true }));
+      await readStarted[readIndex + 2].promise;
+      // Even a late result from a read predating the successful removal cannot rearm A.
+      if (source === "cached") await act(async () => reads[readIndex].resolve(options));
+      const staleCandidateA = screen.getByRole("button", { name: workerA.title, pressed: true });
+      expect(staleCandidateA).toBeDisabled();
+      await user.click(staleCandidateA);
+      expect(screen.getByRole("button", { name: workerB.title, pressed: true })).toBeEnabled();
+      await act(async () =>
+        reads[readIndex + 2].resolve({
+          ...options,
+          candidates: options.candidates.filter(
+            (candidate) => candidate.sessionId !== "old-worker-a",
+          ),
         }),
       );
-      await user.click(await screen.findByRole("menuitem", { name: "移出" }));
-      const dialog = await screen.findByRole("alertdialog");
-      await user.click(within(dialog).getByRole("button", { name: "移出" }));
-    };
+      expect(screen.getByRole("button", { name: workerA.title, pressed: false })).toBeEnabled();
+      expect(removals).toEqual([workerA.id, "old-worker-b"]);
+    },
+  );
 
-    await openAndConfirmRemoval("待移除 A");
-    await waitFor(() => expect(removals.has(workerA.id)).toBe(true));
-    expect(within(drawer).getByText(workerDrawerCopy["zh-CN"].removingWorker)).toBeVisible();
-    expect(drawer.querySelector(`[data-worker-row="${workerA.id}"]`)).toHaveAttribute(
-      "data-worker-removing",
-      "true",
-    );
+  it.each([
+    ["zh-CN", "正在移出"],
+    ["zh-Hant", "正在移出"],
+    ["ja-JP", "外しています"],
+    ["en-US", "Removing"],
+  ] as const)("delays and clears %s removal feedback by phase", (locale, label) => {
+    initializeI18n(locale);
+    vi.useFakeTimers();
+    try {
+      const worker = makeSession({ id: "removing" });
+      const noop = () => {};
+      const renderRow = (removing: boolean) => (
+        <AppDialogProvider>
+          <SidebarWorkerRow
+            worker={worker}
+            sidebar={undefined}
+            onChanged={noop}
+            selected={false}
+            readOnly={false}
+            busy={true}
+            removing={removing}
+            onSelect={noop}
+            onStop={noop}
+            onEditRole={noop}
+            onRemove={noop}
+            onDragStart={noop}
+            onDragEnd={noop}
+          />
+        </AppDialogProvider>
+      );
+      const { rerender } = render(renderRow(false));
+      act(() => vi.advanceTimersByTime(3_000));
+      expect(screen.queryByRole("status", { name: label })).toBeNull();
 
-    await openAndConfirmRemoval("待移除 B");
-    await waitFor(() => expect(removals.has(workerB.id)).toBe(true));
-    expect(removals.size).toBe(2);
+      rerender(renderRow(true));
+      act(() => vi.advanceTimersByTime(299));
+      expect(screen.queryByRole("status", { name: label })).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      const progress = screen.getByRole("status", { name: label });
+      expect(progress).toHaveTextContent(/^$/);
+      act(() => vi.advanceTimersByTime(2_700));
+      expect(within(progress).getByText(label)).toBeVisible();
+      expect(progress.closest(".worker-drawer-row-indicator")).toBeNull();
 
-    removals.get(workerA.id)!.resolve({ ok: true });
-    removals.get(workerB.id)!.resolve({ ok: true });
-    await waitFor(() =>
-      expect(drawer.querySelector(`[data-worker-row="${workerA.id}"]`)).not.toHaveAttribute(
-        "data-worker-removing",
-        "true",
-      ),
-    );
+      rerender(renderRow(false));
+      expect(screen.queryByRole("status", { name: label })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("A10 / U273: enforces 100% solid surfaces with zero backdrop-filter and compliant normal (>=4.5:1) and high-contrast (>=7:1) drag banners", () => {

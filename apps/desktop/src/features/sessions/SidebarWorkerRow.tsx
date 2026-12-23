@@ -14,6 +14,7 @@ import {
   type ProjectAgentWorkerRecoveryAction,
   type SessionManagementRowMenuProps,
   workerModelSummary,
+  useDelayedBusy,
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
@@ -77,6 +78,8 @@ export function SidebarWorkerRow({
   const management = projectAgentCopy(locale);
   const continuationCopy = sessionContinuationCopy(locale);
   const [menuOpen, setMenuOpen] = useState(false);
+  const showRemoval = useDelayedBusy(removing);
+  const showRemovalText = useDelayedBusy(removing, 3_000);
 
   const title = displaySessionTitle(worker.title, tr);
   const workerProviderDisabled = sessionProviderControlsDisabled(access, worker.agent);
@@ -187,25 +190,29 @@ export function SidebarWorkerRow({
         </Button>
       </SessionDirectoryHoverCard>
 
+      {showRemoval && (
+        <span
+          role="status"
+          aria-label={copy.removingWorker}
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground"
+        >
+          <LoaderCircle
+            className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+            aria-hidden="true"
+          />
+          {showRemovalText && <span>{copy.removingWorker}</span>}
+        </span>
+      )}
       <span
-        className="worker-drawer-row-indicator flex size-6 shrink-0 items-center justify-center"
+        className={cn(
+          "worker-drawer-row-indicator flex h-6 shrink-0 items-center justify-center",
+          !showRemoval ? "w-6" : showStop ? "w-14" : "w-7",
+        )}
         data-worker-status={
           showIndicator ? (statusKind === "idle" ? "unread" : statusKind) : undefined
         }
       >
-        {removing ? (
-          <span
-            role="status"
-            aria-label={copy.removingWorker}
-            className="inline-flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground"
-          >
-            <LoaderCircle
-              className="size-3 animate-spin motion-reduce:animate-none"
-              aria-hidden="true"
-            />
-            <span className="truncate">{copy.removingWorker}</span>
-          </span>
-        ) : (
+        {!showRemoval &&
           showIndicator &&
           (statusKind === "unavailable" ? (
             <span
@@ -221,8 +228,7 @@ export function SidebarWorkerRow({
               waiting={statusKind === "waiting"}
               unread={isUnread}
             />
-          ))
-        )}
+          ))}
       </span>
 
       {!readOnly && !exiting && (

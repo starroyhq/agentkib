@@ -12,6 +12,7 @@ import {
   stopAdmissionPhase,
   stopPermit,
   stopTarget,
+  stopVisible,
   type StopObservation,
 } from "../../../../../packages/session-ui/src/conversation/sessions/session-stop-admission";
 
@@ -194,4 +195,11 @@ it("can stop a compacting turn while send is denied, and treats unknown revision
     stopTarget({ ...active, reconciliation: { phase: "unconfirmed" } }, "owned", 2),
   ).toBeUndefined();
   expect(stopTarget(denied, "owned", 2)).toBeUndefined();
+});
+
+it("hides the stop control when the host has not granted stop capability", () => {
+  expect(stopVisible({ ...active, stopEnabled: false }, false)).toBe(false);
+  expect(stopVisible({ ...active, stopEnabled: false }, true)).toBe(false);
+  expect(stopVisible(active, true)).toBe(false);
+  expect(stopVisible(active, false)).toBe(true);
 });

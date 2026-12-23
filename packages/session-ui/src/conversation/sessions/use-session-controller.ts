@@ -2982,11 +2982,7 @@ export function useSessionController<Words extends ControllerWords>(
     sourceTitle,
     canSend,
     canStop,
-    stopVisible: stopAdmissionModel.stopVisible(
-      live,
-      streamReconnecting,
-      !!controlReconciliationPending.current,
-    ),
+    stopVisible: stopAdmissionModel.stopVisible(live, streamReconnecting),
     liveText,
     leaveSession,
   };

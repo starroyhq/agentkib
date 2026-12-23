@@ -77,6 +77,13 @@ export function sessionSendStatusAllows(
   );
 }
 
+export function stopNeedsVerifiedCapability(live: Live, provider?: SessionProviderDeclaration) {
+  return (
+    isLegacyClaudeFollower(live) ||
+    registeredTurnControls(provider)?.stopRequiresCapability?.(live) === true
+  );
+}
+
 /** A terminal following a session requires a current stop grant for that session. */
 export function sessionStopCapabilityAllows(
   live: Live | undefined,
@@ -86,11 +93,8 @@ export function sessionStopCapabilityAllows(
 ): boolean {
   if (!live) return false;
   if (isCodexFollowerUnavailable(live, capabilities, selected)) return false;
-  const requiresCapability =
-    isLegacyClaudeFollower(live) ||
-    registeredTurnControls(provider)?.stopRequiresCapability?.(live) === true;
   return (
-    !requiresCapability ||
+    !stopNeedsVerifiedCapability(live, provider) ||
     (live.sessionId === selected &&
       capabilities?.sessionId === selected &&
       capabilities.features.stop?.available === true)

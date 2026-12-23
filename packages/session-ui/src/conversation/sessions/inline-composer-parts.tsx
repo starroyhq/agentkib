@@ -198,6 +198,7 @@ export function ComposerFloatingNotices({
 
 export function renderComposerPrimaryAction({
   stopping,
+  separateStop,
   writeLockLabel,
   showResumePrimary,
   stopAllowed,
@@ -226,6 +227,7 @@ export function renderComposerPrimaryAction({
   sendOutcomePending,
 }: {
   stopping: boolean;
+  separateStop?: boolean;
   writeLockLabel?: string;
   showResumePrimary: boolean;
   stopAllowed: boolean;
@@ -253,8 +255,8 @@ export function renderComposerPrimaryAction({
   submitted: boolean;
   sendOutcomePending: boolean;
 }): ReactNode {
-  if (stopping) {
-    return (
+  const stop =
+    stopping || (separateStop && stopAllowed) ? (
       <ComposerPrimaryAction
         kind="stop"
         label={stopLabel}
@@ -262,8 +264,8 @@ export function renderComposerPrimaryAction({
         loading={cancelling}
         onStop={onStop}
       />
-    );
-  }
+    ) : null;
+  if (stopping) return stop;
   if (writeLockLabel) return <ComposerPrimaryStatus label={writeLockLabel} />;
   if (showResumePrimary) {
     return (
@@ -278,7 +280,7 @@ export function renderComposerPrimaryAction({
       />
     );
   }
-  return (
+  const submit = (
     <ComposerPrimaryAction
       label={
         runningReady || (!checkingFollowUp && queueHeld && !localCommandReady && !!draft.trim())
@@ -291,6 +293,15 @@ export function renderComposerPrimaryAction({
         (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
       }
     />
+  );
+  // Keep submit at the trailing edge while the separate stop remains available.
+  return stop ? (
+    <div className="flex items-center gap-1">
+      {stop}
+      {submit}
+    </div>
+  ) : (
+    submit
   );
 }
 

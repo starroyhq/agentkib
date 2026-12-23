@@ -1829,8 +1829,9 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         },
       } as unknown as SessionController["capabilities"],
       client: {
-        ...doubles.session.client,
         sessionQueue,
+        uploadAttachment: doubles.upload,
+        request: vi.fn(),
       } as unknown as SessionController["client"],
     };
     const resolveQueue = async (override?: Partial<QueueFixture>) => {
@@ -1919,35 +1920,97 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     },
   );
 
-  it("keeps an in-flight attachment from changing a running queue into stop", async () => {
-    const upload = deferred<UploadedAttachment>();
-    doubles.upload.mockReturnValue(upload.promise);
-    const { resolveQueue } = setupManagedQueueSession({
-      status: "running",
-      paused: false,
-      queueData: [],
-      features: {
-        "queue-add": { available: true, attachmentKinds: { image: true, files: true } },
-      },
-    });
-    render(<SessionComposer />);
-    await resolveQueue();
-    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
-      target: { value: "Draft" },
-    });
-    expect(screen.getByRole("button", { name: "Queue for automatic execution" })).toBeEnabled();
-    fireEvent.change(screen.getByLabelText("Add attachments", { selector: "input" }), {
-      target: { files: [new File(["image"], "image.png", { type: "image/png" })] },
-    });
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument(),
-    );
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    await act(async () => upload.resolve(attachment));
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Queue for automatic execution" })).toBeEnabled(),
-    );
-  });
+  it.each([
+    ["codex", "codex-managed"],
+    ["claude-code", "claude-managed"],
+  ] as const)(
+    "keeps the %s submit control safe during upload failure and retry",
+    async (agent, executionMode) => {
+      const first = deferred<UploadedAttachment>();
+      const retry = deferred<UploadedAttachment>();
+      const second = deferred<UploadedAttachment>();
+      const image = new File(["image"], "image.png", { type: "image/png" });
+      const extra = new File(["extra"], "extra.png", { type: "image/png" });
+      const uploaded = {
+        ...attachment,
+        id: "image-id",
+        name: image.name,
+        mime: image.type,
+        size: image.size,
+      };
+      doubles.upload
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(retry.promise)
+        .mockReturnValueOnce(second.promise);
+      const { resolveQueue } = setupManagedQueueSession({
+        agent,
+        executionMode,
+        status: "running",
+        paused: false,
+        queueData: [],
+        features: {
+          "queue-add": { available: true, attachmentKinds: { image: true, files: false } },
+        },
+      });
+      render(<SessionComposer />);
+      await resolveQueue();
+      const editor = screen.getByRole("textbox", { name: "Message" });
+      const form = editor.closest("form")!;
+      const queueButton = () =>
+        screen.getByRole("button", { name: "Queue for automatic execution" });
+      const select = (file: File) =>
+        fireEvent.change(screen.getByLabelText("Add attachments", { selector: "input" }), {
+          target: { files: [file] },
+        });
+      const assertBlocked = () => {
+        const submit = within(form).getByRole("button", { name: "Send" });
+        expect(submit).toHaveAttribute("type", "submit");
+        expect(submit).toBeDisabled();
+        fireEvent.click(submit);
+        fireEvent.keyDown(editor, { key: "Enter" });
+        fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+        fireEvent.submit(form);
+        expect(doubles.control).not.toHaveBeenCalled();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+      };
+
+      fireEvent.change(editor, { target: { value: "Draft" } });
+      expect(queueButton()).toBeEnabled();
+      select(image);
+      expect(doubles.upload).toHaveBeenCalledExactlyOnceWith(
+        "session",
+        image,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
+      // The main control was submit before the upload, and remains submit before any response.
+      expect(within(form).getByRole("button", { name: "Send" })).toBeDisabled();
+      await act(async () => first.reject(new Error("upload failed")));
+      assertBlocked();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+      expect(doubles.upload.mock.calls[1]?.[1]).toBe(image);
+      assertBlocked();
+      await act(async () => retry.resolve(uploaded));
+      expect(queueButton()).toBeEnabled();
+
+      select(extra);
+      await act(async () => second.reject(new Error("upload failed")));
+      assertBlocked();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop" })));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Remove attachment: extra.png" })),
+      );
+      expect(queueButton()).toBeEnabled();
+      await act(async () => fireEvent.click(queueButton()));
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "Draft",
+        attachmentIds: [uploaded.id],
+      });
+      expect(doubles.control).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     {

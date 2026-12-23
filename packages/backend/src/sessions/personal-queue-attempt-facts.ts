@@ -406,6 +406,18 @@ export function serialQueueReplacementIsVerifiable(
   );
 }
 
+// A terminal projection intentionally no longer has its input. Its actual D is
+// adjudicated separately; the projection cannot prove a writable queue item.
+function contradictsActiveQueueProof(
+  db: DatabaseSync,
+  item: RecordValue,
+  scope: PersonalQueueScope,
+) {
+  return (
+    item.status !== "succeeded" && readQueuePrivateEvidence(db, item, scope).status === "invalid"
+  );
+}
+
 /** The admission receipt proves a local input. Each later dispatch keeps its own claim. */
 export function personalQueueAttemptFacts(
   db: DatabaseSync,
@@ -428,7 +440,7 @@ export function personalQueueAttemptFacts(
       adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow" ||
       (verifiesAcpLineage(scope) && submission && !localQueueAdmission(row, scope)) ||
       (current &&
-        (readQueuePrivateEvidence(db, current, scope).status === "invalid" ||
+        (contradictsActiveQueueProof(db, current, scope) ||
           !serialQueueLineageVerified(
             db,
             current,
@@ -471,7 +483,7 @@ export function personalQueueAttemptFacts(
 
   if (
     current &&
-    (readQueuePrivateEvidence(db, current, scope).status === "invalid" ||
+    (contradictsActiveQueueProof(db, current, scope) ||
       !serialQueueLineageVerified(db, current, scope, history.submissionsFor(String(current.id))))
   )
     return "unverified";

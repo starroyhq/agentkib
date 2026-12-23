@@ -710,7 +710,7 @@ export const auditAnchors = [
 ];
 export const auditFiles = [...new Set(auditAnchors.map(({ file }) => `test/${file}`))];
 export const privateEvidenceFamilies = [
-  { id: "personal-versions", file: queue, prefix: "reconstructs the current ", edges: 24 },
+  { id: "personal-versions", file: queue, prefix: "reconstructs the current ", edges: 26 },
   { id: "dispatch-hops", file: queue, prefix: "checks ", contains: " dispatch hop ", edges: 18 },
   {
     id: "attachment-order",
@@ -732,7 +732,7 @@ export const privateEvidenceFamilies = [
     id: "migration-editions",
     file: migration,
     prefix: "binds migrated custody to the current edit ",
-    edges: 32,
+    edges: 34,
   },
   {
     id: "migration-rollback",

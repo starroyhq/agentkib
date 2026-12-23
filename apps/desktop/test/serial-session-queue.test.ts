@@ -6507,6 +6507,7 @@ describe("queue private evidence", () => {
           "missing tail witness",
           "missing predecessor",
           "forked predecessor",
+          "orphaned event",
         ] as const
       ).map((change) => ({ origin, change })),
     ),
@@ -6602,6 +6603,17 @@ describe("queue private evidence", () => {
         "UPDATE managed_commands SET evidence=json_set(evidence,'$.queueProofV1.previousRequestId',?) WHERE request_id=?",
       ).run(change === "missing predecessor" ? randomUUID() : request.requestId, latest.requestId);
     }
+
+    if (change === "orphaned event")
+      expect(
+        db
+          .prepare(`INSERT INTO managed_commands
+       (request_id,session_id,fingerprint,device_id,phase,claim_version,evidence,result)
+       SELECT ?,session_id,fingerprint,device_id,'prepared',claim_version,
+         json_set(evidence,'$.queueProofV1.previousRequestId',?),NULL
+       FROM managed_commands WHERE request_id=?`)
+          .run(randomUUID(), randomUUID(), latest.requestId).changes,
+      ).toBe(1);
 
     const reopened = f.open("edition-reopened");
     const control = f.control(reopened);

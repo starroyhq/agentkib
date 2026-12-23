@@ -7467,12 +7467,28 @@ it.each(["hot", "cold", "history"] as const)(
     });
     const scope = { receiptDeviceId: deviceId };
     const summary = readAntigravityUpgradeBlockers(host, binding.binding, scope);
+    // This fixture bypassed provider registration. Its modern queue admission must
+    // also show an incomplete chain; diagnosis for the exact D still returns D alone.
+    expect.soft(summary.blockers).toHaveLength(2);
     expect
       .soft(summary.blockers)
-      .toMatchObject([{ receiptRequestId: requestId, acceptance: "possibly-dispatched" }]);
+      .toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            receiptRequestId: origin.originRequestId,
+            operation: "control",
+          }),
+          expect.objectContaining({
+            receiptRequestId: requestId,
+            acceptance: "possibly-dispatched",
+          }),
+        ]),
+      );
     expect
       .soft(readAntigravityUpgradeBlockers(host, binding.binding, scope, { requestId }))
-      .toEqual(summary);
+      .toMatchObject({
+        blockers: [{ receiptRequestId: requestId, acceptance: "possibly-dispatched" }],
+      });
     if (route !== "hot") expect(f.confirmExit()).toBe(true);
     if (route === "history") {
       const result = await f.readers.events({ sessionId, limit: 10 }).then(

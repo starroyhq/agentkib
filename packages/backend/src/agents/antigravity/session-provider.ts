@@ -1425,7 +1425,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             record.runner.close(() => {
               beforeNativeDispatch?.();
               verifyDispatchTarget();
-              assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);
               this.#dispatchStore.verifyAttachmentSource(
                 record.nativeId,
                 record.binding,

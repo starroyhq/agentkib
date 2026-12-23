@@ -174,17 +174,23 @@ export function queuedLeadReportAuthority(options: {
   return {
     check(database, report, scope, take) {
       const { sessionId, generation, deviceId, itemId, routing, text } = report;
+      // Unproven AGY custody stays on its original queue item even if the Lead is unavailable.
+      const agy =
+        scope &&
+        executionMode[scope.agent as keyof typeof executionMode] === executionMode.antigravity;
       const registry = options.registry(sessionId);
+      const lead = registry?.readReportLead(database, sessionId);
+      if (lead && lead.createdAt !== generation) return "drop";
+      const provenCustody = agy && scope && queuedReportCustody(database, report, scope);
+      if (agy && !provenCustody) return "hold";
       if (!registry) return "return";
-      const lead = registry.readReportLead(database, sessionId);
       if (!lead || lead.reason === "authorization-changed") return "drop";
-      if (lead.createdAt !== generation) return "drop";
       if (!scope || (take && !database.isTransaction)) return "hold";
       const ready =
         lead.deviceId === deviceId &&
         leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
         options.enabled(lead, { ...routing, text });
-      const custody = queuedReportCustody(database, report, scope);
+      const custody = provenCustody || queuedReportCustody(database, report, scope);
       if (!custody) return "hold";
       if (!ready) return "return";
       if (!take) return "send";

@@ -679,15 +679,23 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       const { requestId, input } = await pinnedUpload(f, "Keep pinned");
       await f.control()("queue-add", { requestId, input });
       const ready = await f.prepare();
-      const db = openManagedLedger(f.directory)!;
-      onTestFinished(() => db.close());
       const read = () =>
-        db
-          .prepare(
-            "SELECT json_extract(evidence,'$.queuedSubmission') AS upload FROM managed_commands WHERE request_id=?",
-          )
-          .get(requestId)?.evidence;
-      const before = read();
+        withManagedLedgerReader(f.directory, (database) => {
+          const row = database
+            .prepare(
+              "SELECT json_extract(evidence,'$.queuedSubmission') AS upload FROM managed_commands WHERE request_id=?",
+            )
+            .get(requestId);
+          expect(row).toBeDefined();
+          return typeof row?.upload === "string" ? JSON.parse(row.upload) : row?.upload;
+        });
+      expect(read()).toBeNull();
+      const dispatched = {
+        id: ready.itemId,
+        requestId: ready.requestId,
+        turnId: "one-native-turn",
+        status: "dispatched",
+      };
       let finish: (() => void) | undefined;
       const realAuthority = transitionAuthority.transitionAuthority;
       let refusals = 0;
@@ -728,16 +736,17 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         expect(refusals).toBe(1);
         expect(result).toMatchObject({ controlOutcome: "unknown" });
         expect(f.requests).toHaveLength(0);
-        expect(read()).toBe(before);
+        expect(read()).toBeNull();
       } else {
         expect(result).toMatchObject({ accepted: true });
         expect(f.requests).toHaveLength(1);
-        const dispatched = read();
+        expect(read()).toEqual(dispatched);
         finish!();
         expect(refusals).toBe(1);
-        expect(read()).toBe(dispatched);
+        expect(read()).toEqual(dispatched);
         refuse.mockRestore();
         finish!();
+        expect(read()).toEqual({ ...dispatched, status: "completed" });
         const completion = f.queue.receipt(
           readControlReceipt(f.directory, { requestId, deviceId: "device-a" }),
         );
@@ -2787,6 +2796,217 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(await owner.schedule(await f.prepare(owner))).toMatchObject({ accepted: true });
     expect(f.requests).toEqual([expect.objectContaining({ text, requestId: item!.requestId })]);
   });
+
+  it.each([
+    "projection only",
+    "no members",
+    "no members or Lead",
+    "complete report",
+    "ordinary input",
+  ] as const)(
+    "keeps an AGY report with missing custody out of scheduler attempts: %s",
+    async (variant) => {
+      const f = await fixture("antigravity");
+      const { registry } = registerLead(f);
+      const authority = queuedLeadReportAuthority({
+        registry: () => (variant === "no members or Lead" ? undefined : registry),
+        enabled: () => true,
+        ready: () => false,
+        wake: () => {},
+      });
+      const originRequestId = randomUUID();
+      const text = "Original queued text";
+      const hold = variant.startsWith("no members") || variant === "projection only";
+      if (variant === "projection only" || variant === "complete report") {
+        const reportId = randomUUID();
+        rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
+        expect(
+          bindWorkerReportMessage(
+            f.directory,
+            f.sessionId,
+            { type: "request", id: originRequestId },
+            [reportId],
+            text,
+          ),
+        ).toBe(true);
+      }
+      expect(
+        await f.control(f.queue)(
+          "queue-add",
+          { requestId: originRequestId, text },
+          variant === "ordinary input" ? undefined : { beforeDispatch() {} },
+        ),
+      ).toMatchObject({ accepted: true });
+      const scope = f.queue.scope(f.sessionId)!;
+      if (variant === "projection only")
+        seedSerialQueueFixture(f.queue.stateStore, scope.key, (state) => {
+          delete state.work[0]!.workerReportIds;
+        });
+      const owner = f.open("next-boot", authority);
+      const original = owner.stateStore.peek(scope.key)!.work[0]!;
+      const control = f.control(owner);
+      const sendReceipts = () =>
+        withManagedLedgerReader(f.directory, (database) =>
+          database
+            .prepare(
+              `SELECT request_id FROM managed_commands WHERE session_id=?
+               AND json_extract(evidence,'$.operation')='send' ORDER BY rowid`,
+            )
+            .all(f.sessionId)
+            .map(({ request_id }) => request_id),
+        );
+      expect(await control("queue-resume")).toMatchObject({ accepted: true });
+      const [session] = await owner.scheduleList();
+      if (hold) {
+        expect(session).toMatchObject({ pending: true, next: null });
+        await expect(
+          owner.schedule({
+            operation: "schedule-prepare",
+            sessionId: f.sessionId,
+            itemId: original.id,
+            requestId: original.requestId,
+            deviceId: original.deviceId,
+            expectedRevision: session!.revision,
+            runtimeBootId: owner.bootId,
+          }),
+        ).rejects.toThrow(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+      }
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+      const preparations: unknown[] = [];
+      const scheduler = new ClaudeHostScheduler(async (input) => {
+        const request = input as Record<string, unknown>;
+        if (request.operation === "schedule-list") return { sessions: await owner.scheduleList() };
+        if (request.operation === "schedule-prepare") preparations.push(request.requestId);
+        return owner.schedule(request);
+      }, true);
+      const stop = scheduler.register({
+        owns: (device) => device === "device-a",
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => true,
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(40_000);
+        expect(preparations).toEqual(hold ? [] : [original.requestId]);
+        expect(sendReceipts()).toEqual(hold ? [] : [original.requestId]);
+        expect(f.requests.map(({ text }) => text)).toEqual(hold ? [] : [text]);
+        if (hold) {
+          expect(owner.stateStore.peek(scope.key)!.work).toEqual([original]);
+          const later = await control("queue-add", { text: "Independent later input" });
+          expect(later).toMatchObject({ accepted: true });
+          expect(await control("queue-delete", { queuedSubmissionId: original.id })).toMatchObject({
+            accepted: true,
+          });
+          scheduler.sessionWorkChanged(f.sessionId);
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(preparations).toEqual([later.queuedSubmission.requestId]);
+          expect(sendReceipts()).toEqual([later.queuedSubmission.requestId]);
+          expect(f.requests.map(({ text }) => text)).toEqual(["Independent later input"]);
+        }
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["before claim", "after claim", "still verified"] as const)(
+    "keeps the AGY report attempt when custody disappears during handoff: %s",
+    async (phase) => {
+      const f = await fixture("antigravity");
+      const { registry } = registerLead(f);
+      const authority = queuedLeadReportAuthority({
+        registry: () => registry,
+        enabled: () => true,
+        ready: () => false,
+        wake: () => {},
+      });
+      const owner = f.open("report-boot", authority);
+      const originRequestId = randomUUID();
+      const reportId = randomUUID();
+      const text = "Original report awaiting handoff";
+      rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
+      expect(
+        bindWorkerReportMessage(
+          f.directory,
+          f.sessionId,
+          { type: "request", id: originRequestId },
+          [reportId],
+          text,
+        ),
+      ).toBe(true);
+      expect(
+        await f.control(owner)(
+          "queue-add",
+          { requestId: originRequestId, text },
+          { beforeDispatch() {} },
+        ),
+      ).toMatchObject({ accepted: true });
+      const ready = await f.prepare(owner);
+      const scope = owner.scope(f.sessionId)!;
+      const loseProjection = () => {
+        const database = openManagedLedger(f.directory)!;
+        try {
+          expect(
+            database
+              .prepare("DELETE FROM worker_report_messages WHERE session_id=? AND proof_id=?")
+              .run(f.sessionId, originRequestId).changes,
+          ).toBe(1);
+        } finally {
+          database.close();
+        }
+      };
+      if (phase === "before claim") loseProjection();
+      if (phase === "after claim") {
+        f.send.mockImplementationOnce(async (request, beforeDispatch) => {
+          recordScheduledSendClaim(f, request, f.mode);
+          loseProjection();
+          try {
+            beforeDispatch();
+          } catch (error) {
+            const refused = {
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+              reason: (error as Error).message,
+              sessionId: request.sessionId,
+              runtimeBootId: request.runtimeBootId,
+              requestId: request.requestId,
+            };
+            finishManagedCommand(f.directory, request.requestId, refused);
+            return refused;
+          }
+          throw new Error("Missing report custody must block the native frame");
+        });
+      }
+      const result = await owner.schedule(ready);
+      if (phase === "still verified") {
+        expect(result).toMatchObject({ accepted: true });
+        expect(f.requests).toMatchObject([{ requestId: ready.requestId, text }]);
+        return;
+      }
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        schedulePaused: true,
+      });
+      expect(f.requests).toEqual([]);
+      const [item] = owner.stateStore.peek(scope.key)!.work;
+      expect(item).toMatchObject({ requestId: ready.requestId, input: text });
+      expect((await owner.scheduleList())[0]).toMatchObject({ paused: true, next: null });
+      expect(
+        withManagedLedgerReader(f.directory, (database) =>
+          database
+            .prepare(`SELECT request_id FROM managed_commands WHERE session_id=?
+              AND json_extract(evidence,'$.operation')='send'`)
+            .all(f.sessionId)
+            .map(({ request_id }) => request_id),
+        ),
+      ).toEqual(phase === "after claim" ? [ready.requestId] : []);
+    },
+  );
 
   it("only lets automatic reports extend the unchanged pending tail", async () => {
     const f = await fixture("devin");

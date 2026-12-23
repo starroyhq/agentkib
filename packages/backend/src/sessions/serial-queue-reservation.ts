@@ -14,6 +14,7 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
+import { hasAgyQueuedReport } from "../orchestration/agy-report-custody";
 import { copyWorkerReportRequestProofInTransaction } from "../worker-report-ledger";
 import { stableJson } from "./control-fingerprint";
 import { assertQueuedDispatchAttempt, scheduledAcpWriteFacts } from "./serial-queue-dispatch";
@@ -68,11 +69,16 @@ export function serialQueueWorkerTask(
     : undefined;
 }
 
-type CustodyRefusal = { kind: "worker" | "report"; returnedReport?: QueuedLeadReport };
+type CustodyRefusal = {
+  kind: "worker" | "report" | "report-hold";
+  returnedReport?: QueuedLeadReport;
+};
 const custodyRefusals = new WeakMap<Error, CustodyRefusal>();
 
 function custodyRefused(kind: CustodyRefusal["kind"], returnedReport?: QueuedLeadReport): Error {
-  const error = new Error(codes.accessChanged);
+  const error = new Error(
+    kind === "report-hold" ? codes.controlOutcomeUnconfirmed : codes.accessChanged,
+  );
   custodyRefusals.set(error, { kind, returnedReport });
   return error;
 }
@@ -102,49 +108,98 @@ export function assertSerialQueueCustody(
   take: boolean,
 ): string | undefined {
   assertSerialQueueWorkerTask(database, scope, workerTaskRequestId);
+  const verdict = serialQueueReportCustody(database, scope, item, reports, take);
+  if (verdict.effect === "ordinary") return;
+  if (verdict.effect === "send") return item.originRequestId;
+  if (verdict.effect === "hold") throw custodyRefused("report-hold");
+  throw custodyRefused("report", verdict.report);
+}
 
+export function serialQueueReportHeld(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  item: ClaudeHostWork,
+  reports: QueuedLeadReportAuthority | undefined,
+): boolean {
+  return (
+    scopeRequiresReportCustody(scope) &&
+    serialQueueReportCustody(database, scope, item, reports, false).effect === "hold"
+  );
+}
+
+export function scopeRequiresReportCustody(scope: SerialQueueScope): boolean {
+  return serialQueueExecutionModes[scope.agent] === serialQueueExecutionModes.antigravity;
+}
+
+export function assertSerialQueueReportReady(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  item: ClaudeHostWork,
+  reports: QueuedLeadReportAuthority | undefined,
+): void {
+  if (serialQueueReportHeld(database, scope, item, reports)) throw custodyRefused("report-hold");
+}
+
+function serialQueueReportCustody(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  item: ClaudeHostWork,
+  reports: QueuedLeadReportAuthority | undefined,
+  take: boolean,
+): { effect: "ordinary" | "send" | "hold" | "drop" | "return"; report?: QueuedLeadReport } {
+  if (sessionProviderDeclaration(scope.agent)?.connection?.kind === "plugin-bridge")
+    return { effect: "ordinary" };
+  const { originRequestId } = item;
+  const agy = scopeRequiresReportCustody(scope);
+  const origin = queuedLeadReportOrigin(database, scope.sessionId, item.id, originRequestId);
   if (
-    sessionProviderDeclaration(scope.agent)?.connection?.kind === "plugin-bridge" ||
-    !item.originRequestId
+    origin === undefined &&
+    !(
+      agy &&
+      (item.workerReportIds?.length ||
+        hasAgyQueuedReport(database, scope.sessionId, item.id, originRequestId))
+    )
   )
-    return;
-  const origin = queuedLeadReportOrigin(database, scope.sessionId, item.id, item.originRequestId);
-  if (origin === undefined) return;
-  if (
-    origin &&
-    retainedLeadGeneration(database, scope.sessionId) === origin.generation &&
-    typeof item.input === "string"
-  ) {
-    const candidate = {
-      sessionId: scope.sessionId,
-      deviceId: item.deviceId,
-      itemId: item.id,
-      attemptRequestId: item.requestId,
-      originRequestId: item.originRequestId,
-      text: item.input,
-      ...origin,
+    return { effect: "ordinary" };
+  if (!origin || !originRequestId || typeof item.input !== "string")
+    return { effect: agy ? "hold" : "drop" };
+  if (agy && !reports) return { effect: "hold" };
+  const candidate = {
+    sessionId: scope.sessionId,
+    deviceId: item.deviceId,
+    itemId: item.id,
+    attemptRequestId: item.requestId,
+    originRequestId,
+    text: item.input,
+    ...origin,
+  };
+  if (retainedLeadGeneration(database, scope.sessionId) !== origin.generation) {
+    return {
+      effect: agy && reports?.check(database, candidate, scope, false) === "hold" ? "hold" : "drop",
     };
-    const decision = reports?.check(database, candidate, scope, take) ?? "return";
-    if (decision === "send") return item.originRequestId;
-    if (decision === "hold") throw new Error(codes.controlOutcomeUnconfirmed);
-    if (decision === "return") throw custodyRefused("report", candidate);
   }
-  throw custodyRefused("report");
+  const effect = reports?.check(database, candidate, scope, take) ?? "return";
+  return { effect, report: effect === "return" ? candidate : undefined };
 }
 
 /** Persistent claiming precedes this in-memory reservation. Each handoff rechecks the row. */
 export class SerialQueueReservations {
   #held = new WeakMap<SerialQueueReservation, Reserved>();
 
+  constructor(
+    private readonly hostBootId: string,
+    private readonly reports?: () => QueuedLeadReportAuthority | undefined,
+  ) {}
+
   authorizePreparation(
     database: DatabaseSync,
     request: SerialQueuePreparation,
     scope: SerialQueueScope,
-    hostBootId: string,
     item: ClaudeHostWork,
     state: ClaudeHostState,
   ) {
-    return authorizeSerialQueuePreparation(database, request, scope, hostBootId, item, state);
+    assertSerialQueueReportReady(database, scope, item, this.reports?.());
+    return authorizeSerialQueuePreparation(database, request, scope, this.hostBootId, item, state);
   }
 
   add(
@@ -174,7 +229,6 @@ export class SerialQueueReservations {
     currentScope: SerialQueueScope,
     request: ScheduledSend,
     registrationObserved: boolean,
-    reports?: QueuedLeadReportAuthority,
   ) {
     const held = this.#held.get(reservation);
     if (
@@ -201,7 +255,7 @@ export class SerialQueueReservations {
       currentScope,
       item,
       held.workerTaskRequestId,
-      reports,
+      this.reports?.(),
       true,
     );
     const nativeSchedule = usesNativeSerialSchedule(target);

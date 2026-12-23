@@ -209,7 +209,7 @@ type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
 /** Claude orchestration never enters managed_sessions: that catalog belongs to Codex. */
 export class ClaudeHostStateStore {
   #resumeSpacing = new UsageLimitResumeSpacing();
-  #reservations = new SerialQueueReservations();
+  #reservations: SerialQueueReservations;
 
   constructor(
     readonly dataDir: string,
@@ -224,7 +224,9 @@ export class ClaudeHostStateStore {
       workerSessionId?: (queueKey: string) => string;
       queuedReports?: () => QueuedLeadReportAuthority | undefined;
     } = {},
-  ) {}
+  ) {
+    this.#reservations = new SerialQueueReservations(bootId, scheduling.queuedReports);
+  }
 
   renameLocalTitle(value: Record<string, unknown>, scope: ClaudeLocalTitleScope) {
     const input = localTitleRequest.safeParse(value);
@@ -885,7 +887,6 @@ export class ClaudeHostStateStore {
           database,
           request,
           scope,
-          this.bootId,
           item,
           state,
         );
@@ -980,7 +981,6 @@ export class ClaudeHostStateStore {
           scope,
           request,
           registrationObserved,
-          this.scheduling.queuedReports?.(),
         );
         item.status = "dispatched";
         item.dispatchedAt = Date.now();

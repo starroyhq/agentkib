@@ -107,8 +107,11 @@ import { copyWorkerReportRequestProofInTransaction } from "../worker-report-ledg
 import {
   serialQueueBinding as serialQueueReceiptScope,
   assertSerialQueueCustody,
+  assertSerialQueueReportReady,
   assertSerialQueueWorkerTask,
+  scopeRequiresReportCustody,
   serialQueueCustodyRefusal,
+  serialQueueReportHeld,
   type SerialQueueReservation,
 } from "./serial-queue-reservation";
 type State = Record<string, unknown>;
@@ -968,6 +971,14 @@ export class SerialSessionQueue {
           this.#dispatchReady(scope, live) && nativeQueueEmpty(scope, live)
             ? this.#store.next(scope.key, this.codex ? undefined : serialQueueReceiptScope(scope))
             : null;
+        const available =
+          next &&
+          (!scopeRequiresReportCustody(scope) ||
+            withManagedLedgerReader(this.#store.dataDir, (database) =>
+              serialQueueReportHeld(database, scope, next, this.queuedReports?.()),
+            ) === false)
+            ? next
+            : null;
         const state = this.#state(scope);
         sessions.push({
           sessionId: scope.sessionId,
@@ -977,22 +988,22 @@ export class SerialSessionQueue {
           revision: live.revision,
           paused: state?.paused ?? false,
           pending: state?.work.some(isPendingWork) ?? false,
-          next: next
+          next: available
             ? {
-                itemId: next.id,
-                requestId: next.requestId,
-                originRequestId: next.originRequestId,
+                itemId: available.id,
+                requestId: available.requestId,
+                originRequestId: available.originRequestId,
                 ...(structuredQueueOptions[scope.agent] && {
                   retryVersion: createHash("sha256")
-                    .update(JSON.stringify(next.input))
+                    .update(JSON.stringify(available.input))
                     .digest("hex"),
                 }),
-                deviceId: next.deviceId,
-                originDeviceId: next.originDeviceId,
-                editedByDeviceId: next.editedByDeviceId,
+                deviceId: available.deviceId,
+                originDeviceId: available.originDeviceId,
+                editedByDeviceId: available.editedByDeviceId,
                 kind: "queue" as const,
                 requiresAttachments: serialQueueItemAccess(
-                  next,
+                  available,
                   !!this.codex || !!structuredQueueOptions[scope.agent],
                   !!this.codex,
                 ).hasAttachments,
@@ -1115,12 +1126,14 @@ export class SerialSessionQueue {
     let heldByLead = false;
     let workerTaskRefused = false;
     let reportRefused = false;
+    let reportHeld = false;
     let reportToReturn: QueuedLeadReport | undefined;
     const observeCustodyRefusal = (error: unknown) => {
       const refusal = serialQueueCustodyRefusal(error);
       if (!refusal) return;
       workerTaskRefused ||= refusal.kind === "worker";
       reportRefused ||= refusal.kind === "report";
+      reportHeld ||= refusal.kind === "report-hold";
       reportToReturn ??= refusal.returnedReport;
     };
     const assertPermit = () => {
@@ -1153,6 +1166,7 @@ export class SerialSessionQueue {
               );
             else {
               assertSerialQueueWorkerTask(database, scope, permit.workerTaskRequestId);
+              assertSerialQueueReportReady(database, scope, permit.item, this.queuedReports?.());
               assertSerialPreflight(
                 database,
                 scope.key,
@@ -1307,6 +1321,7 @@ export class SerialSessionQueue {
         claimed.refusedBeforeClaim === true ||
         (!permit.frozenProof && adapterReturned),
       source: claimed.source,
+      reportHeld,
     };
     if (refusedDuringWork) {
       let reportReturnFailed = false;

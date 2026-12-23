@@ -325,7 +325,7 @@ function scheduledSettlement(
         ...permits,
         H: serialQueueItemMayAdvance(database, state.work, item, target) ? "P" : "X",
         B: attempt.source?.(database, declarations) ?? (physicalClaim ? "M" : "P"),
-        G: !row && registrationRequired ? "M" : "P",
+        G: attempt.reportHeld || (!row && registrationRequired) ? "M" : "P",
       },
       proposalValid:
         replacement === undefined ||
@@ -430,6 +430,7 @@ type SettlementObservation = {
   revoked: boolean;
   noRegistrationProof: boolean;
   source?: ScheduledSourceProof;
+  reportHeld?: boolean;
 };
 
 /** A local authorization denial proves no write only with the full surviving attempt evidence. */

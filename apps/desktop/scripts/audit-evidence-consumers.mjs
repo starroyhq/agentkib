@@ -68,6 +68,31 @@ try {
   );
   if (runner.status !== 0 || !report.success)
     throw new Error("Vitest did not complete successfully");
+  const verificationPaths = ["packages/backend/src", "apps/desktop/test"];
+  const changedByHead = new Map();
+  for (const { id, mutation } of edges) {
+    let changed = changedByHead.get(mutation.measuredHead);
+    if (changed === undefined) {
+      changed = git(
+        "diff",
+        "--name-only",
+        mutation.measuredHead,
+        identity.head,
+        "--",
+        ...verificationPaths,
+      );
+      changedByHead.set(mutation.measuredHead, changed);
+    }
+    const invalidatingFiles = changed.split("\n").filter((file) => {
+      if (!file) return false;
+      // Changes to metadata or to another test file do not change this measured witness.
+      return file === mutation.source || file === `apps/desktop/test/${mutation.file}`;
+    });
+    if (invalidatingFiles.length)
+      throw new Error(
+        `${id}: remeasure mutation at ${identity.head} after ${invalidatingFiles.join(", ")} changed`,
+      );
+  }
   if (JSON.stringify(sourceIdentity()) !== JSON.stringify(identity))
     throw new Error("Source identity changed while the consumer audit was running");
   const privateEvidence = verifyPrivateEvidenceTransitions(report);

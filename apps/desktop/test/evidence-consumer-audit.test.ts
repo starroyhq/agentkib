@@ -152,6 +152,7 @@ it("binds each mutation observation to a regular passing witness for its evidenc
   for (const { mutation } of addConsumerMutationRecords(consumerEdges, report)) {
     expect(mutation?.message).toMatch(/AssertionError|expected|Error:/i);
     expect(mutation?.log).toMatch(/\.(log|json)$/);
+    expect(mutation?.measuredHead).toMatch(/^[a-f0-9]{40}$/);
   }
   expect(() => addConsumerMutationRecords(consumerEdges, { testResults: [] })).toThrow(
     "mutation witness did not pass",

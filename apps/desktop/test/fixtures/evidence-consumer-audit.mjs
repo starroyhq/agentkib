@@ -60,7 +60,7 @@ export const consumerEdges = [
     "回滚、缺尾或叉链均不发布候选，不准编辑、移项、重排或恢复。",
     queue,
     "reconstructs the current send edition: current",
-    "reconstructs the current send edition: orphaned event",
+    "reconstructs the current send edition: conflicting tail digest",
   ),
   edge(
     "private.migration",

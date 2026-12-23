@@ -24,6 +24,7 @@ const locations = {
       'if (readQueuePrivateEvidence(db, item, scope).status === "invalid") return false;',
     ],
     ["sessions/queue-private-evidence.ts", "seen.size !== events.length + 1 ||"],
+    ["sessions/queue-private-evidence.ts", "tail.digest !== latestDigest ||"],
   ],
   "private.migration": [
     [
@@ -207,6 +208,14 @@ const locations = {
       "if (!unwrittenQueueClaim(db, attempt, scope, deviceId, originalText)) return false;",
     ],
     ["sessions/serial-queue-dispatch.ts", "queueIdsAvailable(database, [replacement])),"],
+    [
+      "sessions/queue-dispatch-lineage.ts",
+      "if (row.fingerprint !== scheduledSendFingerprint(request, scope.executionMode)) return false;",
+    ],
+    [
+      "sessions/queue-dispatch-lineage.ts",
+      'if (current?.[14] === "4" && (alreadyReferenced(derived) || personalQueueClaim(db, derived))) {',
+    ],
   ],
   "queue.reopen": [
     [
@@ -233,6 +242,10 @@ const locations = {
   ],
   "migration.prepare": [
     [
+      "agents/claude/claude-host-state.ts",
+      "if (capture && scope) capture(freezeQueuedProof(database, item, scope));",
+    ],
+    [
       "sessions/personal-queue-attempt-facts.ts",
       "if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;",
     ],
@@ -242,6 +255,7 @@ const locations = {
     ],
   ],
   "migration.dispatch": [
+    ["sessions/serial-session-queue.ts", "markDispatch();"],
     [
       "sessions/personal-queue-attempt-facts.ts",
       "if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;",
@@ -427,6 +441,8 @@ const locations = {
       "transferredReport?.owns(database, target, deviceId, batch) !== false &&",
     ],
     ["orchestration/lead-transfer.ts", "receipt.fingerprint === handoff.fingerprint &&"],
+    ["message-lead-reports.ts", 'if (fact === "unwritten") return fact;'],
+    ["orchestration-registry.ts", "retryUnclaimed: unclaimedRoot,"],
   ],
   "report.defer": [["orchestration-registry.ts", "if (!awaitsProviderResume(waiting)) return;"]],
 };

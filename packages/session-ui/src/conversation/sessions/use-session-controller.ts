@@ -1484,7 +1484,7 @@ export function useSessionController<Words extends ControllerWords>(
     ],
   );
   const readBusy = useSessionRefreshRecovery(refresh, recoverBinding, onBusyRead, generation);
-  useOnlineDegradationSync(net, refresh, fail);
+  useOnlineDegradationSync(net, refresh, fail, warmNavigation);
   useEffect(
     () =>
       sessionImages.mountSessionImages(client, () => {

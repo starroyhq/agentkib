@@ -152,6 +152,31 @@ function leadTransferFingerprint(request: ProjectAgentLeadTransferInput, deviceI
   );
 }
 
+/** The recipient's generation has exactly one matching committed handoff. */
+export function hasReportTransferReceipt(database: DatabaseSync, lead: Lead): boolean {
+  if (!lead.transferredAt || !lead.previousLeadSessionId) return false;
+  const rows = database
+    .prepare(`
+    SELECT request_id FROM managed_commands WHERE session_id=? AND device_id=?
+      AND phase='resolved' AND claim_version=1 AND json_valid(evidence) AND json_valid(result)
+      AND json_extract(evidence,'$.operation')=?
+      AND json_type(result,'$.accepted')='true' AND json_type(result,'$.completed')='true'
+      AND json_extract(result,'$.controlOutcome')='accepted'
+      AND json_extract(result,'$.sessionId')=session_id
+      AND json_extract(result,'$.requestId')=request_id
+      AND json_extract(result,'$.targetSessionId')=?
+      AND json_extract(result,'$.createdAt')=?
+    LIMIT 2`)
+    .all(
+      lead.previousLeadSessionId,
+      lead.deviceId,
+      REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT.operation,
+      lead.sessionId,
+      lead.createdAt,
+    );
+  return rows.length === 1;
+}
+
 /** Read the original device's success before resolving current source and target roles. */
 export function readLeadTransferReplay(
   dataDir: string,

@@ -6,7 +6,7 @@ import {
   publishRoleChanges,
   roleSnapshot,
 } from "./orchestration/role-changes";
-import { reconcileTransferredView } from "./worker-report-ledger";
+import { reconcileTransferredView, workerReportAttemptProof } from "./worker-report-ledger";
 import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
   bindReleasedWorkerTurn,
@@ -71,16 +71,18 @@ import type { LaneEndedTurn } from "./orchestration-service";
 import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import {
   commitLeadTransfer,
+  hasReportTransferReceipt,
   type LeadTransferContext,
   type PrepareLeadTransfer,
 } from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
-import { uniqueReportVersionIndex } from "./orchestration/report-sources";
+import { hasHeldReportAttempt, uniqueReportVersionIndex } from "./orchestration/report-sources";
 import {
   awaitsProviderResume,
   compactHeldReports,
   removeUnattemptedReportParts,
   reportRetryDelay,
+  type LeadReportCanSend,
   takeHeldReports,
   withheldReportNotice,
   type ReportDelivery,
@@ -924,7 +926,7 @@ export class LeadRegistry {
   beginReportAttempt(
     owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
     report: ReportDelivery,
-  ): { fresh: boolean } | undefined {
+  ): (Pick<LeadReportCanSend, "transferredReport"> & { fresh: boolean }) | undefined {
     // A pending attempt cannot count as a refusal. After a restart or an unknown
     // result, later explicit refusals cannot establish the outcome of earlier attempts.
     return this.updateMatchingReport(
@@ -933,15 +935,36 @@ export class LeadRegistry {
       (lead, index, database) => {
         const entry = lead.reportDeliveries![index]!;
         if (entry.attempted) return { fresh: this.#refusedReports.delete(report.reportId) };
-        if (lead.transferredAt)
-          reconcileTransferredView(
+        const requestId = leadReportRequestId(entry.reportId, lead);
+        if (lead.transferredAt) reconcileTransferredView(database, lead, entry, requestId);
+        // A transfer's projection predates the recipient's first offer. Use it
+        // only on that offer, after proving this version has never been handed off.
+        const prebound =
+          lead.transferredAt &&
+          !entry.verifyTarget &&
+          workerReportAttemptProof(database, lead.sessionId, requestId, entry) === "matches" &&
+          !hasHeldReportAttempt(
             database,
-            lead,
-            entry,
-            leadReportRequestId(entry.reportId, lead),
-          );
+            { sessionId: lead.sessionId, requestId },
+            { id: entry.reportId },
+          ) &&
+          !database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId) &&
+          hasReportTransferReceipt(database, lead);
         entry.attempted = true;
-        return { fresh: true };
+        return {
+          fresh: true,
+          ...(prebound && {
+            transferredReport: (snapshot, target, deviceId, batch) =>
+              target.sessionId === lead.sessionId &&
+              target.requestId === requestId &&
+              deviceId === lead.deviceId &&
+              batch.id === report.reportId &&
+              batch.text === report.text &&
+              !batch.mergedIds?.length &&
+              hasReportTransferReceipt(snapshot, lead) &&
+              this.ownsReportVersion(owner, report, snapshot, true),
+          }),
+        };
       },
       true,
     );

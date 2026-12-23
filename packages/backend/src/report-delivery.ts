@@ -1,4 +1,4 @@
-import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
+import type { LeadReportBatch, LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -111,6 +111,12 @@ export type LeadReportCanSend = (() => boolean) & {
   leadCreatedAt?: string;
   canCommit?(database: DatabaseSync): boolean;
   onSettlement?(verify: (database: DatabaseSync) => void): void;
+  transferredReport?(
+    database: DatabaseSync,
+    target: LeadReportTarget,
+    deviceId: string,
+    batch: LeadReportBatch,
+  ): boolean;
 };
 
 export type LeadReportOptions = {

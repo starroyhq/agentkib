@@ -1939,7 +1939,7 @@ export class OrchestrationService {
               leadId,
               lead.deviceId,
               report,
-              Object.assign(canSend, boundary),
+              Object.assign(canSend, boundary, { transferredReport: attempt.transferredReport }),
               leadReportDispatchOptions(this.registry.dataDir, lead, report)[0],
               lead.createdAt,
             ),

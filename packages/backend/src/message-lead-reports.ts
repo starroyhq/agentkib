@@ -14,6 +14,8 @@ import {
   hasAgyQueuedReport,
 } from "./orchestration/agy-report-custody";
 import { serialQueueKey } from "./sessions/serial-queue-requests";
+import { serialPersonalQueueIsVerified } from "./sessions/personal-queue-attempt-facts";
+import { readQueuePrivateEvidence } from "./sessions/queue-private-evidence";
 import { messageText } from "./session-events";
 import {
   leadReportAttemptId,
@@ -296,10 +298,13 @@ function hasAgyReportCustody(
   target: LeadReportTarget,
   batch: LeadReportBatch,
   fact: AcpReportAttempt,
-  workspaceId: unknown,
+  origin: ReturnType<typeof readQueueFact>,
 ): boolean {
+  const workspaceId = origin?.workspaceId;
   if (
     typeof workspaceId !== "string" ||
+    origin?.queueProofV1 === undefined ||
+    origin.queueTailV1 === undefined ||
     !fact.itemId ||
     fact.requestId !== target.requestId ||
     !fact.attemptId
@@ -316,9 +321,18 @@ function hasAgyReportCustody(
     .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
     .get(key);
   const state = readQueueFact(typeof stored?.record === "string" ? stored.record : null);
-  if (!Array.isArray(state?.work)) return false;
-  const owners = state.work.map(queueFact).filter((item) => item?.id === fact.itemId);
+  if (state?.version !== 1 || !Array.isArray(state.work)) return false;
+  const work = state.work.map(queueFact).filter((item) => item !== undefined);
+  if (work.length !== state.work.length) return false;
+  const owners = work.filter((item) => item.id === fact.itemId);
   const item = owners[0];
+  const scope = {
+    key,
+    sessionId: target.sessionId,
+    nativeId: target.sessionId,
+    workspaceId,
+    executionMode: "antigravity-acp-managed",
+  };
   return (
     owners.length === 1 &&
     item?.kind === "queue" &&
@@ -326,7 +340,9 @@ function hasAgyReportCustody(
     item.requestId === fact.attemptId &&
     item.originRequestId === target.requestId &&
     item.input === batch.text &&
-    !agyQueuedReportIsFrozen(database, target.sessionId, fact.itemId, target.requestId)
+    !agyQueuedReportIsFrozen(database, target.sessionId, fact.itemId, target.requestId) &&
+    readQueuePrivateEvidence(database, item, scope).status === "verified" &&
+    serialPersonalQueueIsVerified(database, work, item, scope)
   );
 }
 
@@ -489,11 +505,20 @@ export class MessageLeadReports {
     deviceId: string,
     baseId: string,
     batch: LeadReportBatch,
+    transferredReport?: LeadReportCanSend["transferredReport"],
   ): { requestId: string; operation?: AcpReportAttempt["operation"] } {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
     const attempt = withManagedLedgerReader(dataDir, (database) =>
-      this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch),
+      this.#readAgyDelivery(
+        database,
+        sessionId,
+        deviceId,
+        baseId,
+        batch,
+        undefined,
+        transferredReport,
+      ),
     );
     if (!attempt) throw new Error("control-outcome-unconfirmed");
     return attempt;
@@ -506,6 +531,7 @@ export class MessageLeadReports {
     baseId: string,
     batch: LeadReportBatch,
     fresh?: string,
+    transferredReport?: LeadReportCanSend["transferredReport"],
   ): { requestId: string; operation?: AcpReportAttempt["operation"] } | undefined {
     if (
       hasHeldReportAttempt(database, { sessionId, requestId: baseId }, batch) ||
@@ -539,7 +565,7 @@ export class MessageLeadReports {
               { sessionId, requestId },
               batch,
               verdict,
-              readQueueFact(row.evidence)?.workspaceId,
+              readQueueFact(row.evidence),
             ))
         )
           return { requestId, operation: verdict.operation };
@@ -551,6 +577,11 @@ export class MessageLeadReports {
         requestId,
         reportEvidence({ sessionId, requestId }, batch),
       );
+      if (ordinal === 0 && transferredReport)
+        return proof === "matches" &&
+          transferredReport(database, { sessionId, requestId }, deviceId, batch)
+          ? { requestId }
+          : undefined;
       if (proof === "missing") return { requestId };
       const refusal = this.#unclaimedRefusals.get(requestId);
       return proof === "matches" &&
@@ -571,6 +602,7 @@ export class MessageLeadReports {
     scope: LiveAgyReport,
     reachedWriteGuard: boolean,
     onSettlement?: (verify: (database: DatabaseSync) => void) => void,
+    transferredReport?: LeadReportCanSend["transferredReport"],
   ) {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
@@ -582,6 +614,7 @@ export class MessageLeadReports {
         .prepare("SELECT * FROM managed_commands WHERE request_id=?")
         .get(requestId) as QueueEvidenceRow | undefined;
       const held = hasHeldReportAttempt(database, target, batch);
+      const transferStillOwned = transferredReport?.(database, target, deviceId, batch) !== false;
       const retainsPredecessors =
         baseId === requestId ||
         this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch, requestId)
@@ -593,7 +626,8 @@ export class MessageLeadReports {
           readQueueFact(row.evidence)?.operation === scope.operation
         )
           attempt = row;
-        if (held || !retainsPredecessors) return { state: "unknown" } as const;
+        if (held || !transferStillOwned || !retainsPredecessors)
+          return { state: "unknown" } as const;
         const fact = adjudicateAcpReportAttempt(database, target, deviceId, batch, row, {
           ...scope,
           reply,
@@ -601,12 +635,13 @@ export class MessageLeadReports {
         if (
           fact !== "unwritten" &&
           fact.state === "queued" &&
-          !hasAgyReportCustody(database, target, batch, fact, scope.workspaceId)
+          !hasAgyReportCustody(database, target, batch, fact, readQueueFact(row.evidence))
         )
           return { state: "unknown" } as const;
         return fact;
       }
       return !held &&
+        transferStillOwned &&
         retainsPredecessors &&
         allowUnclaimed &&
         !reachedWriteGuard &&
@@ -907,6 +942,7 @@ export class MessageLeadReports {
       const expectedRouting = canSend.queueRouting
         ? structuredClone(canSend.queueRouting)
         : undefined;
+      const transferredReport = baseId === target.requestId ? canSend.transferredReport : undefined;
       const matchesIntent = (database: DatabaseSync) =>
         !scope ||
         !batch ||
@@ -917,9 +953,11 @@ export class MessageLeadReports {
             target.requestId,
             reportEvidence(target, batch),
           ) === "matches" &&
-          (baseId === target.requestId ||
-            this.#readAgyDelivery(database, sessionId, deviceId, baseId!, batch, target.requestId)
-              ?.requestId === target.requestId));
+          (baseId === target.requestId
+            ? !agyReportHasWithdrawal(database, sessionId, target.requestId) &&
+              canSend.transferredReport?.(database, target, deviceId, batch) !== false
+            : this.#readAgyDelivery(database, sessionId, deviceId, baseId!, batch, target.requestId)
+                ?.requestId === target.requestId));
       let refusal: { error: unknown } | undefined;
       let reachedWriteGuard = false;
       const result = await this.controls.control(request, {
@@ -959,6 +997,7 @@ export class MessageLeadReports {
           scope,
           reachedWriteGuard,
           canSend.onSettlement,
+          transferredReport,
         );
       if (refusal && result?.accepted !== true && result?.controlOutcome === "not-dispatched")
         throw refusal.error;
@@ -972,7 +1011,7 @@ export class MessageLeadReports {
       throw new Error("report-authorization-changed");
     const delivery = baseId
       ? verifyAgy && batch
-        ? this.#agyDelivery(sessionId, deviceId, baseId, batch)
+        ? this.#agyDelivery(sessionId, deviceId, baseId, batch, canSend?.transferredReport)
         : await this.#delivery(sessionId, deviceId, baseId, {
             withdrawWaiting: async (requestId) => {
               try {

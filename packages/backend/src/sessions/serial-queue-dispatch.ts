@@ -19,7 +19,11 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
-import { agyQueuedReportIsFrozen } from "../orchestration/agy-report-custody";
+import {
+  agyQueuedReportHasHold,
+  agyQueuedReportIsFrozen,
+  hasAgyQueuedReport,
+} from "../orchestration/agy-report-custody";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -90,7 +94,10 @@ export function serialQueueItemMayAdvance(
   return (
     item.dshQueueMigration?.cursor !== null &&
     (scope.executionMode !== "antigravity-acp-managed" ||
-      !agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId)) &&
+      (!agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId) &&
+        (!item.originRequestId ||
+          !hasAgyQueuedReport(database, scope.sessionId, item.id, item.originRequestId) ||
+          !agyQueuedReportHasHold(database, scope.sessionId, item.originRequestId)))) &&
     serialPersonalQueueIsVerified(database, work, item, scope, facts)
   );
 }

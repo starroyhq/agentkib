@@ -52,6 +52,47 @@ export function agyReportHasWithdrawal(
     );
 }
 
+/** Pending report entries can take back qualification without rewriting the original receipt. */
+export function agyQueuedReportHasHold(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+): boolean {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+    return false;
+  const hasProjection = !!database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'")
+    .get();
+  const linkedMembers = hasProjection
+    ? `SELECT member.value AS id FROM worker_report_messages AS proof,
+        json_each(CASE WHEN json_valid(proof.report_ids) THEN proof.report_ids ELSE '[]' END) AS member
+        WHERE proof.session_id=? AND proof.proof_type='request' AND proof.proof_id=?`
+    : "SELECT ? AS id WHERE ? IS NULL AND 0";
+  return !!database
+    .prepare(
+      `WITH reports AS (
+        SELECT lead.session_id, item.value FROM orchestration_leads AS lead,
+          json_each(lead.record,'$.reportDeliveries') AS item
+        UNION ALL
+        SELECT lead.session_id, item.value FROM orchestration_leads AS lead,
+          json_each(lead.record,'$.providerParkedReports') AS item
+      ), linked_members AS (${linkedMembers})
+      SELECT 1 FROM reports WHERE
+        (json_extract(value,'$.failure.code') IN ('legacy-outcome-unknown','outcome-unknown')
+          OR json_type(value,'$.verifyTarget') IS NOT NULL)
+        AND (
+          (json_extract(value,'$.verifyTarget.sessionId')=?
+            AND json_extract(value,'$.verifyTarget.requestId')=?)
+          OR (session_id=? OR json_extract(value,'$.verifyTarget.sessionId')=?)
+            AND (json_extract(value,'$.reportId')=? OR
+              json_extract(value,'$.reportId') IN (SELECT id FROM linked_members) OR
+              EXISTS (SELECT 1 FROM json_each(reports.value,'$.verifyTarget.reportIds') AS member
+                WHERE member.value IN (SELECT id FROM linked_members)))
+        ) LIMIT 1`,
+    )
+    .get(sessionId, requestId, sessionId, requestId, sessionId, sessionId, requestId);
+}
+
 /** One accepted AGY queue admission may carry several members. A later edit is a separate
  * operation on the same custody, including edits whose current item pointer was rolled back. */
 export function agyQueuedReportIsFrozen(

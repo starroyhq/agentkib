@@ -2025,6 +2025,53 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["Personal message"]);
   });
 
+  it.each(["active", "parked", "other report"] as const)(
+    "rechecks a late AGY report hold before native delivery: %s",
+    async (at) => {
+      const f = await fixture("antigravity");
+      const { registry, lead } = registerLead(f);
+      const owner = f.open("report-boot", { check: () => "send", return: () => undefined });
+      const admitted = await f.control(owner)(
+        "queue-add",
+        { text: "Original" },
+        { beforeDispatch() {} },
+      );
+      const permit = await f.prepare(owner);
+      f.send.mockImplementationOnce(async (request, mark) => {
+        registry.update(lead.sessionId, (current) => {
+          const hold = {
+            reportId:
+              at === "other report" ? randomUUID() : admitted.queuedSubmission.clientUserMessageId,
+            text: "Original",
+            failure: { phase: "confirmation", code: "legacy-outcome-unknown" } as const,
+          };
+          if (at === "parked") current.providerParkedReports = [hold];
+          else current.reportDeliveries = [hold];
+        });
+        return acceptScheduledFixture(
+          f.directory,
+          request,
+          "workspace",
+          "antigravity-acp-managed",
+          mark,
+          () => f.requests.push(request),
+        );
+      });
+      const result = await owner.schedule(permit);
+      if (at === "other report") {
+        expect(result).toMatchObject({ accepted: true });
+        expect(f.requests.map(({ text }) => text)).toEqual(["Original"]);
+      } else {
+        expect(result).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+        expect(f.requests).toEqual([]);
+        expect(f.queue.stateStore.peek(f.queue.scope(f.sessionId)!.key)?.work[0]).toMatchObject({
+          requestId: permit.requestId,
+          input: "Original",
+        });
+      }
+    },
+  );
+
   it.each(["none", "private unknown", "durable contradiction", "withdrawal observed"] as const)(
     "keeps the report draft when late denial has unresolved execution (%s)",
     async (fact) => {

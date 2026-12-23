@@ -16,6 +16,7 @@ import {
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import { mutateLeadReport } from "../../../packages/backend/src/orchestration/lead-report-commit";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { freshClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state-record";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
@@ -205,6 +206,7 @@ it.each([
   "prior rolled back",
   "draft rolled back",
   "no revision advance",
+  "wrong serialized version",
 ])("keeps a staged queue pause within its write boundary: %s", (event) => {
   const root = fixtureRoot();
   const key = "serial-session-queue:session:scope";
@@ -223,7 +225,8 @@ it.each([
     state.paused = true;
     state.reason = "user-paused";
     if (event !== "no revision advance") state.revision++;
-    if (event === "no revision advance") {
+    if (event === "wrong serialized version") Reflect.set(state, "version", 2);
+    if (event === "no revision advance" || event === "wrong serialized version") {
       expect(() => commit.stage(state, { action: "pause" })).toThrow("control-outcome-unconfirmed");
       database.exec("COMMIT");
       expect(store.peek(key)).toEqual(original);
@@ -255,7 +258,17 @@ it.each([
   }
 });
 
-it.each(["normal", "reset revision", "cancel revision advance", "jump revision", "change version"])(
+it.each([
+  "normal",
+  "reset revision",
+  "cancel revision advance",
+  "jump revision",
+  "change version",
+  "hide version from serialization",
+  "hide revision from serialization",
+  "inject a persisted field",
+  "change ordinary Claude settings on a serial row",
+])(
   "owns the serial queue revision and format independently of the update callback: %s",
   (change) => {
     const root = fixtureRoot();
@@ -270,6 +283,13 @@ it.each(["normal", "reset revision", "cancel revision advance", "jump revision",
         if (change === "cancel revision advance") draft.revision--;
         if (change === "jump revision") draft.revision++;
         if (change === "change version") Reflect.set(draft, "version", 2);
+        if (change === "hide version from serialization")
+          Object.defineProperty(draft, "version", { enumerable: false });
+        if (change === "hide revision from serialization")
+          Object.defineProperty(draft, "revision", { enumerable: false });
+        if (change === "inject a persisted field") Reflect.set(draft, "foreignField", true);
+        if (change === "change ordinary Claude settings on a serial row")
+          draft.settings.model = "unrelated model";
       });
     if (change === "normal") update();
     else expect(update).toThrow("control-outcome-unconfirmed");
@@ -282,6 +302,34 @@ it.each(["normal", "reset revision", "cancel revision advance", "jump revision",
     expect(store.peek(key)).toMatchObject({ revision: current.revision + 1, version: 1 });
   },
 );
+
+it("starts a new serial row from the storage-owned initial record", () => {
+  const root = fixtureRoot();
+  const store = new ClaudeHostStateStore(root, "boot");
+  const key = "serial-session-queue:session:scope";
+  const otherKey = "serial-session-queue:session:other";
+  store.update(otherKey, () => {});
+  const database = openManagedLedger(root)!;
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    const empty = freshClaudeHostState("boot");
+    expect(() =>
+      beginQueueStoreCommit(database, key, undefined, { ...empty, title: "outside queue" }),
+    ).toThrow("control-outcome-unconfirmed");
+    const commit = beginQueueStoreCommit(database, key, undefined, empty);
+    const after = { ...empty, paused: true, reason: "user-paused", revision: 1 };
+    commit.stage(after, { action: "pause" });
+    expect(commit.commit()).toBe(true);
+    database.exec("COMMIT");
+    const row = database
+      .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+      .get(key);
+    expect(JSON.parse(String(row?.record))).toEqual(after);
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+});
 
 async function queueFixture() {
   const root = fixtureRoot();

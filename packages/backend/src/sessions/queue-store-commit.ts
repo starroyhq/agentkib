@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { freshClaudeHostState } from "../agents/claude/claude-host-state-record";
 import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import { registerManagedCommitter } from "../managed/transition-write-sink";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
@@ -236,26 +237,20 @@ function fieldsOnly<T extends object>(before: T, after: T, fields: readonly (key
   });
 }
 
-const queueFields = [
-  "bootId",
-  "paused",
-  "reason",
-  "queueResumeRequired",
-  "userScheduleStopped",
-  "work",
-  "settledRequests",
-  "usageLimit",
-  "queueUpgradeChecked",
-  "automaticWorkFailures",
-  "goal",
-] as const satisfies readonly (keyof ClaudeHostState)[];
 const pause = ["paused", "reason", "queueResumeRequired", "userScheduleStopped"] as const;
-const draft = (state: ClaudeHostState) =>
-  Object.fromEntries(queueFields.map((key) => [key, state[key]])) as Pick<
-    ClaudeHostState,
-    (typeof queueFields)[number]
-  >;
-type QueueVersion = ReturnType<typeof draft>;
+
+function queueRecord(record: string): ClaudeHostState {
+  const state = JSON.parse(record) as ClaudeHostState | null;
+  if (
+    state?.version !== 1 ||
+    !Number.isSafeInteger(state.revision) ||
+    state.revision < 0 ||
+    !Array.isArray(state.work) ||
+    (state.settledRequests !== undefined && !Array.isArray(state.settledRequests))
+  )
+    throw refusals();
+  return state;
+}
 
 function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
   const { scope, requestId, deviceId, bootId, revision, operation } = binding;
@@ -381,8 +376,8 @@ function validSettledRequests(
 function validQueueEffect(
   database: DatabaseSync,
   scope: string,
-  before: QueueVersion,
-  after: QueueVersion,
+  before: ClaudeHostState,
+  after: ClaudeHostState,
   intent: QueueStoreIntent,
 ): boolean {
   const oldItems = new Map(before.work.map((item) => [item.id, item]));
@@ -407,7 +402,7 @@ function validQueueEffect(
       serialQueueKey(intent.native.sessionId, intent.native) !== scope)
   )
     return false;
-  const metadata: readonly (keyof QueueVersion)[] =
+  const metadata: readonly (keyof ClaudeHostState)[] =
     action === "normalize"
       ? [...pause, "bootId", "queueUpgradeChecked", "goal"]
       : action === "claim" || action === "handoff" || action === "reorder"
@@ -417,7 +412,8 @@ function validQueueEffect(
           : action === "pause"
             ? [...pause, "goal"]
             : pause;
-  if (!fieldsOnly(before, after, ["work", "settledRequests", ...metadata])) return false;
+  if (!fieldsOnly(before, after, ["revision", "work", "settledRequests", ...metadata]))
+    return false;
   if ((action === "pause" || action === "release") && !after.paused && before.paused) return false;
   const maySettle = new Set<string>();
   const allowSettlement = (item: ClaudeHostWork) => {
@@ -731,13 +727,16 @@ export function beginQueueStoreCommit(
   const current = database
     .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
     .get(scope);
+  let verified =
+    previous ?? JSON.stringify(serial ? freshClaudeHostState(initial.bootId) : initial);
+  let persisted = serial ? queueRecord(verified) : undefined;
   if (
     current?.record !== previous ||
-    (serial &&
-      (initial.version !== 1 || !Number.isSafeInteger(initial.revision) || initial.revision < 0)) ||
-    (previous === undefined
-      ? initial.work.length !== 0 || (initial.settledRequests?.length ?? 0) !== 0
-      : !matches(JSON.parse(previous), initial))
+    (persisted
+      ? !matches(persisted, initial)
+      : previous === undefined
+        ? initial.work.length !== 0 || (initial.settledRequests?.length ?? 0) !== 0
+        : !matches(JSON.parse(previous), initial))
   )
     throw refusals();
   const live = serial ? captureManagedWriteEpoch(database) : () => database.isTransaction;
@@ -745,24 +744,20 @@ export function beginQueueStoreCommit(
   // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
   let lastStage = live;
-  let revision = initial.revision;
-  let verified = JSON.stringify(initial);
   let committed = false;
   return {
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
       if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
       if (record === verified) return;
-      if (serial) {
-        const persisted = JSON.parse(verified) as ClaudeHostState;
-        const before = draft(persisted);
-        const after = draft(JSON.parse(record) as ClaudeHostState);
-        const changed = !matches(before, after);
-        const nextRevision = state.revision;
+      if (persisted) {
+        // The same serialized record describes the delta and reaches the SQL row guard.
+        const before = persisted;
+        const after = queueRecord(record);
+        const changed = !fieldsOnly(before, after, ["revision"]);
+        const revision = before.revision;
+        const nextRevision = after.revision;
         if (
-          state.version !== 1 ||
-          !Array.isArray(state.work) ||
-          !Number.isSafeInteger(nextRevision) ||
           nextRevision < revision ||
           nextRevision > revision + (intent?.action === "normalize" ? 2 : 1) ||
           (changed &&
@@ -771,32 +766,32 @@ export function beginQueueStoreCommit(
             nextRevision !== revision + 1)
         )
           throw refusals();
-        if (changed) {
+        if (changed || intent?.action === "reorder") {
           if (!intent || !validQueueEffect(database, scope, before, after, intent))
             throw refusals();
           if (intent.action === "claim" || intent.action === "handoff")
-            checks.push(consumeQueueSchedulePermit(database, scope, persisted, intent));
+            checks.push(consumeQueueSchedulePermit(database, scope, before, intent));
           else if (intent.action === "settle")
             checks.push(
               consumeQueueSettlementPermit(
                 database,
                 scope,
-                persisted,
-                JSON.parse(record),
+                before,
+                after,
                 intent.itemId,
                 intent.proof,
               ),
             );
           else if (intent.action === "settle-codex" || intent.action === "retire")
-            consumeNativeQueueEffect(database, scope, persisted, intent);
+            consumeNativeQueueEffect(database, scope, before, intent);
           else if (intent.action === "withdraw" && intent.proof) {
             if (intent.itemId !== intent.proof.itemId) throw refusals();
-            consumeQueueRefusedWithdrawal(database, scope, persisted, intent.proof);
+            consumeQueueRefusedWithdrawal(database, scope, before, intent.proof);
           }
           const stagedIntent = structuredClone(intent);
           checks.push(() => validQueueEffect(database, scope, before, after, stagedIntent));
         }
-        revision = nextRevision;
+        persisted = after;
         lastStage = captureManagedWriteEpoch(database);
       }
       verified = record;

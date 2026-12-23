@@ -522,12 +522,17 @@ describe("Project Agent lead transfer", () => {
         runtimeBootId: bootId,
       });
       const native = vi.fn(async () => ({ accepted: true }));
+      let service: OrchestrationService;
       const queue = new SerialSessionQueue(
         root,
         bootId,
         (id) => ({ agent: "antigravity", workspaceId, nativeId: id }),
         live,
         native,
+        undefined,
+        undefined,
+        undefined,
+        () => service.serialLeadReports,
       );
       let refused = false;
       const failsReadingLive = proof.startsWith("temporary live failure");
@@ -700,7 +705,7 @@ describe("Project Agent lead transfer", () => {
             return merged;
           },
         );
-      let service = createService();
+      service = createService();
       const handoff = {
         authority: {
           deviceId,

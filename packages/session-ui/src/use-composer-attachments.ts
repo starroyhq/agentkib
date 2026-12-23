@@ -394,7 +394,8 @@ export function useComposerAttachments({
       try {
         await deleteUpload(item.result);
       } catch {
-        if (requestGeneration === generation.current) onError(copy.error);
+        // The draft was removed locally. A cleanup miss must not masquerade as a read failure.
+        if (requestGeneration !== generation.current) return;
       }
     }
   }

@@ -619,9 +619,7 @@ export function SessionComposer({
     session.takeContinuationDraft,
     setResources,
   ]);
-  // A session just started from the new-session composer brings its first message. It goes out
-  // once, as soon as this session can take it; a failed upload, a send that cannot go now or an
-  // edit leaves it here as the draft.
+  // A new-session draft goes out once when ready; failed uploads and blocked sends stay drafted.
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -1062,6 +1060,7 @@ export function SessionComposer({
     !session.blocksOutcome?.(action) &&
     (action === "queue-add" ? queueAddReady : !compacting && steerReady);
   const followUpRequired = followUp || queueHeld || (serialQueue && !canSubmit);
+  const queueDraftPending = followUp && uploads.some(({ result, failed }) => !result && !failed);
   const checkingFollowUp = followUpRequired && steerOffered && followUpPreference === undefined;
   const runningReady =
     !localCommandReady && followUpRequired && !checkingFollowUp && canFollowUp(runningAction);
@@ -1089,6 +1088,7 @@ export function SessionComposer({
   const stopping =
     !localCommandReady &&
     !runningReady &&
+    !queueDraftPending &&
     (stopAllowed || serialStopTarget || !!session.stopVisible);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useEffect(() => {

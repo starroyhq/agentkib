@@ -1735,7 +1735,14 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     reason?: string;
     includeSchedule?: boolean;
     continueAt?: number | null;
-    features?: Record<string, { available: boolean; reason?: string }>;
+    features?: Record<
+      string,
+      {
+        available: boolean;
+        reason?: string;
+        attachmentKinds?: { image?: boolean; files?: boolean };
+      }
+    >;
     locale?: "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
     queueData?: QueueFixture["data"];
   } = {}) {
@@ -1911,6 +1918,36 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
       expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
     },
   );
+
+  it("keeps an in-flight attachment from changing a running queue into stop", async () => {
+    const upload = deferred<UploadedAttachment>();
+    doubles.upload.mockReturnValue(upload.promise);
+    const { resolveQueue } = setupManagedQueueSession({
+      status: "running",
+      paused: false,
+      queueData: [],
+      features: {
+        "queue-add": { available: true, attachmentKinds: { image: true, files: true } },
+      },
+    });
+    render(<SessionComposer />);
+    await resolveQueue();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+      target: { value: "Draft" },
+    });
+    expect(screen.getByRole("button", { name: "Queue for automatic execution" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Add attachments", { selector: "input" }), {
+      target: { files: [new File(["image"], "image.png", { type: "image/png" })] },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await act(async () => upload.resolve(attachment));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Queue for automatic execution" })).toBeEnabled(),
+    );
+  });
 
   it.each([
     {

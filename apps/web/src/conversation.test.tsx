@@ -1171,7 +1171,7 @@ describe("direct send draft", () => {
                   status: "queued",
                   queuedSubmission: {
                     id: "queued",
-                    clientUserMessageId: "user-message",
+                    clientUserMessageId: f.requestId,
                     status: "pending",
                   },
                 },
@@ -1317,6 +1317,11 @@ describe("direct send draft", () => {
     { controlOutcome: "not-dispatched" },
     { runtimeBootId: "old-runtime" },
     { workspaceId: "other-workspace" },
+    {
+      status: "queued",
+      completed: false,
+      queuedSubmission: { id: "queued", clientUserMessageId: "other", status: "pending" },
+    },
   ])("keeps the original receipt pending when acceptance conflicts with %o", async (patch) => {
     const f = await openImageDraft();
     await act(async () => f.reply.resolve({ accepted: true, ...patch }));

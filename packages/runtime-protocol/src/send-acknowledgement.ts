@@ -10,6 +10,15 @@ export function matchesAcceptedSend(
 ): boolean {
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
   const ack = result as Record<string, unknown>;
+  const submission = ack.queuedSubmission;
+  if (
+    submission &&
+    typeof submission === "object" &&
+    "clientUserMessageId" in submission &&
+    submission.clientUserMessageId !== undefined &&
+    submission.clientUserMessageId !== attempt.requestId
+  )
+    return false;
   const expected = {
     ...attempt,
     operation: "send",

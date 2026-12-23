@@ -163,6 +163,7 @@ async function open(
   let notifyControl: (() => void) | undefined;
   let notifyStreamUnavailable: (() => void) | undefined;
   let emitLive: ((patch: Partial<Live>) => void) | undefined;
+  let emitSnapshot: ((live: Live) => void) | undefined;
   let emitItem: ((item: ConversationEvent) => void) | undefined;
   const events: ConversationEvent[] = [];
   const calls: string[] = [];
@@ -276,7 +277,10 @@ async function open(
         let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
         notifyStreamUnavailable = () => handlers.event("unavailable", "{}");
-        const emit = (type: "state" | "item-upsert", payload: Partial<Live> | ConversationEvent) =>
+        const emit = (
+          type: "state" | "item-upsert" | "snapshot",
+          payload: Partial<Live> | ConversationEvent | { live: Live },
+        ) =>
           handlers.event(
             "session-event",
             JSON.stringify({
@@ -292,6 +296,7 @@ async function open(
             }),
           );
         emitLive = (patch) => emit("state", patch);
+        emitSnapshot = (live) => emit("snapshot", { live });
         emitItem = (item) => {
           events.push(item);
           emit("item-upsert", item);
@@ -462,6 +467,10 @@ async function open(
     publishLive(patch: Partial<Live>, complete = false) {
       observedLive = { ...observedLive, ...patch };
       emitLive!(complete ? observedLive : patch);
+    },
+    publishSnapshot(patch: Partial<Live>) {
+      observedLive = { ...observedLive, ...patch };
+      emitSnapshot!(observedLive);
     },
     startControlRead() {
       const next = holdNextRead("live");
@@ -827,6 +836,66 @@ it.each(["read first", "stream first"] as const)(
         history.release();
       });
     }
+  },
+);
+
+it.each(["live first", "history first", "newer denial before publication"] as const)(
+  "retains a draft across a two-stage zero-revision refusal with %s",
+  async (order) => {
+    const host = await open(
+      { ...displayOnlyCodex, agent: "antigravity", executionMode: "acp-managed" },
+      async () => ({ status: "accepted" }),
+      undefined,
+      undefined,
+      { attachments: true },
+    );
+    const previous = host.view.result.current.live!;
+    const refusal = {
+      status: "unsupported",
+      reason: "session-read-only",
+      revision: 0,
+      sendEnabled: false,
+    } as const;
+    const { canSend, captureControlEvidence } = host.view.result.current;
+    expect(canSend).toBe(true);
+    const originalPermit = captureControlEvidence();
+    expect(originalPermit({ send: true })).toBe(true);
+    const history = host.holdNextRead("events");
+    const live = host.holdNextRead("live", { ...previous, ...refusal });
+    let refresh!: Promise<void>;
+    try {
+      await act(async () => {
+        refresh = host.view.result.current.refresh(false, true);
+        await Promise.all([history.entered, live.entered]);
+      });
+      if (order === "history first") await act(async () => history.release());
+      else {
+        await act(async () => live.release());
+        expect(host.view.result.current.live).toMatchObject({ revision: previous.revision });
+        expect(originalPermit({ send: true })).toBe(false);
+        if (order === "newer denial before publication") {
+          await act(async () =>
+            host.publishSnapshot({ ...refusal, reason: "open-in-original-client" }),
+          );
+          expect(host.view.result.current.live?.reason).toBe("open-in-original-client");
+        }
+      }
+    } finally {
+      await act(async () => {
+        live.release();
+        history.release();
+        await refresh;
+      });
+    }
+    expect(host.view.result.current.live).toMatchObject({
+      ...refusal,
+      reason:
+        order === "newer denial before publication" ? "open-in-original-client" : refusal.reason,
+    });
+    expect(host.view.result.current.canSend).toBe(false);
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
   },
 );
 

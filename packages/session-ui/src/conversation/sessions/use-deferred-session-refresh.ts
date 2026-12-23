@@ -30,6 +30,12 @@ export function useDeferredSessionRefresh(
     visit: generation.current,
     state: { version: 0 },
   });
+  const observedReads = useRef(
+    new WeakMap<
+      Live,
+      { started: SendAdmission; accepted: SendAdmission; current: () => boolean }
+    >(),
+  );
   const catalogBinding = useRef<{ visit: number; workspace: string; missing: boolean }>(undefined);
   const recoverBinding = useRef<SessionRefresh>(undefined);
   const activeAdmission = useCallback(() => {
@@ -124,21 +130,41 @@ export function useDeferredSessionRefresh(
         invalidateControlEvidence("workspace");
         return false;
       }
+      // A refresh may apply a refusal before its history read completes.
+      // Carry that decision only to publication of the exact same response.
+      const observed = source === "read" ? observedReads.current.get(next) : undefined;
+      if (observed && observed.started === started) {
+        if (publish) observedReads.current.delete(next);
+        return (
+          currentOwnerGeneration &&
+          observed.current() &&
+          current.version === observed.accepted.version &&
+          current.live === observed.accepted.live
+        );
+      }
       const currentWholeState =
         (source === "stream" && completeSnapshot) ||
         (source === "read" && started !== undefined && started.live === current.live);
       const evidence = liveAdmissionEvidence(next, source, currentWholeState);
-      return (
-        applyAdmission({
-          type: "live",
-          evidence,
-          started: started?.live,
-          publish,
-          currentOwnerGeneration,
-        }).live === evidence
-      );
+      const accepted = applyAdmission({
+        type: "live",
+        evidence,
+        started: started?.live,
+        publish,
+        currentOwnerGeneration,
+      });
+      if (accepted.live !== evidence) return false;
+      if (
+        source === "read" &&
+        !publish &&
+        started &&
+        next.revision === 0 &&
+        evidence.revision === null
+      )
+        observedReads.current.set(next, { started, accepted, current: captureScope() });
+      return true;
     },
-    [activeAdmission, applyAdmission, catalog, invalidateControlEvidence, selection],
+    [activeAdmission, applyAdmission, captureScope, catalog, invalidateControlEvidence, selection],
   );
   const observeWorkspace = useCallback(
     (records: ConversationSessionSummary[], complete: boolean, verifying: boolean) => {

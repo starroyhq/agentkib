@@ -545,7 +545,8 @@ export async function serveLocalRuntime(
         method,
         params,
         () => admitted(client) && !client.socket.destroyed && !client.ending,
-        () => backend.handleAsync(request(RUNTIME_METHODS.sessionRequest, params, id), onAbort),
+        (sessionParams) =>
+          backend.handleAsync(request(RUNTIME_METHODS.sessionRequest, sessionParams, id), onAbort),
       );
       return respond({ jsonrpc: "2.0", id, ...reply });
     }
@@ -637,7 +638,20 @@ export async function serveLocalRuntime(
       return readDelivery.direct(
         () => admitted(client) && !client.socket.destroyed && !client.ending,
         () => backend.handleAsync(value, onAbort),
-        (reply) => respond({ jsonrpc: "2.0", id, ...reply }),
+        (reply) => {
+          const response = { jsonrpc: "2.0", id, ...reply };
+          const frame = Buffer.from(`${JSON.stringify(response)}\n`);
+          return {
+            bytes: frame,
+            current: () =>
+              !client.socket.writableEnded &&
+              client.socket.writableLength + frame.byteLength <= MAX_FRAME_BYTES,
+            handoff: () => {
+              client.socket.write(frame);
+              return response;
+            },
+          };
+        },
       );
     const reply = await backend.handleAsync(value, onAbort);
     const scopedSubscription = isScopedSubscriptionRequest(value);

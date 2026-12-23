@@ -7,6 +7,7 @@ import { withinIdentity } from "../../files";
 import type { SessionReaders } from "../../session-readers";
 import type { BackendStore } from "../../store";
 import { sessionIdentity, type NativeSession } from "../../session-store";
+import type { beginReadDeliveryDirectoryRelations } from "../../sessions/read-delivery-directory-relations";
 import {
   codexCatalogActivityOwners,
   projectManagedCatalogActivity,
@@ -49,6 +50,7 @@ export interface ManagedCatalog {
   complete: boolean;
 }
 type IndexedSession = ReturnType<BackendStore["sessions"]["list"]>[number];
+type CompareDirectory = ReturnType<typeof beginReadDeliveryDirectoryRelations>["compare"];
 
 export function readManagedCatalog(dataDir: string): ManagedCatalog {
   const snapshot = readManagedCatalogSnapshot(dataDir);
@@ -68,16 +70,20 @@ export function hasManagedCatalogWorkspace(
   store: Pick<BackendStore, "workspacePath">,
   record: Pick<ManagedCatalogRecord, "workspace_id" | "workspace">,
   check?: Map<string, { id: string; workspace: string; matches: boolean }>,
+  compare?: CompareDirectory,
 ) {
   const key = check && JSON.stringify([record.workspace_id, record.workspace]);
   const existing = key && check?.get(key);
   if (existing) return existing.matches;
   let matches = false;
   try {
+    const registered = store.workspacePath(record.workspace_id);
     matches =
       path.isAbsolute(record.workspace) &&
-      lexicalPathIdentity(canonicalize(store.workspacePath(record.workspace_id))) ===
-        lexicalPathIdentity(canonicalize(record.workspace));
+      (compare
+        ? compare("alias-workspace-registration", registered, record.workspace).matches
+        : lexicalPathIdentity(canonicalize(registered)) ===
+          lexicalPathIdentity(canonicalize(record.workspace)));
   } catch {}
   if (key) check?.set(key, { id: record.workspace_id, workspace: record.workspace, matches });
   return matches;
@@ -125,6 +131,11 @@ export function managedCatalogProjection(
   readers: SessionReaders,
   catalog: ManagedCatalog,
   selection?: { workspaces: ReadonlySet<string>; hiddenAliases: Set<string> },
+  observation?: {
+    nativeRef(ref: string): void;
+    transcript(recorded: string, resolved: string): void;
+    directory: CompareDirectory;
+  },
 ) {
   const aliases = new Map<string, Set<string>>();
   const nativeByOwner = new Map<string, NativeSession>();
@@ -168,7 +179,7 @@ export function managedCatalogProjection(
     if (
       record &&
       path.isAbsolute(record.home) &&
-      hasManagedCatalogWorkspace(store, record, checkedWorkspaces)
+      hasManagedCatalogWorkspace(store, record, checkedWorkspaces, observation?.directory)
     )
       candidatesToCheck.push([native, record]);
   }
@@ -187,7 +198,12 @@ export function managedCatalogProjection(
   const eligible = new Map<string, { record: ManagedCatalogRecord; workspace: WorkspaceScope }>();
   for (const [native, record] of candidatesToCheck) {
     try {
-      if (directoryIdentity(record.home) !== homeIdentity) continue;
+      if (
+        observation
+          ? !observation.directory("alias-home-agreement", readers.codexHome(), record.home).matches
+          : directoryIdentity(record.home) !== homeIdentity
+      )
+        continue;
       let workspace = workspaces.get(record.workspace_id);
       if (!workspace) {
         workspace = { identity: directoryIdentity(record.workspace), candidates: new Map() };
@@ -205,7 +221,10 @@ export function managedCatalogProjection(
     try {
       return (
         owner !== undefined &&
-        (collection !== null || withinIdentity(directoryIdentity(cwd), owner.workspace.identity))
+        (collection !== null ||
+          (observation
+            ? observation.directory("alias-cwd-in-workspace", owner.record.workspace, cwd).matches
+            : withinIdentity(directoryIdentity(cwd), owner.workspace.identity)))
       );
     } catch {
       return false;
@@ -229,7 +248,17 @@ export function managedCatalogProjection(
           },
           managedActivity,
         )
-      : readers.managedCodexCandidates(eligible.keys(), matchesScope, undefined, managedActivity);
+      : readers.managedCodexCandidates(
+          eligible.keys(),
+          matchesScope,
+          observation &&
+            ((ref) => {
+              observation.nativeRef(ref);
+              return true;
+            }),
+          managedActivity,
+          observation?.transcript,
+        );
   } catch {
     // An unavailable native source cannot prove a directory ownership alias.
     return { ...projection, complete: false };
@@ -259,10 +288,15 @@ export function managedCatalogProjection(
     .flatMap((scope) => [...scope.values()])
     .filter(({ session }) => session.origin !== "auxiliary");
   if (candidates.length === 0) return projection;
-  const verifiedIdentities = readers.verifiedCodexIndexedIdentities(
-    new Set(candidates.map(({ native }) => native)),
-    home,
-  );
+  const refs = new Set(candidates.map(({ native }) => native));
+  const verifiedIdentities = observation
+    ? readers.verifiedCodexIndexedIdentities(
+        refs,
+        home,
+        observation.transcript,
+        (left, right) => observation.directory("native-alias-cwd-agreement", left, right).matches,
+      )
+    : readers.verifiedCodexIndexedIdentities(refs, home);
   try {
     if (pathIdentity(canonicalize(readers.codexHome())) !== homeIdentity)
       return { ...projection, complete: false };
@@ -286,8 +320,12 @@ export function managedCatalogProjection(
         !verified ||
         !executionDirectory ||
         !path.isAbsolute(executionDirectory) ||
-        directoryIdentity(verified.cwd) !== directoryIdentity(executionDirectory) ||
-        !withinIdentity(directoryIdentity(verified.cwd), directoryIdentity(record.workspace))
+        (observation
+          ? !observation.directory("alias-managed-cwd-agreement", verified.cwd, executionDirectory)
+              .matches ||
+            !observation.directory("alias-cwd-in-workspace", record.workspace, verified.cwd).matches
+          : directoryIdentity(verified.cwd) !== directoryIdentity(executionDirectory) ||
+            !withinIdentity(directoryIdentity(verified.cwd), directoryIdentity(record.workspace)))
       )
         continue;
     } catch {

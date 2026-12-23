@@ -30,18 +30,29 @@ export class QueueReadWitness {
   }
 
   observe(domain: Domain, read: () => Fact): void {
-    // A read may learn a new dependency after an await. Its older evidence still has to hold.
+    this.read(domain, read, (value) => value);
+  }
+
+  /** Return the value from the same sample whose effective meaning will be compared. */
+  read<T>(domain: Domain, read: () => T, meaning: (value: T) => Fact): T {
     if (!this.#valid || !this.authorityCurrent()) throw new Error("session-unavailable");
     try {
-      this.#projections.push({ domain, read, original: read() });
+      const value = read();
+      this.#projections.push({ domain, read: () => meaning(read()), original: meaning(value) });
+      return value;
     } catch (error) {
       this.close();
       throw error;
     }
   }
 
+  /** The delivery ticket consumes a result that was already checked before preparation. */
+  retained(): boolean {
+    return this.#valid && this.authorityCurrent();
+  }
+
   current(): boolean {
-    if (!this.#valid || !this.authorityCurrent()) return false;
+    if (!this.retained()) return false;
     this.changed();
     return this.#valid;
   }
@@ -111,6 +122,10 @@ class QueueReadWorld {
     return witness;
   }
 
+  hasReads(sessionId: string): boolean {
+    return this.#reads.has(sessionId);
+  }
+
   changed(domain: Domain, ids?: readonly string[]): void {
     if (!this.#reads.size || !this.#current()) return;
     const change = (reads?: Set<QueueReadWitness>) => {
@@ -141,6 +156,7 @@ export function openQueueReadWorld(dataDir: string) {
   roots.set(root, readers);
   return {
     read: (sessionId: string) => world.read(sessionId),
+    hasReads: (sessionId: string) => world.hasReads(sessionId),
     close() {
       world.close();
       if (!readers.size && roots.get(root) === readers) roots.delete(root);

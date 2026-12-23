@@ -1,15 +1,33 @@
 // @vitest-environment node
+import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  readDeliveryDeleteAvailable,
+  readDeliveryTarget,
+  type DeleteProtectionDecision,
+  type ReadDeliveryReply,
+} from "@agentkib/backend/read-delivery-ipc";
+import { openReadDeliveryAuthority } from "@agentkib/backend/read-delivery-coordination";
+import { registeredReadDeliverySource } from "./read-delivery-fixture";
 import { WebClient, type SessionQueue } from "@agentkib/web-client";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { WebSocket } from "ws";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_ERROR_CONTRACT,
+  SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY,
+  SESSION_SCOPE_PROOF_CAPABILITY,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
-import { WebAccessService, type WebAdminRequest } from "./service";
+import { WebAccessService, type HostSessionRequest, type WebAdminRequest } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 let service: WebAccessService;
 let dir: string;
@@ -22,6 +40,74 @@ let executionMode = "codex-managed";
 let status = "running";
 let agent = "codex";
 let role: "lead" | "worker" | undefined;
+let disposeAuthority: (() => void) | undefined;
+async function useCodexDeleteProof(
+  decision: DeleteProtectionDecision,
+  inspect: (method: string, input: unknown, result: unknown) => unknown = (_, __, result) => result,
+) {
+  const source = await registeredReadDeliverySource(dir, workspacePath, {
+    sessionId: "session",
+    workspaceId: "workspace",
+  });
+  const authority = openReadDeliveryAuthority(dir);
+  const observations = new Set<string>();
+  disposeAuthority = () => authority.close();
+  service.options.sessionRequest = ({ host }) => runtime(host.request);
+  service.options.readDelivery = {
+    dataDir: dir,
+    connect: () => ({
+      current: () => true,
+      async request<T>(method: string, input: unknown): Promise<T> {
+        if (method === READ_DELIVERY_READ) {
+          const target = readDeliveryTarget(input);
+          if (!target) throw new Error("Expected fixture target");
+          const id = randomUUID();
+          observations.add(id);
+          const result = await runtime({ operation: "capabilities" });
+          const deleteProof =
+            target.deleteProtection === "same-ticket-v1" && readDeliveryDeleteAvailable(result)
+              ? { candidateId: id, decision }
+              : undefined;
+          const scoped = (input as HostSessionRequest).host.scope !== undefined;
+          const reply: ReadDeliveryReply<unknown> = {
+            target,
+            result: scoped
+              ? {
+                  result,
+                  scope: {
+                    boot: "fixture-runtime",
+                    registry: 1,
+                    attribution: 1,
+                    session: {
+                      requested: source.sessionId,
+                      canonical: source.sessionId,
+                      registered: true,
+                      workspaceId: source.workspaceId,
+                      agent: "codex",
+                    },
+                  },
+                }
+              : result,
+            candidate: { id, instance: authority.instance, target, source, deleteProof },
+          };
+          return inspect(method, input, reply) as T;
+        }
+        const { candidate, binding } = input as { candidate: string; binding: string };
+        if (method === READ_DELIVERY_PREPARE && observations.delete(candidate))
+          return inspect(method, input, authority.register(binding, authority.observe())) as T;
+        if (method === READ_DELIVERY_CANCEL) {
+          observations.delete(candidate);
+          return undefined as T;
+        }
+        throw new Error("Unexpected private operation");
+      },
+    }),
+  };
+}
+function finishCodexDeleteProof() {
+  service.options.readDelivery = undefined;
+  service.options.sessionRequest = undefined;
+}
 const runtimeHandler = async (input: unknown): Promise<unknown> => {
   const p = input as { operation: string; requestId?: string };
   if (p.operation === "catalog")
@@ -173,6 +259,8 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.useRealTimers();
   await service.shutdown();
+  disposeAuthority?.();
+  disposeAuthority = undefined;
   await rm(dir, { recursive: true, force: true });
 });
 const action = (text = "append") => ({
@@ -369,7 +457,12 @@ describe.each(["desktop", "paired"] as const)("%s queue read delivery", (transpo
         if (change !== "same authority") {
           expect(result).toEqual({
             status: 409,
-            body: { error: REMOTE_ERROR_CODES.accessChanged },
+            body: {
+              error:
+                change === "restarted runtime" && capabilities
+                  ? REMOTE_ERROR_CODES.staleBoot
+                  : REMOTE_ERROR_CODES.accessChanged,
+            },
           });
         } else if (capabilities) {
           expect(result).toMatchObject({
@@ -1339,18 +1432,20 @@ it("keeps delete behind organize permission", async () => {
   ).toBe(false);
 });
 it.each([
-  { agent: "codex", mode: "codex-managed", role: "lead", manage: false },
-  { agent: "claude-code", mode: "claude-managed", role: "worker", manage: false },
-  { agent: "codex", mode: "codex-managed", role: "worker", manage: true },
-  { agent: "claude-code", mode: "claude-managed", role: "lead", manage: true },
+  { agent: "codex", mode: "codex-managed", role: "lead", manage: false, sealed: true },
+  { agent: "claude-code", mode: "claude-managed", role: "worker", manage: false, sealed: false },
+  { agent: "codex", mode: "codex-managed", role: "worker", manage: true, sealed: true },
+  { agent: "claude-code", mode: "claude-managed", role: "lead", manage: true, sealed: false },
 ] as const)("requires manage=$manage to delete a $agent $role with organize", async (testCase) => {
   agent = testCase.agent;
   executionMode = testCase.mode;
   role = testCase.role;
   status = "idle";
+  if (testCase.sealed) await useCodexDeleteProof("protected");
   await pair({ organize: true, manage: testCase.manage });
 
   const capabilities = await http("/managed/capabilities?sessionId=session");
+  if (testCase.sealed) finishCodexDeleteProof();
   expect(capabilities.status).toBe(200);
   expect(capabilities.data.features.delete).toEqual(
     testCase.manage ? { available: true } : { available: false, reason: "permission_denied" },
@@ -1370,8 +1465,10 @@ it.each([
 it("rechecks a session assigned after the delete capability was read", async () => {
   await pair({ organize: true });
   status = "idle";
+  await useCodexDeleteProof("independent");
   const capabilities = await http("/codex/capabilities?sessionId=session");
   expect(capabilities.data.features.delete).toEqual({ available: true });
+  finishCodexDeleteProof();
 
   runtime.mockImplementation(async (input) => {
     if ((input as { operation: string }).operation === "live") role = "worker";
@@ -1399,6 +1496,7 @@ it("rechecks the device grant after reading the delete target's role", async () 
 });
 
 it("requires manage when the host could not confirm a session's role", async () => {
+  await useCodexDeleteProof("unverified");
   await pair({ organize: true });
   status = "idle";
   runtime.mockImplementation(async (input) => {
@@ -1412,6 +1510,7 @@ it("requires manage when the host could not confirm a session's role", async () 
     available: false,
     reason: "permission_denied",
   });
+  finishCodexDeleteProof();
   const result = await http("/managed/action", deletion());
   expect(result.status).toBe(403);
   expect(result.data).toMatchObject({
@@ -1419,6 +1518,125 @@ it("requires manage when the host could not confirm a session's role", async () 
     controlOutcome: "not-dispatched",
   });
   expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "delete" }));
+});
+
+it("projects the same-ticket standalone decision on both paired capability routes", async () => {
+  await pair({ organize: true });
+  const inspect = vi.fn((_method: string, _input: unknown, result: unknown) => result);
+  await useCodexDeleteProof("independent", inspect);
+  for (const route of ["managed", "codex"]) {
+    const result = await http(`/${route}/capabilities?sessionId=session`);
+    expect(result).toMatchObject({
+      status: 200,
+      data: { features: { delete: { available: true } } },
+    });
+    expect(result.data).not.toHaveProperty("deleteProof");
+  }
+  expect(
+    runtime.mock.calls.filter(
+      ([input]) => (input as { operation: string }).operation === "catalog",
+    ),
+  ).toHaveLength(2);
+  expect(inspect.mock.calls.filter(([method]) => method === READ_DELIVERY_READ)).toHaveLength(2);
+  expect(inspect.mock.calls.filter(([method]) => method === READ_DELIVERY_PREPARE)).toHaveLength(2);
+});
+
+it("requires the original delete verdict on the scoped capability route without a catalog read", async () => {
+  const id = await pair({ organize: true });
+  // Scope and action flags are separate. Keep organize-only while granting registered scope.
+  service.credentials.find(({ device }) => device.id === id)!.device.accessMode = "full";
+  service.options.scopedSessionReads = async () => true;
+  service.options.scopeRuntime = () => ({
+    boot: "fixture-runtime",
+    capabilities: [SESSION_SCOPE_PROOF_CAPABILITY, SESSION_SCOPE_HTTP_REFUSALS_CAPABILITY],
+  });
+  const check = vi.fn((_method: string, _input: unknown, result: unknown) => result);
+  await useCodexDeleteProof("protected", check);
+  for (const route of ["managed", "codex"]) {
+    expect(await http(`/${route}/capabilities?sessionId=session`)).toMatchObject({
+      status: 200,
+      data: { features: { delete: { available: false, reason: "permission_denied" } } },
+    });
+  }
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "catalog" }));
+  expect(check.mock.calls.filter(([method]) => method === READ_DELIVERY_PREPARE)).toHaveLength(2);
+});
+
+it("sends a restricted delete verdict without private proof over the paired socket", async () => {
+  await pair({ organize: true });
+  await useCodexDeleteProof("protected");
+  const origin = `http://127.0.0.1:${port}`;
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/web/v1/socket`, {
+    headers: { Cookie: cookie, Origin: origin },
+  });
+  try {
+    await once(socket, "open");
+    const response = once(socket, "message");
+    socket.send(
+      JSON.stringify({
+        id: "fixture-capabilities",
+        path: "/managed/capabilities?sessionId=session",
+        csrfToken: csrf,
+        protocolVersion: 2,
+      }),
+    );
+    const [bytes] = await response;
+    const frame = JSON.parse(String(bytes));
+    expect(frame).toMatchObject({
+      status: 200,
+      id: "fixture-capabilities",
+      body: { features: { delete: { available: false, reason: "permission_denied" } } },
+    });
+    expect(frame.body).not.toHaveProperty("deleteProof");
+  } finally {
+    socket.terminate();
+  }
+});
+
+it.each(["missing", "another candidate"] as const)(
+  "refuses a standalone capability with %s delete evidence",
+  async (fault) => {
+    await pair({ organize: true });
+    let prepared = false;
+    await useCodexDeleteProof("independent", (method, _input, result) => {
+      if (method === READ_DELIVERY_PREPARE) prepared = true;
+      if (method !== READ_DELIVERY_READ) return result;
+      const reply = result as ReadDeliveryReply<unknown>;
+      const candidate = reply.candidate!;
+      return {
+        ...reply,
+        candidate: {
+          ...candidate,
+          deleteProof:
+            fault === "missing"
+              ? undefined
+              : {
+                  candidateId: "another-read",
+                  decision: "independent",
+                },
+        },
+      };
+    });
+    expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
+      status: 409,
+      data: { error: "session-unavailable" },
+    });
+    expect(prepared).toBe(false);
+  },
+);
+
+it("refuses capability delivery from a host without the private delete-proof version", async () => {
+  await pair({ organize: true });
+  await useCodexDeleteProof("independent", (method, _input, result) => {
+    if (method !== READ_DELIVERY_READ) return result;
+    const reply = result as ReadDeliveryReply<unknown>;
+    const target = { ...reply.target, deleteProtection: undefined };
+    return { ...reply, target, candidate: { ...reply.candidate, target } };
+  });
+  expect(await http("/codex/capabilities?sessionId=session")).toMatchObject({
+    status: 409,
+    data: { error: "session-unavailable" },
+  });
 });
 
 it("keeps local desktop deletion of a Project Agent session available", async () => {
@@ -2093,15 +2311,21 @@ it.each([
   async (testCase) => {
     await pair({ organize: testCase.organize });
     executionMode = "codex-follower";
+    if (testCase.organize) await useCodexDeleteProof("unverified");
     runtime.mockImplementation(async (input) =>
       (input as { operation: string }).operation === "capabilities"
-        ? { executionMode, features: { rename: { available: testCase.available } } }
+        ? {
+            sessionId: "session",
+            executionMode,
+            features: { rename: { available: testCase.available } },
+          }
         : runtimeHandler(input),
     );
     expect(await http("/managed/capabilities?sessionId=session")).toMatchObject({
       status: 200,
       data: { features: { rename: { available: false } } },
     });
+    if (testCase.organize) finishCodexDeleteProof();
     for (const route of ["/managed/action", "/codex/rename"])
       expect(
         await http(route, { ...action(), operation: "rename", name: "Follower title" }),
@@ -2112,32 +2336,40 @@ it.each([
   },
 );
 
-it("keeps paused evidence through the actual Codex queue client route", async () => {
-  await pair({ advancedControl: true });
-  runtime.mockImplementation(async (input) => {
-    if ((input as { operation?: string }).operation === "queue-list")
-      return {
-        paused: true,
-        requiresResume: true,
-        data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
-      };
-    return runtimeHandler(input);
-  });
-  const client = new WebClient();
-  vi.spyOn(client, "request").mockImplementation(async (path) => {
-    const result = await http(`/${path}`);
-    expect(result.status).toBe(200);
-    return result.data;
-  });
-  const expected: SessionQueue = {
-    sessionId: "session",
-    paused: true,
-    requiresResume: true,
-    data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
-  };
-  expect(await client.sessionQueue("session", "codex")).toEqual(expected);
-  expect(await service.localRequest("/codex/queue?sessionId=session")).toMatchObject({
-    status: 200,
-    body: expected,
-  });
-});
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+  [false, false],
+])(
+  "keeps paused=%s and requiresResume=%s independent on the legacy route",
+  async (paused, requiresResume) => {
+    await pair({ advancedControl: true });
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation?: string }).operation === "queue-list")
+        return {
+          paused,
+          requiresResume,
+          data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
+        };
+      return runtimeHandler(input);
+    });
+    const client = new WebClient();
+    vi.spyOn(client, "request").mockImplementation(async (path) => {
+      const result = await http(`/${path}`);
+      expect(result.status).toBe(200);
+      return result.data;
+    });
+    const expected: SessionQueue = {
+      sessionId: "session",
+      ...(paused && { paused: true }),
+      ...(requiresResume && { requiresResume: true }),
+      data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
+    };
+    expect(await client.sessionQueue("session", "codex")).toEqual(expected);
+    expect(await service.localRequest("/codex/queue?sessionId=session")).toEqual({
+      status: 200,
+      body: expected,
+    });
+  },
+);

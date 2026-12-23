@@ -129,16 +129,14 @@ export class CodexHostQueue {
     };
   }
 
-  addCapabilities(
-    features: Record<string, unknown>,
-    id: string,
-    live: Record<string, unknown>,
-    controls: boolean,
-  ): void {
-    if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
-      Object.assign(features, this.serial.features(id, live, controls));
-    if (this.observe(id)?.work?.length)
-      features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
+  capabilityObservation(id: string, live: Record<string, unknown>, controls: boolean) {
+    const features =
+      live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id)
+        ? this.serial.features(id, live, controls)
+        : {};
+    return this.observe(id)?.work?.length
+      ? { ...features, release: { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending } }
+      : features;
   }
 
   ownershipChanged(id: string): void {
@@ -183,12 +181,14 @@ export class CodexHostQueue {
     const noNativeQueue = !!runner && hostQueueMode(runner) === "no-native-queue";
     return {
       scope,
+      ...(noNativeQueue && { withoutNative: runner.session }),
       list: async (readNative) => {
         const host = this.serial.list(id, 100, scope);
         const held = quotaHeld();
-        const native = noNativeQueue
-          ? { data: [], complete: true }
-          : await readNative().catch(() => ({ data: [], complete: false }));
+        const observed = noNativeQueue ? undefined : await readNative();
+        const page = observed?.kind === "page-unavailable" ? undefined : observed?.page;
+        if (page?.reason === "queue-too-large") return page;
+        const native = page ?? { data: [], complete: noNativeQueue };
         const data = [...visibleNativeRows(native, host.data), ...host.data];
         return {
           ...host,

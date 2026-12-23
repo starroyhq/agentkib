@@ -11,6 +11,13 @@ import {
   validateEmbeddedControl,
   type HostControlValidationCall,
 } from "@agentkib/backend/session-control-validation";
+import { openReadDeliveryAuthority } from "@agentkib/backend/read-delivery-coordination";
+import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  readDeliveryTarget,
+} from "@agentkib/backend/read-delivery-ipc";
 import { controlDeliveryTrace } from "@agentkib/backend/control-delivery-trace";
 import type { LocalRuntimeTraceEvent } from "@agentkib/backend/local-runtime-trace";
 import { randomUUID } from "node:crypto";
@@ -20,16 +27,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
+import { registeredReadDeliverySource } from "./read-delivery-fixture";
 import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
 import {
   ACP_SEND_QUEUE_CAPABILITY,
   REMOTE_CAPABILITIES,
+  REMOTE_ERROR_CODES,
   REMOTE_FEATURE_VERSIONS,
   SESSION_SEND_SCOPE_CAPABILITY,
 } from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 import { ownsScheduledDevice } from "./local-desktop";
+import { RuntimeRequestError } from "../runtime-host";
 import { useSessionController } from "../../../src/features/sessions/conversation/desktop-session-controller";
 import {
   createWebControlState,
@@ -2496,6 +2506,279 @@ describe("host session-control admission by provider and device", () => {
     ]);
     expect(host.hostDispatches[0]).toHaveProperty("restrictCodexNativePolicy", true);
   });
+
+  const ownerWaitFailures = [
+    {
+      fault: "observation expired",
+      detail: REMOTE_ERROR_CODES.sessionUnavailable,
+      status: 409,
+      code: REMOTE_ERROR_CODES.sessionUnavailable,
+    },
+    {
+      fault: "indexed target lost",
+      detail: "session-not-adoptable",
+      status: 409,
+      code: REMOTE_ERROR_CODES.sessionUnavailable,
+    },
+    {
+      fault: "host reports access ended",
+      detail: REMOTE_ERROR_CODES.accessEnded,
+      status: 401,
+      code: REMOTE_ERROR_CODES.accessEnded,
+    },
+    {
+      fault: "host denies permission",
+      detail: REMOTE_ERROR_CODES.permissionDenied,
+      status: 403,
+      code: REMOTE_ERROR_CODES.permissionDenied,
+    },
+    {
+      fault: "host reports a known conflict",
+      detail: REMOTE_ERROR_CODES.sessionWorkspaceUnavailable,
+      status: 409,
+      code: REMOTE_ERROR_CODES.sessionWorkspaceUnavailable,
+    },
+    {
+      fault: "host returns a witnessed code the desktop has never seen",
+      detail: "fixture-future-read-refusal",
+      category: "ineligible",
+      status: 409,
+      code: REMOTE_ERROR_CODES.sessionUnavailable,
+    },
+    {
+      fault: "owner read failed",
+      detail: "Unexpected I/O failure at /fixture/private/path",
+      status: 500,
+      code: REMOTE_ERROR_CODES.requestFailed,
+    },
+    { fault: "session removed", status: 403, code: REMOTE_ERROR_CODES.workspaceNotAuthorized },
+    { fault: "catalog read failed", status: 500, code: REMOTE_ERROR_CODES.requestFailed },
+    { fault: "workspace removed", status: 403, code: REMOTE_ERROR_CODES.workspaceNotAuthorized },
+    { fault: "registry read failed", status: 500, code: REMOTE_ERROR_CODES.requestFailed },
+  ] as const;
+
+  it.each(
+    ["codex", "managed"].flatMap((route) =>
+      ownerWaitFailures.flatMap((failure) =>
+        [false, true].map((revoked) => ({ route, revoked, ...failure })),
+      ),
+    ),
+  )(
+    "checks the original LAN grant after $route owner-wait $fault (revoked=$revoked)",
+    async ({ route, revoked, ...failure }) => {
+      const { fault, status, code } = failure;
+      const detail = "detail" in failure ? failure.detail : undefined;
+      const category = "category" in failure ? failure.category : undefined;
+      const host = await fixture({ lan: true });
+      const service = host.service;
+      const device = await host.device("send-only");
+      const sessionId = "codex:allowed";
+      const waiting = {
+        id: "personal-wait",
+        status: "pending",
+        reason: "codex-waiting-for-owner",
+        ownerWait: true,
+        ownerWaitDeviceId: device.id,
+        ownerWaitWorkspaceId: "allowed",
+        input: [{ type: "text", text: "Waiting message" }],
+        actions: { delete: { available: true } },
+      };
+      host.queues.set(sessionId, [structuredClone(waiting)]);
+      const { dataDir, sessionRequest, workspaceRequest } = service.options;
+      const source = await registeredReadDeliverySource(dataDir, join(dataDir, "allowed"), {
+        sessionId,
+        workspaceId: "allowed",
+      });
+      const catalogSession = service.catalogSession.bind(service);
+      let ownerRead = false;
+      const faultReached = vi.fn(async () => {
+        if (revoked) await service.request({ operation: "revoke", id: device.id });
+      });
+      vi.spyOn(service, "catalogSession").mockImplementation(async (id) => {
+        if (ownerRead && (fault === "session removed" || fault === "catalog read failed")) {
+          await faultReached();
+          if (fault === "session removed") return undefined;
+          throw new Error("Directory read failed");
+        }
+        return catalogSession(id);
+      });
+      service.options.workspaceRequest = async () => {
+        if (ownerRead && (fault === "workspace removed" || fault === "registry read failed")) {
+          await faultReached();
+          if (fault === "workspace removed") return [];
+          throw new Error("Registry read failed");
+        }
+        return workspaceRequest!();
+      };
+      const prepare = vi.fn();
+      const cancel = vi.fn();
+      const candidateIds: string[] = [];
+      service.options.readDelivery = {
+        dataDir,
+        connect: () => ({
+          current: () => true,
+          async request<T>(method: string, params: unknown): Promise<T> {
+            if (method === READ_DELIVERY_CANCEL) return cancel(params) as T;
+            if (method === READ_DELIVERY_PREPARE) return prepare(params) as T;
+            if (method !== READ_DELIVERY_READ) throw new Error("Unexpected read delivery method");
+            const input = params as HostSessionRequest;
+            const result = await sessionRequest!(input);
+            if (input.host.request.operation === "queue-list") {
+              ownerRead = true;
+              if (detail) {
+                await faultReached();
+                throw new RuntimeRequestError({
+                  code: -32000,
+                  message: "Owner read failed",
+                  data: { detail, ...(category && { readRefusal: { code: detail, category } }) },
+                });
+              }
+            }
+            const id = randomUUID();
+            candidateIds.push(id);
+            const target = readDeliveryTarget(params);
+            return {
+              result,
+              target,
+              candidate: { id, instance: "test-host", target, source },
+            } as T;
+          },
+        }),
+      };
+      const response = await device.http(`/${route}/capabilities?sessionId=${sessionId}`);
+      expect(ownerRead).toBe(true);
+      expect(faultReached).toHaveBeenCalledOnce();
+      expect(candidateIds).toHaveLength(detail ? 1 : 2);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(cancel.mock.calls).toEqual(candidateIds.map((candidate) => [{ candidate }]));
+      expect(host.dispatched).toEqual([]);
+      expect(host.queues.get(sessionId)).toEqual([waiting]);
+      expect(response).toEqual(
+        revoked
+          ? { status: 401, body: { error: REMOTE_ERROR_CODES.accessEnded } }
+          : { status, body: { error: code, ...(category && { reason: detail }) } },
+      );
+    },
+  );
+
+  it.each(
+    ["codex", "managed"].flatMap((route) =>
+      (
+        [
+          "both current",
+          "empty owner wait",
+          "stale capabilities",
+          "stale owner wait",
+          "stale empty owner wait",
+        ] as const
+      ).map((scenario) => ({ route, scenario })),
+    ),
+  )(
+    "consumes both LAN owner-wait observations together on $route when $scenario",
+    async ({ route, scenario }) => {
+      const host = await fixture({ lan: true });
+      const device = await host.device("send-only");
+      const sessionId = "codex:allowed";
+      const empty = scenario === "empty owner wait" || scenario === "stale empty owner wait";
+      const waiting = [
+        {
+          id: "personal-wait",
+          status: "pending",
+          reason: "codex-waiting-for-owner",
+          ownerWait: true,
+          ownerWaitDeviceId: device.id,
+          ownerWaitWorkspaceId: "allowed",
+          input: [{ type: "text", text: "Waiting message" }],
+          actions: { delete: { available: true } },
+        },
+      ];
+      host.queues.set(sessionId, empty ? [] : waiting);
+      const { dataDir, sessionRequest } = host.service.options;
+      const source = await registeredReadDeliverySource(dataDir, join(dataDir, "allowed"), {
+        sessionId,
+        workspaceId: "allowed",
+      });
+      const authority = openReadDeliveryAuthority(dataDir);
+      const observations = new Map<string, string>();
+      const prepared: string[] = [];
+      let invalid = "";
+      host.service.options.readDelivery = {
+        dataDir,
+        connect: () => ({
+          current: () => true,
+          async request<T>(method: string, params: unknown): Promise<T> {
+            if (method === READ_DELIVERY_READ) {
+              const input = params as HostSessionRequest;
+              const target = readDeliveryTarget(params);
+              if (!target) throw new Error("The read must identify its role");
+              const operation = target.operation;
+              const id = randomUUID();
+              observations.set(id, operation);
+              return {
+                result: { ...((await sessionRequest!(input)) as object), sessionId },
+                target,
+                candidate: {
+                  id,
+                  instance: authority.instance,
+                  target,
+                  source:
+                    empty && target.role === "owner-wait"
+                      ? {
+                          kind: "owner-wait-empty",
+                          directories: [],
+                          storage: source.storage,
+                          sessionId,
+                          workspaceId: "allowed",
+                        }
+                      : source,
+                },
+              } as T;
+            }
+            if (method === READ_DELIVERY_PREPARE) {
+              const { candidate, binding } = params as { candidate: string; binding: string };
+              const operation = observations.get(candidate)!;
+              const ticket = authority.register(binding, () => operation !== invalid);
+              prepared.push(operation);
+              if (prepared.length === 2 && scenario.startsWith("stale"))
+                authority.write(() => {
+                  invalid = scenario === "stale capabilities" ? "capabilities" : "queue-list";
+                  return { outcome: "committed", value: undefined };
+                });
+              return ticket as T;
+            }
+            if (method === READ_DELIVERY_CANCEL) return undefined as T;
+            throw new Error(`Unexpected private method ${method}`);
+          },
+        }),
+      };
+      try {
+        const result = await device.http(`/${route}/capabilities?sessionId=${sessionId}`);
+        expect(prepared, JSON.stringify(result)).toEqual(["capabilities", "queue-list"]);
+        if (scenario === "both current" || scenario === "empty owner wait")
+          expect(result).toMatchObject({
+            status: 200,
+            body: {
+              features: {
+                "queue-list": { available: !empty },
+                "queue-delete": { available: !empty },
+                "queue-add": { available: false },
+              },
+            },
+          });
+        else
+          expect(result).toEqual({
+            status: 409,
+            body: { error: REMOTE_ERROR_CODES.sessionUnavailable },
+          });
+        expect(await device.http(`/managed/queue?sessionId=${sessionId}`)).toMatchObject({
+          status: 403,
+        });
+        expect(host.dispatched).toEqual([]);
+      } finally {
+        authority.close();
+      }
+    },
+  );
 
   it("limits LAN queue reads and cancels to the requesting device's waiting item", async () => {
     const host = await fixture({ lan: true });

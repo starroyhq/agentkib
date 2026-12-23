@@ -22,11 +22,27 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { Row, Sql } from "../../sql";
 import { withinIdentity } from "../../files";
-import { pathIdentity } from "../../paths";
+import { lexicalPathIdentity, pathIdentity } from "../../paths";
 import { compareUtf8 } from "../../workspaces";
 import { timestamp } from "../../timestamps";
 import { sessionIdentity, type NativeSession } from "../../session-store";
 import { isReparseOrSymlink } from "../../native-files";
+import { beginReadDeliveryDirectoryRelations } from "../../sessions/read-delivery-directory-relations";
+import {
+  captureNativeHistoryPaths,
+  nativeHistoryPathsCurrent,
+  observeNativeHistoryPath,
+  type NativeHistoryPaths,
+} from "../../sessions/native-history-paths";
+import {
+  observedReadDeliveryRollout,
+  observeReadDeliveryHistoryIndex,
+  type ReadDeliveryHistory,
+} from "../../sessions/read-delivery-history";
+import {
+  observeReadDeliveryExecutables,
+  type ReadDeliveryExecutables,
+} from "../../sessions/read-delivery-executable";
 
 export type { CodexHistoricalSettings } from "./codex-historical-fields";
 
@@ -40,6 +56,7 @@ type ListingSelection = {
   nativeRefs?: Iterable<string>;
   matches?: (nativeRef: string) => boolean;
   managedActivity?: (nativeRef: string) => boolean;
+  onTranscript?: (recorded: string, transcript: string) => void;
   /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
   matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
   parents?: ReadonlySet<string>;
@@ -354,7 +371,14 @@ export class CodexSessions {
   #pinSnapshots = new WeakMap<Sql, { version: unknown; pins?: Map<string, ThreadPin> }>();
   #historicalFields = new Map<
     string,
-    { identity: string; id: string; cwd: string; fields: CodexHistoricalSettings }
+    {
+      identity: string;
+      id: string;
+      cwd: string;
+      cwdEntry: string;
+      fields: CodexHistoricalSettings;
+      paths: NativeHistoryPaths;
+    }
   >();
 
   constructor(
@@ -533,6 +557,9 @@ export class CodexSessions {
   verifiedIndexedIdentities(
     nativeRefs: Iterable<string>,
     rolloutHome?: string,
+    onTranscript?: ListingSelection["onTranscript"],
+    sameDirectory = (left: string, right: string) =>
+      left === right || pathIdentity(left) === pathIdentity(right),
   ): Map<string, { id: string; cwd: string }> {
     return this.#verifyIndexed(
       nativeRefs,
@@ -549,12 +576,17 @@ export class CodexSessions {
           !indexedCwd ||
           !path.isAbsolute(cwd) ||
           !path.isAbsolute(indexedCwd) ||
-          (cwd !== indexedCwd && pathIdentity(cwd) !== pathIdentity(indexedCwd))
+          !sameDirectory(cwd, indexedCwd)
         )
           return null;
         return { id, cwd };
       },
-      { consistent: (a, b) => pathIdentity(a.cwd) === pathIdentity(b.cwd), rolloutHome },
+      {
+        consistent: (a, b) => sameDirectory(a.cwd, b.cwd),
+        rolloutHome,
+        beforeTranscriptResolution: onTranscript,
+        onTranscript,
+      },
     );
   }
 
@@ -572,11 +604,35 @@ export class CodexSessions {
   }
 
   /** Read retained settings after the caller has resolved the indexed session. */
-  historicalSettings(nativeRef: string, workspace: string): CodexHistoricalSettings | undefined {
+  historicalSettings(
+    nativeRef: string,
+    workspace: string,
+    observe?: (proof: ReadDeliveryHistory) => void,
+  ): CodexHistoricalSettings | undefined {
     const id = uuid(nativeRef);
     if (!id || !path.isAbsolute(workspace)) return;
-    const workspaceIdentity = pathIdentity(workspace);
-    const homeIdentity = pathIdentity(this.home());
+    const directories = beginReadDeliveryDirectoryRelations();
+    const home = this.home();
+    const homeIdentity = pathIdentity(home);
+    const index = observe && observeReadDeliveryHistoryIndex(home);
+    const sources = new Map<string, ReadDeliveryExecutables[number]>();
+    let sourceConflict = false;
+    const observeTranscript =
+      observe &&
+      ((recorded: string, transcript: string) => {
+        for (const entry of observeReadDeliveryExecutables(
+          recorded.endsWith(".zst") ? [recorded] : [recorded, recorded + ".zst"],
+        )) {
+          const previous = sources.get(entry[0]);
+          if (previous && previous[1] !== entry[1]) {
+            sourceConflict = true;
+            throw new Error("history-source-changed");
+          }
+          sources.set(entry[0], entry);
+        }
+        if (!sources.has(path.resolve(transcript))) throw new Error("history-source-unverified");
+      });
+    let rollout: ReadDeliveryHistory["rollout"];
     let displayDirectoriesMatch = true;
     try {
       const result = this.#verifyIndexed(
@@ -585,10 +641,14 @@ export class CodexSessions {
         (row, transcript) => {
           const indexedCwd = nonempty(row.cwd);
           if (!indexedCwd || !path.isAbsolute(indexedCwd)) return null;
-          const indexedDirectory = pathIdentity(indexedCwd);
+          const indexed = directories.compare(
+            "indexed-history-in-workspace",
+            workspace,
+            indexedCwd,
+          );
           const file = pathIdentity(transcript);
           if (
-            !withinIdentity(indexedDirectory, workspaceIdentity) ||
+            !indexed.matches ||
             !withinIdentity(file, homeIdentity) ||
             isReparseOrSymlink(transcript)
           )
@@ -598,32 +658,69 @@ export class CodexSessions {
             const before = fstatSync(fd, { bigint: true });
             const identity = rolloutIdentity(before);
             const previous = this.#historicalFields.get(file);
-            const cached = previous?.identity === identity ? previous : undefined;
+            const cached =
+              previous?.identity === identity && nativeHistoryPathsCurrent(previous.paths)
+                ? previous
+                : undefined;
             if (cached && cached.id !== id) return null;
-            let cwd = cached?.cwd;
-            if (!cwd) {
-              const header = openedHeaderPayload(fd, file, 64 * 1024);
-              const headerCwd = nonempty(header?.cwd);
-              if (
-                typeof header?.id !== "string" ||
-                uuid(header.id) !== id ||
-                !headerCwd ||
-                !path.isAbsolute(headerCwd)
-              )
-                return null;
-              cwd = pathIdentity(headerCwd);
-            }
-            // An older resume could broaden SQLite cwd. Only the policy may use the
-            // verified creation directory when it is narrower than the authorized index row.
-            if (!withinIdentity(cwd, indexedDirectory)) return null;
-            displayDirectoriesMatch &&= cwd === indexedDirectory;
-            const fields =
-              cached?.fields ?? readCodexHistoricalFields(fd, file, Number(before.size), cwd);
+            const source =
+              cached ??
+              (() => {
+                const { value, paths } = captureNativeHistoryPaths(() => {
+                  const header = openedHeaderPayload(fd, file, 64 * 1024);
+                  const headerCwd = nonempty(header?.cwd);
+                  if (
+                    typeof header?.id !== "string" ||
+                    uuid(header.id) !== id ||
+                    !headerCwd ||
+                    !path.isAbsolute(headerCwd)
+                  )
+                    return null;
+                  const created = directories.compare(
+                    "native-creation-in-index",
+                    indexedCwd,
+                    headerCwd,
+                  );
+                  if (!created.matches || created.right.state !== "directory") return null;
+                  observeNativeHistoryPath(headerCwd);
+                  const cwd = lexicalPathIdentity(created.right.canonical);
+                  return {
+                    cwd,
+                    cwdEntry: headerCwd,
+                    fields: readCodexHistoricalFields(fd, file, Number(before.size), cwd),
+                  };
+                });
+                return value && { ...value, paths, identity, id };
+              })();
+            // Older resumes can broaden SQLite cwd; policy may use a narrower creation directory.
+            if (!source) return null;
+            const created = directories.compare(
+              "native-creation-in-index",
+              indexedCwd,
+              source.cwdEntry,
+            );
+            if (
+              !created.matches ||
+              created.left.state !== "directory" ||
+              created.right.state !== "directory" ||
+              source.cwd !== lexicalPathIdentity(created.right.canonical)
+            )
+              return null;
+            const { cwd, fields, paths } = source;
+            displayDirectoriesMatch &&= cwd === lexicalPathIdentity(created.left.canonical);
             if (rolloutIdentity(lstatSync(file, { bigint: true })) !== identity) return null;
             this.#historicalFields.delete(file);
             if (this.#historicalFields.size >= 128)
               this.#historicalFields.delete(this.#historicalFields.keys().next().value!);
-            this.#historicalFields.set(file, { identity, id, cwd, fields });
+            this.#historicalFields.set(file, source);
+            const delivery =
+              observe &&
+              observedReadDeliveryRollout(transcript, file, before, {
+                nativeId: id,
+                cwd,
+                paths,
+                policy: fields.nativePolicy ?? null,
+              });
             const indexedModel = codexHistoricalSetting(row.model);
             const modelId = fields.modelId ?? indexedModel;
             const effort =
@@ -632,6 +729,7 @@ export class CodexSessions {
             return {
               cwd,
               file,
+              delivery,
               modelId,
               effort,
               usage: fields.usage,
@@ -647,12 +745,15 @@ export class CodexSessions {
           // The caller already verified the canonical ID. Keep this optional
           // read on the native primary-key index instead of scanning threads.
           caseInsensitive: false,
+          beforeTranscriptResolution: observeTranscript,
+          onTranscript: observeTranscript,
         },
       ).get(id);
       // An empty projection confirms a readable legacy rollout. Undefined means the
       // indexed source could not be verified, so its execution policy is unconfirmed.
       if (result) {
         const { modelId, effort, usage, nativePolicy } = result;
+        rollout = result.delivery || undefined;
         return {
           ...(displayDirectoriesMatch && modelId ? { modelId } : {}),
           ...(displayDirectoriesMatch && effort ? { effort } : {}),
@@ -660,8 +761,22 @@ export class CodexSessions {
           ...(nativePolicy ? { nativePolicy: { ...nativePolicy } } : {}),
         };
       }
-    } catch {
+    } catch (error) {
       // A busy native database or changed file is not evidence of a historical value.
+      if (observe && sources.size === 0) throw error;
+    } finally {
+      if (sourceConflict) throw new Error("history-source-changed");
+      if (index) {
+        // A verified selected rollout compares its effective policy instead of requiring a
+        // byte-identical file. The alternate spelling still participates in path selection.
+        const alternateFiles = [...sources.values()].filter(([file]) => file !== rollout?.entry);
+        observe?.({
+          index,
+          alternateFiles,
+          directoryRelations: directories.proof(),
+          ...(rollout && { rollout }),
+        });
+      }
     }
   }
 
@@ -674,6 +789,8 @@ export class CodexSessions {
       busyTimeoutMs?: number;
       caseInsensitive?: boolean;
       rolloutHome?: string;
+      beforeTranscriptResolution?: (recorded: string, transcript: string) => void;
+      onTranscript?: (recorded: string, transcript: string) => void;
     },
   ): Map<string, T> {
     const expected = normalizedIds(nativeRefs);
@@ -716,9 +833,10 @@ export class CodexSessions {
           continue;
         }
         const rawPath = String(row.rollout_path);
-        const transcript = resolveRollout(
-          path.isAbsolute(rawPath) ? rawPath : path.join(rolloutHome, rawPath),
-        );
+        const recorded = path.isAbsolute(rawPath) ? rawPath : path.join(rolloutHome, rawPath);
+        displayProof?.beforeTranscriptResolution?.(recorded, recorded);
+        const transcript = resolveRollout(recorded);
+        displayProof?.onTranscript?.(recorded, transcript);
         const identity = verify(row, transcript, id);
         const previous = verified.get(id);
         if (
@@ -872,7 +990,10 @@ export class CodexSessions {
         let transcript = String(row.k1);
         if (!path.isAbsolute(transcript)) transcript = path.join(home, transcript);
         // An idle thread's rollout may only exist compressed.
-        transcript = resolveRollout(transcript);
+        const recorded = transcript;
+        selection.onTranscript?.(recorded, recorded);
+        transcript = resolveRollout(recorded);
+        if (recorded !== transcript) selection.onTranscript?.(recorded, transcript);
         const needsOrigin = !nonempty(row.k8),
           needsImportIdentity = m.origin === "execution",
           needsSpawned = !p && !m.spawned_by_session_id,

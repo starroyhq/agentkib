@@ -1,6 +1,25 @@
 import { statSync } from "node:fs";
+import { setTimeout } from "node:timers/promises";
 import { Commands } from "../../commands";
-import { codexExecutables } from "./codex-executable";
+import { ReadDeliveryError } from "../../sessions/read-delivery-coordination";
+import {
+  assertReadDeliveryExecutables,
+  executableEvidenceUnavailable,
+  observeReadDeliveryExecutables,
+  type ReadDeliveryExecutables,
+} from "../../sessions/read-delivery-executable";
+import {
+  captureReadDeliveryExecutables,
+  readDeliveryObservation,
+  type ReadDeliveryObservation,
+} from "../../sessions/read-delivery-observation";
+import { writeReadDeliveryFacts } from "../../sessions/read-delivery-write";
+import {
+  codexBundledExecutableEntries,
+  codexDynamicLookupRoot,
+  codexExecutableLookup,
+  codexExecutables,
+} from "./codex-executable";
 
 export const MINIMUM_CODEX_WRITER_VERSION = "0.147.0";
 
@@ -54,7 +73,10 @@ export type CodexRuntimeCheck = {
   reason: string | null;
 };
 
-type Probe = "supported" | "too-old" | "unknown" | "failed";
+type Probe = readonly [result: "supported" | "too-old" | "unknown" | "failed", version?: string];
+type ExecutableObservation = NonNullable<ReadDeliveryObservation["executables"]>;
+type Lookup = { identity: string; proof: ReadDeliveryExecutables };
+type Assessment = { check: CodexRuntimeCheck; versions: readonly Probe[] };
 
 /**
  * Picks the Codex CLI AgentKib writes with from every copy on this computer (see
@@ -67,24 +89,32 @@ type Probe = "supported" | "too-old" | "unknown" | "failed";
 export class CodexRuntimePreflight {
   #commands = new Commands();
   #cached?: {
-    identity: string;
     checkedAt: number;
-    result: Promise<CodexRuntimeCheck>;
+    request: symbol;
+    result: Promise<{ check: CodexRuntimeCheck; evidence?: ExecutableObservation }>;
   };
-  #settled?: CodexRuntimeCheck;
+  #closed = false;
+  #lookup?: Lookup;
+  #settled?: { fingerprint: string; check: CodexRuntimeCheck; evidence: ExecutableObservation };
 
   constructor(
     readonly environment: NodeJS.ProcessEnv,
     readonly candidates: (environment: NodeJS.ProcessEnv) => string[] = codexExecutables,
+    readonly dataDir?: string,
   ) {}
 
   close(): void {
+    this.#closed = true;
     this.#commands.close();
+    this.#lookup = undefined;
+    this.#cached = undefined;
+    this.#settled = undefined;
   }
 
   /** The CLI the last finished check chose to write with, while it is still there. */
   preferred(): string | null {
-    const executable = this.#settled?.reason === null ? this.#settled.executable : undefined;
+    const check = this.#settled?.check;
+    const executable = check?.reason === null ? check.executable : undefined;
     if (!executable) return null;
     try {
       return statSync(executable).isFile() ? executable : null;
@@ -93,46 +123,136 @@ export class CodexRuntimePreflight {
     }
   }
 
-  check(): Promise<CodexRuntimeCheck> {
-    const found: string[] = [];
-    const identities: string[] = [];
-    for (const executable of this.candidates(this.environment)) {
-      try {
-        const info = statSync(executable);
-        found.push(executable);
-        identities.push(`${executable}:${info.mtimeMs}:${info.size}`);
-      } catch {}
+  async check(): Promise<CodexRuntimeCheck> {
+    const protectedRead = readDeliveryObservation.getStore() !== undefined;
+    try {
+      if (this.#closed) throw executableEvidenceUnavailable();
+      const { proof, found, identity } = this.#sampleLookup();
+      if (this.#lookup?.identity !== identity)
+        this.#publish(() => {
+          this.#lookup = { identity, proof };
+          this.#cached = undefined;
+          this.#settled = undefined;
+        });
+      const lookup = this.#lookup;
+      if (!lookup) throw executableEvidenceUnavailable();
+      let cached = this.#cached;
+      if (!cached || Date.now() - cached.checkedAt >= 30_000) {
+        const request = Symbol();
+        cached = { checkedAt: Date.now(), request, result: this.#assess(found, lookup, request) };
+        this.#cached = cached;
+      }
+      const result = await cached.result.catch((error: unknown) => {
+        if (this.#cached === cached) this.#cached = undefined;
+        throw error;
+      });
+      if (protectedRead) {
+        if (!result.evidence) throw executableEvidenceUnavailable();
+        captureReadDeliveryExecutables(result.evidence);
+      }
+      return result.check;
+    } catch {
+      if (protectedRead) throw executableEvidenceUnavailable();
+      return { reason: "codex-cli-version-unavailable" };
     }
-    if (!found.length) {
-      this.#settled = undefined;
-      return Promise.resolve({ reason: "codex-cli-unavailable" });
-    }
-    const identity = identities.join("\n");
-    if (this.#cached?.identity === identity && Date.now() - this.#cached.checkedAt < 30_000)
-      return this.#cached.result;
-    const result = this.#choose(found);
-    this.#cached = { identity, checkedAt: Date.now(), result };
-    void result.then((value) => {
-      if (this.#cached?.result === result) this.#settled = value;
-    });
-    return result;
   }
 
-  async #choose(executables: string[]): Promise<CodexRuntimeCheck> {
+  #sampleLookup() {
+    try {
+      // Capture dynamic roots first, before discovery can pick up new installation directories.
+      const dynamic = observeReadDeliveryExecutables(codexDynamicLookupRoot(this.environment));
+      const anticipated = observeReadDeliveryExecutables(codexExecutableLookup(this.environment));
+      const candidates = this.candidates(this.environment);
+      const anticipatedPaths = new Set(anticipated.map(([entry]) => entry));
+      const additional = observeReadDeliveryExecutables(
+        [...candidates, ...codexBundledExecutableEntries(candidates)].filter(
+          (entry) => !anticipatedPaths.has(entry),
+        ),
+      );
+      const proof = Object.freeze([...dynamic, ...anticipated, ...additional]);
+      const found = candidates.filter((executable) => {
+        try {
+          return statSync(executable).isFile();
+        } catch {
+          return false;
+        }
+      });
+      assertReadDeliveryExecutables(proof);
+      return { proof, found, identity: JSON.stringify([proof, found]) };
+    } catch {
+      this.#retireLookup();
+      throw executableEvidenceUnavailable();
+    }
+  }
+
+  #retireLookup() {
+    if (this.#lookup)
+      this.#publish(() => {
+        this.#lookup = undefined;
+        this.#cached = undefined;
+        this.#settled = undefined;
+      });
+  }
+
+  #publish(update: () => void): void {
+    if (this.dataDir) writeReadDeliveryFacts(this.dataDir, update);
+    else update();
+  }
+
+  async #assess(executables: string[], lookup: Lookup, request: symbol) {
+    const { check, versions } = await this.#choose(executables);
+    const fingerprint = JSON.stringify([check, versions]);
+    const evidence: ExecutableObservation = {
+      proof: lookup.proof,
+      current: () => this.#lookup === lookup && this.#settled?.evidence === evidence,
+    };
+    for (let attempt = 0; ; attempt++) {
+      if (this.#lookup !== lookup || this.#cached?.request !== request) return { check };
+      try {
+        assertReadDeliveryExecutables(lookup.proof);
+      } catch (error) {
+        this.#retireLookup();
+        throw error;
+      }
+      if (this.#settled?.fingerprint === fingerprint)
+        return { check, evidence: this.#settled.evidence };
+      try {
+        // Publishing a different version retires outstanding offers even when the launcher file
+        // is unchanged. A busy sender orders its handoff before publication; retry outside its lock.
+        this.#publish(() => {
+          this.#settled = { fingerprint, check, evidence };
+        });
+        return { check, evidence };
+      } catch (error) {
+        if (!(error instanceof ReadDeliveryError) || error.reason !== "busy" || attempt >= 3)
+          throw error;
+        await setTimeout(10 * (attempt + 1));
+      }
+    }
+  }
+
+  async #choose(executables: string[]): Promise<Assessment> {
+    const versions: Probe[] = [];
     let unreadable: string | undefined;
     let first: CodexRuntimeCheck | undefined;
     for (const executable of executables) {
       const probe = await this.#probe(executable);
-      if (probe === "supported") return { executable, reason: null };
-      if (probe === "unknown") unreadable ??= executable;
+      versions.push(probe);
+      if (probe[0] === "supported") return { check: { executable, reason: null }, versions };
+      if (probe[0] === "unknown") unreadable ??= executable;
       else
         first ??= {
           executable,
           reason:
-            probe === "too-old" ? "codex-cli-version-too-old" : "codex-cli-version-unavailable",
+            probe[0] === "too-old" ? "codex-cli-version-too-old" : "codex-cli-version-unavailable",
         };
     }
-    return unreadable ? { executable: unreadable, reason: null } : first!;
+    return {
+      check: unreadable
+        ? { executable: unreadable, reason: null }
+        : (first ?? { reason: "codex-cli-unavailable" }),
+      versions,
+    };
   }
 
   async #probe(executable: string): Promise<Probe> {
@@ -144,10 +264,10 @@ export class CodexRuntimePreflight {
         strictOutput: true,
       });
       const release = codexCliVersion(output.bytes.toString("utf8"));
-      if (!release) return "unknown";
-      return codexReleaseSupportsWriterLock(release) ? "supported" : "too-old";
+      if (!release) return ["unknown"];
+      return [codexReleaseSupportsWriterLock(release) ? "supported" : "too-old", release];
     } catch {
-      return "failed";
+      return ["failed"];
     }
   }
 }

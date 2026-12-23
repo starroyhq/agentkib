@@ -35,6 +35,7 @@ export interface ScopedSessionReadResult {
 }
 
 export interface ScopedSessionRead {
+  refresh?(): ScopedSessionRead;
   execute(
     request: (claim: SessionScopeClaim) => Promise<unknown>,
   ): Promise<ScopedSessionReadResult>;
@@ -116,18 +117,17 @@ function parseProof(
   };
 }
 
-function rejectRead(error: unknown): never {
+export function scopedRpcRefusal(error: unknown): ScopedSessionReadError | undefined {
   if (error instanceof RuntimeRequestError && record(error.data)) {
     const refused = REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc;
     const changed = REMOTE_ERROR_CONTRACT.sessionScopeChanged.ipc;
     if (error.code === refused.rpcCode && error.data.detail === refused.detail)
-      throw new ScopedSessionReadError("refused");
+      return new ScopedSessionReadError("refused");
     if (error.code === changed.rpcCode && error.data.detail === changed.detail)
-      throw new ScopedSessionReadError(
+      return new ScopedSessionReadError(
         error.data.scopeReadUnavailable === true ? "scope-unavailable" : "scope-changed",
       );
   }
-  throw error;
 }
 
 /**
@@ -151,6 +151,12 @@ export function beginScopedSessionRead(options: ScopedReadOptions): ScopedSessio
   }
 
   return {
+    refresh() {
+      if (options.runtime()?.boot !== boot) throw new ScopedSessionReadError("stale-boot");
+      const renewed = beginScopedSessionRead(options);
+      if (!renewed) throw new ScopedSessionReadError("stale-boot");
+      return renewed;
+    },
     async execute(request) {
       reauthorize();
       let reply: unknown;
@@ -158,7 +164,7 @@ export function beginScopedSessionRead(options: ScopedReadOptions): ScopedSessio
         reply = await request(copyClaim(claim));
       } catch (error) {
         reauthorize();
-        rejectRead(error);
+        throw scopedRpcRefusal(error) ?? error;
       }
       const current = reauthorize();
       const { stamp, binding, result } = parseProof(reply, options.sessionId, boot);

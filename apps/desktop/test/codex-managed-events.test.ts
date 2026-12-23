@@ -607,19 +607,26 @@ describe("Codex queued messages", () => {
 
   it("keeps native pagination bounded separately from the merged display limit", async () => {
     const { f, queue, ids } = await mixedQueue(["Hosted"]);
+    const native = Array.from({ length: 100 }, (_, index) => ({ id: `legacy-${index}` }));
     const cursors: unknown[] = [];
     f.intercept((method, params) => {
       if (method !== "thread/queue/list") return;
       cursors.push(params.cursor);
-      if (params.cursor === null)
-        return {
-          data: Array.from({ length: 100 }, (_, index) => ({ id: `legacy-${index}` })),
-          nextCursor: "overflow-page",
-        };
-      return { data: [{ id: "overflow" }], nextCursor: "unread-page" };
+      if (params.cursor === null) return { data: native, nextCursor: "overflow-page" };
+      if (params.cursor === "overflow-page")
+        return { data: [{ id: "overflow" }], nextCursor: "unread-page" };
+      throw new Error("Unexpected third native page");
     });
-    expect(await queue(1)).toMatchObject({ data: [{ id: ids[1] }], complete: false });
+    expect(await queue(1)).toMatchObject({ data: [], complete: false, reason: "queue-too-large" });
     expect(cursors).toEqual([null, "overflow-page"]);
+
+    f.intercept((method) => {
+      if (method === "thread/queue/list") return { data: native, nextCursor: null };
+    });
+    expect(await queue(1)).toMatchObject({ data: [{ id: "legacy-0" }], complete: false });
+
+    native.length = 0;
+    expect(await queue(1)).toMatchObject({ data: [{ id: ids[1] }], complete: true });
   });
 
   it.each(["cross-source move", "truncated desired", "duplicate", "incomplete evidence"])(

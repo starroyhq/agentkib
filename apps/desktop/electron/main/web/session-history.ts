@@ -1,3 +1,4 @@
+import { readFromSession, type SessionReadDelivery } from "./read-delivery";
 import { randomUUID } from "node:crypto";
 import {
   HISTORY_SEARCH_METHODS,
@@ -38,16 +39,7 @@ import { type WebDevice, digest } from "./service-types";
 import { registeredWorkspaces } from "./server-lifecycle";
 import type { WebAccessService } from "./service";
 
-export function queueEntryHasAttachments(item: QueueEntry): boolean {
-  return (
-    item.hasAttachments === true ||
-    (item.input ?? []).some(
-      (input) =>
-        input.type !== "text" ||
-        input.text?.split("\n").some((line) => line.startsWith("User attached file ")),
-    )
-  );
-}
+export { queueEntryHasAttachments } from "./session-capability-projection";
 
 export function isOwnerWaitQueueEntry(item: QueueEntry, workspaceId: string) {
   return (
@@ -124,12 +116,15 @@ export async function ownerWaitQueue(
   svc: WebAccessService,
   sessionId: string,
   workspaceId: string,
+  delivery?: SessionReadDelivery,
 ) {
-  const result = (await svc.runtime({
-    operation: "queue-list",
-    sessionId,
-    ownerWaitOnly: true,
-  })) as { data?: QueueEntry[] };
+  const result = (await readFromSession(
+    svc,
+    { operation: "queue-list", sessionId, ownerWaitOnly: true },
+    delivery,
+    undefined,
+    true,
+  )) as { data?: QueueEntry[] };
   return (result.data ?? []).filter((row) => isOwnerWaitQueueEntry(row, workspaceId));
 }
 

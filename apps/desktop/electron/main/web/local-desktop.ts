@@ -1,3 +1,15 @@
+import { randomUUID as readRequestId } from "node:crypto";
+import {
+  currentReadRefusal,
+  deliverStagedRead,
+  discardStagedRead,
+  handoffReadOnce,
+  hasReadRefusal,
+  hasStagedRead,
+  stagedReadResponse,
+  readHandoffStarted,
+  type ReadDeliveryDestination,
+} from "./read-delivery";
 import {
   beginSendScopeAdmission,
   readExpectedSendScope,
@@ -452,13 +464,37 @@ export function invalidateScheduledDevice(
   return invalidateHostSchedule(svc.scheduler, svc.claudeSessionRequest, deviceId, source);
 }
 
-export async function localRequest(
+type LocalReadResponse = { status: number; body: unknown };
+
+export type LocalReadDelivery = ReadDeliveryDestination & {
+  handoff(response: LocalReadResponse): void;
+};
+
+export function localRequest(
   svc: WebAccessService,
   path: string,
   body?: unknown,
   upload?: Uint8Array,
   readSignal?: AbortSignal,
-) {
+  destination?: LocalReadDelivery,
+): Promise<LocalReadResponse> {
+  return new Promise((resolve, reject) => {
+    void localRequestResponse(svc, path, body, upload, readSignal, destination, resolve).then(
+      resolve,
+      reject,
+    );
+  });
+}
+
+async function localRequestResponse(
+  svc: WebAccessService,
+  path: string,
+  body: unknown,
+  upload: Uint8Array | undefined,
+  readSignal: AbortSignal | undefined,
+  destination: LocalReadDelivery | undefined,
+  settle: (response: LocalReadResponse) => void,
+): Promise<LocalReadResponse> {
   if (!path.startsWith("/")) path = `/${path}`;
   if (svc.options.mode === "lan" || !isConversationPath(path, body !== undefined || !!upload))
     return {
@@ -512,8 +548,35 @@ export async function localRequest(
     await svc.handle(req, res, control, true);
     if (readSignal?.aborted)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.historyRequestCancelled);
-    return { status: res.statusCode, body: res.body };
-  } catch (error) {
+    const response = hasStagedRead(res)
+      ? stagedReadResponse(res)
+      : { status: res.statusCode, body: res.body };
+    if (!hasStagedRead(res)) {
+      if (destination) {
+        destination.authorize();
+        handoffReadOnce(res, () => destination.handoff(response));
+      }
+      return response;
+    }
+    return await deliverStagedRead(
+      res,
+      destination ?? { scope: ["local", readRequestId()], authorize() {} },
+      Buffer.from(JSON.stringify(response)),
+      () => {
+        destination?.handoff(response);
+        settle(response);
+        return response;
+      },
+    );
+  } catch (failure) {
+    if (readHandoffStarted(res)) throw failure;
+    try {
+      destination?.authorize();
+    } catch (error) {
+      res.destroy();
+      throw error;
+    }
+    const error = currentReadRefusal(res, failure);
     const known =
       error instanceof HttpError ||
       error instanceof ArtifactError ||
@@ -525,19 +588,29 @@ export async function localRequest(
     const response = {
       status: known ? error.status : 500,
       body: {
-        error:
-          ((known || runtimeUnavailable) && parseRemoteErrorCode(error.message)) ||
-          REMOTE_ERROR_CODES.requestFailed,
-        ...((error instanceof HttpError || error instanceof AttachmentError) && error.reason
-          ? { reason: error.reason }
-          : {}),
+        ...(error instanceof HttpError
+          ? error.responseBody()
+          : {
+              error:
+                ((known || runtimeUnavailable) && parseRemoteErrorCode(error.message)) ||
+                REMOTE_ERROR_CODES.requestFailed,
+              ...(error instanceof AttachmentError && error.reason && { reason: error.reason }),
+            }),
         ...responseControlOutcome(control),
       },
     };
+    if (destination || hasReadRefusal(res)) {
+      destination?.authorize();
+      handoffReadOnce(res, () => {
+        destination?.handoff(response);
+        settle(response);
+      });
+    }
     svc.options.scopeShadow?.complete(res, shadowCurrentDecision(response.status, response.body));
     svc.requestTraces.error(res, error, response.status, response.body);
     return response;
   } finally {
+    discardStagedRead(res);
     readSignal?.removeEventListener("abort", cancelRead);
   }
 }

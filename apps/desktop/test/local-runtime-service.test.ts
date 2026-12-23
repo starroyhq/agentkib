@@ -392,12 +392,40 @@ it.skipIf(process.platform !== "darwin")(
 
 it("binds prepared Codex queue reads to their admitted runtime connection", async () => {
   const setup = await fixture();
+  const owner = await setup.attach("queue-reader");
+  const workspace = await planNewWorkspace(owner, setup.directory);
+  await registerWorkspace(owner, workspace);
+  const nativeId = randomUUID();
+  const store = new BackendStore(path.join(setup.dataDir, "agentkib.db"));
+  let sessionId: string;
+  try {
+    store.sessions.sync(workspace.id, "codex", [
+      {
+        native_ref: nativeId,
+        agent: "codex",
+        title: "Synthetic read source",
+        created_at: workspaceTime,
+        updated_at: workspaceTime,
+        message_count: 0,
+        git_branch: null,
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        origin: "interactive",
+        cwd: workspace.path,
+      },
+    ]);
+    sessionId = store.sessions.id("codex", nativeId);
+  } finally {
+    store.close();
+  }
   const upstream = {
+    deliveryRequestId: "queue-reader-request",
     host: {
       target: "codex",
       request: {
         operation: "queue-list",
-        sessionId: "indexed-owner-wait",
+        sessionId,
         ownerWaitOnly: true,
       },
     },
@@ -406,7 +434,6 @@ it("binds prepared Codex queue reads to their admitted runtime connection", asyn
   await expect(unadmitted.request(READ_DELIVERY_READ, upstream)).rejects.toThrow(
     "Local runtime is unavailable for this client",
   );
-  const owner = await setup.attach("queue-reader");
   const other = await setup.attach("other-queue-reader");
   await expect(
     owner.request(READ_DELIVERY_READ, {
@@ -419,10 +446,23 @@ it("binds prepared Codex queue reads to their admitted runtime connection", asyn
   const candidate = pending.candidate;
   expect(candidate).toBeDefined();
   const binding = "a".repeat(43);
-  const attempt = { candidate: candidate!.id, binding };
+  const attempt = { candidate: candidate!.id, binding, target: candidate!.target };
   await expect(other.request(READ_DELIVERY_PREPARE, attempt)).rejects.toThrow(
     REMOTE_ERROR_CODES.sessionUnavailable,
   );
+  for (const mismatch of [
+    { requestId: "different-request" },
+    { sessionId: "different-session" },
+    { operation: "capabilities" },
+    { role: "capabilities" },
+  ]) {
+    await expect(
+      owner.request(READ_DELIVERY_PREPARE, {
+        ...attempt,
+        target: { ...attempt.target, ...mismatch },
+      }),
+    ).rejects.toThrow(REMOTE_ERROR_CODES.sessionUnavailable);
+  }
   const ticket = await owner.request<ReadDeliveryTicket>(READ_DELIVERY_PREPARE, attempt);
   expect(ticket.instance).toBe(candidate!.instance);
   const handoff = vi.fn(() => pending.result);

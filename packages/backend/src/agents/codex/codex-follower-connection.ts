@@ -83,6 +83,7 @@ export class CodexFollowerConnection {
   #waiters: Waiter[] = [];
   #requestActive = false;
   #readableListeners = new Set<() => void>();
+  #disconnectListeners = new Set<() => void>();
   readonly desktopVersion: string;
 
   private constructor(
@@ -173,9 +174,17 @@ export class CodexFollowerConnection {
     return () => this.#readableListeners.delete(listener);
   }
 
+  onDisconnected(listener: () => void): void {
+    if (this.#closed) listener();
+    else this.#disconnectListeners.add(listener);
+  }
+
   disconnect(): void {
-    this.#fail(new Error("Codex IPC disconnected"));
-    this.#socket.destroy();
+    try {
+      this.#fail(new Error("Codex IPC disconnected"));
+    } finally {
+      this.#socket.destroy();
+    }
   }
 
   async broadcast(method: string, params: unknown, ownerClientId: string): Promise<void> {
@@ -366,6 +375,9 @@ export class CodexFollowerConnection {
     this.#queuedBytes = 0;
     for (const waiter of this.#waiters.splice(0)) waiter.resolve(null);
     this.#readableListeners.clear();
+    const listeners = this.#disconnectListeners;
+    this.#disconnectListeners = new Set();
+    for (const listener of listeners) listener();
   }
 
   #notifyReadable(): void {

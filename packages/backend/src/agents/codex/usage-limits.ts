@@ -286,6 +286,14 @@ export class CodexUsageLimits {
     return usageLimitArmable(this.#observableLimit(sessionId), this.dependencies.runtimeBootId);
   }
 
+  observeContinueCapabilities(sessionId: string): [cancel: boolean, resume: boolean] {
+    const limit = this.#observableLimit(sessionId, "no-wait");
+    return [
+      typeof limit?.continueAt === "number",
+      usageLimitArmable(limit, this.dependencies.runtimeBootId),
+    ];
+  }
+
   beforeControl(request: UsageLimitRequest, restrictNativePolicy: boolean): void {
     if (!["send", "queue-add", "steer", "goal-resume"].includes(request.operation)) return;
     this.#restore();

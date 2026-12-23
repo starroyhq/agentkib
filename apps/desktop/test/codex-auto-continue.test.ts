@@ -1,3 +1,4 @@
+import { restrictCodexQueueFeatures } from "../../../packages/backend/src/agents/codex/codex-capability-projection";
 import {
   consumeReadDelivery,
   type ReadDeliveryTicket,
@@ -41,7 +42,10 @@ import {
   type ConversationEvent,
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
+import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
+import { checkedCodexExecutionDirectory } from "../../../packages/backend/src/agents/codex/codex-execution-directory";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -9101,41 +9105,236 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
-  it("can open a writer while the cold reader is still verifying its native thread", async () => {
+  it("requires the resident thread binding even without a native queue", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.147.0");
+    f.withoutQueue();
+    await f.send();
+    await f.send({ operation: "queue-add", text: "Hosted input" });
+    await f.send({ operation: "queue-pause" });
+    const request = { operation: "queue-list", sessionId: f.summary.id };
+    const current = { complete: true, data: [{ text: "Hosted input" }] };
+    await expect(f.web.managedQueueList(request)).resolves.toMatchObject(current);
+    const native = vi.spyOn(ManagedCodexState.prototype, "nativeId", "get");
+    native.mockReturnValue("different-native-thread");
+    try {
+      await expect(f.web.managedQueueList(request)).rejects.toMatchObject({
+        refusal: { category: "ineligible", code: "native-session-unconfirmed" },
+      });
+    } finally {
+      native.mockRestore();
+    }
+    await expect(f.web.managedQueueList(request)).resolves.toMatchObject(current);
+  });
+
+  it("projects an unregistered binding refusal without replacing the witness", async () => {
     const f = fixture();
     await f.send();
-    const managed = f.servers.at(-1)!;
-    managed.complete();
-    await managed.close();
-    saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
-    const verifying = Promise.withResolvers<void>();
-    const thread = Promise.withResolvers<unknown>();
-    let reader: (typeof f.servers)[number] | undefined;
-    f.intercept((method, _params, server) => {
-      if (method !== "thread/read" || reader) return;
-      reader = server;
-      const close = server.close.bind(server);
-      server.close = async () => {
-        await close();
-        thread.reject(new Error("Codex app-server session closed"));
-      };
-      verifying.resolve();
-      return thread.promise;
+    const record = readManagedRecord(f.root, f.summary.id)!;
+    const refusal = new HostReadRefusal("fixture-new-capability-refusal", "ineligible");
+    const queues = captureCodexQueueCapabilities({ dataDir: f.root, store: f.store }, record, {
+      assertHome: () => f.home,
+      homeEntry: () => f.home,
+      userHomeEntries: () => [f.home, f.root],
+      cwd: () => {
+        throw refusal;
+      },
     });
-    const read = f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id });
-    const settled = Promise.allSettled([read]);
-    await verifying.promise;
-    try {
-      await expect(f.send()).resolves.toMatchObject({ accepted: true });
-      await expect(read).resolves.toMatchObject({ complete: true, data: [] });
-      expect(reader?.closed).toBe(true);
-      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
-      expect(f.servers).toHaveLength(3);
-    } finally {
-      thread.resolve({ thread: { id: nativeId, cwd: f.workspace } });
-      await settled;
-    }
+    const observed = queues.deliveryRefusal(undefined);
+    expect(observed).toBe(refusal);
+    const features = { "queue-list": { available: true }, "queue-delete": { available: true } };
+    restrictCodexQueueFeatures(features, observed!.refusal.code);
+    expect(features).toEqual({
+      "queue-list": { available: false, reason: "fixture-new-capability-refusal" },
+      "queue-delete": { available: false, reason: "fixture-new-capability-refusal" },
+    });
   });
+
+  it("binds execution-directory safety to every runtime user-home input", async () => {
+    const f = fixture(true);
+    const record = {
+      id: f.summary.id,
+      workspace_id: f.summary.workspace_id,
+      workspace: f.workspace,
+      home: f.home,
+      native_id: nativeId,
+      title: f.summary.title,
+      created_at: new Date().toISOString(),
+      adopted: true,
+      released: false,
+      archived: false,
+    } as const;
+    saveManagedRecord(f.root, record);
+    const checks = {
+      assertHome: () => f.home,
+      homeEntry: () => f.home,
+      userHomeEntries: () => [f.home, f.root],
+      cwd: (_record, _observeEntry, observeSafety) =>
+        checkedCodexExecutionDirectory(f.workspace, { HOME: f.root }, observeSafety),
+    };
+    expect(() => codexQueueLocation({ store: f.store }, record, checks)).not.toThrow();
+    const unsafe = {
+      ...checks,
+      cwd: (_record, _observeEntry, observeSafety) =>
+        checkedCodexExecutionDirectory(f.root, { HOME: f.root }, observeSafety),
+    };
+    expect(() => codexQueueLocation({ store: f.store }, record, unsafe)).toThrow(
+      expect.objectContaining({
+        refusal: expect.objectContaining({ code: REMOTE_ERROR_CODES.codexSessionDirectoryUnsafe }),
+      }),
+    );
+  });
+
+  const coldQueueRead = ["thread/read", "thread/queue/list"];
+  const recheckedColdQueueRead = [...coldQueueRead, "thread/read"];
+  it.each([
+    ["normal page", "complete", coldQueueRead],
+    ["stable source", "partial", recheckedColdQueueRead],
+    ["physical directory alias", "partial", recheckedColdQueueRead],
+    ["changed thread", "thread-identity-mismatch", recheckedColdQueueRead],
+    [
+      "changed to sibling",
+      REMOTE_ERROR_CODES.codexSessionDirectoryUnverified,
+      recheckedColdQueueRead,
+    ],
+    [
+      "changed to subdirectory",
+      REMOTE_ERROR_CODES.codexSessionDirectoryUnverified,
+      recheckedColdQueueRead,
+    ],
+    ["missing directory", REMOTE_ERROR_CODES.codexSessionDirectoryMissing, ["thread/read"]],
+    ["refusal on page read", "original refusal", coldQueueRead],
+    ["failed directory recheck", "original I/O failure", recheckedColdQueueRead],
+  ] as const)(
+    "observes the original native source when reading a hosted queue: %s",
+    async (scenario, expected, calls) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      const firstDirectory =
+        scenario === "changed to sibling" ? path.join(f.workspace, "original") : f.workspace;
+      const otherDirectory = path.join(f.workspace, "alternate");
+      mkdirSync(firstDirectory, { recursive: true });
+      mkdirSync(otherDirectory);
+      const alias = path.join(f.root, "native-directory-alias");
+      if (scenario === "physical directory alias") symlinkSync(firstDirectory, alias, "junction");
+      f.setCwd(firstDirectory);
+      f.setServerUserAgent("agentkib/0.167.0");
+      await f.send();
+      await f.send({ operation: "queue-add", text: "Hosted input" });
+      await f.send({ operation: "queue-pause" });
+      const runner = f.servers.at(-1)!;
+      runner.complete();
+      await runner.close();
+      saveManagedRecord(f.root, { ...readManagedRecord(f.root, sessionId)!, released: false });
+      const alternate = path.join(f.root, "another-home");
+      mkdirSync(alternate);
+      const home = vi.spyOn(f.readers, "codexHome");
+      const refusal = new HostReadRefusal("fixture-new-read-refusal", "ineligible");
+      const verificationFailure = new Error("Fixture directory recheck failed");
+      let identityReads = 0;
+      f.intercept((method) => {
+        if (method === "thread/read") {
+          identityReads++;
+          if (scenario === "missing directory")
+            return { thread: { id: nativeId, cwd: path.join(f.workspace, "missing") } };
+          if (identityReads !== 2) return;
+          if (scenario === "changed thread")
+            return { thread: { id: "a-different-thread", cwd: firstDirectory } };
+          if (scenario === "failed directory recheck") return verificationFailure;
+          if (scenario === "changed to sibling" || scenario === "changed to subdirectory")
+            return { thread: { id: nativeId, cwd: otherDirectory } };
+          if (scenario === "physical directory alias")
+            return { thread: { id: nativeId, cwd: alias } };
+        }
+        if (method !== "thread/queue/list") return;
+        if (scenario === "normal page") return { data: [{ id: "native-entry" }], nextCursor: null };
+        if (scenario === "refusal on page read") {
+          home.mockReturnValue(alternate);
+          return refusal;
+        }
+        return new Error("Fixture native queue page unavailable");
+      });
+      const request = { operation: "queue-list", sessionId };
+      const beforeRead = f.methods.length;
+      try {
+        const reading = f.web.managedQueueList(request);
+        if (expected === "complete")
+          await expect(reading).resolves.toMatchObject({
+            complete: true,
+            data: [{ id: "native-entry" }, { text: "Hosted input" }],
+          });
+        else if (expected === "partial")
+          await expect(reading).resolves.toMatchObject({
+            complete: false,
+            data: [{ text: "Hosted input" }],
+          });
+        else if (expected === "original refusal") await expect(reading).rejects.toBe(refusal);
+        else if (expected === "original I/O failure")
+          await expect(reading).rejects.toBe(verificationFailure);
+        else
+          await expect(reading).rejects.toMatchObject({
+            refusal: { category: "ineligible", code: expected },
+          });
+        expect(f.methods.slice(beforeRead)).toEqual(calls);
+      } finally {
+        home.mockRestore();
+      }
+      f.intercept((method) =>
+        method === "thread/queue/list" ? { data: [{ id: "fresh" }], nextCursor: null } : undefined,
+      );
+      const beforeRecovery = f.methods.length;
+      await expect(f.web.managedQueueList(request)).resolves.toMatchObject({
+        complete: true,
+        data: [{ id: "fresh" }, { text: "Hosted input" }],
+      });
+      expect(f.methods.slice(beforeRecovery)).toEqual(coldQueueRead);
+    },
+  );
+
+  it.each(["transport closed", "witnessed refusal"] as const)(
+    "can open a writer while a cold reader gets a %s during identity verification",
+    async (scenario) => {
+      const f = fixture();
+      await f.send();
+      const managed = f.servers.at(-1)!;
+      managed.complete();
+      await managed.close();
+      saveManagedRecord(f.root, { ...readManagedRecord(f.root, f.summary.id)!, released: false });
+      const verifying = Promise.withResolvers<void>();
+      const thread = Promise.withResolvers<unknown>();
+      const refusal = new HostReadRefusal("fixture-preflight-refusal", "ineligible");
+      let reader: (typeof f.servers)[number] | undefined;
+      f.intercept((method, _params, server) => {
+        if (method !== "thread/read" || reader) return;
+        reader = server;
+        const close = server.close.bind(server);
+        server.close = async () => {
+          await close();
+          thread.reject(
+            scenario === "witnessed refusal"
+              ? refusal
+              : new Error("Codex app-server session closed"),
+          );
+        };
+        verifying.resolve();
+        return thread.promise;
+      });
+      const read = f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id });
+      const settled = Promise.allSettled([read]);
+      await verifying.promise;
+      try {
+        await expect(f.send()).resolves.toMatchObject({ accepted: true });
+        if (scenario === "witnessed refusal") await expect(read).rejects.toBe(refusal);
+        else await expect(read).resolves.toMatchObject({ complete: true, data: [] });
+        expect(reader?.closed).toBe(true);
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+        expect(f.servers).toHaveLength(3);
+      } finally {
+        thread.resolve({ thread: { id: nativeId, cwd: f.workspace } });
+        await settled;
+      }
+    },
+  );
 
   it.each([false, true])(
     "does not open a writer if the cold reader lease cannot be acquired (%s)",
@@ -9908,9 +10107,12 @@ describe("Codex automatic CLI continuation", () => {
           resumeCheck.resolve(false);
         }
       }
-      expect(await response).toMatchObject({
-        features: { "queue-list": { available: false, reason: "codex-home-changed" } },
-      });
+      if (timing === "in-flight probe")
+        await expect(response).rejects.toMatchObject({ refusal: { code: "codex-home-changed" } });
+      else
+        await expect(response).resolves.toMatchObject({
+          features: { "queue-list": { available: false, reason: "codex-home-changed" } },
+        });
       await expect(web.managedQueueList({ operation: "queue-list", sessionId })).rejects.toThrow(
         /^codex-home-changed$/,
       );
@@ -10016,12 +10218,7 @@ describe("Codex automatic CLI continuation", () => {
           transition === "idle" || transition === "explicit",
         );
         preflight.resolve({ executable: "fixture", reason: null });
-        expect(await delayed).toMatchObject({
-          features: {
-            "queue-list": { available: false, reason },
-            "queue-delete": { available: false, reason },
-          },
-        });
+        await expect(delayed).rejects.toMatchObject({ refusal: { code: reason } });
         expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
       } finally {
         preflight.resolve({ executable: "fixture", reason: null });
@@ -10055,11 +10252,8 @@ describe("Codex automatic CLI continuation", () => {
     mkdirSync(f.home);
     try {
       preflight.resolve({ executable: "fixture", reason: null });
-      expect(await pending).toMatchObject({
-        features: {
-          "queue-list": { available: false, reason: "codex-home-changed" },
-          "queue-delete": { available: false, reason: "codex-home-changed" },
-        },
+      await expect(pending).rejects.toMatchObject({
+        refusal: { code: "codex-home-changed" },
       });
     } finally {
       rmSync(f.home, { recursive: true });
@@ -10099,8 +10293,8 @@ describe("Codex automatic CLI continuation", () => {
     } finally {
       finish.resolve(false);
     }
-    expect(await reply).not.toMatchObject({
-      features: { "queue-list": { reason: REMOTE_ERROR_CODES.sessionReleased } },
+    await expect(reply).rejects.toMatchObject({
+      refusal: { code: REMOTE_ERROR_CODES.sessionUnavailable },
     });
   });
 
@@ -10385,14 +10579,7 @@ describe("Codex automatic CLI continuation", () => {
       } finally {
         reply.resolve();
       }
-      if (operation === "queue") await expect(pending).rejects.toThrow("codex-home-changed");
-      else {
-        const capabilities = await pending;
-        expect(capabilities).not.toHaveProperty("ownerWaitQueue");
-        expect(capabilities).toMatchObject({
-          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
-        });
-      }
+      await expect(pending).rejects.toMatchObject({ refusal: { code: "codex-home-changed" } });
       rmSync(f.home, { recursive: true });
       renameSync(displacedHome, f.home);
       holdWriterLock(f);
@@ -10460,12 +10647,6 @@ describe("Codex automatic CLI continuation", () => {
         expect(await pending).toMatchObject(
           operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
         );
-      } else if (operation === "capabilities") {
-        const result = await pending;
-        expect(result).not.toHaveProperty("ownerWaitQueue");
-        expect(result).toMatchObject({
-          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
-        });
       } else await expect(pending).rejects.toThrow(/session-(unavailable|archived)/);
       expect(f.methods).toEqual(methods);
       expect(hasOwnerWait(f.root, sessionId)).toBe(true);
@@ -10505,21 +10686,39 @@ describe("Codex automatic CLI continuation", () => {
         const reply = await service.request(
           client,
           READ_DELIVERY_READ,
-          { host: { request: input } },
+          { deliveryRequestId: randomUUID(), host: { request: input } },
           () => true,
           async () => ({ result: await f.web.managedQueueList(input) }),
         );
         const { candidate } = reply.result as ReadDeliveryReply<unknown>;
         expect(reply.result).toMatchObject({
           result: { data: [{ id: requestId, ownerWait: true }] },
-          candidate: { source: { homeEntry: f.home } },
+          candidate: {
+            target: { sessionId, operation: "queue-list", role: "owner-wait" },
+            source: {
+              kind: "registered",
+              sessionId,
+              workspaceId: indexed.workspace_id,
+              directories: expect.arrayContaining([
+                expect.objectContaining({ role: "home", entry: f.home, state: "directory" }),
+                expect.objectContaining({
+                  role: "registered-home",
+                  entry: f.home,
+                  state: "directory",
+                }),
+                ...["workspace", "registered-workspace", "execution-directory"].map((role) =>
+                  expect.objectContaining({ role, entry: f.workspace, state: "directory" }),
+                ),
+              ]),
+            },
+          },
         });
-        expect(candidate).toBeDefined();
+        expect(candidate?.source?.directories).toHaveLength(5);
         const prepare = () =>
           service.request(
             client,
             READ_DELIVERY_PREPARE,
-            { candidate: candidate!.id, binding },
+            { candidate: candidate!.id, binding, target: candidate!.target },
             () => true,
             async () => ({}),
           );

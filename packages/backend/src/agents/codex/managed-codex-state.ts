@@ -220,6 +220,26 @@ export class ManagedCodexState {
     };
   }
 
+  #canStop(): boolean {
+    return (
+      this.#reason === null &&
+      this.#turn !== null &&
+      ["running", "awaiting-approval", "waiting-input"].includes(this.#status)
+    );
+  }
+
+  /** Only live facts that enter the capability projection, plus its owning turn. */
+  capabilityObservation() {
+    return {
+      status: this.#status,
+      reason: this.#reason,
+      activity: this.activity,
+      turnId: this.#turn,
+      stopEnabled: this.#canStop(),
+      settingsConfirmed: managedSettingsProjection(this.#record).applicationStatus === "confirmed",
+    };
+  }
+
   snapshot(runtimeBootId: string, controls: boolean): JsonObject {
     const healthy = this.#reason === null;
     return {
@@ -238,11 +258,7 @@ export class ManagedCodexState {
       turnId: this.#turn,
       planProgress: this.#planProgress,
       sendEnabled: controls && healthy && this.#status === "idle" && this.activity === null,
-      stopEnabled:
-        controls &&
-        healthy &&
-        this.#turn !== null &&
-        ["running", "awaiting-approval", "waiting-input"].includes(this.#status),
+      stopEnabled: controls && this.#canStop(),
       approvals: [...this.#approvals.values()].map((approval) =>
         controls ? structuredClone(approval) : { ...approval, supported: false },
       ),

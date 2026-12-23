@@ -16,13 +16,23 @@ import {
 } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import {
+  request as httpRequest,
+  type IncomingMessage,
+  type Server as ControlServer,
+} from "node:http";
 import { createServer, request as httpsRequest, type Server } from "node:https";
-import { Transform, type Duplex } from "node:stream";
+import type { Duplex } from "node:stream";
 import { join, resolve } from "node:path";
 import { rootCertificates, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
-import { forwardedHeaders, trackPairedControlTransport } from "./forwarding";
+import {
+  forwardPairedIngress,
+  forwardedHeaders,
+  forwardUpgradeRejectionBody,
+  trackPairedControlTransport,
+  upgradeResponseHead,
+} from "./forwarding";
 
 export const DEFAULT_RELAY_BROKER = "https://api.agentkib.com";
 type Channel = "control" | "preview";
@@ -163,6 +173,7 @@ export type RelayOptions = {
     signal: AbortSignal,
   ) => Promise<{ csrPem: string }>;
   target: Target;
+  controlServer?: ControlServer;
   preview: Target;
   /** Bind only currently assigned private IPv4 interfaces, never a wildcard address. */
   directAddresses?: () => string[];
@@ -195,15 +206,6 @@ const RENEW_BEFORE = 21 * 86_400_000;
 const CSR_TIMEOUT_MS = 30_000;
 const CHANNELS: Channel[] = ["control", "preview"];
 const SOCKET_HANDSHAKE_TIMEOUT_MS = 10_000;
-
-function upgradeResponseHead(response: IncomingMessage, close = false): string {
-  let result = `HTTP/${response.httpVersion} ${response.statusCode} ${response.statusMessage}\r\n`;
-  for (let index = 0; index < response.rawHeaders.length; index += 2) {
-    if (close && response.rawHeaders[index].toLowerCase() === "connection") continue;
-    result += `${response.rawHeaders[index]}: ${response.rawHeaders[index + 1]}\r\n`;
-  }
-  return result + (close ? "Connection: close\r\n\r\n" : "\r\n");
-}
 
 class RelayHttpError extends Error {}
 class RelayIdentityError extends Error {}
@@ -1172,12 +1174,7 @@ export class RelayManager {
   ) {
     socket.on("error", () => socket.destroy());
     const allowed = () =>
-      generation === this.generation &&
-      !!this.abort &&
-      !this.abort.signal.aborted &&
-      this.liveLease() &&
-      (!!direct || this.publicAllowed()) &&
-      (!direct || this.directActive(direct)) &&
+      this.liveIngress(generation, direct) &&
       request.headers.host === expectedHost &&
       (request.socket as TLSSocket).servername === expectedHost;
     if (
@@ -1189,6 +1186,17 @@ export class RelayManager {
       socket.destroy();
       return;
     }
+
+    if (
+      forwardPairedIngress(
+        this.options.controlServer,
+        request,
+        [socket, head],
+        direct ? "direct" : "relay",
+        allowed,
+      )
+    )
+      return;
 
     // Preserve bytes received during the local handshake without allowing an
     // unbounded flowing stream while WebAccessService checks the paired device.
@@ -1239,32 +1247,7 @@ export class RelayManager {
         request.socket.destroySoon();
       });
       incoming.on("error", close);
-      // Discard rejected input so unread TLS records cannot stall a large reply.
-      socket.resume();
-      // IncomingMessage has removed chunk framing. Re-encode it (including
-      // trailers) while letting pipe enforce backpressure on the raw TLS socket.
-      if (/\bchunked\s*$/i.test(incoming.headers["transfer-encoding"] ?? "")) {
-        const framed = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            callback(
-              null,
-              Buffer.concat([
-                Buffer.from(`${chunk.length.toString(16)}\r\n`),
-                chunk,
-                Buffer.from("\r\n"),
-              ]),
-            );
-          },
-          flush(callback) {
-            let ending = "0\r\n";
-            for (let index = 0; index < incoming.rawTrailers.length; index += 2)
-              ending += `${incoming.rawTrailers[index]}: ${incoming.rawTrailers[index + 1]}\r\n`;
-            callback(null, ending + "\r\n");
-          },
-        });
-        framed.on("error", close);
-        incoming.pipe(framed).pipe(socket);
-      } else incoming.pipe(socket);
+      forwardUpgradeRejectionBody(incoming, socket, close);
     });
     upstream.once("upgrade", (incoming, outgoing, upstreamHead) => {
       upgradedSocket = outgoing;
@@ -1293,15 +1276,8 @@ export class RelayManager {
     const server = createServer(
       { key: this.key, cert: this.certificate, minVersion: "TLSv1.2" },
       (request, response) => {
-        if (
-          generation !== this.generation ||
-          !this.liveLease() ||
-          (!direct && !this.publicAllowed()) ||
-          (direct && !this.directActive(direct))
-        ) {
-          request.socket.destroy();
-          return;
-        }
+        const current = () => this.liveIngress(generation, direct);
+        if (!current()) return request.socket.destroy();
         if (
           request.headers.host !== expectedHost ||
           (request.socket as TLSSocket).servername !== expectedHost
@@ -1315,6 +1291,17 @@ export class RelayManager {
           response.end(this.probeToken);
           return;
         }
+        if (
+          channel === "control" &&
+          forwardPairedIngress(
+            this.options.controlServer,
+            request,
+            [response],
+            direct ? "direct" : "relay",
+            current,
+          )
+        )
+          return;
         const upstream = httpRequest(
           {
             hostname: target.host,
@@ -1351,6 +1338,15 @@ export class RelayManager {
     );
     server.on("tlsClientError", () => {});
     return server;
+  }
+  private liveIngress(generation: number, direct?: DirectListener) {
+    return (
+      generation === this.generation &&
+      !!this.abort &&
+      !this.abort.signal.aborted &&
+      this.liveLease() &&
+      (direct ? this.directActive(direct) : this.publicAllowed())
+    );
   }
   private directActive(listener: DirectListener) {
     return (

@@ -1,5 +1,11 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
-import { REMOTE_ERROR_CONTRACT, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CONTRACT,
+  type ReadRefusal,
+  type ReadRefusalCategory,
+  type ReadRefusalCode,
+  type RemoteErrorCode,
+} from "@agentkib/runtime-protocol";
 import { RuntimeUnavailableError } from "../runtime-host";
 
 export class HttpError extends Error {
@@ -17,6 +23,45 @@ export class HttpError extends Error {
     readonly reason?: RemoteErrorCode,
   ) {
     super(code);
+  }
+
+  responseBody(): {
+    error: RemoteErrorCode | ReadRefusalCode;
+    reason?: RemoteErrorCode | ReadRefusalCode;
+  } {
+    return { error: this.code, ...(this.reason && { reason: this.reason }) };
+  }
+}
+
+type RefusalResponse =
+  | { error: ReadRefusalCode; reason?: never }
+  | { error: RemoteErrorCode; reason: ReadRefusalCode };
+
+const readRefusalResponse = {
+  revoked: REMOTE_ERROR_CONTRACT.accessEnded,
+  denied: REMOTE_ERROR_CONTRACT.permissionDenied,
+  "workspace-mismatch": REMOTE_ERROR_CONTRACT.sessionWorkspaceMismatch,
+  ineligible: REMOTE_ERROR_CONTRACT.sessionUnavailable,
+  conflict: REMOTE_ERROR_CONTRACT.staleState,
+  released: REMOTE_ERROR_CONTRACT.sessionReleased,
+  temporary: {
+    code: REMOTE_ERROR_CONTRACT.runtimeUnavailable.code,
+    http: { status: REMOTE_ERROR_CONTRACT.runtimeUnavailable.http.overrides.accessRuntimeStarting },
+  },
+} satisfies Record<
+  ReadRefusalCategory,
+  { code: RemoteErrorCode; http: { status: 401 | 403 | 409 | 503 } }
+>;
+
+export class HttpReadRefusal extends HttpError {
+  constructor(readonly refusal: ReadRefusal) {
+    const { code, http } = readRefusalResponse[refusal.category];
+    super(http.status, code);
+  }
+
+  override responseBody(): RefusalResponse {
+    const original = this.refusal.code;
+    return original === this.code ? { error: original } : { error: this.code, reason: original };
   }
 }
 

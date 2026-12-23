@@ -20,6 +20,19 @@ export function preservesCapabilityResponse(
   );
 }
 
+/** Check the original grant before relying on any result or failure of a scope read. */
+export async function withCurrentReadGrant<T>(
+  authorize: () => void,
+  read: () => T | Promise<T>,
+): Promise<T> {
+  authorize();
+  try {
+    return await read();
+  } finally {
+    authorize();
+  }
+}
+
 interface SessionReadAccess<Device extends { id: string }> {
   grant(): Device;
   boot(): string;

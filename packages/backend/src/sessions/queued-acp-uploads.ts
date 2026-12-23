@@ -14,6 +14,7 @@ import {
 } from "../acp-prompt-attachments";
 import { readBytes } from "../files";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
+import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 
 import { serialQueueMode } from "./validate/serial-queue";
 import { dispatchLineageVerified, personalQueueClaim } from "./queue-dispatch-lineage";
@@ -180,6 +181,12 @@ export function withdrawQueuedUploads(
     !dispatchLineageVerified(database, b.itemId, [initial], b.attempt, scope, b.deviceId)
   )
     return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  authorizeQueueEvidenceWrite(
+    "attachment",
+    b.requestId,
+    current.originRequestId === b.requestId ? b.requestId : "",
+    [b, withdrawal.requestId, initial, "cancelled"],
+  );
   const changed = database
     .prepare(`UPDATE managed_commands
     SET evidence=json_set(evidence,'$.queuedSubmission',json_object(
@@ -220,6 +227,11 @@ export function queuedUploadDispatch(
       const db = openManagedLedger(dataDir);
       if (!db) throw new Error("receipt-unavailable");
       try {
+        authorizeQueueEvidenceWrite("attachment", b.requestId, b.requestId, [
+          b,
+          turnId,
+          "dispatched",
+        ]);
         const changed = db
           .prepare(`UPDATE managed_commands
           SET evidence=json_set(evidence,'$.queuedSubmission',
@@ -246,6 +258,11 @@ export function queuedUploadDispatch(
         const db = openManagedLedger(dataDir, false, 100);
         if (!db) return;
         try {
+          authorizeQueueEvidenceWrite("attachment", b.requestId, b.requestId, [
+            b,
+            turnId,
+            "completed",
+          ]);
           db.prepare(`UPDATE managed_commands
             SET evidence=json_set(evidence,'$.queuedSubmission.status','completed')
             WHERE ${boundReceipt}

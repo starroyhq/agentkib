@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "./sessions/queue-evidence-commit";
 import { REMOTE_ERROR_CODES, sessionTurnInProgress } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "./control-delivery-trace";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
@@ -379,6 +380,11 @@ function retainUnconfirmedReportAttempt(
     // Keep the raw receipt. The private outcome records that it cannot
     // establish either a delivered or an unwritten result on its own.
     beginManagedLedgerWrite(database);
+    authorizeQueueEvidenceWrite("retain", target.requestId, row.request_id, [
+      target,
+      row,
+      "unknown",
+    ]);
     const changed =
       database
         .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.outcome','unknown')

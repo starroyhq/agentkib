@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveConsumerLocations } from "../test/fixtures/evidence-consumer-locations.mjs";
 import { addConsumerMutationRecords } from "../test/fixtures/evidence-consumer-mutations.mjs";
+import { auditTransitionWritePorts } from "../test/fixtures/transition-write-port-inventory.mjs";
 import {
   auditFiles,
   auditTitlePattern,
@@ -34,6 +35,7 @@ function sourceIdentity() {
 try {
   const identity = sourceIdentity();
   if (output && identity.status) throw new Error("A saved audit record requires a clean checkout");
+  const writePortAudit = auditTransitionWritePorts();
   const runner = spawnSync(
     process.execPath,
     [
@@ -88,7 +90,10 @@ try {
       // Changes to metadata or to another test file do not change this measured witness.
       return file === mutation.source || file === `apps/desktop/test/${mutation.file}`;
     });
-    if (mutation.status === "remeasured" || mutation.status === "inapplicable-after-structure-change")
+    if (
+      mutation.status === "remeasured" ||
+      mutation.status === "inapplicable-after-structure-change"
+    )
       continue;
     if (invalidatingFiles.length)
       throw new Error(
@@ -142,11 +147,12 @@ try {
     traversal,
     frozenReportEdges,
     privateEvidence,
+    writePortAudit,
   };
   if (output)
     writeFileSync(resolve(output), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
   console.log(
-    `${record.actionCount} consumer boundaries, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions and ${frozenReportEdges.length} frozen report transitions and ${privateEvidence.reduce((total, { outcomes }) => total + outcomes.length, 0)} private transition cases passed`,
+    `${record.actionCount} consumer boundaries, ${writePortAudit.total} registered mutation write sites, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions and ${frozenReportEdges.length} frozen report transitions and ${privateEvidence.reduce((total, { outcomes }) => total + outcomes.length, 0)} private transition cases passed`,
   );
 } finally {
   rmSync(temporary, { recursive: true, force: true });

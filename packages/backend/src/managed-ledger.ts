@@ -1,3 +1,10 @@
+import {
+  authorizeQueueEvidenceWrite,
+  dispatchManagedCommandInTransaction,
+  resolvePreparedManagedCommand,
+  type PreparedSettingsReceipt,
+} from "./sessions/queue-evidence-commit";
+export { dispatchManagedCommandInTransaction, resolvePreparedManagedCommand };
 import { updateCommandEvidencePreservingQueue } from "./sessions/queue-private-evidence";
 import {
   observeControlClaimPreparation,
@@ -664,6 +671,12 @@ export function prepareManagedCommandInTransaction(
 ): void {
   assertScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence);
   observeControlClaimPreparation(requestId);
+  authorizeQueueEvidenceWrite("prepare", requestId, requestId, [
+    sessionId,
+    deviceId,
+    fingerprint,
+    evidence,
+  ]);
   const leadCreatedAt =
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
   database
@@ -789,18 +802,6 @@ function nativeIdFromStoredRecord(value: unknown): string | undefined {
   }
 }
 
-export function dispatchManagedCommandInTransaction(
-  database: DatabaseSync,
-  requestId: string,
-): void {
-  const changed = database
-    .prepare(
-      "UPDATE managed_commands SET phase='dispatched' WHERE request_id=? AND phase='prepared'",
-    )
-    .run(requestId).changes;
-  if (changed !== 1) throw new Error("control-ledger-not-prepared");
-}
-
 export function dispatchManagedCommand(dataDir: string, requestId: string): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
@@ -896,6 +897,7 @@ export function annotateManagedInputMessage(
       )
     )
       return;
+    authorizeQueueEvidenceWrite("retain", input.sessionId, row.session_id, [row, input]);
     database
       .prepare(
         "UPDATE managed_commands SET evidence=? WHERE request_id=? AND session_id=? AND phase=? AND evidence=?",
@@ -921,6 +923,9 @@ export function finishManagedCommand(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
+    const current = database.prepare(managedCommandReplaySql).get(requestId);
+    if (!current) return;
+    authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
       .run(JSON.stringify(result), requestId);
@@ -932,25 +937,6 @@ export function finishManagedCommand(
   } finally {
     database.close();
   }
-}
-
-/** Store a local settings change and its receipt together. Neither can survive alone. */
-type PreparedSettingsReceipt = {
-  requestId: string;
-  result: Record<string, unknown>;
-};
-
-export function resolvePreparedManagedCommand(
-  database: DatabaseSync,
-  sessionId: string,
-  { requestId, result }: PreparedSettingsReceipt,
-): void {
-  const changed = database
-    .prepare(
-      "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared'",
-    )
-    .run(JSON.stringify(result), requestId, sessionId).changes;
-  if (changed !== 1) throw new Error("control-ledger-not-prepared");
 }
 
 export function saveManagedSettingsReceipt(
@@ -1016,6 +1002,12 @@ export function observeManagedCommandCompletion(
         completed: true,
         completionObserved: true,
       };
+      authorizeQueueEvidenceWrite("settle", row.request_id, row.request_id, [
+        sessionId,
+        row,
+        expectedEvidence,
+        completed,
+      ]);
       database
         .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
         .run(JSON.stringify(completed), row.request_id);

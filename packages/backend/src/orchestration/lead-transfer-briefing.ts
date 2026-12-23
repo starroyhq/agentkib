@@ -4,6 +4,8 @@ import type { Lead } from "../orchestration-registry";
 import { truncateUtf8 } from "../session-event-values";
 import { userTodoChoiceLabel } from "./user-todo-actions";
 import { recentUserTodoDecisions, type StoredUserTodo } from "./user-todo-store";
+import { reportTransitionFacts } from "./report-transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
 
 type BriefingRecord = { text: string; at?: number };
 export type BriefingEvidence = {
@@ -85,8 +87,7 @@ export function prependLeadTransferBriefing(
   authorizedWorkspaceIds?: readonly string[],
 ): void {
   const reportId = briefingId(requestId);
-  const deliveries = (lead.reportDeliveries ??= []);
-  if (deliveries.some((report) => report.reportId === reportId)) return;
+  if (lead.reportDeliveries?.some((report) => report.reportId === reportId)) return;
   const later = ({ at }: Pick<BriefingRecord, "at">) =>
     evidence.cutoffAt === undefined || (at !== undefined && at > evidence.cutoffAt);
   const lanesById = new Map(source.lanes.map((lane) => [lane.id, lane.name]));
@@ -135,9 +136,35 @@ export function prependLeadTransferBriefing(
     ...(evidence.historyReference ? [list("旧会话历史", [evidence.historyReference])] : []),
   ];
   const { content, truncated } = truncateUtf8(sections.join("\n\n"), 12_000);
-  deliveries.unshift({
+  const briefing = {
     reportId,
-    kind: "lead-briefing",
+    kind: "lead-briefing" as const,
     text: content + (truncated ? "\n\n部分详情已省略。" : ""),
+  };
+  const writes = ["report:briefing:insert"];
+  const facts = reportTransitionFacts({
+    action: "briefing",
+    currentGeneration: lead.createdAt,
+    report: briefing,
+    expectedReportId: briefingId(requestId),
+    expectedReportIds: [reportId],
+    hasIndependentSource:
+      database.isTransaction &&
+      lead.previousLeadSessionId === source.sessionId &&
+      lead.revision === source.revision + 1,
+    scope: [
+      source.sessionId,
+      source.createdAt,
+      source.revision,
+      lead.sessionId,
+      lead.createdAt,
+      lead.deviceId,
+      requestId,
+    ],
+    writes,
   });
+  const decision = transitionAuthority({ kind: "report", ...facts });
+  if (decision.effect !== "allow-briefing") throw new Error("control-outcome-unconfirmed");
+  consumeTransitionPermit(decision.permit, "briefing", facts.objectId, writes);
+  (lead.reportDeliveries ??= []).unshift(briefing);
 }

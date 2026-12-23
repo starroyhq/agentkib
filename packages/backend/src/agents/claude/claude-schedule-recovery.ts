@@ -18,6 +18,7 @@ import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 import { claudeAuthPause } from "./claude-dispatch-auth";
 import { transitionAuthority } from "../../sessions/transition-authority";
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 
 export type TaskStartObserver = (
   sessionId: string,
@@ -832,26 +833,32 @@ function isSchedulePaused(state: ClaudeHostState): boolean {
 export function settlePreparedScheduleReceipt(
   database: DatabaseSync,
   sessionId: string,
-  requestId: string,
+  { requestId, deviceId }: { requestId: string; deviceId: string },
   bootId: string,
 ): void {
+  const row = scheduleReceipt(database, requestId);
+  if (
+    !row ||
+    !matchesScheduleReceipt(row, sessionId, deviceId) ||
+    row.phase !== "prepared" ||
+    row.result !== null
+  )
+    return;
+  const outcome = JSON.stringify({
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+    reason: "request-interrupted",
+    requestId,
+    sessionId,
+    runtimeBootId: bootId,
+  });
+  authorizeQueueEvidenceWrite("settle", sessionId, row.session_id, [requestId, row, outcome]);
   database
     .prepare(
       "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared' AND result IS NULL",
     )
-    .run(
-      JSON.stringify({
-        accepted: false,
-        completed: false,
-        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-        reason: "request-interrupted",
-        requestId,
-        sessionId,
-        runtimeBootId: bootId,
-      }),
-      requestId,
-      sessionId,
-    );
+    .run(outcome, requestId, sessionId);
 }
 
 export function retireScheduleWork(

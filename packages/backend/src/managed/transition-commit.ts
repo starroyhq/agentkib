@@ -7,5 +7,6 @@ export function finishManagedCommandWithAuthority(
   expectedRuntimeBootId?: string,
 ): void {
   assertManagedReceipt(result, expectedRuntimeBootId);
-  finishManagedCommand(dataDir, result.requestId as string, result);
+  const requestId = result.requestId as string;
+  finishManagedCommand(dataDir, requestId, result);
 }

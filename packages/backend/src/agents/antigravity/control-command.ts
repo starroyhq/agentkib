@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import { activityBlocks } from "../../session-activity";
 import { antigravityControlFailure } from "./dispatch-refusal";
 import {
@@ -164,14 +165,26 @@ export function settleAntigravityControlRefusal(
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
-    const { changes } = database
-      .prepare(`UPDATE managed_commands SET phase='resolved',result=?
+    const current = database
+      .prepare(
+        `SELECT request_id FROM managed_commands WHERE ${claimKey} AND phase=? AND result IS NULL`,
+      )
+      .get(...identity, phase);
+    if (typeof current?.request_id === "string") {
+      authorizeQueueEvidenceWrite("settle", claim.requestId, current.request_id, [
+        identity,
+        phase,
+        result,
+      ]);
+      const { changes } = database
+        .prepare(`UPDATE managed_commands SET phase='resolved',result=?
         WHERE ${claimKey} AND phase=? AND result IS NULL`)
-      .run(JSON.stringify(result), ...identity, phase);
-    if (changes === 1) {
-      if (result.controlOutcome !== "unknown")
-        notifyManagedCommandResolution(dataDir, claim.requestId);
-      return result;
+        .run(JSON.stringify(result), ...identity, phase);
+      if (changes === 1) {
+        if (result.controlOutcome !== "unknown")
+          notifyManagedCommandResolution(dataDir, claim.requestId);
+        return result;
+      }
     }
     const prior = database
       .prepare(`SELECT result FROM managed_commands WHERE ${claimKey} AND phase='resolved'`)

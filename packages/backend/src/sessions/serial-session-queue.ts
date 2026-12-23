@@ -63,13 +63,14 @@ import {
 import { serialQueueMode, serialQueueItemAccess } from "./validate/serial-queue";
 import {
   hasEligibleQueueWork,
+  authorizeQueueInsertion,
   PersonalQueueRetry,
   personalSendAdmission,
   type PersonalSendAdmission,
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
-import { queueEvidenceSnapshot, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import {
   beforeScheduledControlWrite,
   observeControlClaim,
@@ -85,6 +86,9 @@ import {
   assertQueuedDispatchAttempt,
   assertSerialQueueWrite,
   assertSerialPreflight,
+  authorizeSerialQueueChange,
+  authorizeSerialQueueEdit,
+  authorizeSerialQueuePreparation,
   unconfirmedScheduleDispatch,
   recordQueueDispatchPause,
   releaseSerialQueueItem,
@@ -708,12 +712,9 @@ export class SerialSessionQueue {
               : serialQueueInput(request.input, request.text, structured);
           this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
           const id = randomUUID();
-          const ids = [id, codex ? randomUUID() : privateQueueFirstAttempt(id, request.requestId)];
-          if (!codex && !queueIdsAvailable(database, [request.requestId, ...ids]))
-            return refusal(REMOTE_ERROR_CODES.invalidInput);
           const item: ClaudeHostWork = {
-            id: ids[0]!,
-            requestId: ids[1]!,
+            id,
+            requestId: codex ? randomUUID() : privateQueueFirstAttempt(id, request.requestId),
             originRequestId: request.requestId,
             deviceId: request.deviceId,
             originDeviceId: request.deviceId,
@@ -730,6 +731,8 @@ export class SerialSessionQueue {
             receipt.projectAgentLeadCreatedAt = leadGeneration;
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
+          if (!authorizeQueueInsertion(database, state, request, item))
+            return refusal(REMOTE_ERROR_CODES.invalidInput);
           state.work.push(item);
           addedItemId = item.id;
           if (delegated)
@@ -794,6 +797,7 @@ export class SerialSessionQueue {
             )
               return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           }
+          authorizeSerialQueueChange(database, scope.key, state, "edit", pending, orderedIds);
           let index = 0;
           state.work = state.work.map((work) =>
             work.status === "pending" ? pendingById.get(orderedIds[index++]!)! : work,
@@ -845,6 +849,7 @@ export class SerialSessionQueue {
               ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
               : origin.routing;
         }
+        authorizeSerialQueueEdit(database, scope.key, state, item, request);
         if (request.operation === "queue-delete" && access.protectedUpload) {
           const proof = withdrawQueuedUploads(
             database,
@@ -1131,11 +1136,8 @@ export class SerialSessionQueue {
         request.deviceId,
         this.codex ? undefined : serialQueueReceiptScope(scope),
         (proof) => (frozenProof = proof),
+        (item, state) => authorizeSerialQueuePreparation(request, scope, this.bootId, item, state),
       );
-      if (item.requestId !== request.requestId) {
-        this.#store.releaseClaim(scope.key, item.id);
-        throw new Error("stale-schedule-item");
-      }
       const permitId = randomUUID();
       const expiresAt = Date.now() + 15_000;
       this.#permits.set(permitId, {
@@ -1176,7 +1178,7 @@ export class SerialSessionQueue {
       }
     };
     const checkReport = (database: DatabaseSync, item: ClaudeHostWork) => {
-      if (structuredQueueOptions[scope.agent]) return;
+      if (structuredQueueOptions[scope.agent] || !item.originRequestId) return;
       const origin = queuedLeadReportOrigin(
         database,
         scope.sessionId,
@@ -1193,6 +1195,8 @@ export class SerialSessionQueue {
           sessionId: scope.sessionId,
           deviceId: item.deviceId,
           itemId: item.id,
+          attemptRequestId: item.requestId,
+          originRequestId: item.originRequestId,
           text: item.input,
           ...origin,
         };

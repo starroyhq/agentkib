@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
@@ -645,6 +646,11 @@ function advance(db: DatabaseSync, chain: Verified, requestId: string, nextDiges
   if (chain.unsealedPriorRoot) {
     // Install the first tail with the first event, without inventing an old proof.
     const row = chain.unsealedPriorRoot;
+    authorizeQueueEvidenceWrite("tail", chain.root.requestId, row.request_id, [
+      row,
+      requestId,
+      nextDigest,
+    ]);
     const changed = db
       .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1',json(?))
       WHERE request_id=? AND session_id=? AND device_id=?
@@ -661,6 +667,12 @@ function advance(db: DatabaseSync, chain: Verified, requestId: string, nextDiges
     if (changed !== 1) throw new Error("control-outcome-unconfirmed");
     return;
   }
+  authorizeQueueEvidenceWrite("tail", chain.root.requestId, chain.root.requestId, [
+    chain.root,
+    chain.tail,
+    requestId,
+    nextDigest,
+  ]);
   const changed = db
     .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1',json(?))
     WHERE request_id=? AND session_id=? AND device_id=? AND CASE WHEN json_valid(evidence) THEN
@@ -776,6 +788,11 @@ export function recordMigratedQueueRoot(
     signature,
     null,
   );
+  authorizeQueueEvidenceWrite("root", originRequestId, root.requestId, [
+    input,
+    row!.evidence,
+    seal,
+  ]);
   const changed = db
     .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,
     '$.queueProofV1',json(?),'$.queueTailV1',json(?)) WHERE request_id=? AND evidence=?`)
@@ -965,6 +982,13 @@ export function updateCommandEvidencePreservingQueue(
   evidence: Facts,
   phase: "prepared" | "dispatched",
 ) {
+  const current = db
+    .prepare(
+      "SELECT request_id,session_id,device_id,fingerprint FROM managed_commands WHERE request_id=? AND phase=?",
+    )
+    .get(requestId, phase);
+  if (typeof current?.request_id !== "string") return 0;
+  authorizeQueueEvidenceWrite("retain", requestId, current.request_id, [current, phase, evidence]);
   const value = JSON.stringify(evidence);
   return db
     .prepare(`UPDATE managed_commands SET evidence=

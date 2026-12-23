@@ -3,8 +3,13 @@ import { readLeadTransferReplay, type LeadTransferContext } from "./lead-transfe
 import { prepareLeadTransferHandoff, type LeadTransferHandoff } from "./lead-transfer-handoff";
 import type { LeadReportPumps } from "./lead-report-pumps";
 import { prependLeadTransferBriefing, type BriefingEvidence } from "./lead-transfer-briefing";
-import { awaitsProviderResume, queueHeldReports } from "../report-delivery";
-import { hasHeldReportAttempt } from "./report-sources";
+import {
+  awaitsProviderResume,
+  openReportBatch,
+  queueHeldReports,
+  sealReportBatch,
+} from "../report-delivery";
+import { hasHeldReportAttempt, sameReportVersion } from "./report-sources";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { ReportDelivery } from "../report-delivery";
@@ -18,10 +23,8 @@ import {
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
 import { reportTransitionFacts } from "./report-transition-authority";
-import {
-  consumeTransitionPermit,
-  reportTransitionDecision,
-} from "../sessions/transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
+import { stableJson } from "../sessions/control-fingerprint";
 
 function members(batch: LeadReportBatch): string[] {
   return [batch.id, ...(batch.mergedIds ?? [])];
@@ -197,18 +200,12 @@ export class LeadReportTransfers {
     const idsInBatch = new Set(plan.batches.flatMap(({ batch }) => members(batch)));
     if (original.some((report) => report.verifyTarget && idsInBatch.has(report.reportId)))
       throw new Error("control-outcome-unconfirmed");
+    const views: { report: ReportDelivery; ids: readonly string[] }[] = [];
     const preserve = (report: ReportDelivery, ids: readonly string[]) => {
-      transferWorkerReportViews(
-        database,
-        source.sessionId,
-        next.sessionId,
-        report,
-        ids,
-        leadReportRequestId(report.reportId, next),
-      );
+      views.push({ report, ids });
       return report;
     };
-    next.reportDeliveries = [
+    const deliveries = [
       ...original.flatMap((report) => {
         if (report.verifyTarget)
           return preserve(report, report.verifyTarget.reportIds ?? [report.reportId]);
@@ -225,8 +222,9 @@ export class LeadReportTransfers {
         const stillOwned = this.registry.ownsReportVersion(source, report, database, true);
         if (state === "delivered" && stillOwned) return [];
         if (state === "clear" && stillOwned) {
-          delete report.attempted;
-          return preserve(report, [report.reportId]);
+          const clear = { ...report };
+          delete clear.attempted;
+          return preserve(clear, [report.reportId]);
         }
         return preserve(
           {
@@ -272,6 +270,61 @@ export class LeadReportTransfers {
         return preserve(report, ids);
       }),
     ];
+    const previous = source.reportDeliveries ?? [];
+    const sourceBatch = openReportBatch(source);
+    const expected = previous.map((report) => {
+      if (report !== sourceBatch) return report;
+      const sealed = { ...report };
+      sealReportBatch(sealed);
+      return sealed;
+    });
+    const writes = [
+      "report:transfer:replace-deliveries",
+      ...(views.length ? ["report:transfer:copy-views"] : []),
+    ];
+    const objectId = stableJson([
+      source.sessionId,
+      source.createdAt,
+      source.revision,
+      source.deviceId,
+      next.sessionId,
+      next.createdAt,
+      next.revision,
+      next.deviceId,
+      original,
+      deliveries,
+      views,
+    ]);
+    const authority = transitionAuthority({
+      kind: "report",
+      action: "transfer",
+      identity:
+        expected.length === original.length &&
+        original.every((report, index) => sameReportVersion(report, expected[index]!))
+          ? "match"
+          : "identity-changed",
+      source:
+        database.isTransaction && next.previousLeadSessionId === source.sessionId
+          ? "independent"
+          : "missing",
+      attempted: false,
+      hasTarget: false,
+      objectId,
+      writeSet: writes,
+    });
+    if (authority.effect !== "allow-transfer") throw new Error("control-outcome-unconfirmed");
+    consumeTransitionPermit(authority.permit, "transfer", objectId, writes);
+    for (const { report, ids } of views) {
+      transferWorkerReportViews(
+        database,
+        source.sessionId,
+        next.sessionId,
+        report,
+        ids,
+        leadReportRequestId(report.reportId, next),
+      );
+    }
+    next.reportDeliveries = deliveries;
   }
 
   /** The bridge removes its old copy after this returns. Keep the new copy fenced until then. */
@@ -352,24 +405,26 @@ export class LeadReportTransfers {
               (!antigravity && this.adapter.isAntigravity?.(target.sessionId))
             )
               return;
-            const authority = reportTransitionDecision({
-              kind: "report",
-              ...reportTransitionFacts({
-                action: "settle",
-                currentGeneration: current.createdAt,
-                report: currentReport,
-                expectedReportId: reportId,
-                expectedText: expected.text,
-                expectedReportIds: members(expected),
-                expectedRequestId: target.requestId,
-                expectedSessionId: target.sessionId,
-                expectedGeneration: current.createdAt,
-                hasIndependentSource: true,
-                outcome: state === "delivered" ? "accepted" : "not-dispatched",
-              }),
+            const writes =
+              state === "delivered" ? ["report:delivery:remove"] : ["report:verification:clear"];
+            const facts = reportTransitionFacts({
+              action: "settle",
+              currentGeneration: current.createdAt,
+              report: currentReport,
+              expectedReportId: reportId,
+              expectedText: expected.text,
+              expectedReportIds: members(expected),
+              expectedRequestId: target.requestId,
+              expectedSessionId: target.sessionId,
+              expectedGeneration: current.createdAt,
+              hasIndependentSource: true,
+              outcome: state === "delivered" ? "accepted" : "not-dispatched",
+              scope: [current.sessionId, current.deviceId, current.createdAt, current.revision],
+              writes,
             });
+            const authority = transitionAuthority({ kind: "report", ...facts });
             if (authority.effect !== "allow-settle") return;
-            consumeTransitionPermit(authority.permit, "settle", reportId, ["report:settle"]);
+            consumeTransitionPermit(authority.permit, "settle", facts.objectId, writes);
             if (state === "delivered") reports.splice(index, 1);
             else {
               const report = reports[index]!;

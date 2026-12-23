@@ -20,6 +20,51 @@ import {
   consumerMutations,
 } from "./fixtures/evidence-consumer-mutations.mjs";
 
+import {
+  auditTransitionWritePorts,
+  findTransitionWritePorts,
+} from "./fixtures/transition-write-port-inventory.mjs";
+
+it("rejects an unregistered mutation through an aliased report collection in a new module", () => {
+  expect(
+    findTransitionWritePorts(
+      "new-module.ts",
+      `
+    export function remove(lead: { reportDeliveries: unknown[] }) {
+      const reports = lead["reportDeliveries"];
+      return reports.splice(0, 1);
+    }
+  `,
+    ),
+  ).toMatchObject([{ owner: "remove", expression: "reports.splice(0, 1)" }]);
+});
+
+it("rejects a duplicate write and a missing write permit in registered production paths", () => {
+  const backend = fileURLToPath(new URL("../../../packages/backend/src", import.meta.url));
+  const read = (file: string) => readFileSync(join(backend, file), "utf8");
+  const reportWait = "orchestration/lead-report-wait.ts";
+  expect(auditTransitionWritePorts(read).total).toBeGreaterThan(0);
+  expect(() =>
+    auditTransitionWritePorts((file: string) => {
+      const source = read(file);
+      return file === reportWait
+        ? source.replace("current.reportDeliveries!.splice(index, 1);", "$&\n$&")
+        : source;
+    }),
+  ).toThrow("Unregistered mutation write ports (1)");
+  expect(() =>
+    auditTransitionWritePorts((file: string) => {
+      const source = read(file);
+      return file === reportWait
+        ? source.replace(
+            'consumeTransitionPermit(decision.permit, "settle", facts.objectId, writes);',
+            "",
+          )
+        : source;
+    }),
+  ).toThrow(/Missing permit paths: .*lead-report-wait/u);
+});
+
 it("collects every named evidence anchor in the ordinary desktop project", async () => {
   const require = createRequire(import.meta.url);
   const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));

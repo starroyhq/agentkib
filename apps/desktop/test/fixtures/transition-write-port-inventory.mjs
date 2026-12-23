@@ -1,0 +1,292 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { transitionWritePorts } from "./transition-write-ports.mjs";
+
+const root = fileURLToPath(new URL("../../../..", import.meta.url));
+const requireWeb = createRequire(new URL("../../../web/package.json", import.meta.url));
+const { parseSync } = await import(pathToFileURL(requireWeb.resolve("vite")));
+const backend = "packages/backend/src";
+
+// Inventory protected product state, including writes introduced in new modules.
+const collections = new Set([
+  "reportDeliveries",
+  "pendingReports",
+  "pendingReportParts",
+  "providerParkedReports",
+  "pendingQuitReports",
+  "deliveringReports",
+  "legacyUnconfirmedReports",
+  "settledRequests",
+]);
+const counters = new Set(["autoTurns", "recentAutoTurns", "autoTurnWarning"]);
+const arrayWrites = new Set([
+  "copyWithin",
+  "fill",
+  "pop",
+  "push",
+  "reverse",
+  "shift",
+  "sort",
+  "splice",
+  "unshift",
+]);
+const mutationFiles =
+  /^(?:sessions\/(?:serial-(?:session-queue|queue-dispatch)|queue-(?:personal-send|private-evidence|dispatch-attempt|evidence-commit)|worker-queue-withdrawal|provider-policy-work|queued-acp-uploads|control-(?:claim-observation|receipts))|agents\/(?:dsh\/dsh-queue-migration|claude\/claude-(?:host-state|host-control-input|host-work-completion|serial-settlement|schedule-recovery))|orchestration\/(?:lead-report-transfer|lead-report-wait|lead-transfer-briefing|queued-lead-report)|managed\/transition-commit)\.ts$/u;
+const protectedFields = new Set([...collections, ...counters]);
+const queueCalls = new Set([
+  "assertActionEffect",
+  "finishManagedCommand",
+  "writeQueueStoreRecord",
+  "settleWorkerDispatchQueueItem",
+  "deleteQueueStoreRecord",
+  "appendSessionQueueInput",
+  "finishControlReceiptInTransaction",
+  "settlePreparedScheduleReceipt",
+  "dispatchManagedCommandInTransaction",
+  "resolvePreparedManagedCommand",
+  "finishManagedCommandWithAuthority",
+  "recordMigratedQueueRoot",
+  "updateCommandEvidencePreservingQueue",
+  "appendQueueProof",
+  "withdrawQueuedUploads",
+]);
+const queueScope = new Set(["state", "host", "queue"]);
+const reportCalls = new Set([
+  "saveLeadWithReportCommit",
+  "deleteLeadWithReportCommit",
+  "editReturnedReports",
+  "updateMatchingReport",
+  "countLeadAutoTurn",
+  "clearLeadAutoTurns",
+  "transferWorkerReportViews",
+  "bindWorkerReportMessageInTransaction",
+  "copyWorkerReportRequestProofInTransaction",
+  "retainReturnedLeadReport",
+  "prependLeadTransferBriefing",
+  "settleLeadReportDelivery",
+  "enqueueLeadReport",
+]);
+const wrappers = new Set([
+  "ParenthesizedExpression",
+  "TSAsExpression",
+  "TSNonNullExpression",
+  "TSSatisfiesExpression",
+  "ChainExpression",
+]);
+
+function unwrap(node) {
+  while (wrappers.has(node?.type)) node = node.expression;
+  return node;
+}
+
+function property(node) {
+  node = unwrap(node);
+  if (node?.type !== "MemberExpression") return;
+  return node.computed ? node.property.value : node.property.name;
+}
+
+function callName(node) {
+  const callee = unwrap(node.callee);
+  return callee.type === "Identifier" ? callee.name : property(callee);
+}
+
+function importedNames(program) {
+  return new Map(
+    program.body.flatMap((node) =>
+      node.type === "ImportDeclaration"
+        ? node.specifiers
+            .filter((specifier) => specifier.imported)
+            .map(({ imported, local }) => [local.name, imported.name ?? imported.value])
+        : [],
+    ),
+  );
+}
+
+function walk(node, visit, ancestors = []) {
+  if (typeof node?.type !== "string") return;
+  visit(node, ancestors);
+  const parents = [...ancestors, node];
+  for (const child of Object.values(node)) {
+    if (Array.isArray(child)) child.forEach((item) => walk(item, visit, parents));
+    else if (child && typeof child === "object") walk(child, visit, parents);
+  }
+}
+
+function localScope(node) {
+  return ["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(
+    node.type,
+  );
+}
+
+function* sources(directory) {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name);
+    if (entry.isDirectory()) yield* sources(path);
+    else if (entry.isFile() && /(?<!\.d)\.ts$/u.test(entry.name)) yield path;
+  }
+}
+
+export function findTransitionWritePorts(file, source) {
+  const { program, errors } = parseSync(file, source);
+  if (errors.length) throw new Error(`${file}: ${errors[0].message}`);
+  const queue = mutationFiles.test(file);
+  const imports = importedNames(program);
+  const aliases = new Map();
+  const scopes = (parents) => [...parents].reverse().filter(localScope).concat(program);
+  const roots = (node, parents, seen = new Set()) => {
+    node = unwrap(node);
+    if (node?.type === "AssignmentExpression") return roots(node.left, parents, seen);
+    if (node?.type === "MemberExpression") {
+      const name = property(node);
+      if (
+        collections.has(name) ||
+        (name === "work" && (queue || queueScope.has(unwrap(node.object)?.name)))
+      )
+        return true;
+      return roots(node.object, parents, seen);
+    }
+    if (node?.type === "Identifier")
+      for (const scope of scopes(parents)) {
+        const init = aliases.get(scope)?.get(node.name);
+        if (!init) continue;
+        if (seen.has(init)) return false;
+        return roots(init, parents, new Set(seen).add(init));
+      }
+    return false;
+  };
+  walk(program, (node, parents) => {
+    if (node.type !== "VariableDeclarator" || node.id.type !== "Identifier" || !node.init) return;
+    const [scope] = scopes(parents);
+    if (!aliases.has(scope)) aliases.set(scope, new Map());
+    aliases.get(scope).set(node.id.name, node.init);
+  });
+  const ports = [];
+  walk(program, (node, parents) => {
+    const target = unwrap(
+      node.type === "AssignmentExpression"
+        ? node.left
+        : node.type === "UpdateExpression" ||
+            (node.type === "UnaryExpression" && node.operator === "delete")
+          ? node.argument
+          : undefined,
+    );
+    const field = property(target);
+    const called = node.type === "CallExpression" ? callName(node) : undefined;
+    const call = imports.get(called) ?? called;
+    const receiver = unwrap(node.callee)?.object;
+    const restrictedCommandSink =
+      queue ||
+      /^(?:managed-ledger|message-lead-reports|agents\/antigravity\/(?:control-command|create-first-write|prompt-terminal))\.ts$/u.test(
+        file,
+      );
+    const calledSql =
+      call === "run" && receiver?.type === "Identifier"
+        ? scopes(parents)
+            .map((scope) => aliases.get(scope)?.get(receiver.name))
+            .find(Boolean)
+        : undefined;
+    const literal = (calledSql ?? node).arguments?.[0];
+    const sql =
+      literal?.type === "Literal"
+        ? literal.value
+        : literal?.type === "TemplateLiteral"
+          ? literal.quasis.map((part) => part.value.cooked).join(" ")
+          : "";
+    const protectedSql =
+      /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:dsh_queue_migrations|claude_host_states|orchestration_leads)\b/iu;
+    const workerDispatchSql =
+      /\bUPDATE\s+worker_dispatches\b[\s\S]+\bworker_dispatch_queue_items\b/iu;
+    const reportProjectionSql =
+      /\bINSERT(?:\s+OR\s+\w+)?\s+INTO\s+worker_report_(?:deliveries|messages)\b/iu;
+    const commandSql =
+      /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+managed_commands\b/iu;
+    if (
+      protectedFields.has(field) ||
+      (target && roots(target, parents)) ||
+      (field === "input" &&
+        target &&
+        (queue || node.right?.value === "") &&
+        /^(?:item|work|current|waiting)$/u.test(target.object?.name)) ||
+      (arrayWrites.has(call) && roots(receiver, parents)) ||
+      reportCalls.has(call) ||
+      (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink)) ||
+      ((call === "exec" ||
+        (call === "run" && calledSql) ||
+        (call === "prepare" && parents.at(-1)?.type !== "VariableDeclarator")) &&
+        typeof sql === "string" &&
+        (protectedSql.test(sql) ||
+          reportProjectionSql.test(sql) ||
+          workerDispatchSql.test(sql) ||
+          (restrictedCommandSink && commandSql.test(sql)))) ||
+      (file.endsWith("/antigravity/antigravity-acp.ts") &&
+        call === "write" &&
+        property(receiver) === "writer")
+    ) {
+      const member = [...parents].reverse().find((entry) => entry.type === "MethodDefinition");
+      const fn = [...parents].reverse().find((entry) => entry.type === "FunctionDeclaration");
+      const owner = member?.key?.name ?? fn?.id?.name ?? "<module>";
+      // Match the sink, not the callback's entire implementation.
+      const callback = node.arguments?.find(localScope);
+      const expression = source.slice(node.start, callback?.start ?? node.end);
+      const enclosing = member?.value ?? fn ?? program;
+      ports.push({
+        file,
+        owner,
+        expression: normalize(expression),
+        line: source.slice(0, node.start).split("\n").length,
+        first: enclosing.start ?? 0,
+        last: enclosing.end,
+      });
+    }
+  });
+  return ports;
+}
+
+function normalize(expression) {
+  return expression.replace(/\s+/gu, " ").trim();
+}
+
+export function auditTransitionWritePorts(
+  read = (file) => readFileSync(resolve(root, backend, file), "utf8"),
+) {
+  const entries = new Map();
+  const key = ({ file, owner, expression }) => JSON.stringify([file, owner, normalize(expression)]);
+  for (const row of transitionWritePorts) {
+    const id = key(row);
+    if (!["permit", "pure", "removed"].includes(row.disposition) || !row.evidence)
+      throw new Error(`Missing write-port disposition or evidence: ${id}`);
+    const occurrences = entries.get(id) ?? [];
+    occurrences.push(row);
+    entries.set(id, occurrences);
+  }
+  const missing = [];
+  const ports = [];
+  const missingPermits = [];
+  for (const path of sources(resolve(root, backend))) {
+    const file = relative(resolve(root, backend), path).replaceAll("\\", "/");
+    const source = read(file);
+    for (const { first, last, ...port } of findTransitionWritePorts(file, source)) {
+      const occurrences = entries.get(key(port));
+      const row = occurrences?.shift();
+      if (row?.disposition === "removed" || !row) missing.push(port);
+      else {
+        if (row.disposition === "permit") {
+          const { file: guardFile, anchor } = row.evidence;
+          const guardSource = guardFile ? read(guardFile) : source.slice(first, last);
+          if (!normalize(guardSource).includes(normalize(anchor)))
+            missingPermits.push(`${file}:${port.line} (${anchor})`);
+        }
+        if (!occurrences.length) entries.delete(key(port));
+        ports.push({ ...port, disposition: row.disposition, evidence: row.evidence });
+      }
+    }
+  }
+  const stale = [...entries.values()].flat().filter(({ disposition }) => disposition !== "removed");
+  if (missing.length || stale.length || missingPermits.length)
+    throw new Error(
+      `Unregistered mutation write ports (${missing.length}):\n${JSON.stringify(missing, null, 2)}\nStale registrations (${stale.length}):\n${JSON.stringify(stale, null, 2)}\nMissing permit paths: ${missingPermits.join(", ")}`,
+    );
+  return { ports, total: ports.length };
+}

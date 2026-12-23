@@ -26,6 +26,7 @@ import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import {
   leadReportDeliveryArgs,
   reportDeliveryBoundary,
+  removeUnauthorizedQuitReport,
   type SendLeadReport,
 } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -1871,11 +1872,7 @@ export class OrchestrationService {
             });
             continue;
           }
-          this.registry.update(leadId, (current) => {
-            current.reportDeliveries = current.reportDeliveries?.filter(
-              ({ reportId }) => reportId !== report.reportId,
-            );
-          });
+          removeUnauthorizedQuitReport(this.registry, lead, report, allowed);
           continue;
         }
         const turnBlock = !briefing && !report.quitLaneId && leadAutoTurnBlock(lead);
@@ -1932,7 +1929,7 @@ export class OrchestrationService {
           if (!attempt) return;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
-          const boundary = reportDeliveryBoundary(this.registry, lead, report);
+          const boundary = reportDeliveryBoundary(this.registry, lead, report, countLeadAutoTurn);
           const result = this.sendReport(
             ...leadReportDeliveryArgs(
               leadId,
@@ -1944,7 +1941,7 @@ export class OrchestrationService {
             ),
           );
           const merged = typeof result === "boolean" ? result : await result;
-          const settlement = boundary.settle((current) => !merged && countLeadAutoTurn(current));
+          const settlement = boundary.settle(!merged);
           if (settlement === "changed") this.delegationChanged();
           traceReportDelivery(started);
           if (settlement === undefined) return;

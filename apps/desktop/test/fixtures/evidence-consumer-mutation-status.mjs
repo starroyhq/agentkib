@@ -13,10 +13,9 @@ export const currentMutationWitnesses = {
   "queue.admit": { status: "remeasured", probe: "admit-root", result: "caught" },
   "queue.publish": { status: "remeasured", probe: "actual-dispatch-mark", result: "caught" },
   "queue.prepare": {
-    status: "inapplicable-after-structure-change",
-    rationale:
-      "旧的 serial-dispatch revision 分支已在 transitionAuthority 重构中移除，当前源文件不存在该变异锚点；该边由统一许可对象测试替代。",
-    substitute: "report-transition-authority.test.ts: object-bound permit consumption",
+    status: "remeasured",
+    probe: "queue-prepare-ticket-binding",
+    result: "caught",
   },
   "queue.edit": { status: "remeasured", probe: "edit-chain", result: "caught" },
   "queue.reorder": { status: "remeasured", probe: "edit-chain", result: "caught" },

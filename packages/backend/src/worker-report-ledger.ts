@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "./sessions/queue-evidence-commit";
 import { readWorkerReportTurnSources, workerTurnReportId } from "./orchestration-turn-sources";
 import { isDeepStrictEqual } from "node:util";
 import type { Lead } from "./orchestration-registry";
@@ -60,6 +61,7 @@ export function rememberWorkerReport(
   };
   write(dataDir, (database) => {
     database.exec(TABLES);
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [delivery.reportId, view]);
     database
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
       .run(sessionId, delivery.reportId, JSON.stringify(view));
@@ -120,6 +122,11 @@ export function bindWorkerReportMessageInTransaction(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
     );
     if (!reportIds.every((id) => count.get(sessionId, id))) return false;
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [
+      proof,
+      reportIds,
+      fingerprint(text),
+    ]);
     database
       .prepare("INSERT OR IGNORE INTO worker_report_messages VALUES(?,?,?,?,?)")
       .run(sessionId, proof.type, proof.id, fingerprint(text), JSON.stringify(reportIds));
@@ -153,6 +160,11 @@ export function copyWorkerReportRequestProofInTransaction(
   text: string,
 ): void {
   try {
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [
+      sourceRequestId,
+      targetRequestId,
+      fingerprint(text),
+    ]);
     database
       .prepare(
         `INSERT OR IGNORE INTO worker_report_messages
@@ -214,15 +226,14 @@ export function anchorWorkerReportMessage(
     return false;
   }
   return Boolean(
-    write(
-      dataDir,
-      (database) =>
-        database
-          .prepare(
-            "INSERT OR IGNORE INTO worker_report_messages SELECT session_id,?,?,fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
-          )
-          .run(proof.type, proof.id, sessionId, requestId).changes,
-    ),
+    write(dataDir, (database) => {
+      authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [proof, requestId]);
+      return database
+        .prepare(
+          "INSERT OR IGNORE INTO worker_report_messages SELECT session_id,?,?,fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
+        )
+        .run(proof.type, proof.id, sessionId, requestId).changes;
+    }),
   );
 }
 
@@ -371,15 +382,14 @@ export function transferWorkerReportViews(
     "INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)",
   );
   for (const id of ids) {
+    authorizeQueueEvidenceWrite("retain", target, target, [source, id, requestId]);
     copy.run(target, source, id);
-    emptyView.run(
-      target,
-      id,
-      JSON.stringify({
-        reportId: id,
-        parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
-      }),
-    );
+    const empty = JSON.stringify({
+      reportId: id,
+      parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
+    });
+    authorizeQueueEvidenceWrite("retain", target, target, [id, requestId, empty]);
+    emptyView.run(target, id, empty);
   }
   bindWorkerReportMessageInTransaction(
     database,

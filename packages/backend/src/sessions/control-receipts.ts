@@ -11,6 +11,7 @@ import {
 } from "../managed-ledger";
 
 import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
 export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
 export function bindControlReceipt(dataDir: string, requestId: string, fingerprintInput: string) {
@@ -64,6 +65,32 @@ type ReceiptOwner = {
 type ReceiptFacts = { evidence: Record<string, unknown>; result: Record<string, unknown> };
 
 function writeControlReceipt(database: DatabaseSync, receipt: ReceiptOwner & ReceiptFacts): void {
+  const { requestId, sessionId, fingerprint, deviceId, result, evidence } = receipt;
+  const current = database
+    .prepare("SELECT session_id,fingerprint,device_id FROM managed_commands WHERE request_id=?")
+    .get(requestId);
+  const subject = stableJson([
+    requestId,
+    sessionId,
+    fingerprint,
+    deviceId,
+    current,
+    result,
+    evidence,
+  ]);
+  const decision = transitionAuthority({
+    kind: "control-receipt-commit",
+    subject,
+    inTransaction: database.isTransaction,
+    ownerMatches:
+      !current ||
+      (current.session_id === sessionId &&
+        current.fingerprint === fingerprint &&
+        current.device_id === deviceId),
+  });
+  if (decision.effect !== "allow-control-receipt-commit")
+    throw new Error("request-id-reused-with-different-input");
+  consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
   database
     .prepare(
       "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'resolved',?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET phase='resolved',result=excluded.result",

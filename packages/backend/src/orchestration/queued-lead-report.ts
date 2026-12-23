@@ -9,10 +9,7 @@ import {
 } from "../report-delivery";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
 import { reportTransitionFacts } from "./report-transition-authority";
-import {
-  consumeTransitionPermit,
-  reportTransitionDecision,
-} from "../sessions/transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
@@ -41,6 +38,8 @@ export type QueuedLeadReport = {
   deviceId: string;
   generation: string;
   itemId: string;
+  attemptRequestId: string;
+  originRequestId: string;
   text: string;
   routing: QueuedReportRouting;
 };
@@ -73,7 +72,7 @@ export function queuedLeadReportAuthority(options: {
       if (!registry) return "return";
       const lead = registry.readReportLead(database, sessionId);
       if (!lead || lead.reason === "authorization-changed") return "drop";
-      const authority = reportTransitionDecision({
+      const authority = transitionAuthority({
         kind: "report",
         ...reportTransitionFacts({
           action: "take",
@@ -109,21 +108,48 @@ export function retainReturnedLeadReport(
   database: DatabaseSync,
 ): void {
   const reportId = returnedLeadReportId(report.itemId);
-  registry.editReturnedReports(database, report.sessionId, (lead) => {
+  const origin = queuedLeadReportOrigin(
+    database,
+    report.sessionId,
+    report.itemId,
+    report.originRequestId,
+  );
+  const returnedToLead = registry.editReturnedReports(database, report.sessionId, (lead) => {
     if (lead.createdAt !== report.generation || lead.reason === "authorization-changed")
       return false;
+    if (lead.reportDeliveries?.some((entry) => entry.reportId === reportId)) return false;
+    const returned = { ...report.routing, reportId, text: report.text };
+    const facts = reportTransitionFacts({
+      action: "return",
+      currentGeneration: lead.createdAt,
+      expectedGeneration: report.generation,
+      report: returned,
+      expectedReportId: returnedLeadReportId(report.itemId),
+      expectedText: report.text,
+      expectedReportIds: [reportId],
+      hasIndependentSource: database.isTransaction && origin?.generation === report.generation,
+      scope: [
+        lead.sessionId,
+        lead.deviceId,
+        lead.createdAt,
+        lead.revision,
+        report.itemId,
+        report.originRequestId,
+        report.attemptRequestId,
+      ],
+      writes: ["report:delivery:insert"],
+    });
+    const decision = transitionAuthority({ kind: "report", ...facts });
+    if (decision.effect !== "allow-return") return false;
+    consumeTransitionPermit(decision.permit, "return", facts.objectId, ["report:delivery:insert"]);
     const deliveries = (lead.reportDeliveries ??= []);
-    if (deliveries.some((entry) => entry.reportId === reportId)) return false;
     // Returned items are already due. Preserve their serial order without holding them
     // behind an open batch. The pump still gives briefings and quit reports priority.
     const open = openReportBatch(lead);
-    deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, {
-      ...report.routing,
-      reportId,
-      text: report.text,
-    });
+    deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, returned);
     return true;
   });
+  if (!returnedToLead) throw new Error("control-outcome-unconfirmed");
 }
 
 function parseRouting(value: unknown): QueuedReportRouting {

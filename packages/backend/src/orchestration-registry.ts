@@ -1,3 +1,9 @@
+import {
+  authorizeLeadReportCommit,
+  deleteLeadWithReportCommit,
+  saveLeadWithReportCommit,
+  permitReportRemoval,
+} from "./orchestration/report-transition-authority";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -92,6 +98,7 @@ import {
   awaitsProviderResume,
   compactHeldReports,
   removeUnattemptedReportParts,
+  retainReportTexts,
   reportRetryDelay,
   type LeadReportCanSend,
   takeHeldReports,
@@ -129,8 +136,6 @@ export const LEAD_DEFAULTS = Object.freeze({
 const MAX_RECORDS = 200;
 const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
-const MAX_RETAINED_REPORTS = 32;
-const MAX_RETAINED_REPORT_BYTES = 512_000;
 const MAX_REPORT_REFUSAL_PROOFS = 256;
 const departedReportFailure = {
   phase: "route",
@@ -424,7 +429,7 @@ export class LeadRegistry {
       if (lead === null) {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
-          database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+          deleteLeadWithReportCommit(database, sessionId, JSON.parse(row.record));
         }
       } else {
         lead.pendingReports ??= [];
@@ -456,17 +461,10 @@ export class LeadRegistry {
         }
         if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.records = lead.records.slice(-MAX_RECORDS);
-        database
-          .prepare(
-            "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-          )
-          .run(
-            sessionId,
-            JSON.stringify({
-              ...lead,
-              lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])],
-            }),
-          );
+        saveLeadWithReportCommit(database, sessionId, row ? JSON.parse(row.record) : null, {
+          ...lead,
+          lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])],
+        });
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       commitReadDeliveryFacts(database, this.dataDir, () => {
@@ -910,19 +908,23 @@ export class LeadRegistry {
     database: DatabaseSync,
     sessionId: string,
     update: (lead: Lead) => boolean,
-  ): void {
+  ): boolean {
     const row = database
       .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
       .get(sessionId);
-    if (typeof row?.record !== "string") return;
+    if (typeof row?.record !== "string") return false;
     const { lead, unsupportedLanes } = this.#readRecord(row.record);
     const previous = this.recordsActivationWork ? activationReportKeys(lead) : undefined;
-    if (!update(lead)) return;
+    if (!update(lead)) return false;
     if (this.recordsActivationWork) recordActivationReports(database, lead, previous);
     lead.revision++;
-    database
-      .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
-      .run(JSON.stringify({ ...lead, lanes: [...lead.lanes, ...unsupportedLanes] }), sessionId);
+    authorizeLeadReportCommit(database, sessionId, JSON.parse(row.record), lead);
+    return (
+      database
+        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+        .run(JSON.stringify({ ...lead, lanes: [...lead.lanes, ...unsupportedLanes] }), sessionId)
+        .changes === 1
+    );
   }
 
   reportedKeys(lead: Lead, lane: Lane, candidates: readonly string[]): Set<string> {
@@ -1051,8 +1053,9 @@ export class LeadRegistry {
       this.updateMatchingReport(
         lead,
         report,
-        (current, index) => {
+        (current, index, database) => {
           const entry = current.reportDeliveries![index]!;
+          if (!permitReportRemoval(database, current, entry, report, "retain")) return;
           if (entry.attempted)
             entry.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
           else pruneUnattemptedReports(current, departed);
@@ -1064,10 +1067,18 @@ export class LeadRegistry {
     }
     const id = report.reportId;
     const refused = this.#refusedReports.has(id);
-    this.update(lead.sessionId, (current) => {
-      const entry = current.reportDeliveries?.find(({ reportId }) => reportId === id);
-      if (!entry || !awaitsProviderResume(entry)) return;
-      if (!entry.attempted) return pruneUnattemptedReports(current, departed);
+    const changed = this.updateMatchingReport(lead, report, (current, index, database) => {
+      const entry = current.reportDeliveries![index]!;
+      const stillDeparted = new Set(
+        entry.sourceLaneIds?.filter((laneId) => !current.lanes.some((lane) => lane.id === laneId)),
+      );
+      if (!stillDeparted.size || !awaitsProviderResume(entry)) return;
+      const disposition = !entry.attempted ? "remove" : refused ? "renew" : "retain";
+      if (!permitReportRemoval(database, current, entry, report, disposition)) return;
+      if (!entry.attempted) {
+        pruneUnattemptedReports(current, stillDeparted);
+        return true;
+      }
       if (!refused) {
         current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
         retainReportTexts(current, [entry.text]);
@@ -1075,20 +1086,23 @@ export class LeadRegistry {
           phase: "confirmation",
           code: "control-outcome-unconfirmed",
         });
-        return;
+        return true;
       }
       delete entry.attempted;
-      pruneUnattemptedReports(current, departed);
-      if (!current.reportDeliveries?.includes(entry)) return;
+      pruneUnattemptedReports(current, stillDeparted);
+      if (!current.reportDeliveries?.includes(entry)) return true;
       // The original ID may already bind the old body in the receipt or report-view ledger.
       addLeadRecord(current, "report-delivery", null, id, "not-dispatched", departedReportFailure);
       entry.reportId = randomUUID();
       delete entry.failure;
       delete entry.attempts;
       delete entry.retryAt;
+      return true;
     });
-    this.#refusedReports.delete(id);
-    this.#reportOrigins.delete(id);
+    if (changed) {
+      this.#refusedReports.delete(id);
+      this.#reportOrigins.delete(id);
+    }
     return true;
   }
 
@@ -1366,20 +1380,6 @@ export function addLeadRecord(
     outcome,
     ...(reportFailure ? { reportFailure } : {}),
   });
-}
-
-/** Keep whole report bodies. The independent journal carries their disposition. */
-export function retainReportTexts(lead: Lead, texts: string[]): void {
-  const archive = (lead.legacyUnconfirmedReports ??= []);
-  const recent = archive.concat(texts).slice(-MAX_RETAINED_REPORTS);
-  let bytes = 0;
-  let first = recent.length;
-  while (first > 0) {
-    bytes += Buffer.byteLength(recent[first - 1]!);
-    if (bytes > MAX_RETAINED_REPORT_BYTES) break;
-    first--;
-  }
-  archive.splice(0, archive.length, ...recent.slice(first));
 }
 
 function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {

@@ -1,3 +1,5 @@
+import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
+import { authorizeQueueStoreCommit } from "./queue-store-commit";
 import { queueEvidenceSnapshot, readQueueFact } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -197,6 +199,15 @@ export function withdrawWorkerQueue(
           (!prepared && !refused))
       )
         continue;
+      authorizeQueueEvidenceWrite("withdrawal", session, lane.sessionId, [
+        leadId,
+        lane,
+        row.session_id,
+        state.revision,
+        item,
+        reason,
+        origin,
+      ]);
       item.status = "cancelled";
       item.input = "";
       item.withdrawnBy = reason;
@@ -213,7 +224,13 @@ export function withdrawWorkerQueue(
         JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),
         origin.requestId,
       );
-      if (prepared)
+      if (prepared) {
+        authorizeQueueEvidenceWrite("withdrawal", item.requestId, attempt!.request_id, [
+          session,
+          item,
+          attempt,
+          refusal,
+        ]);
         settle.run(
           JSON.stringify({
             ...refusal,
@@ -223,12 +240,15 @@ export function withdrawWorkerQueue(
           }),
           item.requestId,
         );
+      }
       withdrawn.push({ origin: origin.requestId, attempt: prepared ? item.requestId : undefined });
     }
     if (withdrawn.length !== before) {
       state.settledRequests = state.settledRequests.slice(-200);
       state.revision++;
-      save.run(JSON.stringify(state), row.session_id);
+      const record = JSON.stringify(state);
+      authorizeQueueStoreCommit(database, row.session_id, row.record, record);
+      save.run(record, row.session_id);
     }
   }
   return withdrawn;

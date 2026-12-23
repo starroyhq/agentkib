@@ -79,12 +79,9 @@ const locations = {
   "queue.admit": [
     [
       "sessions/serial-session-queue.ts",
-      "if (!codex && !queueIdsAvailable(database, [request.requestId, ...ids]))",
+      "if (!authorizeQueueInsertion(database, state, request, item))",
     ],
-    [
-      "sessions/queue-personal-send.ts",
-      "if (!queueIdsAvailable(database, [requestId, attemptId]))",
-    ],
+    ["sessions/queue-personal-send.ts", "queueIdsAvailable(database, ids),"],
   ],
   "queue.reserve-numbers": [["sessions/queue-evidence-snapshot.ts", '"$.queueTailV1.requestId",']],
   "queue.publish": [
@@ -104,14 +101,13 @@ const locations = {
     ],
   ],
   "queue.prepare": [
+    ["sessions/serial-session-queue.ts", "permit.item.id === request.itemId &&"],
+    ["sessions/serial-session-queue.ts", "permit.revision === request.expectedRevision &&"],
     [
       "sessions/serial-queue-dispatch.ts",
-      "if (scope && !unusedSerialAttempt(database, state, item, scope))",
+      'consumeTransitionPermit(decision.permit, "prepare", subject, ["queue:item:claim"]);',
     ],
-    [
-      "agents/claude/claude-host-state.ts",
-      "assertSerialQueueCandidate(database, state, item, scope);",
-    ],
+    ["agents/claude/claude-host-state.ts", "authorize?.(item, state);"],
   ],
   "queue.replay": [
     ["sessions/control-receipts.ts", "if (previous.fingerprint !== fingerprint)"],
@@ -133,7 +129,7 @@ const locations = {
     ["sessions/serial-session-queue.ts", "assertSerialQueueWrite("],
     [
       "sessions/serial-queue-dispatch.ts",
-      'transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==',
+      'consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);',
     ],
   ],
   "queue.settle": [
@@ -151,10 +147,7 @@ const locations = {
       "sessions/serial-queue-dispatch.ts",
       'if (transition === "settle-delivery") return "accepted";',
     ],
-    [
-      "agents/claude/claude-serial-settlement.ts",
-      'completeClaudeHostWork(',
-    ],
+    ["agents/claude/claude-serial-settlement.ts", "completeClaudeHostWork("],
   ],
   "queue.withdraw": [
     [
@@ -265,7 +258,7 @@ const locations = {
     ],
     [
       "sessions/serial-queue-dispatch.ts",
-      'transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==',
+      'consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);',
     ],
   ],
   "migration.settle": [

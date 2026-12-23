@@ -23,7 +23,8 @@ import {
   type DshQueueMigrationCopy,
   type DshQueueMigrationScope,
 } from "../../sessions/dsh-queue-origin";
-import { assertActionEffect } from "../../sessions/transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "../../sessions/transition-authority";
+import { stableJson } from "../../sessions/control-fingerprint";
 export { dshQueueMigrationCopy } from "../../sessions/dsh-queue-origin";
 export type {
   DshQueueMigrationScope,
@@ -38,13 +39,42 @@ const createJournal = `CREATE TABLE IF NOT EXISTS dsh_queue_migrations (
   PRIMARY KEY (scope,request_id)
 ) WITHOUT ROWID`;
 
-function save(db: DatabaseSync, key: string, record: JournalRow) {
+function save(
+  db: DatabaseSync,
+  key: string,
+  nativeRequestId: string,
+  record: JournalRow,
+  action: "prepare" | "claim" | "handoff" | "recover",
+) {
+  authorizeMigration(db, key, nativeRequestId, record, action, ["migration:journal"]);
   db.prepare(`INSERT INTO dsh_queue_migrations(scope,request_id,record) VALUES(?,?,?)
     ON CONFLICT(scope,request_id) DO UPDATE SET record=excluded.record`).run(
     key,
     record.requestId,
     JSON.stringify(record),
   );
+}
+
+function authorizeMigration(
+  db: DatabaseSync,
+  key: string,
+  nativeRequestId: string,
+  record: JournalRow,
+  action: "prepare" | "claim" | "handoff" | "recover",
+  writes: readonly string[],
+) {
+  const subject = stableJson([key, record]);
+  const decision = transitionAuthority({
+    kind: "migration-write",
+    action,
+    subject,
+    inTransaction: db.isTransaction,
+    nativeRequestId,
+    journalRequestId: record.requestId,
+    writes,
+  });
+  if (decision.effect !== "allow-migration-write") throw new Error("control-outcome-unconfirmed");
+  consumeTransitionPermit(decision.permit, action, subject, writes);
 }
 
 function sameNativeCopy(row: JournalRow, copy: DshQueueMigrationCopy) {
@@ -269,7 +299,6 @@ export class DshQueueMigration {
 
   /** Return an instruction to cut only after its exact copy and intent have both committed. */
   prepare(target: DshQueueMigrationScope, value: unknown) {
-    assertActionEffect("prepare");
     const copy = dshQueueMigrationCopy.parse(value);
     if (!copyMatchesSignature(copy)) return null;
     return this.store.update(target.key, (_state, db) => {
@@ -298,23 +327,28 @@ export class DshQueueMigration {
       const queueId = row?.queueId ?? randomUUID();
       if (!queueIdsAvailable(db, [queueId], { scope: target.key, requestId: copy.requestId }))
         return null;
-      save(db, target.key, {
-        requestId: copy.requestId,
-        queueId,
-        nativeItemId: copy.id,
-        signature: copy.signature,
-        deviceId,
-        copy,
-        absentSince: null,
-        cutCursor: null,
-        phase: "copied",
-      });
+      save(
+        db,
+        target.key,
+        copy.requestId,
+        {
+          requestId: copy.requestId,
+          queueId,
+          nativeItemId: copy.id,
+          signature: copy.signature,
+          deviceId,
+          copy,
+          absentSince: null,
+          cutCursor: null,
+          phase: "copied",
+        },
+        "prepare",
+      );
       return "copied";
     });
   }
 
   claimCut(target: DshQueueMigrationScope, copy: DshQueueMigrationCopy): CutClaim | false {
-    assertActionEffect("claim");
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       if (
@@ -341,13 +375,12 @@ export class DshQueueMigration {
       )
         return false;
       const claimed = { ...row, phase: "cutting" } as const;
-      if (row.phase === "copied") save(db, target.key, claimed);
+      if (row.phase === "copied") save(db, target.key, copy.requestId, claimed, "claim");
       return { key: target.key, row: claimed, copy: row.copy };
     });
   }
 
   finishCut(target: DshQueueMigrationScope, claim: CutClaim, cutCursor: number) {
-    assertActionEffect("handoff");
     const { row: claimed, copy } = claim;
     if (claim.key !== target.key) return false;
     const outcome = this.store.update(target.key, (state, db) => {
@@ -358,7 +391,7 @@ export class DshQueueMigration {
         // A verified removal already occurred. Restore the checked copy without making it runnable.
         if (claimed.phase === "cutting") {
           db.exec(createJournal);
-          save(db, target.key, confirmed);
+          save(db, target.key, copy.requestId, confirmed, "handoff");
         }
         return "blocked";
       }
@@ -375,7 +408,7 @@ export class DshQueueMigration {
           !!row.copy &&
           isDeepStrictEqual(row.copy, copy)
         )
-          save(db, target.key, { ...row, cutCursor });
+          save(db, target.key, copy.requestId, { ...row, cutCursor }, "handoff");
         return "blocked";
       }
       if (row.phase === "reclaimed") {
@@ -404,7 +437,7 @@ export class DshQueueMigration {
             state.queueResumeRequired = true;
           }
           current.dshQueueMigration = { requestId: row.requestId, cursor: cutCursor };
-          save(db, target.key, { ...row, cutCursor });
+          save(db, target.key, copy.requestId, { ...row, cutCursor }, "handoff");
         }
         return "published";
       }
@@ -420,7 +453,7 @@ export class DshQueueMigration {
           ? this.#promote(state, db, target, confirmed)
           : "blocked";
       // The native cut already happened. Keep its proof and the full copy while publication is blocked.
-      if (promotion === "blocked") save(db, target.key, confirmed);
+      if (promotion === "blocked") save(db, target.key, copy.requestId, confirmed, "handoff");
       return promotion;
     });
     if (outcome === "withdrawn") notifyManagedCommandResolution(this.store.dataDir, copy.requestId);
@@ -433,7 +466,6 @@ export class DshQueueMigration {
     presence: "queued" | "consumed" | "unknown" | "absent",
     observedCopy?: DshQueueMigrationCopy,
   ) {
-    assertActionEffect("recover");
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, requestId) : null;
       // Presence cannot resolve why a confirmed cut could not be published.
@@ -447,31 +479,49 @@ export class DshQueueMigration {
         if (typeof since === "number" && at - since >= UNKNOWN_CUT_LIMIT_MS)
           return this.#promote(state, db, target, row);
         else if (since == null || since > at || row.absentSince !== null)
-          save(db, target.key, {
-            ...row,
-            unknownSince: since != null && since <= at ? since : at,
-            absentSince: null,
-          });
+          save(
+            db,
+            target.key,
+            requestId,
+            {
+              ...row,
+              unknownSince: since != null && since <= at ? since : at,
+              absentSince: null,
+            },
+            "recover",
+          );
         return;
       }
       if (presence === "queued" || presence === "unknown") {
         if (row.absentSince !== null || row.unknownSince != null)
-          save(db, target.key, { ...row, absentSince: null, unknownSince: null });
+          save(
+            db,
+            target.key,
+            requestId,
+            { ...row, absentSince: null, unknownSince: null },
+            "recover",
+          );
         return;
       }
       if (presence === "consumed") {
-        save(db, target.key, {
-          ...row,
-          phase: "consumed",
-          copy: null,
-          unknownSince: null,
-        });
+        save(
+          db,
+          target.key,
+          requestId,
+          {
+            ...row,
+            phase: "consumed",
+            copy: null,
+            unknownSince: null,
+          },
+          "recover",
+        );
         return;
       }
       // An absent native item does not prove that another writer will keep its only copy.
       if (row.phase === "copied") return;
       if (row.absentSince === null || row.absentSince > at)
-        save(db, target.key, { ...row, absentSince: at, unknownSince: null });
+        save(db, target.key, requestId, { ...row, absentSince: at, unknownSince: null }, "recover");
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)
         return this.#promote(state, db, target, row);
     });
@@ -494,18 +544,25 @@ export class DshQueueMigration {
       queueIdsAvailable(db, [row.queueId], owner) &&
       withdrawReleasedQueueSubmission(db, sessionId, row.requestId, row.deviceId)
     ) {
-      save(db, key, {
-        ...row,
-        phase: "reclaimed",
-        copy: null,
-        absentSince: null,
-        unknownSince: null,
-        cutCursor,
-      });
+      save(
+        db,
+        key,
+        copy.requestId,
+        {
+          ...row,
+          phase: "reclaimed",
+          copy: null,
+          absentSince: null,
+          unknownSince: null,
+          cutCursor,
+        },
+        "handoff",
+      );
       return "withdrawn";
     }
     const attemptId = dshQueueDispatchAnchor(row.queueId, row.requestId);
     if (!queueIdsAvailable(db, [row.queueId, attemptId], owner)) return "blocked";
+    authorizeMigration(db, key, copy.requestId, row, "handoff", ["migration:queue:publish"]);
     if (cutCursor !== null && !recordMigrationRoot(db, target, row)) return "blocked";
     state.work.unshift({
       id: row.queueId,
@@ -528,14 +585,20 @@ export class DshQueueMigration {
       state.reason = unconfirmedQueuePause;
     }
     state.revision++;
-    save(db, key, {
-      ...row,
-      phase: "reclaimed",
-      copy: null,
-      absentSince: null,
-      unknownSince: null,
-      cutCursor,
-    });
+    save(
+      db,
+      key,
+      copy.requestId,
+      {
+        ...row,
+        phase: "reclaimed",
+        copy: null,
+        absentSince: null,
+        unknownSince: null,
+        cutCursor,
+      },
+      "handoff",
+    );
     return "published";
   }
 }

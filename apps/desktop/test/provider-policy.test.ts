@@ -2347,7 +2347,7 @@ it.each(
         queue: async () => queue.list(sessionId),
         control,
       });
-    const boundary = () => reportDeliveryBoundary(registry, lead, report);
+    const boundary = () => reportDeliveryBoundary(registry, lead, report, countLeadAutoTurn);
     const deliver = (reports: MessageLeadReports, guard: ReturnType<typeof boundary>) =>
       reports.send(
         sessionId,
@@ -2378,10 +2378,10 @@ it.each(
       database.close();
     }
     const settle = async () => {
-      if (source === "live") return originalBoundary.settle(countLeadAutoTurn);
+      if (source === "live") return originalBoundary.settle(true);
       const newBoundary = boundary();
       await deliver(open(), newBoundary);
-      return newBoundary.settle(countLeadAutoTurn);
+      return newBoundary.settle(true);
     };
     if (evidence === "complete") await expect(settle()).resolves.toBe("delivered");
     else await expect(settle()).rejects.toThrow("control-outcome-unconfirmed");

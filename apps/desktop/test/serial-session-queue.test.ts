@@ -3310,6 +3310,92 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("binds a queue.prepare ticket to its exact item, request, device, revision, and boot", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Prepared exactly once" });
+    const [row] = await f.queue.scheduleList();
+    const item = row!.next!;
+    const fields = {
+      sessionId: f.sessionId,
+      requestId: item.requestId,
+      deviceId: item.deviceId,
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: row!.revision,
+      itemId: item.itemId,
+    };
+    const ticket = await f.queue.schedule({ operation: "schedule-prepare", ...fields });
+    expect(ticket).toMatchObject({ accepted: true, permitId: expect.any(String) });
+    for (const mismatch of [
+      { itemId: randomUUID() },
+      { requestId: randomUUID() },
+      { deviceId: "device-b" },
+      { expectedRevision: fields.expectedRevision + 1 },
+      { runtimeBootId: randomUUID() },
+      { permitId: randomUUID() },
+    ]) {
+      const refused = await f.queue
+        .schedule({
+          operation: "schedule-dispatch",
+          ...fields,
+          permitId: ticket.permitId,
+          ...mismatch,
+        })
+        .catch(() => ({ accepted: false }));
+      expect(refused.accepted).toBe(false);
+      expect(f.requests).toEqual([]);
+    }
+    const dispatch = { operation: "schedule-dispatch", ...fields, permitId: ticket.permitId };
+    await expect(f.queue.schedule(dispatch)).resolves.toMatchObject({ accepted: true });
+    await expect(f.queue.schedule(dispatch)).rejects.toThrow("schedule-permit-unavailable");
+    expect(f.requests).toMatchObject([{ text: "Prepared exactly once" }]);
+  });
+
+  it("expires a queue.prepare ticket before native handoff", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Expired ticket" });
+    const ticket = await f.prepare();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+    try {
+      await expect(f.queue.schedule(ticket)).rejects.toThrow("schedule-permit-unavailable");
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("rejects queue.prepare when the current queue item is no longer the ticket owner", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Ticket owner" });
+    const [row] = await f.queue.scheduleList();
+    const item = row!.next!;
+    const ticket = await f.queue.schedule({
+      operation: "schedule-prepare",
+      sessionId: f.sessionId,
+      requestId: item.requestId,
+      deviceId: item.deviceId,
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: row!.revision,
+      itemId: item.itemId,
+    });
+    f.queue.stateStore.update(f.queue.scope(f.sessionId)!.key, (state) => {
+      state.work = [];
+    });
+    const refused = await f.queue
+      .schedule({
+        operation: "schedule-dispatch",
+        sessionId: f.sessionId,
+        requestId: item.requestId,
+        deviceId: item.deviceId,
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: row!.revision,
+        itemId: item.itemId,
+        permitId: ticket.permitId,
+      })
+      .catch((error) => ({ reason: error instanceof Error ? error.message : String(error) }));
+    expect(refused).toMatchObject({ accepted: false });
+    expect(f.requests).toEqual([]);
+  });
+
   it("rejects a foreign command using a reserved attempt without recording a receipt", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "Keep reserved" });

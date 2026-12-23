@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "../sessions/queue-evidence-commit";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { observeControlReceipt } from "../control-receipt";
@@ -492,6 +493,7 @@ export function settleWorkerDispatchQueueItem(
 ): { lead_id: string } | undefined {
   try {
     const reason = outcome.reason ?? null;
+    authorizeQueueEvidenceWrite("settle", workerId, workerId, [workId, steerRequestId, outcome]);
     return db
       .prepare(
         `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1

@@ -1,3 +1,4 @@
+import { deleteQueueStoreRecord, writeQueueStoreRecord } from "../../sessions/queue-store-commit";
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
 export { validClaudeDeviceId } from "../../sessions/managed-control-device";
 import {
@@ -517,14 +518,8 @@ export class ClaudeHostStateStore {
       );
       if (!writeState || writeState(result)) {
         const record = JSON.stringify(state);
-        if (record !== row?.record)
-          database
-            .prepare(
-              "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-            )
-            .run(sessionId, record);
-        scheduleChanged =
-          !!before && record !== row?.record && changedClaudeSchedule(before, state);
+        if (writeQueueStoreRecord(database, sessionId, row?.record, record))
+          scheduleChanged = !!before && changedClaudeSchedule(before, state);
       }
       commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } catch (error) {
@@ -557,7 +552,6 @@ export class ClaudeHostStateStore {
     });
   }
 
-  /** A deleted session's queue, goal and settings go with it. */
   forget(sessionId: string): void {
     const database = openManagedLedger(this.dataDir);
     if (!database) return;
@@ -566,7 +560,7 @@ export class ClaudeHostStateStore {
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
       );
       beginManagedLedgerWrite(database);
-      database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
+      deleteQueueStoreRecord(database, sessionId);
       commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } finally {
       database.close();
@@ -1027,6 +1021,7 @@ export class ClaudeHostStateStore {
     deviceId: string,
     scope?: PersonalQueueScope,
     capture?: (proof: FrozenQueueProof | undefined) => void,
+    authorize?: (item: Readonly<ClaudeHostWork>, state: Readonly<ClaudeHostState>) => void,
   ) {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
@@ -1056,6 +1051,7 @@ export class ClaudeHostStateStore {
         throw new Error("stale-queue-order");
       assertSerialQueueCandidate(database, state, item, scope);
       if (capture && scope) capture(freezeQueuedProof(database, item, scope));
+      authorize?.(item, state);
       item.status = "claimed";
       return structuredClone(item);
     });
@@ -1302,8 +1298,7 @@ export class ClaudeHostStateStore {
       const prepared =
         work && active(work) && matched && row.phase === "prepared" && row.result === null;
       if (refused || (pending && !row) || prepared) {
-        if (prepared)
-          settlePreparedScheduleReceipt(database, sessionId, identity.requestId, this.bootId);
+        if (prepared) settlePreparedScheduleReceipt(database, sessionId, identity, this.bootId);
         if (work && active(work) && (row || work.status !== "pending")) {
           resetQueuedDispatchAttempt(database, sessionId, work, !!row);
           state.revision++;

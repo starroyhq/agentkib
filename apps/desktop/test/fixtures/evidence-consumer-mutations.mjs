@@ -153,12 +153,12 @@ export const consumerMutations = {
   },
   "queue.prepare": {
     stage: "this-round",
-    measuredHead: "bfca51fefa03f8d493281a70b0fc6fa5caf6c84a",
-    source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak-r13-witness-wtjz39it/run.EItv2t/queue.prepare.json",
-    file: "antigravity-shared-worker-host.test.ts",
-    title: "queue lineage successor send / reject twice / first owner collision",
-    message: "AssertionError: expected '<fixture-id>' to be undefined",
+    measuredHead: "ed54869a3deca6f1d4cbda74b7bee1b562e63782",
+    source: "packages/backend/src/sessions/serial-session-queue.ts",
+    log: "local-queue-prepare-ticket-binding.json",
+    file: "serial-session-queue.test.ts",
+    title: "binds a queue.prepare ticket to its exact item, request, device, revision, and boot",
+    message: "AssertionError: expected true to be false",
   },
   "queue.replay": {
     stage: "this-round",

@@ -1,7 +1,9 @@
+import { authorizeQueueStoreCommit } from "./queue-store-commit";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import { observeAttempt, permits } from "./evidence-adjudication";
-import { transitionAuthority } from "./transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { stableJson } from "./control-fingerprint";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -27,13 +29,18 @@ import {
   retireScheduleWork,
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
-import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
+import { addLeadRecord, type Lead } from "../orchestration-registry";
 import { leadReportIdentityKeys, leadReportRequestId } from "../orchestration/report-request-id";
 import {
   matchesHistoricalAgyReportCommand,
   reportAttemptScopeMatches,
 } from "../orchestration/report-sources";
-import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
+import {
+  awaitsProviderResume,
+  retainReportTexts,
+  takeHeldReports,
+  type ReportDelivery,
+} from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import { workerReportAttemptProof } from "../worker-report-ledger";
 import {
@@ -477,7 +484,8 @@ export function parkProviderWork(
   // Claims refer to deliverable work. A transferred report's archived views are evidence,
   // and only its live ownership participates. Check before moving or settling any report.
   const reportConflicts = activation ? activationReportConflicts(storedLeads) : new Set<string>();
-  for (const lead of storedLeads) {
+  for (const previous of storedLeads) {
+    const lead = structuredClone(previous);
     const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
     const owner = session(lead.sessionId)?.agent === agent;
     const lanes = new Set(
@@ -586,6 +594,34 @@ export function parkProviderWork(
       });
     }
     lead.revision++;
+    const writes = ["report:provider:park-or-retain"];
+    const objectId = stableJson([
+      previous.sessionId,
+      previous.createdAt,
+      previous.revision,
+      agent,
+      activation,
+      previous.reportDeliveries,
+      previous.providerParkedReports,
+      previous.pendingReports,
+      previous.pendingReportParts,
+      lead.reportDeliveries,
+      lead.providerParkedReports,
+      lead.pendingReports,
+      lead.pendingReportParts,
+    ]);
+    const authority = transitionAuthority({
+      kind: "report",
+      action: "park",
+      identity: "match",
+      source: db.isTransaction ? "independent" : "missing",
+      attempted: false,
+      hasTarget: false,
+      objectId,
+      writeSet: writes,
+    });
+    if (authority.effect !== "allow-park") throw new Error("control-outcome-unconfirmed");
+    consumeTransitionPermit(authority.permit, "park", objectId, writes);
     db.prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?").run(
       JSON.stringify(lead),
       lead.sessionId,
@@ -598,7 +634,6 @@ export function parkProviderWork(
         "SELECT session_id,record FROM claude_host_states WHERE session_id>=? AND session_id<?",
       )
       .all(SERIAL_QUEUE_PREFIX, `${SERIAL_QUEUE_PREFIX}\uffff`) as StoredRow[];
-    const update = db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?");
     for (const { session_id, record } of rows) {
       const id = session_id.slice(SERIAL_QUEUE_PREFIX.length, session_id.lastIndexOf(":"));
       if (!matches(id)) continue;
@@ -627,7 +662,12 @@ export function parkProviderWork(
         queue.reason = previousReason;
       } else for (const item of queue.work) if (item.status === "claimed") item.status = "pending";
       queue.revision++;
-      update.run(JSON.stringify(queue), session_id);
+      const proposed = JSON.stringify(queue);
+      authorizeQueueStoreCommit(db, session_id, record, proposed);
+      db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+        proposed,
+        session_id,
+      );
     }
   }
   if (hasTable(db, "managed_usage_limits")) {

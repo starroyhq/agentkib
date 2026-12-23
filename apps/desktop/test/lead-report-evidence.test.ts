@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
+import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
 import { reportDeliveryBoundary } from "../../../packages/backend/src/orchestration/lead-report-wait";
 
 it.each(["open", "held before attempt", "held before settlement"] as const)(
@@ -27,7 +28,7 @@ it.each(["open", "held before attempt", "held before settlement"] as const)(
       reportDeliveries: [{ reportId, text: "Report payload" }],
     });
     const report = lead.reportDeliveries![0]!;
-    const boundary = reportDeliveryBoundary(registry, lead, report);
+    const boundary = reportDeliveryBoundary(registry, lead, report, countLeadAutoTurn);
     const hold = () => {
       expect(
         registry.delayReportDelivery(lead, report, Date.now(), {
@@ -40,15 +41,14 @@ it.each(["open", "held before attempt", "held before settlement"] as const)(
     const attempt = registry.beginReportAttempt(lead, report);
     if (state === "held before settlement") hold();
 
-    const countTurn = vi.fn(() => true);
-    const outcome = attempt ? boundary.settle(countTurn) : undefined;
+    const outcome = attempt ? boundary.settle(true) : undefined;
     const reopened = new LeadRegistry(root, "boot").observeLead(lead.sessionId)!;
 
     expect(Boolean(attempt)).toBe(state !== "held before attempt");
     if (state === "open") {
-      expect(outcome).toBe("changed");
+      expect(outcome).toBe("delivered");
       expect(reopened.reportDeliveries).toEqual([]);
-      expect(countTurn).toHaveBeenCalledTimes(1);
+      expect(reopened.autoTurns).toBe(1);
     } else {
       expect(outcome).toBeUndefined();
       expect(reopened.reportDeliveries).toEqual([
@@ -58,7 +58,7 @@ it.each(["open", "held before attempt", "held before settlement"] as const)(
           failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
         }),
       ]);
-      expect(countTurn).not.toHaveBeenCalled();
+      expect(reopened.autoTurns).toBe(0);
     }
   },
 );

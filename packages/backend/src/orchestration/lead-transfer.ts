@@ -1,3 +1,4 @@
+import { authorizeLeadReportCommit } from "./report-transition-authority";
 import {
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
@@ -336,11 +337,18 @@ export function commitLeadTransfer(
     const open = openReportBatch(next);
     if (open) sealReportBatch(open);
     prepare?.(source, next, database, todos);
+    authorizeLeadReportCommit(database, targetSessionId, null, next);
     database
       .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
       .run(targetSessionId, JSON.stringify(next));
     moveLeadChildren(database, source, next, todos);
     // The normal release path withdraws unstarted Worker tasks. Transfer keeps them intact.
+    authorizeLeadReportCommit(
+      database,
+      sessionId,
+      readStoredLead(database, sessionId) ?? null,
+      null,
+    );
     database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
     const result: ProjectAgentLeadTransferResult = {
       accepted: true,

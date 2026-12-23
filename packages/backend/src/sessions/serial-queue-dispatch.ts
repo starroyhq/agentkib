@@ -1,6 +1,7 @@
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
 import { observeAttempt, permits } from "./evidence-adjudication";
-import { transitionAuthority } from "./transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { stableJson } from "./control-fingerprint";
 import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
@@ -252,11 +253,16 @@ export function assertSerialQueueWrite(
     : registrationObserved || versioned.status !== "legacy"
       ? "M"
       : "P";
-  if (
-    transitionAuthority({ kind: "facts", facts: { ...permits, H, G }, action: "claim" }).effect !==
-    "allow-claim"
-  )
+  const subject = stableJson([key, state.bootId, state.revision, item, request]);
+  const decision = transitionAuthority({
+    kind: "facts",
+    facts: { ...permits, H, G },
+    action: "claim",
+    binding: { subject, writes: ["queue:item:dispatch"] },
+  });
+  if (decision.effect !== "allow-claim" || !decision.permit)
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  consumeTransitionPermit(decision.permit, "claim", subject, ["queue:item:dispatch"]);
 }
 
 /** Both adapter outcomes are interpreted against the same immutable claim and current input. */
@@ -392,6 +398,73 @@ export function assertSerialQueueCandidate(
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
+export function authorizeSerialQueuePreparation(
+  request: {
+    itemId: string;
+    requestId: string;
+    deviceId: string;
+    runtimeBootId: string;
+    expectedRevision: number;
+  },
+  scope: { key: string; runtimeBootId?: string },
+  hostBootId: string,
+  item: Readonly<ClaudeHostWork>,
+  state: Readonly<ClaudeHostState>,
+): void {
+  const subject = stableJson([
+    scope.key,
+    state.bootId,
+    state.revision,
+    request.expectedRevision,
+    item,
+  ]);
+  const decision = transitionAuthority({
+    kind: "queue-prepare",
+    subject,
+    requested: stableJson([request.itemId, request.requestId, request.deviceId]),
+    current: stableJson([item.id, item.requestId, item.deviceId]),
+    bootId: request.runtimeBootId,
+    expectedBootId: scope.runtimeBootId ?? hostBootId,
+  });
+  if (decision.effect !== "allow-prepare") throw new Error("stale-schedule-item");
+  consumeTransitionPermit(decision.permit, "prepare", subject, ["queue:item:claim"]);
+}
+
+export function authorizeSerialQueueChange(
+  database: DatabaseSync,
+  key: string,
+  state: Readonly<ClaudeHostState>,
+  action: "edit" | "withdraw" | "retain" | "recover",
+  before: readonly ClaudeHostWork[],
+  proposal: unknown,
+  writes: readonly string[] = ["queue:order"],
+): void {
+  const subject = stableJson([key, state.bootId, state.revision, before, proposal]);
+  const decision = transitionAuthority({
+    kind: "queue-change",
+    action,
+    subject,
+    inTransaction: database.isTransaction,
+    owned: before.every((item) => state.work.includes(item)),
+    writes,
+  });
+  if (decision.effect !== "allow-queue-change") throw new Error("control-outcome-unconfirmed");
+  consumeTransitionPermit(decision.permit, action, subject, writes);
+}
+
+export function authorizeSerialQueueEdit(
+  database: DatabaseSync,
+  key: string,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  request: { operation: string },
+): void {
+  const action = request.operation === "queue-delete" ? "withdraw" : "edit";
+  authorizeSerialQueueChange(database, key, state, action, [item], request, [
+    `queue:item:${action}`,
+  ]);
+}
+
 type SettlementObservation = {
   dispatchedAt?: number;
   registrationObserved: boolean;
@@ -433,6 +506,18 @@ export function settleRefusedQueueWork(
     )
       return;
   }
+  authorizeSerialQueueChange(
+    database,
+    target.key ?? target.sessionId,
+    state,
+    "withdraw",
+    [item],
+    {
+      worker: refusal.worker,
+      report: refusal.report,
+    },
+    ["queue:item:remove", "queue:item:retain-receipt"],
+  );
   const wake = refusal.report && refusal.returnReport(refusal.report, database);
   state.work = state.work.filter(({ id }) => id !== item.id);
   if (item.originRequestId)
@@ -498,12 +583,16 @@ function settleCurrentSerialAttempt(
         : attempt.noRegistrationProof || row
           ? "preflight-closed"
           : "not-started";
-  const transition = transitionAuthority({
-    kind: "delivery",
+  const subject = stableJson([target, state.bootId, state.revision, item, request, nextId]);
+  const { transition, permit } = transitionAuthority({
+    kind: "checked-delivery",
     stage,
     verdict,
     revoked: attempt.revoked,
-  }).transition!;
+    subject,
+  });
+  if (!permit) throw new Error("control-outcome-unconfirmed");
+  consumeTransitionPermit(permit, transition, subject, [`queue:item:${transition}`]);
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
     item.status = "unknown";

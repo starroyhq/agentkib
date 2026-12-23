@@ -1,3 +1,4 @@
+import { stableJson } from "./control-fingerprint";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -20,9 +21,58 @@ import {
  */
 export type TransitionIntent =
   | {
+      kind: "queue-evidence-write";
+      subject: string;
+      visibleOwner: string;
+      expectedOwner: string;
+      write:
+        | "tail"
+        | "root"
+        | "retain"
+        | "withdrawal"
+        | "attachment"
+        | "prepare"
+        | "dispatch"
+        | "settle";
+    }
+  | {
+      kind: "control-receipt-commit";
+      subject: string;
+      ownerMatches: boolean;
+      inTransaction: boolean;
+    }
+  | {
+      kind: "native-frame";
+      subject: string;
+      deadline: number;
+      observedAt: number;
+    }
+  | {
+      kind: "queue-store";
+      scope: string;
+      previous: QueueStoreVersion | null;
+      next: QueueStoreVersion | null;
+      inTransaction: boolean;
+    }
+  | {
+      kind: "lead-report-commit";
+      previous: Readonly<LeadReportCommitState> | null;
+      proposed: Readonly<LeadReportCommitState> | null;
+      sessionId: string;
+      inTransaction: boolean;
+    }
+  | {
+      kind: "checked-delivery";
+      stage: DeliveryStage;
+      verdict: AttemptTransition;
+      revoked: boolean;
+      subject: string;
+    }
+  | {
       kind: "facts";
       facts: Readonly<EvidenceVector>;
       action: TransitionAction;
+      binding?: { subject: string; writes: readonly string[] };
       proposal?: "ordinary" | "replace";
       proposalValid?: boolean;
     }
@@ -55,8 +105,40 @@ export type TransitionIntent =
       result: Readonly<Record<string, unknown>>;
     }
   | {
+      kind: "migration-write";
+      action: "prepare" | "claim" | "handoff" | "recover";
+      subject: string;
+      inTransaction: boolean;
+      nativeRequestId: string;
+      journalRequestId: string;
+      writes: readonly string[];
+    }
+  | {
+      kind: "queue-prepare";
+      subject: string;
+      requested: string;
+      current: string;
+      bootId: string;
+      expectedBootId: string;
+    }
+  | {
+      kind: "queue-change";
+      action: "edit" | "withdraw" | "retain" | "recover";
+      subject: string;
+      inTransaction: boolean;
+      owned: boolean;
+      writes: readonly string[];
+    }
+  | {
+      kind: "queue-admission";
+      subject: string;
+      runtimeBootId: string;
+      currentRuntimeBootId: string;
+      identifiersAvailable: boolean;
+    }
+  | {
       kind: "report";
-      action: "dispatch" | "attempt" | "take" | "settle" | "transfer" | "recover" | "return";
+      action: TransitionReportAction;
       identity: "match" | "stale-report" | "identity-changed";
       source: "independent" | "missing";
       attempted: boolean;
@@ -65,6 +147,26 @@ export type TransitionIntent =
       objectId: string;
       writeSet: readonly string[];
     };
+
+export type TransitionReportAction =
+  | "dispatch"
+  | "attempt"
+  | "take"
+  | "settle"
+  | "transfer"
+  | "recover"
+  | "return"
+  | "briefing"
+  | "clear"
+  | "park";
+
+export type LeadReportCommitState = {
+  sessionId: string;
+  createdAt: string;
+  revision: number;
+  reports: Readonly<Record<string, unknown>>;
+};
+type QueueStoreVersion = { revision: number; bootId?: string; payload: string };
 
 export type TransitionAction =
   | "admit"
@@ -99,29 +201,49 @@ export type TransitionEffect =
   | "allow-handoff"
   | "allow-withdraw"
   | "allow-recover"
+  | "allow-migration-write"
   | "allow-native-write"
   | "allow-attempt"
   | "allow-dispatch"
   | "allow-take"
   | "allow-settle"
   | "allow-transfer"
-  | "allow-return";
+  | "allow-return"
+  | "allow-briefing"
+  | "allow-clear"
+  | "allow-park"
+  | "allow-lead-report-commit"
+  | "allow-queue-store"
+  | "allow-control-receipt-commit"
+  | "allow-queue-evidence-write"
+  | "allow-queue-change";
+
+const permitBrand = Symbol("transition-permit");
 
 export type TransitionPermit = {
   readonly objectId: string;
   readonly action: string;
   readonly writeSet: readonly string[];
-  consumed: boolean;
+  readonly [permitBrand]: true;
 };
 
-export function issueTransitionPermit(
+const outstandingPermits = new WeakSet<TransitionPermit>();
+
+function issueTransitionPermit(
   action: string,
   objectId: string,
   writeSet: readonly string[],
 ): TransitionPermit {
   if (!objectId || !writeSet.length || writeSet.some((value) => !value))
     throw new Error("invalid-transition-permit");
-  return { objectId, action, writeSet: [...writeSet], consumed: false };
+  const permit = Object.freeze({
+    objectId,
+    action,
+    writeSet: Object.freeze([...writeSet]),
+    [permitBrand]: true as const,
+  });
+  outstandingPermits.add(permit);
+  return permit;
 }
 
 export function consumeTransitionPermit(
@@ -131,14 +253,14 @@ export function consumeTransitionPermit(
   writeSet: readonly string[],
 ): void {
   if (
-    permit.consumed ||
+    !outstandingPermits.has(permit) ||
     permit.action !== action ||
     permit.objectId !== objectId ||
     permit.writeSet.length !== writeSet.length ||
     permit.writeSet.some((value, index) => value !== writeSet[index])
   )
     throw new Error("transition-permit-mismatch");
-  permit.consumed = true;
+  outstandingPermits.delete(permit);
 }
 
 export function assertManagedReceipt(
@@ -157,7 +279,7 @@ export function assertManagedReceipt(
   if (decision.effect === "receipt-reject") throw new Error("invalid-managed-transition-receipt");
 }
 
-export function reportTransitionDecision(intent: Extract<TransitionIntent, { kind: "report" }>) {
+function decideReport(intent: Extract<TransitionIntent, { kind: "report" }>) {
   if (intent.identity === "stale-report")
     return { effect: "reject" as const, reason: "stale-report" as const };
   if (intent.identity === "identity-changed")
@@ -176,23 +298,8 @@ export function reportTransitionDecision(intent: Extract<TransitionIntent, { kin
   };
 }
 
-export function assertNativeFrameWrite(): void {
-  const decision = transitionAuthority({
-    kind: "facts",
-    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
-    action: "native-write",
-  });
-  if (decision.effect !== "allow-native-write") throw new Error("native-write-not-authorized");
-}
-
-export function assertActionEffect(action: TransitionAction): void {
-  const decision = transitionAuthority({
-    kind: "facts",
-    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
-    action,
-  });
-  if (decision.effect !== `allow-${action}`)
-    throw new Error(`transition-action-not-authorized:${action}`);
+export function reportTransitionDecision(intent: Extract<TransitionIntent, { kind: "report" }>) {
+  return transitionAuthority(intent);
 }
 
 export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> =
@@ -200,6 +307,7 @@ export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = A
     effect: TransitionEffect;
     verdict?: T;
     transition?: DeliveryTransition;
+    permit?: TransitionPermit;
   };
 
 const effectForVerdict: Readonly<Record<AttemptTransition, TransitionEffect>> = {
@@ -218,7 +326,28 @@ const effectForEvidence: Readonly<
   reject: "reject",
 };
 
-/** Evaluate one intent. This function is deliberately pure and side-effect free. */
+/** Evaluate immutable facts and issue permission for one matching write. */
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-change" }>,
+): { effect: "allow-queue-change"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-evidence-write" }>,
+): { effect: "allow-queue-evidence-write"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "control-receipt-commit" }>,
+): { effect: "allow-control-receipt-commit"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "native-frame" }>,
+): { effect: "allow-native-write"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-store" }>,
+): { effect: "allow-queue-store"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "lead-report-commit" }>,
+): { effect: "allow-lead-report-commit"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "checked-delivery" }>,
+): { effect: DeliveryTransition; transition: DeliveryTransition; permit?: TransitionPermit };
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "attempt" }>,
 ): TransitionDecision<AttemptTransition>;
@@ -234,21 +363,109 @@ export function transitionAuthority(
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "managed-receipt" }>,
 ): { effect: "receipt-accepted" | "receipt-hold" | "receipt-reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "report" }>,
+): ReturnType<typeof decideReport>;
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "migration-write" }>,
+): { effect: "allow-migration-write"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-prepare" }>,
+): { effect: "allow-prepare"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-admission" }>,
+): { effect: "allow-admit"; permit: TransitionPermit } | { effect: "reject" };
 export function transitionAuthority(intent: TransitionIntent): TransitionDecision<
   AttemptTransition | EvidenceVerdict
 > & {
   effect: TransitionEffect;
+  permit?: TransitionPermit;
 } {
   if (intent.kind === "delivery") {
     const transition = queueDeliveryTransition(intent.stage, intent.verdict, intent.revoked);
     return { effect: transition, transition };
   }
 
+  if (intent.kind === "native-frame") {
+    if (intent.observedAt >= intent.deadline) return { effect: "reject" };
+    return {
+      effect: "allow-native-write",
+      permit: issueTransitionPermit("native-write", intent.subject, ["native:frame"]),
+    };
+  }
+
+  if (intent.kind === "control-receipt-commit") {
+    if (!intent.ownerMatches || !intent.inTransaction) return { effect: "reject" };
+    return {
+      effect: "allow-control-receipt-commit",
+      permit: issueTransitionPermit("settle", intent.subject, ["command:receipt"]),
+    };
+  }
+
+  if (intent.kind === "queue-evidence-write") {
+    if (!intent.visibleOwner || intent.visibleOwner !== intent.expectedOwner)
+      return { effect: "reject" };
+    return {
+      effect: "allow-queue-evidence-write",
+      permit: issueTransitionPermit(intent.write, intent.subject, [`command:${intent.write}`]),
+    };
+  }
+
+  if (intent.kind === "lead-report-commit") {
+    const { previous, proposed, sessionId } = intent;
+    if (
+      !intent.inTransaction ||
+      (previous && previous.sessionId !== sessionId) ||
+      (proposed && proposed.sessionId !== sessionId) ||
+      (previous && proposed && previous.revision > proposed.revision)
+    )
+      return { effect: "reject" };
+    const before = previous?.reports ?? {};
+    const after = proposed?.reports ?? {};
+    const writes = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+      .sort()
+      .filter((key) => stableJson(before[key]) !== stableJson(after[key]));
+    if (previous && proposed && previous.createdAt !== proposed.createdAt && writes.length)
+      return { effect: "reject" };
+    return {
+      effect: "allow-lead-report-commit",
+      permit: issueTransitionPermit(
+        "lead-report-commit",
+        stableJson([sessionId, previous, proposed]),
+        writes.length ? writes : ["unchanged"],
+      ),
+    };
+  }
+
+  if (intent.kind === "queue-store") {
+    const { scope, previous, next } = intent;
+    if (
+      !intent.inTransaction ||
+      !scope ||
+      (next && !Number.isSafeInteger(next.revision)) ||
+      (previous && next && previous.revision > next.revision)
+    )
+      return { effect: "reject" };
+    return {
+      effect: "allow-queue-store",
+      permit: issueTransitionPermit("queue-store", stableJson([scope, previous, next]), [
+        "queue:stored-state",
+      ]),
+    };
+  }
+
+  if (intent.kind === "checked-delivery") {
+    const transition = queueDeliveryTransition(intent.stage, intent.verdict, intent.revoked);
+    return {
+      effect: transition,
+      transition,
+      permit: issueTransitionPermit(transition, intent.subject, [`queue:item:${transition}`]),
+    };
+  }
+
   if (intent.kind === "activation") {
     if (intent.durable === "settled") return { effect: "settle-delivery" };
     if (intent.durable === "successor") return { effect: "reserve-successor" };
-    if (intent.requireConfirmation || intent.durable === "unknown")
-      return { effect: "activation-hold" };
     return { effect: "activation-hold" };
   }
 
@@ -273,7 +490,42 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     };
   }
 
-  if (intent.kind === "report") return reportTransitionDecision(intent);
+  if (intent.kind === "report") return decideReport(intent);
+
+  if (intent.kind === "migration-write") {
+    if (!intent.inTransaction || intent.nativeRequestId !== intent.journalRequestId)
+      return { effect: "reject" };
+    return {
+      effect: "allow-migration-write",
+      permit: issueTransitionPermit(intent.action, intent.subject, intent.writes),
+    };
+  }
+
+  if (intent.kind === "queue-prepare") {
+    if (intent.requested !== intent.current || intent.bootId !== intent.expectedBootId)
+      return { effect: "reject" };
+    return {
+      effect: "allow-prepare",
+      permit: issueTransitionPermit("prepare", intent.subject, ["queue:item:claim"]),
+    };
+  }
+
+  if (intent.kind === "queue-change") {
+    if (!intent.inTransaction || !intent.owned) return { effect: "reject" };
+    return {
+      effect: "allow-queue-change",
+      permit: issueTransitionPermit(intent.action, intent.subject, intent.writes),
+    };
+  }
+
+  if (intent.kind === "queue-admission") {
+    if (!intent.identifiersAvailable || intent.runtimeBootId !== intent.currentRuntimeBootId)
+      return { effect: "reject" };
+    return {
+      effect: "allow-admit",
+      permit: issueTransitionPermit("admit", intent.subject, ["queue:item:insert"]),
+    };
+  }
 
   if (intent.kind === "facts") {
     const verdict = adjudicateEvidence(
@@ -285,6 +537,14 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     return {
       effect: effect === "allow" ? (`allow-${intent.action}` as TransitionEffect) : effect,
       verdict,
+      ...(effect === "allow" &&
+        intent.binding && {
+          permit: issueTransitionPermit(
+            intent.action,
+            intent.binding.subject,
+            intent.binding.writes,
+          ),
+        }),
     };
   }
   const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);

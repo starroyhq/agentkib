@@ -4,7 +4,8 @@ import {
   queueRootEvidence,
   usesQueuePrivateEvidence,
 } from "./queue-private-evidence";
-import { assertActionEffect } from "./transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { stableJson } from "./control-fingerprint";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -73,10 +74,14 @@ export function personalSendAdmission(
 
 export function appendSessionQueueInput(
   state: ClaudeHostState,
+  database: DatabaseSync,
+  scope: { sessionId: string; runtimeBootId: string; expectedRevision: number },
   item: Pick<
     ClaudeHostWork,
-    "id" | "input" | "requiresAttachments" | "deviceId" | "originRequestId" | "workerReview"
-  >,
+    "id" | "input" | "requiresAttachments" | "deviceId" | "workerReview"
+  > & {
+    originRequestId: string;
+  },
   storageLimitReason?: string,
   attemptId = randomUUID() as string,
 ) {
@@ -96,6 +101,8 @@ export function appendSessionQueueInput(
       64 * 1024 * 1024
   )
     throw new Error(storageLimitReason);
+  if (!authorizeQueueInsertion(database, state, scope, work, work.id === work.originRequestId))
+    throw new Error(REMOTE_ERROR_CODES.invalidInput);
   state.work.push(work);
   return {
     id: work.id,
@@ -103,6 +110,35 @@ export function appendSessionQueueInput(
     clientUserMessageId: work.originRequestId,
     status: "pending" as const,
   };
+}
+
+export function authorizeQueueInsertion(
+  database: DatabaseSync,
+  state: ClaudeHostState,
+  scope: { sessionId: string; runtimeBootId: string; expectedRevision: number },
+  proposed: ClaudeHostWork,
+  itemIsOrigin = false,
+): boolean {
+  const ids = [
+    proposed.id,
+    proposed.requestId,
+    ...(itemIsOrigin ? [] : [proposed.originRequestId!]),
+  ];
+  const subject = stableJson([scope, state.bootId, state.revision, proposed]);
+  const decision = transitionAuthority({
+    kind: "queue-admission",
+    subject,
+    runtimeBootId: scope.runtimeBootId,
+    currentRuntimeBootId: state.bootId,
+    identifiersAvailable:
+      proposed.originRequestId !== undefined &&
+      (!itemIsOrigin || proposed.id === proposed.originRequestId) &&
+      !state.work.some(({ id, requestId }) => ids.includes(id) || ids.includes(requestId)) &&
+      queueIdsAvailable(database, ids),
+  });
+  if (decision.effect !== "allow-admit") return false;
+  consumeTransitionPermit(decision.permit, "admit", subject, ["queue:item:insert"]);
+  return true;
 }
 
 /** All eligible personal submissions before a FIFO attempt share one retry on the same revision. */
@@ -146,7 +182,6 @@ export function enqueuePersonalSend(
   | { ack: Record<string, unknown>; appended: false }
   | { ack: Record<string, unknown>; appended: true; itemId: string }
   | undefined {
-  assertActionEffect("admit");
   const {
     sessionId,
     requestId,
@@ -187,12 +222,12 @@ export function enqueuePersonalSend(
 
   const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
   const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
-  if (!queueIdsAvailable(database, [requestId, attemptId]))
-    throw new Error(REMOTE_ERROR_CODES.invalidInput);
   // Queue edits can replace originRequestId. The item ID keeps its admission binding.
   const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
   const queuedSubmission = appendSessionQueueInput(
     state,
+    database,
+    { sessionId, runtimeBootId, expectedRevision },
     item,
     policy.storageLimitReason,
     attemptId,

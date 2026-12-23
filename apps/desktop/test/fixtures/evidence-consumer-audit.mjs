@@ -198,9 +198,9 @@ export const consumerEdges = [
     "SerialSessionQueue.schedule / assertSerialPreflight",
     "O、I、D、当前内容版、有效许可属主与暂停态",
     "不创建或替换许可，旧许可只按原绑定结清。",
-    agy,
-    "queue lineage successor send / reject twice / healthy",
-    "queue lineage successor send / reject twice / historical fork without role",
+    queue,
+    "binds a queue.prepare ticket to its exact item, request, device, revision, and boot",
+    "rejects queue.prepare when the current queue item is no longer the ticket owner",
   ),
   edge(
     "queue.replay",

@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
@@ -38,6 +39,14 @@ export function recordAntigravityPromptTerminal(
       !sharedSlotLeaseMatches(database, lease)
     )
       return;
+    authorizeQueueEvidenceWrite("retain", claim.sessionId, current.binding.sessionId, [
+      claim,
+      binding.createdAt,
+      lease.leaseEpoch,
+      lease.hostInstanceId,
+      terminal,
+      originalDatabase,
+    ]);
     const changed = database
       .prepare(
         `UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?),'$.cliDatabaseIdentity',?)

@@ -209,7 +209,7 @@ function classify(
       kind: "facts",
       facts: { ...permits, H: candidate.personalQueue === "unverified" ? "X" : "P" },
       action: "recover",
-    }).effect !== "allow-admit"
+    }).effect !== "allow-recover"
   )
     return blocked("old-outcome-unconfirmed");
   const prepared = row.claim_version === 1 && row.phase === "prepared" && row.result === null;

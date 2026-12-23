@@ -147,10 +147,13 @@ const locations = {
     ],
   ],
   "queue.clear-body": [
-    ["sessions/serial-queue-dispatch.ts", 'if (verdict === "accepted") return true;'],
     [
       "sessions/serial-queue-dispatch.ts",
       'if (transition === "settle-delivery") return "accepted";',
+    ],
+    [
+      "agents/claude/claude-serial-settlement.ts",
+      'completeClaudeHostWork(',
     ],
   ],
   "queue.withdraw": [

@@ -39,6 +39,7 @@ import {
   unavailableSessionSnapshot,
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
+import { reconcileCodexCompletion } from "./session-stream/terminal-evidence";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -1224,6 +1225,7 @@ export class SessionStreamHub {
         return { ...item, ...live };
       return item;
     });
+    items = reconcileCodexCompletion(source.snapshot, { ...next, items });
     const ids = new Set(items.map((item) => item.id));
     let nativeToolIds: Set<unknown> | undefined;
     const activeTurn =

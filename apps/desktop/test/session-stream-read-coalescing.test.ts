@@ -430,6 +430,58 @@ describe("session stream snapshot reads", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it.each(["new source", "unscoped replacement", "explicit abort", "removed turn", "active turn"])(
+    "retires Codex completion evidence on %s",
+    async (change) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const scope = change === "unscoped replacement" ? undefined : "a".repeat(22);
+      const live = {
+        sessionId,
+        executionMode: scope ? "codex-managed" : "codex-follower",
+        status: "idle",
+      };
+      const input = { id: "input", turn_id: turnId, kind: "user-message", content: "Question" };
+      const marker = {
+        id: `codex-turn-end:${turnId}`,
+        turn_id: turnId,
+        kind: "agent-message",
+        content: null,
+        turn_meta: { outcome: "completed" },
+      };
+      const read = vi
+        .fn()
+        .mockResolvedValue({ live, items: [input], completeItems: true, blockSourceScope: scope });
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      hub.publish(sessionId, "item-upsert", marker, live);
+      const current = {
+        live: change === "active turn" ? { ...live, status: "running", turnId } : live,
+        items:
+          change === "removed turn"
+            ? []
+            : change === "explicit abort"
+              ? [{ ...input, turn_meta: { outcome: "aborted" } }]
+              : change === "unscoped replacement"
+                ? [{ ...input, content: "Replaced text" }]
+                : [input],
+        completeItems: true,
+        blockSourceScope: change === "new source" ? "b".repeat(22) : scope,
+      };
+      read.mockResolvedValue(current);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(notify.mock.lastCall?.[0]).toMatchObject({
+        type: "snapshot",
+        payload: {
+          items: current.items,
+          removedItemIds: change === "removed turn" ? [input.id, marker.id] : [marker.id],
+          removedTurnIds: change === "removed turn" ? [turnId] : [],
+        },
+      });
+    },
+  );
+
   it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
     vi.useFakeTimers();
     const live = {

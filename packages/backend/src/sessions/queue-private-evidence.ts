@@ -300,17 +300,23 @@ function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, orig
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
     // An independent target can exclude this item. An unbound older withdrawal
     // cannot: the list of settled IDs is bounded and may already have been pruned.
+    const modern = withdrawalShape.safeParse(proof);
+    // A legible target in a malformed envelope is still ambiguous. Exclude
+    // another item only when the withdrawal's own target evidence is consistent.
     if (
-      proof?.kind === "withdraw" &&
-      typeof proof.itemId === "string" &&
-      proof.itemId !== item.id &&
-      (withdrawal === undefined || withdrawal.itemId === proof.itemId)
+      modern.success &&
+      modern.data.itemId !== item.id &&
+      (withdrawal === undefined || withdrawal.itemId === modern.data.itemId)
     )
       continue;
     if (
       proof === undefined &&
-      typeof withdrawal?.itemId === "string" &&
-      withdrawal.itemId !== item.id
+      id.safeParse(withdrawal?.originRequestId).success &&
+      id.safeParse(withdrawal?.itemId).success &&
+      id.safeParse(withdrawal?.initialRequestId).success &&
+      id.safeParse(withdrawal?.attemptRequestId).success &&
+      withdrawal?.itemId !== item.id &&
+      withdrawal?.originRequestId !== origin.requestId
     )
       continue;
     return true;

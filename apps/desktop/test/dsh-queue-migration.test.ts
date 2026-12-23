@@ -1025,6 +1025,7 @@ describe("DSH queue migration journal", () => {
     { edits: 2, change: "remove predecessor" },
     { edits: 2, change: "fork the edition chain" },
     { edits: 2, change: "disconnect an extra committed edition" },
+    { edits: 0, change: "lose cut and queue migration marker" },
     { edits: 0, change: "lose migration root private proof" },
     { edits: 0, change: "lose migration root and tail proof" },
     { edits: 0, change: "replace signed journal and input" },
@@ -1200,6 +1201,7 @@ describe("DSH queue migration journal", () => {
       "remove predecessor",
       "fork the edition chain",
       "disconnect an extra committed edition",
+      "lose cut and queue migration marker",
       "lose migration root private proof",
       "lose migration root and tail proof",
       "replace signed journal and input",
@@ -1302,6 +1304,13 @@ describe("DSH queue migration journal", () => {
         if (change === "remove current edit identity") delete current.dshQueueMigration!.edit;
         else current.input = "First";
       });
+    if (change === "lose cut and queue migration marker")
+      first.stateStore.update(target.key, (state, db) => {
+        expect(
+          db.prepare("DELETE FROM dsh_queue_migrations WHERE request_id=?").run(origin).changes,
+        ).toBe(1);
+        delete state.work[0]!.dshQueueMigration;
+      });
     const { input: expectedInput, requiresAttachments } = stored().work[0]!;
     const reopened = queue("reopened-boot");
     const migration = new DshQueueMigration(reopened.stateStore);
@@ -1375,7 +1384,9 @@ describe("DSH queue migration journal", () => {
       requiresAttachments,
       status: clean ? "succeeded" : change.endsWith("write") ? "unknown" : "pending",
     });
-    if (change === "replace signed journal and input")
+    if (change === "lose cut and queue migration marker")
+      expect(migration.read(target, origin)).toBeNull();
+    else if (change === "replace signed journal and input")
       expect(migration.read(target, origin)).toEqual({
         ...journalBefore,
         signature: signCopy({

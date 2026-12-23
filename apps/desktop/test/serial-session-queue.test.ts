@@ -6476,7 +6476,7 @@ describe("released serial queue evidence", () => {
         onTestFinished(() => db.close());
         const command = (id: string) =>
           db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id);
-        if (agent === "antigravity") {
+        if (f.mode === "antigravity-acp-managed") {
           // Exercise the live ACP admission encoder too. Old releases persisted its
           // fingerprint but allocated a random v4 and carried no private proof.
           f.live({ status: "running" });

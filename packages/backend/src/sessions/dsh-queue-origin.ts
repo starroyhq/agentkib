@@ -326,13 +326,23 @@ function reclaimedDshQueueOrigin(
   const ordinary = { canReplace: true };
   if (scope.executionMode !== "dsh-follower") return ordinary;
   const anchor = item.dshQueueMigration;
-  if (!hasJournal(db)) return anchor === undefined ? ordinary : undefined;
-  const rows = db
-    .prepare(`SELECT scope,request_id,record FROM dsh_queue_migrations
+  const rows = hasJournal(db)
+    ? db
+        .prepare(`SELECT scope,request_id,record FROM dsh_queue_migrations
     WHERE request_id=? OR CASE WHEN json_valid(record) THEN json_extract(record,'$.queueId') END=?`)
-    .all(typeof item.originRequestId === "string" ? item.originRequestId : "", String(item.id));
+        .all(typeof item.originRequestId === "string" ? item.originRequestId : "", String(item.id))
+    : [];
   const stored = rows[0];
-  if (!stored) return anchor === undefined ? ordinary : undefined;
+  if (!stored) {
+    // The native root survives eviction of its mutable queue projection. Do
+    // not reinterpret a migrated item as ordinary if both the cut row and its
+    // projection are missing.
+    if (anchor !== undefined) return;
+    const privateEvidence = readQueuePrivateEvidence(db, item, scope);
+    return privateEvidence.status === "verified" && privateEvidence.migration
+      ? undefined
+      : ordinary;
+  }
   if (rows.length !== 1 || !scope.key || !scope.nativeId) return;
   const record = readQueueFact(String(stored.record));
   const parsed = rowShape.safeParse(record);

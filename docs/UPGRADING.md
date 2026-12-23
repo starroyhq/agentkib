@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0404"></a>
+
+### Updating to 0.40.4
+
+Use the normal desktop update path from 0.40.3. After a Codex conversation is handed back, the queue shows its read status. If the last readable items are still displayed, wait for the next verified read before editing them. The queue refreshes after AgentKib verifies access again. Existing pauses and pending items are preserved.
+
 <a id="updating-to-0403"></a>
 
 ### Updating to 0.40.3
@@ -345,6 +351,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0404"></a>
+
+### 更新至 0.40.4
+
+从 0.40.3 走常规桌面更新。Codex 会话交还后，待发队列会显示读取状态。上次读到的条目若仍显示，请等本次读取成功后再编辑。AgentKib 重新核实读取权限后会刷新队列，原有暂停和待发项保留。
 
 <a id="更新至-0403"></a>
 

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { sessionResultProjectors } from "../../../packages/backend/src/session-provider";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { initializeProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -107,7 +108,7 @@ it.each(["ordinary", "members", "nomembers"] as const)(
         (db) => readQueuePrivateEvidence(db, heldDraft, { ...scope, executionMode: mode }).status,
       ),
     ).toBe("invalid");
-    expect(queue.list(sessionId).data).toEqual([
+    expect(sessionResultProjectors["queue-list"](agent, queue.list(sessionId)).data).toEqual([
       expect.objectContaining({
         id: heldDraft.id,
         requestId: heldDraft.requestId,
@@ -117,7 +118,6 @@ it.each(["ordinary", "members", "nomembers"] as const)(
         actions: {
           update: { available: false, reason: "control-outcome-unconfirmed" },
           delete: { available: true },
-          reorder: { available: false, reason: "control-outcome-unconfirmed" },
         },
       }),
     ]);

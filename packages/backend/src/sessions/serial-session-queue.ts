@@ -472,9 +472,6 @@ export class SerialSessionQueue {
                 : item.status === "pending" || item.status === "unknown"
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-            ...(held && {
-              reorder: { available: false, reason: heldQueueReason },
-            }),
           },
         };
       }),

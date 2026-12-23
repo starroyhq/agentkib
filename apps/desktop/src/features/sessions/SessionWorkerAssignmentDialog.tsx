@@ -40,6 +40,7 @@ import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { refreshConversationCatalog } from "./conversation-catalog";
 import { worktreeLabel } from "./session-labels";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
+import { useWorkerRemoval, workerRemovalBlocked } from "./worker-removal";
 
 type Candidate = {
   sessionId: string;
@@ -49,6 +50,7 @@ type Candidate = {
 };
 
 type AssignmentOptions = {
+  removalRevision: number;
   capable: boolean;
   remaining: number;
   reason?: string | null;
@@ -69,6 +71,7 @@ async function assignmentOptions(
   bridge: ReturnType<typeof desktopApi>,
   sessionId: string,
   candidateIds: string[],
+  removalRevision: number,
 ): Promise<AssignmentOptions> {
   const value = (await bridge.claude.request({
     operation: "lead-assignment-options",
@@ -86,6 +89,7 @@ async function assignmentOptions(
     throw new Error("invalid-lead-assignment-options");
   const { capable, remaining, reason, eligibility, candidates } = value as AssignmentOptions;
   return {
+    removalRevision,
     capable,
     remaining,
     reason,
@@ -262,6 +266,9 @@ function WorkerAssignmentDialog({
   const dialogs = useAppDialogs();
   const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
+  const { store: removal, lead: removalForLead } = useWorkerRemoval();
+  const removalSnapshot = removalForLead(session.id);
+  const removalRevision = removalSnapshot.revision;
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
     id: number;
@@ -343,7 +350,7 @@ function WorkerAssignmentDialog({
       row.orchestration?.role ?? null,
     ]),
   );
-  const requestKey = JSON.stringify([scopeKey, candidateStateKey]);
+  const requestKey = JSON.stringify([scopeKey, candidateStateKey, removalRevision]);
   const [readInstance, setReadInstance] = useState(() => ({
     key: requestKey,
     id: 1,
@@ -388,7 +395,9 @@ function WorkerAssignmentDialog({
       let attempt = 0;
       while (true) {
         try {
-          return { value: await assignmentOptions(bridge, session.id, candidateIds) };
+          return {
+            value: await assignmentOptions(bridge, session.id, candidateIds, removalRevision),
+          };
         } catch (error) {
           // Failure code, retry policy, and recovery kind do not depend on UI locale;
           // display phrases are localized in render so locale sync never re-reads eligibility.
@@ -466,6 +475,7 @@ function WorkerAssignmentDialog({
     candidateKey,
     currentRead.id,
     requestKey,
+    removalRevision,
     revokeTrustAuthorization,
     scope,
     session.id,
@@ -489,6 +499,7 @@ function WorkerAssignmentDialog({
   async function change(
     params: Record<string, unknown>,
     resumeSessions: readonly { id: string; title: string }[] = [],
+    onSettled?: () => void,
   ) {
     const attemptedWorkers = Array.isArray(params.workers)
       ? params.workers.filter((id): id is string => typeof id === "string")
@@ -510,6 +521,12 @@ function WorkerAssignmentDialog({
           )
         : undefined;
       if (!stillCurrent() || (resumeSessions.length && !workspaceResumeTickets)) return;
+      if (
+        attemptedWorkers.some((id) =>
+          workerRemovalBlocked(removal.getLead(session.id), id, options?.removalRevision),
+        )
+      )
+        return;
       // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.
       pending.current = undefined;
       settledReadRef.current = undefined;
@@ -541,18 +558,31 @@ function WorkerAssignmentDialog({
       });
       if (sent) reload();
     } finally {
+      onSettled?.();
       setBusy(false);
     }
   }
 
-  async function remove(candidate: Candidate, title: string) {
-    const confirmed = await dialogs.confirm({
-      title: management.removeWorker,
-      description: management.removeConfirm(title),
-      confirmLabel: management.removeWorker,
-      cancelLabel: management.cancel,
+  async function remove(workerId: string, candidate: Candidate, title: string) {
+    await removal.run({
+      leadId: session.id,
+      workerId,
+      confirm: () =>
+        dialogs.confirm({
+          title: management.removeWorker,
+          description: management.removeConfirm(title),
+          confirmLabel: management.removeWorker,
+          cancelLabel: management.cancel,
+        }),
+      canSubmit: () => dialogOpenRef.current && requestScope.current === scopeKey,
+      submit: (invalidateCandidates) =>
+        change(
+          { operation: "lead-worker-remove", worker: candidate.sessionId },
+          [],
+          invalidateCandidates,
+        ),
+      candidateRevision: options?.removalRevision,
     });
-    if (confirmed) await change({ operation: "lead-worker-remove", worker: candidate.sessionId });
   }
 
   async function openDevinLogin() {
@@ -686,8 +716,9 @@ function WorkerAssignmentDialog({
   const eligible = new Set(
     candidates
       .filter(
-        ({ candidate }) =>
+        ({ row, candidate }) =>
           candidate &&
+          !workerRemovalBlocked(removalSnapshot, row.id, options?.removalRevision) &&
           !candidate.assigned &&
           (!candidateReasonOf(candidate) || isWorkspaceResumeRefusal(candidateReasonOf(candidate))),
       )
@@ -1010,11 +1041,16 @@ function WorkerAssignmentDialog({
                         className="min-w-0 flex-1 justify-start gap-2.5 rounded-md px-2 py-2 text-left font-normal aria-pressed:border-primary"
                         aria-label={title}
                         aria-pressed={checked}
-                        disabled={!candidate || busy || rowBlocked}
+                        disabled={
+                          !candidate ||
+                          busy ||
+                          rowBlocked ||
+                          workerRemovalBlocked(removalSnapshot, row.id, options?.removalRevision)
+                        }
                         onClick={() => {
                           if (!candidate) return;
                           if (candidate.assigned) {
-                            void remove(candidate, title);
+                            void remove(row.id, candidate, title);
                             return;
                           }
                           setSelected(

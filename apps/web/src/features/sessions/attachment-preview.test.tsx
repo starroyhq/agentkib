@@ -120,6 +120,18 @@ describe("local attachment preview", () => {
     });
   });
 
+  it("does not show a read failure when attachment cleanup is rejected after removal", async () => {
+    vi.mocked(state.client.request).mockRejectedValueOnce(new Error("cleanup failed"));
+    render(<SessionComposer />);
+    choose();
+    await waitForUploads();
+    fireEvent.click(screen.getByRole("button", { name: "移除附件: image.png" }));
+    await waitFor(() =>
+      expect(state.client.request).toHaveBeenCalledWith("attachments/delete", expect.anything()),
+    );
+    expect(screen.queryByText("读取失败")).not.toBeInTheDocument();
+  });
+
   it.each(["unmount", "switch", "revoke"])(
     "aborts uploads and releases open previews on %s, ignoring late upload completion",
     async (action) => {

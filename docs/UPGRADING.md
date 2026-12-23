@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0406"></a>
+
+### Updating to 0.40.6
+
+Use the normal desktop update from 0.40.5. If AgentKib asks you to refresh the outgoing queue, wait for the refreshed list before editing it. If an image upload fails while a session is running, retry the upload or remove the failed attachment before queueing the message.
+
 <a id="updating-to-0405"></a>
 
 ### Updating to 0.40.5
@@ -357,6 +363,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0406"></a>
+
+### 更新至 0.40.6
+
+从 0.40.5 走常规桌面更新。如果 AgentKib 提示重新读取待发队列，请等列表刷新后再编辑。会话运行中图片上传失败时，可重试上传或移除失败的附件，再把消息加入队列。
 
 <a id="更新至-0405"></a>
 

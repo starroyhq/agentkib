@@ -62,6 +62,8 @@ export type TransitionIntent =
       attempted: boolean;
       hasTarget: boolean;
       outcome?: "accepted" | "not-dispatched" | "unknown";
+      objectId: string;
+      writeSet: readonly string[];
     };
 
 export type TransitionAction =
@@ -105,6 +107,40 @@ export type TransitionEffect =
   | "allow-transfer"
   | "allow-return";
 
+export type TransitionPermit = {
+  readonly objectId: string;
+  readonly action: string;
+  readonly writeSet: readonly string[];
+  consumed: boolean;
+};
+
+export function issueTransitionPermit(
+  action: string,
+  objectId: string,
+  writeSet: readonly string[],
+): TransitionPermit {
+  if (!objectId || !writeSet.length || writeSet.some((value) => !value))
+    throw new Error("invalid-transition-permit");
+  return { objectId, action, writeSet: [...writeSet], consumed: false };
+}
+
+export function consumeTransitionPermit(
+  permit: TransitionPermit,
+  action: string,
+  objectId: string,
+  writeSet: readonly string[],
+): void {
+  if (
+    permit.consumed ||
+    permit.action !== action ||
+    permit.objectId !== objectId ||
+    permit.writeSet.length !== writeSet.length ||
+    permit.writeSet.some((value, index) => value !== writeSet[index])
+  )
+    throw new Error("transition-permit-mismatch");
+  permit.consumed = true;
+}
+
 export function assertManagedReceipt(
   result: Readonly<Record<string, unknown>>,
   expectedRuntimeBootId?: string,
@@ -134,7 +170,10 @@ export function reportTransitionDecision(intent: Extract<TransitionIntent, { kin
     return { effect: "hold" as const, reason: "outcome-unknown" as const };
   if (intent.action === "return" && intent.hasTarget)
     return { effect: "hold" as const, reason: "missing-evidence" as const };
-  return { effect: `allow-${intent.action}` as const };
+  return {
+    effect: `allow-${intent.action}` as const,
+    permit: issueTransitionPermit(intent.action, intent.objectId, intent.writeSet),
+  };
 }
 
 export function assertNativeFrameWrite(): void {

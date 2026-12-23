@@ -18,7 +18,10 @@ import {
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { reportTransitionDecision } from "../sessions/transition-authority";
+import {
+  consumeTransitionPermit,
+  reportTransitionDecision,
+} from "../sessions/transition-authority";
 
 function members(batch: LeadReportBatch): string[] {
   return [batch.id, ...(batch.mergedIds ?? [])];
@@ -366,6 +369,7 @@ export class LeadReportTransfers {
               }),
             });
             if (authority.effect !== "allow-settle") return;
+            consumeTransitionPermit(authority.permit, "settle", reportId, ["report:settle"]);
             if (state === "delivered") reports.splice(index, 1);
             else {
               const report = reports[index]!;

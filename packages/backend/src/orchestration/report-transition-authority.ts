@@ -45,6 +45,8 @@ export type ReportTransitionFacts = {
   attempted: boolean;
   hasTarget: boolean;
   outcome?: "accepted" | "not-dispatched" | "unknown";
+  objectId: string;
+  writeSet: readonly string[];
 };
 
 function ids(report: Pick<ReportDelivery, "reportId" | "verifyTarget">): readonly string[] {
@@ -90,5 +92,7 @@ export function reportTransitionFacts(evidence: ReportTransitionEvidence): Repor
     attempted: report.attempted === true,
     hasTarget: target !== undefined,
     outcome: evidence.outcome,
+    objectId: evidence.expectedReportId,
+    writeSet: [`report:${evidence.action}`],
   };
 }

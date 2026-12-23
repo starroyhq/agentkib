@@ -9,7 +9,10 @@ import {
 } from "../report-delivery";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { reportTransitionDecision } from "../sessions/transition-authority";
+import {
+  consumeTransitionPermit,
+  reportTransitionDecision,
+} from "../sessions/transition-authority";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
@@ -84,6 +87,7 @@ export function queuedLeadReportAuthority(options: {
         }),
       });
       if (authority.effect !== "allow-take") return "drop";
+      consumeTransitionPermit(authority.permit, "take", itemId, ["report:take"]);
       return lead.deviceId === deviceId &&
         leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
         options.enabled(lead, { ...routing, text })

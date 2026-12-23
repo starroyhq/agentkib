@@ -29,7 +29,7 @@ describe("report transition authority", () => {
             outcome: "accepted",
           }),
         }),
-      ).toEqual({ effect: `allow-${action}` });
+      ).toMatchObject({ effect: `allow-${action}`, permit: { objectId: "r1", action } });
     },
   );
 
@@ -99,9 +99,12 @@ describe("report transition authority", () => {
       source: "independent",
       attempted: false,
       hasTarget: false,
+      objectId: "r1",
+      writeSet: ["report:take"],
     });
-    expect(reportTransitionDecision({ kind: "report", ...facts })).toEqual({
+    expect(reportTransitionDecision({ kind: "report", ...facts })).toMatchObject({
       effect: "allow-take",
+      permit: { objectId: "r1", action: "take" },
     });
   });
 });

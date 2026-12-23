@@ -58,7 +58,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/orchestration-registry.ts` | `Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.` | `lane.continuationClaim` 是可选 JSON 键，与原任务表的续发来源在同一事务中查重并写入。旧记录缺键可读，0.37.6 读取和写回通道时保留该键，账本结构不变。 | 0.37.6 及更早宿主共用的委派记录和托管账本。 | 按 U45 保留至 0.38.0（含），再核对受支持的升级、降级及数据保留范围。 |
 | `packages/backend/src/report-delivery.ts` | `Compatibility: Older hosts ignore the optional delivery deadline and send the batch immediately.` | 常规汇报的可选 `notBefore` 在既有待投递项里。降级时旧宿主会立即发送已有批次，保留批次 ID 和原去重键。 | 支持协作闭环的宿主降级到不识别汇报窗口的版本。 | 支持范围内的宿主均理解可选期限后移除说明。 |
 | `packages/backend/src/orchestration-registry.ts` | `legacyUnconfirmedReports` | 来源离队后，无分段的未尝试批次按原报告 ID 记录 `retained` 和路由阶段的授权变化原因，原文留在本机，主控收到无原文说明。结果未确认的留档由确认阶段的记录区分；正文数组与记录无法逐项对齐，对外展示和移交只用结清记录。 | 0.35.0 起可写入仅有正文和来源通道的批次，含从不支持分段的宿主升级或回退后留下的账本。 | 按 U45 至少保留至 0.38.0（含），且已确认受支持的升级和回退来源不再留下无分段批次或未确认汇报。 |
-| `packages/backend/src/report-delivery.ts` | `legacyUnconfirmedReports` | 共用原文留档写入函数，沿用上行的限额与保留语义。 | 同上。 | 与上行一并移除。 |
+| `packages/backend/src/orchestration/retained-report-text.ts` | `legacyUnconfirmedReports` | 共用原文留档写入函数，沿用上行的限额与保留语义。 | 同上。 | 与上行一并移除。 |
 | `packages/backend/src/orchestration/lead-report-commit.ts` | `legacyUnconfirmedReports` | 拍下既有留档的事务前态，通用主控更新不能直接改写留档。 | 同上。 | 与主控原文留档一并移除。 |
 | `packages/backend/src/orchestration/report-transition-authority.ts` | `legacyUnconfirmedReports` | 校验已离队来源的整组处理仍将原留档正文保存在同一目标中。 | 仍可读的旧留档与既有汇报。 | 与主控原文留档一并移除。 |
 | `packages/backend/src/sessions/transition-authority.ts` | `legacyUnconfirmedReports` | 只有离队、停放和旧格式迁移的专用效果能改动既有留档。 | 同上。 | 与主控原文留档一并移除。 |

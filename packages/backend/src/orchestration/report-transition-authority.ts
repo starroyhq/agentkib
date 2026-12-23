@@ -1,9 +1,10 @@
-import { retainReportTexts, type ReportDelivery } from "../report-delivery";
+import type { ReportDelivery } from "../report-delivery";
 import type { TransitionReportAction } from "../sessions/transition-authority";
 import { stableJson } from "../sessions/control-fingerprint";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead } from "../orchestration-registry";
 import { authorizeReportDraftEffect, reportDraftState } from "./lead-report-commit";
+import { retainReportTexts } from "./retained-report-text";
 
 export type ReportTransitionAction = TransitionReportAction;
 

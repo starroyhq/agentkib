@@ -32,6 +32,8 @@ export type TransitionIntent =
       facts: Pick<EvidenceVector, "H" | "B" | "G" | "W">;
       action: TransitionAction;
       proposalValid?: boolean;
+      stage?: DeliveryStage;
+      revoked?: boolean;
     }
   | {
       kind: "delivery";
@@ -131,5 +133,9 @@ export function transitionAuthority(
     return { effect: effectForEvidence[verdict], verdict };
   }
   const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);
+  if (intent.stage !== undefined) {
+    const transition = queueDeliveryTransition(intent.stage, verdict, intent.revoked === true);
+    return { effect: transition, verdict, transition };
+  }
   return { effect: effectForVerdict[verdict], verdict };
 }

@@ -1,5 +1,12 @@
 import { stableJson } from "./control-fingerprint";
-import type { ReportDelivery } from "../report-delivery";
+import type { ReportDelivery, ReportPart } from "../report-delivery";
+import type { ReportDraftState } from "../orchestration/lead-report-record";
+import {
+  appendReportPart,
+  canAppendReportPart,
+  reportPart,
+  sealReportBatch,
+} from "../orchestration/report-batch";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -323,20 +330,6 @@ const effectForEvidence: Readonly<
   reject: "reject",
 };
 
-type ReportDraftState = Readonly<{
-  reportDeliveries: readonly ReportDelivery[];
-  providerParkedReports: readonly ReportDelivery[];
-  pendingReports: unknown;
-  pendingReportParts: unknown;
-  pendingQuitReports: unknown;
-  deliveringReports: unknown;
-  legacyUnconfirmedReports: unknown;
-  reportRetryable: boolean;
-  autoTurns: number;
-  recentAutoTurns: unknown;
-  autoTurnWarning: unknown;
-}>;
-
 const turnFields = ["autoTurns", "recentAutoTurns", "autoTurnWarning"] as const;
 const heldFields = ["pendingReports", "pendingReportParts"] as const;
 const reportDraftFields = {
@@ -388,8 +381,15 @@ function parkedReportsRestored(before: ReportDraftState, after: ReportDraftState
   const { providerParkedReports: old } = before;
   const { providerParkedReports: next } = after;
   const same = (a: unknown, b: unknown) => stableJson(a) === stableJson(b);
-  if (same(old, next)) return true;
   const remaining = new Set(next.map(({ reportId }) => reportId));
+  const originalActive = new Set(before.reportDeliveries.map(({ reportId }) => reportId));
+  const added = new Set(
+    after.reportDeliveries
+      .map(({ reportId }) => reportId)
+      .filter((reportId) => !originalActive.has(reportId)),
+  );
+  if (old.some(({ reportId }) => remaining.has(reportId) && added.has(reportId))) return false;
+  if (same(old, next)) return true;
   const restored = old.filter(({ reportId }) => !remaining.has(reportId));
   return (
     same(
@@ -399,6 +399,18 @@ function parkedReportsRestored(before: ReportDraftState, after: ReportDraftState
     same(after.reportDeliveries, [...restored, ...before.reportDeliveries]) &&
     heldFields.every((field) => same(before[field], after[field]))
   );
+}
+
+function appendedReportParts(original: Readonly<ReportDelivery>, parts: readonly ReportPart[]) {
+  const base = original.parts ?? [reportPart(original)];
+  const appended: ReportPart[] = [];
+  let index = 0;
+  for (const part of parts) {
+    if (stableJson(part) === stableJson(base[index])) index++;
+    else if (part.sourceLaneIds?.length) appended.push(part);
+    else return;
+  }
+  if (index === base.length) return appended;
 }
 
 function reportDraftDeltaAllowed(
@@ -460,14 +472,25 @@ function reportDraftDeltaAllowed(
       if (added.length || changed.length !== 1 || !reportMembersInOrder(old, next)) return false;
       const original = changed[0]!;
       const sealed = nextReports.get(original.reportId);
-      return (
-        !original.attempted &&
-        !original.verifyTarget &&
-        Number.isFinite(original.notBefore) &&
-        !!sealed &&
-        sealed.notBefore === undefined &&
-        sealed.batchDeadline === original.notBefore
-      );
+      if (
+        original.attempted ||
+        original.verifyTarget ||
+        !Number.isFinite(original.notBefore) ||
+        !sealed ||
+        sealed.notBefore !== undefined ||
+        sealed.batchDeadline !== original.notBefore
+      )
+        return false;
+      const expected = { ...original };
+      sealReportBatch(expected);
+      if (same(expected, sealed)) return true;
+      const appended = sealed.parts && appendedReportParts(original, sealed.parts);
+      if (!appended?.length) return false;
+      for (const part of appended) {
+        if (!canAppendReportPart(expected, part.text)) return false;
+        appendReportPart(expected, part);
+      }
+      return same(expected, sealed);
     }
     case "collect":
       return changed.every(

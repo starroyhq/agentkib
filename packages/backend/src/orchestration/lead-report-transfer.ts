@@ -17,6 +17,7 @@ import { transferWorkerReportViews } from "../worker-report-ledger";
 import { leadReportRequestId } from "./lead-report-identities";
 import {
   authorizeReportDraftEffect,
+  authorizeReportSetEffect,
   commitLeadReportEffect,
   mutateLeadReport,
 } from "./lead-report-commit";
@@ -28,7 +29,6 @@ import {
   type LeadReportTransferState,
 } from "./lead-report-transfer-types";
 import { reportTransitionFacts } from "./report-transition-authority";
-import { stableJson } from "../sessions/control-fingerprint";
 
 function members(batch: LeadReportBatch): string[] {
   return [batch.id, ...(batch.mergedIds ?? [])];
@@ -289,7 +289,7 @@ export class LeadReportTransfers {
       "report:transfer:replace-deliveries",
       ...(views.length ? ["report:transfer:copy-views"] : []),
     ];
-    const objectId = stableJson([
+    const sourceIdentity = [
       source.sessionId,
       source.createdAt,
       source.revision,
@@ -299,10 +299,9 @@ export class LeadReportTransfers {
       next.revision,
       next.deviceId,
       original,
-      deliveries,
       views,
-    ]);
-    const permit = authorizeReportDraftEffect(
+    ];
+    const permit = authorizeReportSetEffect(
       database,
       next,
       {
@@ -318,10 +317,10 @@ export class LeadReportTransfers {
             : "missing",
         attempted: false,
         hasTarget: false,
-        objectId,
         writeSet: writes,
       },
-      { reportDeliveries: deliveries },
+      sourceIdentity,
+      { ...next, reportDeliveries: deliveries },
     );
     if (!permit) throw new Error("control-outcome-unconfirmed");
     commitLeadReportEffect(next, "transfer", permit, () => {
@@ -434,17 +433,7 @@ export class LeadReportTransfers {
               scope: [current.sessionId, current.deviceId, current.createdAt, current.revision],
               writes,
             });
-            const planned = { ...currentReport };
-            delete planned.verifyTarget;
-            if (!expected.mergedIds?.length) delete planned.attempted;
-            delete planned.retryAt;
-            delete planned.failure;
-            const permit = authorizeReportDraftEffect(database, current, facts, {
-              reportDeliveries:
-                state === "delivered"
-                  ? reports.filter((_, candidate) => candidate !== index)
-                  : reports.map((item, candidate) => (candidate === index ? planned : item)),
-            });
+            const permit = authorizeReportDraftEffect(database, current, facts);
             if (!permit) return;
             commitLeadReportEffect(current, "settle", permit, () => {
               if (state === "delivered") reports.splice(index, 1);

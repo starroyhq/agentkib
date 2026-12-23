@@ -8,16 +8,20 @@ import {
   defaultLeadScope,
 } from "../../../packages/backend/src/orchestration-registry";
 import {
+  authorizeReportDraftEffect,
   commitLeadReportEffect,
   mutateLeadReport,
   openLeadReportDraft,
   saveLeadWithReportCommit,
   type ReportDraftEvidence,
 } from "../../../packages/backend/src/orchestration/lead-report-commit";
-import { permitReportRemoval } from "../../../packages/backend/src/orchestration/report-transition-authority";
+import {
+  permitReportRemoval,
+  reportTransitionFacts,
+} from "../../../packages/backend/src/orchestration/report-transition-authority";
 import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
 import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestration/lead-report-wait";
-import { sealReportBatch } from "../../../packages/backend/src/report-delivery";
+import { appendReportPart, sealReportBatch } from "../../../packages/backend/src/report-delivery";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
@@ -86,6 +90,45 @@ it.each(["matching", "different", "earlier revision", "same revision after rollb
     } else {
       expect(perform).toThrow("managed-report-effect-required");
       expect(reread()).toEqual(afterPreparation);
+    }
+  },
+);
+
+it.each(["first", "second"] as const)(
+  "derives removal from one report fact when a caller supplies a conflicting plan (%s)",
+  (remove) => {
+    const { registry, sessionId, reread, before } = fixture();
+    const perform = () =>
+      registry.updateReports(sessionId, (lead, _keys, database) => {
+        const facts = reportTransitionFacts({
+          action: "clear",
+          currentGeneration: lead.createdAt,
+          report: lead.reportDeliveries![0]!,
+          expectedReportId: first.reportId,
+          expectedText: first.text,
+          expectedReportIds: [first.reportId],
+          hasIndependentSource: true,
+          scope: [lead.sessionId, lead.createdAt, lead.deviceId, lead.revision],
+          writes: ["report:delivery:remove"],
+        });
+        const plan = { reportDeliveries: [remove === "first" ? second : first] };
+        const evidence: ReportDraftEvidence = Reflect.apply(authorizeReportDraftEffect, undefined, [
+          database,
+          lead,
+          facts,
+          plan,
+        ]);
+        if (!evidence) throw new Error("managed-report-effect-required");
+        commitLeadReportEffect(lead, "clear", evidence!, () => {
+          lead.reportDeliveries!.splice(remove === "first" ? 0 : 1, 1);
+        });
+      });
+    if (remove === "first") {
+      perform();
+      expect(reread()).toMatchObject({ reportDeliveries: [second], revision: before.revision + 1 });
+    } else {
+      expect(perform).toThrow("managed-report-effect-required");
+      expect(reread()).toEqual(before);
     }
   },
 );
@@ -207,25 +250,44 @@ it.each(["release", "rollback"] as const)(
 it.each([
   "restore parked",
   "discard parked",
+  "duplicate parked",
   "seal open",
+  "append sourced details while sealing",
   "repeat seal",
   "reorder while sealing",
+  "mark attempted while sealing",
+  "replace text while sealing",
+  "append unattributed details while sealing",
+  "serialize a different report",
 ] as const)("preserves the exact member transitions of resume or seal (%s)", (kind) => {
   const { registry, sessionId, reread, before } = fixture();
   const perform = () =>
     registry.update(sessionId, (lead) => {
       if (kind.includes("parked")) {
         mutateLeadReport(lead, "resume", () => {
-          if (kind === "restore parked")
+          if (kind !== "discard parked")
             lead.reportDeliveries!.unshift(...lead.providerParkedReports!);
-          delete lead.providerParkedReports;
+          if (kind !== "duplicate parked") delete lead.providerParkedReports;
         });
         return;
       }
       mutateLeadReport(lead, "seal", () => {
         sealReportBatch(lead.reportDeliveries![0]!);
         if (kind === "reorder while sealing") lead.reportDeliveries!.reverse();
+        if (kind === "mark attempted while sealing") lead.reportDeliveries![0]!.attempted = true;
+        if (kind === "replace text while sealing") lead.reportDeliveries![0]!.text = "replacement";
+        if (kind.includes("details"))
+          appendReportPart(lead.reportDeliveries![0]!, {
+            text: "verified detail",
+            occurredAt: 1_000,
+            sourceLaneIds: kind === "append sourced details while sealing" ? ["lane"] : undefined,
+          });
       });
+      if (kind === "serialize a different report") {
+        Object.defineProperty(lead.reportDeliveries![0], "toJSON", {
+          value: () => ({ reportId: first.reportId, text: "replacement" }),
+        });
+      }
       if (kind === "repeat seal")
         mutateLeadReport(lead, "seal", () => sealReportBatch(lead.reportDeliveries![0]!));
     });
@@ -233,6 +295,14 @@ it.each([
     perform();
     expect(reread().reportDeliveries).toEqual([parked, first, second]);
     expect(reread().providerParkedReports).toBeUndefined();
+  } else if (kind === "append sourced details while sealing") {
+    perform();
+    expect(reread().reportDeliveries?.[0]).toMatchObject({
+      reportId: first.reportId,
+      text: `${first.text}\n\nverified detail`,
+      sourceLaneIds: ["lane"],
+      batchDeadline: first.notBefore,
+    });
   } else if (kind === "seal open" || kind === "repeat seal") {
     perform();
     expect(reread().reportDeliveries).toEqual([

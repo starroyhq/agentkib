@@ -3,40 +3,13 @@ import {
   compactHeldReports,
   orderUsageBacklog,
   sealReportBatch,
-  removeUnattemptedReportParts,
   reportRetryDelay,
-  retainReportTexts,
-  withheldReportNotice,
   type ReportDelivery,
   type ReportFailure,
 } from "../report-delivery";
 import { mutateLeadReport } from "./lead-report-commit";
 
-export const departedReportFailure = {
-  phase: "route",
-  code: "report-authorization-changed",
-} as const;
-
-export function pruneUnattemptedReports(
-  lead: Lead,
-  removedLaneIds: ReadonlySet<string>,
-  addLeadRecord: typeof recordLead,
-): void {
-  removeUnattemptedReportParts(lead, removedLaneIds, (report) => {
-    const canSplit = Boolean(report.parts?.length);
-    addLeadRecord(
-      lead,
-      "report-delivery",
-      null,
-      report.reportId,
-      canSplit ? "not-dispatched" : "retained",
-      departedReportFailure,
-    );
-    if (canSplit) return [];
-    retainReportTexts(lead, [report.text]);
-    return [withheldReportNotice(lead, report)];
-  });
-}
+export { pruneUnattemptedReports } from "./pruned-report-batches";
 
 export function deferLeadReport(
   lead: Lead,

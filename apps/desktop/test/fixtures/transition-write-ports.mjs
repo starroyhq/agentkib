@@ -544,12 +544,12 @@ const groups = [
     "orchestration-registry.ts",
     "pruneDepartedReportSources",
     "permit",
-    permit("permitReportRemoval(database, current"),
+    permit("issueReportDraftEffect(database, current", "orchestration/lead-report-commit.ts"),
     ["this.updateMatchingReport( lead, report,", "this.updateMatchingReport(lead, report,"],
   ],
   [
-    "orchestration-registry.ts",
-    "pruneDepartedReportSources",
+    "orchestration/lead-report-commit.ts",
+    "prepareDepartedReportRemoval",
     "pure",
     "Build detached report edits. The original transaction admits the affected members and checks the final projection.",
     [
@@ -619,7 +619,7 @@ const groups = [
     ],
   ],
   [
-    "report-delivery.ts",
+    "orchestration/report-batch.ts",
     "removeUnattemptedReportParts",
     "pure",
     "Only compute retained report parts in memory. LeadRegistry submits the resulting report delta through saveLeadWithReportCommit.",

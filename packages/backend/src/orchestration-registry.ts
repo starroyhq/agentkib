@@ -1,7 +1,6 @@
 import {
   compactLeadReportDraft,
   deferLeadReport,
-  departedReportFailure,
   pruneUnattemptedReports,
 } from "./orchestration/lead-report-drafts";
 import { LEAD_DEFAULTS, type LeadScope } from "./orchestration/lead-scope";
@@ -15,12 +14,13 @@ export {
   type LeadApproval,
   type LeadScope,
 } from "./orchestration/lead-scope";
-import { permitReportRemoval } from "./orchestration/report-transition-authority";
+import type { LeadReportFields } from "./orchestration/lead-report-record";
 import {
   commitLeadReportEffect,
   mutateLeadReport,
   openLeadReportDraft,
   returnedReportDeliveries,
+  prepareDepartedReportRemoval,
   saveLeadWithReportCommit,
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
@@ -49,12 +49,8 @@ import {
   forgetReleasedWorkerSession,
   retainReleasedWorkerTasks,
 } from "./orchestration/released-worker-tasks";
-import type {
-  ProjectAgentAutoTurnWarning,
-  ProjectAgentLeadTransferInput,
-} from "@agentkib/runtime-protocol";
+import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
-import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   readWorkerRestartWindow,
@@ -121,12 +117,10 @@ import {
 } from "./orchestration/report-sources";
 import {
   awaitsProviderResume,
-  retainReportTexts,
   type LeadReportCanSend,
   migrateReportDelivery,
   type ReportDelivery,
   type ReportFailure,
-  type ReportPart,
 } from "./report-delivery";
 
 /**
@@ -216,15 +210,7 @@ export type LeadRecord = {
   roleChange?: WorkerRoleChange;
 };
 
-export type QuitReport = {
-  laneId: string;
-  turnId: string;
-  text: string;
-  /** The provider may have accepted the report. Do not retry automatically. */
-  attempted?: true;
-};
-
-export type Lead = {
+export type Lead = LeadReportFields & {
   version: 1;
   /** The Claude Code session that directs the lanes. */
   sessionId: string;
@@ -241,26 +227,9 @@ export type Lead = {
   resumeOnMessage?: true;
   scope: LeadScope;
   notice?: WorkerNotice;
-  autoTurns: number;
-  recentAutoTurns?: number[];
-  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   lanes: Lane[];
   records: LeadRecord[];
   reportKeysImported?: true;
-  /** Reports held while delegation is paused, sent together when it resumes. */
-  pendingReports: string[];
-  pendingReportParts?: Array<ReportPart[] | null>;
-  /** Legacy same-version flag used to recognize a confirmed unattempted delivery. */
-  reportRetryable?: boolean;
-  /** A recovery batch may have reached the provider if the host stopped before its reply. */
-  deliveringReports?: string[];
-  reportDeliveries?: ReportDelivery[];
-  /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
-  providerParkedReports?: ReportDelivery[];
-  /** Report bodies held out of delivery because replay or selective delivery is unsafe. */
-  legacyUnconfirmedReports?: string[];
-  /** Quit status survives a restart and has its own delivery rules. */
-  pendingQuitReports?: QuitReport[];
 };
 
 export type LeadReleaseOptions = {
@@ -1129,19 +1098,18 @@ export class LeadRegistry {
         lead,
         report,
         (current, index, database) => {
-          const entry = current.reportDeliveries![index]!;
-          const proposal = structuredClone(current);
-          const affected = proposal.reportDeliveries![index]!;
-          if (affected.attempted)
-            affected.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
-          else pruneUnattemptedReports(proposal, departed, addLeadRecord);
-          const permit = permitReportRemoval(database, current, entry, report, "retain", {
-            next: proposal,
-            departed,
-          });
-          if (!permit) return;
-          commitLeadReportEffect(current, "clear", permit, () => {
-            Object.assign(current, proposal);
+          const draft = prepareDepartedReportRemoval(
+            database,
+            current,
+            index,
+            report,
+            true,
+            false,
+            addLeadRecord,
+          );
+          if (!draft) return;
+          commitLeadReportEffect(current, "clear", draft.permit, () => {
+            Object.assign(current, draft.proposal);
           });
           return true;
         },
@@ -1152,48 +1120,18 @@ export class LeadRegistry {
     const id = report.reportId;
     const refused = this.#refusedReports.has(id);
     const changed = this.updateMatchingReport(lead, report, (current, index, database) => {
-      const entry = current.reportDeliveries![index]!;
-      const stillDeparted = new Set(
-        entry.sourceLaneIds?.filter((laneId) => !current.lanes.some((lane) => lane.id === laneId)),
+      const draft = prepareDepartedReportRemoval(
+        database,
+        current,
+        index,
+        report,
+        false,
+        refused,
+        addLeadRecord,
       );
-      if (!stillDeparted.size || !awaitsProviderResume(entry)) return;
-      const disposition = !entry.attempted ? "remove" : refused ? "renew" : "retain";
-      const proposal = structuredClone(current);
-      const affected = proposal.reportDeliveries![index]!;
-      if (!affected.attempted) pruneUnattemptedReports(proposal, stillDeparted, addLeadRecord);
-      else if (!refused) {
-        proposal.reportDeliveries!.splice(index, 1);
-        retainReportTexts(proposal, [affected.text]);
-        addLeadRecord(proposal, "report-delivery", null, id, "retained", {
-          phase: "confirmation",
-          code: "control-outcome-unconfirmed",
-        });
-      } else {
-        delete affected.attempted;
-        pruneUnattemptedReports(proposal, stillDeparted, addLeadRecord);
-        if (proposal.reportDeliveries?.includes(affected)) {
-          // The original ID may already bind the old body in the receipt or report-view ledger.
-          addLeadRecord(
-            proposal,
-            "report-delivery",
-            null,
-            id,
-            "not-dispatched",
-            departedReportFailure,
-          );
-          affected.reportId = randomUUID();
-          delete affected.failure;
-          delete affected.attempts;
-          delete affected.retryAt;
-        }
-      }
-      const permit = permitReportRemoval(database, current, entry, report, disposition, {
-        next: proposal,
-        departed: stillDeparted,
-      });
-      if (!permit) return;
-      return commitLeadReportEffect(current, "clear", permit, () => {
-        Object.assign(current, proposal);
+      if (!draft) return;
+      return commitLeadReportEffect(current, "clear", draft.permit, () => {
+        Object.assign(current, draft.proposal);
         return true;
       });
     });

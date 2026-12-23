@@ -163,9 +163,7 @@ export function prependLeadTransferBriefing(
     ],
     writes,
   });
-  const permit = authorizeReportDraftEffect(database, lead, facts, {
-    reportDeliveries: [briefing, ...(lead.reportDeliveries ?? [])],
-  });
+  const permit = authorizeReportDraftEffect(database, lead, facts);
   if (!permit) throw new Error("control-outcome-unconfirmed");
   commitLeadReportEffect(lead, "briefing", permit, () =>
     (lead.reportDeliveries ??= []).unshift(briefing),

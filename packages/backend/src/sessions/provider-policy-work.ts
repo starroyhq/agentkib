@@ -2,15 +2,13 @@ import { commitQueueStoreChange } from "./queue-store-commit";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import {
-  authorizeReportDraftEffect,
+  authorizeReportSetEffect,
   commitLeadReportEffect,
   openLeadReportDraft,
-  reportDraftState,
   saveLeadWithReportCommit,
 } from "../orchestration/lead-report-commit";
 import { observeAttempt, permits } from "./evidence-adjudication";
 import { transitionAuthority } from "./transition-authority";
-import { stableJson } from "./control-fingerprint";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -627,23 +625,15 @@ export function parkProviderWork(
     );
     if (!changed) continue;
     const writes = ["report:provider:park-or-retain"];
-    const objectId = stableJson([
+    const sourceIdentity = [
       previous.sessionId,
       previous.createdAt,
       previous.revision,
       agent,
       activation,
-      previous.reportDeliveries,
-      previous.providerParkedReports,
-      previous.pendingReports,
-      previous.pendingReportParts,
-      proposal.reportDeliveries,
-      proposal.providerParkedReports,
-      proposal.pendingReports,
-      proposal.pendingReportParts,
-    ]);
+    ];
     openLeadReportDraft(db, lead);
-    const permit = authorizeReportDraftEffect(
+    const permit = authorizeReportSetEffect(
       db,
       lead,
       {
@@ -652,10 +642,10 @@ export function parkProviderWork(
         source: db.isTransaction ? "independent" : "missing",
         attempted: false,
         hasTarget: false,
-        objectId,
         writeSet: writes,
       },
-      reportDraftState(proposal),
+      sourceIdentity,
+      proposal,
     );
     if (!permit) throw new Error("control-outcome-unconfirmed");
     commitLeadReportEffect(lead, "park", permit, () =>

@@ -4,7 +4,7 @@ import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { DatabaseSync } from "node:sqlite";
 import { permitReportRemoval, reportTransitionFacts } from "./report-transition-authority";
 import { leadReportRequestId } from "./report-request-id";
-import { authorizeReportDraftEffect, commitLeadReportEffect } from "./lead-report-commit";
+import { authorizeReportSettlement, commitLeadReportEffect } from "./lead-report-commit";
 import { planLeadAutoTurn, type LeadAutoTurnPlan } from "./lead-auto-turn-plan";
 
 export function settleLeadReportDelivery(
@@ -43,10 +43,7 @@ export function settleLeadReportDelivery(
         writes,
       });
       const turn = countTurn ? planLeadAutoTurn(current) : undefined;
-      const permit = authorizeReportDraftEffect(database, current, facts, {
-        reportDeliveries: current.reportDeliveries!.filter((_, candidate) => candidate !== index),
-        turn,
-      });
+      const permit = authorizeReportSettlement(database, current, facts, turn);
       if (!permit) return;
       const counted = commitLeadReportEffect(current, "settle", permit, () => {
         current.reportDeliveries!.splice(index, 1);

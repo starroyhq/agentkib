@@ -672,6 +672,7 @@ describe("desktop embedded conversation", () => {
         csrfToken: "local",
         bootId: "boot",
         experimentalEnabled: true,
+        sendAdmissionVersion: initial.sendAdmissionVersion,
         device: {
           id: "local",
           name: "Desktop",
@@ -1037,6 +1038,147 @@ describe("desktop embedded conversation", () => {
       expect(await screen.findByText("Existing Claude history")).toBeVisible();
       return fixture;
     }
+
+    it.each([false, true])(
+      "keeps Claude host admission and the send button in agreement during a focus read (busy=%s)",
+      async (busy) => {
+        const locale = "en-US";
+        const words = conversationWords(locale);
+        const current: Live = { ...live(), sendAdmissionVersion: 1 };
+        const reads = new Set<string>();
+        const finishHistory = deferred<void>();
+        const finishLive = deferred<void>();
+        let foreground = false;
+        const { bridge } = await open(current, locale, false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            const operation = path.split("?")[0];
+            if (foreground && operation === "events") {
+              reads.add(operation);
+              await finishHistory.promise;
+            }
+            if (foreground && operation === "live") {
+              reads.add(operation);
+              await finishLive.promise;
+              if (busy) return { status: 409, body: { error: "operation_busy" } };
+            }
+            if (operation === "send")
+              return {
+                status: 200,
+                body: {
+                  accepted: true,
+                  requestId: (body as { requestId: string }).requestId,
+                  sessionId: current.sessionId,
+                  turnId: "fresh-turn",
+                },
+              };
+            return original(path, body);
+          });
+        });
+        const sent = () => vi.mocked(bridge.request).mock.calls.filter(([path]) => path === "send");
+        const draft = screen.getByRole("textbox", { name: words.message });
+        const text = "Keep the Claude draft while checking the connection";
+        fireEvent.change(draft, { target: { value: text } });
+        const send = screen.getByRole("button", { name: words.send });
+        await waitFor(() => expect(send).toBeEnabled());
+
+        foreground = true;
+        try {
+          act(() => window.dispatchEvent(new Event("focus")));
+          await waitFor(() => expect(reads).toEqual(new Set(["events", "live"])));
+          await act(async () => finishLive.resolve());
+          const disabled = send.hasAttribute("disabled");
+          await act(async () => fireEvent.click(send));
+          if (busy) {
+            expect(sent()).toHaveLength(0);
+            expect(draft).toHaveValue(text);
+            expect(disabled).toBe(true);
+          } else {
+            expect(disabled).toBe(false);
+            expect(sent()).toEqual([
+              ["send", expect.objectContaining({ sessionId: current.sessionId, text })],
+            ]);
+          }
+        } finally {
+          foreground = false;
+          await act(async () => {
+            finishLive.resolve();
+            finishHistory.resolve();
+          });
+        }
+      },
+    );
+
+    it("disables Claude send while a background workspace rebind awaits verification", async () => {
+      vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+      sessionStorage.clear();
+      const locale = "en-US";
+      const words = conversationWords(locale);
+      const current: Live = { ...live(), workspaceId: "workspace", sendAdmissionVersion: 1 };
+      const { bridge } = claudeBridge(current);
+      const request = vi.mocked(bridge.request);
+      const original = request.getMockImplementation()!;
+      let catalog = (await original("catalog")).body as ConversationCatalog;
+      let receiveCatalog!: (next: ConversationCatalog) => void;
+      const verification = deferred<void>();
+      request.mockImplementation(async (path, body) => {
+        const operation = path.split("?")[0];
+        if (operation === "catalog") return { status: 200, body: catalog };
+        if (operation === "live" && current.workspaceId === "moved") await verification.promise;
+        return original(path, body);
+      });
+      render(
+        <EmbeddedConversation
+          client={
+            new WebClient(
+              undefined,
+              { type: "same-origin" },
+              createDesktopConversationAdapter(() => bridge),
+            )
+          }
+          sessionId={current.sessionId}
+          locale={locale}
+          observeCatalog={(receive) => {
+            receiveCatalog = receive;
+            return () => {};
+          }}
+          onSessionChange={vi.fn()}
+        />,
+      );
+      expect(await screen.findByText("Existing Claude history")).toBeVisible();
+      const draft = screen.getByRole("textbox", { name: words.message });
+      const send = screen.getByRole("button", { name: words.send });
+      const text = "Keep the message while the session moves";
+      fireEvent.change(draft, { target: { value: text } });
+      await waitFor(() => expect(send).toBeEnabled());
+
+      try {
+        await act(async () => {
+          current.workspaceId = "moved";
+          current.revision = 11;
+          catalog = {
+            ...catalog,
+            workspaces: [{ id: "moved", name: "Moved project", path: "/isolated/moved" }],
+            sessions: catalog.sessions.map((row) => ({ ...row, workspace_id: "moved" })),
+          };
+          receiveCatalog(catalog);
+        });
+        await waitFor(() =>
+          expect(
+            vi
+              .mocked(bridge.subscribe)
+              .mock.calls.filter(([sessionId]) => sessionId === current.sessionId),
+          ).toHaveLength(2),
+        );
+        await act(async () => fireEvent.click(send));
+        expect(request.mock.calls.filter(([path]) => path === "send")).toHaveLength(0);
+        expect(draft).toHaveValue(text);
+        expect(send).toBeDisabled();
+      } finally {
+        await act(async () => verification.resolve());
+      }
+    });
 
     it("moves a locked draft and attachment out of the original desktop session", async ({
       onTestFinished,

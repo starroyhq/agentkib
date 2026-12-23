@@ -34,7 +34,7 @@ import {
   type NativeCoverage,
   type HistoryReadAttempt,
 } from "@agentkib/conversation-state";
-import { isBusyRead } from "./session-read-retry";
+import { isBusyRead, isControlAccessRefusal } from "./session-read-retry";
 import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
 
 export type EarlierHistoryFlight = {
@@ -138,17 +138,6 @@ type SessionHistoryBinding = {
   setError: (error: boolean) => void;
 };
 
-function invalidatesAccess(error: ApiError) {
-  return (
-    error.status === 401 ||
-    error.status === 403 ||
-    error.code === REMOTE_ERROR_CODES.accessEnded ||
-    error.code === REMOTE_ERROR_CODES.accessChanged ||
-    error.code === REMOTE_ERROR_CODES.staleBoot ||
-    error.code === "incompatible_protocol"
-  );
-}
-
 export function useSessionHistoryRead({
   client,
   excludedIds,
@@ -176,7 +165,7 @@ export function useSessionHistoryRead({
       setNotice({ generation: g, cacheEpoch: coverage.historyCacheEpoch, failure });
       setError(true);
       // A transcript error cannot invalidate a healthy live stream or its controls.
-      if (error instanceof ApiError && invalidatesAccess(error)) {
+      if (error instanceof ApiError && isControlAccessRefusal(error)) {
         fail(error, g);
         return "access";
       }
@@ -224,7 +213,7 @@ export function useSessionHistoryRead({
           const { reason } = conversationHistoryFailure(error);
           if (
             cursor &&
-            !(error instanceof ApiError && invalidatesAccess(error)) &&
+            !(error instanceof ApiError && isControlAccessRefusal(error)) &&
             (reason === REMOTE_ERROR_CODES.staleCursor ||
               reason === REMOTE_ERROR_CODES.transcriptCursorStale)
           )

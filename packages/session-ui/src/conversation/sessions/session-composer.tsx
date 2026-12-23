@@ -1,3 +1,4 @@
+import type { ControlEvidenceCheck } from "./session-send-admission";
 import { pendingScope } from "./pending-controls";
 import {
   sessionMessageLimit,
@@ -135,6 +136,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     setMessage: (message: string) => void;
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
+    captureControlEvidence?: () => ControlEvidenceCheck;
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
@@ -271,8 +273,7 @@ export function SessionComposer({
   const canSend = (sessionCanSend || workspaceResume) && !providerDisabled && !degradedWriteBlocked;
   const canStop = sessionCanStop && !providerDisabled && !degradedWriteBlocked;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
-  // U118: Unknown outcomes never lock the composer input, send button, or attachments.
-  const sendOutcomePending = false;
+  const sendOutcomePending = false; // U118 keeps the composer available after unknown outcomes.
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
   const isClaude = current?.agent === "claude-code";
@@ -860,6 +861,7 @@ export function SessionComposer({
     }
     const direct = action === "send" && (!mapped || mapped.action === "send");
     if (direct ? !directSendReady || !canSend : !controlReady) return;
+    const admissionAtClick = direct ? session.captureControlEvidence?.() : undefined;
     const refusal = decision?.refusal;
     if (refusal && !(mapped && feature(mapped.action)?.available)) {
       setCommandNotice({
@@ -921,7 +923,10 @@ export function SessionComposer({
         setWaitingForSettings(true);
         const context = snapshotSendDraft();
         settingsRefused = !(await settings);
-        if (requestGeneration !== generation.current) {
+        if (
+          requestGeneration !== generation.current ||
+          (admissionAtClick && !admissionAtClick({ send: !workspaceResume }))
+        ) {
           session.keepRefusedSend?.(
             selected,
             {
@@ -955,6 +960,7 @@ export function SessionComposer({
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
               prompt: commandPrompt(locale, mapped.prompt),
+              admissionAtClick,
               ...resumeConsent,
               ...sendDraft,
             })
@@ -964,6 +970,7 @@ export function SessionComposer({
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
                   continuationInput,
+                  admissionAtClick,
                   ...resumeConsent,
                   ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),

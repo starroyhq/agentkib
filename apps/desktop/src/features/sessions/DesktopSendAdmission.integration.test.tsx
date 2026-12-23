@@ -6,6 +6,7 @@ import {
   ApiError,
   WebClient,
   type Access,
+  type ConversationCatalog,
   type ConversationClientBridge,
   type ConversationEvent,
   type Live,
@@ -24,7 +25,7 @@ import { useSessionController } from "./conversation/desktop-session-controller"
 
 type Scenario = {
   id: string;
-  agent: string;
+  agent: ConversationCatalog["sessions"][number]["agent"];
   client: string;
   executionMode: Live["executionMode"];
   hostSendAdmissionVersion: number | null;
@@ -76,6 +77,7 @@ async function open(
     attachments?: boolean;
     queueReply?: () => Promise<unknown>;
     queueKinds?: { image: boolean; files: boolean };
+    observeCatalog?: boolean;
   },
 ) {
   const {
@@ -115,11 +117,13 @@ async function open(
     ...((hostSendAdmissionVersion || recovery) && { runtimeBootId: "runtime" }),
   };
   let observedLive = shownLive;
-  let catalogWorkspace = "workspace";
+  let catalogWorkspace: string | undefined = "workspace";
   let now = 0;
   let sending = false;
-  const pendingReads: Partial<Record<"live" | "events", () => Promise<Live | undefined>>> = {};
-  function holdNextRead(kind: "live" | "events", observed?: Live) {
+  const pendingReads: Partial<
+    Record<"live" | "events" | "catalog", () => Promise<Live | undefined>>
+  > = {};
+  function holdNextRead(kind: "live" | "events" | "catalog", observed?: Live) {
     const entered = deferred<void>();
     const leave = deferred<void>();
     pendingReads[kind] = () => {
@@ -128,6 +132,32 @@ async function open(
     };
     return { entered: entered.promise, release: leave.resolve, fail: leave.reject };
   }
+  let receiveCatalog: ((catalog: ConversationCatalog) => void) | undefined;
+  let sessionSubscriptions = 0;
+  let holdSnapshot: Promise<void> | undefined;
+  const catalog = (): ConversationCatalog => ({
+    indexEnabled: true,
+    complete: true,
+    sessions:
+      catalogWorkspace === undefined
+        ? []
+        : [
+            {
+              id: shownLive.sessionId,
+              agent: scenario.agent,
+              availability: "readable",
+              workspace_id: catalogWorkspace,
+              archived: false,
+              sidechain: false,
+            },
+          ],
+  });
+  const observeCatalog = (receive: (catalog: ConversationCatalog) => void) => {
+    receiveCatalog = receive;
+    return () => {
+      receiveCatalog = undefined;
+    };
+  };
   let holdCapabilities: (() => Promise<void>) | undefined;
   let notifyControl: (() => void) | undefined;
   let notifyStreamUnavailable: (() => void) | undefined;
@@ -183,7 +213,7 @@ async function open(
         queueDeletes.push(body);
         return respond({ accepted: true });
       }
-      if (operation === "live" || operation === "events") {
+      if (operation === "live" || operation === "events" || operation === "catalog") {
         const hold = pendingReads[operation];
         delete pendingReads[operation];
         if (hold) {
@@ -205,20 +235,7 @@ async function open(
           ...(current?.status === "running" && { sendEnabled: false, status: "running" }),
         });
       }
-      if (operation === "catalog")
-        return respond({
-          indexEnabled: true,
-          sessions: [
-            {
-              id: shownLive.sessionId,
-              agent: scenario.agent,
-              availability: "readable",
-              workspace_id: catalogWorkspace,
-              archived: false,
-              sidechain: false,
-            },
-          ],
-        });
+      if (operation === "catalog") return respond(catalog());
       if (operation === "events") return respond({ events: [...events], warnings: [] });
       if (operation === "managed/queue" || operation === "codex/queue")
         return respond({
@@ -251,7 +268,10 @@ async function open(
     },
     stream(id, handlers) {
       let closed = false;
+      const snapshotWait = id ? holdSnapshot : undefined;
       if (id) {
+        sessionSubscriptions++;
+        holdSnapshot = undefined;
         let seq = 0;
         notifyControl = () => handlers.event("control-changed", JSON.stringify({ sessionId: id }));
         notifyStreamUnavailable = () => handlers.event("unavailable", "{}");
@@ -270,18 +290,17 @@ async function open(
               payload,
             }),
           );
-        emitLive = (patch) => {
-          observedLive = { ...observedLive, ...patch };
-          emit("state", patch);
-        };
+        emitLive = (patch) => emit("state", patch);
         emitItem = (item) => {
           events.push(item);
           emit("item-upsert", item);
         };
       }
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
         if (closed) return;
         handlers.open();
+        if (snapshotWait) await snapshotWait;
+        if (closed) return;
         if (id)
           handlers.event(
             "session-event",
@@ -306,7 +325,11 @@ async function open(
   };
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
   const view = renderHook(() => {
-    const session = useSessionController({ client, embedded: true });
+    const session = useSessionController({
+      client,
+      embedded: true,
+      observeCatalog: recovery?.observeCatalog ? observeCatalog : undefined,
+    });
     const queueScope = useQueueReadBoundary({
       ...session,
       current: session.sessions.find((item) => item.id === session.selected),
@@ -335,8 +358,25 @@ async function open(
     revokeSend: () => {
       access.device!.send = false;
     },
-    setCatalogWorkspace(workspace: string) {
+    setCatalogWorkspace(workspace: string | undefined) {
       catalogWorkspace = workspace;
+    },
+    publishCatalog() {
+      if (!receiveCatalog) throw new Error("Missing catalog observer");
+      receiveCatalog(catalog());
+    },
+    captureLiveFrame() {
+      const emit = emitLive!;
+      const snapshot = observedLive;
+      return (patch: Partial<Live>) => emit({ ...snapshot, ...patch });
+    },
+    get sessionSubscriptions() {
+      return sessionSubscriptions;
+    },
+    holdNextSnapshot() {
+      const leave = deferred<void>();
+      holdSnapshot = leave.promise;
+      return leave.resolve;
     },
     publishItem: (item: ConversationEvent) => emitItem!(item),
     calls,
@@ -401,7 +441,10 @@ async function open(
         { historyReferences: [quote], resourceSelections: [Symbol("selected file")] },
       );
     },
-    publishLive: (patch: Partial<Live>) => emitLive!(patch),
+    publishLive(patch: Partial<Live>, complete = false) {
+      observedLive = { ...observedLive, ...patch };
+      emitLive!(complete ? observedLive : patch);
+    },
     startControlRead() {
       const next = holdNextRead("live");
       notifyControl!();
@@ -537,6 +580,36 @@ it("does not reuse a pending queue write after contention and fresh verification
   expect(host.queueDeletes).toHaveLength(1);
 });
 
+it("does not reuse an in-flight live read after the owner leaves and returns", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  act(() => host.publishLive({ executionLocation: "agentkib" }));
+  const previous = host.view.result.current.live!;
+  const reading = host.holdNextRead("live", { ...previous, revision: previous.revision + 5 });
+  const history = host.refocusDuringHistoryRead();
+  try {
+    await act(async () => {
+      await reading.entered;
+      host.publishLive({ executionLocation: "external", sendEnabled: false });
+      host.publishLive({
+        executionLocation: "agentkib",
+        sendEnabled: false,
+        revision: previous.revision + 1,
+      });
+      reading.release();
+    });
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
+  } finally {
+    await act(async () => history.release());
+  }
+  act(() => host.publishLive({ sendEnabled: true, revision: previous.revision + 2 }));
+  await act(host.sendRecovery);
+  expect(host.writes).toEqual([
+    expect.objectContaining({ expectedRevision: previous.revision + 2 }),
+  ]);
+});
+
 it("allows deletion with a current queue read while only history is slow", async () => {
   const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
   const deleteQueued = await host.prepareQueueDelete();
@@ -623,6 +696,255 @@ it("requires a live projection for the new workspace before restoring send admis
     expect(host.view.result.current.message).toBe("");
   } finally {
     clock.mockRestore();
+  }
+});
+
+it.each([
+  { outcome: "live busy", source: "live", code: "operation_busy" },
+  { outcome: "live queue full", source: "live", code: "queue-full" },
+  { outcome: "history busy", source: "events", code: "operation_busy" },
+  { outcome: "live disallows sending", source: "live", patch: { sendEnabled: false } },
+  {
+    outcome: "live reports a different workspace",
+    source: "live",
+    patch: { workspaceId: "second" },
+  },
+  { outcome: "live matches the click", source: "live" },
+] as const)("rechecks the clicked attachment send while $outcome", async (change) => {
+  const host = await open(
+    { ...displayOnlyCodex, workspaceId: "workspace" },
+    async () => ({
+      status: "accepted",
+    }),
+    undefined,
+    undefined,
+    { attachments: true },
+  );
+  const oldLive = host.view.result.current.live!;
+  const history = host.holdNextRead("events");
+  const currentLive = host.holdNextRead(
+    "live",
+    change.patch ? { ...oldLive, ...change.patch, revision: oldLive.revision + 2 } : oldLive,
+  );
+  const heldReply = change.source === "live" ? currentLive : history;
+  await act(async () => {
+    host.refocus();
+    await Promise.all([history.entered, currentLive.entered]);
+  });
+  const capabilityRead = host.holdCapabilityCheck();
+  let sending!: ReturnType<typeof host.send>;
+  try {
+    await act(async () => {
+      sending = host.send();
+      await capabilityRead.entered;
+    });
+    expect(host.writes).toHaveLength(0);
+    await act(async () => {
+      if (change.code) heldReply.fail(new ApiError(409, change.code));
+      else heldReply.release();
+    });
+    await act(async () => {
+      capabilityRead.release();
+      await sending;
+    });
+    const healthy = !change.patch && !change.code;
+    expect(host.writes).toEqual(
+      healthy
+        ? [
+            expect.objectContaining({
+              expectedRevision: oldLive.revision,
+              attachmentIds: [attachment],
+              text: draft,
+            }),
+          ]
+        : [],
+    );
+    expect(host.view.result.current.message).toBe(healthy ? "" : draft);
+  } finally {
+    await act(async () => {
+      capabilityRead.release();
+      history.release();
+      currentLive.release();
+    });
+  }
+});
+
+it.each(["read first", "stream first"] as const)(
+  "keeps a newer live refusal when same-runtime projections arrive %s",
+  async (order) => {
+    const host = await open(
+      { ...displayOnlyCodex, workspaceId: "workspace" },
+      async () => ({
+        status: "accepted",
+      }),
+      undefined,
+      undefined,
+      { attachments: true },
+    );
+    const oldLive = host.view.result.current.live!;
+    const older = oldLive.revision + 1;
+    const denied = oldLive.revision + 2;
+    const restored = oldLive.revision + 3;
+    const history = host.holdNextRead("events");
+    const live = host.holdNextRead("live", { ...oldLive, revision: denied, sendEnabled: false });
+    const stream = () => host.publishLive({ revision: older, sendEnabled: true }, true);
+    try {
+      await act(async () => {
+        host.refocus();
+        await Promise.all([history.entered, live.entered]);
+      });
+      if (order === "stream first") await act(async () => stream());
+      await act(async () => live.release());
+      if (order === "read first") await act(async () => stream());
+      expect(host.view.result.current.live).toMatchObject({ revision: denied, sendEnabled: false });
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(0);
+      expect(host.view.result.current.message).toBe(draft);
+      await act(async () => host.publishLive({ revision: restored, sendEnabled: true }, true));
+      await act(host.sendRecovery);
+      expect(host.writes).toEqual([expect.objectContaining({ expectedRevision: restored })]);
+    } finally {
+      await act(async () => {
+        live.release();
+        history.release();
+      });
+    }
+  },
+);
+
+it("keeps send available while the foreground catalog is slow and has not refused", async () => {
+  const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+  const catalog = host.holdNextRead("catalog");
+  try {
+    await act(async () => {
+      host.refocus();
+      await catalog.entered;
+    });
+    await act(host.sendRecovery);
+    expect(host.writes).toEqual([expect.objectContaining({ text: draft })]);
+  } finally {
+    await act(async () => catalog.release());
+  }
+});
+
+it.each(["operation_busy", "queue-full"] as const)(
+  "stops retaining the send permit on the first foreground catalog %s before backoff ends",
+  async (code) => {
+    const host = await open(displayOnlyCodex, async () => ({ status: "accepted" }));
+    const first = host.holdNextRead("catalog");
+    await act(async () => {
+      host.refocus();
+      await first.entered;
+    });
+    const retry = host.holdNextRead("catalog");
+    try {
+      await act(async () => {
+        first.fail(new ApiError(409, code));
+        await retry.entered;
+      });
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(0);
+      expect(host.view.result.current.message).toBe(draft);
+      await act(async () => retry.release());
+      await waitFor(() => expect(host.view.result.current.canSend).toBe(true));
+      await act(host.sendRecovery);
+      expect(host.writes).toHaveLength(1);
+    } finally {
+      await act(async () => retry.release());
+    }
+  },
+);
+
+it("does not reuse the original workspace permit across a complete catalog gap and reappearance", async () => {
+  const host = await open(
+    displayOnlyCodex,
+    async () => ({ status: "accepted" }),
+    undefined,
+    undefined,
+    {
+      observeCatalog: true,
+    },
+  );
+  act(() => {
+    host.setCatalogWorkspace(undefined);
+    host.publishCatalog();
+  });
+  expect(host.view.result.current.sessions).toEqual([]);
+  expect(host.view.result.current.selected).toBe("session");
+  host.setCatalogWorkspace("second");
+  const live = host.holdNextRead("live");
+  const history = host.holdNextRead("events");
+  try {
+    await act(async () => {
+      host.refocus();
+      await Promise.all([live.entered, history.entered]);
+    });
+    expect(host.view.result.current.sessions[0]?.workspace_id).toBe("second");
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
+    expect(host.sessionSubscriptions).toBeGreaterThan(1);
+  } finally {
+    await act(async () => {
+      live.release();
+      history.release();
+    });
+  }
+});
+
+it("restores admission automatically after an observed catalog workspace change", async () => {
+  const host = await open(
+    { ...displayOnlyCodex, workspaceId: "workspace" },
+    async () => ({
+      status: "accepted",
+    }),
+    undefined,
+    undefined,
+    { observeCatalog: true },
+  );
+  const revision = host.view.result.current.live!.revision + 1;
+  await act(async () => {
+    host.setCatalogWorkspace("second");
+    host.setHostLive({ workspaceId: "second", revision });
+    host.publishCatalog();
+  });
+  expect(host.sessionSubscriptions).toBe(2);
+  await waitFor(() => expect(host.view.result.current.canSend).toBe(true));
+  await act(host.sendRecovery);
+  expect(host.writes).toEqual([expect.objectContaining({ expectedRevision: revision })]);
+});
+
+it("discards an old complete live frame between adopting the new catalog and stream cleanup", async () => {
+  const host = await open(
+    { ...displayOnlyCodex, workspaceId: "workspace" },
+    async () => ({
+      status: "accepted",
+    }),
+    undefined,
+    undefined,
+    { observeCatalog: true },
+  );
+  const previous = host.view.result.current.live!;
+  const oldStream = host.captureLiveFrame();
+  const releaseSnapshot = host.holdNextSnapshot();
+  const live = host.holdNextRead("live");
+  try {
+    act(() => {
+      host.setCatalogWorkspace("second");
+      host.publishCatalog();
+      oldStream({ revision: previous.revision + 31, workspaceId: "workspace" });
+    });
+    expect(host.sessionSubscriptions).toBe(2);
+    expect(host.view.result.current.live?.revision).toBe(previous.revision);
+    expect(host.view.result.current.canSend).toBe(false);
+    await act(host.sendRecovery);
+    expect(host.writes).toHaveLength(0);
+    expect(host.view.result.current.message).toBe(draft);
+  } finally {
+    await act(async () => {
+      live.release();
+      releaseSnapshot();
+    });
   }
 });
 

@@ -1,3 +1,4 @@
+import type { ControlEvidenceCheck } from "./conversation/sessions/session-send-admission";
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,
@@ -435,7 +436,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   liveValue: RefObject<Live | undefined>;
   controlReadyRef: RefObject<boolean>;
   isPresentationRefresh: () => boolean;
-  captureControlEvidence: () => () => boolean;
+  captureControlEvidence: () => ControlEvidenceCheck;
   controlReconciliationPending: RefObject<AbortController | undefined>;
   historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
   generation: RefObject<number>;
@@ -622,6 +623,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       resourceSelections?: readonly symbol[];
       requiresGoal?: boolean;
       nativeDecision?: unknown;
+      admissionAtClick?: ControlEvidenceCheck;
       confirmWorkspaceResume?: (
         intent: WorkspaceResumeIntent,
         stillCurrent: () => boolean,
@@ -651,7 +653,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const hostAdmission = kind === "send" && hostAdmitsManagedSend(access, live);
     const foregroundSend = kind === "send" && !hostAdmission && isPresentationRefresh();
     const currentAccess = accessRef.current;
-    const currentEvidence = captureControlEvidence();
+    const currentEvidence = extra?.admissionAtClick ?? captureControlEvidence();
     const stopWhileSending = kind === "stop" && mutating.current === "send";
     if (
       (!settingsRefused && mutating.current && !stopWhileSending) ||
@@ -660,7 +662,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       !online ||
       (!hostAdmission && (!controlReady || !controlReadyRef.current)) ||
       (kind === "send" &&
-        (!currentEvidence() ||
+        (!currentEvidence({ send: !extra?.confirmWorkspaceResume && !settingsRefused }) ||
           !matchesControlWorkspace(catalogSessions.current, live) ||
           live.sessionId !== selected ||
           !currentAccess?.device?.send ||
@@ -770,6 +772,14 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const id = selected;
     const sentSession = sessions.find((session) => session.id === id);
     const sentWorkspaceId = sentSession?.workspace_id ?? undefined;
+    const currentDirectoryBinding = () =>
+      catalogSessions.current.some(
+        (row) =>
+          row.id === id &&
+          row.agent === sentSession?.agent &&
+          row.workspace_id === sentWorkspaceId &&
+          row.availability === "readable",
+      );
     const composerAtSend = sendDraftVersion.current;
     const presentationId = crypto.randomUUID();
     let requestId = presentationId;
@@ -790,6 +800,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           g === generation.current &&
           selection.current === id &&
           !mutating.current &&
+          currentEvidence() &&
           !excludedIds.current.has(id) &&
           controlReadyRef.current &&
           streamReady.current &&
@@ -837,7 +848,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
     )
       return;
     if (!settingsRefused) {
-      mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
+      mutating.current =
+        kind === "send" ? "send" : mutating.current === "send" ? "send-and-stop" : true;
       setBusy(mutating.current);
       setNotice(undefined);
       readinessEpoch.current++;
@@ -1000,7 +1012,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       let expectedRevision = live.revision;
-      let sentState = live;
+      let sentState = live,
+        departed = false;
       // Compatibility: Preserve the client preflight when the host does not admit the send.
       if (
         !hostAdmission &&
@@ -1076,6 +1089,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         )
           throw admissionRefused();
         if (latest) {
+          departed = requiresRead && !sameVisit && currentEvidence({ send: true, departed: true });
           sentState = latest;
           expectedRevision =
             settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
@@ -1084,16 +1098,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
       const attempt = async () => {
         if (
           kind === "send" &&
-          (!sameAccess(accessRef.current) ||
-            !currentEvidence() ||
+          (!currentEvidence({ send: !workspaceResumeTickets, departed }) ||
             !matchesControlWorkspace(catalogSessions.current, sentState) ||
-            (sentSession &&
-              !catalogSessions.current.some(
-                (row) =>
-                  row.id === id &&
-                  row.workspace_id === sentSession.workspace_id &&
-                  row.agent === sentSession.agent,
-              )))
+            (sentSession && !currentDirectoryBinding()))
         )
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (hasWriteRefusal(kind))
@@ -1188,14 +1195,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !excludedIds.current.has(id) &&
         sameAccess(accessRef.current) &&
         (kind !== "send" ||
-          (sameSendWorkspace(sentState) && sameSendWorkspace(liveValue.current))) &&
-        catalogSessions.current.some(
-          (row) =>
-            row.id === id &&
-            row.agent === sentSession.agent &&
-            row.workspace_id === sentWorkspaceId &&
-            row.availability === "readable",
-        );
+          (currentEvidence() &&
+            sameSendWorkspace(sentState) &&
+            sameSendWorkspace(liveValue.current))) &&
+        currentDirectoryBinding();
       const sameState = (next: Live) =>
         sameModelSendState(sentState, next) &&
         sentState.transcriptTurnId === next.transcriptTurnId &&

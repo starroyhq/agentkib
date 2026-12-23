@@ -1,3 +1,4 @@
+import type { ControlEvidenceCheck } from "./session-send-admission";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import type { SessionQueue } from "@agentkib/web-client";
@@ -64,7 +65,6 @@ import {
   useConfirmedSessionInputs,
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
-import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import { registeredSessionQueue, sessionQueueNeedsResume } from "../../agents/session-queue";
 import {
   claudeComposerWriteLock,
@@ -139,6 +139,7 @@ type ReaderSession = ReadState["session"] &
     loadingEarlier?: boolean;
     historyPaginationReady?: boolean;
     canSend: boolean;
+    captureControlEvidence?: () => ControlEvidenceCheck;
     message: string;
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
@@ -665,8 +666,7 @@ function SessionReaderContent({
             (session.noticeSource === "send" ||
               session.actionUnavailableReason === "steer-turn-ended")
           ? async () => {
-              if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
-                await refreshRefusedSend(session.refresh);
+              if (!session.canSend) await refreshRefusedSend(session.refresh);
               else if (composerSurface === "managed") await retrySendRef.current?.();
               else if (composerSurface === "basic") await control("send");
             }

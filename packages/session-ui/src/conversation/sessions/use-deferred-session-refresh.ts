@@ -1,52 +1,195 @@
-import { useCallback, useRef, type RefObject } from "react";
-import type { Access, ConversationSessionSummary } from "@agentkib/web-client";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { Access, ConversationSessionSummary, Live } from "@agentkib/web-client";
+
+import {
+  liveAdmissionEvidence,
+  reduceSendAdmission,
+  type AdmissionEvent,
+  type ControlEvidenceCheck,
+  type LiveAdmissionSource,
+  type SendAdmission,
+} from "./session-send-admission";
+import { matchesControlWorkspace, type SessionRefresh } from "../../session-read-retry";
+import { sameAccessScope } from "./session-online-degradation";
 
 export function useDeferredSessionRefresh(
   generation: RefObject<number>,
   selection: RefObject<string>,
   accessRef: RefObject<Access | undefined>,
   setControlReady: (value: boolean) => void,
+  catalog: RefObject<ConversationSessionSummary[]>,
 ) {
   const refreshRequired = useRef(false);
   const refreshFlight = useRef<
     { generation: number; readiness: number; presentationOnly: boolean } | undefined
   >(undefined);
   const workspaceEpoch = useRef(0);
-  const invalidatedVisit = useRef<number | undefined>(undefined);
-  const evidenceEpoch = useRef(0);
-  const captureControlEvidence = () => {
-    const epoch = evidenceEpoch.current;
-    return () => epoch === evidenceEpoch.current && invalidatedVisit.current !== generation.current;
+  const [fencedVisit, setFencedVisit] = useState<number>();
+  const authorityEpoch = useRef(0);
+  const admission = useRef<{ visit: number; state: SendAdmission }>({
+    visit: generation.current,
+    state: { version: 0 },
+  });
+  const catalogBinding = useRef<{ visit: number; workspace: string; missing: boolean }>(undefined);
+  const recoverBinding = useRef<SessionRefresh>(undefined);
+  const activeAdmission = useCallback(() => {
+    if (admission.current.visit !== generation.current)
+      admission.current = { visit: generation.current, state: { version: 0 } };
+    return admission.current.state;
+  }, [generation]);
+  const applyAdmission = useCallback(
+    (event: AdmissionEvent) => {
+      const next = reduceSendAdmission(activeAdmission(), event);
+      admission.current.state = next;
+      setFencedVisit(
+        next.fence || next.transportLost || next.live?.permitted === false
+          ? generation.current
+          : undefined,
+      );
+      if (next.fence) {
+        const flight = refreshFlight.current;
+        if (flight?.generation === generation.current) flight.presentationOnly = false;
+        refreshRequired.current = true;
+        setControlReady(false);
+      }
+      return next;
+    },
+    [generation, activeAdmission, setControlReady],
+  );
+  const captureScope = useCallback(() => {
+    const visit = generation.current,
+      workspace = workspaceEpoch.current,
+      authority = authorityEpoch.current;
+    return () =>
+      visit === generation.current &&
+      workspace === workspaceEpoch.current &&
+      authority === authorityEpoch.current;
+  }, [generation]);
+  const captureControlEvidence = (): ControlEvidenceCheck => {
+    const current = activeAdmission();
+    const owner = admission.current,
+      id = selection.current,
+      access = accessRef.current;
+    const catalogAtClick = catalog.current,
+      authority = authorityEpoch.current;
+    return ({ send, departed } = {}) => {
+      const state = owner.state;
+      // A dedicated direct preflight can finish the original click after
+      // navigation while its scope and observed catalog are still unchanged.
+      const sameVisit =
+        owner.visit === generation.current ||
+        (departed && id !== selection.current && catalogAtClick === catalog.current);
+      return (
+        !!sameVisit &&
+        authority === authorityEpoch.current &&
+        sameAccessScope(access, accessRef.current) &&
+        current.version === state.version &&
+        !state.fence &&
+        !state.transportLost &&
+        (!send || state.live?.permitted === true)
+      );
+    };
   };
-  const invalidateControlEvidence = useCallback(() => {
-    // A refusal belongs to this visit and converts its in-flight refresh to a full verification.
-    evidenceEpoch.current++;
-    invalidatedVisit.current = generation.current;
-    const flight = refreshFlight.current;
-    if (flight?.generation === generation.current) flight.presentationOnly = false;
-    refreshRequired.current = true;
-    setControlReady(false);
-  }, [generation, setControlReady]);
+  const invalidateControlEvidence = useCallback(
+    (reason: "busy" | "authority" | "workspace" = "busy") => {
+      applyAdmission({ type: "invalidate", reason });
+    },
+    [applyAdmission],
+  );
+  const noteAuthorityChanged = useCallback(() => {
+    authorityEpoch.current++;
+    invalidateControlEvidence("authority");
+  }, [invalidateControlEvidence]);
+  const noteTransport = useCallback(
+    (ready: boolean) => {
+      const previous = activeAdmission();
+      const next = applyAdmission({ type: ready ? "stream-ready" : "transport-lost" });
+      if (previous.waitingForStream && !next.fence && ready) refreshRequired.current = false;
+    },
+    [activeAdmission, applyAdmission],
+  );
+  const observeLive = useCallback(
+    (
+      next: Live,
+      started: SendAdmission | undefined,
+      publish: boolean,
+      source: LiveAdmissionSource,
+    ) => {
+      if (next.sessionId !== selection.current) return false;
+      const currentOwnerGeneration =
+        !started || started.ownerGeneration === activeAdmission().ownerGeneration;
+      if (currentOwnerGeneration && !matchesControlWorkspace(catalog.current, next)) {
+        invalidateControlEvidence("workspace");
+        return false;
+      }
+      const evidence = liveAdmissionEvidence(next, source);
+      return (
+        applyAdmission({
+          type: "live",
+          evidence,
+          started: started?.live,
+          publish,
+          currentOwnerGeneration,
+        }).live === evidence
+      );
+    },
+    [activeAdmission, applyAdmission, catalog, invalidateControlEvidence, selection],
+  );
   const observeWorkspace = useCallback(
-    (before: ConversationSessionSummary[], after: ConversationSessionSummary[]) => {
+    (records: ConversationSessionSummary[], complete: boolean, verifying: boolean) => {
       const id = selection.current;
       if (!id) return;
-      const previous = before.find((row) => row.id === id);
-      const current = after.find((row) => row.id === id);
-      if (!previous || !current || previous.workspace_id === current.workspace_id) return;
-      workspaceEpoch.current++;
-      invalidateControlEvidence();
+      const row = records.find((entry) => entry.id === id && entry.availability === "readable");
+      const previous =
+        catalogBinding.current?.visit === generation.current
+          ? catalogBinding.current
+          : {
+              visit: generation.current,
+              workspace: catalog.current.find((entry) => entry.id === id)?.workspace_id,
+              missing: false,
+            };
+      if (!row) {
+        if (
+          (complete || records.some((entry) => entry.id === id)) &&
+          previous.workspace !== undefined &&
+          !previous.missing
+        ) {
+          catalogBinding.current = { ...previous, workspace: previous.workspace, missing: true };
+          workspaceEpoch.current++;
+          applyAdmission({ type: "directory", binding: "missing" });
+        }
+        return;
+      }
+      catalogBinding.current = {
+        visit: generation.current,
+        workspace: row.workspace_id,
+        missing: false,
+      };
+      if (
+        previous.workspace === undefined ||
+        (!previous.missing && previous.workspace === row.workspace_id)
+      )
+        return;
+      const visit = generation.current;
+      const epoch = ++workspaceEpoch.current;
+      applyAdmission({ type: "directory", binding: "changed" });
+      if (!verifying)
+        queueMicrotask(() => {
+          if (visit === generation.current && epoch === workspaceEpoch.current)
+            void recoverBinding.current?.(false, true);
+        });
       return true;
     },
-    [selection, invalidateControlEvidence],
+    [selection, generation, catalog, applyAdmission],
   );
   const finishControlRefresh = useCallback(
-    (ready: boolean) => {
-      invalidatedVisit.current = undefined;
-      refreshRequired.current = false;
-      setControlReady(ready);
+    (ready: boolean, waitingForStream = false) => {
+      if (ready || waitingForStream)
+        applyAdmission({ type: "verified", waitForStream: waitingForStream });
+      refreshRequired.current = !!activeAdmission().fence;
+      setControlReady(ready && !refreshRequired.current);
     },
-    [setControlReady],
+    [setControlReady, activeAdmission, applyAdmission],
   );
   const readinessEpoch = useRef(0);
   const refreshWake = useRef(0);
@@ -112,6 +255,14 @@ export function useDeferredSessionRefresh(
     beginRefresh,
     finishControlRefresh,
     captureControlEvidence,
+    captureScope,
+    sendFenced: fencedVisit === generation.current,
+    activeAdmission,
+    noteAuthorityChanged,
+    authorityEpoch,
+    noteTransport,
+    observeLive,
+    recoverBinding,
     invalidateControlEvidence,
     observeWorkspace,
     workspaceEpoch,
@@ -125,4 +276,21 @@ export function useDeferredSessionRefresh(
     resumeDeferredRefresh,
     wakeDeferredRefresh,
   };
+}
+
+export function useSessionRefreshRecovery(
+  refresh: SessionRefresh,
+  target: RefObject<SessionRefresh | undefined>,
+  onBusy: ReturnType<typeof useDeferredSessionRefresh>["onBusyRead"],
+  generation: RefObject<number>,
+) {
+  useEffect(() => {
+    target.current = refresh;
+  }, [target, refresh]);
+  return useCallback(
+    (wake: number, visit = generation.current) => {
+      onBusy(wake, visit, () => void refresh(false, true));
+    },
+    [generation, onBusy, refresh],
+  );
 }

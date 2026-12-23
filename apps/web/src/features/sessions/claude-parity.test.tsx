@@ -1377,6 +1377,52 @@ describe("Claude Remote parity", () => {
     },
   );
 
+  it("keeps the original send revoked when live admission recovers during a model write", async () => {
+    let releaseSettings!: (value: "accepted") => void;
+    const host = createHost({
+      sendAdmissionVersion: 1,
+      holdSettings: new Promise((resolve) => {
+        releaseSettings = resolve;
+      }),
+    });
+    await openSession();
+    const stream = [...ClaudeConnection.instances].reverse().find((item) => !item.closed)!;
+    const input = screen.getByRole("textbox", { name: "发送消息" });
+    const send = () => screen.getByRole("button", { name: "发送" });
+    const draft = "Keep this draft after checking the model";
+    fireEvent.change(input, { target: { value: draft } });
+    await chooseModel("Second Claude");
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await act(async () => fireEvent.click(send()));
+    await waitFor(() =>
+      expect(host.state.mutations).toEqual([
+        expect.objectContaining({ operation: "settings", model: "second-model" }),
+      ]),
+    );
+    expect(send()).toHaveAttribute("aria-busy", "true");
+
+    try {
+      await act(async () => {
+        host.state.live = { ...host.state.live, revision: 2, sendEnabled: false };
+        stream.snapshot(host.state.live);
+      });
+      await act(async () => {
+        host.state.live = { ...host.state.live, revision: 3, sendEnabled: true };
+        stream.snapshot(host.state.live);
+      });
+    } finally {
+      await act(async () => releaseSettings("accepted"));
+    }
+    await waitFor(() => expect(send()).not.toHaveAttribute("aria-busy", "true"));
+    expect(host.state.mutations).toHaveLength(1);
+    expect(input).toHaveValue(draft);
+
+    await waitFor(() => expect(send()).toBeEnabled());
+    await act(async () => fireEvent.click(send()));
+    await waitFor(() => expect(host.state.mutations).toHaveLength(2));
+    expect(host.state.mutations[1]).toMatchObject({ path: "send", text: draft });
+  });
+
   it("gets the host's current revision just before sending without a settings edit", async () => {
     const host = createHost();
     await openSession();

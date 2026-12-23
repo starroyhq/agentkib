@@ -1,11 +1,16 @@
 import {
   ApiError,
   REMOTE_ERROR_CODES,
+  type Access,
   type ConversationSessionSummary,
   type Live,
   type WebClient,
 } from "@agentkib/web-client";
 import type { PreloadedProbeAccess } from "./conversation/sessions/session-online-degradation";
+
+export function endedSessionAccess(): Access {
+  return { status: "ended", csrfToken: "", bootId: "", experimentalEnabled: false };
+}
 
 export function matchesControlWorkspace(
   catalog: readonly ConversationSessionSummary[],
@@ -95,6 +100,17 @@ export function watchForPendingApproval(
   };
 }
 
+export function isControlAccessRefusal(error: ApiError) {
+  return (
+    error.status === 401 ||
+    error.status === 403 ||
+    error.code === REMOTE_ERROR_CODES.accessEnded ||
+    error.code === REMOTE_ERROR_CODES.accessChanged ||
+    error.code === REMOTE_ERROR_CODES.staleBoot ||
+    error.code === "incompatible_protocol"
+  );
+}
+
 export function isBusyRead(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return false;
@@ -129,29 +145,18 @@ export function readHistoryAndLive<T>(
   ]);
 }
 
-export function readRefreshLive(
-  client: WebClient,
-  id: string,
-  signal: AbortSignal | undefined,
-  isCurrentPresentationRead: () => boolean,
-  publish: (state: Live) => void,
-) {
-  return (signal ? client.live(id, signal) : client.live(id)).then((state) => {
-    if (isCurrentPresentationRead()) {
-      checkLiveSession(state, id);
-      publish(state);
-    }
-    return state;
-  });
-}
-
 /** Admission contention only retries observation, never a scan or command. */
-export async function retryBusyRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function retryBusyRead<T>(
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+  onBusy?: () => void,
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try {
       return await read();
     } catch (error) {
+      if (!signal?.aborted && isBusyRead(error)) onBusy?.();
       if (!shouldRetryBusyRead(attempt, error) || signal?.aborted) throw error;
       await new Promise<void>((resolve, reject) => {
         const abort = () => {

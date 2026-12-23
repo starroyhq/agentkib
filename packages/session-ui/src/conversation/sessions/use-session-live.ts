@@ -1,3 +1,4 @@
+import type { LiveAdmissionObservation, SendAdmission } from "./session-send-admission";
 import { useEffect, useState, type Dispatch, type SetStateAction, type RefObject } from "react";
 import {
   ApiError,
@@ -35,7 +36,7 @@ import {
   retainHistoryForSource,
   verifiedHistoryPrecedesOverlay,
 } from "@agentkib/conversation-state";
-import { checkLiveSession, retryBusyRead } from "../../session-read-retry";
+import { checkLiveSession, endedSessionAccess, retryBusyRead } from "../../session-read-retry";
 import type { useSessionHistoryRead } from "../../session-controller-history";
 import { warmSessionAuthority, type WarmSessionStreamPool } from "../../warm-session-stream";
 type Setter<T> = Dispatch<SetStateAction<T>>;
@@ -85,6 +86,10 @@ interface LiveSyncOptions {
   history: Pick<ReturnType<typeof useSessionHistoryRead>, "complete" | "failed">;
   streamEpoch: number;
   workspaceEpoch: RefObject<number>;
+  authorityEpoch?: RefObject<number>;
+  noteTransport?: (ready: boolean) => void;
+  activeAdmission?: () => SendAdmission;
+  invalidateControlEvidence?: () => void;
   liveDelivery: RefObject<number>;
   access: Access | undefined;
   selected: string;
@@ -96,7 +101,12 @@ interface LiveSyncOptions {
   refreshWake: RefObject<number>;
   clear: () => void;
   accessRef: RefObject<Access | undefined>;
-  setLive: (live: Live | undefined, display?: Live, observationOnly?: boolean) => void;
+  setLive: (
+    live: Live | undefined,
+    display?: Live,
+    observationOnly?: boolean,
+    admission?: LiveAdmissionObservation,
+  ) => boolean | void;
   setOnline: Setter<boolean>;
   setError: Setter<boolean>;
   hasDurablePending: (sessionId: string) => boolean;
@@ -142,6 +152,10 @@ export function useSessionLive({
   setPage,
   streamEpoch,
   workspaceEpoch,
+  authorityEpoch,
+  noteTransport,
+  activeAdmission,
+  invalidateControlEvidence,
   liveDelivery,
   setLiveContentVersion,
   setUsageEpoch,
@@ -164,7 +178,8 @@ export function useSessionLive({
     releaseControlReconciliation();
     const id = selected;
     const g = generation.current;
-    const workspace = workspaceEpoch.current;
+    const workspace = workspaceEpoch.current,
+      authority = authorityEpoch?.current;
     let store = createConversationStore<Live>(id);
     const resume =
       warmNavigation.current.resume?.generation === g ? warmNavigation.current.resume : undefined;
@@ -198,7 +213,8 @@ export function useSessionLive({
       !closed &&
       g === generation.current &&
       selection.current === id &&
-      workspace === workspaceEpoch.current;
+      workspace === workspaceEpoch.current &&
+      authority === authorityEpoch?.current;
     const selectedSettingsWrite = () => {
       const write = settingsInFlight?.current;
       return write?.sessionId === id && write.generation === g ? write : undefined;
@@ -271,7 +287,7 @@ export function useSessionLive({
             nativeCoverage.current.items = items;
           }
           if (replacedSource && projected.live)
-            setLive({ ...projected.live, streamText: projected.streamText });
+            setLive({ ...projected.live, streamText: projected.streamText }, undefined, true);
           completeHistoryRead(nativeCoverage.current, attempt);
           if (historyFailed && !nativeCoverage.current.historyRecoveryFailed) setError(false);
           setPage((old) => {
@@ -353,6 +369,7 @@ export function useSessionLive({
       releaseControlReconciliation();
       setControlReady(false);
       streamReady.current = false;
+      noteTransport?.(false);
       needsDomainRecovery = true;
       connectionEpoch++;
       if (++resets > 3) {
@@ -442,6 +459,7 @@ export function useSessionLive({
         const wake = refreshWake.current;
         const boundary = controlGeneration;
         const readiness = readinessEpoch.current;
+        const started = activeAdmission?.();
         const currentResponse = () => {
           if (!active() || request !== controlRequest) return false;
           if (!quiet || readiness === readinessEpoch.current) return true;
@@ -452,8 +470,22 @@ export function useSessionLive({
         };
         const progress: ProgressPatch = new Map();
         progressPatch = progress;
-        return (settingsRead ? retryBusyRead(() => client.live(id)) : client.live(id))
+        const read = () => client.live(id);
+        return (
+          settingsRead
+            ? retryBusyRead(read, undefined, () => {
+                if (active() && request === controlRequest) invalidateControlEvidence?.();
+              })
+            : read()
+        )
           .then((live) => {
+            if (!active() || request !== controlRequest) return;
+            if (
+              activeAdmission &&
+              (boundary !== controlGeneration || (quiet && readiness !== readinessEpoch.current))
+            ) {
+              setLive(live, undefined, false, { started, source: "read", publish: false });
+            }
             if (!currentResponse()) return;
             if (boundary !== controlGeneration) {
               // A changed owner, native control state or host fence requires a
@@ -475,14 +507,13 @@ export function useSessionLive({
             if (nativeRevision(live.revision) && live.status !== "outcome-unknown")
               for (const [field, patch] of progress)
                 if (patch.revision >= live.revision) projected[field] = patch.value;
-            const reconciled = store.replaceLive({
-              ...projected,
-              streamText: store.getSnapshot().streamText,
-            });
+            const reconciled = { ...projected, streamText: store.getSnapshot().streamText };
+            if (setLive(reconciled, undefined, false, { started, source: "read" }) === false)
+              return;
+            store.replaceLive(reconciled);
             // Host control fences also supersede older full-refresh responses,
             // even when no native event advances the transport cursor.
             liveDelivery.current++;
-            setLive(reconciled.live);
             if (streamReady.current) {
               setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
@@ -532,6 +563,7 @@ export function useSessionLive({
         progressPatch = undefined;
         releaseControlReconciliation();
         streamReady.current = false;
+        noteTransport?.(false);
         setOnline(false);
         setControlReady(false);
       };
@@ -556,12 +588,7 @@ export function useSessionLive({
           if (type === "access-ended") {
             if (client.connection.type === "lan-http") client.reset();
             clear();
-            accessRef.current = {
-              status: "ended",
-              csrfToken: "",
-              bootId: "",
-              experimentalEnabled: false,
-            };
+            accessRef.current = endedSessionAccess();
             setAccess(accessRef.current);
             return;
           }
@@ -603,6 +630,7 @@ export function useSessionLive({
                 if (!synthetic) setOnline(true);
                 if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
                 streamReady.current = true;
+                noteTransport?.(true);
                 if (!snapshotSeen && !readyReconciled) {
                   readyReconciled = true;
                   setControlReady(false);
@@ -767,7 +795,8 @@ export function useSessionLive({
                 snapshotSeen = true;
               }
               if (event.type === "snapshot" || (event.type === "state" && !phaseOnly)) {
-                setLive({ ...next.live, streamText: next.streamText });
+                const accepted = setLive({ ...next.live, streamText: next.streamText });
+                if (event.type === "snapshot" && accepted !== false) noteTransport?.(true);
               } else if (
                 (phaseOnly || next.streamText !== previous.streamText) &&
                 accepted?.sessionId === id &&
@@ -958,6 +987,8 @@ export function useSessionLive({
     liveValue,
     access?.status,
     access?.protocolVersion,
+    access?.historySearch,
+    access?.historySearchScope,
     client,
     clear,
     fail,
@@ -977,6 +1008,10 @@ export function useSessionLive({
     generation,
     streamEpoch,
     workspaceEpoch,
+    authorityEpoch,
+    noteTransport,
+    activeAdmission,
+    invalidateControlEvidence,
     liveDelivery,
     readBusy,
     refreshWake,

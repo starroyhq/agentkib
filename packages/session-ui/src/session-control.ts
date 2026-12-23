@@ -1388,7 +1388,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, hostQueued ? "queue-add" : kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        if (!continuationInput) removeSubmittedText();
+        if (!continuationInput) {
+          // Clear the registered composer draft at host acceptance. Waiting for
+          // refresh lets attachments outlive a successfully accepted send.
+          takeContext?.();
+          removeSubmittedText();
+        }
       }
       setModal(undefined);
       await refresh();

@@ -1040,6 +1040,85 @@ describe("direct send draft", () => {
     expect(view.result.current.message).toBe("");
   });
 
+  it("takes registered attachments at host acceptance before history refresh", async () => {
+    const { client, send, perform, view } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["image"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(view.result.current.pendingSend).toBeDefined());
+    await act(async () => response.resolve({ accepted: true }));
+
+    await waitFor(() => expect(take).toHaveBeenCalledOnce());
+    expect(view.result.current.message).toBe("");
+
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await operation!;
+    });
+  });
+
+  it("keeps registered attachments when the host refuses the send", async () => {
+    const { send, perform, view } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(view.result.current.pendingSend).toBeDefined());
+    await act(async () => {
+      response.reject(new ApiError(500, "request_failed"));
+      await operation!;
+    });
+
+    expect(take).not.toHaveBeenCalled();
+  });
+
   it("keeps the send preflight when only access advertises admission", async () => {
     const { client, writes, perform, view } = await openIdleSession(1, null);
     const shown = view.result.current.live!;

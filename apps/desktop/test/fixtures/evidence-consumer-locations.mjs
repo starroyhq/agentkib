@@ -15,7 +15,7 @@ const locations = {
     ["sessions/queue-private-evidence.ts", "queueProofV1: appendQueueProof("],
     [
       "agents/claude/claude-host-queue-command.ts",
-      "evidence: { ...evidence, ...queueProof(state.work, result, fingerprint, evidence) },",
+      "evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },",
     ],
   ],
   "private.reopen": [
@@ -116,7 +116,7 @@ const locations = {
     ],
     [
       "sessions/queue-store-commit.ts",
-      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
+      "checks.push(consumeQueueSchedulePermit(database, scope, persisted, intent));",
     ],
   ],
   "queue.replay": [
@@ -139,7 +139,7 @@ const locations = {
     ["sessions/serial-queue-reservation.ts", "const permit = authorizeSerialQueueHandoff("],
     [
       "sessions/queue-store-commit.ts",
-      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
+      "checks.push(consumeQueueSchedulePermit(database, scope, persisted, intent));",
     ],
   ],
   "queue.settle": [
@@ -206,7 +206,10 @@ const locations = {
     ["orchestration/queued-lead-report.ts", "const returnedToLead = registry.returnQueuedReport("],
   ],
   "queue.refusal-without-claim": [
-    ["sessions/serial-queue-dispatch.ts", 'G: !row && registrationRequired ? "M" : "P",'],
+    [
+      "sessions/serial-queue-dispatch.ts",
+      'G: attempt.reportHeld || (!row && registrationRequired) ? "M" : "P",',
+    ],
   ],
   "queue.renumber": [
     [
@@ -268,7 +271,7 @@ const locations = {
     ],
     [
       "sessions/queue-store-commit.ts",
-      "consumeQueueSchedulePermit(database, scope, persisted, intent);",
+      "checks.push(consumeQueueSchedulePermit(database, scope, persisted, intent));",
     ],
   ],
   "migration.settle": [

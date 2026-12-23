@@ -687,6 +687,265 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
   },
 );
 
+it("shows the Worker recheck time in desktop and paired Web, filtering expired and missing hints", async () => {
+  const now = Date.now();
+  const status = {
+    ...agent({
+      workers: [
+        {
+          sessionId: "waiting",
+          name: "Waiting Worker",
+          status: "unavailable",
+          admissionRetryAt: now + 300_000,
+        },
+        {
+          sessionId: "expired",
+          name: "Expired Worker",
+          status: "unavailable",
+          admissionRetryAt: now - 300_000,
+        },
+        { sessionId: "old-host", name: "Old Host Worker", status: "unavailable" },
+      ],
+    }),
+    hostNow: now,
+  };
+  request.mockResolvedValueOnce(status);
+  const desktop = render(<DesktopPanel />);
+  expect(await screen.findByText("Check again in 5 minutes")).toBeVisible();
+  expect(desktop.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
+  desktop.unmount();
+  projectAgent.mockResolvedValueOnce(status);
+  const web = render(<WebPanel device={{ accessMode: "full", manage: true }} />);
+  expect(await screen.findByText("Check again in 5 minutes")).toBeVisible();
+  expect(web.container.querySelectorAll("[data-worker-admission-retry]")).toHaveLength(1);
+});
+
+it.each([
+  { platform: "desktop", read: request, panel: <DesktopPanel /> },
+  { platform: "paired Web", read: projectAgent, panel: <WebPanel device={full} /> },
+])(
+  "renders matched current-turn and unavailable evidence independently in $platform",
+  async ({ read, panel }) => {
+    read.mockResolvedValueOnce({
+      ...agent({
+        paused: true,
+        workers: [
+          {
+            sessionId: "own-turn",
+            name: "Own turn",
+            status: "awaiting-approval",
+            stopEnabled: true,
+            admissionRetryAt: 61_000,
+            eligibility: { actions: { stop: true }, availability: { available: true } },
+          },
+          {
+            sessionId: "blocked",
+            name: "Blocked",
+            status: "unavailable",
+            stopEnabled: false,
+            admissionRetryAt: 61_000,
+            eligibility: {
+              actions: { stop: false },
+              availability: { available: false, reason: "session-open-elsewhere" },
+            },
+          },
+          {
+            sessionId: "unconfirmed",
+            name: "Unconfirmed",
+            status: "running",
+            stopEnabled: true,
+            eligibility: { actions: { stop: null }, availability: { available: true } },
+          },
+        ],
+      }),
+      hostNow: 1_000,
+    });
+    const { container } = render(panel);
+    await screen.findByText("Own turn");
+    const worker = (id: string) =>
+      container.querySelector<HTMLElement>(`[data-worker-row="${id}"]`)!;
+    expect(within(worker("own-turn")).getByRole("button", { name: "Stop" })).toBeEnabled();
+    expect(worker("own-turn").querySelector("[data-worker-admission-retry]")).toBeNull();
+    expect(worker("own-turn").querySelector("[data-worker-availability-reason]")).toBeNull();
+    expect(within(worker("blocked")).queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(worker("blocked").querySelector("[data-worker-availability-reason]")).toBeVisible();
+    expect(worker("blocked").querySelector("[data-worker-admission-retry]")).toBeVisible();
+    expect(within(worker("unconfirmed")).getByRole("button", { name: "Stop" })).toBeDisabled();
+  },
+);
+
+it.each([-300_000, 300_000])(
+  "counts down Worker rechecks on the host clock with browser skew %d ms",
+  async (offset) => {
+    vi.useFakeTimers();
+    try {
+      const hostStart = Date.parse("2026-12-23T08:00:00Z");
+      vi.setSystemTime(hostStart + offset);
+      const panelClient = new WebClient(async () =>
+        Response.json({
+          ...agent({
+            workers: [
+              {
+                sessionId: "waiting",
+                name: "Waiting Worker",
+                status: "unavailable",
+                admissionRetryAt: hostStart + 2_000,
+              },
+            ],
+          }),
+          hostNow: hostStart + performance.now(),
+        }),
+      );
+      render(<WebPanel device={full} panelClient={panelClient} />);
+      await act(async () => {});
+      expect(screen.getByText("Check again in 2 seconds")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.getByText("Check again in 1 second")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.queryByText(/Check again/)).not.toBeInTheDocument();
+      expect(screen.getByText("Waiting Worker")).toBeVisible();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([-3_600_000, 3_600_000])(
+  "commits paired command retry deadlines and host time together after a host clock jump of %d ms",
+  async (jump) => {
+    vi.useFakeTimers();
+    try {
+      const hostStart = Date.parse("2026-12-23T08:00:00Z");
+      const status = (hostNow: number, paused: boolean) => ({
+        ...agent({
+          paused,
+          workers: [
+            {
+              sessionId: "waiting",
+              name: "Waiting Worker",
+              status: "unavailable",
+              admissionRetryAt: hostNow + 300_000,
+            },
+          ],
+        }),
+        hostNow,
+      });
+      const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/access"))
+          return Response.json({ status: "approved", csrfToken: "fixture", protocolVersion: 2 });
+        return Response.json(
+          init?.method === "POST" ? status(hostStart + jump, true) : status(hostStart, false),
+        );
+      });
+      const panelClient = new WebClient(transport);
+      await panelClient.access();
+      render(<WebPanel device={full} panelClient={panelClient} />);
+      await act(async () => {});
+      expect(screen.getByText("Check again in 5 minutes")).toBeVisible();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
+      });
+      expect(screen.getByRole("button", { name: "Resume delegation" })).toBeVisible();
+      expect(screen.getByText("Check again in 5 minutes")).toBeVisible();
+      expect(
+        transport.mock.calls
+          .filter(([path]) => String(path).includes("/managed/project-agent"))
+          .map(([, init]) => init?.method),
+      ).toEqual(["GET", "POST"]);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([-3_600_000, 3_600_000])(
+  "keeps an accepted desktop retry deadline on monotonic time after a wall-clock jump of %d ms",
+  async (jump) => {
+    vi.useFakeTimers();
+    try {
+      const hostNow = Date.parse("2026-12-23T08:00:00Z");
+      vi.setSystemTime(hostNow);
+      request.mockResolvedValueOnce({
+        ...agent({
+          workers: [
+            {
+              sessionId: "waiting",
+              name: "Waiting Worker",
+              status: "unavailable",
+              admissionRetryAt: hostNow + 4_000,
+            },
+          ],
+        }),
+        hostNow,
+      });
+      render(<DesktopPanel />);
+      await act(async () => {});
+      expect(screen.getByText("Check again in 4 seconds")).toBeVisible();
+      vi.setSystemTime(hostNow + jump);
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(screen.getByText("Check again in 3 seconds")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(3_000));
+      expect(screen.queryByText(/Check again/)).not.toBeInTheDocument();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("hides an unclocked command deadline and ignores a command clock superseded by a newer overview", async () => {
+  vi.useFakeTimers();
+  try {
+    const hostStart = Date.parse("2026-12-23T08:00:00Z");
+    const status = (hostNow: number, label: string, delay: number) =>
+      agent({
+        workers: [
+          {
+            sessionId: "waiting",
+            name: label,
+            status: "unavailable",
+            admissionRetryAt: hostNow + delay,
+          },
+        ],
+      });
+    const original = { ...status(hostStart, "Original Worker", 300_000), hostNow: hostStart };
+    const fresh = {
+      ...status(hostStart + 3_600_000, "Refreshed Worker", 2_000),
+      hostNow: hostStart + 3_600_000,
+    };
+    let resolveDelayed!: (value: typeof original) => void;
+    const delayed = new Promise<typeof original>((resolve) => {
+      resolveDelayed = resolve;
+    });
+    projectAgent.mockResolvedValueOnce(original).mockResolvedValueOnce(fresh);
+    manageProjectAgent
+      .mockResolvedValueOnce(status(hostStart, "Clockless Worker", 300_000))
+      .mockReturnValueOnce(delayed);
+    render(<WebPanel device={full} />);
+    await act(async () => {});
+    expect(screen.getByText("Check again in 5 minutes")).toBeVisible();
+    const pause = () => fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
+    await act(async () => {
+      pause();
+    });
+    expect(screen.getByText("Clockless Worker")).toBeVisible();
+    expect(screen.queryByText(/Check again/)).not.toBeInTheDocument();
+
+    pause();
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(screen.getByText("Check again in 2 seconds")).toBeVisible();
+    await act(async () => resolveDelayed(original));
+    expect(screen.getByText("Refreshed Worker")).toBeVisible();
+    expect(screen.getByText("Check again in 2 seconds")).toBeVisible();
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
 it("keeps recovery controls local to the full desktop management card", async () => {
   const status = agent({
     workers: [

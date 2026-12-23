@@ -11,13 +11,16 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
+import { ProjectAgentAdmissionRetry } from "../../project-agent-admission-retry";
 import {
   formatShortRelativeTime,
   workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
-import { projectAgentWorkerUnavailableText } from "../../project-agent-reasons";
+import { projectAgentReasonPhrase } from "../../project-agent-reasons";
+import type { WorkerAdmissionProjection } from "../../project-agent-worker-admission";
 import { useSessionPlatform } from "../../session-platform";
+import type { ProjectAgentNoticeClock } from "./project-agent-notice";
 import { WorkerReviewBadge } from "./project-agent-review-loops";
 
 export type ProjectAgentWorker = ProjectAgentState["workers"][number];
@@ -246,10 +249,10 @@ export function ProjectAgentWorkerRow({
   locale,
   copy,
   formatCatalogTime,
+  admission,
+  retryClock,
   reviewBadge,
   recovery,
-  showStop,
-  stopDisabled,
   canEditRole,
   roleDisabled,
   canRemove,
@@ -270,10 +273,10 @@ export function ProjectAgentWorkerRow({
   locale: string;
   copy: ProjectAgentCopy;
   formatCatalogTime: (value: string) => string;
+  admission: WorkerAdmissionProjection;
+  retryClock?: ProjectAgentNoticeClock;
   reviewBadge?: WorkerReviewBadgeModel;
   recovery?: ReactNode;
-  showStop: boolean;
-  stopDisabled: boolean;
   canEditRole: boolean;
   roleDisabled: boolean;
   canRemove: boolean;
@@ -326,7 +329,7 @@ export function ProjectAgentWorkerRow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hoverOpen]);
 
-  const workerUnavailable = projectAgentWorkerUnavailableText(locale, worker);
+  const workerUnavailable = admission.reason && projectAgentReasonPhrase(locale, admission.reason);
   const executionLabel =
     worker.eligibility?.executionSide === "terminal"
       ? copy.executionTerminal
@@ -456,15 +459,8 @@ export function ProjectAgentWorkerRow({
     }, HOVER_DELAY_MS);
   };
 
-  const isRunning = worker.status === "running" || worker.status === "starting";
-  const isWaitingApproval =
-    worker.status === "awaiting-approval" || worker.status === "waiting-approval";
-  const isWaiting = isWaitingApproval || worker.status === "waiting-input";
-  const isIdle = worker.status === "idle";
-  const isUnavailable = Boolean(workerUnavailable) || (!isRunning && !isWaiting && !isIdle);
-
   const renderStatus = () => {
-    if (isUnavailable) {
+    if (admission.refusal !== "none") {
       const label = workerUnavailable ?? copy.status.unavailable;
       return (
         <span
@@ -478,7 +474,7 @@ export function ProjectAgentWorkerRow({
             className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
           />
           <span
-            data-worker-availability-reason={workerUnavailable ? "" : undefined}
+            data-worker-availability-reason={admission.refusal === "detailed" ? "" : undefined}
             className="truncate"
           >
             {label}
@@ -486,7 +482,7 @@ export function ProjectAgentWorkerRow({
         </span>
       );
     }
-    if (isRunning) {
+    if (admission.activity === "running") {
       const label = copy.status[worker.status] ?? copy.status.running;
       return (
         <span
@@ -502,10 +498,9 @@ export function ProjectAgentWorkerRow({
         </span>
       );
     }
-    if (isWaiting) {
-      const label = isWaitingApproval
-        ? copy.status["awaiting-approval"]
-        : copy.status["waiting-input"];
+    if (admission.activity === "approval" || admission.activity === "input") {
+      const label =
+        copy.status[admission.activity === "approval" ? "awaiting-approval" : "waiting-input"];
       return (
         <span
           data-worker-status-slot=""
@@ -588,13 +583,13 @@ export function ProjectAgentWorkerRow({
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {renderStatus()}
-          {showStop && (
+          {admission.stop !== "hidden" && (
             <Button
               type="button"
               variant="outline"
               size="sm"
               className={mergeClassNames("h-6.5 px-2 text-[11px] font-medium", touchTarget)}
-              disabled={stopDisabled}
+              disabled={admission.stop === "disabled"}
               onClick={(event) => {
                 event.stopPropagation();
                 cancelHover();
@@ -631,6 +626,16 @@ export function ProjectAgentWorkerRow({
               {shortTime}
             </span>
           )}
+        </div>
+      )}
+
+      {admission.retryAt !== undefined && (
+        <div className="pl-[25px]">
+          <ProjectAgentAdmissionRetry
+            locale={locale}
+            retryAt={admission.retryAt}
+            clock={retryClock}
+          />
         </div>
       )}
 

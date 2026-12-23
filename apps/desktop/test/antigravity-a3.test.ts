@@ -19,12 +19,14 @@ import {
   AcpUndispatchedError,
   AntigravityAcp,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityActivityHistory } from "../../../packages/backend/src/agents/antigravity/activity-evidence";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
+import { watchAntigravityTurnActivity } from "../../../packages/backend/src/agents/antigravity/worker-turn-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
 import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
@@ -56,8 +58,10 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { PROJECT_AGENT_LOCAL_OWNER } from "../../../packages/backend/src/orchestration-request";
 import { rememberWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
+import { projectLocalWorkerRecovery } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
 import { leadReportAttemptId } from "../../../packages/backend/src/orchestration/lead-report-identities";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -590,6 +594,362 @@ function promptText(frame: Frame) {
   const prompt = frame.params?.prompt;
   return Array.isArray(prompt) ? String(prompt[0]?.text) : "";
 }
+
+it("enumerates reply evidence by content, identity, native acceptance and current attempt", async () => {
+  const shapes = [
+    { chunks: ["Working"], meaningful: true },
+    { chunks: [" "], meaningful: false },
+    { chunks: ["", "Working"], meaningful: true },
+    { chunks: ["\n", "Working"], meaningful: true },
+    { chunks: [" ", "Working"], meaningful: true },
+    { chunks: ["\nWorking"], meaningful: true },
+  ];
+  const identities = ["new", "previous item", "native history", "unidentified", "tool"] as const;
+  let checked = 0;
+  for (const { chunks, meaningful } of shapes)
+    for (const identity of identities)
+      for (const accepted of [false, true])
+        for (const current of [false, true]) {
+          const id = identity === "unidentified" ? undefined : "reply";
+          const items = new Map<string, View>();
+          const history = new AntigravityActivityHistory(true);
+          if (identity === "native history") history.observe("assistant", id!);
+          if (identity === "previous item" || identity === "tool")
+            items.set(id!, {
+              kind: identity === "tool" ? "tool-call" : "agent-message",
+              content: " ",
+            });
+          const acceptance = Promise.withResolvers<boolean>();
+          const refresh = vi.fn();
+          const activity = watchAntigravityTurnActivity(
+            acceptance.promise,
+            () => current,
+            refresh,
+          )!;
+          let qualified = false;
+          for (const text of chunks) {
+            const reply = {
+              sessionUpdate: "agent_message_chunk",
+              messageId: id,
+              content: { type: "text", text },
+            };
+            const evidence = activity.replyEvidence(reply, items, history);
+            if (id)
+              items.set(id, {
+                kind: "agent-message",
+                content: String(items.get(id)?.content ?? "") + text,
+              });
+            if (evidence) {
+              expect(qualified).toBe(false);
+              qualified = true;
+              activity.observe();
+            }
+          }
+          expect(qualified).toBe(meaningful && identity === "new");
+          expect(refresh).not.toHaveBeenCalled();
+          acceptance.resolve(accepted);
+          await acceptance.promise;
+          expect(refresh).toHaveBeenCalledTimes(qualified && accepted && current ? 1 : 0);
+          checked++;
+        }
+  expect(checked).toBe(120);
+});
+
+it.each([
+  ["direct echo", "cached refusal"],
+  ["direct echo", "in-flight refusal"],
+  ["queue echo", "cached refusal"],
+  ["direct approval", "cached refusal"],
+  ...(["direct reply", "queue reply"] as const).flatMap((evidence) =>
+    (["cached refusal", "in-flight refusal"] as const).flatMap((prior) =>
+      [undefined, "", "\n", " "].map((firstChunk) => [evidence, prior, firstChunk] as const),
+    ),
+  ),
+] as const)(
+  "shows the stoppable Worker turn after a person's %s despite a %s (reply prefix %j)",
+  async (evidence, prior, firstChunk?: string) => {
+    const f = await fixture({ offlineLead: true });
+    const run = f.makeRuntime("admission-person-turn");
+    const { orchestration } = run;
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    orchestration.lanes.observe = (id) => provider.workerLive(id);
+    orchestration.lanes.workerTurnCurrent = (id, requestId) =>
+      provider.workerTurnCurrent(id, requestId);
+    orchestration.lanes.workerRecovery = {
+      antigravity: (...args) => provider.recheckAssignedWorker(...args),
+    };
+    await run.assign();
+
+    const epoch = Date.now();
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+    vi.spyOn(Date, "now").mockImplementation(() => epoch + elapsed);
+    const overview = () => orchestration.overview(f.leadId, workspaceId);
+    f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+    for (let sample = 0; sample < 10; sample++) {
+      const row = await overview();
+      expect(row).toMatchObject({
+        workers: [
+          { status: "unavailable", stopEnabled: false, admissionRetryAt: expect.any(Number) },
+        ],
+      });
+      const [worker] = row!.workers as View[];
+      if (sample < 9) elapsed = Number(worker!.admissionRetryAt) - epoch;
+    }
+    const backedOff = await overview();
+    const [before] = backedOff!.workers as View[];
+    const retryAt = Number(before!.admissionRetryAt);
+    expect(retryAt - Date.now()).toBe(300_000);
+
+    elapsed += 10_000;
+    orchestration.workerTaskStarted(f.workerId, randomUUID());
+    orchestration.workerTaskStarted(f.workerId, randomUUID(), "stale-worker-turn");
+    orchestration.workerTaskStarted(f.leadId, randomUUID(), "another-turn");
+    expect(await overview()).toMatchObject({
+      workers: [{ status: "unavailable", stopEnabled: false, admissionRetryAt: retryAt }],
+    });
+    expect(f.peers).toHaveLength(0);
+
+    const release = Promise.withResolvers<void>();
+    let previous: ReturnType<typeof overview> | undefined;
+    if (prior === "in-flight refusal") {
+      const sampled = Promise.withResolvers<void>();
+      const read = orchestration.lanes.projectAgentRole!;
+      vi.spyOn(orchestration.lanes, "projectAgentRole").mockImplementationOnce(async (...args) => {
+        const refusal = await read(...args);
+        sampled.resolve();
+        await release.promise;
+        return refusal;
+      });
+      elapsed = retryAt - epoch;
+      previous = overview();
+      await sampled.promise;
+    }
+
+    const taskStarted = vi.spyOn(orchestration, "workerTaskStarted");
+    try {
+      f.outsideWriter.mockResolvedValue(null);
+      const text = "The person starts the Worker";
+      const origin = randomUUID();
+      let attempt = origin;
+      if (evidence === "queue echo" || evidence === "queue reply") {
+        expect(
+          await run.direct(f.workerId, "queue-add", { text, requestId: origin }),
+        ).toMatchObject({
+          accepted: true,
+        });
+        const [schedule] = await run.web.serialScheduleList();
+        const next = schedule!.next!;
+        attempt = next.requestId;
+        expect(attempt).not.toBe(origin);
+        const target = {
+          sessionId: f.workerId,
+          runtimeBootId: schedule!.runtimeBootId,
+          expectedRevision: schedule!.revision,
+          itemId: next.itemId,
+          requestId: attempt,
+          deviceId: next.deviceId,
+        };
+        const prepared = await run.web.serialSchedule({ ...target, operation: "schedule-prepare" });
+        expect(prepared).toMatchObject({ permitId: expect.any(String) });
+        expect(
+          await run.web.serialSchedule({
+            ...target,
+            operation: "schedule-dispatch",
+            permitId: prepared.permitId,
+            restrictNativePolicy: false,
+          }),
+        ).toMatchObject({ accepted: true });
+      } else {
+        const idle = await run.live(f.workerId);
+        const accepted = await provider.request({
+          sessionId: f.workerId,
+          operation: "send",
+          text,
+          requestId: attempt,
+          experimentalEnabled: true,
+          deviceId,
+          runtimeBootId: idle.runtimeBootId,
+          expectedRevision: idle.revision,
+        });
+        expect(accepted.result).toMatchObject({ accepted: true });
+      }
+
+      if (prior === "cached refusal")
+        expect(await overview()).toMatchObject({
+          workers: [{ status: "unavailable", stopEnabled: false, admissionRetryAt: retryAt }],
+        });
+
+      const lane = f.peer("test-worker");
+      const prompt = await lane.prompt();
+      const reply = evidence === "direct reply" || evidence === "queue reply";
+      const replyId = "observed-person-reply";
+      if (reply) {
+        const revision = (await run.live(f.workerId)).revision;
+        lane.update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Unidentified frame" },
+        });
+        await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+        if (firstChunk !== undefined) {
+          const revision = (await run.live(f.workerId)).revision;
+          lane.update({
+            sessionUpdate: "agent_message_chunk",
+            messageId: replyId,
+            content: { type: "text", text: firstChunk },
+          });
+          await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+        }
+        if (prior === "cached refusal") {
+          expect(await overview()).toMatchObject({
+            workers: [{ status: "unavailable", stopEnabled: false, admissionRetryAt: retryAt }],
+          });
+        }
+        expect(taskStarted).not.toHaveBeenCalled();
+      }
+      const active = await run.live(f.workerId);
+      if (evidence === "direct approval") lane.permit(880);
+      else if (reply)
+        lane.update({
+          sessionUpdate: "agent_message_chunk",
+          messageId: replyId,
+          content: { type: "text", text: "Working on the fixture" },
+        });
+      else
+        lane.update({
+          sessionUpdate: "user_message_chunk",
+          messageId: "observed-person-prompt",
+          content: { type: "text", text: promptText(prompt) },
+        });
+      await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(active.revision));
+      const status = evidence === "direct approval" ? "waiting-approval" : "running";
+      expect(await provider.workerLive(f.workerId)).toMatchObject({ status, stopEnabled: true });
+      expect(provider.workerTurnCurrent(f.workerId, attempt)).toBe(true);
+      if (attempt !== origin) expect(provider.workerTurnCurrent(f.workerId, origin)).toBe(false);
+      if (evidence === "direct approval" || reply) expect(taskStarted).not.toHaveBeenCalled();
+      else expect(taskStarted.mock.calls[0]?.slice(0, 3)).toEqual([f.workerId, origin, attempt]);
+
+      const row = {
+        sessionId: f.workerId,
+        status,
+        stopEnabled: true,
+        eligibility: { actions: { stop: true } },
+      };
+      const local = projectLocalWorkerRecovery(
+        orchestration,
+        { sessionId: f.leadId, workspaceId, deviceId: PROJECT_AGENT_LOCAL_OWNER },
+        overview,
+      );
+      const paired = orchestration.overview(f.leadId, workspaceId, [workspaceId]);
+      release.resolve();
+      for (const result of await Promise.all([local, paired])) {
+        expect(result).toMatchObject({ workers: [row] });
+        expect((result!.workers as View[])[0]).not.toHaveProperty("admissionRetryAt");
+      }
+      if (previous) {
+        await previous;
+        expect(await overview()).toMatchObject({ workers: [row] });
+      }
+      expect(lane.prompts()).toHaveLength(1);
+      expect(await run.invoke("worker_stop", worker)).toMatchObject({ accepted: true });
+      expect(lane.frames.filter(({ method }) => method === "session/cancel")).toHaveLength(1);
+      lane.finish(prompt.id, "cancelled");
+    } finally {
+      release.resolve();
+    }
+  },
+);
+
+it.each(["old attempt", "removed and reassigned"] as const)(
+  "keeps the current Worker admission refusal despite native activity from %s",
+  async (previous) => {
+    const f = await fixture({ offlineLead: true });
+    const run = f.makeRuntime("admission-previous-turn");
+    const { orchestration } = run;
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    orchestration.lanes.observe = (id) => provider.workerLive(id);
+    orchestration.lanes.workerTurnCurrent = (id, attemptId) =>
+      provider.workerTurnCurrent(id, attemptId);
+    await run.assign();
+
+    const oldRequest = randomUUID();
+    expect(
+      await run.direct(f.workerId, "send", { text: "First turn", requestId: oldRequest }),
+    ).toMatchObject({ accepted: true });
+    const lane = f.peer("test-worker");
+    const first = await lane.prompt();
+    const update = {
+      sessionUpdate: "agent_message_chunk",
+      messageId: "native-first-turn",
+      content: { type: "text", text: "First reply" },
+    };
+
+    let pending = first;
+    let currentRequest = oldRequest;
+    if (previous === "old attempt") {
+      const revision = (await run.live(f.workerId)).revision;
+      lane.update(update);
+      await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+      lane.finish(first.id);
+      await run.waitEnd(oldRequest);
+      currentRequest = randomUUID();
+      expect(
+        await run.direct(f.workerId, "send", { text: "Second turn", requestId: currentRequest }),
+      ).toMatchObject({ accepted: true });
+      pending = await lane.prompt(1);
+      expect(provider.workerTurnCurrent(f.workerId, oldRequest)).toBe(false);
+    } else {
+      const previousLane = orchestration.registry.leadOfLane(f.workerId)?.lane.id;
+      orchestration.removeWorker(f.leadId, f.workerId);
+      await run.assign();
+      expect(orchestration.registry.leadOfLane(f.workerId)?.lane.id).not.toBe(previousLane);
+    }
+
+    const overview = () => orchestration.overview(f.leadId, workspaceId);
+    const blocked = {
+      status: "unavailable",
+      stopEnabled: false,
+      admissionRetryAt: expect.any(Number),
+    };
+    // Deliver an older passive sample while the native peer already has a live turn.
+    vi.spyOn(orchestration.lanes, "observe").mockResolvedValueOnce({
+      status: "unavailable",
+      reason: "session-open-elsewhere",
+    });
+    f.outsideWriter.mockResolvedValue("session-open-elsewhere");
+    expect(await overview()).toMatchObject({ workers: [blocked] });
+    f.outsideWriter.mockResolvedValue(null);
+
+    if (previous === "old attempt") {
+      const revision = (await run.live(f.workerId)).revision;
+      lane.update({ ...update, content: { type: "text", text: "\n" } });
+      await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+      expect(await overview()).toMatchObject({ workers: [blocked] });
+    }
+    const played = await run.live(f.workerId);
+    const observed = run.waitLive(
+      f.workerId,
+      (live) => Number(live.revision) > Number(played.revision),
+    );
+    lane.update(update);
+    await observed;
+    expect(provider.workerTurnCurrent(f.workerId, currentRequest)).toBe(true);
+    expect(await overview()).toMatchObject({ workers: [blocked] });
+    if (previous === "old attempt") {
+      const revision = (await run.live(f.workerId)).revision;
+      lane.update({ ...update, messageId: "native-second-turn" });
+      await run.waitLive(f.workerId, (live) => Number(live.revision) > Number(revision));
+      expect(await overview()).toMatchObject({
+        workers: [
+          { status: "running", stopEnabled: true, eligibility: { actions: { stop: true } } },
+        ],
+      });
+    }
+    expect(lane.prompts()).toHaveLength(previous === "old attempt" ? 2 : 1);
+    expect(lane.frames.filter(({ method }) => method === "session/cancel")).toHaveLength(0);
+    lane.finish(pending.id, "cancelled");
+  },
+);
 
 function handoffFixture() {
   return { messages: [], compact_summary: null, omitted_tool_count: 0, warnings: [] };

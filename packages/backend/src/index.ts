@@ -117,6 +117,7 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerCatalogSession } from "./orchestration/lane-host";
+import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -130,10 +131,7 @@ import {
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
-import {
-  projectLocalWorkerRecovery,
-  recheckLocalWorker,
-} from "./orchestration/cold-worker-recovery";
+import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
@@ -2360,7 +2358,7 @@ export class TypeScriptBackend {
     orchestration: OrchestrationService,
     scope: ProjectAgentRequestScope,
   ): Promise<unknown> {
-    const { sessionId, deviceId, assignmentWorkspaces } = scope;
+    const { sessionId, deviceId } = scope;
     const { operation } = params;
     if (codexWorkspaceResume() && deviceId === PROJECT_AGENT_LOCAL_OWNER)
       return this.#withWebRead((owner) =>
@@ -2493,15 +2491,7 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
-    const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
-    const workspaces =
-      operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces;
-    const overview = () => orchestration.overview(sessionId, workspaceId, workspaces);
-    const lead =
-      operation === "lead-status"
-        ? await projectLocalWorkerRecovery(orchestration, scope, overview)
-        : await overview();
-    return { lead, capable: eligibility.availability.available, eligibility };
+    return readProjectAgentOverview(orchestration, scope, workspaceId, params);
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {
@@ -2664,6 +2654,7 @@ export class TypeScriptBackend {
       },
       session,
       live,
+      watchNetwork: watchMacHostRouteRecovery,
       workerReads: {
         antigravity: (id, workspaceId, limit) =>
           (
@@ -2696,6 +2687,8 @@ export class TypeScriptBackend {
         this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
       coldLeadQuotaAvailable: (id) =>
         !!this.#webRead?.sessionProviders.get(session(id)?.agent)?.refreshWorkerUsageLimit,
+      workerTurnCurrent: (id, requestId) =>
+        this.#webRead?.antigravitySessionProvider().workerTurnCurrent(id, requestId) === true,
       observe: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.live(sessionId, false);
@@ -3482,6 +3475,7 @@ export class TypeScriptBackend {
         ],
         {
           lanes: {
+            watchNativeTurn: this.#workerObserver.watchNativeTurn,
             taskStarted: this.#workerObserver.taskStarted,
             turnEnded: this.#workerObserver.turnEnded,
             waiting: this.#workerObserver.waiting,

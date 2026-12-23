@@ -144,6 +144,10 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
 
+## Worker 入准重试时间
+
+项目 Agent 概览里的 `lead.workers[].admissionRetryAt` 可选，使用 Unix epoch 毫秒。它表示宿主下次可能自动复核该工位的最早时刻。只读请求和管理操作返回的概览若携带重试时间，同一回应里的 `hostNow` 与所有工位截止时间使用同一次宿主时钟采样。客户端以收到该概览的单调时间为起点递减。缺少任一时间字段或截止时间已过时，隐藏重试提示。此值仅供展示，不授予派工或接回资格。宿主重启后重新观测，不保留上一次重试时间。旧客户端可忽略此字段。
+
 ## 继续 Worker 的上一件任务
 
 项目 Agent 概览里的 `lead.workers[].continuation` 是可选能力。字段缺失时隐藏入口，`null` 时置灰。有值时把 `turnId`、`runtimeBootId`、Worker 会话 ID 和新的 UUID 一起提交给既有的 `POST /api/web/v1/managed/project-agent`，操作名为 `continue-worker`。可选 `locale` 决定这条「继续」的语言。桌面使用对应的 `lead-worker-continue` 主机操作。

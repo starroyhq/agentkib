@@ -1,5 +1,6 @@
 /** Notifications from session execution to Project Agent orchestration. */
 export type LaneObserver = {
+  watchNativeTurn?(sessionId: string, attemptId: string): (() => void) | undefined;
   taskStarted?(
     sessionId: string,
     requestId: string,

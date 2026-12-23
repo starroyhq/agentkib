@@ -142,10 +142,14 @@ const leadState = (value: unknown) =>
   (snapshotField(value, "lead") as ProjectAgentState | undefined) ?? null;
 
 function projectAgentView(value: unknown) {
+  const hostNow = snapshotField(value, "hostNow");
   return {
     lead: leadState(value),
     capable: snapshotField(value, "capable") === true,
     eligibility: snapshotField(value, "eligibility"),
+    ...(typeof hostNow === "number" &&
+      Number.isSafeInteger(hostNow) &&
+      hostNow >= 0 && { hostNow }),
   };
 }
 
@@ -517,5 +521,13 @@ export async function requestProjectAgent(
     throw HttpError.fromContract(errors.accessChanged);
   if (deps.grant().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
   const view = projectAgentView(result);
-  return method === "GET" ? { ...view, hostNow: Date.now() } : view;
+  // Compatibility: Older runtimes omit the Project Agent overview clock.
+  const timedWorkers =
+    Array.isArray(view.lead?.workers) &&
+    view.lead.workers.some(
+      (worker) => typeof snapshotField(worker, "admissionRetryAt") === "number",
+    );
+  return method === "GET" && view.hostNow === undefined && !timedWorkers
+    ? { ...view, hostNow: Date.now() }
+    : view;
 }

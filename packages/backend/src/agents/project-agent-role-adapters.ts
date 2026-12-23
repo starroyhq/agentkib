@@ -18,7 +18,7 @@ import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
 import type { DshBridge } from "./dsh/dsh-bridge";
 
-export type ProviderRolePurpose = "assign" | "dispatch";
+export type ProviderRolePurpose = "assign" | "dispatch" | "observe";
 
 export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
@@ -210,15 +210,17 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
               reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
             };
           const provider = owner.antigravitySessionProvider() as AntigravitySessionProvider;
+          const observedRefusal =
+            purpose === "observe" ? provider.observedWorkerRefusal(id, live) : undefined;
           const { reason, verifyAssignment } =
             purpose === "assign"
               ? await provider.workerAssignment(id)
-              : { reason: await owner.antigravityWorkerRefusal(id, live) };
+              : { reason: observedRefusal ?? (await owner.antigravityWorkerRefusal(id, live)) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
             canStopCurrentTurn:
-              purpose === "dispatch" &&
+              purpose !== "assign" &&
               reason === codes.antigravityAcpDisabled &&
               !!live &&
               provider.canStopUnboundTurn(id, live),

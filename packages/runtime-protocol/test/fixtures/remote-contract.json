@@ -104,6 +104,20 @@
     }
   },
   "projectAgentOverview": {
+    "withAdmissionRetry": {
+      "lead": {
+        "workers": [
+          {
+            "sessionId": "example-worker",
+            "status": "unavailable",
+            "admissionRetryAt": 1796370000000
+          }
+        ]
+      }
+    },
+    "beforeAdmissionRetry": {
+      "lead": { "workers": [{ "sessionId": "example-worker", "status": "unavailable" }] }
+    },
     "withReportWait": {
       "lead": { "sessionId": "example-lead", "reportWait": { "count": 2, "since": 1796370000000 } }
     },

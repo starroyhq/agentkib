@@ -1538,6 +1538,15 @@ abstract final class AgentKibRemoteContract {
         },
       },
     },
+    "admissionRetryAt": {
+      "workerField": "admissionRetryAt",
+      "optional": true,
+      "value": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Earliest automatic Worker verification in Unix epoch milliseconds.",
+      },
+    },
     "reportWait": {
       "field": "reportWait",
       "optional": true,

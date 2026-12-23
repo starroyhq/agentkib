@@ -1,7 +1,11 @@
 import type { ClaudeBridge } from "./claude/claude-bridge";
 import { readManagedClaudeReportReplay } from "./claude/claude-lead-report-transfer";
 import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
-import { LeadReportNotDispatched, type MessageLeadReports } from "../message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  LeadReportUnclaimed,
+  type MessageLeadReports,
+} from "../message-lead-reports";
 import type { SendLeadReport } from "../orchestration/lead-report-wait";
 
 type LeadReportRoutes = {
@@ -41,7 +45,7 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
       const load = routes.loadWebIfNeeded();
       if (load)
         await load.catch((cause: unknown) => {
-          throw new LeadReportNotDispatched("session-unavailable", { cause });
+          throw new LeadReportUnclaimed("session-unavailable", { cause });
         });
     }
     if (routes.usesManagedControl(sessionId))
@@ -57,7 +61,7 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
     if (routes.usesDsh(sessionId))
       return routes.dshReports.send(sessionId, deviceId, text, canSend, reportId, options);
     if (!routes.managedClaude.hasManagedSession(sessionId))
-      throw new LeadReportNotDispatched("session-unavailable");
+      throw new LeadReportUnclaimed("session-unavailable");
     requireAuthorization();
     const prior = routes.bridge()?.reportReceipt(sessionId, reportId);
     return prior ?? routes.managedClaude.queueReport(sessionId, deviceId, text, reportId, options);

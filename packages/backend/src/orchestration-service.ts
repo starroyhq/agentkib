@@ -1925,12 +1925,11 @@ export class OrchestrationService {
           this.#delayReport(lead, report, now, started, reportFailure(error, "availability"));
           return this.#finishUsageHold(leadId);
         }
-        let priorAttemptsRefused = false;
+        let attempt: ReturnType<LeadRegistry["beginReportAttempt"]>;
         try {
           if (!canSend()) return;
-          const attempt = this.registry.beginReportAttempt(lead, report);
+          attempt = this.registry.beginReportAttempt(lead, report);
           if (!attempt) return;
-          priorAttemptsRefused = attempt.fresh;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
           const boundary = reportDeliveryBoundary(this.registry, lead, report);
@@ -1951,8 +1950,8 @@ export class OrchestrationService {
           if (settlement === undefined) return;
         } catch (error) {
           if (!this.registry.ownsReportVersion(lead, report)) return;
-          if (priorAttemptsRefused && error instanceof LeadReportNotDispatched)
-            this.registry.noteReportRefusal(report);
+          if (attempt?.fresh && error instanceof LeadReportNotDispatched)
+            this.registry.noteReportRefusal(report, attempt.refusal(error));
           const failure = reportFailure(error);
           this.#delayReport(lead, report, now, started, failure);
           if (error instanceof LeadReportUsageLimit) {

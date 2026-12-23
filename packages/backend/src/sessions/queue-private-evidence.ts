@@ -9,6 +9,7 @@ import {
 import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { readQueueFact, queueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 import { replacementDispatchId } from "./scheduled-send-proof";
+import { walkDispatchLineage } from "./queue-dispatch-lineage";
 
 const id = z.uuid();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -442,10 +443,22 @@ export function readQueuePrivateEvidence(
   const unsealedPriorAttempt =
     prior && decoded.some(({ row }) => row.request_id === actualAttempt && row !== prior.row);
   if (!versioned.length && prior && (actualAttempt !== prior.first || unsealedPriorAttempt)) {
-    // Pre-existing random v4 reservations can only consume their own ID under
-    // the old lineage check. A derived v8 requires the committed new chain.
+    // The original admission independently authenticates the text. Recompute
+    // each old refusal's exact wire request before accepting its random successor.
+    // The ownership graph independently checks reverse references to derived IDs.
     return actualAttempt[14] === "4" &&
-      (actualAttempt !== prior.first || scope.historicalSettlement)
+      (actualAttempt !== prior.first || scope.historicalSettlement) &&
+      typeof item.input === "string" &&
+      walkDispatchLineage(
+        db,
+        itemId,
+        prior.first,
+        actualAttempt,
+        scope,
+        prior.envelope.deviceId,
+        () => {},
+        { originalText: item.input },
+      )
       ? preProof
       : invalid;
   }

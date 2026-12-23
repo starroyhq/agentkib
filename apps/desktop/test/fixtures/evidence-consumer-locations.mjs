@@ -204,11 +204,16 @@ const locations = {
   "queue.renumber": [
     [
       "sessions/queue-dispatch-lineage.ts",
-      "if (!unwrittenQueueClaim(db, attempt, scope, deviceId)) return false;",
+      "if (!unwrittenQueueClaim(db, attempt, scope, deviceId, originalText)) return false;",
     ],
     ["sessions/serial-queue-dispatch.ts", "queueIdsAvailable(database, [replacement])),"],
   ],
-  "queue.reopen": [["sessions/provider-policy-work.ts", "const personalOriginVerified ="]],
+  "queue.reopen": [
+    [
+      "sessions/provider-policy-work.ts",
+      "queuePrivateEvidence.latestAttempt === item.requestId &&",
+    ],
+  ],
   "queue.legacy-envelope": [
     [
       "sessions/provider-policy-work.ts",
@@ -415,12 +420,13 @@ const locations = {
   "report.transfer-first-offer": [
     [
       "message-lead-reports.ts",
-      "transferredReport(database, { sessionId, requestId }, deviceId, batch)",
+      "!transferredReport.owns(database, { sessionId, requestId: baseId }, deviceId, batch)",
     ],
     [
       "message-lead-reports.ts",
-      "canSend.transferredReport?.(database, target, deviceId, batch) !== false",
+      "transferredReport?.owns(database, target, deviceId, batch) !== false &&",
     ],
+    ["orchestration/lead-transfer.ts", "receipt.fingerprint === handoff.fingerprint &&"],
   ],
   "report.defer": [["orchestration-registry.ts", "if (!awaitsProviderResume(waiting)) return;"]],
 };

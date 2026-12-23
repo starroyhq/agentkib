@@ -111,12 +111,15 @@ export type LeadReportCanSend = (() => boolean) & {
   leadCreatedAt?: string;
   canCommit?(database: DatabaseSync): boolean;
   onSettlement?(verify: (database: DatabaseSync) => void): void;
-  transferredReport?(
-    database: DatabaseSync,
-    target: LeadReportTarget,
-    deviceId: string,
-    batch: LeadReportBatch,
-  ): boolean;
+  transferredReport?: {
+    retryUnclaimed: boolean;
+    owns(
+      database: DatabaseSync,
+      target: LeadReportTarget,
+      deviceId: string,
+      batch: LeadReportBatch,
+    ): boolean;
+  };
 };
 
 export type LeadReportOptions = {

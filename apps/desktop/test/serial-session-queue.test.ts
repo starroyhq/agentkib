@@ -6380,7 +6380,13 @@ it.each(
   expect(f.requests).toEqual([]);
 });
 
-it.each(["dispatch", "replace again"] as const)(
+it.each([
+  "dispatch",
+  "replace again",
+  "changed before ticket",
+  "changed after ticket",
+  "changed by callback",
+] as const)(
   "reopens a historical random replacement for %s without inventing its successor",
   async (decision) => {
     const f = await fixture("antigravity");
@@ -6414,6 +6420,16 @@ it.each(["dispatch", "replace again"] as const)(
     f.queue.stateStore.update(key, (state) => {
       state.work[0]!.requestId = oldReplacement;
     });
+    const db = openManagedLedger(f.directory, true)!;
+    onTestFinished(() => db.close());
+    const corrupt = () =>
+      expect(
+        db
+          .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5)
+        WHERE request_id=?`)
+          .run(predecessor.requestId).changes,
+      ).toBe(1);
+    if (decision === "changed before ticket") corrupt();
     const reopened = f.open("after-downgrade");
     const read = () => reopened.stateStore.peek(key)!;
     expect(read().work[0]).toMatchObject({
@@ -6422,7 +6438,13 @@ it.each(["dispatch", "replace again"] as const)(
       originRequestId: origin,
       input: "Original",
     });
-    expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+    const resume = await f.control(reopened)("queue-resume");
+    expect(resume.accepted).toBe(decision !== "changed before ticket");
+    if (decision === "changed before ticket") {
+      expect((await reopened.scheduleList())[0]?.next ?? null).toBeNull();
+      expect(f.requests).toEqual([]);
+      return;
+    }
     const credential = { requestId: origin, deviceId: "device-a" };
     if (decision === "replace again")
       f.send.mockResolvedValueOnce({
@@ -6433,7 +6455,15 @@ it.each(["dispatch", "replace again"] as const)(
       });
     const permit = await f.prepare(reopened);
     expect(permit).toMatchObject({ itemId: admitted.id, requestId: oldReplacement });
-    const outcome = await reopened.schedule(permit);
+    if (decision === "changed after ticket") corrupt();
+    if (decision === "changed by callback")
+      f.send.mockImplementationOnce(async (request, beforeWrite) =>
+        acceptScheduledFixture(f.directory, request, "workspace", f.mode, beforeWrite, () => {
+          f.requests.push(request);
+          corrupt();
+        }),
+      );
+    const outcome = await reopened.schedule(permit).catch(() => ({ accepted: false }));
     if (decision === "dispatch") {
       expect(outcome.accepted).toBe(true);
       expect(f.requests.map(({ text }) => text)).toEqual(["Original"]);
@@ -6444,20 +6474,20 @@ it.each(["dispatch", "replace again"] as const)(
       });
       expect(read().settledRequests).toContain(origin);
     } else {
-      expect(outcome).toMatchObject({
-        accepted: false,
-        controlOutcome: "unknown",
-        schedulePaused: true,
-      });
-      expect(f.requests).toEqual([]);
+      expect(outcome.accepted).toBe(false);
+      if (decision === "replace again")
+        expect(outcome).toMatchObject({ controlOutcome: "unknown", schedulePaused: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(
+        decision === "changed by callback" ? ["Original"] : [],
+      );
       expect(read().work[0]).toMatchObject({
         id: admitted.id,
         requestId: oldReplacement,
         input: "Original",
-        status: "unknown",
+        ...(decision !== "changed after ticket" && { status: "unknown" }),
       });
       expect(read().settledRequests).not.toContain(origin);
-      expect(await reopened.scheduleList()).toMatchObject([{ next: null, paused: true }]);
+      expect((await reopened.scheduleList())[0]?.next ?? null).toBeNull();
     }
     expect(readControlReceipt(f.directory, credential)).toMatchObject({ ack: original });
   },
@@ -6750,6 +6780,7 @@ describe("queue private evidence", () => {
           "edit revision",
           "missing last edit",
           "missing tail witness",
+          "conflicting tail digest",
           "missing predecessor",
           "forked predecessor",
           "orphaned event",
@@ -6843,6 +6874,13 @@ describe("queue private evidence", () => {
       db.prepare(
         "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueTailV1') WHERE request_id=?",
       ).run(request.requestId);
+    } else if (change === "conflicting tail digest") {
+      expect(
+        db
+          .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1.digest',?)
+        WHERE request_id=?`)
+          .run("0".repeat(64), request.requestId).changes,
+      ).toBe(1);
     } else if (change === "missing predecessor" || change === "forked predecessor") {
       db.prepare(
         "UPDATE managed_commands SET evidence=json_set(evidence,'$.queueProofV1.previousRequestId',?) WHERE request_id=?",

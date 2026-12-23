@@ -6,8 +6,13 @@ import {
   publishRoleChanges,
   roleSnapshot,
 } from "./orchestration/role-changes";
-import { reconcileTransferredView, workerReportAttemptProof } from "./worker-report-ledger";
-import { leadReportRequestId } from "./orchestration/lead-report-identities";
+import {
+  hasStagedReportView,
+  reconcileTransferredView,
+  workerReportAttemptProof,
+} from "./worker-report-ledger";
+import { leadReportAttemptId, leadReportRequestId } from "./orchestration/lead-report-identities";
+import { LeadReportUnclaimed } from "./message-lead-reports";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
@@ -71,12 +76,18 @@ import type { LaneEndedTurn } from "./orchestration-service";
 import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import {
   commitLeadTransfer,
-  hasReportTransferReceipt,
+  hasReportTransferTarget,
+  ownsTransferredReport,
+  readReportTransferReceipt,
   type LeadTransferContext,
   type PrepareLeadTransfer,
 } from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
-import { hasHeldReportAttempt, uniqueReportVersionIndex } from "./orchestration/report-sources";
+import {
+  hasHeldReportAttempt,
+  sameReportVersion,
+  uniqueReportVersionIndex,
+} from "./orchestration/report-sources";
 import {
   awaitsProviderResume,
   compactHeldReports,
@@ -309,9 +320,17 @@ function retainReportedTurns(turns: string[], now: number): string[] {
   return recent;
 }
 
+type ReportRefusal = {
+  owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">;
+  transferred: boolean;
+  handoff?: ReturnType<typeof readReportTransferReceipt>;
+  unclaimed: boolean;
+};
+
 export class LeadRegistry {
   #deletingSessions = new Map<string, number>();
   #refusedReports = new Set<string>();
+  #reportOrigins = new Map<string, ReportRefusal & { report: ReportDelivery }>();
 
   constructor(
     readonly dataDir: string,
@@ -926,7 +945,12 @@ export class LeadRegistry {
   beginReportAttempt(
     owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
     report: ReportDelivery,
-  ): (Pick<LeadReportCanSend, "transferredReport"> & { fresh: boolean }) | undefined {
+  ):
+    | (Pick<LeadReportCanSend, "transferredReport"> & {
+        fresh: boolean;
+        refusal(error: unknown): ReportRefusal;
+      })
+    | undefined {
     // A pending attempt cannot count as a refusal. After a restart or an unknown
     // result, later explicit refusals cannot establish the outcome of earlier attempts.
     return this.updateMatchingReport(
@@ -934,35 +958,68 @@ export class LeadRegistry {
       report,
       (lead, index, database) => {
         const entry = lead.reportDeliveries![index]!;
-        if (entry.attempted) return { fresh: this.#refusedReports.delete(report.reportId) };
+        const wasAttempted = entry.attempted === true;
+        const fresh = !wasAttempted || this.#refusedReports.delete(report.reportId);
+        const prior = this.#reportOrigins.get(report.reportId);
+        const sameOrigin =
+          !!prior &&
+          prior.owner.sessionId === owner.sessionId &&
+          prior.owner.createdAt === owner.createdAt &&
+          prior.owner.deviceId === owner.deviceId &&
+          sameReportVersion(prior.report, report);
+        const retryUnclaimed = sameOrigin && prior.unclaimed;
         const requestId = leadReportRequestId(entry.reportId, lead);
-        if (lead.transferredAt) reconcileTransferredView(database, lead, entry, requestId);
-        // A transfer's projection predates the recipient's first offer. Use it
-        // only on that offer, after proving this version has never been handed off.
-        const prebound =
-          lead.transferredAt &&
-          !entry.verifyTarget &&
-          workerReportAttemptProof(database, lead.sessionId, requestId, entry) === "matches" &&
-          !hasHeldReportAttempt(
-            database,
-            { sessionId: lead.sessionId, requestId },
-            { id: entry.reportId },
-          ) &&
-          !database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId) &&
-          hasReportTransferReceipt(database, lead);
+        if (!wasAttempted && lead.transferredAt)
+          reconcileTransferredView(database, lead, entry, requestId);
+        const staged = hasStagedReportView(database, lead.sessionId, entry.reportId);
+        const projected = () =>
+          workerReportAttemptProof(database, lead.sessionId, requestId, entry, true) !== "missing";
+        const hasTransfer =
+          lead.transferredAt ||
+          lead.previousLeadSessionId ||
+          (staged && hasReportTransferTarget(database, lead));
+        // A staged transfer must retain its evidence on every attempt. A missing
+        // projection on a previously attempted report cannot prove ordinary origin.
+        const requiresHandoff = sameOrigin
+          ? prior.transferred
+          : !!hasTransfer && (wasAttempted || staged || projected());
+        const unclaimedRoot =
+          fresh &&
+          (!wasAttempted || retryUnclaimed) &&
+          !database
+            .prepare("SELECT 1 FROM managed_commands WHERE request_id IN (?,?)")
+            .get(requestId, leadReportAttemptId(requestId, 1));
+        const handoff = requiresHandoff
+          ? sameOrigin && prior.transferred
+            ? (prior.handoff ?? readReportTransferReceipt(database, lead))
+            : readReportTransferReceipt(database, lead)
+          : undefined;
+        // Consume only the transient no-control witness. A failed recheck must
+        // not forget the original handoff identity for the next due scan.
+        const origin = { owner, transferred: requiresHandoff, handoff, unclaimed: false };
+        this.#rememberReportOrigin(report, origin);
         entry.attempted = true;
         return {
-          fresh: true,
-          ...(prebound && {
-            transferredReport: (snapshot, target, deviceId, batch) =>
-              target.sessionId === lead.sessionId &&
-              target.requestId === requestId &&
-              deviceId === lead.deviceId &&
-              batch.id === report.reportId &&
-              batch.text === report.text &&
-              !batch.mergedIds?.length &&
-              hasReportTransferReceipt(snapshot, lead) &&
-              this.ownsReportVersion(owner, report, snapshot, true),
+          fresh,
+          refusal: (error) => ({
+            ...origin,
+            unclaimed: unclaimedRoot && error instanceof LeadReportUnclaimed,
+          }),
+          ...(requiresHandoff && {
+            transferredReport: {
+              retryUnclaimed: unclaimedRoot,
+              owns: (snapshot, target, device, batch) =>
+                ownsTransferredReport(
+                  snapshot,
+                  lead,
+                  report,
+                  requestId,
+                  handoff,
+                  target,
+                  device,
+                  batch,
+                ),
+            } satisfies NonNullable<LeadReportCanSend["transferredReport"]>,
           }),
         };
       },
@@ -970,11 +1027,18 @@ export class LeadRegistry {
     );
   }
 
-  noteReportRefusal(report: ReportDelivery): void {
+  noteReportRefusal(report: ReportDelivery, origin?: ReportRefusal): void {
     if (report.quitLaneId) return;
     this.#refusedReports.add(report.reportId);
+    if (origin) this.#rememberReportOrigin(report, origin);
     if (this.#refusedReports.size > MAX_REPORT_REFUSAL_PROOFS)
       this.#refusedReports.delete(this.#refusedReports.values().next().value!);
+  }
+
+  #rememberReportOrigin(report: ReportDelivery, origin: ReportRefusal) {
+    this.#reportOrigins.set(report.reportId, { ...origin, report });
+    if (this.#reportOrigins.size > MAX_REPORT_REFUSAL_PROOFS)
+      this.#reportOrigins.delete(this.#reportOrigins.keys().next().value!);
   }
 
   pruneDepartedReportSources(lead: Lead, report: ReportDelivery, freezeAttempt = false): boolean {
@@ -1024,6 +1088,7 @@ export class LeadRegistry {
       delete entry.retryAt;
     });
     this.#refusedReports.delete(id);
+    this.#reportOrigins.delete(id);
     return true;
   }
 

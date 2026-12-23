@@ -10944,6 +10944,9 @@ const queueOriginSuccessors = [
   { first: "reject and replace", source: "unrecognized v7" },
   { first: "reject and replace", source: "unlinked v8" },
   { first: "reject and replace", source: "historical v4" },
+  { first: "reject and replace", source: "old v4 wrong input" },
+  { first: "reject and replace", source: "old v4 wrong revision" },
+  { first: "reject and replace", source: "old v4 fork missing role" },
   { first: "reject and replace", source: "rolled back successor" },
   { first: "reject twice", source: "historical fork" },
   { first: "reject twice", source: "historical fork without role" },
@@ -11014,6 +11017,10 @@ it.each(
           .get(entry.id)!.record,
       ),
     );
+  const releasedRandomAttempt =
+    source === "historical v4" ||
+    source.startsWith("old v4 wrong") ||
+    source === "old v4 fork missing role";
   const offer = async () =>
     (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId);
   const fields = async () => ({
@@ -11037,7 +11044,7 @@ it.each(
   const frames = f.writes.length;
   const starts = f.launches();
   expect((await offer())?.next?.requestId).toBe(entry.requestId);
-  if (source === "historical v4") {
+  if (releasedRandomAttempt) {
     const initialAttempt = randomUUID();
     const queueKey = db
       .prepare(
@@ -11095,7 +11102,7 @@ it.each(
     for (let index = 0; index < runs; index++) {
       const retired = String(read().work[0].requestId);
       rejectedIds.push(retired);
-      if (source === "historical v4") {
+      if (releasedRandomAttempt) {
         // Both the refusal and replacement number were written by the
         // released host, before the first new-format attempt could be sealed.
         const { expectedRevision } = await fields();
@@ -11168,6 +11175,9 @@ it.each(
     "unrecognized v7": "7",
     "unlinked v8": "8",
     "historical v4": "4",
+    "old v4 wrong input": "4",
+    "old v4 wrong revision": "4",
+    "old v4 fork missing role": "4",
     "rolled back successor": "4",
     "historical fork": "4",
     "historical fork without role": "4",
@@ -11277,6 +11287,56 @@ it.each(
     expect(reply?.accepted).not.toBe(true);
     expect(command(middle)).toBeUndefined();
     expect(read()).toEqual(next);
+  }
+  if (source.startsWith("old v4 wrong") || source === "old v4 fork missing role") {
+    const predecessor = rejectedIds[0]!;
+    const row = command(predecessor);
+    const expectedRevision = JSON.parse(String(row?.evidence)).expectedRevision as number;
+    const request = {
+      ...base,
+      operation: "send",
+      requestId: predecessor,
+      expectedRevision,
+      experimentalEnabled: true,
+      text: "Original",
+    };
+    expect(row?.fingerprint).toBe(scheduledRequestFingerprint(stableJson(request)));
+    if (source === "old v4 wrong input")
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET fingerprint=? WHERE request_id=?")
+          .run(
+            scheduledRequestFingerprint(stableJson({ ...request, text: "Different input" })),
+            predecessor,
+          ).changes,
+      ).toBe(1);
+    else if (source === "old v4 wrong revision")
+      expect(
+        db
+          .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',?)
+        WHERE request_id=?`)
+          .run(expectedRevision + 1, predecessor).changes,
+      ).toBe(1);
+    else {
+      const { replacementDispatchId } =
+        await import("../../../packages/backend/src/sessions/scheduled-send-proof");
+      const occupied = replacementDispatchId(entry.id, predecessor);
+      expect(
+        db
+          .prepare(`INSERT INTO managed_commands
+        (request_id,session_id,phase,device_id,claim_version,fingerprint,evidence,result)
+        SELECT ?,session_id,phase,device_id,claim_version,?,
+          json_remove(evidence,'$.operation'),json_set(result,'$.requestId',?)
+        FROM managed_commands WHERE request_id=?`)
+          .run(
+            occupied,
+            scheduledRequestFingerprint(stableJson({ ...request, requestId: occupied })),
+            occupied,
+            predecessor,
+          ).changes,
+      ).toBe(1);
+      rejectedIds.push(occupied);
+    }
   }
   const previouslyObservedIds = [origin, edit, competitor, ...rejectedIds];
   const receipts = previouslyObservedIds.map(command);

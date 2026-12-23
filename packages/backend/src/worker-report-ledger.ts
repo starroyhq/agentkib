@@ -254,11 +254,21 @@ export function hasWorkerReportRequest(
 }
 
 /** Compare an activation attempt to its original report body inside the same ledger snapshot. */
+export function hasStagedReportView(database: DatabaseSync, sessionId: string, reportId: string) {
+  return (
+    !!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_deliveries'").get() &&
+    !!database
+      .prepare("SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+      .get(sessionId, reportId)
+  );
+}
+
 export function workerReportAttemptProof(
   database: DatabaseSync,
   sessionId: string,
   requestId: string,
   report: ReportDelivery,
+  requireExactMembers = false,
 ): "missing" | "matches" | "conflict" {
   if (!hasWorkerReportRequest(database, sessionId, requestId)) return "missing";
   const exact = database.prepare(
@@ -266,13 +276,25 @@ export function workerReportAttemptProof(
   );
   const key = [sessionId, requestId] as const;
   try {
+    if (
+      requireExactMembers &&
+      database
+        .prepare(
+          "SELECT 1 FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? LIMIT 1 OFFSET 1",
+        )
+        .get(...key)
+    )
+      return "conflict";
     const row = exact.get(...key, fingerprint(report.text));
     const ids: unknown = typeof row?.report_ids === "string" && JSON.parse(row.report_ids);
     if (Array.isArray(ids)) {
       const expected = report.verifyTarget?.reportIds ?? [report.reportId];
       // An empty view can prove an unaliased body, but cannot identify a transferred alias.
       const plain = !report.verifyTarget || report.verifyTarget.requestId === report.reportId;
-      if ((!ids.length && expected.length === 1 && plain) || isDeepStrictEqual(ids, expected))
+      if (
+        (!requireExactMembers && !ids.length && expected.length === 1 && plain) ||
+        isDeepStrictEqual(ids, expected)
+      )
         return "matches";
     }
   } catch {

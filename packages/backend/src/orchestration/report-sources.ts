@@ -157,7 +157,13 @@ function leadReportVersionIndex(
     ) >= 0
   )
     return -1;
-  return report.text === original.text &&
+  return sameReportVersion(report, original) ? index : -1;
+}
+
+export function sameReportVersion(report: ReportDelivery, original: ReportDelivery): boolean {
+  return (
+    report.reportId === original.reportId &&
+    report.text === original.text &&
     report.kind === original.kind &&
     report.quitLaneId === original.quitLaneId &&
     isDeepStrictEqual(report.sourceLaneIds, original.sourceLaneIds) &&
@@ -166,8 +172,7 @@ function leadReportVersionIndex(
     report.occurredAt === original.occurredAt &&
     report.batchDeadline === original.batchDeadline &&
     report.notBefore === original.notBefore
-    ? index
-    : -1;
+  );
 }
 
 export function uniqueReportVersionIndex(

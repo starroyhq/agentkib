@@ -409,9 +409,10 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
             predecessor,
           );
         },
-        undefined,
-        !!ends,
-        (requestId) => recordedIds.has(requestId),
+        {
+          inferPendingSuccessor: !!ends,
+          alreadyReferenced: (requestId) => recordedIds.has(requestId),
+        },
       );
     if (target?.[14] === "4" && !complete)
       connect(item, [target], undefined, undefined, "M", anchorScope.sessionId);

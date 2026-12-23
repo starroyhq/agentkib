@@ -1,7 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { readQueueFact as readRecord, type QueueEvidenceRow } from "./queue-evidence-row";
-import { replacementDispatchId } from "./scheduled-send-proof";
+import {
+  queuedSendRequest,
+  replacementDispatchId,
+  scheduledSendFingerprint,
+} from "./scheduled-send-proof";
 import { z } from "zod";
 
 export type DispatchLineageScope = {
@@ -26,6 +30,7 @@ export function unwrittenQueueClaim(
   requestId: string,
   scope: DispatchLineageScope,
   deviceId: string | null,
+  originalText?: string,
 ) {
   const row = personalQueueClaim(db, requestId);
   const evidence = row && readRecord(row.evidence);
@@ -58,7 +63,18 @@ export function unwrittenQueueClaim(
     evidence.runtimeBootId !== undefined ||
     result?.runtimeBootId !== undefined ||
     /^[a-f0-9]{64}$/.test(row.fingerprint);
-  if (!hasEnvelope) return scope.executionMode === "antigravity-acp-managed";
+  if (!hasEnvelope)
+    return originalText === undefined && scope.executionMode === "antigravity-acp-managed";
+  const { runtimeBootId, expectedRevision } = evidence;
+  if (originalText !== undefined) {
+    if (!deviceId || typeof runtimeBootId !== "string" || typeof expectedRevision !== "number")
+      return false;
+    const request = queuedSendRequest(
+      { sessionId: scope.sessionId, requestId, deviceId, runtimeBootId, expectedRevision },
+      originalText,
+    );
+    if (row.fingerprint !== scheduledSendFingerprint(request, scope.executionMode)) return false;
+  }
   return (
     /^[a-f0-9]{64}$/.test(row.fingerprint) &&
     typeof evidence.runtimeBootId === "string" &&
@@ -80,9 +96,17 @@ export function walkDispatchLineage(
   scope: DispatchLineageScope,
   deviceId: string | null,
   connect: (predecessor: string, successor: string) => void,
-  reached: ReadonlySet<string> = new Set(),
-  inferPendingSuccessor = true,
-  alreadyReferenced: (requestId: string) => boolean = () => false,
+  {
+    reached = new Set<string>(),
+    inferPendingSuccessor = true,
+    alreadyReferenced = () => false,
+    originalText,
+  }: {
+    reached?: ReadonlySet<string>;
+    inferPendingSuccessor?: boolean;
+    alreadyReferenced?: (requestId: string) => boolean;
+    originalText?: string;
+  } = {},
 ) {
   if (!attemptId.safeParse(anchor).success || (current && !attemptId.safeParse(current).success))
     return false;
@@ -91,7 +115,7 @@ export function walkDispatchLineage(
   for (let attempt = anchor; attempt !== current && !reached.has(attempt);) {
     if (seen.has(attempt)) return false;
     seen.add(attempt);
-    if (!unwrittenQueueClaim(db, attempt, scope, deviceId)) return false;
+    if (!unwrittenQueueClaim(db, attempt, scope, deviceId, originalText)) return false;
     const derived = replacementDispatchId(itemId, attempt);
     // Occupancy refutes a random v4 link even if the occupied number's role is unreadable.
     if (current?.[14] === "4" && (alreadyReferenced(derived) || personalQueueClaim(db, derived))) {
@@ -131,7 +155,7 @@ export function dispatchLineageVerified(
         (predecessor) => {
           path.push(predecessor);
         },
-        visited,
+        { reached: visited },
       )
     )
       return false;

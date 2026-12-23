@@ -85,7 +85,9 @@ export function agyQueuedReportHasHold(
       ), linked_members AS (${linkedMembers})
       SELECT 1 FROM reports WHERE
         (json_extract(value,'$.failure.code') IN ('legacy-outcome-unknown','outcome-unknown')
-          OR json_type(value,'$.verifyTarget') IS NOT NULL)
+          OR json_type(value,'$.verifyTarget') IS NOT NULL
+          OR (session_id=? AND json_type(value,'$.attempted')='true'
+            AND json_extract(value,'$.reportId') IN (SELECT id FROM linked_members)))
         AND (
           (json_extract(value,'$.verifyTarget.sessionId')=?
             AND json_extract(value,'$.verifyTarget.requestId')=?)
@@ -96,7 +98,7 @@ export function agyQueuedReportHasHold(
                 WHERE member.value IN (SELECT id FROM linked_members)))
         ) LIMIT 1`,
     )
-    .get(sessionId, requestId, sessionId, requestId, sessionId, sessionId, requestId);
+    .get(sessionId, requestId, sessionId, sessionId, requestId, sessionId, sessionId, requestId);
 }
 
 /** One accepted AGY queue admission may carry several members. A later edit is a separate

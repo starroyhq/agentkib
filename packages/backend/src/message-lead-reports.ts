@@ -112,6 +112,9 @@ export type LeadMessageControls = {
 /** The provider has not applied a report, so it can be retried safely. */
 export class LeadReportNotDispatched extends Error {}
 
+/** The current offer stopped before calling the control adapter. */
+export class LeadReportUnclaimed extends LeadReportNotDispatched {}
+
 /** A report whose write evidence cannot justify delivery or another offer. */
 export class LeadReportOutcomeUnconfirmed extends Error {
   constructor() {
@@ -520,7 +523,11 @@ export class MessageLeadReports {
         transferredReport,
       ),
     );
-    if (!attempt) throw new Error("control-outcome-unconfirmed");
+    if (!attempt) {
+      if (transferredReport?.retryUnclaimed)
+        throw new LeadReportUnclaimed("control-outcome-unconfirmed");
+      throw new Error("control-outcome-unconfirmed");
+    }
     return attempt;
   }
 
@@ -533,6 +540,11 @@ export class MessageLeadReports {
     fresh?: string,
     transferredReport?: LeadReportCanSend["transferredReport"],
   ): { requestId: string; operation?: AcpReportAttempt["operation"] } | undefined {
+    if (
+      transferredReport &&
+      !transferredReport.owns(database, { sessionId, requestId: baseId }, deviceId, batch)
+    )
+      return;
     if (
       hasHeldReportAttempt(database, { sessionId, requestId: baseId }, batch) ||
       agyReportHasWithdrawal(database, sessionId, baseId)
@@ -577,11 +589,8 @@ export class MessageLeadReports {
         requestId,
         reportEvidence({ sessionId, requestId }, batch),
       );
-      if (ordinal === 0 && transferredReport)
-        return proof === "matches" &&
-          transferredReport(database, { sessionId, requestId }, deviceId, batch)
-          ? { requestId }
-          : undefined;
+      if (ordinal === 0 && transferredReport?.retryUnclaimed && proof === "matches")
+        return { requestId };
       if (proof === "missing") return { requestId };
       const refusal = this.#unclaimedRefusals.get(requestId);
       return proof === "matches" &&
@@ -614,11 +623,19 @@ export class MessageLeadReports {
         .prepare("SELECT * FROM managed_commands WHERE request_id=?")
         .get(requestId) as QueueEvidenceRow | undefined;
       const held = hasHeldReportAttempt(database, target, batch);
-      const transferStillOwned = transferredReport?.(database, target, deviceId, batch) !== false;
+      const transferStillOwned =
+        transferredReport?.owns(database, target, deviceId, batch) !== false;
       const retainsPredecessors =
         baseId === requestId ||
-        this.#readAgyDelivery(database, sessionId, deviceId, baseId, batch, requestId)
-          ?.requestId === requestId;
+        this.#readAgyDelivery(
+          database,
+          sessionId,
+          deviceId,
+          baseId,
+          batch,
+          requestId,
+          transferredReport,
+        )?.requestId === requestId;
       if (row) {
         if (
           row.session_id === sessionId &&
@@ -626,14 +643,16 @@ export class MessageLeadReports {
           readQueueFact(row.evidence)?.operation === scope.operation
         )
           attempt = row;
-        if (held || !transferStillOwned || !retainsPredecessors)
-          return { state: "unknown" } as const;
         const fact = adjudicateAcpReportAttempt(database, target, deviceId, batch, row, {
           ...scope,
           reply,
         });
+        // A resolved no-write observation conveys no permission to offer again.
+        // Keep it when the independent custody check is temporarily unavailable.
+        if (fact === "unwritten") return fact;
+        if (held || !transferStillOwned || !retainsPredecessors)
+          return { state: "unknown" } as const;
         if (
-          fact !== "unwritten" &&
           fact.state === "queued" &&
           !hasAgyReportCustody(database, target, batch, fact, readQueueFact(row.evidence))
         )
@@ -903,13 +922,18 @@ export class MessageLeadReports {
     verifyAgy: boolean,
     appendAfter?: { requestId: string; reason: string },
   ): Promise<boolean> {
+    const preControlFailure = (reason: string, cause?: unknown) =>
+      appendAfter
+        ? new LeadReportNotDispatched(reason, { cause })
+        : new LeadReportUnclaimed(reason, { cause });
     const control = async (
       live: Record<string, unknown>,
       value: Record<string, unknown>,
       expectedQueuedText?: string,
       batch?: LeadReportBatch,
     ) => {
-      if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
+      if (!verifyAgy && canSend && !canSend())
+        throw preControlFailure("report-authorization-changed");
       if (verifyAgy) this.#unclaimedRefusals.delete(String(value.requestId));
       const request = {
         sessionId,
@@ -942,7 +966,7 @@ export class MessageLeadReports {
       const expectedRouting = canSend.queueRouting
         ? structuredClone(canSend.queueRouting)
         : undefined;
-      const transferredReport = baseId === target.requestId ? canSend.transferredReport : undefined;
+      const transferredReport = canSend.transferredReport;
       const matchesIntent = (database: DatabaseSync) =>
         !scope ||
         !batch ||
@@ -953,11 +977,18 @@ export class MessageLeadReports {
             target.requestId,
             reportEvidence(target, batch),
           ) === "matches" &&
+          transferredReport?.owns(database, target, deviceId, batch) !== false &&
           (baseId === target.requestId
-            ? !agyReportHasWithdrawal(database, sessionId, target.requestId) &&
-              canSend.transferredReport?.(database, target, deviceId, batch) !== false
-            : this.#readAgyDelivery(database, sessionId, deviceId, baseId!, batch, target.requestId)
-                ?.requestId === target.requestId));
+            ? !agyReportHasWithdrawal(database, sessionId, target.requestId)
+            : this.#readAgyDelivery(
+                database,
+                sessionId,
+                deviceId,
+                baseId!,
+                batch,
+                target.requestId,
+                transferredReport,
+              )?.requestId === target.requestId));
       let refusal: { error: unknown } | undefined;
       let reachedWriteGuard = false;
       const result = await this.controls.control(request, {
@@ -1005,7 +1036,12 @@ export class MessageLeadReports {
     };
     const baseId = options?.requestId ?? reportId;
     const batch = reportId
-      ? { id: reportId, text, mergedIds: options?.reportIds?.slice(1) }
+      ? {
+          id: reportId,
+          text,
+          mergedIds: options?.reportIds?.slice(1),
+          ...(options?.independent && { independent: true as const }),
+        }
       : undefined;
     if (verifyAgy && (!baseId || !batch || !canSend))
       throw new Error("report-authorization-changed");
@@ -1039,6 +1075,7 @@ export class MessageLeadReports {
             baseId,
             batch,
             undefined,
+            canSend.transferredReport,
           );
           if (
             !current ||
@@ -1059,7 +1096,7 @@ export class MessageLeadReports {
     if (appendAfter && delivery?.requestId === appendAfter.requestId)
       throw new LeadReportNotDispatched(appendAfter.reason);
     const live = await this.controls.live(sessionId).catch((error: unknown) => {
-      throw new LeadReportNotDispatched(String(error), { cause: error });
+      throw preControlFailure(String(error), error);
     });
     // A Codex automatic continue in flight still has its live limit; a queue-add would clear it.
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
@@ -1148,6 +1185,7 @@ export class MessageLeadReports {
         return append("report-queue-update-refused");
       }
     }
+    if (canSend && !canSend()) throw preControlFailure("report-authorization-changed");
     if (dataDir && reportId) {
       const bound = bindWorkerReportMessage(
         dataDir,
@@ -1156,7 +1194,7 @@ export class MessageLeadReports {
         options?.reportIds ?? [reportId],
         text,
       );
-      if (verifyAgy && !bound) throw new Error("control-outcome-unconfirmed");
+      if (verifyAgy && !bound) throw preControlFailure("control-outcome-unconfirmed");
     }
     const started = performance.now();
     const result = await control(

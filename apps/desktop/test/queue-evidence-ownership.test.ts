@@ -161,35 +161,42 @@ it.each([
   expect(queueIdsAvailable(db, [independent])).toBe(true);
 });
 
-it("detects a second owner connected only by a retained tail", async () => {
-  const db = openManagedLedger(await directory(), true)!;
-  onTestFinished(() => db.close());
-  const oldRoot = randomUUID();
-  const oldItem = randomUUID();
-  const shared = randomUUID();
-  const peerItem = randomUUID();
-  const insert = db.prepare(
-    "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence) VALUES(?,?,?,'resolved',?)",
-  );
-  insert.run(
-    oldRoot,
-    sessionId,
-    "original",
-    JSON.stringify({
-      queueProofV1: { kind: "root", itemId: oldItem },
-      queueTailV1: { requestId: shared },
-    }),
-  );
-  insert.run(
-    shared,
-    "peer-session",
-    "peer",
-    JSON.stringify({
-      queueProofV1: { kind: "root", itemId: peerItem },
-      queueTailV1: { requestId: shared },
-    }),
-  );
-  const evidence = queueEvidenceSnapshot(db, [], scope);
-  expect(evidence.ownership([oldItem, oldRoot])).toBe("X");
-  expect(evidence.ownership([peerItem, shared])).toBe("X");
-});
+it.each(["queue admission", "ordinary command"] as const)(
+  "detects a second owner connected only by a retained tail (%s)",
+  async (peer) => {
+    const db = openManagedLedger(await directory(), true)!;
+    onTestFinished(() => db.close());
+    const oldRoot = randomUUID();
+    const oldItem = randomUUID();
+    const shared = randomUUID();
+    const peerItem = randomUUID();
+    const insert = db.prepare(
+      "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence) VALUES(?,?,?,'resolved',?)",
+    );
+    insert.run(
+      oldRoot,
+      sessionId,
+      "original",
+      JSON.stringify({
+        queueProofV1: { kind: "root", itemId: oldItem },
+        queueTailV1: { requestId: shared },
+      }),
+    );
+    insert.run(
+      shared,
+      "peer-session",
+      "peer",
+      JSON.stringify(
+        peer === "queue admission"
+          ? {
+              queueProofV1: { kind: "root", itemId: peerItem },
+              queueTailV1: { requestId: shared },
+            }
+          : { operation: "settings", workspaceId, executionMode },
+      ),
+    );
+    const evidence = queueEvidenceSnapshot(db, [], scope);
+    expect(evidence.ownership([oldItem, oldRoot])).toBe("X");
+    expect(evidence.ownership([shared])).toBe("X");
+  },
+);

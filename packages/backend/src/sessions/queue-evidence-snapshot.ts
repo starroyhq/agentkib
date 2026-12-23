@@ -235,15 +235,34 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   for (const row of rows) {
     const evidence = readQueueFact(row.evidence);
     const result = readQueueFact(row.result);
+    const submission = queueFact(result?.queuedSubmission);
     const proof = queueFact(evidence?.queueProofV1);
     const tail = asId(queueFact(evidence?.queueTailV1)?.requestId);
     if (proof || tail) {
+      const tailClaim = tail && tail !== row.request_id ? readClaim.get(tail) : undefined;
+      const targetEvidence =
+        tailClaim &&
+        readQueueFact(typeof tailClaim.evidence === "string" ? tailClaim.evidence : null);
+      const targetProof = queueFact(targetEvidence?.queueProofV1);
+      const targetItem = asId(targetProof?.itemId);
+      // A proven origin from a released writer can have a new tail without a v1 root event.
+      const item = asId(proof?.itemId) ?? asId(submission?.id);
+      let binding: EvidenceAxis = item ? "P" : "M";
+      if (tail && tail !== row.request_id) {
+        if (
+          tailClaim &&
+          (tailClaim.session_id !== row.session_id ||
+            (item !== undefined && targetItem !== undefined && targetItem !== item))
+        )
+          binding = "X";
+        else if (!targetItem) binding = "M";
+      }
       connect(
-        proof?.itemId,
+        item,
         [row.request_id, tail, ...privateProofFields.map((field) => proof?.[field])],
         proof?.kind === "root" ? row.request_id : undefined,
         proof?.kind === "dispatch" ? row.request_id : proof?.attemptRequestId,
-        (proof !== undefined && !asId(proof.itemId)) || (tail && !readClaim.get(tail)) ? "M" : "P",
+        binding,
         row.session_id,
       );
     }
@@ -266,7 +285,6 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       for (const key of new Set([withdrawal.originRequestId, withdrawal.itemId]))
         if (typeof key === "string") append(withdrawals, key, entry);
     }
-    const submission = queueFact(result?.queuedSubmission);
     const custody = queueFact(evidence?.queuedSubmission);
     if (!submission && !custody) continue;
     const operation = evidence?.operation;

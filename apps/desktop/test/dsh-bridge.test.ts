@@ -1263,7 +1263,8 @@ describe("DeepSeek Harness host queue dispatch", () => {
     const sessionId = "ak-session-a";
     const deviceId = "device-1";
     const native = vi.fn(async () => ({}));
-    await expect(
+    const addRequestId = randomUUID();
+    const add = (runtimeBootId: unknown) =>
       routeDshHostQueue(
         queue,
         {
@@ -1271,16 +1272,23 @@ describe("DeepSeek Harness host queue dispatch", () => {
           deviceId,
           operation: "queue-add",
           text: "queued safely",
-          requestId: randomUUID(),
-          runtimeBootId: scope().runtimeBootId,
+          requestId: addRequestId,
+          runtimeBootId,
           expectedRevision: scope().revision,
           experimentalEnabled: true,
         },
         async () => ({ data: [] }),
         native,
         false,
-      ),
-    ).resolves.toMatchObject({ accepted: true, runtimeBootId: scope().runtimeBootId });
+      );
+    const nativeBoot = scope().runtimeBootId;
+    expect(nativeBoot).not.toBe(queue.bootId);
+    await expect(add(queue.bootId)).rejects.toThrow("stale-or-disabled-control");
+    expect(queue.list(sessionId).data).toEqual([]);
+    await expect(add(nativeBoot)).resolves.toMatchObject({
+      accepted: true,
+      runtimeBootId: nativeBoot,
+    });
     expect(followup).not.toHaveBeenCalled();
     expect(native).not.toHaveBeenCalled();
     const routedQueue = new DshHostQueue(queue, f.bridge);
@@ -1294,6 +1302,12 @@ describe("DeepSeek Harness host queue dispatch", () => {
       experimentalEnabled: true,
       text: "send behind the waiting item",
     };
+    const beforeSend = queue.list(sessionId).data;
+    await expect(
+      routedQueue.request({ ...queuedSend, runtimeBootId: queue.bootId, allowQueue: true }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(queue.list(sessionId).data).toEqual(beforeSend);
+    expect(f.dsh.prompts).toEqual([]);
     const queued = await routedQueue.request({ ...queuedSend, allowQueue: true });
     expect(queued).toMatchObject({
       accepted: true,

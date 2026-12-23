@@ -112,7 +112,6 @@ export type SerialQueueTarget = {
   nativeId: string;
   runtimeBootId?: string;
 };
-
 type QueueScope = SerialQueueTarget & { sessionId: string; key: string };
 const serialQueueReceiptScope = (scope: QueueScope) => ({
   ...scope,
@@ -129,14 +128,11 @@ type Permit = {
   sending?: boolean;
   revoked?: boolean;
 };
-
 type CodexRecovery = {
   outcome: "accepted" | "not-dispatched" | "unknown" | "retired-unconfirmed";
   turnId?: string;
 };
-
 type CodexRecoveryRetry = { requestId: string; retryAt: number; delay: number };
-
 type CodexSerialQueue = {
   canDispatch?(live: State): boolean;
   reconcile(sessionId: string, requestId: string): Promise<CodexRecovery>;
@@ -148,7 +144,6 @@ type CodexSerialQueue = {
     itemId: string,
   ): void;
 };
-
 const executionModes = {
   codex: "codex-managed",
   devin: "devin-print",
@@ -171,16 +166,13 @@ const uploadSupport = z.object({
 });
 const sessionForQueueKey = (key: string) =>
   key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"));
-
 const nativeQueueEmpty = (scope: QueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
-
 const ready = (live: State, retryQuota = false) =>
   live.status === "idle" &&
   live.sendEnabled === true &&
   live.activity !== "compacting" &&
   (!live.usageLimit || retryQuota);
-
 /** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
@@ -397,14 +389,17 @@ export class SerialSessionQueue {
   }
 
   #assertLive(scope: QueueScope, live: State, expectedRevision?: number): void {
+    const current = this.scope(scope.sessionId);
     if (
-      this.scope(scope.sessionId)?.key !== scope.key ||
+      current?.key !== scope.key ||
       live.sessionId !== scope.sessionId ||
       live.workspaceId !== scope.workspaceId
     )
       throw new Error("session-workspace-mismatch");
+    const boot = scope.runtimeBootId ?? this.bootId;
     if (
-      live.runtimeBootId !== (scope.runtimeBootId ?? this.bootId) ||
+      boot !== (current.runtimeBootId ?? this.bootId) ||
+      live.runtimeBootId !== boot ||
       (expectedRevision !== undefined && expectedRevision !== live.revision)
     )
       throw new Error("stale-or-disabled-control");
@@ -614,7 +609,8 @@ export class SerialSessionQueue {
       report = undefined;
     const scope = this.#requireScope(request.sessionId);
     const codex = this.codex !== undefined;
-    if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
+    const currentRuntimeBootId = scope.runtimeBootId ?? this.bootId;
+    if (request.runtimeBootId !== currentRuntimeBootId)
       throw new Error("stale-or-disabled-control");
     const antigravity = executionModes[scope.agent] === executionModes.antigravity;
     if (antigravity && (beforeQueueWithdrawal || (report && request.operation === "queue-update")))
@@ -731,7 +727,9 @@ export class SerialSessionQueue {
             receipt.projectAgentLeadCreatedAt = leadGeneration;
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
-          if (!authorizeQueueInsertion(database, state, request, item))
+          this.#assertLive(scope, live, request.expectedRevision);
+          const insertion = { ...request, currentRuntimeBootId };
+          if (!authorizeQueueInsertion(database, state, insertion, item))
             return refusal(REMOTE_ERROR_CODES.invalidInput);
           state.work.push(item);
           addedItemId = item.id;
@@ -923,13 +921,15 @@ export class SerialSessionQueue {
     admission: PersonalSendAdmission,
     input: { input: unknown; requiresAttachments: boolean },
   ) {
+    const current = this.scope(scope.sessionId);
+    const boot = current?.runtimeBootId ?? this.bootId;
     if (
-      this.scope(scope.sessionId)?.key !== scope.key ||
+      current?.key !== scope.key ||
       admission.workspaceId !== scope.workspaceId ||
-      admission.runtimeBootId !== (scope.runtimeBootId ?? this.bootId)
+      admission.runtimeBootId !== boot
     )
       throw new Error("session-workspace-mismatch");
-    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {})?.ack;
+    return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot)?.ack;
   }
 
   #assertNoSerialPreflight(scope: QueueScope) {

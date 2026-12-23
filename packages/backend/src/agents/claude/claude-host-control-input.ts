@@ -205,6 +205,7 @@ export function appendClaudeQueuedInput(
     {
       sessionId,
       runtimeBootId: String(value.runtimeBootId),
+      currentRuntimeBootId: host.bootId,
       expectedRevision: Number(value.expectedRevision),
     },
     {

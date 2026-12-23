@@ -72,10 +72,17 @@ export function personalSendAdmission(
   };
 }
 
+type QueueInsertionScope = {
+  sessionId: string;
+  runtimeBootId: string;
+  currentRuntimeBootId: string;
+  expectedRevision: number;
+};
+
 export function appendSessionQueueInput(
   state: ClaudeHostState,
   database: DatabaseSync,
-  scope: { sessionId: string; runtimeBootId: string; expectedRevision: number },
+  scope: QueueInsertionScope,
   item: Pick<
     ClaudeHostWork,
     "id" | "input" | "requiresAttachments" | "deviceId" | "workerReview"
@@ -115,7 +122,7 @@ export function appendSessionQueueInput(
 export function authorizeQueueInsertion(
   database: DatabaseSync,
   state: ClaudeHostState,
-  scope: { sessionId: string; runtimeBootId: string; expectedRevision: number },
+  scope: QueueInsertionScope,
   proposed: ClaudeHostWork,
   itemIsOrigin = false,
 ): boolean {
@@ -129,7 +136,7 @@ export function authorizeQueueInsertion(
     kind: "queue-admission",
     subject,
     runtimeBootId: scope.runtimeBootId,
-    currentRuntimeBootId: state.bootId,
+    currentRuntimeBootId: scope.currentRuntimeBootId,
     identifiersAvailable:
       proposed.originRequestId !== undefined &&
       (!itemIsOrigin || proposed.id === proposed.originRequestId) &&
@@ -178,6 +185,7 @@ export function enqueuePersonalSend(
   admission: PersonalSendAdmission,
   readInput: () => { input: unknown; requiresAttachments: boolean },
   policy: PersonalSendQueuePolicy,
+  currentRuntimeBootId: string,
 ):
   | { ack: Record<string, unknown>; appended: false }
   | { ack: Record<string, unknown>; appended: true; itemId: string }
@@ -227,7 +235,7 @@ export function enqueuePersonalSend(
   const queuedSubmission = appendSessionQueueInput(
     state,
     database,
-    { sessionId, runtimeBootId, expectedRevision },
+    { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
     item,
     policy.storageLimitReason,
     attemptId,

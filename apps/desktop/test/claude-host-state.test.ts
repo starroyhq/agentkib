@@ -768,7 +768,12 @@ it.each([
       const request = { requestId, operation: "queue-add" as const, text: input };
       ledger.registerTask(lead, worker, request, undefined, input.length, undefined)!();
       ledger.initial(request, { controlOutcome: "accepted" }, "queued");
-      const add = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+      const add = claudeWorkerControlInput({
+        ...request,
+        deviceId: lead.deviceId,
+        runtimeBootId: store.bootId,
+        expectedRevision: store.peek(sessionId)?.revision ?? 0,
+      });
       store.command(sessionId, add, worker.workspaceId, (state, database) =>
         appendClaudeQueuedInput(add, state, database, sessionId, [], () => input),
       );

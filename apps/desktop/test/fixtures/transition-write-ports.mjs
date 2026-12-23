@@ -103,7 +103,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, "queue-storage-limit", )',
+      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, "queue-storage-limit", )',
     ],
   ],
   [
@@ -920,7 +920,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, expectedRevision }, item, policy.storageLimitReason, attemptId, )",
+      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, item, policy.storageLimitReason, attemptId, )",
     ],
   ],
   [

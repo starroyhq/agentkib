@@ -79,7 +79,7 @@ const locations = {
   "queue.admit": [
     [
       "sessions/serial-session-queue.ts",
-      "if (!authorizeQueueInsertion(database, state, request, item))",
+      "if (!authorizeQueueInsertion(database, state, insertion, item))",
     ],
     ["sessions/queue-personal-send.ts", "queueIdsAvailable(database, ids),"],
   ],

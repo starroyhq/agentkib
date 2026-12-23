@@ -612,10 +612,12 @@ export class ClaudeHostStateStore {
     admission: PersonalSendAdmission,
     readInput: () => { input: unknown; requiresAttachments: boolean },
     policy: PersonalSendQueuePolicy,
+    currentRuntimeBootId = this.bootId,
   ) {
     return this.#transaction(
       key,
-      (state, database) => enqueuePersonalSend(database, state, admission, readInput, policy),
+      (state, database) =>
+        enqueuePersonalSend(database, state, admission, readInput, policy, currentRuntimeBootId),
       (result) => result?.appended === true,
     );
   }

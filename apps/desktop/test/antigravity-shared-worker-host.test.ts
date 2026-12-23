@@ -7470,20 +7470,18 @@ it.each(["hot", "cold", "history"] as const)(
     // This fixture bypassed provider registration. Its modern queue admission must
     // also show an incomplete chain; diagnosis for the exact D still returns D alone.
     expect.soft(summary.blockers).toHaveLength(2);
-    expect
-      .soft(summary.blockers)
-      .toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            receiptRequestId: origin.originRequestId,
-            operation: "control",
-          }),
-          expect.objectContaining({
-            receiptRequestId: requestId,
-            acceptance: "possibly-dispatched",
-          }),
-        ]),
-      );
+    expect.soft(summary.blockers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          receiptRequestId: origin.originRequestId,
+          operation: "control",
+        }),
+        expect.objectContaining({
+          receiptRequestId: requestId,
+          acceptance: "possibly-dispatched",
+        }),
+      ]),
+    );
     expect
       .soft(readAntigravityUpgradeBlockers(host, binding.binding, scope, { requestId }))
       .toMatchObject({
@@ -10946,6 +10944,7 @@ const queueOriginSuccessors = [
   { first: "reject and replace", source: "unrecognized v7" },
   { first: "reject and replace", source: "unlinked v8" },
   { first: "reject and replace", source: "historical v4" },
+  { first: "reject and replace", source: "rolled back successor" },
   { first: "reject twice", source: "historical fork" },
   { first: "reject twice", source: "historical fork without role" },
   { first: "reject twice", source: "historical fork foreign role" },
@@ -11045,10 +11044,11 @@ it.each(
         "SELECT session_id FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
       )
       .get(entry.id)!.session_id;
+    const { allowQueue: _allowQueue, ...direct } = originalRequest;
     const encoded =
       operation === "queue-add"
         ? claudeCommandFingerprintInput({ ...originalRequest, serialQueueTarget: queueKey })
-        : stableJson(originalRequest);
+        : stableJson(direct);
     db.prepare(
       "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),result=json_set(result,'$.queuedSubmission.requestId',?),fingerprint=? WHERE request_id=?",
     ).run(initialAttempt, scheduledRequestFingerprint(encoded), origin);
@@ -11095,6 +11095,43 @@ it.each(
     for (let index = 0; index < runs; index++) {
       const retired = String(read().work[0].requestId);
       rejectedIds.push(retired);
+      if (source === "historical v4") {
+        // Both the refusal and replacement number were written by the
+        // released host, before the first new-format attempt could be sealed.
+        const { expectedRevision } = await fields();
+        const request = {
+          ...base,
+          operation: "send",
+          requestId: retired,
+          expectedRevision,
+          experimentalEnabled: true,
+          text: "Original",
+        };
+        db.prepare(`INSERT INTO managed_commands
+          (request_id,session_id,phase,device_id,claim_version,fingerprint,evidence,result)
+          VALUES (?,?,'resolved',?,1,?,?,?)`).run(
+          retired,
+          sessionId,
+          deviceId,
+          scheduledRequestFingerprint(stableJson(request)),
+          JSON.stringify({
+            operation: "send",
+            workspaceId,
+            executionMode: "antigravity-acp-managed",
+            runtimeBootId,
+            expectedRevision,
+          }),
+          JSON.stringify({
+            ...base,
+            requestId: retired,
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            reason: "session-busy",
+          }),
+        );
+        continue;
+      }
       const refusal = vi
         .spyOn(provider, "control")
         .mockImplementationOnce(knownUnwrittenBeforeRegistration);
@@ -11131,6 +11168,7 @@ it.each(
     "unrecognized v7": "7",
     "unlinked v8": "8",
     "historical v4": "4",
+    "rolled back successor": "4",
     "historical fork": "4",
     "historical fork without role": "4",
     "historical fork foreign role": "4",

@@ -776,7 +776,15 @@ export const privateEvidenceFamilies = [
     id: "migration-editions",
     file: migration,
     prefix: "binds migrated custody to the current edit ",
-    edges: 34,
+    edges: 35,
+  },
+  { id: "released-admissions", file: queue, prefix: "honors released ", edges: 2 },
+  {
+    id: "released-dispatch-hops",
+    file: queue,
+    prefix: "seals ",
+    contains: " first upgraded attempt: ",
+    edges: 10,
   },
   {
     id: "migration-rollback",

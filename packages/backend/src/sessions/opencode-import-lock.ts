@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import path from "node:path";
-import { acquirePortableFileLease } from "../managed-session-lock";
+import { acquirePortableFileLease, existingFileLeaseBusy } from "../managed-session-lock";
 
 export class OpenCodeImportLockError extends Error {
-  constructor(readonly reason: "import-busy" | "preview-required") {
+  constructor(
+    readonly reason: "import-busy" | "preview-required" | "outcome-unknown",
+    readonly finishCleanup?: () => void,
+  ) {
     super(reason);
   }
 }
@@ -19,9 +22,9 @@ function statEmptyLock(file: string) {
 
 function takeEmptyLock(file: string): () => void {
   const previous = statEmptyLock(file);
-  let release: () => void;
+  let close: () => void;
   try {
-    release = acquirePortableFileLease(file);
+    close = acquirePortableFileLease(file);
   } catch (error) {
     throw new OpenCodeImportLockError(
       error instanceof Error && error.message === "session-managed-by-another-runtime"
@@ -29,8 +32,40 @@ function takeEmptyLock(file: string): () => void {
         : "preview-required",
     );
   }
+  let opened: ReturnType<typeof statEmptyLock>;
+  let state: "held" | "verify" | "closed" = "held";
+  function originalFileIsPresent(): boolean {
+    const current = statEmptyLock(file);
+    return (
+      !!opened &&
+      !!current &&
+      opened.dev === current.dev &&
+      opened.ino === current.ino &&
+      opened.birthtimeNs === current.birthtimeNs
+    );
+  }
+  function release() {
+    if (state === "closed") return;
+    try {
+      if (state === "held") {
+        // The portable closer is one-shot. After a failed close, probe the original
+        // lock rather than invoking a closer that may already have closed its handle.
+        state = "verify";
+        close();
+      } else if (
+        !originalFileIsPresent() ||
+        existingFileLeaseBusy(file) ||
+        !originalFileIsPresent()
+      ) {
+        throw new OpenCodeImportLockError("outcome-unknown");
+      }
+      state = "closed";
+    } catch {
+      throw new OpenCodeImportLockError("outcome-unknown", release);
+    }
+  }
   try {
-    const opened = statEmptyLock(file);
+    opened = statEmptyLock(file);
     if (!opened || (previous && (opened.dev !== previous.dev || opened.ino !== previous.ino))) {
       throw new OpenCodeImportLockError("preview-required");
     }
@@ -62,15 +97,28 @@ export function createOpenCodeHostCustody(dataDir: string): OpenCodeHostCustody 
   return (operationId, targetKeys) => {
     const releases: Array<() => void> = [];
     const release = () => {
-      while (releases.length) releases.pop()!();
+      for (let index = releases.length - 1; index >= 0; index--) {
+        try {
+          releases[index]!();
+          releases.splice(index, 1);
+        } catch {
+          // Keep this entry available for reconciliation and still visit earlier locks.
+        }
+      }
+      if (releases.length) throw new OpenCodeImportLockError("outcome-unknown", release);
     };
     try {
       releases.push(lock("operation", operationId));
       for (const key of [...new Set(targetKeys)].sort()) releases.push(lock("target", key));
       return release;
     } catch (error) {
+      if (error instanceof OpenCodeImportLockError && error.finishCleanup) {
+        releases.push(error.finishCleanup);
+      }
       release();
-      throw error;
+      throw error instanceof OpenCodeImportLockError && error.finishCleanup
+        ? new OpenCodeImportLockError("preview-required")
+        : error;
     }
   };
 }

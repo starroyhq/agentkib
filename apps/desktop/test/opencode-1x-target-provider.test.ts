@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import {
   OpenCodeTargetProvider,
   type OpenCodeImportEffectGate,
   type OpenCodePrivilegedTargetLease,
+  type OpenCodePrivilegedTargetProvider,
   type OpenCodeSnapshotSource,
   type OpenCodeSnapshotWitness,
   type OpenCodeTargetClaim,
@@ -17,6 +19,29 @@ import {
   OpenCodeImportLockError,
   type OpenCodeHostCustody,
 } from "../../../packages/backend/src/sessions/opencode-import-lock";
+
+import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
+
+const lockHooks = vi.hoisted(() => ({
+  close: undefined as ((file: string, release: () => void) => void) | undefined,
+}));
+
+vi.mock("../../../packages/backend/src/managed-session-lock", async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import("../../../packages/backend/src/managed-session-lock")>();
+  return {
+    ...original,
+    acquirePortableFileLease(...args: Parameters<typeof original.acquirePortableFileLease>) {
+      const close = original.acquirePortableFileLease(...args);
+      return () => (lockHooks.close ? lockHooks.close(args[0], close) : close());
+    },
+  };
+});
+
+function keyLock(dataDir: string, kind: "operation" | "target", value: string) {
+  const digest = createHash("sha256").update(value).digest("hex");
+  return join(dataDir, `opencode-import-${kind}-${digest}.lock`);
+}
 
 const claim: OpenCodeTargetClaim = {
   realmId: "controlled-fixture",
@@ -99,6 +124,7 @@ function snapshot(target: OpenCodeTargetClaim): OpenCodeSnapshotWitness {
 
 function fixture() {
   const lease = {
+    acquisitionId: "",
     leaseId,
     claim,
     observeFrozenSnapshot: vi.fn(async () => snapshot(claim)),
@@ -112,12 +138,19 @@ function fixture() {
     release: vi.fn(async () => {}),
   };
   const acquire = vi.fn<Parameters<typeof makeProvider>[0]>().mockResolvedValue(lease);
-  return { lease, acquire, provider: makeProvider(acquire) };
+  const reconcile = vi.fn<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>(
+    async (requested, acquisitionId) => ({ claim: requested, acquisitionId, state: "not-held" }),
+  );
+  return { lease, acquire, reconcile, provider: makeProvider(acquire, undefined, reconcile) };
 }
 
 function makeProvider(
   acquireTarget: OpenCodePrivilegedTargetLeaseFactory,
   custody?: OpenCodeHostCustody,
+  reconcileTargetCustody: OpenCodePrivilegedTargetProvider["reconcileTargetCustody"] = async (
+    claim,
+    acquisitionId,
+  ) => ({ claim, acquisitionId, state: "not-held" }),
 ) {
   const held = new Set<string>();
   const syntheticCustody: OpenCodeHostCustody = (operationId, targetKeys) => {
@@ -128,7 +161,13 @@ function makeProvider(
       for (const key of keys) held.delete(key);
     };
   };
-  return new OpenCodeTargetProvider(custody ?? syntheticCustody, { acquireTarget });
+  return new OpenCodeTargetProvider(custody ?? syntheticCustody, {
+    async acquireTarget(claim, acquisitionId) {
+      const lease = await acquireTarget(claim);
+      return lease && { ...lease, acquisitionId };
+    },
+    reconcileTargetCustody,
+  });
 }
 
 type OpenCodePrivilegedTargetLeaseFactory = (
@@ -159,10 +198,222 @@ describe("OpenCode B1 target provider", () => {
       claim: { ...claim, realmId: "different-realm" },
     });
     await expect(provider.acquireTarget(claim)).rejects.toThrow("physical-target-unverified");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("physical-target-unverified");
+    await expect(provider.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
+    await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
     expect(lease.observeFrozenSnapshot).not.toHaveBeenCalled();
     expect(lease.release).not.toHaveBeenCalled();
   });
+
+  it.each(["throws", "cross-realm", "empty ID", "returns an earlier acquisition"])(
+    "keeps a recoverable original acquisition when the provider %s",
+    async (problem) => {
+      const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-acquisition-")));
+      const { lease } = fixture();
+      const acquireTarget = vi.fn(
+        async (requested: OpenCodeTargetClaim, acquisitionId: string) => ({
+          ...lease,
+          claim: requested,
+          acquisitionId,
+        }),
+      );
+      const reconcileTargetCustody = vi.fn<
+        OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]
+      >(async (requested, acquisitionId) => ({
+        claim: requested,
+        acquisitionId,
+        state: "not-held",
+      }));
+      acquireTarget.mockImplementationOnce(async (requested, acquisitionId) => {
+        if (problem === "throws") throw new Error("lost acknowledgement");
+        return {
+          ...lease,
+          claim: problem === "cross-realm" ? { ...requested, realmId: "elsewhere" } : requested,
+          leaseId: problem === "empty ID" ? "" : lease.leaseId,
+          acquisitionId: problem === "returns an earlier acquisition" ? "previous" : acquisitionId,
+        };
+      });
+      const broker = { acquireTarget, reconcileTargetCustody };
+      const owner = new OpenCodeTargetProvider(createOpenCodeHostCustody(dataDir), broker);
+      const other = new OpenCodeTargetProvider(createOpenCodeHostCustody(dataDir), broker);
+      const alias = {
+        ...claim,
+        operationId: "00000000-0000-4000-8000-000000000002",
+        database: {
+          ...claim.database,
+          file: { ...claim.database.file, path: "/fixture/target/alias.db" },
+        },
+      };
+      const replacement = {
+        ...alias,
+        database: { ...claim.database, file: { ...claim.database.file, inode: "9" } },
+      };
+      try {
+        await expect(owner.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
+        await expect(other.acquireTarget(claim)).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(alias)).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(replacement)).rejects.toThrow("import-busy");
+        expect(acquireTarget).toHaveBeenCalledTimes(1);
+        await expect(
+          owner.reconcileAcquisition({ ...claim, planHash: "9".repeat(64) }),
+        ).rejects.toThrow("preview-required");
+        expect(reconcileTargetCustody).not.toHaveBeenCalled();
+        reconcileTargetCustody.mockImplementationOnce(async (requested) => ({
+          claim: requested,
+          acquisitionId: "prior-attempt",
+          state: "not-held",
+        }));
+        await expect(owner.reconcileAcquisition(claim)).resolves.toBe(false);
+        await expect(other.acquireTarget(alias)).rejects.toThrow("import-busy");
+        const reply =
+          Promise.withResolvers<
+            Awaited<ReturnType<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>>
+          >();
+        reconcileTargetCustody.mockImplementationOnce(() => reply.promise);
+        const recovery = owner.reconcileAcquisition(claim);
+        await expect(owner.reconcileAcquisition(claim)).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(replacement)).rejects.toThrow("import-busy");
+        reply.resolve({
+          claim,
+          acquisitionId: acquireTarget.mock.calls[0]![1],
+          state: "not-held",
+        });
+        await expect(recovery).resolves.toBe(true);
+        expect(reconcileTargetCustody).toHaveBeenCalledTimes(2);
+        expect(reconcileTargetCustody).toHaveBeenLastCalledWith(...acquireTarget.mock.calls[0]!);
+        expect(lease.release).not.toHaveBeenCalled();
+        expect(lease.startImport).not.toHaveBeenCalled();
+        for (const retry of [claim, alias, replacement]) {
+          await (await other.acquireTarget(retry)).release();
+        }
+        expect(new Set(acquireTarget.mock.calls.map(([, id]) => id)).size).toBe(4);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([1, 2, 3])(
+    "visits every local lock when inverse release number %i reports an error",
+    async (failAt) => {
+      const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-release-")));
+      const { lease, acquire } = fixture();
+      const provider = makeProvider(acquire, createOpenCodeHostCustody(dataDir));
+      const held = await provider.acquireTarget(claim);
+      const files = readdirSync(dataDir).map((name) => join(dataDir, name));
+      let attempts = 0;
+      try {
+        lockHooks.close = (_file, close) => {
+          close();
+          if (++attempts === failAt) throw new Error("close reported an error");
+        };
+        await expect(held.release()).rejects.toThrow("outcome-unknown");
+        expect(attempts).toBe(3);
+        expect(files.map((file) => existingFileLeaseBusy(file))).toEqual([false, false, false]);
+        await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+        await held.release();
+        expect(lease.release).toHaveBeenCalledTimes(1);
+        expect(attempts).toBe(3);
+      } finally {
+        lockHooks.close = undefined;
+        await held.release();
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("rolls back every acquired local lock when a later one is busy and an earlier close fails", () => {
+    const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-rollback-")));
+    const custody = createOpenCodeHostCustody(dataDir);
+    const held = custody("competitor", ["z"]);
+    const first = keyLock(dataDir, "target", "a");
+    const operation = keyLock(dataDir, "operation", "original");
+    try {
+      lockHooks.close = (file, close) => {
+        close();
+        if (file === first) throw new Error("close reported an error");
+      };
+      try {
+        custody("original", ["a", "z"]);
+        throw new Error("unexpectedly acquired a busy target");
+      } catch (error) {
+        expect(error).toMatchObject({
+          reason: "outcome-unknown",
+          finishCleanup: expect.any(Function),
+        });
+        expect(existingFileLeaseBusy(first)).toBe(false);
+        expect(existingFileLeaseBusy(operation)).toBe(false);
+        expect(() => (error as OpenCodeImportLockError).finishCleanup!()).not.toThrow();
+      }
+    } finally {
+      lockHooks.close = undefined;
+      held();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains only the unconfirmed local close and does not repeat the broker release", async () => {
+    const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-local-pending-")));
+    const { lease, acquire, reconcile } = fixture();
+    const provider = makeProvider(acquire, createOpenCodeHostCustody(dataDir), reconcile);
+    const held = await provider.acquireTarget(claim);
+    const files = readdirSync(dataDir).map((name) => join(dataDir, name));
+    let finishClose: (() => void) | undefined;
+    let pendingFile: string | undefined;
+    try {
+      lockHooks.close = (file, close) => {
+        if (!finishClose) {
+          finishClose = close;
+          pendingFile = file;
+          throw new Error("close not confirmed");
+        }
+        close();
+      };
+      await expect(held.release()).rejects.toThrow("outcome-unknown");
+      expect(files.filter((file) => existingFileLeaseBusy(file))).toEqual([pendingFile]);
+      await expect(held.release()).rejects.toThrow("outcome-unknown");
+      expect(lease.release).toHaveBeenCalledTimes(1);
+      finishClose!();
+      await held.release();
+      await held.release();
+      expect(lease.release).toHaveBeenCalledTimes(1);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(files.some((file) => existingFileLeaseBusy(file))).toBe(false);
+    } finally {
+      lockHooks.close = undefined;
+      finishClose?.();
+      await held.release();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["local acquisition", "explicit broker refusal"])(
+    "finishes cleanup for %s without asking the broker to reconcile",
+    async (phase) => {
+      const { acquire, lease, reconcile } = fixture();
+      let pending = true;
+      const finish = vi.fn(() => {
+        if (pending) throw new OpenCodeImportLockError("outcome-unknown");
+      });
+      const custody = vi.fn(() => {
+        if (phase === "local acquisition" && pending) {
+          throw new OpenCodeImportLockError("outcome-unknown", finish);
+        }
+        return finish;
+      });
+      acquire.mockResolvedValueOnce(null);
+      const provider = makeProvider(acquire, custody, reconcile);
+      await expect(provider.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
+      await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+      expect(custody).toHaveBeenCalledTimes(1);
+      expect(acquire).toHaveBeenCalledTimes(phase === "local acquisition" ? 0 : 1);
+      await expect(provider.reconcileAcquisition(claim)).resolves.toBe(false);
+      pending = false;
+      await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(lease.release).not.toHaveBeenCalled();
+      expect(lease.startImport).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps one operation, equivalent parent/name, and physical file alias in custody", async () => {
     const { provider, acquire, lease } = fixture();
@@ -388,14 +639,23 @@ describe("OpenCode B1 target provider", () => {
   });
 
   it("keeps a lease with unknown release reserved and cannot dispatch from it", async () => {
-    const { provider, lease } = fixture();
+    const { provider, lease, reconcile } = fixture();
     const held = await provider.acquireTarget(claim);
     await held.observeFrozenSnapshot(ids);
     lease.release.mockRejectedValueOnce(new Error("release lost"));
+    reconcile.mockImplementationOnce(async (claim, acquisitionId) => ({
+      claim,
+      acquisitionId,
+      state: "unconfirmed",
+    }));
     await expect(held.release()).rejects.toThrow("outcome-unknown");
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
     await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(held.release()).rejects.toThrow("outcome-unknown");
+    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
     await held.release();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+    expect(lease.release).toHaveBeenCalledTimes(1);
     expect(lease.startImport).not.toHaveBeenCalled();
   });
 });

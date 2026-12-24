@@ -1,5 +1,6 @@
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import { commitQueueStoreChange } from "./queue-store-commit";
+import { withQueueWriteAction } from "./queue-write-action";
 import { queueEvidenceSnapshot, readQueueFact } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -48,6 +49,15 @@ export function withdrawWorkerQueue(
     !database.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get()
   )
     return [];
+  return withQueueWriteAction(database, () => withdrawLaneQueue(database, leadId, lane, review));
+}
+
+function withdrawLaneQueue(
+  database: DatabaseSync,
+  leadId: string,
+  lane: { id: string; sessionId: string },
+  review: { requestId?: string } | undefined,
+): WithdrawnTask[] {
   const session = lane.sessionId;
   const reason = review ? REMOTE_ERROR_CODES.delegationPaused : REMOTE_ERROR_CODES.workerRemoved;
   const origins = database

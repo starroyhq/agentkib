@@ -4,7 +4,7 @@ const locations = {
   "private.admit": [
     [
       "sessions/queue-personal-send.ts",
-      "evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence,",
+      "? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) }",
     ],
     [
       "sessions/queue-private-evidence.ts",
@@ -64,7 +64,7 @@ const locations = {
   "private.renumber": [
     [
       "sessions/serial-queue-dispatch.ts",
-      "evidence: synchronousQueueRefusalProof(database, item, {",
+      "const proved = synchronousQueueRefusalProof(database, current, {",
     ],
     ["sessions/serial-session-queue.ts", "noRegistrationProof:"],
   ],
@@ -231,7 +231,7 @@ const locations = {
       "sessions/queue-dispatch-lineage.ts",
       "if (!unwrittenQueueClaim(db, attempt, scope, deviceId, originalText)) return false;",
     ],
-    ["sessions/serial-queue-dispatch.ts", "queueIdsAvailable(database, [replacement])),"],
+    ["sessions/serial-queue-dispatch.ts", ": queueIdsAvailable(database, [replacement.id]))),"],
     [
       "sessions/queue-dispatch-lineage.ts",
       "if (row.fingerprint !== scheduledSendFingerprint(request, scope.executionMode)) return false;",

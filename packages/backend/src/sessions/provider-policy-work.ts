@@ -1,5 +1,6 @@
 import { isHeldAgyDraft, usesHeldAgyDrafts } from "./agy-legacy-queue-hold";
 import { commitQueueStoreChange } from "./queue-store-commit";
+import { withQueueWriteAction } from "./queue-write-action";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import {
@@ -604,6 +605,15 @@ export function parkProviderWork(
   agent: SwitchableProvider,
   session: SessionSummary,
   activation = false,
+) {
+  withQueueWriteAction(db, () => parkProviderWorkChanges(db, agent, session, activation));
+}
+
+function parkProviderWorkChanges(
+  db: DatabaseSync,
+  agent: SwitchableProvider,
+  session: SessionSummary,
+  activation: boolean,
 ) {
   const assigned = new Set<string>();
   const storedRows = hasTable(db, "orchestration_leads")

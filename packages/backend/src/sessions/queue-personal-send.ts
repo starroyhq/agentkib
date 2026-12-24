@@ -1,4 +1,5 @@
 import { queueAttemptOwned, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { abortQueueWriteAction, beginQueueWriteAction } from "./queue-write-action";
 import {
   privateQueueFirstAttempt,
   queueRootEvidence,
@@ -234,59 +235,67 @@ export function enqueuePersonalSend(
   if (state.work.filter((item) => active(item) && !archived?.has(item.id)).length >= 100)
     throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
-  const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
-  const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
-  // Queue edits can replace originRequestId. The item ID keeps its admission binding.
-  const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
-  const queuedSubmission = appendSessionQueueInput(
-    state,
-    database,
-    { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
-    // Keep the admitted input independent of the mutable queue draft.
-    { ...item, input: structuredClone(item.input) },
-    policy.storageLimitReason,
-    attemptId,
-  );
-  policy.afterQueue?.(state, wasPaused, database);
-  state.revision++;
+  if (queueKey) beginQueueWriteAction(database, queueKey, requestId);
+  try {
+    const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
+    const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
+    // Queue edits can replace originRequestId. The item ID keeps its admission binding.
+    const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
+    const queuedSubmission = appendSessionQueueInput(
+      state,
+      database,
+      { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
+      // Keep the admitted input independent of the mutable queue draft.
+      { ...item, input: structuredClone(item.input) },
+      policy.storageLimitReason,
+      attemptId,
+    );
+    policy.afterQueue?.(state, wasPaused, database);
+    state.revision++;
 
-  const ack = {
-    accepted: true,
-    completed: false,
-    controlOutcome: "accepted",
-    status: "queued",
-    sessionId,
-    requestId,
-    runtimeBootId,
-    queuedSubmission,
-  };
-  const evidence = {
-    ...receiptEvidence,
-    workspaceId,
-    expectedRevision,
-    runtimeBootId,
-    operation: "send",
-  };
-  const envelope = {
-    sessionId,
-    requestId,
-    deviceId,
-    fingerprint,
-    workspaceId,
-    executionMode: receiptEvidence.executionMode,
-    evidence,
-  };
-  finishControlReceiptInTransaction(
-    database,
-    {
-      ...envelope,
-      evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence,
-      result: ack,
-    },
-    "command",
-    { queueKey },
-  );
-  return { ack, appended: true, itemId: queuedSubmission.id };
+    const ack = {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      status: "queued",
+      sessionId,
+      requestId,
+      runtimeBootId,
+      queuedSubmission,
+    };
+    const evidence = {
+      ...receiptEvidence,
+      workspaceId,
+      expectedRevision,
+      runtimeBootId,
+      operation: "send",
+    };
+    const envelope = {
+      sessionId,
+      requestId,
+      deviceId,
+      fingerprint,
+      workspaceId,
+      executionMode: receiptEvidence.executionMode,
+      evidence,
+    };
+    finishControlReceiptInTransaction(
+      database,
+      {
+        ...envelope,
+        evidence: prove
+          ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) }
+          : evidence,
+        result: ack,
+      },
+      "command",
+      { queueKey },
+    );
+    return { ack, appended: true, itemId: queuedSubmission.id };
+  } catch (error) {
+    if (queueKey) abortQueueWriteAction(database, queueKey);
+    throw error;
+  }
 }
 
 export const pendingQueueReport = (state: ClaudeHostState) =>

@@ -15,6 +15,7 @@ import {
   dispatchManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
 import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
 import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
@@ -758,3 +759,294 @@ it("rejects a later same-transaction command claim after a settlement had cleare
   expect(f.read().state).toEqual(acceptedQueue(prior.state, request.itemId, 1));
   expect(f.native).toEqual([request.requestId]);
 });
+
+function competingReceipt(
+  database: DatabaseSync,
+  agent: Provider,
+  requestId: string,
+  attempt: string,
+) {
+  const sessionId = "another-session";
+  finishControlReceiptInTransaction(database, {
+    requestId,
+    sessionId,
+    deviceId,
+    fingerprint: "another-attempt",
+    evidence: {
+      operation: "queue-add",
+      executionMode: executionModes[agent],
+      workspaceId,
+      runtimeBootId: "boot",
+      expectedRevision: 4,
+    },
+    result: {
+      requestId,
+      sessionId,
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      queuedSubmission: { id: randomUUID(), requestId: attempt, clientUserMessageId: requestId },
+    },
+  });
+}
+
+const settlementBoundaries = [
+  "before permit",
+  "after permit",
+  "after stage",
+  "after write",
+] as const;
+const settlementFacts = [
+  "old attempt claimed",
+  "successor claimed",
+  "competing claim rolled back",
+  "unrelated claim",
+] as const;
+
+it.each(
+  providers.flatMap((agent) =>
+    settlementBoundaries.flatMap((boundary) =>
+      settlementFacts.map((fact) => ({ agent, boundary, fact })),
+    ),
+  ),
+)(
+  "checks attempt replacement against its final owners / $agent / $boundary / $fact",
+  async ({ agent, boundary, fact }) => {
+    const f = await fixture(agent, false, "refused before writing");
+    const request = await f.prepare();
+    const take = interceptSettlement(f);
+    await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+    const observation = take();
+    const prior = f.read();
+    const child = randomUUID();
+    const successor = replacementDispatchId(request.itemId, request.requestId);
+    const conflict = fact === "old attempt claimed" || fact === "successor claimed";
+    const reference =
+      fact === "successor claimed"
+        ? successor
+        : fact === "unrelated claim"
+          ? randomUUID()
+          : request.requestId;
+    const database = openManagedLedger(f.directory)!;
+    let rejected = false;
+    const inject = (point: typeof boundary) => {
+      if (point !== boundary) return;
+      const undo = fact === "competing claim rolled back";
+      if (undo) database.exec("SAVEPOINT transient_claim");
+      competingReceipt(database, agent, child, reference);
+      if (undo) database.exec("ROLLBACK TO transient_claim; RELEASE transient_claim");
+    };
+    try {
+      beginManagedLedgerWrite(database);
+      const draft = structuredClone(prior.state);
+      const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+      inject("before permit");
+      const decision = adjudicateSerialSettlement(draft, database, observation, commit.preimage());
+      inject("after permit");
+      commit.stage(draft, { action: "settle", itemId: request.itemId, proof: decision.proof! });
+      inject("after stage");
+      commit.commit();
+      inject("after write");
+      database.exec("COMMIT");
+    } catch (error) {
+      if (
+        !conflict ||
+        !/control-outcome-unconfirmed|request-id-reused-with-different-input/.test(String(error))
+      )
+        throw error;
+      rejected = true;
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    const after = f.read();
+    const item = target(after.state, request.itemId);
+    expect(f.native).toEqual([]);
+    expect(item.input).toEqual(target(prior.state, request.itemId).input);
+    expect(target(after.state, f.second.id)).toEqual(target(prior.state, f.second.id));
+    if (!conflict) {
+      expect(rejected).toBe(false);
+      expect(item).toMatchObject({ requestId: successor, status: "pending" });
+      expect(after.commands.some((row) => row.request_id === request.requestId)).toBe(true);
+    } else if (boundary === "before permit") {
+      expect(rejected).toBe(false);
+      expect(item).toMatchObject({ requestId: request.requestId, status: "unknown" });
+      expect(after.commands.some((row) => row.request_id === request.requestId)).toBe(false);
+    } else {
+      expect(rejected).toBe(true);
+      expect(after).toEqual(prior);
+      expect(f.open(f.queue.bootId).stateStore.settleSerialDispatch(observation).verdict).toBe(
+        "rotated",
+      );
+      expect(target(f.read().state, request.itemId).requestId).toBe(successor);
+      expect(f.native).toEqual([]);
+    }
+  },
+);
+
+it.each(
+  providers.flatMap((agent) => settlementBoundaries.map((boundary) => ({ agent, boundary }))),
+)(
+  "settles original acceptance after temporary ownership conflict clears / $agent / $boundary",
+  async ({ agent, boundary }) => {
+    const f = await fixture(agent);
+    const request = await f.prepare();
+    const take = interceptSettlement(f);
+    await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+    const observation = take();
+    const prior = f.read();
+    nativeAccepted(f, request, prior);
+    const peer = randomUUID();
+    const database = openManagedLedger(f.directory)!;
+    const clear = (point: typeof boundary) => {
+      if (point === boundary)
+        expect(
+          database.prepare("DELETE FROM managed_commands WHERE request_id=?").run(peer).changes,
+        ).toBe(1);
+    };
+    try {
+      beginManagedLedgerWrite(database);
+      // An imported row has no independent receipt-write obligation to survive this transaction.
+      database
+        .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
+        VALUES(?,?,'resolved','peer',?,?)`)
+        .run(
+          peer,
+          "another-session",
+          JSON.stringify({ queuedSubmission: { id: randomUUID(), requestId: request.requestId } }),
+          JSON.stringify({
+            executionMode: executionModes[agent],
+            operation: "queue-add",
+            workspaceId,
+          }),
+        );
+      const draft = structuredClone(prior.state);
+      const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+      clear("before permit");
+      const decision = adjudicateSerialSettlement(draft, database, observation, commit.preimage());
+      const state =
+        decision.verdict === "accepted" ? acceptedQueue(draft, request.itemId, 1) : draft;
+      const apply = () => {
+        clear("after permit");
+        commit.stage(state, { action: "settle", itemId: request.itemId, proof: decision.proof! });
+        clear("after stage");
+        commit.commit();
+        clear("after write");
+        database.exec("COMMIT");
+      };
+      if (boundary === "before permit") apply();
+      else expect(apply).toThrow("control-outcome-unconfirmed");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    if (boundary !== "before permit") {
+      expect(f.read()).toEqual(prior);
+      expect(f.open(f.queue.bootId).stateStore.settleSerialDispatch(observation).verdict).toBe(
+        "accepted",
+      );
+    }
+    expect(f.read().state).toEqual(acceptedQueue(prior.state, request.itemId, 1));
+    expect(f.read().commands).toEqual(prior.commands);
+    expect(f.native).toEqual([request.requestId]);
+  },
+);
+
+it.each(
+  providers.flatMap((agent) =>
+    ["receipt", "queue"].flatMap((table) =>
+      ["BEFORE", "AFTER"].map((when) => ({ agent, table, when })),
+    ),
+  ),
+)(
+  "rolls back refusal proof and replacement as one action / $agent / $table / $when",
+  async ({ agent, table, when }) => {
+    const f = await fixture(agent, false, "refused before writing");
+    const request = await f.prepare();
+    const take = interceptSettlement(f);
+    await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+    const observation = take();
+    const prior = f.read();
+    const database = openManagedLedger(f.directory)!;
+    try {
+      beginManagedLedgerWrite(database);
+      database.exec("CREATE TABLE independent_parent_work(x)");
+      database.exec("INSERT INTO independent_parent_work VALUES (1)");
+      const target =
+        table === "receipt"
+          ? "INSERT ON managed_commands"
+          : "UPDATE OF record ON claude_host_states";
+      database.exec(`CREATE TEMP TRIGGER storage_fault ${when} ${target}
+      BEGIN SELECT RAISE(FAIL, 'fixture storage fault'); END`);
+      const draft = structuredClone(prior.state);
+      const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+      expect(() => {
+        const decision = adjudicateSerialSettlement(
+          draft,
+          database,
+          observation,
+          commit.preimage(),
+        );
+        expect(decision.verdict).toBe("rotated");
+        commit.stage(draft, { action: "settle", itemId: request.itemId, proof: decision.proof! });
+        commit.commit();
+      }).toThrow("fixture storage fault");
+      database.exec("COMMIT");
+      expect(database.prepare("SELECT x FROM independent_parent_work").get()?.x).toBe(1);
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    expect(f.read()).toEqual(prior);
+    expect(f.open(f.queue.bootId).stateStore.settleSerialDispatch(observation).verdict).toBe(
+      "rotated",
+    );
+    const successor = replacementDispatchId(request.itemId, request.requestId);
+    expect(target(f.read().state, request.itemId).requestId).toBe(successor);
+    expect(f.native).toEqual([]);
+  },
+);
+
+it.each(providers.flatMap((agent) => ["receipt", "queue"].map((table) => ({ agent, table }))))(
+  "rejects injected ownership in the write set / $agent / $table",
+  async ({ agent, table }) => {
+    const f = await fixture(agent, false, "refused before writing");
+    const request = await f.prepare();
+    const take = interceptSettlement(f);
+    await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+    const observation = take();
+    const prior = f.read();
+    const database = openManagedLedger(f.directory)!;
+    const successor = replacementDispatchId(request.itemId, request.requestId);
+    const peer = randomUUID();
+    try {
+      beginManagedLedgerWrite(database);
+      const event =
+        table === "receipt"
+          ? "INSERT ON managed_commands"
+          : "UPDATE OF record ON claude_host_states";
+      const when = table === "receipt" ? ` WHEN NEW.request_id='${request.requestId}'` : "";
+      database.exec(`CREATE TEMP TRIGGER add_competing_claim AFTER ${event}${when}
+      BEGIN INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
+      VALUES('${peer}','another-session','resolved','peer',
+        json_object('queuedSubmission',json_object('id','another-item','requestId','${successor}')),
+        json_object('executionMode','${executionModes[agent]}','operation','queue-add')); END`);
+      const draft = structuredClone(prior.state);
+      const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+      const decision = adjudicateSerialSettlement(draft, database, observation, commit.preimage());
+      expect(decision.verdict).toBe("rotated");
+      commit.stage(draft, { action: "settle", itemId: request.itemId, proof: decision.proof! });
+      expect(() => commit.commit()).toThrow("control-outcome-unconfirmed");
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    expect(f.read()).toEqual(prior);
+    expect(f.open(f.queue.bootId).stateStore.settleSerialDispatch(observation).verdict).toBe(
+      "rotated",
+    );
+    expect(target(f.read().state, request.itemId).requestId).toBe(successor);
+    expect(f.native).toEqual([]);
+  },
+);

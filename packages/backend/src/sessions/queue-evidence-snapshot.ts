@@ -5,6 +5,7 @@ import { dshQueueDispatchAnchor } from "./dsh-queue-origin";
 
 import { queueFact, readQueueFact, type Fact, type QueueEvidenceRow } from "./queue-evidence-row";
 import { validReplacementVersion, walkDispatchLineage } from "./queue-dispatch-lineage";
+import { replacementDispatchId } from "./scheduled-send-proof";
 
 export { queueFact, readQueueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 
@@ -73,11 +74,55 @@ const privateNumberPaths = [
   ...withdrawalFields.map((field) => `$.queuedWithdrawal.${field}`),
   "$.queuedSubmission.withdrawalRequestId",
 ];
+const hostResultNumberPaths = [
+  "$.queuedSubmission.id",
+  "$.queuedSubmission.requestId",
+  "$.queuedSubmission.clientUserMessageId",
+] as const;
+const hostEvidenceNumberPaths = ["$.queuedSubmission.id", "$.queuedSubmission.requestId"] as const;
+
+function queueReceiptNumberRoles(result: string, evidence: string) {
+  const hostReceipt = `coalesce(json_extract(${evidence},'$.executionMode'),'') NOT IN ('claude-managed','codex-managed')
+    AND (
+      (json_type(${result},'$.queuedSubmission')='object'
+        AND json_type(${result},'$.queuedSubmission.requestId')='text'
+        AND json_extract(${result},'$.queuedSubmission.requestId')<>'')
+      OR json_type(${evidence},'$.queuedSubmission')='object'
+      OR (json_type(${result},'$.queuedSubmission')='object'
+        AND json_extract(${evidence},'$.nativeId') IS NULL)
+    )`;
+  return {
+    privateEvidence: privateNumberPaths.map((path) => ({
+      path,
+      value: `json_extract(${evidence},'${path}')`,
+    })),
+    hostResult: hostResultNumberPaths.map((path) => ({
+      path,
+      value: `json_extract(${result},'${path}')`,
+    })),
+    hostEvidence: hostEvidenceNumberPaths.map((path) => `json_extract(${evidence},'${path}')`),
+    hostReceipt,
+  };
+}
+
+type QueueSuccessor = LineageAnchor["scope"] & {
+  key: string;
+  id: string;
+  deviceId: string;
+  predecessor: string;
+  attempt: string;
+};
+
 const hasQueueMigrationJournal = (db: DatabaseSync) =>
   db.prepare("SELECT 1 FROM sqlite_schema WHERE name='dsh_queue_migrations'").get() !== undefined;
 
 /** Admission and edit receipts outlive the current queue and its bounded settled-ID cache. */
-export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], scope: Scope) {
+export function queueEvidenceSnapshot(
+  db: DatabaseSync,
+  work: readonly Fact[],
+  scope: Scope,
+  successorOfThisEffect?: QueueSuccessor,
+) {
   // No session, mode or completeness filter before joining positive ownership references.
   const rows = db
     .prepare(`SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,
@@ -398,7 +443,17 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         dispatchDevice,
         (predecessor, successor) => {
           lineageIds.add(predecessor);
-          lineageIds.add(successor);
+          if (
+            !successorOfThisEffect ||
+            successorOfThisEffect.id !== item ||
+            successorOfThisEffect.predecessor !== predecessor ||
+            successorOfThisEffect.attempt !== successor ||
+            successorOfThisEffect.deviceId !== dispatchDevice ||
+            successorOfThisEffect.sessionId !== anchorScope.sessionId ||
+            successorOfThisEffect.workspaceId !== anchorScope.workspaceId ||
+            successorOfThisEffect.executionMode !== anchorScope.executionMode
+          )
+            lineageIds.add(successor);
           connect(
             item,
             [predecessor],
@@ -574,9 +629,9 @@ function queueCommandNumberReferenced(
   // unescaped identifier alphabets and still compare decoded roles below.
   const plainId = /^[A-Za-z0-9_:-]+$/u.test(id);
   // One pass over command evidence, with field-specific exceptions for our own committed links.
-  const privateClaims = privateNumberPaths
-    .map((path) => {
-      const value = `json_extract(${evidence},'${path}')`;
+  const numbers = queueReceiptNumberRoles(result, evidence);
+  const privateClaims = numbers.privateEvidence
+    .map(({ path, value }) => {
       if (path === "$.queueTailV1.requestId")
         return `CASE WHEN (request_id=?2 AND json_extract(${evidence},'$.queueTailV1.digest')=?3)
         OR (request_id IS ?4 AND result IS ?5 AND evidence IS ?6
@@ -595,6 +650,18 @@ function queueCommandNumberReferenced(
       return value;
     })
     .join(", ");
+  const hostClaims = numbers.hostResult
+    .map(({ path, value }) => {
+      if (path === "$.queuedSubmission.id")
+        return `CASE WHEN request_id IS ?4 AND result IS ?5 AND evidence IS ?6
+          AND json_extract(${result},'$.queuedSubmission.clientUserMessageId')=?1 THEN NULL
+          ELSE ${value} END`;
+      if (path === "$.queuedSubmission.clientUserMessageId")
+        return `CASE WHEN request_id IS ?4 AND result IS ?5 AND evidence IS ?6 THEN NULL ELSE ${value} END`;
+      return value;
+    })
+    .concat(numbers.hostEvidence)
+    .join(", ");
   return !!db
     .prepare(`SELECT 1 FROM (
     SELECT request_id,result,evidence,${jsonObject("result")} AS result_json,${jsonObject("evidence")} AS evidence_json
@@ -602,27 +669,8 @@ function queueCommandNumberReferenced(
   ) WHERE CASE WHEN NOT ?10 OR
       instr(coalesce(result,''),?1)>0 OR instr(coalesce(evidence,''),?1)>0 OR
       instr(coalesce(result,''),char(92))>0 OR instr(coalesce(evidence,''),char(92))>0
-    THEN (?1 IN (${privateClaims}) OR (
-      coalesce(json_extract(${evidence},'$.executionMode'),'') NOT IN ('claude-managed','codex-managed')
-      AND (
-        (json_type(${result},'$.queuedSubmission')='object'
-          AND json_type(${result},'$.queuedSubmission.requestId')='text'
-          AND json_extract(${result},'$.queuedSubmission.requestId')<>'')
-        OR json_type(${evidence},'$.queuedSubmission')='object'
-        OR (json_type(${result},'$.queuedSubmission')='object'
-          AND json_extract(${evidence},'$.nativeId') IS NULL)
-      )
-      AND ?1 IN (
-        CASE WHEN request_id IS ?4 AND result IS ?5 AND evidence IS ?6
-          AND json_extract(${result},'$.queuedSubmission.clientUserMessageId')=?1 THEN NULL
-          ELSE json_extract(${result},'$.queuedSubmission.id') END,
-        json_extract(${result},'$.queuedSubmission.requestId'),
-        CASE WHEN request_id IS ?4 AND result IS ?5 AND evidence IS ?6 THEN NULL
-          ELSE json_extract(${result},'$.queuedSubmission.clientUserMessageId') END,
-        json_extract(${evidence},'$.queuedSubmission.id'),
-        json_extract(${evidence},'$.queuedSubmission.requestId')
-      )
-    )) END LIMIT 1`)
+    THEN (?1 IN (${privateClaims}) OR (${numbers.hostReceipt} AND ?1 IN (${hostClaims})))
+    END LIMIT 1`)
     .get(
       id,
       tail?.rootRequestId ?? null,
@@ -633,6 +681,36 @@ function queueCommandNumberReferenced(
       attachment?.attempt ?? null,
       Number(plainId),
     );
+}
+
+/** A later receipt must respect previously committed withdrawal ownership. */
+export function assertQueueReceiptReferencesAvailable(
+  db: DatabaseSync,
+  receipt: WrittenQueueReceipt,
+): void {
+  const numbers = queueReceiptNumberRoles("proposed.result", "proposed.evidence");
+  const hostClaims = numbers.hostResult
+    .map(({ value }) => value)
+    .concat(numbers.hostEvidence)
+    .join(", ");
+  const privateClaims = numbers.privateEvidence.map(({ value }) => value).join(", ");
+  if (
+    db
+      .prepare(`WITH proposed AS (
+      SELECT ?1 AS result, CASE WHEN json_valid(?2) THEN ?2 ELSE '{}' END AS evidence
+    ), refs AS (
+      SELECT value,type FROM proposed, json_each(json_array(${privateClaims}))
+      UNION ALL
+      SELECT value,type FROM proposed, json_each(json_array(${hostClaims})) WHERE ${numbers.hostReceipt}
+    )
+    SELECT 1 FROM refs JOIN managed_commands AS stored ON stored.request_id=refs.value
+    WHERE refs.type='text' AND stored.request_id<>?3 AND stored.phase='resolved' AND stored.claim_version=1
+      AND CASE WHEN json_valid(stored.evidence) AND json_valid(stored.result)
+        THEN json_extract(stored.evidence,'$.operation')='queue-delete'
+        AND json_extract(stored.result,'$.controlOutcome')='accepted' END LIMIT 1`)
+      .get(receipt.result, receipt.evidence, receipt.request_id)
+  )
+    throw new Error("request-id-reused-with-different-input");
 }
 
 function queueMigrationNumberReserved(
@@ -694,4 +772,17 @@ export function queueIdsAvailable(
   if (!derived.length) return true;
   const history = queueEvidenceSnapshot(db, [], { sessionId: "", workspaceId: "" });
   return derived.every((id) => !history.lineageOwns(id));
+}
+
+/** After our write, only the exact item reservation and its own D → D′ link may occupy D′. */
+export function queueSuccessorUnclaimed(db: DatabaseSync, owner: QueueSuccessor): boolean {
+  const { attempt, id, predecessor } = owner;
+  return (
+    attempt === replacementDispatchId(id, predecessor) &&
+    !db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(attempt) &&
+    !queueAttemptReserved(db, attempt, { key: owner.key, id, attempt }) &&
+    !queueCommandNumberReferenced(db, attempt) &&
+    !queueMigrationNumberReserved(db, attempt) &&
+    !queueEvidenceSnapshot(db, [], { sessionId: "", workspaceId: "" }, owner).lineageOwns(attempt)
+  );
 }

@@ -913,7 +913,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
     [
-      'finishControlReceiptInTransaction( database, { requestId, sessionId, deviceId, fingerprint, evidence: synchronousQueueRefusalProof(database, item, { ...target, requestId, deviceId, fingerprint, evidence, }), result: { ...result, requestId, sessionId, runtimeBootId, completed: false }, }, "scheduled-refusal", )',
+      'finishControlReceiptInTransaction( database, { requestId, sessionId, deviceId, fingerprint, evidence: proved, result: payload }, "scheduled-refusal", )',
     ],
   ],
   [
@@ -963,7 +963,7 @@ const groups = [
   ],
   [
     "sessions/worker-queue-withdrawal.ts",
-    "withdrawWorkerQueue",
+    "withdrawLaneQueue",
     "permit",
     permit('authorizeQueueEvidenceWrite("withdrawal"'),
     [
@@ -1143,7 +1143,7 @@ const groups = [
   ],
   [
     "sessions/provider-policy-work.ts",
-    "parkProviderWork",
+    "parkProviderWorkChanges",
     "permit",
     permit("commitLeadReportEffect("),
     ["saveLeadWithReportCommit(db, lead.sessionId, storedRows[index]!.record, lead, lead)"],

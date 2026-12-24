@@ -71,6 +71,11 @@ import {
 } from "./transition-authority";
 import { consumeQueueSchedulePermit, type QueueScheduleIntent } from "./queue-schedule-commit";
 import { registerQueuePreimageOwner } from "./queue-commit-preimage";
+import {
+  abortQueueWriteAction,
+  completeQueueWriteAction,
+  withQueueWriteAction,
+} from "./queue-write-action";
 
 const verifyQueuePreimage = registerQueuePreimageOwner();
 
@@ -1200,11 +1205,108 @@ export function beginQueueStoreCommit(
   // A stage that depends on a receipt or another row must still have valid facts
   // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
-  const settlementChecks: (() => boolean)[] = [];
+  let settlement: ReturnType<typeof consumeQueueSettlementPermit> | undefined;
+  let actionRequestId: string | undefined;
   let lastStage = live;
   let stageNumber = 0;
   let committed = false;
   let withdrawal: QueueWithdrawalCommit | undefined;
+  function stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
+    if (committed || !live() || !lastStage()) throw refusals();
+    const record = JSON.stringify(state);
+    const receipt = intent?.action === "withdraw" ? intent.withdrawalReceipt : undefined;
+    if (receipt && (!persisted || withdrawal)) throw refusals();
+    const needsDelta =
+      intent?.action === "reorder" || intent?.action === "withdraw" || intent?.action === "settle";
+    if (record === verified && !needsDelta) return;
+    if (persisted) {
+      // The same serialized record describes the delta and reaches the SQL row guard.
+      const before = persisted;
+      const after = queueRecord(record);
+      const changed = !fieldsOnly(before, after, ["revision"]);
+      const revision = before.revision;
+      const nextRevision = after.revision;
+      const revisionLimit =
+        intent?.action === "settle" && intent.proof.transition === "settle-delivery"
+          ? acceptedSettlementRevision(before)
+          : revision + (intent?.action === "normalize" ? 2 : 1);
+      if (
+        nextRevision < revision ||
+        nextRevision > revisionLimit ||
+        (changed &&
+          intent?.action !== "normalize" &&
+          intent?.action !== "settle" &&
+          nextRevision !== revision + 1)
+      )
+        throw refusals();
+      if (changed || needsDelta) {
+        if (!intent || !validQueueEffect(database, scope, before, after, intent, currentBoot?.()))
+          throw refusals();
+        if (intent.action === "claim" || intent.action === "handoff")
+          checks.push(consumeQueueSchedulePermit(database, scope, before, intent));
+        else if (intent.action === "settle") {
+          if (settlement) throw refusals();
+          settlement = consumeQueueSettlementPermit(
+            database,
+            scope,
+            before,
+            after,
+            intent.itemId,
+            intent.proof,
+          );
+        } else if (intent.action === "settle-codex" || intent.action === "retire")
+          checks.push(consumeNativeQueueEffect(database, scope, before, after, intent));
+        else if (intent.action === "withdraw" && intent.proof) {
+          if (intent.itemId !== intent.proof.itemId) throw refusals();
+          consumeQueueRefusedWithdrawal(database, scope, before, intent.proof);
+        }
+        const stagedIntent =
+          intent.action === "withdraw" && intent.withdrawalReceipt
+            ? {
+                ...structuredClone({ ...intent, withdrawalReceipt: undefined }),
+                withdrawalReceipt: {
+                  ...intent.withdrawalReceipt,
+                  receipt: structuredClone(intent.withdrawalReceipt.receipt),
+                },
+              }
+            : structuredClone(intent);
+        checks.push(() =>
+          validQueueEffect(database, scope, before, after, stagedIntent, currentBoot?.()),
+        );
+        if (stagedIntent.action === "withdraw" && stagedIntent.withdrawalReceipt) {
+          const {
+            withdrawalReceipt: { binding, receipt, attachment },
+            control,
+            itemId,
+          } = stagedIntent;
+          const original = before.work.find(({ id }) => id === itemId)!;
+          withdrawal = {
+            before,
+            binding,
+            attachment,
+            receipt,
+            record,
+            original,
+            scope: control!.scope,
+          };
+        }
+      }
+      if (intent && intent.action !== "normalize") {
+        const requestId =
+          intent.action === "admit"
+            ? intent.requestId
+            : "control" in intent
+              ? intent.control?.requestId
+              : undefined;
+        if (actionRequestId !== undefined && requestId !== actionRequestId) throw refusals();
+        actionRequestId = requestId;
+      }
+      persisted = after;
+      lastStage = captureManagedWriteEpoch(database);
+    }
+    verified = record;
+    stageNumber++;
+  }
   return {
     preimage() {
       const stage = stageNumber;
@@ -1216,117 +1318,37 @@ export function beginQueueStoreCommit(
       );
     },
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
-      if (committed || !live() || !lastStage()) throw refusals();
-      const record = JSON.stringify(state);
-      const receipt = intent?.action === "withdraw" ? intent.withdrawalReceipt : undefined;
-      if (receipt && (!persisted || withdrawal)) throw refusals();
-      const needsDelta =
-        intent?.action === "reorder" ||
-        intent?.action === "withdraw" ||
-        intent?.action === "settle";
-      if (record === verified && !needsDelta) return;
-      if (persisted) {
-        // The same serialized record describes the delta and reaches the SQL row guard.
-        const before = persisted;
-        const after = queueRecord(record);
-        const changed = !fieldsOnly(before, after, ["revision"]);
-        const revision = before.revision;
-        const nextRevision = after.revision;
-        const revisionLimit =
-          intent?.action === "settle" && intent.proof.transition === "settle-delivery"
-            ? acceptedSettlementRevision(before)
-            : revision + (intent?.action === "normalize" ? 2 : 1);
-        if (
-          nextRevision < revision ||
-          nextRevision > revisionLimit ||
-          (changed &&
-            intent?.action !== "normalize" &&
-            intent?.action !== "settle" &&
-            nextRevision !== revision + 1)
-        )
-          throw refusals();
-        if (changed || needsDelta) {
-          if (!intent || !validQueueEffect(database, scope, before, after, intent, currentBoot?.()))
-            throw refusals();
-          if (intent.action === "claim" || intent.action === "handoff")
-            checks.push(consumeQueueSchedulePermit(database, scope, before, intent));
-          else if (intent.action === "settle") {
-            const check = consumeQueueSettlementPermit(
-              database,
-              scope,
-              before,
-              after,
-              intent.itemId,
-              intent.proof,
-            );
-            checks.push(check);
-            if (intent.proof.transition === "settle-delivery") settlementChecks.push(check);
-          } else if (intent.action === "settle-codex" || intent.action === "retire")
-            checks.push(consumeNativeQueueEffect(database, scope, before, after, intent));
-          else if (intent.action === "withdraw" && intent.proof) {
-            if (intent.itemId !== intent.proof.itemId) throw refusals();
-            consumeQueueRefusedWithdrawal(database, scope, before, intent.proof);
-          }
-          const stagedIntent =
-            intent.action === "withdraw" && intent.withdrawalReceipt
-              ? {
-                  ...structuredClone({ ...intent, withdrawalReceipt: undefined }),
-                  withdrawalReceipt: {
-                    ...intent.withdrawalReceipt,
-                    receipt: structuredClone(intent.withdrawalReceipt.receipt),
-                  },
-                }
-              : structuredClone(intent);
-          checks.push(() =>
-            validQueueEffect(database, scope, before, after, stagedIntent, currentBoot?.()),
-          );
-          if (stagedIntent.action === "withdraw" && stagedIntent.withdrawalReceipt) {
-            const {
-              withdrawalReceipt: { binding, receipt, attachment },
-              control,
-              itemId,
-            } = stagedIntent;
-            const original = before.work.find(({ id }) => id === itemId)!;
-            withdrawal = {
-              before,
-              binding,
-              attachment,
-              receipt,
-              record,
-              original,
-              scope: control!.scope,
-            };
-          }
-        }
-        persisted = after;
-        lastStage = captureManagedWriteEpoch(database);
+      try {
+        stage(state, intent);
+      } catch (error) {
+        abortQueueWriteAction(database, scope);
+        throw error;
       }
-      verified = record;
-      stageNumber++;
     },
     commit() {
       if (committed) throw refusals();
       committed = true;
-      if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
-        throw refusals();
-      if (withdrawal) return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
-      const write = () => writeQueueStoreRecord(database, scope, previous, verified);
-      if (!settlementChecks.length) return write();
-      database.exec("SAVEPOINT serial_queue_settlement");
-      try {
-        const written = write();
-        const verify = () => {
-          if (!settlementChecks.every((check) => check())) throw refusals();
-        };
-        verify();
-        requireManagedWriteOnCommit(database, verify);
-        database.exec("RELEASE serial_queue_settlement");
-        return written;
-      } catch (error) {
-        if (database.isTransaction)
-          database.exec("ROLLBACK TO serial_queue_settlement; RELEASE serial_queue_settlement");
-        throw error;
-      }
+      return completeQueueWriteAction(database, scope, actionRequestId, () => {
+        if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
+          throw refusals();
+        if (withdrawal)
+          return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
+        const write = () => writeQueueStoreRecord(database, scope, previous, verified);
+        if (!settlement) return write();
+        const operation = settlement;
+        // Bind early evidence, the queue row, and final attribution to one SQL effect.
+        return withQueueWriteAction(database, () => {
+          if (!operation.check(false)) throw refusals();
+          operation.writeReceipt();
+          const written = write();
+          const verify = () => {
+            if (!operation.check(true)) throw refusals();
+          };
+          verify();
+          requireManagedWriteOnCommit(database, verify);
+          return written;
+        });
+      });
     },
   };
 }

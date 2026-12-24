@@ -37,6 +37,7 @@ import {
 } from "../../sessions/agy-legacy-queue-discard";
 import type { QueuedUploadWithdrawal } from "../../sessions/queued-acp-uploads";
 import type { BoundQueueWithdrawal } from "../../sessions/queue-store-commit";
+import { abortQueueWriteAction, beginQueueWriteAction } from "../../sessions/queue-write-action";
 
 type Settle = (
   id: string,
@@ -129,12 +130,34 @@ export function localHostQueueCommand(
       (!activeBoot || value.runtimeBootId !== activeBoot || runtimeBootId !== activeBoot)
     )
       throw new Error("control-outcome-unconfirmed");
-    const receiptWrite = bindLocalControlReceiptInTransaction(
-      database,
-      storedCommand,
-      runtimeBootId,
-    );
-    if (receiptWrite.refusal) return receiptWrite.refusal;
+    if (scope) beginQueueWriteAction(database, scope.key, requestId);
+    try {
+      const receiptWrite = bindLocalControlReceiptInTransaction(
+        database,
+        storedCommand,
+        runtimeBootId,
+      );
+      if (receiptWrite.refusal) {
+        if (scope) abortQueueWriteAction(database, scope.key);
+        return receiptWrite.refusal;
+      }
+      return applyBound(state, database, settle, runtimeBootId, serialWithdrawal, receiptWrite);
+    } catch (error) {
+      if (scope) abortQueueWriteAction(database, scope.key);
+      throw error;
+    }
+  };
+  const applyBound = (
+    state: ClaudeHostState,
+    database: DatabaseSync,
+    settle: Settle,
+    runtimeBootId: string,
+    serialWithdrawal: boolean,
+    receiptWrite: Extract<
+      ReturnType<typeof bindLocalControlReceiptInTransaction>,
+      { binding: unknown }
+    >,
+  ) => {
     const deleting =
       value.operation === "queue-delete"
         ? state.work.find(
@@ -206,6 +229,13 @@ export function localHostQueueCommand(
           executionMode: serialQueueExecutionModes[scope.agent],
         },
       );
+    // A refusal has no queue effect. Roll back the draft and then bind its own receipt.
+    if (scope && result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
+      abortQueueWriteAction(database, scope.key);
+      const refusal = bindLocalControlReceiptInTransaction(database, storedCommand, runtimeBootId);
+      if (refusal.refusal) return refusal.refusal;
+      receiptWrite = refusal;
+    }
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
     });

@@ -4,13 +4,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
   ClaudeHostStateStore,
   type ClaudeHostState,
   type ClaudeHostWork,
 } from "../../../packages/backend/src/agents/claude/claude-host-state";
-import { localHostQueueCommand } from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
+import {
+  localHostQueueCommand,
+  type HostQueueCommand,
+} from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
+import {
+  enqueuePersonalSend,
+  personalSendAdmission,
+} from "../../../packages/backend/src/sessions/queue-personal-send";
 import {
   beginManagedLedgerWrite,
   dispatchManagedCommand,
@@ -25,7 +32,10 @@ import {
   stableJson,
 } from "../../../packages/backend/src/sessions/control-fingerprint";
 import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
-import { queueEvidenceSnapshot } from "../../../packages/backend/src/sessions/queue-evidence-snapshot";
+import {
+  queueAttemptOwned,
+  queueEvidenceSnapshot,
+} from "../../../packages/backend/src/sessions/queue-evidence-snapshot";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
 import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
 import {
@@ -967,3 +977,232 @@ for (const agent of providers)
       ).resolves.toMatchObject({ accepted: true });
       expect(f.frames).toEqual([]);
     });
+
+it.each(
+  providers.flatMap((agent) =>
+    (["queue-add", "queue-update", "personal"] as const).flatMap((operation) =>
+      (
+        [
+          "success",
+          "row abort",
+          "row ignored",
+          "row changed then failed",
+          "invalid delta",
+          "abandoned draft",
+        ] as const
+      ).map((boundary) => ({ agent, operation, boundary })),
+    ),
+  ),
+)(
+  "keeps a $agent $operation admission atomic through $boundary",
+  async ({ agent, operation, boundary }) => {
+    const f = await fixture(agent);
+    const queue = f.first;
+    const scope = queue.scope(sessionId)!;
+    const first = await f.add(queue, text);
+    await f.add(queue, neighboringText);
+    const request = {
+      ...f.request(
+        queue,
+        operation === "personal" ? "send" : operation,
+        operation === "queue-update" ? first.id : undefined,
+      ),
+      text: "new local input",
+    };
+    const readInput = () => ({ input: request.text, requiresAttachments: false });
+    const admission = personalSendAdmission(
+      request,
+      controlReceiptFingerprint(
+        f.executionMode === "dsh-follower"
+          ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+          : stableJson(request),
+      ),
+      workspaceId,
+      f.executionMode,
+    );
+    let command: HostQueueCommand | undefined;
+    if (operation !== "personal") {
+      const capture = vi
+        .spyOn(queue.stateStore, "serialCommand")
+        .mockImplementationOnce((_scope, ...args) => {
+          command = args;
+          throw new Error("capture compound command");
+        });
+      try {
+        await expect(queue.control(request)).rejects.toThrow("capture compound command");
+      } finally {
+        capture.mockRestore();
+      }
+      expect(command).toBeDefined();
+    }
+    const before = f.persisted(scope);
+    const parentCommit = f.read((db) => {
+      beginManagedLedgerWrite(db);
+      db.exec(
+        "CREATE TABLE independent_write(value TEXT); INSERT INTO independent_write VALUES('kept')",
+      );
+      try {
+        const state = JSON.parse(String(before.queue)) as ClaudeHostState;
+        const commit = beginQueueStoreCommit(
+          db,
+          scope.key,
+          String(before.queue),
+          state,
+          () => queue.bootId,
+        );
+        let stage: () => void;
+        if (command) {
+          const action = localHostQueueCommand(scope.key, queue.bootId, command, scope);
+          expect(action.apply(state, db, () => {})).toMatchObject({ accepted: true });
+          stage = () => commit.stage(state, action.intent!());
+        } else {
+          expect(
+            enqueuePersonalSend(db, state, admission, readInput, {}, queue.bootId, scope.key),
+          ).toMatchObject({
+            appended: true,
+          });
+          stage = () =>
+            commit.stage(state, {
+              action: "admit",
+              requestId: request.requestId,
+              scope,
+              send: admission,
+            });
+        }
+        if (boundary === "abandoned draft") {
+          const flush = () => db.exec("COMMIT");
+          const rejected = (() => {
+            try {
+              flush();
+              return false;
+            } catch {
+              return true;
+            }
+          })();
+          if (rejected && db.isTransaction) db.exec("ROLLBACK");
+          return { rejected, kept: false };
+        }
+        if (boundary === "invalid delta") {
+          state.work[1]!.input = "unrelated edit";
+          expect(stage).toThrow("control-outcome-unconfirmed");
+        } else {
+          stage();
+          if (boundary === "success") {
+            expect(commit.commit()).toBe(true);
+          } else {
+            const timing = boundary === "row changed then failed" ? "AFTER" : "BEFORE";
+            const failure =
+              boundary === "row ignored" ? "IGNORE" : "FAIL, 'induced queue store failure'";
+            db.exec(`CREATE TEMP TRIGGER q16_store_error ${timing} UPDATE ON main.claude_host_states
+            BEGIN SELECT RAISE(${failure}); END`);
+            expect(() => commit.commit()).toThrow();
+          }
+        }
+        db.exec("COMMIT");
+        return { rejected: false, kept: true };
+      } finally {
+        if (db.isTransaction) db.exec("ROLLBACK");
+      }
+    });
+    expect(parentCommit.rejected).toBe(boundary === "abandoned draft");
+    if (parentCommit.kept)
+      expect(f.read((db) => db.prepare("SELECT value FROM independent_write").get()?.value)).toBe(
+        "kept",
+      );
+    if (boundary !== "success") expect(f.persisted(scope)).toEqual(before);
+    const reopened = f.open(queue.bootId);
+    if (operation === "personal") {
+      expect(
+        reopened.tryQueuePersonalSend(reopened.scope(sessionId)!, admission, readInput()),
+      ).toMatchObject({
+        accepted: true,
+        status: "queued",
+      });
+    } else {
+      expect(await reopened.control(request)).toMatchObject({ accepted: true });
+    }
+    const after = JSON.parse(String(f.persisted(scope).queue)) as ClaudeHostState;
+    expect(after.work.filter(({ input }) => input === request.text)).toHaveLength(1);
+    expect(after.work).toHaveLength(operation === "queue-update" ? 2 : 3);
+    expect(f.frames).toEqual([]);
+  },
+);
+
+const receiptOrderCases = providers.flatMap((agent) =>
+  (["edit first", "withdrawal first", "different number", "rolled back edit"] as const).map(
+    (order) => ({ agent, order }),
+  ),
+);
+
+it.each(receiptOrderCases)(
+  "enforces withdrawal number ownership in both orders / $agent / $order",
+  async ({ agent, order }) => {
+    const target = await fixture(agent);
+    const item = await target.add(target.first, text);
+    const neighbor = await target.add(target.first, neighboringText);
+    const scope = target.first.scope(sessionId)!;
+    const donor = await fixture(agent);
+    const source = await donor.add(donor.first, "Independent draft");
+    const edit = donor.request(donor.first, "queue-update", source.id);
+    expect(await donor.first.control({ ...edit, text: "A later edition" })).toMatchObject({
+      accepted: true,
+    });
+    const old = donor
+      .persisted(donor.first.scope(sessionId)!)
+      .commands.find((row) => row.request_id === edit.requestId);
+    if (!old) throw new Error("fixture editing receipt unavailable");
+    const evidence = JSON.parse(String(old.evidence));
+    const result = JSON.parse(String(old.result));
+    expect(evidence.queueProofV1).toMatchObject({
+      kind: "edit",
+      previousRequestId: source.originRequestId,
+    });
+    const requestId = order === "different number" ? randomUUID() : source.originRequestId!;
+    const withdrawal = { ...target.request(target.first, "queue-delete", item.id), requestId };
+    const remove = (queue: SerialSessionQueue) =>
+      queue.control({ ...withdrawal, runtimeBootId: queue.bootId });
+    const before = target.persisted(scope);
+    if (order === "withdrawal first" || order === "different number")
+      expect((await remove(target.first)).accepted).toBe(true);
+    target.read((database) => {
+      beginManagedLedgerWrite(database);
+      try {
+        const apply = () =>
+          finishControlReceiptInTransaction(database, {
+            requestId: edit.requestId,
+            sessionId,
+            deviceId,
+            fingerprint: String(old.fingerprint),
+            evidence,
+            result,
+          });
+        if (order === "withdrawal first")
+          expect(apply).toThrow("request-id-reused-with-different-input");
+        else apply();
+        database.exec(order === "rolled back edit" ? "ROLLBACK" : "COMMIT");
+      } finally {
+        if (database.isTransaction) database.exec("ROLLBACK");
+      }
+    });
+    if (order === "edit first")
+      expect(target.read((db) => queueAttemptOwned(db, requestId))).toBe(true);
+    const reopened = target.open("another-host");
+    expect((await remove(reopened)).accepted).toBe(order !== "edit first");
+    const after = target.persisted(scope);
+    const storedWithdrawal = after.commands.find((row) => row.request_id === requestId);
+    const storedEdit = after.commands.find((row) => row.request_id === edit.requestId);
+    if (order === "edit first") {
+      expect(storedWithdrawal).toBeUndefined();
+      expect(after.queue).toBe(before.queue);
+    } else {
+      expect(storedWithdrawal?.phase).toBe("resolved");
+      expect(reopened.list(sessionId).data.map(({ id }) => id)).toEqual([neighbor.id]);
+    }
+    if (order === "edit first" || order === "different number") {
+      expect(storedEdit?.evidence).toBe(old.evidence);
+      expect(storedEdit?.result).toBe(old.result);
+    } else expect(storedEdit).toBeUndefined();
+    expect(target.frames).toEqual([]);
+    expect(donor.frames).toEqual([]);
+  },
+);

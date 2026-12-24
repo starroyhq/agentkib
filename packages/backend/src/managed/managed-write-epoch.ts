@@ -5,15 +5,15 @@ type Connection = {
   nextMarker: number;
   insert: StatementSync;
   exists: StatementSync;
-  checks: { live: () => boolean; verify: () => void }[];
+  checks: { survives: () => boolean; verify: () => void }[];
   savepoints: string[];
-  began: boolean;
+  root: "begin" | "savepoint" | null;
 };
 
 const connections = new WeakMap<DatabaseSync, Connection>();
 
 const sqlToken =
-  /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|;|[\w$]+|[^\s]/giu;
+  /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|;|\uFEFF|[\w$\u0080-\u{10ffff}]+|[^\s]/gu;
 const trailingSql = /^(?:\s|;|--[^\n]*|\/\*[\s\S]*?\*\/)*$/u;
 const statementPrefix = /^\s*(?:(?:--[^\n]*|\/\*[\s\S]*?\*\/|;)\s*)*/u;
 
@@ -31,53 +31,7 @@ function canMutateRows(kind: string | undefined) {
   );
 }
 
-function endsEpoch(sql: string): boolean {
-  let first = true;
-  let rollback = false;
-  let multiple = false;
-  let create = false;
-  let trigger = false;
-  let triggerStep = false;
-  for (const { 0: token } of sql.matchAll(sqlToken)) {
-    if (token.startsWith("--") || token.startsWith("/*")) continue;
-    const word = token.toUpperCase();
-    if (trigger) {
-      if (triggerStep && word === "END") trigger = false;
-      triggerStep = word === "BEGIN" || token === ";";
-      continue;
-    }
-    if (create && word !== "TEMP" && word !== "TEMPORARY") {
-      trigger = word === "TRIGGER";
-      create = false;
-      if (trigger) continue;
-    }
-    if (rollback) {
-      if (word === "TRANSACTION") continue;
-      if (word !== "TO") return true;
-      rollback = false;
-    }
-    if (token === ";") {
-      first = true;
-      multiple = true;
-      continue;
-    }
-    if (!first) continue;
-    first = false;
-    create = word === "CREATE";
-    // A standalone SAVEPOINT and RELEASE may open and close the outer
-    // transaction without BEGIN/COMMIT. In a batch, a SAVEPOINT after another
-    // statement could start a new transaction before the final isTransaction read.
-    if (
-      word === "BEGIN" ||
-      word === "COMMIT" ||
-      word === "END" ||
-      (multiple && word === "SAVEPOINT")
-    )
-      return true;
-    rollback = word === "ROLLBACK";
-  }
-  return rollback;
-}
+const transactionControl = /\b(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/iu;
 
 /** Observe transaction control on this connection, including prepared statements. */
 export function installManagedWriteEpoch(
@@ -94,12 +48,20 @@ export function installManagedWriteEpoch(
     nextMarker: 0,
     checks: [],
     savepoints: [],
-    began: false,
+    root: null,
     insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
     exists: prepare("SELECT 1 FROM temp.managed_write_markers WHERE id=?"),
   };
   let refreshing = false;
   let guardsComplete = false;
+  function resetRoot() {
+    state.epoch++;
+    state.checks = [];
+    state.savepoints = [];
+    state.root = null;
+    exec("DELETE FROM temp.managed_write_markers");
+  }
+
   function ensureGuards() {
     if (guardsComplete || refreshing) return;
     refreshing = true;
@@ -107,50 +69,52 @@ export function installManagedWriteEpoch(
       guardsComplete = refreshGuards();
     } catch (error) {
       if (database.isTransaction) {
-        state.epoch++;
-        state.checks = [];
-        state.savepoints = [];
-        state.began = false;
         exec("ROLLBACK");
-        exec("DELETE FROM temp.managed_write_markers");
+        resetRoot();
       }
       throw error;
     } finally {
       refreshing = false;
     }
   }
+
   function savepointName(sql: string) {
     const tokens = [...sql.matchAll(sqlToken)]
       .map(([token]) => token)
-      .filter((token) => token !== ";" && !token.startsWith("--") && !token.startsWith("/*"));
+      .filter(
+        (token) =>
+          token !== ";" && token !== "\uFEFF" && !token.startsWith("--") && !token.startsWith("/*"),
+      );
     const name = tokens.at(-1);
     if (!name) return;
     const quote = name[0];
     const unquoted =
       quote === "["
         ? name.slice(1, -1)
-        : quote === '"' || quote === "'" || quote === "`"
+        : quote === "'" || quote === '"' || quote === "`"
           ? name.slice(1, -1).replaceAll(quote + quote, quote)
           : name;
+    // SQLite preserves non-ASCII identifier bytes and folds only ASCII case.
     return unquoted.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
   }
-  function verifyBeforeCommit(sql: string, kind: string | undefined) {
-    if (
-      kind === "COMMIT" ||
-      kind === "END" ||
-      (kind === "RELEASE" &&
-        !state.began &&
-        state.savepoints.length > 0 &&
-        state.savepoints.lastIndexOf(savepointName(sql) ?? "") === 0)
-    ) {
-      for (const check of state.checks) if (check.live()) check.verify();
-    }
-  }
-  function tracked<T>(run: () => T, boundary: boolean, opensWrite = false, sql = "") {
-    // Check before running. Even a failed multi-statement exec may have committed
-    // its first statement and begun another transaction before reporting failure.
+
+  function tracked<T>(run: () => T, sql = "", kind?: string): T {
     const previous = database.isTransaction;
-    if (boundary) state.epoch++;
+    // SQLite can roll back on a statement error (for example, ON CONFLICT ROLLBACK).
+    if (!previous && state.root !== null) resetRoot();
+    const named = kind === "SAVEPOINT" || kind === "RELEASE" || kind === "ROLLBACK";
+    const name = named ? savepointName(sql) : undefined;
+    const index = name === undefined ? -1 : state.savepoints.lastIndexOf(name);
+    if (
+      previous &&
+      (kind === "COMMIT" ||
+        kind === "END" ||
+        (kind === "RELEASE" && state.root !== "begin" && index <= 0))
+    ) {
+      // An applied effect survives every child operation except a rollback of its
+      // marker. A failed COMMIT that leaves the transaction open keeps its checks.
+      for (const check of state.checks) if (check.survives()) check.verify();
+    }
     let ran = false;
     try {
       const result = run();
@@ -158,23 +122,17 @@ export function installManagedWriteEpoch(
       return result;
     } finally {
       const current = database.isTransaction;
-      if (!boundary && previous !== current) state.epoch++;
-      if (!current && (boundary || previous)) {
-        state.checks = [];
-        state.savepoints = [];
-        state.began = false;
-        exec("DELETE FROM temp.managed_write_markers");
-      }
+      if (previous && !current) resetRoot();
       if (ran && current) {
-        const kind = statementKind(sql);
-        if (kind === "BEGIN") state.began = true;
-        if (kind === "SAVEPOINT") state.savepoints.push(savepointName(sql)!);
-        if (kind === "RELEASE" || kind === "ROLLBACK") {
-          const index = state.savepoints.lastIndexOf(savepointName(sql) ?? "");
-          if (index >= 0) state.savepoints.length = index + (kind === "ROLLBACK" ? 1 : 0);
+        if (!previous) {
+          state.epoch++;
+          state.root = kind === "SAVEPOINT" ? "savepoint" : "begin";
         }
+        if (kind === "SAVEPOINT" && name !== undefined) state.savepoints.push(name);
+        if ((kind === "RELEASE" || kind === "ROLLBACK") && index >= 0)
+          state.savepoints.length = index + (kind === "ROLLBACK" ? 1 : 0);
       }
-      if (!previous && current && opensWrite) ensureGuards();
+      if (!previous && current && couldOpenWrite(sql, kind)) ensureGuards();
     }
   }
   function couldOpenWrite(sql: string, kind: string | undefined) {
@@ -189,48 +147,38 @@ export function installManagedWriteEpoch(
     }
     return false;
   }
-  function execute<T>(run: () => T, sql: string, boundary: boolean, kind = statementKind(sql)): T {
-    if (!refreshing && state.checks.length) verifyBeforeCommit(sql, kind);
-    if (refreshing || !canMutateRows(kind) || guardsComplete)
-      return tracked(run, boundary, couldOpenWrite(sql, kind), sql);
+  function execute<T>(run: () => T, sql: string, kind = statementKind(sql)): T {
+    if (refreshing || !canMutateRows(kind) || guardsComplete) return tracked(run, sql, kind);
     // An implicit write must use the same schema snapshot as guard refresh.
     // A deferred reader that lost its snapshot will fail SQLite's promotion
     // to writer instead of using the new schema without its triggers.
     const implicit = !database.isTransaction;
-    if (implicit) exec("SAVEPOINT managed_guarded_statement");
+    const open = "SAVEPOINT managed_guarded_statement";
+    const close = "RELEASE managed_guarded_statement";
+    if (implicit) tracked(() => exec(open), open, "SAVEPOINT");
     try {
       ensureGuards();
-      const result = tracked(run, boundary);
-      if (implicit) exec("RELEASE managed_guarded_statement");
+      const result = tracked(run, sql, kind);
+      if (implicit) tracked(() => exec(close), close, "RELEASE");
       return result;
     } catch (error) {
-      if (implicit && database.isTransaction) exec("ROLLBACK");
+      if (implicit && database.isTransaction)
+        tracked(() => exec("ROLLBACK"), "ROLLBACK", "ROLLBACK");
       throw error;
     }
   }
   database.exec = (sql) => {
     if (!database.isTransaction) ensureGuards();
-    if (
-      refreshing ||
-      (guardsComplete &&
-        !state.checks.length &&
-        !state.savepoints.length &&
-        !/\b(?:SAVEPOINT|RELEASE)\b/iu.test(sql))
-    ) {
-      tracked(() => exec(sql), endsEpoch(sql), false, sql);
+    if (refreshing || (guardsComplete && !transactionControl.test(sql))) {
+      tracked(() => exec(sql));
       return;
     }
-    // With a table still absent, a single batch could create it, start a new
-    // transaction or reach a changed schema before the next statement. Let
-    // SQLite delimit whole statements (including trigger bodies).
-    let remaining = sql;
+    // SQLite delimits whole statements, including trigger bodies. Inspect every
+    // transaction command in a batch at the same point as when executed alone.
+    let remaining = sql.split("\0", 1)[0]!;
     while (!trailingSql.test(remaining)) {
-      const source = sql.includes(";") ? prepare(remaining).sourceSQL : remaining;
-      // Preserve the original batch's epoch semantics, including a new outer
-      // savepoint opened after an earlier statement.
-      const kind = statementKind(source);
-      const boundary = endsEpoch(source) || (kind === "SAVEPOINT" && remaining !== sql);
-      execute(() => exec(source), source, boundary, kind);
+      const source = remaining.includes(";") ? prepare(remaining).sourceSQL : remaining;
+      execute(() => exec(source), source);
       remaining = remaining.slice(source.length);
       if (!database.isTransaction) ensureGuards();
     }
@@ -248,8 +196,7 @@ export function installManagedWriteEpoch(
       kind === "SAVEPOINT" ||
       kind === "RELEASE";
     if (!refreshing && (!guardsComplete || observesTransaction)) {
-      const boundary = observesTransaction && endsEpoch(sourceSQL);
-      const step = <T>(run: () => T): T => execute(run, sourceSQL, boundary, kind);
+      const step = <T>(run: () => T): T => execute(run, sourceSQL, kind);
       const all = statement.all.bind(statement);
       const get = statement.get.bind(statement);
       const run = statement.run.bind(statement);
@@ -282,24 +229,34 @@ export function installManagedWriteEpoch(
   connections.set(database, state);
 }
 
-/** Ties a draft to a live write transaction and the savepoint that contains the marker. */
-export function captureManagedWriteEpoch(database: DatabaseSync): () => boolean {
+function captureMarker(database: DatabaseSync) {
   const state = connections.get(database);
   if (!state || !database.isTransaction) throw new Error("transition-permit-mismatch");
-  const { epoch } = state;
   const id = ++state.nextMarker;
   state.insert.run(id);
+  return { state, survives: () => database.isTransaction && Boolean(state.exists.get(id)) };
+}
+
+/** Ties an unused permit to its transaction and the savepoint that contains it. */
+export function captureManagedWriteEpoch(database: DatabaseSync): () => boolean {
+  const { state, survives } = captureMarker(database);
+  const { epoch } = state;
   return () => {
     try {
-      return database.isTransaction && state.epoch === epoch && Boolean(state.exists.get(id));
+      return state.epoch === epoch && survives();
     } catch {
       return false;
     }
   };
 }
 
+/** Retain an applied effect until SQLite actually rolls it back or ends the transaction. */
+export function captureManagedWriteEffect(database: DatabaseSync): () => boolean {
+  return captureMarker(database).survives;
+}
+
 /** Keep a consumed effect valid through the outer write transaction, including sibling writes. */
 export function requireManagedWriteOnCommit(database: DatabaseSync, verify: () => void): void {
-  const live = captureManagedWriteEpoch(database);
-  connections.get(database)!.checks.push({ live, verify });
+  const survives = captureManagedWriteEffect(database);
+  connections.get(database)!.checks.push({ survives, verify });
 }

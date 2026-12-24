@@ -18,6 +18,7 @@ import {
 import {
   bindLocalControlReceiptInTransaction,
   finishControlReceiptInTransaction,
+  type ControlReceiptWrite,
 } from "../../../packages/backend/src/sessions/control-receipts";
 
 const owner = {
@@ -1390,6 +1391,51 @@ it.each(["literal", "escaped value", "escaped field", "unrelated field", "invali
     } finally {
       if (database.isTransaction) database.exec("ROLLBACK");
       database.close();
+    }
+  },
+);
+
+it.each(["minimal", "same", "requestId", "sessionId", "fingerprint", "deviceId", "all"] as const)(
+  "persists only the exact bound receipt identity / %s",
+  async (shape) => {
+    const { open } = await fixture(rows[0]);
+    const candidate = { ...owner };
+    for (const key of Object.keys(owner) as (keyof typeof owner)[]) {
+      if (shape === key || shape === "all") candidate[key] = `different-${key}`;
+    }
+    const fields: ControlReceiptWrite = {
+      ...candidate,
+      result: { ...accepted, sessionId: candidate.sessionId, requestId: candidate.requestId },
+      evidence: ordinaryEvidence,
+    };
+    const matches = shape === "minimal" || shape === "same";
+    const database = open();
+    try {
+      beginManagedLedgerWrite(database);
+      const bound = bindLocalControlReceiptInTransaction(database, owner, accepted.runtimeBootId);
+      if (!bound.finish) throw new Error("fixture binding refused");
+      const write = () =>
+        bound.finish(
+          shape === "minimal" ? { evidence: fields.evidence, result: fields.result } : fields,
+        );
+      if (matches) write();
+      else expect(write).toThrow("control-outcome-unconfirmed");
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    const reopened = open();
+    try {
+      expect(
+        reopened
+          .prepare(
+            "SELECT request_id AS requestId, session_id AS sessionId, fingerprint, device_id AS deviceId FROM managed_commands WHERE phase='resolved'",
+          )
+          .all(),
+      ).toEqual(matches ? [owner] : []);
+    } finally {
+      reopened.close();
     }
   },
 );

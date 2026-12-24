@@ -8,7 +8,11 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { ClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state-record";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
+import { withdrawWorkerQueue } from "../../../packages/backend/src/sessions/worker-queue-withdrawal";
 import {
   defaultLeadScope,
   LeadRegistry,
@@ -479,3 +483,85 @@ it.each(
   expect(f.notified).toHaveBeenCalledTimes(changed ? 1 : 0);
   expect(await f.openQueue().scheduleList()).toMatchObject([{ next: { itemId: f.following.id } }]);
 });
+
+it.each(["success", "caught storage error", "outer rollback"] as const)(
+  "commits delegated withdrawal receipts and queue edits together through %s",
+  async (outcome) => {
+    const f = await fixture();
+    const observe = () => ({
+      ...f.snapshot(),
+      commands: f.read((db) =>
+        db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+      ),
+    });
+    const before = observe();
+    const withdraw = (inject: boolean, rollback: boolean) =>
+      f.read((db) => {
+        beginManagedLedgerWrite(db);
+        try {
+          if (inject) {
+            db.exec(`CREATE TEMP TRIGGER q16_withdrawal_error AFTER UPDATE ON main.claude_host_states
+              BEGIN SELECT RAISE(FAIL, 'injected withdrawal storage failure'); END`);
+            expect(() => withdrawWorkerQueue(db, leadId, worker)).toThrow(
+              "injected withdrawal storage failure",
+            );
+          } else {
+            expect(withdrawWorkerQueue(db, leadId, worker)).toHaveLength(2);
+          }
+          db.exec(rollback ? "ROLLBACK" : "COMMIT");
+        } finally {
+          if (db.isTransaction) db.exec("ROLLBACK");
+        }
+      });
+
+    withdraw(outcome === "caught storage error", outcome === "outer rollback");
+    if (outcome !== "success") {
+      expect(observe()).toEqual(before);
+      withdraw(false, false);
+    }
+    const after = observe();
+    const state = JSON.parse(after.record) as ClaudeHostState;
+    expect(state.work.map(({ status, input }) => [status, input])).toEqual([
+      ["cancelled", ""],
+      ["cancelled", ""],
+    ]);
+    const receipt = after.commands.find(({ request_id }) => request_id === f.targetDispatch);
+    expect(JSON.parse(String(receipt?.result))).toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(
+      f.read((db) => {
+        beginManagedLedgerWrite(db);
+        try {
+          const repeat = withdrawWorkerQueue(db, leadId, worker);
+          db.exec("COMMIT");
+          return repeat;
+        } finally {
+          if (db.isTransaction) db.exec("ROLLBACK");
+        }
+      }),
+    ).toEqual([]);
+    expect(observe()).toEqual(after);
+    expect(f.nativeWrites).toEqual([]);
+  },
+);
+
+it.each(["queue-pause", "queue-resume"] as const)(
+  "persists the receipt for a repeated %s with no item changes",
+  async (operation) => {
+    const f = await fixture();
+    expect(await f.queue.control(f.command(operation))).toMatchObject({ accepted: true });
+    const before = JSON.parse(f.snapshot().record) as ClaudeHostState;
+    const repeated = f.command(operation);
+    expect(await f.queue.control(repeated)).toMatchObject({ accepted: true });
+    const after = f.snapshot();
+    expect(JSON.parse(after.record)).toEqual({ ...before, revision: before.revision + 1 });
+    expect(
+      f.read((db) =>
+        db.prepare("SELECT phase FROM managed_commands WHERE request_id=?").get(repeated.requestId),
+      ),
+    ).toEqual({ phase: "resolved" });
+    const opened = f.openQueue();
+    expect(await opened.control(repeated)).toMatchObject({ accepted: true });
+    expect(f.snapshot()).toEqual(after);
+    expect(f.nativeWrites).toEqual([]);
+  },
+);

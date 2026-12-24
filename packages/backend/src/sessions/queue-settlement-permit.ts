@@ -1,5 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
+import {
+  captureManagedWriteEffect,
+  captureManagedWriteEpoch,
+} from "../managed/managed-write-epoch";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 import type { queueReportCustody } from "./agy-legacy-queue-hold";
@@ -26,12 +29,20 @@ export type QueueSettlementPermit = {
   request: ScheduledSend;
   nextId: string;
 };
+type SettlementCheck = (
+  before: ClaudeHostState,
+  source: SettlementPreimage,
+  afterOwnWrites: boolean,
+) => boolean;
+type SettlementWrite = (before: ClaudeHostState, source: SettlementPreimage) => void;
+
 const settlementTransactions = new WeakMap<
   TransitionPermit,
   {
     database: DatabaseSync;
     live: () => boolean;
-    recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean;
+    recheck: SettlementCheck;
+    writeReceipt?: SettlementWrite;
     expectedRecord?: () => string | undefined;
   }
 >();
@@ -45,8 +56,9 @@ export function registerQueueSettlementAuthority() {
   return (
     database: DatabaseSync,
     decision: QueueSettlementPermit,
-    recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean,
-    expectedRecord?: () => string | undefined,
+    recheck: SettlementCheck,
+    expectedRecord: () => string | undefined,
+    writeReceipt?: SettlementWrite,
   ): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
     settlementTransactions.set(decision.permit, {
@@ -54,6 +66,7 @@ export function registerQueueSettlementAuthority() {
       live: captureManagedWriteEpoch(database),
       recheck,
       expectedRecord,
+      writeReceipt,
     });
     return Object.freeze(decision);
   };
@@ -74,7 +87,7 @@ export function consumeQueueSettlementPermit(
   after: ClaudeHostState,
   itemId: string,
   proof: QueueSettlementPermit,
-): () => boolean {
+) {
   const item = before.work.find(({ id }) => id === itemId);
   const current = after.work.find(({ id }) => id === itemId);
   const issued = settlementTransactions.get(proof.permit);
@@ -101,8 +114,30 @@ export function consumeQueueSettlementPermit(
     [`queue:item:${proof.transition}`],
   );
   settlementTransactions.delete(proof.permit);
-  const source = settlementSource(database, scope, before, issued.live);
-  return () => issued.live() && issued.recheck?.(before, source) !== false && issued.live();
+  const live = captureManagedWriteEffect(database);
+  const source = settlementSource(database, scope, before, live);
+  return {
+    check: (afterOwnWrites: boolean) => {
+      if (!live()) return false;
+      if (!afterOwnWrites) return issued.recheck(before, source, false);
+      // The original item supplies its preimage, while siblings come from the
+      // current row. Subsequent writes cannot turn this permit into a snapshot
+      // of the whole queue or use a different target's completed effect.
+      const row = database
+        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+        .get(scope);
+      if (typeof row?.record !== "string") return false;
+      const stored = JSON.parse(row.record) as ClaudeHostState;
+      const targets = stored.work.filter(({ id }) => id === itemId);
+      if (targets.length !== 1 || stableJson(targets[0]) !== stableJson(current)) return false;
+      return issued.recheck(
+        { ...before, work: stored.work.map((entry) => (entry.id === itemId ? item : entry)) },
+        source,
+        true,
+      );
+    },
+    writeReceipt: () => issued.writeReceipt?.(before, source),
+  };
 }
 
 export type QueueRefusedWithdrawal = { itemId: string; subject: string; permit: TransitionPermit };

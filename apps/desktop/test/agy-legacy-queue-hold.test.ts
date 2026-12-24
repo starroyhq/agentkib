@@ -12,7 +12,11 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { sessionResultProjectors } from "../../../packages/backend/src/session-provider";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
-import { initializeProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
+import {
+  initializeProviderWork,
+  parkProviderWork,
+} from "../../../packages/backend/src/sessions/provider-policy-work";
+import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import {
   adjudicateSerialSettlement,
@@ -1858,3 +1862,66 @@ it("enumerates each scheduler settlement transaction shape exactly once", () => 
     ).size,
   ).toBe(63);
 });
+
+it.each(
+  (["ordinary", "mixed"] as const).flatMap((kind) =>
+    (["success", "caught storage error", "outer rollback"] as const).map((outcome) => ({
+      kind,
+      outcome,
+    })),
+  ),
+)(
+  "commits $kind activation markers with queue state through $outcome",
+  async ({ kind, outcome }) => {
+    const f = await fixture(kind);
+    const scope = f.open("boot").scope(sessionId)!;
+    const observe = () =>
+      f.readDb((db) => ({
+        queue: db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(scope.key)
+          ?.record,
+        activation: db
+          .prepare("SELECT * FROM provider_activation_work ORDER BY kind, owner, item")
+          .all(),
+        commands: db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+      }));
+    const database = openManagedLedger(f.directory, true)!;
+    try {
+      database.exec(activationWorkTable);
+      database
+        .prepare("DELETE FROM provider_activation_work WHERE kind='queue' AND owner=?")
+        .run(scope.key);
+      const before = observe();
+      beginManagedLedgerWrite(database);
+      const park = () =>
+        parkProviderWork(
+          database,
+          agent,
+          (id) => (id === sessionId ? { agent, title: null, workspace_id: workspaceId } : null),
+          true,
+        );
+      if (outcome === "caught storage error") {
+        database.exec(`CREATE TEMP TRIGGER q16_activation_error AFTER UPDATE ON main.claude_host_states
+        BEGIN SELECT RAISE(FAIL, 'injected activation storage failure'); END`);
+        expect(park).toThrow("injected activation storage failure");
+      } else park();
+      database.exec(outcome === "outer rollback" ? "ROLLBACK" : "COMMIT");
+      const after = observe();
+      if (outcome === "success") {
+        expect(after.activation.length).toBeGreaterThan(before.activation.length);
+        expect(JSON.parse(String(after.queue))).toMatchObject({ paused: true });
+      } else {
+        expect(after).toEqual(before);
+      }
+      f.boot();
+      const reopened = observe();
+      expect(reopened.activation.length).toBeGreaterThan(before.activation.length);
+      expect(JSON.parse(String(reopened.queue))).toMatchObject({ paused: true });
+      f.boot();
+      expect(observe()).toEqual(reopened);
+      expect(f.frames).toEqual([]);
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+  },
+);

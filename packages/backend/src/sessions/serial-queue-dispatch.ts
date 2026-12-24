@@ -11,22 +11,18 @@ import {
 } from "./queue-private-evidence";
 import { isHeldAgyDraft, queueReportCustody, queueWorkLifecycle } from "./agy-legacy-queue-hold";
 import { observeAttempt, permits } from "./evidence-adjudication";
-import {
-  consumeTransitionPermit,
-  transitionAuthority,
-  type TransitionPermit,
-} from "./transition-authority";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
 import { stableJson } from "./control-fingerprint";
-import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
+import {
+  queueIdsAvailable,
+  queueEvidenceSnapshot,
+  queueSuccessorUnclaimed,
+} from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import {
-  readQueueCommitPreimage,
-  type QueueCommitPreimage,
-  type SettlementPreimage,
-} from "./queue-commit-preimage";
+import { readQueueCommitPreimage, type QueueCommitPreimage } from "./queue-commit-preimage";
 import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
@@ -176,10 +172,11 @@ export function sameQueuedDispatchAttempt(item: ClaudeHostWork, expected: Claude
 }
 
 function readScheduledClaim(database: DatabaseSync, requestId: string) {
-  return database
+  const row = database
     .prepare(`SELECT session_id,device_id,fingerprint,claim_version,phase,result,evidence
       FROM managed_commands WHERE request_id=?`)
-    .get(requestId) as ScheduledSendClaim | undefined;
+    .get(requestId);
+  return row && ({ ...row } as ScheduledSendClaim);
 }
 
 function requireQueueResume(state: ClaudeHostState, reason: string) {
@@ -282,7 +279,7 @@ function scheduledSettlement(
   target: PersonalQueueScope,
   result: Record<string, unknown>,
   attempt: SettlementObservation,
-  replacement?: string,
+  replacement?: { id: string; ownWrite: boolean },
 ) {
   const { operation, deviceId, expectedRevision, requestId, sessionId, runtimeBootId } = request;
   const scope = {
@@ -348,7 +345,18 @@ function scheduledSettlement(
         replacement === undefined ||
         !observations.some((observation) => observation.result === "unwritten") ||
         (serialQueueReplacementIsVerifiable(database, state.work, item, target) &&
-          queueIdsAvailable(database, [replacement])),
+          (replacement.ownWrite
+            ? queueSuccessorUnclaimed(database, {
+                key: target.key!,
+                id: item.id,
+                attempt: replacement.id,
+                predecessor: item.requestId,
+                sessionId,
+                workspaceId: target.workspaceId,
+                executionMode: target.executionMode,
+                deviceId: item.deviceId,
+              })
+            : queueIdsAvailable(database, [replacement.id]))),
     }).verdict!,
   };
 }
@@ -526,6 +534,22 @@ export type SerialSettlement = {
   heldByLead: boolean;
 };
 
+function observedSettlementStage(
+  item: ClaudeHostWork,
+  originalDispatchedAt: number | undefined,
+  attempt: SettlementObservation,
+  row: ScheduledSendClaim | undefined,
+) {
+  if (
+    item.dispatchedAt !== attempt.dispatchedAt ||
+    originalDispatchedAt !== undefined ||
+    item.outcomeUnconfirmed
+  )
+    return "uncertain";
+  if (item.status === "dispatched" && attempt.dispatchedAt !== undefined) return "dispatched";
+  return attempt.noRegistrationProof || row ? "preflight-closed" : "not-started";
+}
+
 function settleCurrentSerialAttempt(
   state: ClaudeHostState,
   database: DatabaseSync,
@@ -553,104 +577,128 @@ function settleCurrentSerialAttempt(
   const prior = before.work.find((entry) => sameQueuedDispatchAttempt(entry, original));
   if (!prior || stableJson(prior) !== stableJson(item)) return "superseded";
   const nextId = replacementDispatchId(item.id, item.requestId);
+  const observations = {
+    request: structuredClone(request),
+    result: structuredClone(result),
+    attempt: { ...attempt },
+    target: { ...target },
+  };
   const { row, verdict } = scheduledSettlement(
     database,
     before,
     prior,
-    request,
-    target,
-    result,
-    attempt,
-    nextId,
+    observations.request,
+    observations.target,
+    observations.result,
+    observations.attempt,
+    { id: nextId, ownWrite: false },
   );
-  const currentDispatch = item.dispatchedAt === attempt.dispatchedAt;
-  const stage =
-    !currentDispatch || original.dispatchedAt !== undefined || item.outcomeUnconfirmed
-      ? "uncertain"
-      : item.status === "dispatched" && attempt.dispatchedAt !== undefined
-        ? "dispatched"
-        : attempt.noRegistrationProof || row
-          ? "preflight-closed"
-          : "not-started";
+  const originalDispatchedAt = original.dispatchedAt;
+  const stage = observedSettlementStage(item, originalDispatchedAt, observations.attempt, row);
   const subject = queueSettlementSubject(before, prior, { target, request, nextId });
   const lifecycle = queueWorkLifecycle(database, before.work, prior, target);
+  const delivery = { lifecycle, stage, verdict, revoked: observations.attempt.revoked } as const;
   const { transition, permit } = transitionAuthority({
     kind: "checked-delivery",
-    lifecycle,
-    stage,
-    verdict,
-    revoked: attempt.revoked,
+    ...delivery,
     subject,
   });
   if (!permit) throw new Error("control-outcome-unconfirmed");
-  const bind = (recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean) =>
-    issue(
-      bindQueueSettlementPermit(
-        database,
-        { permit, transition, target, request, nextId },
-        recheck,
-        expectedRecord,
-      ),
-    );
-  if (transition === "settle-delivery") {
-    const observedRequest = structuredClone(request);
-    const observedResult = structuredClone(result);
-    const observedAttempt = { ...attempt };
-    const observedTarget = { ...target };
-    bind((actual, source) => {
-      const current = actual.work.find(({ id }) => id === prior.id);
-      const observedScope = { ...observedTarget, settlementPreimage: source };
-      return (
-        !!current &&
-        scheduledSettlement(
+  const rotates = transition === "retire-attempt" || transition === "wait-for-resume";
+  let written: ScheduledSendClaim | undefined;
+  issue(
+    bindQueueSettlementPermit(
+      database,
+      { permit, transition, target: observations.target, request: observations.request, nextId },
+      (actual, source, afterOwnWrites) => {
+        const current = actual.work.find(({ id }) => id === prior.id);
+        if (!current) return false;
+        const scope = { ...observations.target, settlementPreimage: source };
+        const checked = scheduledSettlement(
           database,
           actual,
           current,
-          observedRequest,
-          observedScope,
-          observedResult,
-          observedAttempt,
-        ).verdict === verdict &&
-        queueWorkLifecycle(database, actual.work, current, observedScope) === lifecycle
-      );
-    });
-  } else bind();
+          observations.request,
+          scope,
+          observations.result,
+          observations.attempt,
+          { id: nextId, ownWrite: rotates && afterOwnWrites },
+        );
+        const currentLifecycle = queueWorkLifecycle(database, actual.work, current, scope);
+        const currentTransition =
+          currentLifecycle === "active"
+            ? transitionAuthority({
+                kind: "delivery",
+                stage: observedSettlementStage(
+                  current,
+                  originalDispatchedAt,
+                  observations.attempt,
+                  checked.row,
+                ),
+                verdict: checked.verdict,
+                revoked: observations.attempt.revoked,
+              }).transition
+            : "preserve";
+        return (
+          currentTransition === transition &&
+          (!(rotates || transition === "settle-delivery") ||
+            isDeepStrictEqual(checked.row, afterOwnWrites ? (written ?? row) : row))
+        );
+      },
+      expectedRecord,
+      rotates && !row
+        ? (actual, source) => {
+            const current = actual.work.find(({ id }) => id === prior.id)!;
+            const { requestId, sessionId, runtimeBootId, deviceId, operation, expectedRevision } =
+              observations.request;
+            const { workspaceId, executionMode } = observations.target;
+            const fingerprint = scheduledSendFingerprint(observations.request, executionMode);
+            const evidence = {
+              operation,
+              deviceId,
+              expectedRevision,
+              workspaceId,
+              executionMode,
+              runtimeBootId,
+            };
+            const payload = {
+              ...observations.result,
+              requestId,
+              sessionId,
+              runtimeBootId,
+              completed: false,
+            };
+            const proved = synchronousQueueRefusalProof(database, current, {
+              ...observations.target,
+              settlementPreimage: source,
+              requestId,
+              deviceId,
+              fingerprint,
+              evidence,
+            });
+            finishControlReceiptInTransaction(
+              database,
+              { requestId, sessionId, deviceId, fingerprint, evidence: proved, result: payload },
+              "scheduled-refusal",
+            );
+            written = {
+              session_id: sessionId,
+              device_id: deviceId,
+              fingerprint,
+              claim_version: 1,
+              phase: "resolved",
+              result: JSON.stringify(payload),
+              evidence: JSON.stringify(proved),
+            };
+          }
+        : undefined,
+    ),
+  );
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
     item.status = "unknown";
     requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     return "unresolved";
-  }
-  if (!row) {
-    // Keep each retired attempt's proof in the same transaction as the replacement.
-    const { operation, requestId, sessionId, runtimeBootId, deviceId, expectedRevision } = request;
-    const fingerprint = scheduledSendFingerprint(request, target.executionMode);
-    const evidence = {
-      operation,
-      deviceId,
-      expectedRevision,
-      workspaceId: target.workspaceId,
-      executionMode: target.executionMode,
-      runtimeBootId,
-    };
-    finishControlReceiptInTransaction(
-      database,
-      {
-        requestId,
-        sessionId,
-        deviceId,
-        fingerprint,
-        evidence: synchronousQueueRefusalProof(database, item, {
-          ...target,
-          requestId,
-          deviceId,
-          fingerprint,
-          evidence,
-        }),
-        result: { ...result, requestId, sessionId, runtimeBootId, completed: false },
-      },
-      "scheduled-refusal",
-    );
   }
   requeueUnwrittenAttempt(item, nextId);
   if (transition === "wait-for-resume")

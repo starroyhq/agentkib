@@ -2878,10 +2878,17 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.sessions.get("session-a")!.events).toEqual([]);
   });
 
-  it.each(["matching source", "other native source"] as const)(
+  it.each(["matching source", "other native source", "unavailable source"] as const)(
     "reconciles an observed native withdrawal from the previous host generation: %s",
     async (source) => {
       const matching = source === "matching source";
+      const sendReport = dshClient.post;
+      if (source === "unavailable source")
+        vi.spyOn(dshClient, "post").mockImplementation((...args) => {
+          const [socketPath, route, body, options] = args;
+          if (route !== DSH_BRIDGE_PATHS.report) return sendReport(...args);
+          return sendReport(socketPath, route, { ...body, states: [] }, options);
+        });
       const f = await fixture({ reconcileGiveUpMs: 0 });
       const requestId = randomUUID();
       const receipt = admitControlReceipt(f.bridge.options.dataDir, requestId, "prior-withdrawal");
@@ -2892,7 +2899,7 @@ describe("DeepSeek Harness bridge", () => {
           executionMode: "dsh-follower",
           commandId: randomUUID(),
           runtimeId: randomUUID(),
-          nativeId: matching ? "session-a" : "another-native-id",
+          nativeId: source === "other native source" ? "another-native-id" : "session-a",
           itemId: "prior-native-item",
           workspaceId: "workspace",
           runtimeBootId: previousBoot,

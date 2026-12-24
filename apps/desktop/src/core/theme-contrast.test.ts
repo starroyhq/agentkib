@@ -1986,6 +1986,18 @@ describe("P16 compaction visibility contrast and reduced motion", () => {
       );
       expect(contrast(live.fg, live.bg), `${name} live banner`).toBeGreaterThanOrEqual(4.5);
 
+      const awaiting = resolvePair(
+        baseRules,
+        '[data-slot="compaction-awaiting-usage-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(awaiting.fg, awaiting.bg),
+        `${name} awaiting usage hint`,
+      ).toBeGreaterThanOrEqual(4.5);
+
       const completed = resolvePair(
         baseRules,
         '[data-slot="compaction-completed-hint"]',
@@ -2020,17 +2032,17 @@ describe("P16 compaction visibility contrast and reduced motion", () => {
         `${name} latest boundary detail`,
       ).toBeGreaterThanOrEqual(4.5);
 
-      const outBanner = resolvePair(
+      const beforeLatestBanner = resolvePair(
         baseRules,
-        '[data-compaction-out-of-window-banner="true"]',
-        ':where(.dark, [data-theme="dark"]) [data-compaction-out-of-window-banner="true"]',
+        '[data-compaction-before-latest-banner="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"]',
         mode,
         palette,
         pageBg,
       );
       expect(
-        contrast(outBanner.fg, outBanner.bg),
-        `${name} out-of-window banner`,
+        contrast(beforeLatestBanner.fg, beforeLatestBanner.bg),
+        `${name} before-latest marker banner`,
       ).toBeGreaterThanOrEqual(4.5);
 
       // High-contrast mode requires WCAG AAA (>= 7:1) on all P16 surfaces.
@@ -2042,6 +2054,18 @@ describe("P16 compaction visibility contrast and reduced motion", () => {
         palette,
       );
       expect(contrast(hcLive.fg, hcLive.bg), `${name} HC live banner`).toBeGreaterThanOrEqual(7);
+
+      const hcAwaiting = resolvePair(
+        contrastRules,
+        '[data-slot="compaction-awaiting-usage-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(hcAwaiting.fg, hcAwaiting.bg),
+        `${name} HC awaiting usage hint`,
+      ).toBeGreaterThanOrEqual(7);
 
       const hcCompleted = resolvePair(
         contrastRules,
@@ -2064,17 +2088,17 @@ describe("P16 compaction visibility contrast and reduced motion", () => {
       );
       expect(contrast(hcPill.fg, hcPill.bg), `${name} HC latest pill`).toBeGreaterThanOrEqual(7);
 
-      const hcOutBanner = resolvePair(
+      const hcBeforeLatestBanner = resolvePair(
         contrastRules,
-        '[data-compaction-out-of-window-banner="true"]',
-        ':where(.dark, [data-theme="dark"]) [data-compaction-out-of-window-banner="true"]',
+        '[data-compaction-before-latest-banner="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"]',
         mode,
         palette,
         pageBg,
       );
       expect(
-        contrast(hcOutBanner.fg, hcOutBanner.bg),
-        `${name} HC out-of-window banner`,
+        contrast(hcBeforeLatestBanner.fg, hcBeforeLatestBanner.bg),
+        `${name} HC before-latest marker banner`,
       ).toBeGreaterThanOrEqual(7);
     },
   );

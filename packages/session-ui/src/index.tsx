@@ -374,14 +374,19 @@ export { CompactionLiveBanner, type CompactionLiveBannerProps } from "./compacti
 export {
   CONTEXT_USAGE_CRITICAL_THRESHOLD,
   CONTEXT_USAGE_HIGH_THRESHOLD,
+  createCompactionAttributionEpisode,
+  findAttributedCompactionBoundary,
   latestCompactionBoundaryId,
   projectTranscriptCompaction,
   resolveCompactionLiveBannerState,
   resolveContextUsageLevel,
+  type CompactionAttributionEpisode,
   type CompactionBoundaryMeta,
+  type CompactionComposerQueueState,
   type CompactionLiveBannerState,
   type CompactionLiveMode,
   type ContextUsageLevel,
+  type ProjectTranscriptCompactionOptions,
   type TranscriptCompactionProjection,
 } from "./compaction-visibility";
 export {

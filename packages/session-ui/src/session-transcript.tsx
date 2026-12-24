@@ -593,7 +593,7 @@ function MessageBlock({
   onOpenSession,
   reportPeers,
   boundaryMeta,
-  compactionWindow,
+  compactionPosition,
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
@@ -610,7 +610,7 @@ function MessageBlock({
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   reportPeers?: readonly WorkerDisplayCandidate[];
   boundaryMeta?: ReadonlyMap<string, CompactionBoundaryMeta>;
-  compactionWindow?: "out-of-window" | "active";
+  compactionPosition?: "before-latest" | "after-latest";
 }) {
   const processId = useId();
   if (message.role === "boundary") {
@@ -635,7 +635,7 @@ function MessageBlock({
           data-message-role="report"
           data-turn-anchor={sessionIndexAnchor(message)}
           data-transcript-turn-id={message.turnId}
-          data-compaction-window={compactionWindow}
+          data-compaction-position={compactionPosition}
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
@@ -688,7 +688,7 @@ function MessageBlock({
       data-turn-anchor={sessionIndexAnchor(message)}
       data-transcript-turn-id={message.turnId}
       data-message-role={message.role}
-      data-compaction-window={compactionWindow}
+      data-compaction-position={compactionPosition}
       className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
     >
       <div
@@ -872,6 +872,7 @@ export interface SessionTranscriptProps {
   locale: string;
   imageLoader?: MessageImageLoader;
   hasEarlier?: boolean;
+  canLoadEarlier?: boolean;
   loadingEarlier?: boolean;
   earlierLabel: string;
   onLoadEarlier?: (turnId?: string) => void | Promise<void>;
@@ -908,6 +909,7 @@ export function SessionTranscript({
   locale,
   imageLoader,
   hasEarlier = false,
+  canLoadEarlier,
   loadingEarlier = false,
   earlierLabel,
   onLoadEarlier,
@@ -1199,12 +1201,17 @@ export function SessionTranscript({
         ? lastMessages.find((message) => message.turnId === resultMarker.turnId)
         : undefined))
     : undefined;
+  const canFetchEarlier = hasEarlier && (canLoadEarlier ?? Boolean(onLoadEarlier));
   const compaction = useMemo(
-    () => projectTranscriptCompaction(current.messages, hasEarlier),
-    [current.messages, hasEarlier],
+    () =>
+      projectTranscriptCompaction(current.messages, {
+        hasEarlierPage: hasEarlier,
+        canLoadEarlier: canFetchEarlier,
+      }),
+    [canFetchEarlier, current.messages, hasEarlier],
   );
-  const firstOutOfWindowIndex =
-    compaction.outOfWindowMessageCount > 0
+  const firstBeforeLatestIndex =
+    compaction.beforeLatestBoundaryMessageCount > 0
       ? current.messages.findIndex(
           (item, index) =>
             index < compaction.latestBoundaryMessageIndex && item.role !== "boundary",
@@ -1212,7 +1219,7 @@ export function SessionTranscript({
       : -1;
   const compactionWords = compaction.boundaryCount > 0 ? compactionVisibilityText(locale) : null;
   const earlierProcessKey =
-    hasEarlier &&
+    canFetchEarlier &&
     historyDetailTurnId &&
     firstMessage?.role === "assistant" &&
     firstMessage.turnId === historyDetailTurnId
@@ -1244,7 +1251,7 @@ export function SessionTranscript({
               onQuote={quote.onQuote}
             />
           )}
-          {hasEarlier && loadingEarlier && (
+          {canFetchEarlier && loadingEarlier && (
             <div
               role="status"
               aria-label={earlierLabel}
@@ -1254,20 +1261,20 @@ export function SessionTranscript({
             </div>
           )}
           {current.messages.map((message, index) => {
-            const compactionWindow =
+            const compactionPosition =
               compaction.latestBoundaryMessageIndex === -1 || message.role === "boundary"
                 ? undefined
                 : index < compaction.latestBoundaryMessageIndex
-                  ? "out-of-window"
-                  : "active";
+                  ? "before-latest"
+                  : "after-latest";
             return (
               <Fragment key={message.id}>
-                {index === firstOutOfWindowIndex && compactionWords && (
+                {index === firstBeforeLatestIndex && compactionWords && (
                   <p
-                    data-compaction-out-of-window-banner="true"
+                    data-compaction-before-latest-banner="true"
                     className="flex items-center gap-2 border-l-2 border-dashed border-amber-500/45 pl-3 text-[11.5px] font-medium dark:border-amber-400/40"
                   >
-                    {compactionWords.outOfWindowBanner}
+                    {compactionWords.beforeLatestBanner}
                   </p>
                 )}
                 <MessageBlock
@@ -1291,7 +1298,7 @@ export function SessionTranscript({
                   onOpenSession={onOpenSession}
                   reportPeers={teamReportPeers}
                   boundaryMeta={compaction.boundaryMeta}
-                  compactionWindow={compactionWindow}
+                  compactionPosition={compactionPosition}
                 />
                 {resultMarker && resultMessage === message && (
                   <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">

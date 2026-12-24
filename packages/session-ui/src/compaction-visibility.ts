@@ -15,32 +15,36 @@ export function resolveContextUsageLevel(percent?: number, compacting = false): 
 }
 
 export interface CompactionBoundaryMeta {
-  /** 1-based ordinal among the compaction boundaries currently loaded in the transcript. */
+  /** 1-based ordinal among the compaction markers currently loaded in the transcript. */
   ordinalInLoaded: number;
-  /** Total compaction boundaries currently loaded in the transcript. */
+  /** Total compaction markers currently loaded in the transcript. */
   totalLoaded: number;
-  /** True only for the most recent compaction boundary in the loaded transcript. */
+  /** True only for the most recent compaction marker in the loaded transcript. */
   isLatest: boolean;
-  /** Loaded user or worker-report turns preceding this boundary in the current page. */
-  precedingLoadedTurns: number;
-  /** True when the event page still has an unloaded earlier cursor. */
-  hasUnloadedEarlier: boolean;
+  /** Loaded non-boundary message blocks (user, assistant, report) preceding this marker. */
+  precedingLoadedMessages: number;
+  /** Loaded user turns preceding this marker in the current page. */
+  precedingLoadedUserTurns: number;
+  /** True when the event page reports an unloaded earlier cursor. */
+  hasEarlierPage: boolean;
+  /** True when an earlier page exists and this view provides a loader callback to fetch it. */
+  canLoadEarlier: boolean;
   /** Present only if the protocol supplies summary text on the boundary event itself. */
   summaryText?: string;
 }
 
 export interface TranscriptCompactionProjection {
-  /** Message index of the latest compaction boundary block, or -1 when none exist. */
+  /** Message index of the latest loaded compaction marker block, or -1 when none exist. */
   latestBoundaryMessageIndex: number;
-  /** Event ID of the latest compaction boundary, if any. */
+  /** Event ID of the latest loaded compaction marker, if any. */
   latestBoundaryEventId?: string;
-  /** Number of compaction boundary events loaded in the transcript. */
+  /** Number of compaction marker events loaded in the transcript. */
   boundaryCount: number;
-  /** Number of non-boundary message blocks strictly before the latest compaction boundary. */
-  outOfWindowMessageCount: number;
-  /** Number of loaded user/report turns strictly before the latest compaction boundary. */
-  outOfWindowTurnCount: number;
-  /** Per-boundary event metadata keyed by event ID. */
+  /** Number of non-boundary message blocks positioned strictly before the latest loaded marker. */
+  beforeLatestBoundaryMessageCount: number;
+  /** Number of loaded user turns positioned strictly before the latest loaded marker. */
+  beforeLatestBoundaryUserTurnCount: number;
+  /** Per-marker metadata keyed by event ID. */
   boundaryMeta: ReadonlyMap<string, CompactionBoundaryMeta>;
 }
 
@@ -49,11 +53,20 @@ interface CompactionMessageLike {
   events: readonly Pick<ConversationEvent, "id" | "content">[];
 }
 
-/** Projects compaction boundaries and out-of-window message ranges strictly from loaded events. */
+export interface ProjectTranscriptCompactionOptions {
+  /** True when the event page has an unloaded earlier cursor. */
+  hasEarlierPage?: boolean;
+  /** True when an earlier page exists and this view can load it. */
+  canLoadEarlier?: boolean;
+}
+
+/** Projects compaction markers and preceding loaded record counts strictly from loaded events. */
 export function projectTranscriptCompaction(
   messages: readonly CompactionMessageLike[],
-  hasUnloadedEarlier = false,
+  options: ProjectTranscriptCompactionOptions = {},
 ): TranscriptCompactionProjection {
+  const hasEarlierPage = Boolean(options.hasEarlierPage);
+  const canLoadEarlier = hasEarlierPage && Boolean(options.canLoadEarlier);
   let latestBoundaryMessageIndex = -1;
   let latestBoundaryEventId: string | undefined;
   let totalLoaded = 0;
@@ -72,16 +85,17 @@ export function projectTranscriptCompaction(
       latestBoundaryMessageIndex: -1,
       latestBoundaryEventId: undefined,
       boundaryCount: 0,
-      outOfWindowMessageCount: 0,
-      outOfWindowTurnCount: 0,
+      beforeLatestBoundaryMessageCount: 0,
+      beforeLatestBoundaryUserTurnCount: 0,
       boundaryMeta,
     };
   }
 
-  let loadedTurnsSoFar = 0;
+  let loadedMessagesSoFar = 0;
+  let loadedUserTurnsSoFar = 0;
   let ordinal = 0;
-  let outOfWindowMessageCount = 0;
-  let outOfWindowTurnCount = 0;
+  let beforeLatestBoundaryMessageCount = 0;
+  let beforeLatestBoundaryUserTurnCount = 0;
 
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]!;
@@ -96,19 +110,22 @@ export function projectTranscriptCompaction(
           ordinalInLoaded: ordinal,
           totalLoaded,
           isLatest: ordinal === totalLoaded,
-          precedingLoadedTurns: loadedTurnsSoFar,
-          hasUnloadedEarlier,
+          precedingLoadedMessages: loadedMessagesSoFar,
+          precedingLoadedUserTurns: loadedUserTurnsSoFar,
+          hasEarlierPage,
+          canLoadEarlier,
           summaryText,
         });
       }
       continue;
     }
 
-    const isTurnEntry = message.role === "user" || message.role === "report";
-    if (isTurnEntry) loadedTurnsSoFar += 1;
+    loadedMessagesSoFar += 1;
+    const isUserTurn = message.role === "user";
+    if (isUserTurn) loadedUserTurnsSoFar += 1;
     if (i < latestBoundaryMessageIndex) {
-      outOfWindowMessageCount += 1;
-      if (isTurnEntry) outOfWindowTurnCount += 1;
+      beforeLatestBoundaryMessageCount += 1;
+      if (isUserTurn) beforeLatestBoundaryUserTurnCount += 1;
     }
   }
 
@@ -116,17 +133,113 @@ export function projectTranscriptCompaction(
     latestBoundaryMessageIndex,
     latestBoundaryEventId,
     boundaryCount: totalLoaded,
-    outOfWindowMessageCount,
-    outOfWindowTurnCount,
+    beforeLatestBoundaryMessageCount,
+    beforeLatestBoundaryUserTurnCount,
     boundaryMeta,
   };
 }
 
-export type CompactionLiveMode = "queue" | "wait" | "readonly";
+export interface CompactionAttributionEpisode {
+  scopeKey: string;
+  /** True only when the transcript page was already loaded when this compaction started. */
+  hadLoadedPage: boolean;
+  /** Persistent (non-ephemeral) event IDs already present when compaction started. */
+  baselineEventIds: ReadonlySet<string>;
+  /** Compaction boundary event IDs already present when compaction started. */
+  baselineBoundaryIds: ReadonlySet<string>;
+  /** Verified compaction boundary event ID newly emitted after this compaction began. */
+  attributedBoundaryId?: string;
+}
+
+/** Captures the loaded transcript baseline at the moment a compaction episode starts. */
+export function createCompactionAttributionEpisode(
+  scopeKey: string,
+  events?: readonly Pick<ConversationEvent, "id" | "kind" | "ephemeral">[] | null,
+): CompactionAttributionEpisode {
+  if (!events) {
+    return {
+      scopeKey,
+      hadLoadedPage: false,
+      baselineEventIds: new Set(),
+      baselineBoundaryIds: new Set(),
+    };
+  }
+  const baselineEventIds = new Set<string>();
+  const baselineBoundaryIds = new Set<string>();
+  for (const event of events) {
+    if (event.ephemeral) continue;
+    baselineEventIds.add(event.id);
+    if (event.kind === "compaction-boundary") baselineBoundaryIds.add(event.id);
+  }
+  return {
+    scopeKey,
+    hadLoadedPage: true,
+    baselineEventIds,
+    baselineBoundaryIds,
+  };
+}
+
+/**
+ * Returns a compaction boundary ID only when it can be attributed to the active compaction
+ * episode: the page was already loaded at start, the boundary was absent from the baseline,
+ * and it appears strictly after all baseline events in page order so prepended earlier pages
+ * from top pagination are never misattributed.
+ */
+export function findAttributedCompactionBoundary(
+  events: readonly Pick<ConversationEvent, "id" | "kind" | "ephemeral">[] | null | undefined,
+  episode: CompactionAttributionEpisode | undefined,
+): string | undefined {
+  if (!episode || !episode.hadLoadedPage || !events?.length) return undefined;
+  if (episode.attributedBoundaryId) {
+    return events.some(
+      (event) =>
+        !event.ephemeral &&
+        event.kind === "compaction-boundary" &&
+        event.id === episode.attributedBoundaryId,
+    )
+      ? episode.attributedBoundaryId
+      : undefined;
+  }
+  let maxBaselineIndex = -1;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (!event.ephemeral && episode.baselineEventIds.has(event.id)) {
+      maxBaselineIndex = i;
+    }
+  }
+  if (episode.baselineEventIds.size > 0 && maxBaselineIndex === -1) {
+    return undefined;
+  }
+  for (let i = events.length - 1; i > maxBaselineIndex; i--) {
+    const event = events[i]!;
+    if (
+      !event.ephemeral &&
+      event.kind === "compaction-boundary" &&
+      !episode.baselineBoundaryIds.has(event.id)
+    ) {
+      return event.id;
+    }
+  }
+  return undefined;
+}
+
+export type CompactionLiveMode =
+  | "queue-primary"
+  | "queue-alternate"
+  | "queue-supported"
+  | "edit-only"
+  | "readonly";
+
+export type CompactionComposerQueueState =
+  | { mode: "queue-primary" }
+  | { mode: "queue-alternate"; shortcut: string }
+  | { mode: "unavailable" }
+  | { mode: "readonly" };
 
 export type CompactionLiveBannerState =
-  | { kind: "compacting"; mode: CompactionLiveMode }
-  | { kind: "completed"; latestBoundaryEventId?: string };
+  | { kind: "compacting"; mode: CompactionLiveMode; alternateShortcut?: string }
+  | { kind: "completed"; boundaryEventId: string }
+  | { kind: "awaiting-usage" };
 
 /** Pure presentation resolver for the non-blocking compaction banner above the composer. */
 export function resolveCompactionLiveBannerState({
@@ -135,35 +248,57 @@ export function resolveCompactionLiveBannerState({
   compacting,
   afterCompaction,
   usageReason,
+  usageState,
   composerEditable,
-  queueAddAvailable,
-  latestBoundaryEventId,
+  queueSubmit,
+  queueAddSupported = false,
+  attributedBoundaryEventId,
 }: {
   online: boolean;
   suppressed?: boolean;
   compacting: boolean;
   afterCompaction: boolean;
   usageReason?: string;
+  usageState?: string;
   composerEditable: boolean;
-  queueAddAvailable: boolean;
-  latestBoundaryEventId?: string;
+  queueSubmit?: CompactionComposerQueueState;
+  queueAddSupported?: boolean;
+  attributedBoundaryEventId?: string;
 }): CompactionLiveBannerState | null {
   if (!online || suppressed) return null;
   if (compacting) {
-    const mode: CompactionLiveMode = !composerEditable
-      ? "readonly"
-      : queueAddAvailable
-        ? "queue"
-        : "wait";
-    return { kind: "compacting", mode };
+    if (!composerEditable) return { kind: "compacting", mode: "readonly" };
+    if (queueSubmit) {
+      if (queueSubmit.mode === "readonly") {
+        return { kind: "compacting", mode: "readonly" };
+      }
+      if (queueSubmit.mode === "queue-primary") {
+        return { kind: "compacting", mode: "queue-primary" };
+      }
+      if (queueSubmit.mode === "queue-alternate") {
+        return {
+          kind: "compacting",
+          mode: "queue-alternate",
+          alternateShortcut: queueSubmit.shortcut,
+        };
+      }
+      return { kind: "compacting", mode: "edit-only" };
+    }
+    return {
+      kind: "compacting",
+      mode: queueAddSupported ? "queue-supported" : "edit-only",
+    };
   }
-  if (afterCompaction || usageReason === "compaction-completed") {
-    return { kind: "completed", latestBoundaryEventId };
+  const awaitingUsage =
+    afterCompaction || (usageReason === "compaction-completed" && usageState !== "ready");
+  if (!awaitingUsage) return null;
+  if (attributedBoundaryEventId) {
+    return { kind: "completed", boundaryEventId: attributedBoundaryEventId };
   }
-  return null;
+  return { kind: "awaiting-usage" };
 }
 
-/** Finds the latest compaction boundary event ID in a page of conversation events. */
+/** Finds the latest loaded compaction boundary event ID in a page of conversation events. */
 export function latestCompactionBoundaryId(
   events?: readonly Pick<ConversationEvent, "id" | "kind">[],
 ): string | undefined {

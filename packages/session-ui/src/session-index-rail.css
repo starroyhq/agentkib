@@ -65,7 +65,7 @@
   --index-ink: 13%;
 }
 
-.session-index-line[data-out-of-window="true"] {
+.session-index-line[data-before-compaction-marker="true"] {
   background: color-mix(in srgb, #d97706 45%, transparent);
 }
 
@@ -77,7 +77,7 @@
   --index-ink: 15%;
 }
 
-:where(.dark, [data-theme="dark"]) .session-index-line[data-out-of-window="true"] {
+:where(.dark, [data-theme="dark"]) .session-index-line[data-before-compaction-marker="true"] {
   background: color-mix(in srgb, #fbbf24 45%, transparent);
 }
 

@@ -12,6 +12,18 @@
   color: var(--status-running-text);
 }
 
+[data-slot="compaction-awaiting-usage-hint"] {
+  background-color: #f4f4f5;
+  border-color: color-mix(in srgb, #71717a 30%, transparent);
+  color: #3f3f46;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"] {
+  background-color: #1f242c;
+  border-color: color-mix(in srgb, #94a3b8 32%, transparent);
+  color: #e2e8f0;
+}
+
 [data-slot="compaction-completed-hint"] {
   background-color: var(--status-completed-soft);
   border-color: color-mix(in srgb, var(--status-completed) 30%, transparent);
@@ -53,22 +65,22 @@
   color: #fde68a;
 }
 
-/* Out-of-window region: structural rail only, preserving 100% original text contrast. */
-[data-compaction-window="out-of-window"] {
+/* Records before the latest loaded compaction marker: structural rail only, keeping full text contrast. */
+[data-compaction-position="before-latest"] {
   position: relative;
   padding-left: 0.75rem;
   border-left: 2px dashed color-mix(in srgb, #d97706 42%, transparent);
 }
 
-:where(.dark, [data-theme="dark"]) [data-compaction-window="out-of-window"] {
+:where(.dark, [data-theme="dark"]) [data-compaction-position="before-latest"] {
   border-left-color: color-mix(in srgb, #fbbf24 38%, transparent);
 }
 
-[data-compaction-out-of-window-banner="true"] {
+[data-compaction-before-latest-banner="true"] {
   color: #92400e;
 }
 
-:where(.dark, [data-theme="dark"]) [data-compaction-out-of-window-banner="true"] {
+:where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"] {
   color: #fcd34d;
 }
 
@@ -115,6 +127,20 @@
     color: #dbeafe;
   }
 
+  [data-slot="compaction-awaiting-usage-hint"] {
+    background-color: #ffffff;
+    border-color: #27272a;
+    border-width: 1.5px;
+    color: #18181b;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"] {
+    background-color: #111827;
+    border-color: #e2e8f0;
+    border-width: 1.5px;
+    color: #f8fafc;
+  }
+
   [data-slot="compaction-completed-hint"] {
     background-color: #ecfdf5;
     border-color: #147538;
@@ -147,21 +173,21 @@
     color: #fef08a;
   }
 
-  [data-compaction-window="out-of-window"] {
+  [data-compaction-position="before-latest"] {
     border-left-style: solid;
     border-left-color: #92400e;
   }
 
-  :where(.dark, [data-theme="dark"]) [data-compaction-window="out-of-window"] {
+  :where(.dark, [data-theme="dark"]) [data-compaction-position="before-latest"] {
     border-left-style: solid;
     border-left-color: #fbbf24;
   }
 
-  [data-compaction-out-of-window-banner="true"] {
+  [data-compaction-before-latest-banner="true"] {
     color: #78350f;
   }
 
-  :where(.dark, [data-theme="dark"]) [data-compaction-out-of-window-banner="true"] {
+  :where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"] {
     color: #fef08a;
   }
 

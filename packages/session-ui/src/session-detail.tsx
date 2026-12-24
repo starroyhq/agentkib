@@ -50,6 +50,7 @@ export interface SessionDetailProps {
   jumpLabel: string;
   sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
+  jumpPauseRef?: RefObject<(() => void) | null>;
   readingPosition?: TranscriptReadingPositionStore;
   history: {
     page?: ConversationEventPage | null;
@@ -134,6 +135,7 @@ export function SessionDetail({
   jumpLabel,
   sourceJumpEnabled,
   viewportRef,
+  jumpPauseRef,
   readingPosition,
   history,
   operations,
@@ -321,6 +323,13 @@ export function SessionDetail({
     indexJump.current = { sessionId, until: performance.now() + 1200 };
     pause();
   }, [pause, sessionId]);
+  useLayoutEffect(() => {
+    if (!jumpPauseRef) return;
+    jumpPauseRef.current = jumpFromIndex;
+    return () => {
+      if (jumpPauseRef.current === jumpFromIndex) jumpPauseRef.current = null;
+    };
+  }, [jumpFromIndex, jumpPauseRef]);
   useUserTodoSourceJump({
     sessionId,
     viewportRef,
@@ -514,7 +523,8 @@ export function SessionDetail({
                     }
                   : undefined
               }
-              hasEarlier={!!page.next_cursor && !!loadEarlier}
+              hasEarlier={!!page.next_cursor}
+              canLoadEarlier={!!page.next_cursor && !!loadEarlier}
               loadingEarlier={history.loadingEarlier}
               historyDetailTurnId={history.detailTurnId}
               onIndexEntries={onIndexEntries}

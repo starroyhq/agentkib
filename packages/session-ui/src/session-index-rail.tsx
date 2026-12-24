@@ -328,7 +328,9 @@ function VisibleIndex({
                   <span
                     className="session-index-line"
                     data-kind={entry.kind}
-                    data-out-of-window={entry.outOfWindow ? "true" : undefined}
+                    data-before-compaction-marker={
+                      entry.beforeLatestCompactionMarker ? "true" : undefined
+                    }
                     data-distance={
                       distance === 0 || (!reducedMotion && distance !== undefined && distance <= 3)
                         ? distance
@@ -366,12 +368,12 @@ function VisibleIndex({
               {preview.reply}
             </span>
           )}
-          {preview.outOfWindow && (
+          {preview.beforeLatestCompactionMarker && (
             <span
-              data-session-index-out-of-window="true"
+              data-session-index-before-compaction="true"
               className="mt-1.5 inline-block text-[11px] font-medium text-amber-700 dark:text-amber-300"
             >
-              {compactionVisibilityText(locale).indexOutOfWindowBadge}
+              {compactionVisibilityText(locale).indexBeforeLatestBadge}
             </span>
           )}
         </button>

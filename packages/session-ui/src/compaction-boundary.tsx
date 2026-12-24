@@ -113,7 +113,12 @@ export function CompactionBoundaryRow({
     formatCompactionBoundaryTimestamp(locale, event.timestamp) ?? words.detailTimeUnknown;
   const triggerText = compactionTriggerDetailText(locale, trigger);
   const scopeText = meta
-    ? compactionBoundaryScopeText(locale, meta.precedingLoadedTurns, meta.hasUnloadedEarlier)
+    ? compactionBoundaryScopeText(locale, {
+        precedingLoadedMessages: meta.precedingLoadedMessages,
+        precedingLoadedUserTurns: meta.precedingLoadedUserTurns,
+        hasEarlierPage: meta.hasEarlierPage,
+        canLoadEarlier: meta.canLoadEarlier,
+      })
     : undefined;
 
   return (

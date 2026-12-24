@@ -14,8 +14,8 @@ export type SessionIndexEntry = {
   kind: "user" | "report";
   title: string;
   reply?: string;
-  /** True when this turn precedes the latest loaded compaction boundary. */
-  outOfWindow?: boolean;
+  /** True when this turn appears before the latest loaded compaction marker. */
+  beforeLatestCompactionMarker?: boolean;
 };
 
 type IndexMessage = {
@@ -124,7 +124,9 @@ export function projectSessionIndex(
           kind === "report"
             ? reportHeading(message.events, locale, workerDisplayNames, teamPeers)
             : userHeading(message.events),
-        ...(latestBoundaryIndex > 0 && index < latestBoundaryIndex ? { outOfWindow: true } : {}),
+        ...(latestBoundaryIndex > 0 && index < latestBoundaryIndex
+          ? { beforeLatestCompactionMarker: true }
+          : {}),
       };
       entries.push(current);
     } else if (current && message.role === "assistant") {

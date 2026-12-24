@@ -531,12 +531,28 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
     : merged;
 }
 
+function isCodexTurnEnd(item: ConversationEvent) {
+  return !!item.turn_id && item.id === `codex-turn-end:${item.turn_id}`;
+}
+
+/** A snapshot can confirm the same standalone result ID after withdrawing it. */
+export function mergeRemovedConversationItems(
+  previous: readonly string[] | undefined,
+  removed: readonly string[],
+  snapshot: readonly ConversationEvent[] | undefined,
+): string[] {
+  const confirmed = new Set(
+    snapshot?.filter((item) => isCodexTurnEnd(item) && item.turn_meta?.outcome).map(({ id }) => id),
+  );
+  return [...new Set([...(previous ?? []).filter((id) => !confirmed.has(id)), ...removed])];
+}
+
 /** A confirmed body result supersedes a standalone result still held on an older page. */
 function retireSupersededCodexEnds(visible: ConversationEvent[], native: ConversationEvent[]) {
   let replaced: Set<string> | undefined;
   for (const item of native) {
     const turn = item.turn_id;
-    if (!turn || item.ephemeral || item.id === `codex-turn-end:${turn}`) continue;
+    if (!turn || item.ephemeral || isCodexTurnEnd(item)) continue;
     const outcome = item.turn_meta?.outcome;
     if (outcome === "completed" || outcome === "aborted" || outcome === "failed")
       (replaced ??= new Set()).add(turn);
@@ -548,7 +564,7 @@ function retireSupersededCodexEnds(visible: ConversationEvent[], native: Convers
     return !(
       turn &&
       turns.has(turn) &&
-      item.id === `codex-turn-end:${turn}` &&
+      isCodexTurnEnd(item) &&
       item.kind === "agent-message" &&
       !item.content &&
       item.turn_meta?.outcome

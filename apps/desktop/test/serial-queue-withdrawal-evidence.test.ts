@@ -789,6 +789,7 @@ for (const agent of providers)
     "closed",
     "outer",
     "after-effect",
+    "blocked-later-writer",
     "late-trigger",
   ])
     it("withdrawal final request ownership / " + agent + " / " + caseId, async () => {
@@ -906,6 +907,8 @@ for (const agent of providers)
           }
           if (applied) commit.commit();
           if (caseId === "after-effect") peer(d);
+          if (caseId === "blocked-later-writer")
+            expect(() => peer(d)).toThrow("request-id-reused-with-different-input");
           if (caseId === "outer") {
             d.exec("ROLLBACK");
             return;

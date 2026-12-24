@@ -149,7 +149,7 @@ export function retainReceiptNumber(
 }
 export type ControlReceiptWrite = ReceiptOwner & ReceiptFacts;
 
-function queueReceiptReferences(
+function outgoingQueueNumbers(
   result: Record<string, unknown>,
   evidence: Record<string, unknown> | undefined,
 ) {
@@ -169,26 +169,15 @@ function queueReceiptReferences(
   ].filter((value): value is string => typeof value === "string");
 }
 
-function conflictingReceiptAlias(
-  database: DatabaseSync,
-  reference: string,
-  receipt: ControlReceiptWrite,
-) {
-  const existing = database
-    .prepare("SELECT session_id,device_id,evidence,result FROM managed_commands WHERE request_id=?")
+function hasConflictWithCompletedWithdrawal(database: DatabaseSync, reference: string) {
+  // Only the existing withdrawal/discard protocol owns these effect numbers.
+  // Admission, migrated item and edit numbers have their own relation contracts.
+  return !!database
+    .prepare(`SELECT 1 FROM managed_commands WHERE request_id=?
+    AND phase='resolved' AND claim_version=1 AND CASE WHEN json_valid(evidence) AND json_valid(result)
+      THEN json_extract(evidence,'$.operation')='queue-delete'
+      AND json_extract(result,'$.controlOutcome')='accepted' END`)
     .get(reference);
-  if (!existing) return false;
-  const evidence = readQueueFact(typeof existing.evidence === "string" ? existing.evidence : null);
-  const observed = readQueueFact(typeof existing.result === "string" ? existing.result : null);
-  const claim = queueFact(observed?.queuedSubmission);
-  const proposed = queueFact(receipt.result.queuedSubmission);
-  return (
-    existing.session_id !== receipt.sessionId ||
-    existing.device_id !== receipt.deviceId ||
-    !claim ||
-    claim.id !== proposed?.id ||
-    evidence?.workspaceId !== receipt.evidence.workspaceId
-  );
 }
 
 function writeControlReceipt(
@@ -237,7 +226,7 @@ function writeControlReceipt(
   beforeWrite?.();
   consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
   const encodedResult = JSON.stringify(result);
-  const references = queueReceiptReferences(
+  const references = outgoingQueueNumbers(
     result,
     current
       ? readQueueFact(typeof current.evidence === "string" ? current.evidence : null)
@@ -246,7 +235,7 @@ function writeControlReceipt(
   if (
     references.some(
       (reference) =>
-        reference !== requestId && conflictingReceiptAlias(database, reference, receipt),
+        reference !== requestId && hasConflictWithCompletedWithdrawal(database, reference),
     )
   )
     throw new Error("request-id-reused-with-different-input");

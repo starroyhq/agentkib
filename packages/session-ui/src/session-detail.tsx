@@ -518,6 +518,8 @@ export function SessionDetail({
               loadingEarlier={history.loadingEarlier}
               historyDetailTurnId={history.detailTurnId}
               onIndexEntries={onIndexEntries}
+              viewportRef={viewportRef}
+              onBeforeJump={jumpFromIndex}
               earlierLabel={labels.earlier}
               agentMark={agentMark}
               onOpenSession={onOpenSession}

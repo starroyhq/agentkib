@@ -1154,7 +1154,9 @@ const groups = [
     "ageManagedReceipts",
     "permit",
     permit("authorizeQueueEvidenceWrite("),
-    ["update.run(evidence, result, request_id, row.evidence, row.result, row.prune_after)"],
+    [
+      "update.run( ...(evidenceChanged ? [evidence] : []), ...(resultChanged ? [result] : []), request_id, row.evidence, row.result, row.prune_after, )",
+    ],
   ],
   [
     "sessions/provider-policy-work.ts",

@@ -101,7 +101,7 @@ export function consumeQueueSettlementPermit(
     [`queue:item:${proof.transition}`],
   );
   settlementTransactions.delete(proof.permit);
-  const source = settlementSource(database, scope, before);
+  const source = settlementSource(database, scope, before, issued.live);
   return () => issued.live() && issued.recheck?.(before, source) !== false && issued.live();
 }
 

@@ -1036,7 +1036,14 @@ export function commitWorkerDispatchQueueSettlement(
         plan.workId,
         plan.steerRequestId,
       );
-    if (settled.changes !== 1 || !projectionStillOwnsCard(db, plan, next))
+    // This exact card and relation are the only allowed after-image. The
+    // savepoint's write count also excludes edits to any other evidence row.
+    if (
+      settled.changes !== 1 ||
+      stableJson(
+        readProjectionCard(db, origin, plan.workerId, plan.workId, plan.steerRequestId),
+      ) !== stableJson(next)
+    )
       throw new Error("worker-dispatch-projection-mismatch");
     return { lead_id: origin.leadId };
   });

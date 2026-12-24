@@ -540,6 +540,18 @@ export type WrittenQueueReceipt = Pick<QueueEvidenceRow, "request_id" | "result"
   item?: { key: string; id: string; origin?: string; attempt?: string };
 };
 
+function isHostQueueReceipt(evidence: Fact | undefined, result: Fact | undefined) {
+  const mode = evidence?.executionMode;
+  // Proven Claude and Codex native queues have distinct ownership protocols.
+  if (mode === "claude-managed" || mode === "codex-managed") return false;
+  const submission = queueFact(result?.queuedSubmission);
+  return (
+    asId(submission?.requestId) !== undefined ||
+    queueFact(evidence?.queuedSubmission) !== undefined ||
+    (submission !== undefined && evidence?.nativeId == null)
+  );
+}
+
 export type QueueTailReference = { rootRequestId: string; requestId: string; digest: string };
 export type QueueAttachmentReference = { origin: string; item: string; attempt: string };
 

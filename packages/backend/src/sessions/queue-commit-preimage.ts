@@ -3,45 +3,41 @@ import type { ClaudeHostState } from "../agents/claude/claude-host-state-record"
 
 export type QueueCommitPreimage = Readonly<{ key: string }>;
 export type SettlementPreimage = Readonly<{ key: string; state: ClaudeHostState }>;
-const finalReads = new WeakMap<SettlementPreimage, DatabaseSync>();
-
-/** Only the validated transaction consumer may normalize a successful settlement's own row. */
-function settlementPreimageReader() {
-  return {
-    attach(database: DatabaseSync, key: string, state: ClaudeHostState) {
-      const image = Object.freeze({ key, state });
-      finalReads.set(image, database);
-      return image;
-    },
-    resolve(
-      database: DatabaseSync,
-      image: SettlementPreimage | undefined,
-      key: string | undefined,
-    ) {
-      return image && image.key === key && finalReads.get(image) === database
-        ? image.state
-        : undefined;
-    },
-  };
-}
-
+const settlementReads = new WeakMap<
+  SettlementPreimage,
+  { database: DatabaseSync; live: () => boolean }
+>();
 const preimages = new WeakMap<
   QueueCommitPreimage,
   { database: DatabaseSync; live: () => boolean; record: string }
 >();
 let ownerRegistered = false;
-
-/** Only the queue submitter may attest to a staged, validated normalization. */
-const settlementPreimages = settlementPreimageReader();
-export const readSettlementSourceRow = settlementPreimages.resolve;
 let settlementOwnerRegistered = false;
+
+/** Only the validated consumer may reconstruct a settlement's own queue row for final readback. */
 export function registerSettlementPreimageOwner() {
   if (settlementOwnerRegistered)
     throw new Error("queue-settlement-preimage-owner-already-registered");
   settlementOwnerRegistered = true;
-  return settlementPreimages.attach;
+  return (database: DatabaseSync, key: string, state: ClaudeHostState, live: () => boolean) => {
+    const image = Object.freeze({ key, state });
+    settlementReads.set(image, { database, live });
+    return image;
+  };
 }
 
+export function readSettlementSourceRow(
+  database: DatabaseSync,
+  image: SettlementPreimage | undefined,
+  key: string | undefined,
+) {
+  const active = image && settlementReads.get(image);
+  return image && image.key === key && active?.database === database && active.live()
+    ? image.state
+    : undefined;
+}
+
+/** Only the queue submitter may attest to a staged, validated normalization. */
 export function registerQueuePreimageOwner() {
   if (ownerRegistered) throw new Error("queue-preimage-owner-already-registered");
   ownerRegistered = true;

@@ -72,11 +72,9 @@ import { useInlineQueueSnapshotReporter } from "./inline-queue-context";
 import { queueDraftIsAllowed } from "./session-queue-attachments";
 import { queueResumeWriteBlocked, type InlineQueueSnapshot } from "./inline-queue-state";
 import {
-  deriveInlineComposerSendState,
   isComposerDraftEmpty,
   isReadOnlyComposerReplacement,
-  resolveDetachedSendFlight,
-  resolveRunningActionCopy,
+  useInlineComposerSendPresentation,
   useInlineComposerState,
 } from "./inline-composer-state";
 import {
@@ -173,8 +171,6 @@ export function SessionComposer({
   const sendOutcomePending = false; // U118 keeps the composer available after unknown outcomes.
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
-  const isClaude = current?.agent === "claude-code";
-  const isCodex = current?.agent === "codex";
   const resume = sessionContinuationRegistration(
     current?.id === selected ? current.agent : undefined,
   );
@@ -314,7 +310,7 @@ export function SessionComposer({
     currentId: current?.id,
     capabilities,
     sessionId: selected,
-    legacyReads: isCodex && typeof client.sessionCapabilities !== "function",
+    legacyReads: current?.agent === "codex" && typeof client.sessionCapabilities !== "function",
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
   const draftKey = (id: string, workspace: string | undefined) =>
@@ -1096,38 +1092,24 @@ export function SessionComposer({
     },
   });
   const showResuming = useDelayedBusy(resumingQueue);
-  const { runningLabel, runningTitle } = resolveRunningActionCopy({
-    locale,
-    queuePaused,
-    queuePauseState,
-    runningAction,
-    alternateAction,
-    alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
-    isMacOS: desktop?.isMacOS,
-    queueAddLabel: copy.queueAdd,
-    steerLabel: copy.steer,
-  });
-  const { inFlightSend, sendReceiptInTranscript } = resolveDetachedSendFlight({
-    selected,
+  const {
+    runningLabel,
+    runningTitle,
+    sendPresentation,
+    showDelayedPresentation,
+    showSubmitProgress,
+  } = useInlineComposerSendPresentation({
+    session,
+    display,
     detachDirect,
-    busy,
-    settingsOnlyBlocked,
-    pendingSend: session.pendingSend,
-    pendingMessagePreviews: session.pendingMessagePreviews,
-  });
-  const sendPresentation = deriveInlineComposerSendState({
-    locale,
-    admissionPhase: session.sendAdmissionPhase,
-    waitingForStream: session.sendAdmissionWaitingForStream,
-    online,
     directSendReady,
     canSubmit,
-    busy,
+    directReady,
+    valid,
+    sendOutcomePending,
     submitted,
-    inFlightSend,
-    sendReceiptInTranscript,
+    showSending,
     waitingForSettings,
-    settingsOnlyBlocked,
     resumingQueue,
     cancelling: serialTurn?.kind === "cancelling" || live?.cancelling === true,
     lastSendAction: lastSendAction.current,
@@ -1150,7 +1132,6 @@ export function SessionComposer({
     compacting,
     draftEmpty,
     draft,
-    historyReferences,
     limitBytes: limit,
     draftReason,
     occupiedDraft,
@@ -1160,34 +1141,14 @@ export function SessionComposer({
     writeLockLabel,
     providerDisabled,
     degradedWriteBlocked,
-    blocksSendOutcome: !!session.blocksOutcome?.("send"),
     hasTerminalInteractionNotice: !!terminalInteraction,
     connectionReasonShown: !!connectionReasonShown || connectionStatusInBanner,
     workspaceResume,
-    displayContinuation: display.continuation,
-    displayReason: display.reason,
-    live,
-    capabilities,
-    access,
-    selected,
     isMacOS: desktop?.isMacOS,
+    queueAddLabel: copy.queueAdd,
+    steerLabel: copy.steer,
     explainReason: reason,
   });
-  const showDelayedPresentation = useDelayedBusy(
-    sendPresentation.delayed &&
-      (sendPresentation.showBar || sendPresentation.state === "in-progress"),
-  );
-  const submitDisabledWithoutProgress =
-    (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending;
-  const showSubmitProgress =
-    waitingForSettings ||
-    showSending ||
-    (submitDisabledWithoutProgress &&
-      sendPresentation.state === "in-progress" &&
-      sendPresentation.substate !== "stopping" &&
-      sendPresentation.substate !== "resuming-queue" &&
-      sendPresentation.substate !== "uploading" &&
-      (!sendPresentation.delayed || showDelayedPresentation));
   const standardPrimaryAction = renderComposerPrimaryAction({
     sendState: sendPresentation.state,
     sendMode: sendPresentation.primaryMode,

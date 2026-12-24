@@ -1,4 +1,5 @@
 import { useContext, useLayoutEffect } from "react";
+import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectPublicHistoryText,
   sessionMessageFits,
@@ -393,4 +394,221 @@ export function resolveDetachedSendFlight({
     (!selectedPendingSend && hasSendingPreview),
   );
   return { inFlightSend, sendReceiptInTranscript };
+}
+
+export function useInlineComposerSendPresentation({
+  session,
+  display,
+  detachDirect,
+  directSendReady,
+  canSubmit,
+  directReady,
+  valid,
+  sendOutcomePending,
+  submitted,
+  showSending,
+  waitingForSettings,
+  resumingQueue,
+  cancelling,
+  lastSendAction,
+  followUp,
+  followUpRequired,
+  checkingFollowUp,
+  runningReady,
+  runningAction,
+  alternateAction,
+  alternateAvailable,
+  queueAddGranted,
+  queueAddReady,
+  queueDraftAllowed,
+  steerReady,
+  queueHeld,
+  queuePaused,
+  queuePauseState,
+  queuePendingCount,
+  showResumePrimary,
+  compacting,
+  draftEmpty,
+  draft,
+  limitBytes,
+  draftReason,
+  occupiedDraft,
+  uploads,
+  resources,
+  localCommandReady,
+  writeLockLabel,
+  providerDisabled,
+  degradedWriteBlocked,
+  hasTerminalInteractionNotice,
+  connectionReasonShown,
+  workspaceResume,
+  isMacOS,
+  queueAddLabel,
+  steerLabel,
+  explainReason,
+}: {
+  session: {
+    selected: string;
+    locale: InteractionLocale;
+    online: boolean;
+    busy: boolean;
+    settingsOnlyBlocked?: boolean;
+    sendAdmissionPhase?: ComposerSendStateInput["admissionPhase"];
+    sendAdmissionWaitingForStream?: boolean;
+    pendingSend?: PendingSend & { sessionId: string };
+    pendingMessagePreviews?: readonly PendingSendPreview[];
+    historyReferences?: readonly ResolvedHistoryReference[];
+    live?: ComposerSendStateInput["live"];
+    capabilities?: ComposerSendStateInput["capabilities"];
+    access?: ComposerSendStateInput["access"];
+    blocksOutcome?: (action: "send") => boolean;
+  };
+  display: { continuation?: string; reason?: string };
+  detachDirect: boolean;
+  directSendReady: boolean;
+  canSubmit: boolean;
+  directReady: boolean;
+  valid: boolean;
+  sendOutcomePending: boolean;
+  submitted: boolean;
+  showSending: boolean;
+  waitingForSettings: boolean;
+  resumingQueue: boolean;
+  cancelling: boolean;
+  lastSendAction: "send" | "steer" | "queue-add";
+  followUp: boolean;
+  followUpRequired: boolean;
+  checkingFollowUp: boolean;
+  runningReady: boolean;
+  runningAction: "queue-add" | "steer";
+  alternateAction: "queue-add" | "steer";
+  alternateAvailable: boolean;
+  queueAddGranted: boolean;
+  queueAddReady: boolean;
+  queueDraftAllowed: boolean;
+  steerReady: boolean;
+  queueHeld: boolean;
+  queuePaused: boolean;
+  queuePauseState: QueuePauseEvidence;
+  queuePendingCount: number;
+  showResumePrimary: boolean;
+  compacting: boolean;
+  draftEmpty: boolean;
+  draft: string;
+  limitBytes: number;
+  draftReason?: string;
+  occupiedDraft: boolean;
+  uploads: readonly { failed?: boolean; result?: unknown }[];
+  resources: readonly { available: boolean }[];
+  localCommandReady: boolean;
+  writeLockLabel?: string;
+  providerDisabled: boolean;
+  degradedWriteBlocked: boolean;
+  hasTerminalInteractionNotice: boolean;
+  connectionReasonShown: boolean;
+  workspaceResume: boolean;
+  isMacOS?: boolean;
+  queueAddLabel: string;
+  steerLabel: string;
+  explainReason: (code: string) => string;
+}) {
+  const { runningLabel, runningTitle } = resolveRunningActionCopy({
+    locale: session.locale,
+    queuePaused,
+    queuePauseState,
+    runningAction,
+    alternateAction,
+    alternateAvailable,
+    isMacOS,
+    queueAddLabel,
+    steerLabel,
+  });
+  const { inFlightSend, sendReceiptInTranscript } = resolveDetachedSendFlight({
+    selected: session.selected,
+    detachDirect,
+    busy: session.busy,
+    settingsOnlyBlocked: session.settingsOnlyBlocked,
+    pendingSend: session.pendingSend,
+    pendingMessagePreviews: session.pendingMessagePreviews,
+  });
+  const sendPresentation = deriveInlineComposerSendState({
+    locale: session.locale,
+    admissionPhase: session.sendAdmissionPhase,
+    waitingForStream: session.sendAdmissionWaitingForStream,
+    online: session.online,
+    directSendReady,
+    canSubmit,
+    busy: session.busy,
+    submitted,
+    inFlightSend,
+    sendReceiptInTranscript,
+    waitingForSettings,
+    settingsOnlyBlocked: session.settingsOnlyBlocked,
+    resumingQueue,
+    cancelling,
+    lastSendAction,
+    followUp,
+    followUpRequired,
+    checkingFollowUp,
+    runningReady,
+    runningAction,
+    alternateAction,
+    alternateAvailable,
+    queueAddGranted,
+    queueAddReady,
+    queueDraftAllowed,
+    steerReady,
+    queueHeld,
+    queuePaused,
+    queuePauseState,
+    queuePendingCount,
+    showResumePrimary,
+    compacting,
+    draftEmpty,
+    draft,
+    historyReferences: session.historyReferences ?? [],
+    limitBytes,
+    draftReason,
+    occupiedDraft,
+    uploads,
+    resources,
+    localCommandReady,
+    writeLockLabel,
+    providerDisabled,
+    degradedWriteBlocked,
+    blocksSendOutcome: !!session.blocksOutcome?.("send"),
+    hasTerminalInteractionNotice,
+    connectionReasonShown,
+    workspaceResume,
+    displayContinuation: display.continuation,
+    displayReason: display.reason,
+    live: session.live,
+    capabilities: session.capabilities,
+    access: session.access,
+    selected: session.selected,
+    isMacOS,
+    explainReason,
+  });
+  const showDelayedPresentation = useDelayedBusy(
+    sendPresentation.delayed &&
+      (sendPresentation.showBar || sendPresentation.state === "in-progress"),
+  );
+  const submitDisabledWithoutProgress =
+    (!directReady && !runningReady) || !valid || session.busy || submitted || sendOutcomePending;
+  const showSubmitProgress =
+    waitingForSettings ||
+    showSending ||
+    (submitDisabledWithoutProgress &&
+      sendPresentation.state === "in-progress" &&
+      sendPresentation.substate !== "stopping" &&
+      sendPresentation.substate !== "resuming-queue" &&
+      sendPresentation.substate !== "uploading" &&
+      (!sendPresentation.delayed || showDelayedPresentation));
+  return {
+    runningLabel,
+    runningTitle,
+    sendPresentation,
+    showDelayedPresentation,
+    showSubmitProgress,
+  };
 }

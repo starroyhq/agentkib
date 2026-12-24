@@ -1359,13 +1359,10 @@ it.each(["literal", "escaped value", "escaped field", "unrelated field", "invali
       beginManagedLedgerWrite(database);
       const binding = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
       const number = owner.requestId;
+      const encode = (value: string) => "\\u" + value.charCodeAt(0).toString(16).padStart(4, "0");
       const raw = {
         literal: JSON.stringify({ queueTailV1: { requestId: number } }),
-        "escaped value":
-          '{"queueTailV1":{"requestId":"\\u' +
-          number.charCodeAt(0).toString(16).padStart(4, "0") +
-          number.slice(1) +
-          '"}}',
+        "escaped value": '{"queueTailV1":{"requestId":"' + [...number].map(encode).join("") + '"}}',
         "escaped field": '{"queueTailV1":{"\\u0072equestId":' + JSON.stringify(number) + "}}",
         "unrelated field": JSON.stringify({ another: number }),
         "invalid JSON": '{"queueTailV1": "' + number,

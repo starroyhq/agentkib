@@ -1,8 +1,10 @@
 import { useId, useImperativeHandle, useState, type Ref } from "react";
 import { Tooltip } from "@base-ui/react/tooltip";
+import { resolveContextUsageLevel } from "./compaction-visibility";
 import type { contextUsageCopyForSurface } from "./context-usage-copy";
 import { ContextUsageRing } from "./context-usage-ring";
 import type { SessionContextUsageView } from "./session-context-usage";
+import "./compaction-visibility.css";
 
 export type ContextUsageHandle = { open(): void };
 export type ContextUsageView = Pick<
@@ -83,6 +85,10 @@ function ScopedIndicator({ locale, view, copy, title, usageRef }: IndicatorProps
     triggerId,
   ]);
   const unavailable = status === "—";
+  const usageLevel = resolveContextUsageLevel(
+    displayedPercent === undefined ? undefined : view.percent,
+    view.compacting,
+  );
   return (
     <Tooltip.Root handle={tooltip}>
       <Tooltip.Trigger
@@ -96,6 +102,8 @@ function ScopedIndicator({ locale, view, copy, title, usageRef }: IndicatorProps
           <span
             role="img"
             tabIndex={0}
+            data-slot="context-usage-trigger"
+            data-usage-level={usageLevel}
             className={
               unavailable
                 ? "inline-flex h-8 w-auto shrink-0 cursor-default items-center justify-center gap-1 rounded-full px-2 text-muted-foreground opacity-50 outline-none focus-visible:outline-2 focus-visible:outline-ring"
@@ -107,6 +115,7 @@ function ScopedIndicator({ locale, view, copy, title, usageRef }: IndicatorProps
             <ContextUsageRing
               percent={displayedPercent === undefined ? undefined : view.percent}
               unavailable={unavailable}
+              compacting={view.compacting}
             />
             {unavailable && (
               <span aria-hidden="true" className="text-xs leading-none tabular-nums">

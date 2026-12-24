@@ -276,5 +276,11 @@ export function useObservedContextUsage({
       : usage?.state === "ready" && !hasTokens(usage)
         ? "unavailable"
         : (usage?.state ?? (percent === undefined ? "unavailable" : "ready"));
-  return { usage, percent, state, compacting };
+  return {
+    usage,
+    percent,
+    state,
+    compacting,
+    afterCompaction: authorized && !compacting && value.afterCompaction !== undefined,
+  };
 }

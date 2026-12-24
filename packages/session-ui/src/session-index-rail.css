@@ -65,12 +65,20 @@
   --index-ink: 13%;
 }
 
+.session-index-line[data-out-of-window="true"] {
+  background: color-mix(in srgb, #d97706 45%, transparent);
+}
+
 :where(.dark, [data-theme="dark"]) .session-index-line {
   --index-ink: 23%;
 }
 
 :where(.dark, [data-theme="dark"]) .session-index-line[data-kind="report"] {
   --index-ink: 15%;
+}
+
+:where(.dark, [data-theme="dark"]) .session-index-line[data-out-of-window="true"] {
+  background: color-mix(in srgb, #fbbf24 45%, transparent);
 }
 
 .session-index-line[data-distance="3"] {

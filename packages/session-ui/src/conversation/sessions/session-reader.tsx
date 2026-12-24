@@ -33,6 +33,12 @@ import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
+import { CompactionLiveBanner } from "../../compaction-live-banner";
+import {
+  latestCompactionBoundaryId,
+  resolveCompactionLiveBannerState,
+} from "../../compaction-visibility";
+import { useSessionContextUsage } from "../../session-context-usage";
 import { refreshRefusedSend, type SessionRefresh } from "../../session-read-retry";
 import {
   BasicSessionComposer,
@@ -508,6 +514,43 @@ function SessionReaderContent({
   if (online) wasOnline.current = true;
   const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   const rejectedDrafts = useConfirmedSessionInputs(client, current, access);
+  const observedContextUsage = useSessionContextUsage(
+    {
+      selected: selected ?? "",
+      current,
+      client,
+      access,
+      live,
+      online,
+    },
+    { source: contextUsageSource },
+  );
+  const latestBoundaryId = useMemo(() => latestCompactionBoundaryId(page?.events), [page?.events]);
+  const jumpToCompactionBoundary = useCallback(
+    (eventId: string) => {
+      const viewport = scroll.current;
+      if (!viewport) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(eventId)
+          : eventId.replace(/["\\]/g, "\\$&");
+      const target = viewport.querySelector<HTMLElement>(`[data-compaction-anchor="${escaped}"]`);
+      if (!target) return;
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      const top =
+        viewport.scrollTop +
+        target.getBoundingClientRect().top -
+        viewport.getBoundingClientRect().top -
+        24;
+      viewport.scrollTo?.({
+        top: Math.max(0, top),
+        behavior: reducedMotion ? "auto" : "smooth",
+      });
+    },
+    [scroll],
+  );
   if (!access || !selected) return null;
   const orchestration = current?.id === selected ? current.orchestration : undefined;
   const hideDelegationResume =
@@ -610,6 +653,24 @@ function SessionReaderContent({
     session.capabilities,
     !!session.forkContinuation,
   );
+  const compactionBanner = resolveCompactionLiveBannerState({
+    online,
+    suppressed:
+      writerRestart ||
+      degraded?.kind === "replacement" ||
+      degraded?.kind === "refused" ||
+      Boolean(writeLockLabel),
+    compacting: selectedLive?.activity === "compacting",
+    afterCompaction: observedContextUsage.afterCompaction,
+    usageReason: selectedLive?.usage?.reason ?? selectedSettings?.usage?.reason,
+    composerEditable: composerSurface === "managed" || composerSurface === "basic",
+    queueAddAvailable:
+      composerSurface === "managed" &&
+      access.device?.advancedControl === true &&
+      session.capabilities?.sessionId === selected &&
+      session.capabilities.features["queue-add"]?.available === true,
+    latestBoundaryEventId: latestBoundaryId,
+  });
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
     sessionId: selected,
     live: selectedLive,
@@ -957,6 +1018,13 @@ function SessionReaderContent({
                 >
                   {degradationCopy?.outcomeSend}
                 </p>
+              )}
+              {compactionBanner && (
+                <CompactionLiveBanner
+                  state={compactionBanner}
+                  locale={locale}
+                  onJumpToBoundary={jumpToCompactionBoundary}
+                />
               )}
               {composerSurface === "managed" ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>

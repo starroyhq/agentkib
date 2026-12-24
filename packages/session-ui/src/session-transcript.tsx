@@ -42,6 +42,9 @@ import {
   transcriptProcessLabel,
 } from "./transcript-process-copy";
 import { CompactionBoundaryRow } from "./compaction-boundary";
+import { projectTranscriptCompaction, type CompactionBoundaryMeta } from "./compaction-visibility";
+import { compactionVisibilityText } from "./compaction-visibility-copy";
+import "./compaction-visibility.css";
 import { FoldRegion } from "./fold-region";
 import { toolStatusLabel } from "./tool-status";
 import { projectWorkerDispatchTool } from "./agents/worker-dispatch-presentation";
@@ -574,6 +577,8 @@ function MessageBlock({
   agentMark,
   onOpenSession,
   reportPeers,
+  boundaryMeta,
+  compactionWindow,
 }: {
   message: TranscriptMessage;
   messageReceiptPhases?: SessionTranscriptProps["messageReceiptPhases"];
@@ -589,13 +594,20 @@ function MessageBlock({
   agentMark?: (agent: string) => ReactNode;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   reportPeers?: readonly WorkerDisplayCandidate[];
+  boundaryMeta?: ReadonlyMap<string, CompactionBoundaryMeta>;
+  compactionWindow?: "out-of-window" | "active";
 }) {
   const processId = useId();
   if (message.role === "boundary") {
     return (
       <div className="flex w-full flex-col items-center gap-3">
         {message.events.map((event) => (
-          <CompactionBoundaryRow key={event.id} event={event} locale={locale} />
+          <CompactionBoundaryRow
+            key={event.id}
+            event={event}
+            locale={locale}
+            meta={boundaryMeta?.get(event.id)}
+          />
         ))}
       </div>
     );
@@ -608,6 +620,7 @@ function MessageBlock({
           data-message-role="report"
           data-turn-anchor={sessionIndexAnchor(message)}
           data-transcript-turn-id={message.turnId}
+          data-compaction-window={compactionWindow}
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
@@ -660,6 +673,7 @@ function MessageBlock({
       data-turn-anchor={sessionIndexAnchor(message)}
       data-transcript-turn-id={message.turnId}
       data-message-role={message.role}
+      data-compaction-window={compactionWindow}
       className={`flex w-full ${isUser ? "justify-end" : "justify-start"}`}
     >
       <div
@@ -1103,6 +1117,18 @@ export function SessionTranscript({
         ? lastMessages.find((message) => message.turnId === resultMarker.turnId)
         : undefined))
     : undefined;
+  const compaction = useMemo(
+    () => projectTranscriptCompaction(current.messages, hasEarlier),
+    [current.messages, hasEarlier],
+  );
+  const firstOutOfWindowIndex =
+    compaction.outOfWindowMessageCount > 0
+      ? current.messages.findIndex(
+          (item, index) =>
+            index < compaction.latestBoundaryMessageIndex && item.role !== "boundary",
+        )
+      : -1;
+  const compactionWords = compaction.boundaryCount > 0 ? compactionVisibilityText(locale) : null;
   const earlierProcessKey =
     hasEarlier &&
     historyDetailTurnId &&
@@ -1132,36 +1158,54 @@ export function SessionTranscript({
           <DelayedSpinner active className="mx-auto size-3.5 text-muted-foreground" />
         </div>
       )}
-      {current.messages.map((message) => (
-        <Fragment key={message.id}>
-          <MessageBlock
-            message={message}
-            messageReceiptPhases={messageReceiptPhases}
-            recoverPending={[
-              ...(pendingMessagePreviews ?? []),
-              ...(pendingMessage ? [pendingMessage] : []),
-            ]}
-            labels={labels}
-            locale={locale}
-            imageLoader={imageLoader}
-            openProcesses={openProcesses}
-            onToggleProcess={(key, open) =>
-              setOpenProcesses((value) => ({ ...value, [key]: !open }))
-            }
-            earlierProcessKey={earlierProcessKey}
-            loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
-            loadingEarlier={loadingEarlier}
-            agentMark={agentMark}
-            onOpenSession={onOpenSession}
-            reportPeers={teamReportPeers}
-          />
-          {resultMarker && resultMessage === message && (
-            <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
-              {resultMarker.label}
-            </p>
-          )}
-        </Fragment>
-      ))}
+      {current.messages.map((message, index) => {
+        const compactionWindow =
+          compaction.latestBoundaryMessageIndex === -1 || message.role === "boundary"
+            ? undefined
+            : index < compaction.latestBoundaryMessageIndex
+              ? "out-of-window"
+              : "active";
+        return (
+          <Fragment key={message.id}>
+            {index === firstOutOfWindowIndex && compactionWords && (
+              <p
+                data-compaction-out-of-window-banner="true"
+                className="flex items-center gap-2 border-l-2 border-dashed border-amber-500/45 pl-3 text-[11.5px] font-medium dark:border-amber-400/40"
+              >
+                {compactionWords.outOfWindowBanner}
+              </p>
+            )}
+            <MessageBlock
+              message={message}
+              messageReceiptPhases={messageReceiptPhases}
+              recoverPending={[
+                ...(pendingMessagePreviews ?? []),
+                ...(pendingMessage ? [pendingMessage] : []),
+              ]}
+              labels={labels}
+              locale={locale}
+              imageLoader={imageLoader}
+              openProcesses={openProcesses}
+              onToggleProcess={(key, open) =>
+                setOpenProcesses((value) => ({ ...value, [key]: !open }))
+              }
+              earlierProcessKey={earlierProcessKey}
+              loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
+              loadingEarlier={loadingEarlier}
+              agentMark={agentMark}
+              onOpenSession={onOpenSession}
+              reportPeers={teamReportPeers}
+              boundaryMeta={compaction.boundaryMeta}
+              compactionWindow={compactionWindow}
+            />
+            {resultMarker && resultMessage === message && (
+              <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
+                {resultMarker.label}
+              </p>
+            )}
+          </Fragment>
+        );
+      })}
     </div>
   );
 }

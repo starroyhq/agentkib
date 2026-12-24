@@ -2631,7 +2631,7 @@ it.each([
         projectAgentLeadCreatedAt: lead.createdAt,
       },
     );
-    finishManagedCommand(root, requestId, {
+    const result = {
       requestId,
       sessionId,
       runtimeBootId: boot,
@@ -2648,7 +2648,22 @@ it.each([
             status: "pending",
           },
         }),
-    });
+    };
+    if (operation === "queue-delete") {
+      // This is a pre-upgrade receipt in an already released report's history.
+      const database = openManagedLedger(root)!;
+      try {
+        expect(
+          database
+            .prepare(
+              "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND phase='prepared'",
+            )
+            .run(JSON.stringify(result), requestId).changes,
+        ).toBe(1);
+      } finally {
+        database.close();
+      }
+    } else finishManagedCommand(root, requestId, result);
   };
   if (scenario === "legacy update refused") {
     rememberWorkerReport(root, sessionId, { reportId: other, text: "Second" });

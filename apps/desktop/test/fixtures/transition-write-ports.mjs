@@ -287,7 +287,7 @@ const groups = [
       "managed-ledger.ts",
     ),
     [
-      'finishManagedCommandWithAuthority( this.options.dataDir, { ...this.#result(id, requestId, outcome, reason), ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}), }, this.options.bootId, )',
+      'finishManagedCommandWithAuthority( this.options.dataDir, { ...this.#result(id, requestId, outcome, reason), ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}), }, this.options.bootId, recoveryEvidence, )',
       'finishManagedCommandWithAuthority( this.options.dataDir, { ...this.#result(id, command.requestId, "accepted"), turnId, completed: true, completionObserved: true, }, this.options.bootId, )',
     ],
   ],
@@ -326,7 +326,7 @@ const groups = [
       'authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id)',
       "managed-ledger.ts",
     ),
-    ["finishManagedCommand(dataDir, requestId, result)"],
+    ["finishManagedCommand(dataDir, requestId, result, recoveryEvidence)"],
   ],
   [
     "managed-ledger.ts",

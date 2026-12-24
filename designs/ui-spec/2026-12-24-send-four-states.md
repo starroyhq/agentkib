@@ -74,38 +74,40 @@
 
 ### 2.2 态 2：`queue`（排队 / 跟进）
 
-- **判定条件**：当前轮次正在运行或压缩中，或存在串行待发队列积压/暂停恢复入口，且宿主授予对应的 `queue-add`、`steer` 或 `queue-resume` 能力。
-- **子态**：
-  - `queue-auto`：默认动作是加入队列，当前轮（或压缩）结束后自动执行。
-  - `queue-paused`：队列已暂停（草稿空且 `showResumePrimary` 时主按钮为 P31 琥珀色 `▶ 恢复队列`；有草稿时主按钮为入队，并告知「加入后需恢复队列才会发送」）。
-  - `queue-steer`：运行中且默认动作是追加到当前轮次（非压缩中）。
-  - `queue-empty-running`：运行中且草稿为空，主按钮为 `■ 停止`，同时具备排队或追加能力。
+- **判定条件**：当前轮次正在运行或压缩中，或存在串行待发队列积压/暂停恢复入口，且宿主授予对应的 `queue-add`、`steer` 或 `queue-resume` 能力。全维度行为与文案逐格对照见 `designs/ui-spec/2026-12-24-send-behavior-matrix.md`。
+- **三态暂停证据（`QueuePauseEvidence`）**：
+  - `active`：新鲜无错快照确认未暂停，或独立新鲜 `schedule` 确认 `paused === false` / `reason === "released"`。
+  - `paused`：新鲜无错快照确认 `paused || requiresResume`，或独立新鲜 `schedule.paused === true`（且非 `released`）。
+  - `unverified`：无独立新鲜 `schedule` 确认，且队列重读挂起（`!fresh && priorQueue`）或读取失败（`error`）；此时绝不宣称“将自动执行”或“Queue active”，按钮标「加入队列（状态待确认）」。
+- **子态（5 个）**：
+  - `queue-auto`：默认动作（或压缩中唯一可用反向键）加入已确认未暂停的队列，当前轮（或压缩）结束后自动执行。
+  - `queue-paused`：队列已确认暂停（空稿且 `showResumePrimary` 时主按钮为 P31 琥珀色 `▶ 恢复队列`；仅当实际首选或反向动作确为 `queue-add` 时才承诺「加入队列后需恢复队列才会发送」；**两大例外**：① 空闲非串行会话键入后切回 `ready-direct` 直发，② 运行中偏好 `steer` 且 `steerReady && !compacting` 时键入后走 `steer` 追加到当前轮，均不得在空稿承诺“恢复前不发送”）。
+  - `queue-unverified`：队列暂停证据未确认（重读挂起或读取失败且无独立新鲜调度快照），允许继续 `queue-add`，状态条与按钮如实标明「队列状态待确认 · 执行状态待重读确认」，绝不回退为“将自动执行”。
+  - `queue-steer`：运行中且默认动作是追加到当前轮次（非压缩中）；若同时支持反向键入队，副标与按钮提示同步反映队列暂停/未确认状态。
+  - `queue-empty-running`：运行中、压缩中或空闲串行积压且草稿为空（运行中主按钮保留 `■ 停止`），按实际首选/唯一可用动作如实预告键入后的去向（含：运行中偏好插话且队列暂停时明确「输入内容可追加到当前轮次（队列已暂停）」；空闲串行积压明确「已有待发队列」而非「本轮运行中」；主动作受限仅反向键可用时明确快捷键）。
 - **主按钮**：
-  - `queue-auto` / `queue-paused`（有草稿可入队）：
+  - `queue-auto` / `queue-paused` / `queue-unverified`（有草稿可入队）：
     - `data-kind="send"`（保持 `type="submit"`）、`data-send-state="queue"`、`data-send-mode="queue-add"`
     - 图标：`ListPlus`（18px，清晰区别于直接发送的 `ArrowUp`）
     - 颜色：
-      - `queue-auto`：沉稳蓝靛实心圆（浅色 `#1d4ed8` / 白字，对比度 6.7:1；暗色 `#3b82f6` / 深字或 `#2563eb` / 白字 —— 选用浅色 `#1d4ed8` + `#ffffff`（6.7:1）、暗色 `#60a5fa` + `#0f172a`（7.6:1），高对比度浅色 `#1e3a8a` + `#ffffff`（10.4:1）、暗色 `#93c5fd` + `#0b0b0c`（10.5:1），全面满足 WCAG AA/AAA！）
-      - `queue-paused`（有草稿入队）：复用队列蓝靛或琥珀边框标识；为避免与 P31 琥珀 `▶` 混淆，采用队列蓝靛实心 + 状态条琥珀圆点明示队列已暂停
-    - `aria-label`：未暂停时为 `copy.queueAdd`（加入队列，将自动执行）；队列已暂停时为 `composerSendStateCopy[locale].queueAddPaused`（加入队列（队列已暂停），不再宣称自动执行）；`title` 同步使用上述标签并在支持切换时附快捷键提示 `runningTitle`
+      - `queue-auto`：沉稳蓝靛实心圆（浅色 `#1d4ed8` / 白字，对比度 6.7:1；暗色 `#60a5fa` + `#0f172a`（7.6:1），高对比度浅色 `#1e3a8a` + `#ffffff`（10.4:1）、暗色 `#93c5fd` + `#0b0b0c`（10.5:1），全面满足 WCAG AA/AAA！）
+      - `queue-paused` / `queue-unverified`（有草稿入队）：采用队列蓝靛实心 + 状态条琥珀圆点明示队列已暂停或状态待确认
+    - `aria-label`：三态严格分离——`active` 为 `copy.queueAdd`（加入队列，将自动执行）；`paused` 为 `composerSendStateCopy[locale].queueAddPaused`（加入队列（队列已暂停））；`unverified` 为 `composerSendStateCopy[locale].queueAddUnverified`（加入队列（状态待确认））。`title` 同步使用上述标签并在支持切换时附快捷键提示 `runningTitle`
   - `queue-steer`（有草稿可追加）：
     - `data-kind="send"`、`data-send-state="queue"`、`data-send-mode="steer"`
     - 图标：`CornerDownRight`（18px，表达切入当前轮次）
-    - 颜色：主题主色实心圆（与直接发送同族但靠图标与微条区分，或深青色 `#0f766e` / `#2dd4bf` —— 采用深青实心：浅色 `#0f766e` + `#ffffff`（5.4:1），暗色 `#2dd4bf` + `#0b1615`（10.7:1），高对比度浅色 `#115e59` + `#ffffff`（7.6:1），暗色 `#5eead4` + `#0b0b0c`（13.4:1），让「排队」「追加」「直发」三者一眼可辨！）
-    - `aria-label`：保留 `copy.steer`；`title` 保留快捷键提示 `runningTitle`
+    - 颜色：深青实心（浅色 `#0f766e` + `#ffffff`（5.4:1），暗色 `#2dd4bf` + `#0b1615`（10.7:1），高对比度浅色 `#115e59` + `#ffffff`（7.6:1），暗色 `#5eead4` + `#0b0b0c`（13.4:1），让「排队」「追加」「直发」三者一眼可辨！）
+    - `aria-label`：保留 `copy.steer`；`title` 保留快捷键提示 `runningTitle`（反向排队标签同步消费三态暂停证据）
   - `queue-paused`（草稿空 + `showResumePrimary`）：
     - 保持 P31 琥珀 `data-kind="resume"`、`Play` 图标、`aria-label={resumeLabel}` 与 800ms 冷却环。
   - `queue-empty-running`（草稿空 + `stopping`）：
     - 保持 `data-kind="stop"`、`Square` 图标、`aria-label={stopLabel}`，允许随时停止。
 - **状态微条**：
-  - `queue-auto`（有草稿时，或草稿空且 `queuePendingCount > 0` / 运行中）：
-    - 蓝色圆点 + 一行短说明，告知「发送后加入队列，本轮结束后自动执行」（压缩中为「发送后加入队列，整理完成后自动执行」；若已有待发项显示计数；若可用快捷键切换追加则以紧凑副标签显示，如 `⌘Enter 追加`）。
-  - `queue-paused`：
-    - 琥珀圆点 + 短说明：有草稿且当前动作确为入队（运行中或串行积压）时「队列已暂停 · 加入后需恢复队列才会发送」；草稿空且 `showResumePrimary` 时「队列已暂停 · 恢复后继续处理待发消息」（仅陈述已核验的暂停/恢复事实，不对空草稿键入作出「排队」承诺；空闲非串行会话键入后切回 `ready-direct` 并直发，旧队列仍保持暂停。此时 Slot B 已由 `composerOwnsQueueRecovery` 去重隐藏，不重复）。
-  - `queue-steer`：
-    - 青色圆点 + 短说明：「发送后追加到当前轮次」（若可用快捷键切排队则附 `⌘Enter 加入队列`）。
-  - `queue-empty-running`：
-    - 中性/蓝色脉冲圆点（减弱动效时静止）+ 短说明：「本轮运行中 · 输入内容可加入队列」或「本轮运行中 · 输入内容可追加到当前轮次」。
+  - `queue-auto`：蓝色圆点 + 一行短说明（运行中入队 / 压缩中入队 / 空闲串行积压 / 仅快捷键入队），反向动作可用时以紧凑副标签显示快捷键。
+  - `queue-paused`：琥珀圆点 + 显式主语短说明（四语均明确被暂停的是队列消息，如日文「キュー一時停止 · キューに追加したメッセージは再開するまで送信されません」）。仅在动作确实入队或展示恢复入口时出现：**空闲非串行会话键入后切回 `ready-direct` 直发；运行中偏好 `steer` 时空稿显示 `queue-empty-running` 预告追加到当前轮并附注队列已暂停，键入后切入 `queue-steer`**。
+  - `queue-unverified`：琥珀圆点 + 短说明「队列状态待确认 · 发送后加入队列，执行状态待重读确认」，绝不回退为“Queue active”或“将自动执行”。
+  - `queue-steer`：青色圆点 + 短说明「本轮运行中 · 发送后追加到当前轮次」，反向可用时副标同步注明暂停或待确认状态。
+  - `queue-empty-running`：运行中/压缩中为脉冲圆点、空闲串行积压为静止圆点，按实际首选或唯一可用动作如实说明。
 - **输入胶囊微调**：`data-send-state="queue"` 时保持干净边界，不抢夺编辑区视觉焦点。
 
 ### 2.3 态 3：`in-progress`（进行中）
@@ -120,9 +122,10 @@
   6. `verifying-busy`：状态机围栏 `busy`（读取繁忙，等待重新核验）
   7. `waiting-stream`：状态机 `waitingForStream === true`（已核验，等待实时流配对）
   8. `verifying`：状态机 `unverified`、或 `settingsOnlyBlocked`、或 `checkingFollowUp`、或在线但 `!directSendReady`
-- **进度与 300ms 延迟规则（U44）**：
-  - `stopping`、`uploading` 与 `flushing-settings`：明确属于可见阶段，立即显示对应状态微条（`uploading` 在附件卡也有进度条，状态微条说明「附件上传中，完成后即可发送」；`stopping` 按钮已有 `aria-busy="true"`）。
+- **进度与 300ms 延迟规则（U44）与按钮可点击守卫（F4a）**：
+  - `stopping`、`uploading` 与 `flushing-settings`：明确属于可见阶段，立即显示对应状态微条（`uploading` 按完成后实际动作区分直发 / 入队 / 追加 / 暂不可跟进；`stopping` 按钮已有 `aria-busy="true"`）。
   - `sending`、`resuming-queue`、`verifying`（含 `settingsOnlyBlocked`）、`verifying-busy`、`waiting-stream`：**严格经过 300ms `useDelayedBusy` 统一门限**！300ms 内完成则状态微条与主按钮全程静默零闪烁；达到 300ms 时状态微条与禁用主按钮（`aria-busy="true"` + `LoaderCircle`）同帧显形。
+  - **获准本地面板命令不受被动核验锁死（F4a）**：`settingsOnlyBlocked` 或 `checkingFollowUp` 期间，若当前草稿是已获准的本地面板快捷命令（如 `/model`、`/effort`、`/goal`，且不在 `compacting` 或 `readOnlyTerminalWait` 阻断内），判定归属 `ready / ready-command`，且被动核验进度**仅附加在本身已不可提交的按钮上**，确保 0ms、299ms、300ms、301ms 及完成后鼠标点击与 Enter 均可打开面板。
 - **主按钮**：
   - `stopping`：`data-kind="stop"`，`aria-busy="true"`，禁用，显示旋转 `LoaderCircle`；运行中若停止可用，不锁死可用停止按钮。
   - `resuming-queue`：`data-kind="resume"`，300ms 后 `aria-busy="true"`，显示旋转 `LoaderCircle`。
@@ -198,7 +201,9 @@ stateDiagram-v2
 1. **断连 / 围栏恢复绝不自动重发**：`blocked(disconnected | workspace | authority | inconsistent)` → `ready` 时，完整保留用户输入与附件，按钮恢复高亮，必须由用户显式再次点击发送或按 Enter。
 2. **停止 → 恢复队列 800ms 冷却**：`queue/in-progress(stopping)` → `queue(queue-paused, showResumePrimary)` 保持现有 P31 800ms 冷却环，防止误触。
 3. **300ms 抗闪屏**：`ready` → `in-progress(sending | verifying)` 在 300ms 内完成时不触发转圈与文字抖动。
-4. **草稿输入实时响应**：在 `queue(queue-empty-running)` 或 `queue(queue-paused)` 状态下，用户键入第一个有效字符，主按钮与状态条立即同步从「停止 / 恢复队列」切换为「入队 / 追加」，删除草稿后立即回切。
+4. **草稿输入实时响应（含两类暂停例外）**：
+   - 在运行中 `queue(queue-empty-running)` 下，键入有效字符后主按钮与状态条同步从 `■ Stop` 切换为当前真实首选动作（`queue-add` 或 `steer`；若主动作受限仅反向键可用则如实保持快捷键提示）；删除草稿后回切。
+   - 在空闲暂停 `queue(queue-paused, showResumePrimary)` 下，**非串行会话**键入后切回 `ready(ready-direct)` 走直发（旧队列保持暂停），**串行会话**键入后切入 `queue(queue-paused)` 走 `queue-add`；**运行中偏好 `steer` 且队列暂停**时，空稿即预告追加到当前轮（附注队列已暂停），键入后切入 `queue(queue-steer)` 走 `steer`，反向快捷键才走暂停队列 `queue-add`。
 
 ---
 
@@ -212,22 +217,39 @@ stateDiagram-v2
 | `queueAutoCount` | 本轮运行中 · 发送后加入队列（已有 {n} 条待发） | 本輪執行中 · 傳送後加入佇列（已有 {n} 則待發） | Turn running · Sends to queue ({n} queued) | 実行中 · キューに追加（待機中 {n} 件） |
 | `queueCompacting` | 正在整理上下文 · 发送后加入队列，完成后自动执行 | 正在整理上下文 · 傳送後加入佇列，完成後自動執行 | Compacting context · Sends to queue and runs next | コンテキスト圧縮中 · キューに入り、完了後に自動実行 |
 | `queueHeldAuto` | 已有待发队列 · 发送后排在后面依次执行 | 已有待發佇列 · 傳送後排在後面依序執行 | Queue active · Sends to the back of the queue | キュー待機中 · 送信すると末尾に追加して順次実行 |
-| `queuePausedDraft` | 队列已暂停 · 加入后需恢复队列才会发送 | 佇列已暫停 · 加入後需恢復佇列才會傳送 | Queue paused · Queued messages wait until resumed | キュー一時停止 · 再開するまで送信されません |
+| `queuePausedDraft` | 队列已暂停 · 加入队列后需恢复队列才会发送 | 佇列已暫停 · 加入佇列後需恢復佇列才會傳送 | Queue paused · Queued messages wait until resumed | キュー一時停止 · キューに追加したメッセージは再開するまで送信されません |
 | `queuePausedEmpty` | 队列已暂停 · 恢复后继续处理待发消息 | 佇列已暫停 · 恢復後繼續處理待發訊息 | Queue paused · Resume to continue queued messages | キュー一時停止 · 再開すると待機中のメッセージを続行します |
 | `queueAddPaused` | 加入队列（队列已暂停） | 加入佇列（佇列已暫停） | Add to paused queue | 一時停止中のキューに追加 |
+| `queueAddUnverified` | 加入队列（状态待确认） | 加入佇列（狀態待確認） | Add to queue (status unconfirmed) | キューに追加（状態未確認） |
+| `queueUnverifiedDraft` | 队列状态待确认 · 发送后加入队列，执行状态待重读确认 | 佇列狀態待確認 · 傳送後加入佇列，執行狀態待重讀確認 | Queue status unconfirmed · Sends to queue, execution pending refresh | キュー状態未確認 · キューに追加（実行状態は再確認待ち） |
+| `queueUnverifiedEmpty` | 队列状态待确认 · 输入内容可加入队列，执行状态待重读确认 | 佇列狀態待確認 · 輸入內容可加入佇列，執行狀態待重讀確認 | Queue status unconfirmed · Type to queue, execution pending refresh | キュー状態未確認 · 入力するとキューに追加（実行状態は再確認待ち） |
 | `queueSteer` | 本轮运行中 · 发送后追加到当前轮次 | 本輪執行中 · 傳送後追加到目前輪次 | Turn running · Sends directly into this turn | 実行中 · 現在のターンに追加送信します |
 | `queueEmptyQueue` | 本轮运行中 · 输入内容可加入队列 | 本輪執行中 · 輸入內容可加入佇列 | Turn running · Type to queue a follow-up | 実行中 · 入力するとキューに追加できます |
+| `queueEmptyHeld` | 已有待发队列 · 输入内容可排在后面依次执行 | 已有待發佇列 · 輸入內容可排在後面依序執行 | Queue active · Type to add to the back of the queue | キュー待機中 · 入力すると末尾に追加して順次実行できます |
+| `queueEmptyCompacting` | 正在整理上下文 · 输入内容可加入队列 | 正在整理上下文 · 輸入內容可加入佇列 | Compacting context · Type to queue a follow-up | コンテキスト圧縮中 · 入力するとキューに追加できます |
 | `queueEmptySteer` | 本轮运行中 · 输入内容可追加到当前轮次 | 本輪執行中 · 輸入內容可追加到目前輪次 | Turn running · Type to add to this turn | 実行中 · 入力すると現在のターンに追加できます |
+| `queueEmptySteerPaused` | 本轮运行中 · 输入内容可追加到当前轮次（队列已暂停） | 本輪執行中 · 輸入內容可追加到目前輪次（佇列已暫停） | Turn running · Type to add to this turn (queue paused) | 実行中 · 入力すると現在のターンに追加できます（キューは一時停止中） |
+| `queueCompactingAlternate` | 正在整理上下文 · 暂不可追加，按 {shortcut} 可加入队列 | 正在整理上下文 · 暫無法追加，按 {shortcut} 可加入佇列 | Compacting context · Steer unavailable, press {shortcut} to queue | コンテキスト圧縮中 · 追加送信不可、{shortcut} でキューに追加 |
+| `queueCompactingAlternatePaused` | 正在整理上下文 · 暂不可追加，按 {shortcut} 加入已暂停队列（需恢复才发送） | 正在整理上下文 · 暫無法追加，按 {shortcut} 加入已暫停佇列（需恢復才傳送） | Compacting context · Steer unavailable, press {shortcut} to add to paused queue | コンテキスト圧縮中 · 追加送信不可、{shortcut} で一時停止中のキューに追加（再開待ち） |
+| `queueCompactingAlternateUnverified` | 正在整理上下文 · 暂不可追加，按 {shortcut} 可加入队列（状态待确认） | 正在整理上下文 · 暫無法追加，按 {shortcut} 可加入佇列（狀態待確認） | Compacting context · Steer unavailable, press {shortcut} to queue (status unconfirmed) | コンテキスト圧縮中 · 追加送信不可、{shortcut} でキューに追加（状態未確認） |
+| `queueSteerUnavailableAlternate` | 本轮运行中 · 暂不可追加，按 {shortcut} 可加入队列 | 本輪執行中 · 暫無法追加，按 {shortcut} 可加入佇列 | Turn running · Steer unavailable, press {shortcut} to queue | 実行中 · 追加送信不可、{shortcut} でキューに追加 |
+| `queueSteerUnavailableAlternatePaused` | 本轮运行中 · 暂不可追加，按 {shortcut} 加入已暂停队列（需恢复才发送） | 本輪執行中 · 暫無法追加，按 {shortcut} 加入已暫停佇列（需恢復才傳送） | Turn running · Steer unavailable, press {shortcut} to add to paused queue | 実行中 · 追加送信不可、{shortcut} で一時停止中のキューに追加（再開待ち） |
+| `queueSteerUnavailableAlternateUnverified` | 本轮运行中 · 暂不可追加，按 {shortcut} 可加入队列（状态待确认） | 本輪執行中 · 暫無法追加，按 {shortcut} 可加入佇列（狀態待確認） | Turn running · Steer unavailable, press {shortcut} to queue (status unconfirmed) | 実行中 · 追加送信不可、{shortcut} でキューに追加（状態未確認） |
+| `queueQueueUnavailableAlternateSteer` | 本轮运行中 · 暂不可排队，按 {shortcut} 可追加到当前轮次 | 本輪執行中 · 暫無法排隊，按 {shortcut} 可追加到目前輪次 | Turn running · Queueing unavailable, press {shortcut} to add to this turn | 実行中 · キュー追加不可、{shortcut} で現在のターンに追加 |
 | `shortcutAlternate` | `{shortcut} {action}` | `{shortcut} {action}` | `{shortcut} {action}` | `{shortcut} {action}` |
 | `shortQueue` | 加入队列 | 加入佇列 | Queue | キューに追加 |
+| `shortQueuePaused` | 加入暂停队列 | 加入暫停佇列 | Queue (paused) | 一時停止中キューへ |
+| `shortQueueUnverified` | 加入队列（待确认） | 加入佇列（待確認） | Queue (unconfirmed) | キュー追加（未確認） |
 | `shortSteer` | 追加到本轮 | 追加到本輪 | Steer | 本ターンに追加 |
 | `progressSending` | 正在发送… | 正在傳送… | Sending… | 送信中… |
 | `progressQueueing` | 正在加入队列… | 正在加入佇列… | Adding to queue… | キューに追加中… |
 | `progressSteering` | 正在追加到当前轮次… | 正在追加到目前輪次… | Adding to current turn… | 現在のターンに追加中… |
 | `progressSettings` | 正在应用会话设置… | 正在套用對話設定… | Applying session settings… | 会話設定を適用中… |
-| `progressSettingsWait` | 正在保存设置，完成后即可发送 | 正在儲存設定，完成後即可傳送 | Saving settings · Sending resumes when done | 設定を保存中 · 完了後に送信できます |
+| `progressSettingsWait` | 正在保存设置，完成后即可发送 | 正在儲存設定，完成後即可傳送 | Saving settings · Ready to send when done | 設定を保存中 · 完了後に送信できます |
 | `progressUploading` | 附件上传中，完成后即可发送 | 附件上傳中，完成後即可傳送 | Uploading attachments · Ready to send when done | 添付ファイルをアップロード中 · 完了後に送信できます |
 | `progressUploadingQueue` | 附件上传中，完成后可加入队列 | 附件上傳中，完成後可加入佇列 | Uploading attachments · Ready to queue when done | 添付ファイルをアップロード中 · 完了後にキュー追加できます |
+| `progressUploadingSteer` | 附件上传中，完成后可追加到当前轮次 | 附件上傳中，完成後可追加到目前輪次 | Uploading attachments · Ready to add to this turn when done | 添付ファイルをアップロード中 · 完了後に現在のターンに追加できます |
+| `progressUploadingPending` | 附件上传中… | 附件上傳中… | Uploading attachments… | 添付ファイルをアップロード中… |
 | `progressStopping` | 正在停止当前轮次… | 正在停止目前輪次… | Stopping current turn… | 現在のターンを停止中… |
 | `progressResumingQueue` | 正在恢复待发队列… | 正在恢復待發佇列… | Resuming queue… | キューを再開中… |
 | `progressVerifying` | 正在核验会话状态… | 正在核驗對話狀態… | Verifying session state… | 会話の状態を確認中… |

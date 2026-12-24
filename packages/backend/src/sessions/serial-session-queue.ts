@@ -209,6 +209,10 @@ export class SerialSessionQueue {
       requireQueueConfirmation: true,
       scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
       workerSessionId: sessionForQueueKey,
+      currentSerialQueueBoot: ({ sessionId, key }) => {
+        const scope = this.scope(sessionId);
+        return scope?.key === key ? (scope.runtimeBootId ?? this.bootId) : undefined;
+      },
       archivedQueueScope: (key) => {
         const scope = this.scope(sessionForQueueKey(key));
         return scope?.key === key ? serialQueueReceiptScope(scope) : undefined;

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
+import { captureManagedWriteEpoch } from "../../managed/managed-write-epoch";
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
 import { claudeCommandFingerprintInput } from "../../sessions/control-fingerprint";
 import {
@@ -47,6 +48,14 @@ export type HostQueueCommand = [
   nativeReorderPrefix?: readonly string[] | null,
 ];
 
+export function hostQueueBoot(
+  readScope: ((scope: SerialQueueScope) => string | undefined) | undefined,
+  scope: SerialQueueScope | undefined,
+  bootId: string,
+) {
+  return scope && readScope ? () => readScope(scope) : () => bootId;
+}
+
 /** Receipt staging and state effect share the same ledger transaction. */
 export function localHostQueueCommand(
   sessionId: string,
@@ -60,6 +69,7 @@ export function localHostQueueCommand(
     nativePrefix,
   ]: HostQueueCommand,
   scope?: SerialQueueScope,
+  currentBoot: () => string | undefined = () => scope?.runtimeBootId ?? bootId,
 ) {
   const value = scope ? structuredClone(request) : request;
   const nativeReorderPrefix = nativePrefix?.slice() ?? nativePrefix;
@@ -77,15 +87,16 @@ export function localHostQueueCommand(
     throw new Error("invalid-managed-control");
   const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
   const receiptSessionId = receipt?.sessionId ?? sessionId;
-  const runtimeBootId = receipt?.runtimeBootId ?? bootId;
   const storedCommand = {
     requestId,
     sessionId: receiptSessionId,
     fingerprint,
     deviceId: value.deviceId as string,
   };
-  let archiveReceipt: ControlReceiptWrite | undefined;
+  let withdrawalReceipt: ControlReceiptWrite | undefined;
+  let withdrawalLive = () => true;
   let applied = false;
+  let replayed = false;
   const apply = (state: ClaudeHostState, database: DatabaseSync, settle: Settle) => {
     const previous = replayControlReceiptInTransaction(
       database,
@@ -93,7 +104,18 @@ export function localHostQueueCommand(
       fingerprint,
       resolveDispatched,
     );
-    if (previous !== undefined) return previous;
+    if (previous !== undefined) {
+      replayed = true;
+      return previous;
+    }
+    const activeBoot = currentBoot();
+    const runtimeBootId = receipt?.runtimeBootId ?? activeBoot ?? bootId;
+    const serialWithdrawal = !!scope && value.operation === "queue-delete";
+    if (
+      serialWithdrawal &&
+      (!activeBoot || value.runtimeBootId !== activeBoot || runtimeBootId !== activeBoot)
+    )
+      throw new Error("control-outcome-unconfirmed");
     const receiptWrite = bindLocalControlReceiptInTransaction(
       database,
       storedCommand,
@@ -130,7 +152,8 @@ export function localHostQueueCommand(
     );
     const discardProof =
       preserveDraft && deleting ? archivedQueueDiscardProof(deleting) : undefined;
-    const queueProof = preserveDraft
+    if (serialWithdrawal && !preserveDraft) withdrawalLive = captureManagedWriteEpoch(database);
+    const queueProof = serialWithdrawal
       ? undefined
       : localQueueProofWriter(
           database,
@@ -166,12 +189,12 @@ export function localHostQueueCommand(
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
     });
-    if (discardProof && result.accepted === true && result.controlOutcome === "accepted") {
-      // Only the queue commit can publish a receipt claiming the preserved draft was cancelled.
-      archiveReceipt = {
+    if (serialWithdrawal && result.accepted === true && result.controlOutcome === "accepted") {
+      // The submitter publishes this receipt only with the exact withdrawal effect.
+      withdrawalReceipt = {
         ...storedCommand,
         result,
-        evidence: { ...evidence, archivedQueueDiscard: discardProof },
+        evidence: { ...evidence, ...(discardProof && { archivedQueueDiscard: discardProof }) },
       };
     } else {
       receiptWrite.finish({
@@ -184,12 +207,15 @@ export function localHostQueueCommand(
   return {
     apply,
     requestId,
+    replayed: () => replayed,
     intent:
       scope &&
-      (() =>
-        applied
-          ? queueCommandIntent(scope, value, archiveReceipt, nativeReorderPrefix)
-          : undefined),
+      (() => {
+        if (withdrawalReceipt && !withdrawalLive()) throw new Error("control-outcome-unconfirmed");
+        return applied
+          ? queueCommandIntent(scope, value, withdrawalReceipt, nativeReorderPrefix)
+          : undefined;
+      }),
   };
 }
 

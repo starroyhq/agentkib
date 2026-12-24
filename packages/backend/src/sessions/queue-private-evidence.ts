@@ -11,7 +11,7 @@ import {
 import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { readQueueFact, queueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 import { replacementDispatchId } from "./scheduled-send-proof";
-import { walkDispatchLineage } from "./queue-dispatch-lineage";
+import { personalQueueClaim, walkDispatchLineage } from "./queue-dispatch-lineage";
 
 const id = z.uuid();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -748,6 +748,32 @@ export function appendQueueProof(
   );
   advance(db, chain, envelope.requestId, nextDigest);
   return { ...event, digest: nextDigest };
+}
+
+/** The queue committer invokes this only after validating the exact withdrawal delta. */
+export function commitQueueWithdrawalProof(
+  db: DatabaseSync,
+  item: Facts,
+  envelope: Envelope,
+): QueueProof | undefined {
+  if (!usesQueuePrivateEvidence(envelope.executionMode)) return;
+  const chain = readQueuePrivateEvidence(db, item, envelope);
+  if (chain.status !== "verified") throw new Error("control-outcome-unconfirmed");
+  const before = personalQueueClaim(db, chain.root.requestId);
+  if (!before) throw new Error("control-outcome-unconfirmed");
+  const proof = appendQueueProof(db, chain, envelope, item, "withdraw");
+  const after = personalQueueClaim(db, chain.root.requestId);
+  const evidence = {
+    ...readQueueFact(before.evidence),
+    queueTailV1: { requestId: envelope.requestId, digest: proof.digest },
+  };
+  if (
+    !after ||
+    stableJson({ ...after, evidence: readQueueFact(after.evidence) }) !==
+      stableJson({ ...before, evidence })
+  )
+    throw new Error("control-outcome-unconfirmed");
+  return proof;
 }
 
 export function recordMigratedQueueRoot(

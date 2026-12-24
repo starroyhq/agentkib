@@ -6,6 +6,7 @@ import {
 } from "./sessions/queue-evidence-commit";
 export { dispatchManagedCommandInTransaction, resolvePreparedManagedCommand };
 import { updateCommandEvidencePreservingQueue } from "./sessions/queue-private-evidence";
+import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
 import {
   observeControlClaimPreparation,
   assertScheduledControlClaim,
@@ -919,7 +920,7 @@ export function finishManagedCommand(
   try {
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
-    if (!current) return;
+    if (!current || replayQueueEffectReceipt(current, result)) return;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")

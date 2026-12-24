@@ -40,6 +40,7 @@ import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attemp
 import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
 import {
   applyNativeQueueObservation,
+  hostQueueBoot,
   localHostQueueCommand,
   type HostQueueCommand,
   type NativeQueueObservation,
@@ -218,6 +219,7 @@ export class ClaudeHostStateStore {
       turnMayHitLimit?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
+      currentSerialQueueBoot?: (scope: SerialQueueScope) => string | undefined;
       workerSessionId?: (queueKey: string) => string;
       queuedReports?: () => QueuedLeadReportAuthority | undefined;
     } = {},
@@ -286,6 +288,7 @@ export class ClaudeHostStateStore {
     writeState?: (result: T) => boolean,
     completingTurn = false,
     intent?: QueueStoreIntent | ((result: T) => QueueStoreIntent | undefined),
+    currentBoot?: () => string | undefined,
   ): T {
     const database = openManagedLedger(this.dataDir, true)!;
     const changedLeads = new Set<string>();
@@ -309,7 +312,7 @@ export class ClaudeHostStateStore {
         !Number.isSafeInteger(state.revision)
       )
         throw new Error("invalid-Claude-host-state");
-      const commit = beginQueueStoreCommit(database, sessionId, row?.record, state);
+      const commit = beginQueueStoreCommit(database, sessionId, row?.record, state, currentBoot);
       const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
       const turnMayHitLimit = this.scheduling.turnMayHitLimit?.(sessionId) === true;
       const archived = normalizeStoredSchedule(
@@ -538,23 +541,26 @@ export class ClaudeHostStateStore {
     assertSerialQueueScope(scope);
     return this.#command(scope.key, command, scope);
   }
-
   #command(sessionId: string, command: HostQueueCommand, scope?: SerialQueueScope) {
-    const [value] = command;
-    const { apply, requestId, intent } = localHostQueueCommand(
+    const currentBoot = hostQueueBoot(this.scheduling.currentSerialQueueBoot, scope, this.bootId);
+    const { apply, requestId, intent, replayed } = localHostQueueCommand(
       sessionId,
       this.bootId,
       command,
       scope,
+      currentBoot,
     );
     const result = this.#transaction(
       sessionId,
       apply,
-      (reply) => reply.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched,
+      (reply) =>
+        !(scope && replayed()) && reply.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched,
       false,
       intent,
+      currentBoot,
     );
-    if (value.operation === "queue-steer") notifyManagedCommandResolution(this.dataDir, requestId);
+    if (command[0].operation === "queue-steer")
+      notifyManagedCommandResolution(this.dataDir, requestId);
     return result;
   }
 

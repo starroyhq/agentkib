@@ -858,12 +858,32 @@ const groups = [
     ],
   ],
   [
-    "sessions/queue-store-commit.ts",
-    "insertArchivedDiscard",
+    "sessions/queue-private-evidence.ts",
+    "commitQueueWithdrawalProof",
     "permit",
-    permit('consumeTransitionPermit(decision.permit, "discard"'),
+    permit(
+      "consumeTransitionPermit(permit, action, subject, writes)",
+      "sessions/queue-store-commit.ts",
+    ),
+    ['appendQueueProof(db, chain, envelope, item, "withdraw")'],
+  ],
+  [
+    "sessions/queue-store-commit.ts",
+    "commitQueueWithdrawal",
+    "permit",
+    permit("consumeTransitionPermit(permit, action, subject, writes)"),
+    ["writeQueueStoreRecord(database, scope, previous, verified)"],
+  ],
+  [
+    "sessions/queue-store-commit.ts",
+    "insertWithdrawalReceipt",
+    "permit",
+    permit(
+      "consumeTransitionPermit(permit, action, subject, writes)",
+      "sessions/queue-store-commit.ts",
+    ),
     [
-      "statement.run( receipt.requestId, receipt.sessionId, receipt.fingerprint, result, receipt.deviceId, evidence, )",
+      "statement.run( receipt.requestId, receipt.sessionId, receipt.fingerprint, expected.result, receipt.deviceId, expected.evidence, )",
     ],
   ],
   [

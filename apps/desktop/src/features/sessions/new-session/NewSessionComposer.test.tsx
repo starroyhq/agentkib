@@ -571,6 +571,46 @@ describe("NewSessionComposer", () => {
     }
   });
 
+  it.each([59_999, 60_000])(
+    "measures first-send consent from the create gesture (%d ms)",
+    async (elapsed) => {
+      const { onCreated } = renderComposer();
+      await write("Draft awaiting creation");
+      let acceptCreation!: () => void;
+      const creation = new Promise<void>((resolve) => {
+        acceptCreation = resolve;
+      });
+      doubles.client.managedAction.mockImplementationOnce(
+        async (_operation: string, body: Record<string, unknown>) => {
+          await creation;
+          return {
+            accepted: true,
+            controlOutcome: "accepted" as const,
+            requestId: body.requestId as string,
+            sessionId: "created",
+          };
+        },
+      );
+      const clickedAt = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(clickedAt);
+      try {
+        await act(async () => fireEvent.click(send()));
+        expect(doubles.client.managedAction).toHaveBeenCalledOnce();
+        expect(onCreated).not.toHaveBeenCalled();
+        clock.mockReturnValue(clickedAt + elapsed);
+        await act(async () => acceptCreation());
+        expect(onCreated).toHaveBeenCalledExactlyOnceWith("created");
+        expect(takeNewSessionDraft("created")).toEqual({
+          text: "Draft awaiting creation",
+          files: [],
+          ...(elapsed < 60_000 ? { send: true, sendBefore: clickedAt + 60_000 } : { send: false }),
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it("starts a Codex session with the chosen permission and hands it the first message", async () => {
     localStorage.setItem(
       "agentkib.newSession.target",
@@ -606,6 +646,7 @@ describe("NewSessionComposer", () => {
       text: "Add rate limiting to login",
       files: [file],
       send: true,
+      sendBefore: expect.any(Number),
     });
     expect(JSON.parse(localStorage.getItem("agentkib.newSession.target")!)).toEqual({
       workspaceId: "atlas",
@@ -689,6 +730,7 @@ describe("NewSessionComposer", () => {
       resources: [folder, file],
       goal: { objective: "Improve docs", tokenBudget: 4000 },
       send: true,
+      sendBefore: expect.any(Number),
     });
   });
 
@@ -1314,6 +1356,7 @@ describe("NewSessionComposer", () => {
       text: "Review the routes",
       files: [file],
       send: true,
+      sendBefore: expect.any(Number),
     });
   });
 
@@ -1382,6 +1425,7 @@ describe("NewSessionComposer", () => {
             text: "Review the routes",
             files: [file],
             send: true,
+            sendBefore: expect.any(Number),
           });
           expect(takeNewSessionDraft(sessionId)).toBeUndefined();
           return;
@@ -1404,6 +1448,7 @@ describe("NewSessionComposer", () => {
           text: "Review the routes",
           files: [file],
           send: true,
+          sendBefore: expect.any(Number),
         });
         expect(takeNewSessionDraft(retryId)).toBeUndefined();
       } finally {

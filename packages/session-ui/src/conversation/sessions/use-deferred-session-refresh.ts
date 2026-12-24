@@ -4,6 +4,7 @@ import type { Access, ConversationSessionSummary, Live } from "@agentkib/web-cli
 import {
   liveAdmissionEvidence,
   reduceSendAdmission,
+  sendAdmissionPhase,
   type AdmissionEvent,
   type ControlEvidenceCheck,
   type LiveAdmissionSource,
@@ -25,6 +26,11 @@ export function useDeferredSessionRefresh(
   >(undefined);
   const workspaceEpoch = useRef(0);
   const [fencedVisit, setFencedVisit] = useState<number>();
+  const [admissionProjection, setAdmissionProjection] = useState<{
+    visit: number;
+    phase: ReturnType<typeof sendAdmissionPhase>;
+    waitingForStream: boolean;
+  }>({ visit: generation.current, phase: "unverified", waitingForStream: false });
   const authorityEpoch = useRef(0);
   const admission = useRef<{ visit: number; state: SendAdmission }>({
     visit: generation.current,
@@ -47,6 +53,20 @@ export function useDeferredSessionRefresh(
     (event: AdmissionEvent) => {
       const next = reduceSendAdmission(activeAdmission(), event);
       admission.current.state = next;
+      const nextPhase = sendAdmissionPhase(next);
+      const nextWaitingForStream = Boolean(next.waitingForStream);
+      const currentVisit = generation.current;
+      setAdmissionProjection((previous) =>
+        previous.visit === currentVisit &&
+        previous.phase === nextPhase &&
+        previous.waitingForStream === nextWaitingForStream
+          ? previous
+          : {
+              visit: currentVisit,
+              phase: nextPhase,
+              waitingForStream: nextWaitingForStream,
+            },
+      );
       setFencedVisit(
         next.fence || next.transportLost || next.live?.permitted === false
           ? generation.current
@@ -288,6 +308,13 @@ export function useDeferredSessionRefresh(
     captureControlEvidence,
     captureScope,
     sendFenced: fencedVisit === generation.current,
+    sendAdmissionProjection: {
+      captureControlEvidence,
+      sendAdmissionPhase:
+        admissionProjection.visit === generation.current ? admissionProjection.phase : "unverified",
+      sendAdmissionWaitingForStream:
+        admissionProjection.visit === generation.current && admissionProjection.waitingForStream,
+    },
     activeAdmission,
     noteAuthorityChanged,
     authorityEpoch,

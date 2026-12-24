@@ -293,6 +293,46 @@ describe("Web NewSessionComposer", () => {
     });
   });
 
+  it.each([59_999, 60_000])(
+    "measures first-send consent from the create gesture (%d ms)",
+    async (elapsed) => {
+      const { client, onCreated } = setup();
+      await write("Draft awaiting creation");
+      let acceptCreation!: () => void;
+      const creation = new Promise<void>((resolve) => {
+        acceptCreation = resolve;
+      });
+      client.managedAction.mockImplementationOnce(
+        async (_operation: string, body: Record<string, unknown>) => {
+          await creation;
+          return {
+            accepted: true,
+            controlOutcome: "accepted" as const,
+            requestId: body.requestId as string,
+            sessionId: "created",
+          };
+        },
+      );
+      const clickedAt = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(clickedAt);
+      try {
+        await act(async () => fireEvent.click(send()));
+        expect(client.managedAction).toHaveBeenCalledOnce();
+        expect(onCreated).not.toHaveBeenCalled();
+        clock.mockReturnValue(clickedAt + elapsed);
+        await act(async () => acceptCreation());
+        expect(onCreated).toHaveBeenCalledExactlyOnceWith("created");
+        expect(takeNewSessionDraft("created")).toEqual({
+          text: "Draft awaiting creation",
+          files: [],
+          ...(elapsed < 60_000 ? { send: true, sendBefore: clickedAt + 60_000 } : { send: false }),
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it("starts in the most recent workspace and hands the new session its first message", async () => {
     const { client, onCreated } = setup();
     expect(screen.getByRole("button", { name: "Workspace: atlas-studio" })).toBeVisible();
@@ -313,6 +353,7 @@ describe("Web NewSessionComposer", () => {
       text: "Add rate limiting to login",
       files: [],
       send: true,
+      sendBefore: expect.any(Number),
     });
     expect(JSON.parse(localStorage.getItem("agentkib.newSession.target")!)).toEqual({
       workspaceId: "atlas",
@@ -634,6 +675,7 @@ describe("Web NewSessionComposer", () => {
       text: "Review the startup path",
       files: [attachment],
       send: true,
+      sendBefore: expect.any(Number),
     });
   });
 
@@ -678,6 +720,7 @@ describe("Web NewSessionComposer", () => {
       files: [],
       goal: { objective: "Organize docs" },
       send: true,
+      sendBefore: expect.any(Number),
     });
   });
 
@@ -722,6 +765,7 @@ describe("Web NewSessionComposer", () => {
       files: [],
       goal: { objective: "Review docs" },
       send: true,
+      sendBefore: expect.any(Number),
     });
   });
 
@@ -1548,7 +1592,7 @@ describe("Web NewSessionComposer", () => {
       expect(client.managedAction).toHaveBeenCalledOnce();
       expect(takeNewSessionDraft("created-after-polling")).toMatchObject({
         text: "Keep the message for the new session",
-        send: true,
+        send: false,
       });
       const settledReads = client.receipt.mock.calls.length;
       await act(() => vi.advanceTimersByTimeAsync(60_000));

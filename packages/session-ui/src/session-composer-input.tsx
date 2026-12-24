@@ -8,7 +8,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { ArrowUp, LoaderCircle, Play, Square } from "lucide-react";
+import { ArrowUp, CornerDownRight, ListPlus, LoaderCircle, Play, Square } from "lucide-react";
 import "./session-composer-input.css";
 
 type Attachments = {
@@ -91,23 +91,29 @@ export function SessionComposerInput({
   onSubmit,
   beforeEditor,
   afterEditor,
+  statusBar,
   toolbar,
   onEditorKeyDown,
   canSubmitFromKeyboard,
   attachments,
   readClipboardFiles,
+  sendState,
+  sendSubstate,
 }: {
   editor: Omit<ComponentPropsWithRef<"textarea">, "className" | "rows">;
   editorContextKey?: string;
   onSubmit?: () => void;
   beforeEditor?: ReactNode;
   afterEditor?: ReactNode;
+  statusBar?: ReactNode;
   toolbar: ReactNode;
   onEditorKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>, composing: boolean) => boolean;
   canSubmitFromKeyboard?: () => boolean;
   attachments?: Attachments;
   /** Desktop only: read file objects from the OS clipboard, never an arbitrary renderer path. */
   readClipboardFiles?: () => Promise<File[] | undefined>;
+  sendState?: "ready" | "queue" | "in-progress" | "blocked";
+  sendSubstate?: string;
 }) {
   const composing = useRef(false);
   useEffect(() => {
@@ -147,6 +153,8 @@ export function SessionComposerInput({
   return (
     <form
       data-slot="session-composer"
+      data-send-state={sendState}
+      data-send-substate={sendSubstate}
       data-attachment-rejected={
         attachmentRejected && attachmentRejected.scope === attachmentScope ? "" : undefined
       }
@@ -219,6 +227,7 @@ export function SessionComposerInput({
         }}
       />
       {afterEditor}
+      {statusBar}
       {attachments && (
         <input
           ref={attachments.inputRef}
@@ -256,8 +265,11 @@ export function ComposerToolbar({
 
 export function ComposerPrimaryAction({
   kind = "send",
+  sendState,
+  sendMode = "send",
   label,
   title = label,
+  disabledTitle,
   loading,
   disabled,
   cooling = false,
@@ -266,8 +278,11 @@ export function ComposerPrimaryAction({
   resumeGeneration,
 }: {
   kind?: "send" | "stop" | "resume";
+  sendState?: "ready" | "queue" | "in-progress" | "blocked";
+  sendMode?: "send" | "queue-add" | "steer";
   label: string;
   title?: string;
+  disabledTitle?: string;
   loading?: boolean;
   disabled?: boolean;
   cooling?: boolean;
@@ -342,6 +357,7 @@ export function ComposerPrimaryAction({
   return (
     <span
       data-slot="composer-primary-action-shell"
+      title={isDisabled && disabledTitle ? disabledTitle : undefined}
       className="relative inline-flex shrink-0 items-center justify-center"
       onPointerDownCapture={(event) => markPointerDown(event.pointerType)}
       onMouseDownCapture={markMouseDown}
@@ -397,6 +413,8 @@ export function ComposerPrimaryAction({
         type={kind === "send" ? "submit" : "button"}
         data-slot="composer-primary-action"
         data-kind={kind}
+        data-send-state={sendState}
+        data-send-mode={kind === "send" && sendMode !== "send" ? sendMode : undefined}
         data-guard={isCooling ? "cooling" : undefined}
         className="inline-flex size-8 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none pointer-coarse:size-11"
         aria-label={label}
@@ -448,7 +466,7 @@ export function ComposerPrimaryAction({
         }
       >
         {loading ? (
-          <LoaderCircle className="size-4 animate-spin" aria-hidden />
+          <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden />
         ) : kind === "stop" ? (
           <Square size={13} fill="currentColor" stroke="none" aria-hidden />
         ) : kind === "resume" ? (
@@ -459,6 +477,10 @@ export function ComposerPrimaryAction({
             className="translate-x-[1px]"
             aria-hidden
           />
+        ) : sendMode === "queue-add" ? (
+          <ListPlus size={18} aria-hidden />
+        ) : sendMode === "steer" ? (
+          <CornerDownRight size={18} aria-hidden />
         ) : (
           <ArrowUp size={20} aria-hidden />
         )}

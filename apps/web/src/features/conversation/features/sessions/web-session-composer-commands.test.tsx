@@ -743,6 +743,59 @@ describe("Codex slash commands in the composer", () => {
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
   });
 
+  it("F4a: keeps clicking the primary button for /model working at 0/299/300/301ms during settingsOnlyBlocked on paired Web", () => {
+    vi.useFakeTimers();
+    try {
+      doubles.session.access = {
+        ...doubles.session.access!,
+        status: "approved",
+        device: { ...fullDevice, advancedControl: true },
+      };
+      doubles.session.canSend = false;
+      doubles.session.settingsOnlyBlocked = true;
+      doubles.session.busy = false;
+      doubles.open.mockReturnValue(true);
+
+      for (const elapsed of [0, 299, 300, 301] as const) {
+        cleanup();
+        doubles.open.mockClear().mockReturnValue(true);
+        doubles.control.mockClear();
+        doubles.runSessionAction.mockClear();
+
+        const { input } = renderComposer("/model");
+        if (elapsed > 0) {
+          act(() => {
+            vi.advanceTimersByTime(elapsed);
+          });
+        }
+        const button = screen.getByRole("button", { name: "Send" });
+        expect(button).toBeEnabled();
+        expect(button).not.toHaveAttribute("aria-busy");
+        fireEvent.click(button);
+        expect(doubles.open).toHaveBeenCalledExactlyOnceWith("models");
+        expect(input).toHaveValue("");
+        expect(doubles.control).not.toHaveBeenCalled();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      }
+
+      // Ordinary text at 301ms still disables the button with aria-busy and zero requests
+      cleanup();
+      const { input } = renderComposer("Ordinary draft during settings write");
+      act(() => {
+        vi.advanceTimersByTime(301);
+      });
+      const disabledButton = screen.getByRole("button", { name: "Send" });
+      expect(disabledButton).toBeDisabled();
+      expect(disabledButton).toHaveAttribute("aria-busy", "true");
+      expect(input).toHaveValue("Ordinary draft during settings write");
+      fireEvent.click(disabledButton);
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["/quit", "codex-command-terminal"],
     ["/mcp", "codex-command-terminal"],

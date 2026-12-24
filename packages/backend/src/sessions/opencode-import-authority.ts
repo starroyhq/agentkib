@@ -50,7 +50,7 @@ const trigger = (
 ) => `CREATE TRIGGER opencode_import_authority_${table}_${event}_v1
 AFTER ${event.toUpperCase()} ON ${table}${when}
 BEGIN
-  UPDATE ${TABLE}
+  UPDATE opencode_import_authority_v1
   SET active = 0, scope_epoch = lower(hex(randomblob(16)))
   WHERE active = 1 AND (
     ${where}
@@ -221,7 +221,7 @@ export class OpenCodeImportAuthorityRegistry {
       const epoch = randomBytes(16).toString("hex");
       this.database
         .prepare(
-          `INSERT INTO ${TABLE} (registered_id,target_kind,scope_epoch,scope_digest,active)
+          `INSERT INTO opencode_import_authority_v1 (registered_id,target_kind,scope_epoch,scope_digest,active)
          VALUES (?,?,?,?,1)
          ON CONFLICT(registered_id,target_kind) DO UPDATE
          SET scope_epoch=excluded.scope_epoch, scope_digest=excluded.scope_digest, active=1`,
@@ -240,7 +240,7 @@ export class OpenCodeImportAuthorityRegistry {
     this.#withWriteGate(() => {
       this.database
         .prepare(
-          `UPDATE ${TABLE} SET active=0, scope_epoch=?
+          `UPDATE opencode_import_authority_v1 SET active=0, scope_epoch=?
          WHERE registered_id=? AND target_kind=? AND active=1`,
         )
         .run(randomBytes(16).toString("hex"), registeredId, targetKind);

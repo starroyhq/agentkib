@@ -40,8 +40,12 @@ import {
   controlReceiptFingerprint,
   stableJson,
 } from "./control-fingerprint";
-import { heldAgyDraftIds, queueWorkLifecycle, readAgyQueueArchive } from "./agy-legacy-queue-hold";
-import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
+import {
+  heldAgyDraftIds,
+  mayDiscardHeldAgyDraft,
+  queueWorkLifecycle,
+  readAgyQueueArchive,
+} from "./agy-legacy-queue-hold";
 import {
   consumeTransitionPermit,
   transitionAuthority,
@@ -308,7 +312,7 @@ function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
     ) !== "accepted"
   )
     return;
-  return { evidence, result, row };
+  return { evidence, result };
 }
 
 function receiptProvesAdmission(
@@ -469,6 +473,8 @@ function validQueueEffect(
   const control = "control" in intent ? intent.control : undefined;
   const receipt = control && readQueueControl(database, control);
   if (control && (!receipt || control.scope.key !== scope)) return false;
+  const preservingDiscard = action === "withdraw" && intent.preserveDraft === true;
+  if (preservingDiscard !== (receipt?.evidence.archivedQueueDiscard !== undefined)) return false;
   if (
     (action === "settle-codex" || action === "retire") &&
     (!isNativeQueue(intent.native) ||
@@ -516,7 +522,6 @@ function validQueueEffect(
       }).effect === "allow"
     );
   };
-  const preservingDiscard = action === "withdraw" && intent.preserveDraft === true;
   if (
     (preservingDiscard &&
       (changed.length !== 1 ||
@@ -625,41 +630,41 @@ function validQueueEffect(
           if (!fieldsOnly(prior, item, ["requiresUpgradeResume"]) || item.requiresUpgradeResume)
             return false;
           break;
-        case "withdraw":
+        case "withdraw": {
+          if (!control || !receipt || !intent.preserveDraft) return false;
+          const target = {
+            ...control.scope,
+            executionMode: serialQueueExecutionModes[control.scope.agent],
+          };
+          const archive = readAgyQueueArchive(
+            database,
+            before.work,
+            prior,
+            target,
+            undefined,
+            control.requestId,
+          );
           if (
-            !control ||
-            !intent.preserveDraft ||
-            !receipt ||
             control.operation !== "queue-delete" ||
-            control.deviceId !== prior.deviceId ||
             receipt.result.completed !== true ||
             receipt.result.queuedSubmission !== undefined ||
             receipt.evidence.queueProofV1 !== undefined ||
-            !verifiedArchivedQueueDiscard(
-              receipt.row,
-              {
-                ...control.scope,
-                executionMode: serialQueueExecutionModes[control.scope.agent],
-              },
-              prior,
-            ) ||
-            readAgyQueueArchive(
+            !archive ||
+            !mayDiscardHeldAgyDraft(
               database,
               before.work,
               prior,
-              {
-                ...control.scope,
-                executionMode: serialQueueExecutionModes[control.scope.agent],
-              },
-              undefined,
-              control.requestId,
-            )?.lifecycle !== "archived" ||
+              target,
+              control.deviceId,
+              archive,
+            ) ||
             item.status !== "cancelled" ||
             item.outcomeUnconfirmed !== true ||
             !fieldsOnly(prior, item, ["status", "outcomeUnconfirmed"])
           )
             return false;
           break;
+        }
         case "edit":
           if (
             prior.status !== "pending" ||
@@ -865,7 +870,11 @@ export function beginQueueStoreCommit(
       const record = JSON.stringify(state);
       const needsDelta =
         intent?.action === "reorder" ||
-        (intent?.action === "withdraw" && intent.preserveDraft === true);
+        (intent?.action === "withdraw" &&
+          (intent.preserveDraft === true ||
+            (intent.control &&
+              readQueueControl(database, intent.control)?.evidence.archivedQueueDiscard !==
+                undefined)));
       if (record === verified && !needsDelta) return;
       if (persisted) {
         // The same serialized record describes the delta and reaches the SQL row guard.

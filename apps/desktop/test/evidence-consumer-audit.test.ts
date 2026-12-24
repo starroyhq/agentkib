@@ -61,7 +61,7 @@ it("reports static inventory drift for a duplicate write or a removed anchor", (
   expect(removed.drift.missingPermits.length).toBeGreaterThan(base.drift.missingPermits.length);
 });
 
-it("collects every named evidence anchor in the ordinary desktop project", async () => {
+it("collects every named evidence anchor across the desktop and filesystem projects", async () => {
   const require = createRequire(import.meta.url);
   const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));
   const listing = join(directory, "tests.json");
@@ -75,6 +75,8 @@ it("collects every named evidence anchor in the ordinary desktop project", async
         "--no-staticParse",
         "--project",
         "desktop",
+        "--project",
+        "filesystem",
         "--no-cache",
         "--no-fsModuleCache",
         `--json=${listing}`,

@@ -2,17 +2,17 @@
 // The remaining consumers keep the earlier provenance of unchanged sources and witnesses.
 export const currentMutationWitnesses = {
   "queue.reserve-numbers": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "queue-retained-numbers",
     source: "packages/backend/src/sessions/queue-evidence-snapshot.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.reserve-numbers.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.reserve-numbers.json",
     message: "AssertionError: expected false to be true // Object.is equality",
   },
   "private.admit": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "admit-root",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/private.admit.json",
+    log: "ak1190-sink-mutations-jkkzag33/private.admit.json",
     message: "Error: control-outcome-unconfirmed",
   },
   "private.edit": {
@@ -66,18 +66,18 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "private.settle": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "private-settlement-edition",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/private.settle.json",
+    log: "ak1190-sink-mutations-wunxb03k/private.settle.json",
     message: "AssertionError: expected '' to be 'Final' // Object.is equality",
   },
   "private.renumber": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "private.renumber",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/private.renumber.json",
-    message: "AssertionError: expected { …(2) } to match object { …(2) }",
+    log: "ak1190-sink-mutations-jkkzag33/private.renumber.json",
+    message: "Error: control-outcome-unconfirmed",
   },
   "private.withdraw": {
     measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
@@ -94,18 +94,18 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected { …(2) } to deeply equal { …(2) }",
   },
   "queue.admit": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "queue.admit",
     source: "packages/backend/src/sessions/queue-personal-send.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.admit.json",
+    log: "ak1190-sink-mutations-9k2pb64z/queue.admit.json",
     message:
       "AssertionError: expected { accepted: true, …(6) } to match object { accepted: false, …(1) }",
   },
   "queue.publish": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "queue.publish",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.publish.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.publish.json",
     message: "AssertionError: expected [ { …(8) } ] to match object [ { next: null } ]",
   },
   "queue.claim": {
@@ -123,10 +123,10 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "{ accepted: true, …(4) }" instead of rejecting',
   },
   "queue.replay": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "replay-remove-proof",
     source: "packages/backend/src/sessions/control-receipts.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.replay.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.replay.json",
     message: 'Error: promise resolved "{ accepted: false, …(7) }" instead of rejecting',
   },
   "queue.edit": {
@@ -151,10 +151,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality",
   },
   "queue.settle": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "private-settlement-edition",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.settle.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.settle.json",
     message: "AssertionError: expected '' to be 'Final' // Object.is equality",
   },
   "queue.clear-body": {
@@ -208,25 +208,25 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.release-permit": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "queue.release-permit",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.release-permit.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.release-permit.json",
     message: "AssertionError: expected [ { …(12) } ] to deeply equal [ { …(12) } ]",
   },
   "queue.restore-report": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "queue.restore-report",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.restore-report.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.restore-report.json",
     message:
       "AssertionError: expected undefined to deeply equal [ 'First report', 'Second report' ]",
   },
   "queue.refusal-without-claim": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "refusal",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/queue.refusal-without-claim.json",
+    log: "ak1190-sink-mutations-twpt5akg/queue.refusal-without-claim.json",
     message: "Error: control-outcome-unconfirmed",
   },
   "queue.renumber": {
@@ -237,17 +237,17 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected [] to have a length of 1 but got +0",
   },
   "queue.reopen": {
-    measuredHead: "f01773f3c94cd0d09b538d4ec45abc5846873dfc",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "no-legacy-rotation-on-activation",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-gmea64zf/queue.reopen.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.reopen.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.legacy-envelope": {
-    measuredHead: "f01773f3c94cd0d09b538d4ec45abc5846873dfc",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "no-legacy-rotation-on-activation",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-gmea64zf/queue.legacy-envelope.json",
+    log: "ak1190-sink-mutations-wunxb03k/queue.legacy-envelope.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.cut": {
@@ -279,10 +279,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected [] to deeply equal [ [ 'Second', true ] ]",
   },
   "migration.settle": {
-    measuredHead: "1d7539e9e978ce56d107fc5469a50ff81934513b",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "migration.settle",
     source: "packages/backend/src/sessions/serial-queue-dispatch.ts",
-    log: "ak1190-sink-mutations-i66_g6yk/migration.settle.json",
+    log: "ak1190-sink-mutations-wunxb03k/migration.settle.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.legacy-original": {
@@ -293,10 +293,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.withdraw": {
-    measuredHead: "8a6d9c55d919ed12b5ad18704cb09735585fa798",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "migration-delete-check",
     source: "packages/backend/src/sessions/worker-queue-withdrawal.ts",
-    log: "ak1190-sink-mutations-zmgn_end/migration.withdraw.json",
+    log: "ak1190-sink-mutations-wunxb03k/migration.withdraw.json",
     message: "AssertionError: expected { …(14) } to deeply equal { …(13) }",
   },
   "agy.resume-hot": {
@@ -387,10 +387,10 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "true" instead of rejecting',
   },
   "report.legacy-reopen": {
-    measuredHead: "f01773f3c94cd0d09b538d4ec45abc5846873dfc",
+    measuredHead: "5096abf9ccb1fc45100b7f743ab647bce19c9541",
     probe: "report-legacy-degenerate",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-gmea64zf/report.legacy-reopen.json",
+    log: "ak1190-sink-mutations-wunxb03k/report.legacy-reopen.json",
     message: "AssertionError: expected [] to deeply equal [ { …(4) } ]",
   },
   "report.transfer-check": {

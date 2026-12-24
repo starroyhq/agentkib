@@ -48,6 +48,8 @@ try {
       "run",
       "--project",
       "desktop",
+      "--project",
+      "filesystem",
       "--no-cache",
       "--no-fsModuleCache",
       "--reporter=json",

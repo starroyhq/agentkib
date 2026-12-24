@@ -25,10 +25,10 @@
 
 1. **缺口 1：同会话划词引用缺少权威 `sourceEventId` / `sourceTurnId` / ISO 时间戳**
    - `formatTranscriptQuote` 注入纯文本输入框时未携带原消息 `event.id`，且 `ConversationEvent` 无对应元数据字段。
-   - **纯呈现降级策略**：在 `SessionTranscript` 中仅基于**当前已加载的、严格早于当前消息的** `events` 构建轻量索引，按「去除截断后缀后的规范化正文 + 角色约束 + 时间戳校验」进行确定性只读匹配。命中唯一合理前序消息时展示「定位原消息」按钮；若原消息位于更早的未加载分页、已被编辑/移除或正文过短不足以区分，则**绝不猜测伪造跳转**，诚实展示「原消息未在当前视图」状态及说明提示。
-2. **缺口 2：已发送的跨会话历史引用缺少 `sourceSessionId` / `recordId` / `timestamp`**
-   - `formatHistoryReferences` 输出的 `[History reference: Title · agent · kind · toolName]` 不包含来源会话 ID、记录 ID 或原消息时间。
-   - **纯呈现降级策略**：会话标题不唯一（且可能为 `"Untitled"` 或不在当前目录可见），呈现层**严禁按标题反猜 `sessionId`**。跨会话引用卡完整呈现来源会话标题、跨会话徽标、Agent 显示名、记录类型、工具名与可折叠正文，并诚实标明「来自其他会话的引用片段」；同时在共享组件 `ReferencePreviewCard` 上预留可选 `sourceSessionId` + `onOpenSession` 入口，未来协议层补齐结构化字段即可零改呈现层直接点亮「打开来源会话」。
+   - **纯呈现降级策略**：在 `SessionTranscript` 中基于**未过滤事件序（`eventOrder`）严格定位当前消息边界**，仅在严格早于当前消息的同角色候选中按「去除截断后缀后的规范化正文 + 逐候选排除时间冲突」进行确定性只读匹配。若当前消息 ID 缺失或不在事件序中，**严禁放开整窗**；若存在多条非冲突候选、或署名带时间而仅有缺时间候选（无法核实时间一致）、或引文过短不足以区分，**绝不猜测取首条或末条跳转**，诚实展示「无法确定原消息」状态（不断言原消息必在窗外）；仅当命中唯一可核前序消息时展示「定位原消息」按钮；若前序无任何非冲突匹配则诚实展示「原消息未在当前视图」。
+2. **缺口 2：已发送的历史引用缺少 `sourceSessionId` / `recordId` / `timestamp`（且允许同会话引用）**
+   - `history-reference-model.ts` 允许从当前会话或任意其他会话插入历史引用，但 `formatHistoryReferences` 输出的 `[History reference: Title · agent · kind · toolName]` 不包含来源会话 ID、记录 ID 或原消息时间。
+   - **纯呈现降级策略**：会话标题不唯一（且可能为 `"Untitled"` 或不在当前目录可见），呈现层**严禁按标题反猜 `sessionId`**。无确证来源 ID（或缺少当前会话 ID 对照）时，一律中性标示为「历史引用」与「历史记录引用片段」，不误判为「跨会话引用」；仅当显式持有 `sourceSessionId` 与 `currentSessionId` 且二者不同时标示为「跨会话引用」（有 `onOpenSession` 回调时点亮「打开来源会话」），二者相同时标示为「本会话历史」且不提供跨会话跳转按钮。
 3. **缺口 3：无法在不持有权威 `turnId` 时自动跨分页拉取未加载原消息**
    - 不同于 `useUserTodoSourceJump` 拥有明确 `turnId` 并自动预取最多 3 页，纯呈现匹配只在已加载窗口内工作，**不触发**任何投机性网络分页请求。
 4. **缺口 4：手工构造或含中点字符的作者名歧义**
@@ -47,8 +47,9 @@
   - `SafeMarkdown` 的 `literal={true}`（如 `cli_output` 命令输出）；
   - `ArtifactViewer` 等通用 Markdown 文档预览（README / 报告文档内的 `>` 仍保持文档引用块）；
   - 未启用 `referencePreview` 的独立 `<SafeMarkdown>`（100% 保持 Quote v1 R2.3 等既有原始 Markdown 转义回归断言）。
-- **与 Quote v1 划词引用兼容**：
+- **与 Quote v1 划词引用兼容（含 S2 跨折叠长卡划词边界）**：
   - 引用卡的头部元信息、状态徽标、跳转按钮、展开/收起按钮、渐隐遮罩、悬停预览浮层及嵌套折叠提示统一标记 `data-quote-ignore="true"`，确保用户再次划词引用消息时不会把 UI 装饰文案混入剪贴板或新引文。
+  - **跨折叠长卡划词边界**：折叠态长引用正文使用 `max-block-size + overflow: hidden` 视觉裁剪（与 `.session-code-block-body[data-collapsed="true"]` 一致）。当用户从卡片之前拖选跨越折叠长卡至卡片之后并点击「引用」时，沿用 Quote v1「保留完整 DOM 选区写入可编辑草稿、不自动发送、不超出选区取文」的既有规则（同时保留普通滚出视口选区的既有语义）；若用户希望划词前先核对被折叠段落，可先点击「展开全部」或悬停预览。
 
 ### 2.2 四类引用形态的视觉结构
 
@@ -66,17 +67,18 @@
    - 容器：语义 `<blockquote class="session-ref-card" data-slot="reference-preview" data-reference-kind="quote" data-reference-depth="1">`。
    - 左侧 `3px` 实色语义导轨（`--ref-rail-quote`）+ `1px` 细边框圆角卡片（`rounded-xl`），卡片底色与助手正文底色、用户消息气泡底色均保持清晰层次分离。
    - 头部单行（`data-reference-header`）：`Quote` 图标（13px）+ 粗体来源作者（单行省略，完整名称挂 `title`）+ 若有时间则以 `tabular-nums` 显示 `· 14:30` + 右侧来源状态/操作区：
-     - 匹配到已加载原消息：可点击按钮 **`定位原消息`**（`CornerUpLeft` 图标 + 文案，`aria-label` 包含作者名）。
-     - 未匹配到当前已加载原消息：中性次要文字状态 **`原消息未在当前视图`**（带完整 `title` 说明，不可点击、不制造死按钮）。
+     - 匹配到唯一可核前序原消息：可点击按钮 **`定位原消息`**（`CornerUpLeft` 图标 + 文案，`aria-label` 包含作者名）。
+     - 存在多条相近前序候选、时间不可核或边界不明：中性次要文字状态 **`无法确定原消息`**（`data-reference-source-status="ambiguous"`，带完整 `title` 说明，不猜测跳转且不断言原消息必在窗外）。
+     - 前序无非冲突匹配：中性次要文字状态 **`原消息未在当前视图`**（`data-reference-source-status="missing"`，带完整 `title` 说明，不可点击、不制造死按钮）。
    - 正文区完整展示，不渲染折叠栏与遮罩。
 2. **缺来源引用（无归属信息的普通 Markdown `>`）**
    - 容器：`data-reference-kind="unattributed"`，左侧中性灰导轨（`--ref-rail-plain`）。
    - 紧凑单行头部：`Quote` 图标 + 次要标签 **`未标注来源`**（诚实表明缺失作者与时间，不捏造作者、不显示跳转按钮）。
    - 超长时同样适用长引用折叠与悬停预览。
-3. **跨会话引用（`[History reference: ...]\n...\n[/History reference]`）**
-   - 容器：语义 `<aside class="session-ref-card" data-slot="reference-preview" data-reference-kind="cross-session" data-reference-depth="1">`，左侧冷蓝导轨（`--ref-rail-cross`），视觉上第一时间与同会话引用区分。
+3. **历史引用（`[History reference: ...]\n...\n[/History reference]`）**
+   - 容器：语义 `<aside class="session-ref-card" data-slot="reference-preview" data-reference-kind="cross-session" data-reference-origin="unverified|same-session|cross-session" data-reference-depth="1">`，未确证/跨会话使用冷蓝导轨（`--ref-rail-cross`），确证本会话历史使用常规导轨（`--ref-rail-quote`）。
    - 头部两层信息紧凑排版：
-     - 主行：`MessagesSquare` 图标 + **`跨会话引用`** 实底徽标 + 来源会话标题（缺失或为 `"Untitled"` 时回落到四语 **`未命名会话`**，不保留英文硬编码 `"Untitled"`）+ 右侧操作区（仅当显式传入 `sourceSessionId` 与 `onOpenSession` 时显示 **`打开来源会话`** 按钮；否则静默不显示假跳转，以次要提示或无冗余噪音方式呈现）。
+     - 主行：`MessagesSquare` 图标 + 来源确证徽标（无确证时为 **`历史引用`**；确证 `sourceSessionId === currentSessionId` 时为 **`本会话历史`**；仅确证 `sourceSessionId !== currentSessionId` 时为 **`跨会话引用`**）+ 来源会话标题（缺失或为 `"Untitled"` 时回落到四语 **`未命名会话`**，不保留英文硬编码 `"Untitled"`）+ 右侧操作区（仅当显式传入非空 `sourceSessionId`、`onOpenSession` 且非已确证本会话时显示 **`打开来源会话`** 按钮，严禁以标题替代 `sourceSessionId`；无按钮时按确证态诚实显示「历史记录引用片段」/「来自当前会话的历史片段」/「来自其他会话的引用片段」）。
      - 元信息副行（有字段时呈现）：Agent 标识（经 `agentMark` + `platform.historySearch.agentName` 呈现，绝不在共享代码写 Agent 字面量判断）+ 本地化记录类型徽标（`用户` / `助手` / `工具输入` / `工具输出`）+ 可选等宽 `toolName` 胶囊。
    - 正文区：工具输入/输出使用等宽换行样式（`font-mono text-xs whitespace-pre-wrap break-words`），消息正文使用清晰易读的保留换行文本（`whitespace-pre-wrap break-words`），防止原始工具输出触发意外 HTML/Markdown 渲染。
 4. **长引用与嵌套引用**
@@ -111,11 +113,11 @@
 
 ### 3.1 点击定位回原消息（Click-to-Locate）
 
-1. **触发条件**：仅当 `matchedSource` 在当前已加载会话流中匹配到唯一合理前序事件（`[data-event-id="<id>"]`）时渲染「定位原消息」按钮。
-2. **定位流程**：
-   - 调用 `SessionDetail` 提供的 `onBeforeJump`（复用 `jumpFromIndex` 暂停自动贴底并抑制顶部自动翻页，避免回跳后被自动拉回底部）。
-   - 在 `viewportRef`（无 `viewportRef` 时退回 `transcriptRef` 所在滚动容器）中查找 `[data-event-id="${targetEventId}"]`。
-   - 将目标元素平稳滚动至视口顶部向下约 24% 位置（`prefers-reduced-motion: reduce` 时 `behavior: "auto"`，否则 `"smooth"`）。
+1. **触发条件**：仅当 `matchedSource` 按未过滤事件序在当前已加载会话流中匹配到唯一可核前序事件（`[data-event-id="<id>"]`）时渲染「定位原消息」按钮。
+2. **定位流程（含折叠执行过程自动展开）**：
+   - 若目标事件位于当前处于折叠态（含正在退场动画中的 `exiting` 态）的执行过程 `FoldRegion` 内，`SessionTranscript` 先将对应 `process` 分段置为展开态，并登记 `pendingJump` 等待目标节点 `[data-event-id="${targetEventId}"]` 真实挂载且脱离 `exiting` 后再执行定位（不出现点击零回调死按钮）。
+   - 确认目标节点已挂载后，调用 `SessionDetail` 提供的 `onBeforeJump`（复用 `jumpFromIndex` 暂停自动贴底并抑制顶部自动翻页，避免回跳后被自动拉回底部）。
+   - 在 `viewportRef`（无 `viewportRef` 时退回 `transcriptRef` 所在滚动容器）中将目标元素平稳滚动至视口顶部向下约 24% 位置（`prefers-reduced-motion: reduce` 时 `behavior: "auto"`，否则 `"smooth"`）。
    - 在目标事件容器设置 `data-reference-jump-highlight="true"`，触发 1800ms 边框脉冲高亮（不改变元素布局尺寸，零抖动），计时器结束或下一次点击时自动清理，组件卸载时清理 timer。
    - 在会话流根部的 `aria-live="polite"` 区域更新状态提示（`已定位到原消息`），辅助读屏用户感知跳转完成。
 
@@ -165,11 +167,19 @@
 | `quoteRegion` | 引用内容 | 引用內容 | Quoted message | 引用メッセージ |
 | `quoteRegionBy` | 引用自 `{author}` | 引用自 `{author}` | Quoted from `{author}` | `{author}` からの引用 |
 | `unattributed` | 未标注来源 | 未標註來源 | Source unspecified | 引用元不明 |
+| `historyBadge` | 历史引用 | 歷史引用 | History reference | 履歴引用 |
+| `historyRegion` | 历史引用：`{title}` | 歷史引用：`{title}` | History reference: `{title}` | 履歴引用：`{title}` |
+| `historyOriginHint` | 历史记录引用片段 | 歷史紀錄引用片段 | Referenced history excerpt | 履歴からの引用抜粋 |
+| `sameSessionBadge` | 本会话历史 | 目前對話歷史 | Current session history | この会話の履歴 |
+| `sameSessionRegion` | 本会话历史引用：`{title}` | 目前對話歷史引用：`{title}` | Current session history reference: `{title}` | この会話の履歴引用：`{title}` |
+| `sameSessionOriginHint` | 来自当前会话的历史片段 | 來自目前對話的歷史片段 | History excerpt from this session | この会話からの履歴抜粋 |
 | `crossSessionBadge` | 跨会话引用 | 跨對話引用 | Cross-session | 別の会話から引用 |
 | `crossSessionRegion` | 跨会话引用：`{title}` | 跨對話引用：`{title}` | Cross-session reference: `{title}` | 別の会話からの引用：`{title}` |
 | `untitledSession` | 未命名会话 | 未命名對話 | Untitled session | 無題の会話 |
 | `jumpToSource` | 定位原消息 | 定位原訊息 | Jump to original | 元のメッセージへ移動 |
 | `jumpToSourceLabel` | 定位到 `{author}` 的原消息 | 定位到 `{author}` 的原訊息 | Jump to original message from `{author}` | `{author}` の元のメッセージへ移動 |
+| `sourceAmbiguous` | 无法确定原消息 | 無法確定原訊息 | Original message ambiguous | 元のメッセージを特定できません |
+| `sourceAmbiguousHint` | 当前视图存在多条相近消息或缺少时间依据，无法确认原消息 | 目前檢視中存在多則相近訊息或缺少時間依據，無法確認原訊息 | Multiple matching messages or missing timestamp metadata prevent confirming the original message | 表示範囲内に類似するメッセージが複数あるか、時刻情報が不足しているため特定できません |
 | `sourceNotInView` | 原消息未在当前视图 | 原訊息未在目前檢視中 | Original not in view | 元のメッセージは表示範囲外 |
 | `sourceNotInViewHint` | 原消息可能位于更早的未加载历史中，或已不在当前会话 | 原訊息可能位於較早的未載入歷史中，或已不在目前對話 | The original message may be in earlier unloaded history or outside this session | 元のメッセージは未読み込みの過去の履歴にあるか、この会話にありません |
 | `openSourceSession` | 打开来源会话 | 開啟來源對話 | Open source session | 引用元の会話を開く |

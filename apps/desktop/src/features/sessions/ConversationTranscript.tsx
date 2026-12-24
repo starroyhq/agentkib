@@ -69,6 +69,7 @@ export function ConversationTranscript({
   const transcript = (
     <SessionTranscript
       key={sessionKey}
+      sessionId={selected?.id}
       events={events}
       locale={locale}
       incomplete={incomplete}

@@ -82,6 +82,12 @@
   border-inline-start-color: var(--ref-rail-cross);
 }
 
+.session-ref-card[data-reference-kind="cross-session"][data-reference-origin="same-session"],
+[data-message-role="user"]
+  .session-ref-card[data-reference-kind="cross-session"][data-reference-origin="same-session"] {
+  border-inline-start-color: var(--ref-rail-quote);
+}
+
 .session-ref-header {
   display: flex;
   flex-wrap: wrap;
@@ -139,6 +145,11 @@
   font-size: 0.6875rem;
   font-weight: 600;
   line-height: 1.35;
+}
+
+.session-ref-badge-cross[data-reference-badge="same-session"] {
+  background-color: var(--ref-kind-pill-bg);
+  color: var(--ref-kind-pill-fg);
 }
 
 .session-ref-kind-pill {

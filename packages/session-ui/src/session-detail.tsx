@@ -489,6 +489,7 @@ export function SessionDetail({
             ) : null}
             <Transcript
               key={sessionId}
+              sessionId={sessionId}
               events={page.events}
               pendingMessage={pending}
               pendingMessagePreviews={history.pendingMessagePreviews}

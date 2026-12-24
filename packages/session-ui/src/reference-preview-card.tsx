@@ -24,12 +24,13 @@ import {
   REFERENCE_HOVER_OPEN_DELAY_MS,
   REFERENCE_NESTED_FOLD_DEPTH,
   measureReferenceBody,
-  resolveQuoteSource,
+  resolveHistoryReferenceOrigin,
+  resolveQuoteSourceResult,
   type ParsedCrossSessionReference,
   type QuoteSourceCandidate,
+  type QuoteSourceResolution,
   type ReferenceBodyMetrics,
   type ReferencePreviewKind,
-  type ResolvedQuoteSource,
 } from "./reference-preview-model";
 import { useOptionalSessionPlatform } from "./session-platform";
 import "./reference-preview.css";
@@ -37,8 +38,10 @@ import "./reference-preview.css";
 export interface ReferencePreviewContextValue {
   enabled: boolean;
   locale?: string;
+  currentSessionId?: string;
   currentEventId?: string;
   candidates?: readonly QuoteSourceCandidate[];
+  eventOrder?: ReadonlyMap<string, number>;
   onJumpToEvent?: (eventId: string) => void;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   agentMark?: (agent: string) => ReactNode;
@@ -101,6 +104,7 @@ export interface ReferencePreviewCardProps {
   recordKind?: HistoryRecordKind;
   toolName?: string;
   sourceSessionId?: string;
+  currentSessionId?: string;
   sourceEventId?: string;
   bodyText: string;
   metrics?: ReferenceBodyMetrics;
@@ -121,6 +125,7 @@ export function ReferencePreviewCard({
   recordKind,
   toolName,
   sourceSessionId,
+  currentSessionId,
   sourceEventId,
   bodyText,
   metrics: providedMetrics,
@@ -154,14 +159,17 @@ export function ReferencePreviewCard({
   const onOpenSession = directOpenSession ?? context?.onOpenSession;
   const agentMark = directAgentMark ?? context?.agentMark;
 
-  const matchedSource = useMemo<ResolvedQuoteSource | null>(() => {
+  const quoteResolution = useMemo<QuoteSourceResolution>(() => {
     if (sourceEventId) {
-      return { eventId: sourceEventId, role: "assistant" };
+      return { status: "matched", source: { eventId: sourceEventId, role: "assistant" } };
     }
-    if (kind !== "quote" || depth !== 1 || !context?.candidates) return null;
-    return resolveQuoteSource({
+    if (kind !== "quote" || depth !== 1 || !context?.candidates) {
+      return { status: "missing", source: null };
+    }
+    return resolveQuoteSourceResult({
       currentEventId,
       candidates: context.candidates,
+      eventOrder: context.eventOrder,
       bodyText,
       author,
       timestampLabel,
@@ -170,12 +178,14 @@ export function ReferencePreviewCard({
     author,
     bodyText,
     context?.candidates,
+    context?.eventOrder,
     currentEventId,
     depth,
     kind,
     sourceEventId,
     timestampLabel,
   ]);
+  const matchedSource = quoteResolution.source;
 
   const depthTag = depth >= REFERENCE_NESTED_FOLD_DEPTH ? "3+" : String(Math.max(1, depth));
   const collapsible = depth === 1 && metrics.collapsible;
@@ -295,12 +305,62 @@ export function ReferencePreviewCard({
   const renderedAgentMark = agent ? agentMark?.(agent) : undefined;
   const hasSourceSearchContext = Boolean(context?.candidates !== undefined || directJumpToEvent);
   const canJump = Boolean(matchedSource && onJumpToEvent);
-  const showMissingSourceStatus = kind === "quote" && !canJump && hasSourceSearchContext;
-  const canOpenCrossSession = Boolean(kind === "cross-session" && sourceSessionId && onOpenSession);
+  const showAmbiguousSourceStatus =
+    kind === "quote" &&
+    !canJump &&
+    hasSourceSearchContext &&
+    quoteResolution.status === "ambiguous";
+  const showMissingSourceStatus =
+    kind === "quote" && !canJump && hasSourceSearchContext && quoteResolution.status === "missing";
+
+  const normalizedSourceSessionId = sourceSessionId?.trim() || undefined;
+  const effectiveCurrentSessionId = currentSessionId ?? context?.currentSessionId;
+  const historyOrigin = useMemo(
+    () =>
+      resolveHistoryReferenceOrigin({
+        sourceSessionId: normalizedSourceSessionId,
+        currentSessionId: effectiveCurrentSessionId,
+      }),
+    [effectiveCurrentSessionId, normalizedSourceSessionId],
+  );
+  const canOpenSourceSession = Boolean(
+    kind === "cross-session" &&
+    normalizedSourceSessionId &&
+    onOpenSession &&
+    historyOrigin !== "same-session",
+  );
+  const historyBadgeLabel =
+    historyOrigin === "cross-session"
+      ? copy.crossSessionBadge
+      : historyOrigin === "same-session"
+        ? copy.sameSessionBadge
+        : copy.historyBadge;
+  const historyBadgeAttr =
+    historyOrigin === "cross-session"
+      ? "cross-session"
+      : historyOrigin === "same-session"
+        ? "same-session"
+        : "history";
+  const historyOriginHint =
+    historyOrigin === "cross-session"
+      ? copy.crossSessionOriginHint
+      : historyOrigin === "same-session"
+        ? copy.sameSessionOriginHint
+        : copy.historyOriginHint;
+  const historyStatusAttr =
+    historyOrigin === "cross-session"
+      ? "cross-session-external"
+      : historyOrigin === "same-session"
+        ? "same-session-history"
+        : "history-unverified";
 
   const regionLabel =
     kind === "cross-session"
-      ? copy.crossSessionRegion(displaySessionTitle)
+      ? historyOrigin === "cross-session"
+        ? copy.crossSessionRegion(displaySessionTitle)
+        : historyOrigin === "same-session"
+          ? copy.sameSessionRegion(displaySessionTitle)
+          : copy.historyRegion(displaySessionTitle)
       : kind === "quote" && author
         ? copy.quoteRegionBy(author)
         : copy.quoteRegion;
@@ -310,9 +370,9 @@ export function ReferencePreviewCard({
       <div className="session-ref-header-main">
         {kind === "cross-session" ? (
           <>
-            <span className="session-ref-badge-cross" data-reference-badge="cross-session">
+            <span className="session-ref-badge-cross" data-reference-badge={historyBadgeAttr}>
               <MessagesSquare size={11} aria-hidden="true" />
-              <span>{copy.crossSessionBadge}</span>
+              <span>{historyBadgeLabel}</span>
             </span>
             <span className="session-ref-author" title={displaySessionTitle}>
               {displaySessionTitle}
@@ -375,6 +435,15 @@ export function ReferencePreviewCard({
           <span>{copy.jumpToSource}</span>
         </button>
       )}
+      {showAmbiguousSourceStatus && (
+        <span
+          className="session-ref-status"
+          data-reference-source-status="ambiguous"
+          title={copy.sourceAmbiguousHint}
+        >
+          {copy.sourceAmbiguous}
+        </span>
+      )}
       {showMissingSourceStatus && (
         <span
           className="session-ref-status"
@@ -384,24 +453,24 @@ export function ReferencePreviewCard({
           {copy.sourceNotInView}
         </span>
       )}
-      {canOpenCrossSession && sourceSessionId && onOpenSession && (
+      {canOpenSourceSession && normalizedSourceSessionId && onOpenSession && (
         <button
           type="button"
           className="session-ref-action"
-          data-reference-open-session={sourceSessionId}
-          onClick={() => void onOpenSession(sourceSessionId)}
+          data-reference-open-session={normalizedSourceSessionId}
+          onClick={() => void onOpenSession(normalizedSourceSessionId)}
         >
           <span>{copy.openSourceSession}</span>
           <ArrowUpRight size={12} aria-hidden="true" />
         </button>
       )}
-      {kind === "cross-session" && !canOpenCrossSession && (
+      {kind === "cross-session" && !canOpenSourceSession && (
         <span
           className="session-ref-status"
-          data-reference-source-status="cross-session-external"
-          title={copy.crossSessionOriginHint}
+          data-reference-source-status={historyStatusAttr}
+          title={historyOriginHint}
         >
-          {copy.crossSessionOriginHint}
+          {historyOriginHint}
         </span>
       )}
     </header>
@@ -481,6 +550,7 @@ export function ReferencePreviewCard({
         className="session-ref-card"
         data-slot="reference-preview"
         data-reference-kind="cross-session"
+        data-reference-origin={historyOrigin}
         data-reference-depth="1"
         onMouseEnter={scheduleHoverOpen}
         onMouseLeave={scheduleHoverClose}
@@ -511,11 +581,13 @@ export function ReferencePreviewCard({
 export function CrossSessionReferenceCard({
   reference,
   locale,
+  currentSessionId,
   onOpenSession,
   agentMark,
 }: {
   reference: ParsedCrossSessionReference;
   locale?: string;
+  currentSessionId?: string;
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   agentMark?: (agent: string) => ReactNode;
 }) {
@@ -536,6 +608,7 @@ export function CrossSessionReferenceCard({
       recordKind={reference.recordKind}
       toolName={reference.toolName}
       sourceSessionId={reference.sourceSessionId}
+      currentSessionId={currentSessionId}
       bodyText={reference.content}
       metrics={metrics}
       onOpenSession={onOpenSession}

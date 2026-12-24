@@ -32,7 +32,11 @@ export default mergeConfig(
   defineConfig({
     test: {
       testTimeout: 15_000,
-      setupFiles: ["./src/test/test-setup.ts", "./test/fixtures/claude-config-isolation-setup.ts"],
+      setupFiles: [
+        "./test/fixtures/fork-owner-lifetime.mjs",
+        "./src/test/test-setup.ts",
+        "./test/fixtures/claude-config-isolation-setup.ts",
+      ],
       // Windows normally puts its temp directory under the signed-in user. CI
       // has a separate scratch directory for disposable agent homes.
       env:

@@ -14,6 +14,9 @@ type RetirementState = {
   codexCompletionTracking?: CodexEndState;
 };
 const MAX_INHERITED_CODEX_TURNS = 128;
+// The original evidence travels with the synthesized row in the host snapshot.
+// Its lifetime is that of the row, without adding evidence to the wire payload.
+const completionAnchors = new WeakMap<Item, string>();
 
 function outcome(item: Item): unknown {
   const meta = item.turn_meta;
@@ -82,6 +85,11 @@ function matchingPersistedText(known: Item | undefined, item: Item): boolean {
   );
 }
 
+function anchorStrength(item: Item) {
+  if (Array.isArray(item.images) && item.images.length) return 2;
+  return item.kind === "user-message" ? 1 : 0;
+}
+
 /** A lagging Codex page can replace the rows of a turn before it includes the turn's end. */
 export function reconcileCodexCompletion(
   previous: SessionStreamSnapshot,
@@ -118,7 +126,7 @@ export function reconcileCodexCompletion(
   const knownRows = new Map(previous.items.map((item) => [item.id, item]));
   const turns = new Map<
     string,
-    { last: number; anchored: boolean; terminal: boolean; split: boolean }
+    { last: number; anchor?: Item; terminal: boolean; split: boolean }
   >();
   let lastOrdinaryIndex = -1;
   for (const [index, item] of items.entries()) {
@@ -130,10 +138,20 @@ export function reconcileCodexCompletion(
     if (typeof turn !== "string" || !turn) continue;
     const state = turns.get(turn);
     const terminal = outcome(item) !== undefined || isCodexTurnEndEvent(item);
-    const anchored = !blockSourceScope && matchingPersistedText(knownRows.get(item.id), item);
+    let anchor = state?.anchor;
+    const carrier = prior.get(turn);
+    const originalAnchor = carrier && completionAnchors.get(carrier);
+    if (
+      !blockSourceScope &&
+      (originalAnchor === undefined || originalAnchor === item.id) &&
+      matchingPersistedText(knownRows.get(item.id), item) &&
+      (!anchor || anchorStrength(item) > anchorStrength(anchor))
+    ) {
+      anchor = item;
+    }
     turns.set(turn, {
       last: index,
-      anchored: anchored || state?.anchored === true,
+      anchor,
       terminal: terminal || state?.terminal === true,
       split:
         state !== undefined &&
@@ -156,7 +174,7 @@ export function reconcileCodexCompletion(
     for (const [turnId, carrier] of prior) {
       const turn = turns.get(turnId);
       if (!turn || turn.terminal || turn.split || conflicts.has(turnId)) continue;
-      if (!blockSourceScope && !turn.anchored) continue;
+      if (!blockSourceScope && !turn.anchor) continue;
       if (active(turnId)) continue;
       const meta = carrier.turn_meta as { duration_ms?: unknown };
       const marker = codexTurnEndEvent(
@@ -173,6 +191,7 @@ export function reconcileCodexCompletion(
           ? carrier.timestamp
           : null,
       );
+      if (typeof turn.anchor?.id === "string") completionAnchors.set(marker, turn.anchor.id);
       markers.set(turn.last, marker);
       inherited.add(turnId);
       retained.add(marker.id);
@@ -200,8 +219,8 @@ export function reconcileCodexCompletion(
       retire(turn);
   }
   for (const turn of next.ambiguousCodexTurnIds ?? []) retire(turn);
-  // Even after tracking was evicted, a native terminal on another carrier
-  // explicitly supersedes the stable standalone ID for its turn.
+  // Compatibility: Older clients need explicit Codex marker removals.
+  // Older clients and unscoped reads cannot reconcile a proved source on both pages.
   if (sameSource && tracking.overflowed) {
     for (const item of items) {
       const status = outcome(item);

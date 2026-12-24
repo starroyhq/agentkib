@@ -562,6 +562,74 @@ describe("session stream snapshot reads", () => {
     },
   );
 
+  it.each(["stable images", "reordered images", "replacement image", "missing image"] as const)(
+    "keeps an unscoped completion bound to its original image evidence across reads (%s)",
+    async (change) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const live = { sessionId, executionMode: "codex-follower", status: "idle", revision: 1 };
+      const prompt = {
+        id: "prompt",
+        kind: "user-message",
+        turn_id: turnId,
+        content: "Look at these images",
+        timestamp: "2026-12-24T01:01:00Z",
+        ...photo,
+      };
+      const reply = {
+        id: "reply",
+        kind: "agent-message",
+        turn_id: turnId,
+        content: "Response",
+        timestamp: "2026-12-24T01:01:02Z",
+      };
+      const page = { live, items: [prompt], completeItems: false };
+      const read = vi.fn().mockResolvedValue(page);
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      const markerId = "codex-turn-end:turn";
+      hub.publish(
+        sessionId,
+        "item-upsert",
+        {
+          id: markerId,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: null,
+          turn_meta: { outcome: "completed", duration_ms: 2312 },
+        },
+        live,
+      );
+
+      read.mockResolvedValue({ ...page, live: { ...live, revision: 2 }, items: [prompt, reply] });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(notify.mock.lastCall?.[0].payload.items).toContainEqual(
+        expect.objectContaining({
+          id: markerId,
+          turn_meta: { outcome: "completed", duration_ms: 2312 },
+        }),
+      );
+
+      const images = {
+        "stable images": [{ ...imageA, name: "display-only.png" }, imageB],
+        "reordered images": [imageB, imageA],
+        "replacement image": [imageA, imageC],
+        "missing image": [imageA],
+      }[change];
+      read.mockResolvedValue({
+        ...page,
+        live: { ...live, revision: 3 },
+        items: [{ ...prompt, images }, reply],
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      const retained = change === "stable images";
+      const payload = notify.mock.lastCall?.[0].payload;
+      expect(payload?.items?.some((item) => item.id === markerId)).toBe(retained);
+      expect(payload?.removedItemIds?.includes(markerId)).toBe(!retained);
+    },
+  );
+
   it("retires an inherited completion after an intervening partial page omits its turn", async () => {
     vi.useFakeTimers();
     const sessionId = "session";

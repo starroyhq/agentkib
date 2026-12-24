@@ -1,4 +1,4 @@
-import { controlAttemptResult } from "./control-attempt-facts";
+import { controlAttemptResult, hasControlAcceptanceCounterevidence } from "./control-attempt-facts";
 import { stableJson } from "./control-fingerprint";
 
 export type Fact = Record<string, unknown>;
@@ -101,7 +101,6 @@ export function replayQueueEffectReceipt(
   const retained = readQueueFact(typeof current.evidence === "string" ? current.evidence : null);
   const previous = readQueueFact(typeof current.result === "string" ? current.result : null);
   const kind = receiptKind(retained);
-  const nativeClaim = native && current.claim_version === 1;
   const scope = {
     operation: retained?.operation,
     requestId: current.request_id,
@@ -112,6 +111,11 @@ export function replayQueueEffectReceipt(
     expectedRevision: retained?.expectedRevision,
     runtimeBootId: retained?.runtimeBootId,
   };
+  const nativeClaim =
+    native &&
+    current.claim_version === 1 &&
+    !!retained &&
+    !hasControlAcceptanceCounterevidence(retained, scope);
   // Reconciliation may observe an old native DSH claim from a new boot. It
   // names the exact persisted claim and can only settle an in-flight attempt.
   const recovering =

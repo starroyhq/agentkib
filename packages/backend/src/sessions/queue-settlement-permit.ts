@@ -21,7 +21,12 @@ export type QueueSettlementPermit = {
 };
 const settlementTransactions = new WeakMap<
   TransitionPermit,
-  { database: DatabaseSync; live: () => boolean; recheck?: () => boolean }
+  {
+    database: DatabaseSync;
+    live: () => boolean;
+    recheck?: () => boolean;
+    expectedRecord?: () => string | undefined;
+  }
 >();
 
 let settlementAuthorityRegistered = false;
@@ -34,12 +39,14 @@ export function registerQueueSettlementAuthority() {
     database: DatabaseSync,
     decision: QueueSettlementPermit,
     recheck?: () => boolean,
+    expectedRecord?: () => string | undefined,
   ): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
     settlementTransactions.set(decision.permit, {
       database,
       live: captureManagedWriteEpoch(database),
       recheck,
+      expectedRecord,
     });
     return Object.freeze(decision);
   };
@@ -83,6 +90,7 @@ export function consumeQueueSettlementPermit(
     proof.target.key !== scope ||
     issued?.database !== database ||
     !issued.live() ||
+    (proof.transition !== "settle-delivery" && issued.expectedRecord?.() !== stableJson(after)) ||
     current.requestId !== (expected === "pending" ? proof.nextId : item.requestId)
   )
     throw new Error("transition-permit-mismatch");

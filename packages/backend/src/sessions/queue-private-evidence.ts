@@ -750,30 +750,30 @@ export function appendQueueProof(
   return { ...event, digest: nextDigest };
 }
 
-/** The queue committer invokes this only after validating the exact withdrawal delta. */
-export function commitQueueWithdrawalProof(
-  db: DatabaseSync,
-  item: Facts,
-  envelope: Envelope,
-): QueueProof | undefined {
+/** Verify the original chain before publishing any part of the withdrawal. */
+export function commitQueueWithdrawalProof(db: DatabaseSync, item: Facts, envelope: Envelope) {
   if (!usesQueuePrivateEvidence(envelope.executionMode)) return;
   const chain = readQueuePrivateEvidence(db, item, envelope);
   if (chain.status !== "verified") throw new Error("control-outcome-unconfirmed");
   const before = personalQueueClaim(db, chain.root.requestId);
   if (!before) throw new Error("control-outcome-unconfirmed");
   const proof = appendQueueProof(db, chain, envelope, item, "withdraw");
-  const after = personalQueueClaim(db, chain.root.requestId);
   const evidence = {
     ...readQueueFact(before.evidence),
     queueTailV1: { requestId: envelope.requestId, digest: proof.digest },
   };
-  if (
-    !after ||
-    stableJson({ ...after, evidence: readQueueFact(after.evidence) }) !==
-      stableJson({ ...before, evidence })
-  )
-    throw new Error("control-outcome-unconfirmed");
-  return proof;
+  return {
+    proof,
+    verify() {
+      const after = personalQueueClaim(db, chain.root.requestId);
+      if (
+        !after ||
+        stableJson({ ...after, evidence: readQueueFact(after.evidence) }) !==
+          stableJson({ ...before, evidence })
+      )
+        throw new Error("control-outcome-unconfirmed");
+    },
+  };
 }
 
 export function recordMigratedQueueRoot(

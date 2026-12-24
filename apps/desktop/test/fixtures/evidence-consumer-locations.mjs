@@ -152,7 +152,10 @@ const locations = {
     ],
   ],
   "queue.settle": [
-    ["sessions/queue-store-commit.ts", "if (!item || changed.length !== 1) return false;"],
+    [
+      "sessions/queue-store-commit.ts",
+      "return matches(after, acceptedSettlementState(before, intent.itemId));",
+    ],
     [
       "sessions/serial-queue-dispatch.ts",
       "const scopeMatches = belongsToScheduledSend(row, evidence, request, scope);",
@@ -174,7 +177,7 @@ const locations = {
       "sessions/queue-store-commit.ts",
       "return validControlWithdrawal(database, before, after, intent, currentBoot);",
     ],
-    ["sessions/queue-store-commit.ts", "insertWithdrawalReceipt(database, withdrawal);"],
+    ["sessions/queue-store-commit.ts", "if (tail) tail.verify();"],
     [
       "sessions/worker-queue-withdrawal.ts",
       "if (!serialPersonalQueueIsVerified(database, state.work, item, scope, facts)) continue;",

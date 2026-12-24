@@ -520,6 +520,22 @@ export function personalQueueAttemptFacts(
     : "unverified";
 }
 
+export function ownsSerialQueueItem(
+  db: DatabaseSync,
+  work: readonly RecordValue[],
+  item: RecordValue,
+  scope: PersonalQueueScope,
+  history = queueEvidenceSnapshot(db, work, scope),
+) {
+  const H = history.ownership([item.id, item.requestId, item.originRequestId], {
+    requireOrigin: true,
+  });
+  return (
+    transitionAuthority({ kind: "facts", facts: { ...permits, H }, action: "admit" }).effect ===
+    "allow-admit"
+  );
+}
+
 export function serialPersonalQueueIsVerified(
   db: DatabaseSync,
   work: readonly RecordValue[],
@@ -532,14 +548,7 @@ export function serialPersonalQueueIsVerified(
   if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;
   // A current item by itself cannot replace its original local admission.
   // Reclaimed DSH items are instead anchored by the native migration journal.
-  const H = history.ownership([item.id, item.requestId, item.originRequestId], {
-    requireOrigin: true,
-  });
-  if (
-    transitionAuthority({ kind: "facts", facts: { ...permits, H }, action: "admit" }).effect !==
-    "allow-admit"
-  )
-    return false;
+  if (!ownsSerialQueueItem(db, work, item, scope, history)) return false;
   if (!serialQueueLineageVerified(db, item, scope, history.submissionsFor(item.id))) return false;
   for (const id of new Set([item.id, item.originRequestId])) {
     if (typeof id !== "string") continue;

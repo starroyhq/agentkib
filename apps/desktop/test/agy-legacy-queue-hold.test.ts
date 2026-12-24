@@ -1163,7 +1163,7 @@ it.each(["archive", "ordinary"] as const)(
   },
 );
 
-it.each(["ignore", "rewrite", "roll back before stage"] as const)(
+it.each(["ignore", "rewrite", "roll back before stage", "restore after receipt"] as const)(
   "requires the committed private withdrawal tail even when the target delta is exact (%s)",
   async (fault) => {
     const f = await fixture("ordinary");
@@ -1226,10 +1226,20 @@ it.each(["ignore", "rewrite", "roll back before stage"] as const)(
         db.exec(`CREATE TEMP TRIGGER matrix_ignore_tail BEFORE UPDATE OF evidence ON main.managed_commands
           WHEN json_extract(NEW.evidence,'$.queueTailV1.requestId') IS NOT json_extract(OLD.evidence,'$.queueTailV1.requestId')
           BEGIN SELECT RAISE(IGNORE); END`);
-      else
+      else if (fault === "rewrite")
         db.exec(`CREATE TEMP TRIGGER matrix_rewrite_tail AFTER UPDATE OF evidence ON main.managed_commands
           WHEN json_extract(NEW.evidence,'$.queueTailV1.requestId') IS NOT json_extract(OLD.evidence,'$.queueTailV1.requestId')
           BEGIN UPDATE managed_commands SET evidence=OLD.evidence WHERE request_id=NEW.request_id; END`);
+      else {
+        db.exec(
+          "CREATE TEMP TABLE matrix_original_tail AS SELECT request_id,evidence FROM managed_commands",
+        );
+        db.exec(`CREATE TEMP TRIGGER matrix_rewrite_tail AFTER INSERT ON main.managed_commands
+          WHEN json_extract(NEW.evidence,'$.queueProofV1.kind')='withdraw'
+          BEGIN UPDATE managed_commands SET evidence=(
+            SELECT evidence FROM matrix_original_tail WHERE request_id=managed_commands.request_id
+          ) WHERE request_id=json_extract(NEW.evidence,'$.queueProofV1.originRequestId'); END`);
+      }
       expect(() => {
         expect(command.apply(state, db, () => {})).toMatchObject({ accepted: true });
         if (fault === "roll back before stage") {
@@ -1239,6 +1249,7 @@ it.each(["ignore", "rewrite", "roll back before stage"] as const)(
         submitter.stage(state, command.intent!());
         submitter.commit();
       }).toThrow("control-outcome-unconfirmed");
+      db.exec("COMMIT");
     } finally {
       if (db.isTransaction) db.exec("ROLLBACK");
       db.close();

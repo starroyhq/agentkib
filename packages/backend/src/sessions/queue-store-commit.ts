@@ -28,6 +28,7 @@ import {
   type SerialQueueScope,
 } from "./serial-queue-requests";
 import type { PersonalSendAdmission } from "./queue-personal-send";
+import { ownsSerialQueueItem } from "./personal-queue-attempt-facts";
 import { serialQueueAddition } from "./serial-queue-input";
 import {
   consumeQueueRefusedWithdrawal,
@@ -434,12 +435,19 @@ function validControlWithdrawal(
     );
   }
   const target = { ...scope, executionMode: serialQueueExecutionModes[scope.agent] };
+  const access = serialQueueItemAccess(
+    item,
+    !serialQueueMode(target.executionMode),
+    isNativeQueue(scope),
+  );
   return (
     (item.status === "pending" || item.status === "unknown") &&
+    !access.unconfirmed &&
     validWithdrawalAttachment(database, item, receipt) &&
     mayWithdrawQueueItem(database, before.work, item, target) &&
     (!usesQueuePrivateEvidence(target.executionMode) ||
-      readQueuePrivateEvidence(database, item, target).status === "verified") &&
+      (ownsSerialQueueItem(database, before.work, item, target) &&
+        readQueuePrivateEvidence(database, item, target).status === "verified")) &&
     matches(
       after.work,
       before.work.filter((prior) => prior !== item),
@@ -490,22 +498,8 @@ function exactWithdrawalSettlements(
   );
 }
 
-function insertWithdrawalReceipt(
-  database: DatabaseSync,
-  { receipt, original, scope, action }: QueueWithdrawalCommit,
-) {
-  const proof =
-    action === "withdraw" &&
-    commitQueueWithdrawalProof(database, original, {
-      ...receipt,
-      key: scope.key,
-      nativeId: scope.nativeId,
-      workspaceId: scope.workspaceId,
-      executionMode: serialQueueExecutionModes[scope.agent],
-    });
-  const expected = withdrawalReceiptRow(
-    proof ? { ...receipt, evidence: { ...receipt.evidence, queueProofV1: proof } } : receipt,
-  );
+function insertWithdrawalReceipt(database: DatabaseSync, receipt: ControlReceiptWrite) {
+  const expected = withdrawalReceiptRow(receipt);
   const statement = database.prepare(`INSERT INTO managed_commands
     (request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version)
     VALUES(?,?,?,'resolved',?,?,?,1)`);
@@ -533,13 +527,29 @@ function commitQueueWithdrawal(
   consumeTransitionPermit(permit, action, subject, writes);
   database.exec("SAVEPOINT serial_queue_withdrawal");
   try {
+    const { receipt, original, scope: target } = withdrawal;
+    // A released root checks earlier settlements against the stored queue row.
+    // Advance its conditional tail while that row still contains the original item.
+    const tail =
+      action === "withdraw" &&
+      commitQueueWithdrawalProof(database, original, {
+        ...receipt,
+        key: target.key,
+        nativeId: target.nativeId,
+        workspaceId: target.workspaceId,
+        executionMode: serialQueueExecutionModes[target.agent],
+      });
     if (!writeQueueStoreRecord(database, scope, previous, verified)) throw refusals();
-    insertWithdrawalReceipt(database, withdrawal);
+    insertWithdrawalReceipt(
+      database,
+      tail ? { ...receipt, evidence: { ...receipt.evidence, queueProofV1: tail.proof } } : receipt,
+    );
     if (
       database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(scope)
         ?.record !== verified
     )
       throw refusals();
+    if (tail) tail.verify();
     database.exec("RELEASE serial_queue_withdrawal");
     return true;
   } catch (error) {
@@ -684,6 +694,39 @@ function validSettledRequests(
   return matches(after, all) || matches(after, all.slice(-200));
 }
 
+function acceptedSettlementRevision(state: ClaudeHostState) {
+  return state.revision + (state.usageLimit ? 2 : 1);
+}
+
+function acceptedSettlementState(
+  state: ClaudeHostState,
+  itemId: string,
+): ClaudeHostState | undefined {
+  const item = state.work.find(({ id }) => id === itemId);
+  if (item?.kind !== "queue" || item.status !== "dispatched") return;
+  const origin = item.originRequestId;
+  const prior = state.settledRequests ?? [];
+  return {
+    ...state,
+    revision: acceptedSettlementRevision(state),
+    ...(state.usageLimit && { usageLimit: null }),
+    settledRequests: origin && !prior.includes(origin) ? [...prior, origin] : prior,
+    work: state.work.map((other) =>
+      other === item
+        ? {
+            ...item,
+            status: "succeeded",
+            usage: null,
+            input:
+              item.requiresAttachments && Array.isArray(item.input)
+                ? item.input.filter(isQueuedAcpAttachmentReference)
+                : "",
+          }
+        : other,
+    ),
+  };
+}
+
 function validQueueEffect(
   database: DatabaseSync,
   scope: string,
@@ -709,6 +752,8 @@ function validQueueEffect(
   if (control && control.scope.key !== scope) return false;
   if (action === "withdraw" && (intent.withdrawalReceipt || control))
     return validControlWithdrawal(database, before, after, intent, currentBoot);
+  if (action === "settle" && intent.proof.transition === "settle-delivery")
+    return matches(after, acceptedSettlementState(before, intent.itemId));
   const receipt = control && readQueueControl(database, control);
   if (control && (!receipt || receipt.evidence.archivedQueueDiscard !== undefined)) return false;
   if (
@@ -827,30 +872,6 @@ function validQueueEffect(
     return exactWithdrawalSettlements(before, after, item);
   } else {
     if (added.length || removed.length) return false;
-    if (action === "settle" && intent.proof.transition === "settle-delivery") {
-      const item = oldItems.get(intent.itemId);
-      if (!item || changed.length !== 1) return false;
-      const prior = before.settledRequests ?? [];
-      const origin = item.originRequestId;
-      if (
-        !matches(
-          after.settledRequests,
-          origin && !prior.includes(origin) ? [...prior, origin] : prior,
-        )
-      )
-        return false;
-      // Accepted serial settlement completes queued work and may clear a quota hold.
-      // Pause, goal and automatic-work accounting belong to their own transitions.
-      if (
-        item.kind !== "queue" ||
-        !fieldsOnly(before, after, ["revision", "work", "settledRequests", "usageLimit"]) ||
-        after.revision !== before.revision + (before.usageLimit ? 2 : 1) ||
-        !(before.usageLimit
-          ? after.usageLimit === null
-          : matches(before.usageLimit, after.usageLimit))
-      )
-        return false;
-    }
     for (const item of changed) {
       const prior = oldItems.get(item.id)!;
       if ("itemId" in intent && item.id !== intent.itemId) return false;
@@ -1112,7 +1133,7 @@ export function beginQueueStoreCommit(
       const needsDelta =
         intent?.action === "reorder" ||
         intent?.action === "withdraw" ||
-        (intent?.action === "settle" && intent.proof.transition !== "preserve");
+        intent?.action === "settle";
       if (record === verified && !needsDelta) return;
       if (persisted) {
         // The same serialized record describes the delta and reaches the SQL row guard.
@@ -1121,9 +1142,13 @@ export function beginQueueStoreCommit(
         const changed = !fieldsOnly(before, after, ["revision"]);
         const revision = before.revision;
         const nextRevision = after.revision;
+        const revisionLimit =
+          intent?.action === "settle" && intent.proof.transition === "settle-delivery"
+            ? acceptedSettlementRevision(before)
+            : revision + (intent?.action === "normalize" ? 2 : 1);
         if (
           nextRevision < revision ||
-          nextRevision > revision + (intent?.action === "normalize" ? 2 : 1) ||
+          nextRevision > revisionLimit ||
           (changed &&
             intent?.action !== "normalize" &&
             intent?.action !== "settle" &&
@@ -1262,8 +1287,23 @@ function writeQueueStoreRecord(
   }
   const ticket = Object.freeze({});
   queueCommitTickets.set(ticket, { database, sessionId, before: previous ?? null, after: record });
-  commitQueueRow(database, sessionId, previous ?? null, record, ticket);
-  return true;
+  database.exec("SAVEPOINT managed_serial_queue_row");
+  try {
+    commitQueueRow(database, sessionId, previous ?? null, record, ticket);
+    if (
+      database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(sessionId)
+        ?.record !== record
+    )
+      throw refusals();
+    database.exec("RELEASE managed_serial_queue_row");
+    return true;
+  } catch (error) {
+    if (database.isTransaction)
+      database.exec("ROLLBACK TO managed_serial_queue_row; RELEASE managed_serial_queue_row");
+    throw error;
+  } finally {
+    queueCommitTickets.delete(ticket);
+  }
 }
 
 /** Policy and withdrawal owners already hold a ledger transaction with the original row locked. */

@@ -4,7 +4,11 @@ import {
   queueSettlementSubject,
   type QueueSettlementPermit,
 } from "./queue-settlement-permit";
-import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
+import {
+  readQueuePrivateEvidence,
+  synchronousQueueRefusalProof,
+  usesQueuePrivateEvidence,
+} from "./queue-private-evidence";
 import { isHeldAgyDraft, queueReportCustody, queueWorkLifecycle } from "./agy-legacy-queue-hold";
 import { observeAttempt, permits } from "./evidence-adjudication";
 import {
@@ -31,6 +35,7 @@ import {
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
+  ownsSerialQueueItem,
   serialPersonalQueueIsVerified,
   serialQueueReplacementIsVerifiable,
   type PersonalQueueScope,
@@ -420,7 +425,13 @@ export function authorizeSerialQueueChange(
     action,
     subject,
     inTransaction: database.isTransaction,
-    owned: before.every((item) => state.work.includes(item)),
+    owned: before.every(
+      (item) =>
+        state.work.includes(item) &&
+        (action !== "withdraw" ||
+          !usesQueuePrivateEvidence(scope.executionMode) ||
+          ownsSerialQueueItem(database, state.work, item, scope)),
+    ),
     writes,
   });
   if (decision.effect !== "allow-queue-change") throw new Error("control-outcome-unconfirmed");
@@ -522,6 +533,7 @@ function settleCurrentSerialAttempt(
   database: DatabaseSync,
   { original, request, target, result, attempt }: SerialSettlement,
   issue: (permit: QueueSettlementPermit) => void,
+  expectedRecord: () => string | undefined,
 ): "accepted" | "rotated" | "unresolved" | "superseded" {
   if (
     request.requestId !== original.requestId ||
@@ -571,7 +583,12 @@ function settleCurrentSerialAttempt(
   if (!permit) throw new Error("control-outcome-unconfirmed");
   const bind = (recheck?: () => boolean) =>
     issue(
-      bindQueueSettlementPermit(database, { permit, transition, target, request, nextId }, recheck),
+      bindQueueSettlementPermit(
+        database,
+        { permit, transition, target, request, nextId },
+        recheck,
+        expectedRecord,
+      ),
     );
   if (transition === "settle-delivery") {
     const originalState = structuredClone(state);
@@ -642,11 +659,13 @@ export function adjudicateSerialSettlement(
   settlement: SerialSettlement,
 ) {
   let proof: QueueSettlementPermit | undefined;
+  let expectedRecord: string | undefined;
   const verdict = settleCurrentSerialAttempt(
     state,
     database,
     settlement,
     (permit) => (proof = permit),
+    () => expectedRecord,
   );
   let { rejection } = settlement;
   let schedulePaused = false;
@@ -660,6 +679,7 @@ export function adjudicateSerialSettlement(
       settlement.heldByLead,
     );
     schedulePaused = paused || settlement.attempt.revoked || verdict === "unresolved";
+    expectedRecord = stableJson(state);
   }
   return { verdict, rejection, schedulePaused, proof };
 }

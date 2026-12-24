@@ -320,6 +320,134 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     expect(read).toHaveBeenCalledTimes(2);
   });
 
+  describe.each(["capture", "recheck"] as const)("%s environment snapshot", (operation) => {
+    function checkSecondRound(secondRound: OpenCodeBindingInputs) {
+      const original = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+      const read = vi.fn(readCurrent).mockReturnValueOnce(current).mockReturnValueOnce(secondRound);
+      const result =
+        operation === "capture"
+          ? captureOpenCodeBinding(read, observeTestArtifact)
+          : recheckOpenCodeBinding(original, read, observeTestArtifact);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(result.fingerprint).toBe(original.fingerprint);
+      expect(result.database).toEqual(original.database);
+      expect(result.selector.path).toBe(database);
+      expect(selectOpenCodeDatabase(result.environment, result.cwd).path).toBe(database);
+      return result;
+    }
+
+    it("rechecks a stable environment", () => {
+      writeFileSync(database, "same contents");
+      checkSecondRound({ ...current, environment: { ...current.environment } });
+    });
+
+    it("refuses a change already present at the start of the second round", () => {
+      writeFileSync(database, "same contents");
+      const alternate = join(dirname(database), "other.db");
+      copyFileSync(database, alternate);
+      expect(() =>
+        checkSecondRound({
+          ...current,
+          environment: { ...current.environment, OPENCODE_DB: alternate },
+        }),
+      ).toThrow("physical-target-unverified");
+    });
+
+    it.each(["environment reference", "database value", "live environment"] as const)(
+      "keeps the verified database when the %s changes within the second round",
+      (change) => {
+        writeFileSync(database, "same contents");
+        const alternate = join(dirname(database), "other.db");
+        copyFileSync(database, alternate);
+        const environment = { ...current.environment, OPENCODE_DB: database };
+        const alternateEnvironment = { ...environment, OPENCODE_DB: alternate };
+        const target = current.authorization.target;
+        const readDatabase = vi.fn().mockReturnValueOnce(database).mockReturnValue(alternate);
+        const readEnvironment = vi
+          .fn()
+          .mockReturnValueOnce(environment)
+          .mockReturnValue(alternateEnvironment);
+        const observeGrantParent = vi.fn(() => {
+          environment.OPENCODE_DB = alternate;
+          return target.parent;
+        });
+        let secondRound: OpenCodeBindingInputs = { ...current, environment };
+
+        if (change === "environment reference") {
+          Object.defineProperty(secondRound, "environment", { get: readEnvironment });
+        } else if (change === "database value") {
+          Object.defineProperty(environment, "OPENCODE_DB", {
+            get: readDatabase,
+            enumerable: true,
+          });
+        } else {
+          secondRound = {
+            ...secondRound,
+            authorization: {
+              ...current.authorization,
+              target: Object.defineProperty({ ...target }, "parent", { get: observeGrantParent }),
+            },
+          };
+        }
+        const result = checkSecondRound(secondRound);
+        expect(result.environment.OPENCODE_DB).toBe(database);
+        if (change === "environment reference") expect(readEnvironment).toHaveBeenCalledTimes(1);
+        if (change === "database value") expect(readDatabase).toHaveBeenCalledTimes(1);
+        if (change === "live environment") {
+          expect(observeGrantParent).toHaveBeenCalled();
+          expect(environment.OPENCODE_DB).toBe(alternate);
+        }
+      },
+    );
+
+    it.each([
+      "cannot acquire",
+      "cannot enumerate",
+      "cannot read",
+      "key removed",
+      "key added",
+      "non-string value",
+      "inherited launch value",
+    ])("refuses an incomplete environment snapshot when the source %s", (failure) => {
+      const environment = { ...current.environment };
+      const sourceFailure = () => {
+        throw new Error("private snapshot input");
+      };
+      if (failure === "inherited launch value") {
+        Object.setPrototypeOf(environment, { OPENCODE_CHANNEL: "inherited-channel" });
+      } else if (failure === "cannot read") {
+        Object.defineProperty(environment, "OPENCODE_CHANNEL", {
+          get: sourceFailure,
+          enumerable: true,
+        });
+      } else if (failure === "non-string value") {
+        Object.defineProperty(environment, "OPENCODE_CHANNEL", { value: null, enumerable: true });
+      } else if (failure === "key added" || failure === "key removed") {
+        Object.defineProperty(environment, "FIXTURE_ENV_CHANGE", {
+          enumerable: true,
+          get() {
+            if (failure === "key added") environment.FIXTURE_ADDED_AFTER_COPY = "fixture";
+            else delete environment.OPENCODE_DB;
+            return "fixture";
+          },
+        });
+      }
+      const secondRound: OpenCodeBindingInputs = {
+        ...current,
+        environment:
+          failure === "cannot enumerate"
+            ? new Proxy(environment, { ownKeys: sourceFailure })
+            : environment,
+      };
+      if (failure === "cannot acquire") {
+        Object.defineProperty(secondRound, "environment", { get: sourceFailure });
+      }
+      expect(() => checkSecondRound(secondRound)).toThrow(
+        expect.objectContaining({ name: "OpenCodeBindingError", reason: "environment-changed" }),
+      );
+    });
+  });
+
   it("rejects same-byte replacement of the selected file", () => {
     writeFileSync(database, "same");
     const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);

@@ -26,6 +26,38 @@ const pathEnvironment = [
   "OPENCODE_DISABLE_CHANNEL_DB",
 ] as const;
 
+/** Sample each value once, and require a complete inventory before publishing the copy. */
+export function captureOpenCodeEnvironment(read: () => OpenCodeEnvironment): OpenCodeEnvironment {
+  const reason = "environment-changed";
+  try {
+    const source = read();
+    if (!source || typeof source !== "object" || Array.isArray(source)) {
+      throw new OpenCodeBindingError(reason);
+    }
+    const keys = Object.getOwnPropertyNames(source);
+    const snapshot: Record<string, string | undefined> = Object.create(null);
+    for (const key of keys) {
+      const value = source[key];
+      if (typeof value !== "string" && !(value === undefined && Object.hasOwn(source, key))) {
+        throw new OpenCodeBindingError(reason);
+      }
+      snapshot[key] = value;
+    }
+    const currentKeys = Object.getOwnPropertyNames(source);
+    if (
+      keys.length !== currentKeys.length ||
+      currentKeys.some((key) => !Object.hasOwn(snapshot, key)) ||
+      pathEnvironment.some((key) => !Object.hasOwn(snapshot, key) && key in source)
+    ) {
+      throw new OpenCodeBindingError(reason);
+    }
+    return Object.freeze(snapshot);
+  } catch {
+    // The source may contain private values or throw while only part of it has been read.
+    throw new OpenCodeBindingError(reason);
+  }
+}
+
 // The static config subset and launch policy use the same fixed O1b controls.
 const launchPolicy = Object.freeze({
   PATH: "/usr/bin:/bin",

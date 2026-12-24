@@ -15,6 +15,7 @@ import {
   type OpenCodePathIdentity,
 } from "./physical";
 import {
+  captureOpenCodeEnvironment,
   openCodeEffectiveRoots,
   openCodeLaunchEnvironment,
   selectOpenCodeDatabase,
@@ -205,7 +206,9 @@ function captureP0(
   ]);
   if (baseline) assertEvidence("artifact", baseline.evidence.artifact, artifactKey);
 
-  const selector = selectOpenCodeDatabase(input.environment, cwd.path, input.databasePathOptions);
+  // P0 and its subsequent P1 must agree on every input that the launch can consume.
+  const environmentSnapshot = captureOpenCodeEnvironment(() => input.environment);
+  const selector = selectOpenCodeDatabase(environmentSnapshot, cwd.path, input.databasePathOptions);
   assertTargetGrant(selector.path, grant);
   const database = observeOpenCodeDatabase(selector.path);
   if (openCodePathKey(database.parent) !== openCodePathKey(grant.parent)) {
@@ -217,8 +220,8 @@ function captureP0(
   ]);
   if (baseline) assertEvidence("physical", baseline.evidence.physical, physicalKey);
 
-  const roots = openCodeEffectiveRoots(input.environment, cwd.path);
-  const directories = sideEffectDirectories(roots, input.environment);
+  const roots = openCodeEffectiveRoots(environmentSnapshot, cwd.path);
+  const directories = sideEffectDirectories(roots, environmentSnapshot);
   const selectorKey = digest([
     selector.path,
     selector.branch,
@@ -228,7 +231,8 @@ function captureP0(
     directories,
   ]);
   if (baseline) assertEvidence("selector", baseline.evidence.selector, selectorKey);
-  const environment = openCodeLaunchEnvironment(input.environment);
+  const environment = openCodeLaunchEnvironment(environmentSnapshot);
+  assertEvidence("selector", selector.path, selectOpenCodeDatabase(environment, cwd.path).path);
 
   return {
     cwd: cwd.path,

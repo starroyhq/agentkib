@@ -126,6 +126,43 @@ describe("OpenCode 1.18.32 static configuration evidence", () => {
     expect(JSON.stringify(observed)).not.toContain("P synthetic instruction");
   });
 
+  it("samples the fixed home instruction file independently of a custom Claude directory", () => {
+    const { input, reader, file, reads } = fixture();
+    const homeInstruction = `${environment.HOME}/.claude/CLAUDE.md`;
+    const customDirectory = "/fixture/custom-claude";
+    const customInstruction = `${customDirectory}/CLAUDE.md`;
+    const customized = {
+      ...input,
+      environment: { ...input.environment, CLAUDE_CONFIG_DIR: customDirectory },
+    };
+
+    const original = observeOpenCodeConfiguration(input, reader);
+    file(customInstruction, "Custom Claude instructions");
+    const customOnly = observeOpenCodeConfiguration(customized, reader);
+    expect(customOnly.fingerprint).toBe(original.fingerprint);
+    expect(customOnly.sources).toContainEqual({
+      path: homeInstruction,
+      role: "instruction",
+      kind: "missing",
+    });
+
+    file(homeInstruction, "Fixed OpenCode instructions");
+    const withHomeInstruction = observeOpenCodeConfiguration(customized, reader);
+    expect(withHomeInstruction.fingerprint).not.toBe(original.fingerprint);
+    expect(withHomeInstruction.sources).toContainEqual(
+      expect.objectContaining({
+        path: homeInstruction,
+        role: "instruction",
+        kind: "file",
+      }),
+    );
+    expect(observeOpenCodeConfiguration(input, reader).fingerprint).toBe(
+      withHomeInstruction.fingerprint,
+    );
+    expect(reads).toContain(homeInstruction);
+    expect(reads).not.toContain(customInstruction);
+  });
+
   it("observes explicit paths, project ancestry, HOME and project discovery in pinned merge order", () => {
     const { input, reader, file, directory } = fixture();
     const subdirectory = `${CWD}/child`;

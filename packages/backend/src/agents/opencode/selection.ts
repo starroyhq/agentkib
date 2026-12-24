@@ -64,16 +64,19 @@ export function selectOpenCodeDatabase(
     throw new OpenCodeBindingError("physical-target-unverified");
   }
   const database = checkedEnvironmentValue(environment.OPENCODE_DB) || "opencode.db";
-  if (database === ":memory:") {
+  // A creation candidate must name a file even when normalization would erase its terminal dot.
+  const lastComponent = database.slice(database.lastIndexOf("/") + 1);
+  if (
+    database === ":memory:" ||
+    !lastComponent ||
+    lastComponent === "." ||
+    lastComponent === ".."
+  ) {
     throw new OpenCodeBindingError("physical-target-unverified");
   }
   if (posix.isAbsolute(database)) {
-    // SQLite receives this branch verbatim. An intermediate parent traversal
-    // could change the kernel's physical target before lexical normalization.
-    if (
-      database.endsWith("/") ||
-      database.split("/").some((part) => part === "." || part === "..")
-    ) {
+    // SQLite receives the absolute branch verbatim, so intermediate dot segments are unproved.
+    if (database.split("/").some((part) => part === "." || part === "..")) {
       throw new OpenCodeBindingError("physical-target-unverified");
     }
     return Object.freeze({

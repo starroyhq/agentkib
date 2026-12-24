@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -8,10 +9,11 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createOpenCodeArtifactObserver,
@@ -24,6 +26,24 @@ import {
   type OpenCodeBindingInputs,
 } from "../../../packages/backend/src/agents/opencode/binding";
 import { inspectOpenCodePath } from "../../../packages/backend/src/agents/opencode/physical";
+import { selectOpenCodeDatabase } from "../../../packages/backend/src/agents/opencode/selection";
+import { o1bCases, o1bEnvironment, o1bRoot } from "./fixtures/opencode-1x-o1b";
+
+const commandAttempt = vi.hoisted(() =>
+  vi.fn(() => {
+    throw new Error("unexpected native command in binding test");
+  }),
+);
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  exec: commandAttempt,
+  execFile: commandAttempt,
+  execSync: commandAttempt,
+  execFileSync: commandAttempt,
+  fork: commandAttempt,
+  spawn: commandAttempt,
+  spawnSync: commandAttempt,
+}));
 
 const fakeRuntime = { platform: "darwin", arch: "arm64" } as const;
 const artifactBytes = Buffer.alloc(64);
@@ -52,7 +72,18 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     return inspectOpenCodePath(path, "preview-required")!.identity;
   }
 
+  function initProject(project: string) {
+    directory(join(project, ".git", "objects"));
+    directory(join(project, ".git", "refs"));
+    writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(
+      join(project, ".git", "config"),
+      "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n",
+    );
+  }
+
   beforeEach(() => {
+    commandAttempt.mockClear();
     root = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-binding-")));
     const home = join(root, "home");
     const project = join(root, "project");
@@ -64,18 +95,12 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     database = join(parent.path, "opencode.db");
     modelConfig = join(config, "opencode", "config.json");
     directory(join(config, "opencode"));
-    directory(join(project, ".git", "objects"));
-    directory(join(project, ".git", "refs"));
-    writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
+    initProject(project);
     directory(home);
     directory(temp);
     writeFileSync(
       modelConfig,
       JSON.stringify({ model: "fixture/model-a", autoupdate: false, plugin: [] }),
-    );
-    writeFileSync(
-      join(project, ".git", "config"),
-      "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n",
     );
     writeFileSync(artifact, artifactBytes, { mode: 0o700 });
     current = {
@@ -113,6 +138,130 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     readCurrent = () => current;
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it("records a native command attempt before it can execute", () => {
+    expect(() => spawnSync("unused-probe")).toThrow("unexpected native command in binding test");
+    expect(commandAttempt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(o1bCases)("reconciles O1b $name against the initial target and current grant", (row) => {
+    for (const label of ["P", "Q"]) {
+      const project = join(root, label);
+      initProject(project);
+      writeFileSync(
+        join(project, "opencode.json"),
+        JSON.stringify({
+          autoupdate: false,
+          instructions: [`${label}.md`],
+        }),
+      );
+      writeFileSync(join(project, `${label}.md`), "synthetic instruction\n");
+    }
+    for (const name of [
+      "home",
+      "home2",
+      "data",
+      "data2",
+      "config",
+      "config2",
+      "state",
+      "cache",
+      "tmp",
+      "selected",
+    ]) {
+      directory(join(root, "B", name));
+    }
+    const staticModel = (file: string, model: string) => {
+      directory(dirname(file));
+      writeFileSync(file, JSON.stringify({ model, autoupdate: false, plugin: [] }));
+    };
+    staticModel(join(root, "B/config/opencode/opencode.json"), "fixture/model-b");
+    staticModel(join(root, "B/config2/opencode/opencode.json"), "fixture/xdg-config");
+    staticModel(join(root, "B/selected/opencode.json"), "fixture/other-config");
+    if (row.kind === "file") {
+      for (const [file, body] of row.fileEdits ?? []) {
+        writeFileSync(join(root, file), body.replaceAll(o1bRoot, root));
+      }
+    }
+
+    const cwd = row.kind === "file" && row.cwd ? row.cwd.replace(o1bRoot, root) : join(root, "P");
+    const environment = {
+      ...Object.fromEntries(
+        Object.entries({ ...o1bEnvironment, ...(row.kind === "file" ? row.changed : {}) }).map(
+          ([key, value]) => [key, value?.replace(o1bRoot, root)],
+        ),
+      ),
+      TMPDIR: join(root, "B/tmp"),
+      ...(row.kind === "memory" ? { OPENCODE_DB: row.opened } : {}),
+    };
+    const databasePathOptions = row.kind === "arguments" ? [row.flag] : undefined;
+    current = {
+      ...current,
+      cwd,
+      environment,
+      databasePathOptions,
+      workspace: { ...current.workspace, project: cwd, roots: [cwd] },
+    };
+
+    if (row.kind === "file") {
+      const target = join(root, row.opened);
+      const parentPath = dirname(target);
+      const initialParent = inspectOpenCodePath(parentPath, "physical-target-unverified")?.identity;
+      expect(initialParent?.kind ?? null).toBe(row.parentPresent ? "directory" : null);
+      expect(selectOpenCodeDatabase(environment, cwd)).toMatchObject({
+        path: target,
+        branch: row.branch ?? "xdg",
+      });
+
+      // Model a previously granted parent without leaving additional folders in the O1b initial layout.
+      const firstCreated = mkdirSync(parentPath, { recursive: true });
+      const parent = inspectOpenCodePath(parentPath, "physical-target-unverified")!.identity;
+      if (firstCreated) rmSync(firstCreated, { recursive: true });
+      current = {
+        ...current,
+        authorization: {
+          ...current.authorization,
+          active: false,
+          target: { kind: "data-root", root: directory(root), parent },
+        },
+      };
+      expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+        "preview-required",
+      );
+      current = { ...current, authorization: { ...current.authorization, active: true } };
+      if (row.parentPresent) {
+        const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+        expect(before.selector.path).toBe(target);
+        expect(before.database).toEqual({ parent, file: null });
+        expect(recheckOpenCodeBinding(before, readCurrent, observeTestArtifact).fingerprint).toBe(
+          before.fingerprint,
+        );
+      } else {
+        expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+          "physical-target-unverified",
+        );
+        expect(existsSync(parentPath)).toBe(false);
+      }
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        expect(existsSync(target + suffix)).toBe(false);
+      }
+    } else {
+      // O1b's memory/argument cases never selected a physical file.
+      expect(() => selectOpenCodeDatabase(environment, cwd, databasePathOptions)).toThrow(
+        "physical-target-unverified",
+      );
+      expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+        "physical-target-unverified",
+      );
+      current = { ...current, authorization: { ...current.authorization, active: false } };
+      expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+        "preview-required",
+      );
+      expect(existsSync(join(root, "B/data/opencode"))).toBe(false);
+      expect(existsSync(join(root, "B/selected/argv-file.db"))).toBe(false);
+    }
+    expect(commandAttempt).toHaveBeenCalledTimes(0);
+  });
 
   it("captures a stable binding without initializing the target or environment directories", () => {
     const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
@@ -176,6 +325,91 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
     renameSync(database, database + ".old");
     copyFileSync(database + ".old", database);
+    expect(() => recheckOpenCodeBinding(before, readCurrent, observeTestArtifact)).toThrow(
+      "physical-target-unverified",
+    );
+  });
+
+  it.each(["selector", "unusable temporary directory"])(
+    "reports replaced physical target ahead of a changed %s",
+    (change) => {
+      writeFileSync(database, "same");
+      const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+      if (change === "selector") {
+        current = {
+          ...current,
+          environment: { ...current.environment, OPENCODE_DB: "opencode.db" },
+        };
+        expect(() => recheckOpenCodeBinding(before, readCurrent, observeTestArtifact)).toThrow(
+          "environment-changed",
+        );
+      } else {
+        current = {
+          ...current,
+          environment: { ...current.environment, TMPDIR: join(root, "missing-temp") },
+        };
+      }
+      renameSync(database, database + ".old");
+      copyFileSync(database + ".old", database);
+      expect(() => recheckOpenCodeBinding(before, readCurrent, observeTestArtifact)).toThrow(
+        "physical-target-unverified",
+      );
+    },
+  );
+
+  it.each([
+    "opencode.db/",
+    "./opencode.db//",
+    "opencode.db/.",
+    "opencode.db/..",
+    ".",
+    "..",
+    "/absolute.db/",
+  ])("rejects the directory-shaped database override %s during capture and recheck", (name) => {
+    const parent = current.authorization.target.parent;
+    current = {
+      ...current,
+      authorization: {
+        ...current.authorization,
+        target: { kind: "data-root", root: parent, parent },
+      },
+    };
+    const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+    current = {
+      ...current,
+      environment: {
+        ...current.environment,
+        OPENCODE_DB: name.startsWith("/") ? parent.path + name : name,
+      },
+    };
+    expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+      "physical-target-unverified",
+    );
+    expect(() => recheckOpenCodeBinding(before, readCurrent, observeTestArtifact)).toThrow(
+      "physical-target-unverified",
+    );
+    expect(existsSync(database)).toBe(false);
+  });
+
+  it("accepts a normalized relative file but refuses a retained symlink", () => {
+    const parent = current.authorization.target.parent;
+    current = {
+      ...current,
+      environment: { ...current.environment, OPENCODE_DB: "./unused/../opencode.db" },
+      authorization: {
+        ...current.authorization,
+        target: { kind: "data-root", root: parent, parent },
+      },
+    };
+    const before = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+    expect(before.selector.path).toBe(database);
+    expect(recheckOpenCodeBinding(before, readCurrent, observeTestArtifact).fingerprint).toBe(
+      before.fingerprint,
+    );
+    symlinkSync(join(root, "unobserved"), database);
+    expect(() => captureOpenCodeBinding(readCurrent, observeTestArtifact)).toThrow(
+      "physical-target-unverified",
+    );
     expect(() => recheckOpenCodeBinding(before, readCurrent, observeTestArtifact)).toThrow(
       "physical-target-unverified",
     );
@@ -345,45 +579,52 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
   });
 });
 
-describe("OpenCode binding observation product", () => {
+describe("OpenCode binding comparison", () => {
   const baseline = {
     artifact: "artifact",
     selector: "selector",
     physical: "physical",
     configuration: "configuration",
   };
-  const stages = ["P0", "after P1", "before effect", "after effect", "before delivery"];
   const values = ["same", "changed", "missing"];
   function sample(kind: string, expected: string) {
     return kind === "same" ? expected : kind === "changed" ? "changed" : null;
   }
-  const cases = stages.flatMap((stage) =>
-    values.flatMap((artifact) =>
-      values.flatMap((selector) =>
-        values.flatMap((physical) =>
-          values.map((result) => ({ stage, artifact, selector, physical, result })),
-        ),
+  const cases = values.flatMap((artifact) =>
+    values.flatMap((selector) =>
+      values.flatMap((physical) =>
+        values.map((configuration) => ({
+          artifact,
+          selector,
+          physical,
+          configuration,
+          observed: {
+            artifact: sample(artifact, baseline.artifact),
+            selector: sample(selector, baseline.selector),
+            physical: sample(physical, baseline.physical),
+            configuration: sample(configuration, baseline.configuration),
+          },
+        })),
       ),
     ),
   );
-  expect(cases).toHaveLength(405);
+
+  it("has 81 independent inputs to the comparison predicate", () => {
+    expect(cases).toHaveLength(81);
+    expect(new Set(cases.map(({ observed }) => JSON.stringify(observed))).size).toBe(81);
+    expect(new Set(o1bCases.map(({ name }) => name)).size).toBe(42);
+  });
 
   it.each(cases)(
-    "$stage: $artifact / $selector / $physical / $result",
-    ({ artifact, selector, physical, result }) => {
-      const current = {
-        artifact: sample(artifact, baseline.artifact),
-        selector: sample(selector, baseline.selector),
-        physical: sample(physical, baseline.physical),
-        configuration: sample(result, baseline.configuration),
-      };
+    "$artifact artifact / $selector selector / $physical physical target / $configuration configuration",
+    ({ artifact, selector, physical, configuration, observed }) => {
       const expected = [
         [artifact, "unverified-artifact"],
-        [selector, "environment-changed"],
         [physical, "physical-target-unverified"],
-        [result, "configuration-unverified"],
+        [selector, "environment-changed"],
+        [configuration, "configuration-unverified"],
       ].find(([status]) => status !== "same")?.[1];
-      const check = () => assertOpenCodeBindingObservation(baseline, current);
+      const check = () => assertOpenCodeBindingObservation(baseline, observed);
       if (expected) expect(check).toThrow(expected);
       else expect(check).not.toThrow();
     },

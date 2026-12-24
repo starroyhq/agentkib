@@ -66,7 +66,12 @@ function samplePath(
   entries: PathEntry[];
   leaf: PathEntry | null;
 } {
-  if (!path.isAbsolute(name) || name !== path.normalize(name) || name.includes("\0")) {
+  if (
+    !path.isAbsolute(name) ||
+    name !== path.normalize(name) ||
+    (name !== "/" && name.endsWith("/")) ||
+    name.includes("\0")
+  ) {
     throw new OpenCodeBindingError(reason);
   }
   const entries: PathEntry[] = [];

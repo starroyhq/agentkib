@@ -352,6 +352,7 @@ function observeConfiguration(
 
   // Track the automatic candidates as well as literal project-relative references. No glob or URL input.
   observe(path.join(customDirectory ?? globalConfig, "AGENTS.md"), "instruction", "file");
+  // OpenCode 1.18.32 discovers this instruction file relative to its own HOME.
   observe(path.join(home, ".claude", "CLAUDE.md"), "instruction", "file");
   for (const file of INSTRUCTION_FILES) {
     for (const directory of fromCwd) {

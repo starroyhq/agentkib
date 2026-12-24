@@ -76,29 +76,31 @@ interface BindingObservation {
   readonly configuration: string | null;
 }
 
-const evidenceRules = [
-  ["artifact", "unverified-artifact"],
-  ["selector", "environment-changed"],
-  ["physical", "physical-target-unverified"],
-] as const;
+// Priority follows R3 §6.2 once current workspace and intent have been verified.
+const evidenceReasons = {
+  artifact: "unverified-artifact",
+  physical: "physical-target-unverified",
+  selector: "environment-changed",
+  configuration: "configuration-unverified",
+} as const;
 
 type P0Evidence = Pick<BindingObservation, "artifact" | "selector" | "physical">;
+type P0Baseline = Readonly<{ scope: string; evidence: P0Evidence }>;
 
-function assertP0Evidence(expected: P0Evidence, current: P0Evidence): void {
-  for (const [field, reason] of evidenceRules) {
-    if (!current[field] || current[field] !== expected[field]) {
-      throw new OpenCodeBindingError(reason);
-    }
-  }
+function assertEvidence(
+  field: keyof BindingObservation,
+  expected: string | null,
+  current: string | null,
+): void {
+  if (!current || current !== expected) throw new OpenCodeBindingError(evidenceReasons[field]);
 }
 
 export function assertOpenCodeBindingObservation(
   expected: BindingObservation,
   current: BindingObservation,
 ): void {
-  assertP0Evidence(expected, current);
-  if (!current.configuration || current.configuration !== expected.configuration) {
-    throw new OpenCodeBindingError("configuration-unverified");
+  for (const field of ["artifact", "physical", "selector", "configuration"] as const) {
+    assertEvidence(field, expected[field], current[field]);
   }
 }
 
@@ -146,9 +148,12 @@ function sideEffectDirectories(
   return [...directories, [home.path, openCodePathKey(home)], [temp.path, openCodePathKey(temp)]];
 }
 
-function captureP0(input: OpenCodeBindingInputs, observeArtifact: ArtifactObserver) {
+function captureP0(
+  input: OpenCodeBindingInputs,
+  observeArtifact: ArtifactObserver,
+  baseline?: P0Baseline,
+) {
   const artifact = observeArtifact(input.artifact);
-  const environment = openCodeLaunchEnvironment(input.environment);
   const { workspace, intent, authorization } = input;
   if (
     !workspace.registeredId ||
@@ -166,22 +171,64 @@ function captureP0(input: OpenCodeBindingInputs, observeArtifact: ArtifactObserv
     throw new OpenCodeBindingError("preview-required");
   }
 
-  const selector = selectOpenCodeDatabase(environment, input.cwd, input.databasePathOptions);
-  const grant = authorization.target;
-  assertTargetGrant(selector.path, grant);
-  const database = observeOpenCodeDatabase(selector.path);
-  if (openCodePathKey(database.parent) !== openCodePathKey(grant.parent)) {
-    throw new OpenCodeBindingError("physical-target-unverified");
-  }
-
   const project = directoryIdentity(workspace.project, "preview-required");
   const cwd = directoryIdentity(input.cwd, "preview-required");
   if (!contains(project.path, cwd.path)) throw new OpenCodeBindingError("preview-required");
   const workspaceRoots = [...new Set(workspace.roots)]
     .sort()
     .map((root) => openCodePathKey(directoryIdentity(root, "preview-required")));
-  const roots = openCodeEffectiveRoots(environment, cwd.path);
-  const directories = sideEffectDirectories(roots, environment);
+  const grant = authorization.target;
+  const scope = digest([
+    workspace.registeredId,
+    workspace.archiveWorkspaceId,
+    openCodePathKey(project),
+    workspaceRoots,
+    authorization.scopeEpoch,
+    authorization.scopeDigest,
+    grant.kind,
+    grant.kind === "database" ? grant.path : openCodePathKey(grant.root),
+    [...new Set(authorization.actions)].sort(),
+    intent.sourceSessionId,
+    intent.target,
+    intent.action,
+    intent.includePreCompactionHistory,
+  ]);
+  if (baseline && baseline.scope !== scope) throw new OpenCodeBindingError("preview-required");
+
+  const artifactKey = digest([
+    openCodePathKey(artifact.identity),
+    artifact.record.source,
+    artifact.record.distribution,
+    artifact.record.releaseDigest,
+    artifact.record.executableDigest,
+    artifact.record.version,
+  ]);
+  if (baseline) assertEvidence("artifact", baseline.evidence.artifact, artifactKey);
+
+  const selector = selectOpenCodeDatabase(input.environment, cwd.path, input.databasePathOptions);
+  assertTargetGrant(selector.path, grant);
+  const database = observeOpenCodeDatabase(selector.path);
+  if (openCodePathKey(database.parent) !== openCodePathKey(grant.parent)) {
+    throw new OpenCodeBindingError("physical-target-unverified");
+  }
+  const physicalKey = digest([
+    openCodePathKey(database.parent),
+    database.file ? openCodePathKey(database.file) : null,
+  ]);
+  if (baseline) assertEvidence("physical", baseline.evidence.physical, physicalKey);
+
+  const roots = openCodeEffectiveRoots(input.environment, cwd.path);
+  const directories = sideEffectDirectories(roots, input.environment);
+  const selectorKey = digest([
+    selector.path,
+    selector.branch,
+    selector.database,
+    selector.dataRoot,
+    selector.cwd === null ? null : openCodePathKey(cwd),
+    directories,
+  ]);
+  if (baseline) assertEvidence("selector", baseline.evidence.selector, selectorKey);
+  const environment = openCodeLaunchEnvironment(input.environment);
 
   return {
     cwd: cwd.path,
@@ -192,42 +239,11 @@ function captureP0(input: OpenCodeBindingInputs, observeArtifact: ArtifactObserv
     selector,
     environment,
     configurationFacts: Object.freeze({ ...input.configurationFacts }),
-    scope: digest([
-      workspace.registeredId,
-      workspace.archiveWorkspaceId,
-      openCodePathKey(project),
-      workspaceRoots,
-      authorization.scopeEpoch,
-      authorization.scopeDigest,
-      grant.kind,
-      grant.kind === "database" ? grant.path : openCodePathKey(grant.root),
-      [...new Set(authorization.actions)].sort(),
-      intent.sourceSessionId,
-      intent.target,
-      intent.action,
-      intent.includePreCompactionHistory,
-    ]),
+    scope,
     evidence: Object.freeze({
-      artifact: digest([
-        openCodePathKey(artifact.identity),
-        artifact.record.source,
-        artifact.record.distribution,
-        artifact.record.releaseDigest,
-        artifact.record.executableDigest,
-        artifact.record.version,
-      ]),
-      selector: digest([
-        selector.path,
-        selector.branch,
-        selector.database,
-        selector.dataRoot,
-        selector.cwd === null ? null : openCodePathKey(cwd),
-        directories,
-      ]),
-      physical: digest([
-        openCodePathKey(database.parent),
-        database.file ? openCodePathKey(database.file) : null,
-      ]),
+      artifact: artifactKey,
+      physical: physicalKey,
+      selector: selectorKey,
     }),
   };
 }
@@ -296,17 +312,12 @@ function collectBinding(
   observeArtifact: ArtifactObserver,
   original?: OpenCodeBinding,
 ): OpenCodeBinding {
-  const initial = captureP0(readBindingInputs(readCurrent), observeArtifact);
-  if (original) {
-    if (original.rules !== OPEN_CODE_BINDING_RULES || original.scope !== initial.scope) {
-      throw new OpenCodeBindingError("preview-required");
-    }
-    assertP0Evidence(original.evidence, initial.evidence);
+  if (original && original.rules !== OPEN_CODE_BINDING_RULES) {
+    throw new OpenCodeBindingError("preview-required");
   }
+  const initial = captureP0(readBindingInputs(readCurrent), observeArtifact, original);
   const configuration = captureP1(initial);
-  const current = captureP0(readBindingInputs(readCurrent), observeArtifact);
-  if (initial.scope !== current.scope) throw new OpenCodeBindingError("preview-required");
-  assertP0Evidence(initial.evidence, current.evidence);
+  const current = captureP0(readBindingInputs(readCurrent), observeArtifact, initial);
   const currentConfiguration = captureP1(current);
   const evidence = Object.freeze({
     ...current.evidence,

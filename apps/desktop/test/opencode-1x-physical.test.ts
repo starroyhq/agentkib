@@ -39,6 +39,16 @@ describe.runIf(process.platform !== "win32")("OpenCode physical target", () => {
     expect(() => renameSync(parent, join(root, "new"))).toThrow("ENOENT");
   });
 
+  it.each(["/", "//", "/.", "/.."])(
+    "denies the directory-shaped physical target suffix %s",
+    (suffix) => {
+      expect(() => observeOpenCodeDatabase(database + suffix)).toThrow(
+        "physical-target-unverified",
+      );
+      expect(observeOpenCodeDatabase(database).file).toBeNull();
+    },
+  );
+
   it("accepts growth and regular same-parent sidecar rotation", () => {
     writeFileSync(database, "initial");
     writeFileSync(database + "-wal", "first wal");
@@ -87,7 +97,7 @@ describe.runIf(process.platform !== "win32")("OpenCode physical target", () => {
     expect(() => observeOpenCodeDatabase(database)).toThrow("physical-target-unverified");
   });
 
-  it("rejects an ancestor alias and directory or linked sidecars", () => {
+  it("rejects an ancestor alias or a directory in place of a sidecar", () => {
     writeFileSync(database, "database");
     symlinkSync(parent, join(root, "alias"));
     expect(() => observeOpenCodeDatabase(join(root, "alias", "opencode.db"))).toThrow(
@@ -95,8 +105,11 @@ describe.runIf(process.platform !== "win32")("OpenCode physical target", () => {
     );
     mkdirSync(database + "-wal");
     expect(() => observeOpenCodeDatabase(database)).toThrow("physical-target-unverified");
-    rmSync(database + "-wal", { recursive: true });
-    symlinkSync(database, database + "-shm");
+  });
+
+  it.each(["-wal", "-shm", "-journal"])("rejects a linked %s sidecar", (suffix) => {
+    writeFileSync(database, "database");
+    symlinkSync(database, database + suffix);
     expect(() => observeOpenCodeDatabase(database)).toThrow("physical-target-unverified");
   });
 });

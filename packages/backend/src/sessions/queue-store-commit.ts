@@ -17,7 +17,6 @@ import {
 import { personalQueueClaim } from "./queue-dispatch-lineage";
 import { queueFact, readQueueFact } from "./queue-evidence-row";
 import {
-  assertReceiptNumberAvailable,
   consumeLocalControlReceiptBinding,
   retainReceiptNumber,
   type ControlReceiptWrite,
@@ -1268,7 +1267,6 @@ export function beginQueueStoreCommit(
               control,
               itemId,
             } = stagedIntent;
-            assertReceiptNumberAvailable(database, receipt.requestId);
             const original = before.work.find(({ id }) => id === itemId)!;
             const action =
               receipt.evidence.archivedQueueDiscard === undefined ? "withdraw" : "discard";

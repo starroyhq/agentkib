@@ -1951,3 +1951,350 @@ it("draws composer and index separators with borders in forced colors", () => {
   expect(rail["border-block-width"]).toContain("var(--session-index-top, 0px)");
   expect(rail["border-block-width"]).toContain("var(--session-index-bottom, 0px)");
 });
+
+describe("P16 compaction visibility contrast and reduced motion", () => {
+  const compactionCss = readFileSync(
+    new URL("../../../../packages/session-ui/src/compaction-visibility.css", import.meta.url),
+    "utf8",
+  );
+
+  function splitTopLevelSelectors(raw: string): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    let start = 0;
+    const cleaned = raw.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        const part = cleaned.slice(start, i).trim().replace(/\s+/g, " ");
+        if (part) out.push(part);
+        start = i + 1;
+      }
+    }
+    const tail = cleaned.slice(start).trim().replace(/\s+/g, " ");
+    if (tail) out.push(tail);
+    return out;
+  }
+
+  function parseRuleEntries(css: string) {
+    return [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+      selectors: splitTopLevelSelectors(match[1]!),
+      values: Object.fromEntries(
+        [...match[2]!.matchAll(/([\w-]+):\s*([^;]+);/g)].map((item) => [item[1]!, item[2]!.trim()]),
+      ),
+    }));
+  }
+
+  const baseRules = parseRuleEntries(compactionCss.split("@media")[0] ?? "");
+  const contrastRules = parseRuleEntries(
+    mediaBlocksContaining(compactionCss, "(prefers-contrast: more)"),
+  );
+  const reducedMotionCss = mediaBlocksContaining(compactionCss, "(prefers-reduced-motion: reduce)");
+
+  function lastRuleValues(entries: ReturnType<typeof parseRuleEntries>, selector: string) {
+    const match = entries.filter((entry) => entry.selectors.includes(selector)).at(-1);
+    if (!match) throw new Error(`Missing compaction CSS rule for ${selector}`);
+    return match.values;
+  }
+
+  function resolvePair(
+    entries: ReturnType<typeof rulesMap>,
+    lightSelector: string,
+    darkSelector: string,
+    mode: "light" | "dark",
+    palette: Palette,
+    surfaceBase?: Color,
+  ) {
+    const values = lastRuleValues(entries, mode === "dark" ? darkSelector : lightSelector);
+    const bg = values["background-color"]
+      ? color(values["background-color"], palette)
+      : surfaceBase!;
+    const fg = color(values.color, palette);
+    return { bg, fg };
+  }
+
+  it.each([...desktopPalettes, ...webPalettes])(
+    "$name keeps P16 compaction banners, latest boundary pills, and out-of-window labels AA/AAA legible",
+    ({ name, mode, palette }) => {
+      const pageBg = color(palette["--background"], palette);
+
+      const live = resolvePair(
+        baseRules,
+        '[data-slot="compaction-live-banner"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-live-banner"]',
+        mode,
+        palette,
+      );
+      expect(contrast(live.fg, live.bg), `${name} live banner`).toBeGreaterThanOrEqual(4.5);
+
+      const awaiting = resolvePair(
+        baseRules,
+        '[data-slot="compaction-awaiting-usage-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(awaiting.fg, awaiting.bg),
+        `${name} awaiting usage hint`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      const completed = resolvePair(
+        baseRules,
+        '[data-slot="compaction-completed-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-completed-hint"]',
+        mode,
+        palette,
+      );
+      expect(contrast(completed.fg, completed.bg), `${name} completed hint`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+
+      const pill = resolvePair(
+        baseRules,
+        '[data-compaction-latest="true"] [data-compaction-pill="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-pill="true"]',
+        mode,
+        palette,
+      );
+      expect(contrast(pill.fg, pill.bg), `${name} latest boundary pill`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+
+      const detail = resolvePair(
+        baseRules,
+        '[data-compaction-latest="true"] [data-compaction-detail="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-detail="true"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(detail.fg, detail.bg),
+        `${name} latest boundary detail`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      const beforeLatestBanner = resolvePair(
+        baseRules,
+        '[data-compaction-before-latest-banner="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"]',
+        mode,
+        palette,
+        pageBg,
+      );
+      expect(
+        contrast(beforeLatestBanner.fg, beforeLatestBanner.bg),
+        `${name} before-latest marker banner`,
+      ).toBeGreaterThanOrEqual(4.5);
+
+      // High-contrast mode requires WCAG AAA (>= 7:1) on all P16 surfaces.
+      const hcLive = resolvePair(
+        contrastRules,
+        '[data-slot="compaction-live-banner"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-live-banner"]',
+        mode,
+        palette,
+      );
+      expect(contrast(hcLive.fg, hcLive.bg), `${name} HC live banner`).toBeGreaterThanOrEqual(7);
+
+      const hcAwaiting = resolvePair(
+        contrastRules,
+        '[data-slot="compaction-awaiting-usage-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(hcAwaiting.fg, hcAwaiting.bg),
+        `${name} HC awaiting usage hint`,
+      ).toBeGreaterThanOrEqual(7);
+
+      const hcCompleted = resolvePair(
+        contrastRules,
+        '[data-slot="compaction-completed-hint"]',
+        ':where(.dark, [data-theme="dark"]) [data-slot="compaction-completed-hint"]',
+        mode,
+        palette,
+      );
+      expect(
+        contrast(hcCompleted.fg, hcCompleted.bg),
+        `${name} HC completed hint`,
+      ).toBeGreaterThanOrEqual(7);
+
+      const hcPill = resolvePair(
+        contrastRules,
+        '[data-compaction-latest="true"] [data-compaction-pill="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-pill="true"]',
+        mode,
+        palette,
+      );
+      expect(contrast(hcPill.fg, hcPill.bg), `${name} HC latest pill`).toBeGreaterThanOrEqual(7);
+
+      const hcBeforeLatestBanner = resolvePair(
+        contrastRules,
+        '[data-compaction-before-latest-banner="true"]',
+        ':where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"]',
+        mode,
+        palette,
+        pageBg,
+      );
+      expect(
+        contrast(hcBeforeLatestBanner.fg, hcBeforeLatestBanner.bg),
+        `${name} HC before-latest marker banner`,
+      ).toBeGreaterThanOrEqual(7);
+    },
+  );
+
+  it("stops the compacting context ring spin animation under prefers-reduced-motion", () => {
+    const reducedRules = rulesMap(reducedMotionCss);
+    const arc = lastRuleValues(
+      reducedRules,
+      '[data-slot="context-usage-ring"][data-compacting="true"] [data-slot="context-usage-compacting-arc"]',
+    );
+    expect(arc.animation).toBe("none");
+  });
+});
+
+describe("reference preview card contrast and accessibility", () => {
+  const referencePreviewCss = readFileSync(
+    new URL("../../../../packages/session-ui/src/reference-preview.css", import.meta.url),
+    "utf8",
+  );
+  const topBlocks = parseTopLevelBlocks(referencePreviewCss);
+
+  function referenceTokens(mode: "light" | "dark", media?: string): Palette {
+    const base = topBlocks.find(
+      (entry) => !entry.media && entry.selector === ".session-ref-card",
+    )?.values;
+    const dark = topBlocks.find(
+      (entry) =>
+        !entry.media && entry.selector === ':where(.dark, [data-theme="dark"]) .session-ref-card',
+    )?.values;
+    const mediaLight = media
+      ? topBlocks.find((entry) => entry.media === media && entry.selector === ".session-ref-card")
+          ?.values
+      : undefined;
+    const mediaDark = media
+      ? topBlocks.find(
+          (entry) =>
+            entry.media === media &&
+            entry.selector === ':where(.dark, [data-theme="dark"]) .session-ref-card',
+        )?.values
+      : undefined;
+    return {
+      ...base,
+      ...(mode === "dark" ? dark : undefined),
+      ...(mediaLight ?? undefined),
+      ...(mode === "dark" ? mediaDark : undefined),
+    };
+  }
+
+  it.each([
+    { label: "light", mode: "light" as const, media: undefined, textMin: 4.5, highContrast: false },
+    { label: "dark", mode: "dark" as const, media: undefined, textMin: 4.5, highContrast: false },
+    {
+      label: "high-contrast light",
+      mode: "light" as const,
+      media: "(prefers-contrast: more)",
+      textMin: 7,
+      highContrast: true,
+    },
+    {
+      label: "high-contrast dark",
+      mode: "dark" as const,
+      media: "(prefers-contrast: more)",
+      textMin: 7,
+      highContrast: true,
+    },
+  ])(
+    "$label keeps reference card text, metadata, actions, badges, and rails readable",
+    ({ label, mode, media, textMin, highContrast }) => {
+      const tokens = referenceTokens(mode, media);
+      const get = (name: string) => color(tokens[name]!, tokens);
+
+      // Primary ink across all card surfaces (AAA >= 7:1 in all modes).
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-nested-surface",
+        "--ref-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-fg"), get(surface)),
+          `${label} fg on ${surface}`,
+        ).toBeGreaterThanOrEqual(7);
+      }
+
+      // Secondary metadata ink across all card surfaces.
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-meta-fg"), get(surface)),
+          `${label} meta on ${surface}`,
+        ).toBeGreaterThanOrEqual(textMin);
+      }
+
+      // Interactive jump / expand action text.
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-action-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-action-fg"), get(surface)),
+          `${label} action on ${surface}`,
+        ).toBeGreaterThanOrEqual(textMin);
+      }
+
+      // Cross-session badge and record-kind pills.
+      expect(
+        contrast(get("--ref-cross-badge-fg"), get("--ref-cross-badge-bg")),
+        `${label} cross-session badge`,
+      ).toBeGreaterThanOrEqual(textMin);
+      expect(
+        contrast(get("--ref-kind-pill-fg"), get("--ref-kind-pill-bg")),
+        `${label} kind pill`,
+      ).toBeGreaterThanOrEqual(textMin);
+
+      // Left accent rails meet >= 3:1 non-text UI contrast against card surface.
+      for (const rail of ["--ref-rail-quote", "--ref-rail-plain", "--ref-rail-cross"]) {
+        expect(
+          contrast(get(rail), get("--ref-surface")),
+          `${label} ${rail} vs surface`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+
+      if (highContrast) {
+        expect(
+          contrast(get("--ref-border"), get("--ref-surface")),
+          `${label} border contrast`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    },
+  );
+
+  it("honors forced-colors and prefers-reduced-motion in reference-preview.css", () => {
+    const forcedCss = mediaBlocksContaining(referencePreviewCss, "(forced-colors: active)");
+    expect(forcedCss).toContain("CanvasText");
+    expect(forcedCss).toContain("Canvas");
+    expect(forcedCss).toContain("LinkText");
+
+    const reducedCss = mediaBlocksContaining(
+      referencePreviewCss,
+      "(prefers-reduced-motion: reduce)",
+    );
+    expect(reducedCss).toContain(".session-ref-action");
+    expect(reducedCss).toContain(".session-ref-fold");
+    expect(reducedCss).toContain(".session-ref-hover-preview");
+    expect(reducedCss).toContain('[data-reference-jump-highlight="true"]');
+    expect(reducedCss).toContain("animation: none");
+    expect(reducedCss).toContain("transition: none");
+  });
+});

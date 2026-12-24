@@ -71,7 +71,6 @@ export type ComposerPanels = Pick<
   SessionPanels,
   "statusOutsideComposer" | "setFilesOpen" | "setActionsOpen"
 >;
-
 export type SessionComposerProps = {
   session: ComposerSession;
   panels?: ComposerPanels | null;

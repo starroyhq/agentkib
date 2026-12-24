@@ -378,7 +378,12 @@ export class CodexFollowerState {
   }
 
   /** Bounded event projection used by the app's shared live session stream. */
-  streamSnapshot(): { live: JsonRecord; items: JsonRecord[]; authoritativeTurnIds?: string[] } {
+  streamSnapshot(): {
+    live: JsonRecord;
+    items: JsonRecord[];
+    authoritativeTurnIds?: string[];
+    ambiguousCodexTurnIds?: string[];
+  } {
     const turns = this.#conversationTurns() ?? [];
     const activeTurn = this.activeTurn();
     const seen = new Set<string>();
@@ -454,6 +459,7 @@ export class CodexFollowerState {
       live,
       items: retained.map((item) => ({ ...item, ephemeral: true })),
       authoritativeTurnIds,
+      ...(ambiguous.size && { ambiguousCodexTurnIds: [...ambiguous] }),
     };
   }
 

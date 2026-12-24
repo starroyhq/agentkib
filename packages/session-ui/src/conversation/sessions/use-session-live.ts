@@ -866,6 +866,18 @@ export function useSessionLive({
               };
               const removedIds =
                 event.type === "snapshot" ? addresses.removed(event.payload.removedItemIds) : [];
+              // A later snapshot can affirm a terminal under the same wire ID after withdrawal.
+              const confirmedCodexEnds = new Set(
+                event.type === "snapshot"
+                  ? next.items.flatMap((item) =>
+                      item.turn_id &&
+                      item.id === `codex-turn-end:${item.turn_id}` &&
+                      item.turn_meta?.outcome
+                        ? [item.id]
+                        : [],
+                    )
+                  : [],
+              );
               const retiredPreviews = new Set(removedIds.map(nativeIdOfClaudeFollowerTool));
               const withdrawn =
                 event.type === "item-upsert" &&
@@ -909,7 +921,12 @@ export function useSessionLive({
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],
                 removedItemIds: [
-                  ...new Set([...(nativeCoverage.current.removedItemIds ?? []), ...removedIds]),
+                  ...new Set([
+                    ...(nativeCoverage.current.removedItemIds ?? []).filter(
+                      (id) => !confirmedCodexEnds.has(id),
+                    ),
+                    ...removedIds,
+                  ]),
                 ],
                 preserveItemsOutsideCoverage:
                   event.type === "snapshot"

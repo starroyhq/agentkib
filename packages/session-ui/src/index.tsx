@@ -387,6 +387,35 @@ export {
   transcriptProcessLabel,
 } from "./transcript-process-copy";
 export { CompactionBoundaryRow, compactionBoundaryLabel } from "./compaction-boundary";
+export { CompactionLiveBanner, type CompactionLiveBannerProps } from "./compaction-live-banner";
+export {
+  CONTEXT_USAGE_CRITICAL_THRESHOLD,
+  CONTEXT_USAGE_HIGH_THRESHOLD,
+  createCompactionAttributionEpisode,
+  findAttributedCompactionBoundary,
+  latestCompactionBoundaryId,
+  projectTranscriptCompaction,
+  resolveCompactionLiveBannerState,
+  resolveContextUsageLevel,
+  type CompactionAttributionEpisode,
+  type CompactionBoundaryMeta,
+  type CompactionComposerQueueState,
+  type CompactionLiveBannerState,
+  type CompactionLiveMode,
+  type ContextUsageLevel,
+  type ProjectTranscriptCompactionOptions,
+  type TranscriptCompactionProjection,
+} from "./compaction-visibility";
+export {
+  compactionBoundaryScopeText,
+  compactionTriggerDetailText,
+  compactionVisibilityCopy,
+  compactionVisibilityText,
+  formatCompactionBoundaryTimestamp,
+  normalizeCompactionLocale,
+  type CompactionCopyLocale,
+  type CompactionVisibilityDictionary,
+} from "./compaction-visibility-copy";
 export {
   MessageImageCache,
   messageImageCache,
@@ -609,6 +638,55 @@ export {
 
 export { toolStatusLabel } from "./tool-status";
 export { SafeMarkdown } from "./safe-markdown";
+export {
+  CrossSessionReferenceCard,
+  ReferenceCurrentEventProvider,
+  ReferenceJumpHighlightProvider,
+  ReferencePreviewCard,
+  ReferencePreviewProvider,
+  useReferenceJumpHighlighted,
+  useReferencePreviewContext,
+  type ReferencePreviewCardProps,
+  type ReferencePreviewContextValue,
+} from "./reference-preview-card";
+export {
+  normalizeReferencePreviewLocale,
+  referencePreviewCopy,
+  referenceRecordKindLabel,
+  type ReferencePreviewCopy,
+  type ReferencePreviewLocale,
+} from "./reference-preview-copy";
+export {
+  REFERENCE_COLLAPSE_CHARS,
+  REFERENCE_COLLAPSE_LINES,
+  REFERENCE_HOVER_CLOSE_DELAY_MS,
+  REFERENCE_HOVER_OPEN_DELAY_MS,
+  REFERENCE_JUMP_HIGHLIGHT_MS,
+  REFERENCE_NESTED_FOLD_DEPTH,
+  REFERENCE_RICH_COLLAPSE_CHARS,
+  REFERENCE_RICH_COLLAPSE_LINES,
+  annotateReferenceBlockquotes,
+  buildQuoteSourceCandidates,
+  buildQuoteSourceEventOrder,
+  measureReferenceBody,
+  normalizeQuoteMatchText,
+  parseCrossSessionHeader,
+  parseMessageContentBlocks,
+  parseQuoteAttribution,
+  resolveHistoryReferenceOrigin,
+  resolveQuoteSource,
+  resolveQuoteSourceResult,
+  type HistoryReferenceOrigin,
+  type MessageContentBlock,
+  type ParsedCrossSessionReference,
+  type QuoteAttribution,
+  type QuoteSourceCandidate,
+  type QuoteSourceResolution,
+  type QuoteSourceResolutionStatus,
+  type ReferenceBodyMetrics,
+  type ReferencePreviewKind,
+  type ResolvedQuoteSource,
+} from "./reference-preview-model";
 export { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 export {
   WorkerDisplayNameProvider,

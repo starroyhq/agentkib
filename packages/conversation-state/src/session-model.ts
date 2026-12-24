@@ -440,7 +440,7 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
   const excluded = new Set([...authoritative, ...coverage.removedTurnIds]);
   const removed = new Set(coverage.removedTurnIds);
   const removedItems = new Set(coverage.removedItemIds);
-  const visible = removeForeignConversationPreviews(history, scope).filter(
+  let visible = removeForeignConversationPreviews(history, scope).filter(
     (item) =>
       (!removedItems.has(item.id) || conversationBlockKey(item) !== undefined) &&
       (!item.turn_id ||
@@ -507,6 +507,9 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
       return [{ ...item, content: existing.content, truncated: existing.truncated }];
     return [item];
   });
+  if (sameNativeSnapshot && coverage.preserveItemsOutsideCoverage) {
+    visible = retireSupersededCodexEnds(visible, native);
+  }
   if (
     coverage.preserveItemsOutsideCoverage &&
     (visible.some(conversationBlockKey) || native.some(conversationBlockKey))
@@ -526,6 +529,31 @@ function mergeNativeRows(history: ConversationEvent[], coverage: NativeCoverage)
   return source && nativeIds && (snapshotSource === undefined || sameNativeSnapshot)
     ? orderTurnOpeners(merged, nativeIds, source, sameNativeSnapshot)
     : merged;
+}
+
+/** A confirmed body result supersedes a standalone result still held on an older page. */
+function retireSupersededCodexEnds(visible: ConversationEvent[], native: ConversationEvent[]) {
+  let replaced: Set<string> | undefined;
+  for (const item of native) {
+    const turn = item.turn_id;
+    if (!turn || item.ephemeral || item.id === `codex-turn-end:${turn}`) continue;
+    const outcome = item.turn_meta?.outcome;
+    if (outcome === "completed" || outcome === "aborted" || outcome === "failed")
+      (replaced ??= new Set()).add(turn);
+  }
+  const turns = replaced;
+  if (!turns) return visible;
+  return visible.filter((item) => {
+    const turn = item.turn_id;
+    return !(
+      turn &&
+      turns.has(turn) &&
+      item.id === `codex-turn-end:${turn}` &&
+      item.kind === "agent-message" &&
+      !item.content &&
+      item.turn_meta?.outcome
+    );
+  });
 }
 
 function isTurnOpening(item: ConversationEvent) {

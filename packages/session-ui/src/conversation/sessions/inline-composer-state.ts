@@ -7,7 +7,10 @@ import {
 } from "@agentkib/web-client";
 import { historyMessageText, referencesWithinBudget } from "../history/history-reference-model";
 import { historyReferenceUnavailable } from "../history/history-reference-validity";
-import { InlineQueueRecoveryContext } from "./inline-queue-context";
+import {
+  CompactionComposerSubmitContext,
+  InlineQueueRecoveryContext,
+} from "./inline-queue-context";
 import { bindQueueAction } from "./queue-write-grant";
 import { useComposerQueueResume } from "./queue-pause-generation";
 import {
@@ -131,6 +134,7 @@ export function useInlineComposerState({
   experimentalEnabled,
   blocksQueueResume,
   runSessionAction,
+  compactionQueue,
 }: {
   sessionId: string;
   access?: ResumeInput["access"];
@@ -154,6 +158,15 @@ export function useInlineComposerState({
     action: "queue-resume",
     fields?: ReturnType<typeof bindQueueAction>,
   ) => Promise<unknown>;
+  compactionQueue?: {
+    compacting: boolean;
+    readonly: boolean;
+    eligible: boolean;
+    localCommandReady: boolean;
+    runningAction: "queue-add" | "steer";
+    alternateAction: "queue-add" | "steer";
+    alternateShortcut: string;
+  };
 }) {
   const {
     stopPausesQueue,
@@ -182,6 +195,36 @@ export function useInlineComposerState({
     reportInlineRecovery(sessionId);
     return () => reportInlineRecovery(undefined);
   }, [composerOwnsQueueRecovery, reportInlineRecovery, sessionId]);
+  const reportCompactionSubmit = useContext(CompactionComposerSubmitContext);
+  const compactionMode:
+    | "queue-primary"
+    | "queue-alternate"
+    | "unavailable"
+    | "readonly"
+    | undefined = !compactionQueue?.compacting
+    ? undefined
+    : compactionQueue.readonly
+      ? "readonly"
+      : !compactionQueue.eligible || compactionQueue.localCommandReady
+        ? "unavailable"
+        : compactionQueue.runningAction === "queue-add"
+          ? "queue-primary"
+          : compactionQueue.alternateAction === "queue-add"
+            ? "queue-alternate"
+            : "unavailable";
+  const compactionShortcut =
+    compactionMode === "queue-alternate" ? compactionQueue?.alternateShortcut : undefined;
+  useLayoutEffect(() => {
+    if (!reportCompactionSubmit || !compactionMode) return;
+    reportCompactionSubmit({
+      sessionId,
+      state:
+        compactionMode === "queue-alternate"
+          ? { mode: "queue-alternate", shortcut: compactionShortcut ?? "" }
+          : { mode: compactionMode },
+    });
+    return () => reportCompactionSubmit(undefined);
+  }, [compactionMode, compactionShortcut, reportCompactionSubmit, sessionId]);
   const {
     cooling: resumeCooling,
     arm: armStopGuard,

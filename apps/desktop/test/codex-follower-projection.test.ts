@@ -486,6 +486,119 @@ describe("native follower window coverage", () => {
     }
   });
 
+  it.each([false, true])(
+    "does not restore a completion for a duplicate canonical turn (intermediate missing window: %s)",
+    async (intermediate) => {
+      const native = new CodexFollowerState(nativeId, "owner");
+      const stream = new CodexFollowerStream();
+      const client = createConversationStore(sessionId);
+      const delivered: SessionStreamEvent[] = [];
+      const turnId = "turn-a";
+      const time = "2026-12-24T01:01:00Z";
+      const prompt = {
+        ...item("history-user", "Prompt", { kind: "user-message", timestamp: time }),
+        ephemeral: false,
+      };
+      const reply = {
+        ...item("history-reply", "Response", { timestamp: time }),
+        ephemeral: false,
+      };
+      let live: Item = {};
+      let fileRows: Item[] = [prompt, reply];
+      let revision = 0;
+      type NativeTurn = {
+        turnId: string;
+        status: string;
+        items: { type: string; id: string; text: string }[];
+        durationMs: number;
+      };
+      const turn = (status: string, id: string): NativeTurn => ({
+        turnId,
+        status,
+        items: [{ type: "agentMessage", id, text: "Response" }],
+        durationMs: 2312,
+      });
+      const hub = new SessionStreamHub(
+        "boot",
+        async () => ({
+          live: { ...live },
+          ...mergeCodexFollowerSnapshot(
+            { items: fileRows, completeItems: true },
+            stream.snapshot(),
+          ),
+        }),
+        (event) => {
+          const value = event as SessionStreamEvent;
+          delivered.push(value);
+          client.dispatch(value);
+        },
+      );
+      hubs.push(hub);
+      function publish(turns: NativeTurn[], duplicate?: NativeTurn) {
+        native.notification({
+          type: "broadcast",
+          method: "thread-stream-state-changed",
+          version: 11,
+          sourceClientId: "owner",
+          params: {
+            conversationId: nativeId,
+            hostId: "local",
+            change: {
+              type: "snapshot",
+              revision: ++revision,
+              conversationState: {
+                id: nativeId,
+                hostId: "local",
+                threadRuntimeStatus: {
+                  type: turns.some((value) => value.status === "inProgress") ? "active" : "idle",
+                },
+                requests: [],
+                turns,
+                ...(duplicate && {
+                  turnHistory: {
+                    kind: "canonical",
+                    history: {
+                      entitiesByKey: { duplicate },
+                      islands: [{ entries: [{ value: "duplicate" }] }],
+                    },
+                  },
+                }),
+              },
+            },
+          },
+        });
+        const snapshot = native.streamSnapshot();
+        live = { ...snapshot.live, sessionId, executionMode: "codex-follower" };
+        stream.publish(snapshot, live, (type, payload, observed, item) =>
+          hub.publish(sessionId, type, payload, observed, item),
+        );
+      }
+      publish([turn("inProgress", "native-reply")]);
+      const { events } = await hub.subscribe(sessionId);
+      for (const event of events) client.dispatch(event as SessionStreamEvent);
+      publish([turn("completed", "native-reply")]);
+      await vi.advanceTimersByTimeAsync(250);
+      const terminals = () => client.getSnapshot().items.filter((entry) => entry.turn_meta);
+      expect(terminals()).toHaveLength(1);
+
+      if (intermediate) {
+        publish([]);
+        await vi.advanceTimersByTimeAsync(250);
+        expect(terminals()).toMatchObject([{ id: `codex-turn-end:${turnId}` }]);
+      }
+
+      // The current and canonical turns disagree. A terminal in the file cannot break the tie.
+      fileRows = [prompt, { ...reply, turn_meta: { outcome: "completed", duration_ms: 2312 } }];
+      publish([turn("completed", "native-reply")], turn("interrupted", "duplicate-reply"));
+      expect(stream.snapshot().ambiguousCodexTurnIds).toEqual([turnId]);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(terminals()).toEqual([]);
+      const last = delivered.findLast((entry) => entry.type === "snapshot");
+      expect(last?.payload).not.toHaveProperty("ambiguousCodexTurnIds");
+      if (intermediate) expect(last?.payload.removedItemIds).toContain(`codex-turn-end:${turnId}`);
+    },
+  );
+
   it("does not call a turn authoritative when its message projection exceeds the retained window", () => {
     const native = new CodexFollowerState(nativeId, "owner");
     native.notification({

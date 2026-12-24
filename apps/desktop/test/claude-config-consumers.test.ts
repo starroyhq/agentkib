@@ -384,8 +384,14 @@ describe("source guard", () => {
     expect(mentions(/stats-cache\.json/)).toEqual(["agents/claude/claude-config.ts"]);
   });
 
-  it("does not rebuild the default directory from the home directory", () => {
-    // Project-relative `.claude/...` joins and OpenCode's `~/.claude/skills` are not this shape.
-    expect(mentions(/path\.join\([^()]*(home|Home)[A-Za-z.()]*, "\.claude"[,)]/)).toEqual([]);
+  it("allows only the fixed OpenCode instruction candidate outside the Claude resolver", () => {
+    const fixedInstructionCall = 'path.join(home, ".claude", "CLAUDE.md")';
+    const homeDirectoryJoins = code().flatMap(({ file, lines }) => {
+      const source = lines.join("\n");
+      return [
+        ...source.matchAll(/path\.join\([^()]*(?:home|Home)[A-Za-z.()]*,\s*"\.claude"\s*[,)]/g),
+      ].map(({ index }) => ({ file, fixed: source.startsWith(fixedInstructionCall, index) }));
+    });
+    expect(homeDirectoryJoins).toEqual([{ file: "agents/opencode/configuration.ts", fixed: true }]);
   });
 });

@@ -562,7 +562,7 @@ describe("independent quota/cost queues and persistence", () => {
     const script = path.join(f.root, "overflow.cjs");
     writeFileSync(
       script,
-      "process.stdout.write(Buffer.alloc(16*1024*1024+1,120));setInterval(()=>{},1000);\n",
+      "process.stdin.resume();process.stdout.write(Buffer.alloc(16*1024*1024+1,120));\n",
     );
     await expect(
       f.commands.run(process.execPath, [script], {
@@ -571,6 +571,9 @@ describe("independent quota/cost queues and persistence", () => {
         strictOutput: true,
         timeout: 10_000,
         allowFailure: true,
+        // As long as the owner is alive, exceeding the output limit must kill the producer.
+        // If the owner dies, stdin EOF releases it without a surviving timeout.
+        input: () => undefined,
         terminateDescendantsOnExit: true,
       }),
     ).rejects.toThrow("output exceeds");

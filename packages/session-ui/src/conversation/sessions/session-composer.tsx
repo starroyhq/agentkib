@@ -58,6 +58,7 @@ import {
 import { validHistoryMessage } from "../history/history-reference-model";
 import { emptyResourceDraft, resourceSelection } from "./session-resource-draft";
 import {
+  alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
   runningSendAction,
 } from "../preferences/send-while-running";
@@ -1071,6 +1072,28 @@ export function SessionComposer({
     experimentalEnabled: access?.experimentalEnabled === true,
     blocksQueueResume: !!session.blocksOutcome?.("queue-resume"),
     runSessionAction,
+    compactionQueue: {
+      compacting,
+      readonly: isReadOnlyReplacement || display.continuation === "view-only",
+      eligible:
+        !renderWriteLock &&
+        !degradedReadOnly &&
+        canAdvanced &&
+        ready &&
+        !occupiedDraft &&
+        !startupGoal &&
+        !draftUnknown &&
+        !submitted &&
+        !readOnlyTerminalWait &&
+        !session.blocksOutcome?.("queue-add") &&
+        queueAddReady &&
+        followUpPreference !== undefined &&
+        (draftEmpty || valid),
+      localCommandReady,
+      runningAction,
+      alternateAction,
+      alternateShortcut: alternateFollowUpShortcut(desktop?.isMacOS),
+    },
   });
   const showResuming = useDelayedBusy(resumingQueue);
   const { runningLabel, runningTitle } = resolveRunningActionCopy({

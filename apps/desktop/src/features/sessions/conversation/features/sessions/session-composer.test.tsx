@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  composerSendStateCopy,
   SendWhileRunningProvider,
   type SendWhileRunning,
   createComposerAttachmentDrafts,
@@ -749,7 +750,13 @@ describe("composer sending shortcuts", () => {
       existingDevinQueue(paused);
       const { input } = renderComposer();
       await screen.findByText("Already waiting");
-      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      expect(
+        screen.getByRole("button", {
+          name: paused
+            ? composerSendStateCopy["en-US"].queueAddPaused
+            : sessionCopy["en-US"].queueAdd,
+        }),
+      ).toBeEnabled();
       fireEvent.keyDown(input, { key: "Enter" });
       await waitFor(() => expect(input).toHaveValue(""));
       expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {

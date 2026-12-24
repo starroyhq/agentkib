@@ -1,27 +1,33 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  SESSION_MESSAGE_LIMITS,
   WebClient,
   type Access,
   type ConversationClientBridge,
+  type ConversationSessionSummary,
   type Live,
+  type ResolvedHistoryReference,
   type SessionResource,
   type UploadedAttachment,
 } from "@agentkib/web-client";
 import {
+  ALL_COMPOSER_SEND_SUBSTATES,
   SendWhileRunningProvider,
   composerSendStateCopy,
-  resolveComposerSendState,
+  type ComposerDegradation,
+  type ComposerSendState,
+  type ComposerSendSubstate,
   type InteractionLocale,
   type SendAdmissionPhase,
   type SendWhileRunning,
 } from "@agentkib/session-ui";
+import { claimSourceSessionInput } from "../../../../../../../../packages/session-ui/src/session-continuation-drafts";
+import { useDeferredSessionRefresh } from "../../../../../../../../packages/session-ui/src/conversation/sessions/use-deferred-session-refresh";
 import { SessionComposer } from "@/features/sessions/conversation/desktop-session-composer";
 import { sessionCopy } from "../../session-copy";
 import { useSessionController, type SessionController } from "../../desktop-session-controller";
@@ -32,6 +38,7 @@ const doubles = vi.hoisted(() => ({
   runSessionAction: vi.fn(),
   upload: vi.fn(),
   flushModelDraft: undefined as (() => Promise<boolean> | undefined) | undefined,
+  setResources: undefined as ((resources: SessionResource[]) => void) | undefined,
 }));
 
 vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => vi.fn() }));
@@ -48,6 +55,7 @@ vi.mock("@agentkib/session-ui", async (importOriginal) => ({
   SessionComposerControls: ({
     action,
     controlsRef,
+    setResources,
   }: {
     action: ReactNode;
     controlsRef?: {
@@ -59,6 +67,7 @@ vi.mock("@agentkib/session-ui", async (importOriginal) => ({
     };
     setResources: (resources: SessionResource[]) => void;
   }) => {
+    doubles.setResources = setResources;
     if (controlsRef) {
       controlsRef.current = {
         open: () => false,
@@ -80,26 +89,51 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+async function flushMicrotasks(turns = 6) {
+  await act(async () => {
+    for (let index = 0; index < turns; index++) {
+      await Promise.resolve();
+    }
+  });
+}
+
+const mountedSubstates = new Set<ComposerSendSubstate>();
+
+function expectMountedState(
+  form: HTMLFormElement,
+  expectedState: ComposerSendState,
+  expectedSubstate: ComposerSendSubstate,
+) {
+  expect(form).toHaveAttribute("data-send-state", expectedState);
+  expect(form).toHaveAttribute("data-send-substate", expectedSubstate);
+  mountedSubstates.add(expectedSubstate);
+}
+
 function renderComposer(
   message = "",
   options?: {
     mode?: SendWhileRunning;
+    preferencePromise?: Promise<{ preference: SendWhileRunning }>;
     connectionStatusInBanner?: boolean;
     connectionNoticeInToolbar?: boolean;
     writeLockLabel?: string;
+    degradation?: ComposerDegradation;
   },
 ) {
-  const source = options?.mode
-    ? {
-        sendWhileRunningPreference: async () => ({ preference: options.mode! }),
-        onSendWhileRunningChanged: () => () => {},
-      }
-    : undefined;
+  const source =
+    options?.mode || options?.preferencePromise
+      ? {
+          sendWhileRunningPreference: () =>
+            options.preferencePromise ?? Promise.resolve({ preference: options.mode! }),
+          onSendWhileRunningChanged: () => () => {},
+        }
+      : undefined;
   const node = (
     <SessionComposer
       connectionStatusInBanner={options?.connectionStatusInBanner}
       connectionNoticeInToolbar={options?.connectionNoticeInToolbar}
       writeLockLabel={options?.writeLockLabel}
+      degradation={options?.degradation}
     />
   );
   const view = render(
@@ -107,16 +141,27 @@ function renderComposer(
   );
   const input = screen.getByRole("textbox", { name: doubles.session.t?.message ?? "Message" });
   if (message) fireEvent.change(input, { target: { value: message } });
+  const form = input.closest("form")!;
   return {
     ...view,
     input,
-    form: input.closest("form")!,
+    form,
     statusBar: () => document.querySelector<HTMLElement>('[data-slot="composer-send-state"]'),
     primaryButton: () =>
       document.querySelector<HTMLButtonElement>('[data-slot="composer-primary-action"]'),
     primaryShell: () =>
       document.querySelector<HTMLElement>('[data-slot="composer-primary-action-shell"]'),
   };
+}
+
+function localeWords(locale: InteractionLocale): SessionController["t"] {
+  const map: Record<InteractionLocale, { message: string; send: string; stop: string }> = {
+    "zh-CN": { message: "输入消息", send: "发送", stop: "停止" },
+    "zh-Hant": { message: "輸入訊息", send: "傳送", stop: "停止" },
+    "en-US": { message: "Message", send: "Send", stop: "Stop" },
+    "ja-JP": { message: "メッセージを入力", send: "送信", stop: "停止" },
+  };
+  return map[locale] as SessionController["t"];
 }
 
 function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionController> {
@@ -129,11 +174,7 @@ function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionCon
       workspace_id: "workspace",
     } as SessionController["current"],
     locale,
-    t: {
-      message: locale === "en-US" ? "Message" : "输入消息",
-      send: locale === "en-US" ? "Send" : "发送",
-      stop: locale === "en-US" ? "Stop" : "停止",
-    } as SessionController["t"],
+    t: localeWords(locale),
     online: true,
     busy: false,
     controlReady: true,
@@ -141,6 +182,7 @@ function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionCon
     canStop: false,
     sendAdmissionPhase: "allowed",
     sendAdmissionWaitingForStream: false,
+    historyReferences: [],
     live: {
       sessionId: "session",
       revision: 1,
@@ -153,6 +195,7 @@ function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionCon
     access: {
       status: "approved",
       protocolVersion: 2,
+      bootId: "host-1",
       experimentalEnabled: true,
       device: {
         id: "desktop-local",
@@ -169,6 +212,7 @@ function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionCon
         send: { available: true },
         stop: { available: true },
         attachments: { available: true },
+        settings: { available: true },
         steer: { available: true },
         "queue-add": { available: true },
         "queue-list": { available: true },
@@ -185,11 +229,31 @@ function defaultSession(locale: InteractionLocale = "zh-CN"): Partial<SessionCon
   };
 }
 
+function makeHistoryReference(
+  content: string,
+  overrides?: Partial<ResolvedHistoryReference>,
+): ResolvedHistoryReference {
+  return {
+    reference: {
+      sessionId: "source-session",
+      eventId: "event-1",
+    },
+    agent: "codex",
+    sessionTitle: "Source Session",
+    kind: "message",
+    role: "user",
+    toolName: null,
+    content,
+    ...overrides,
+  } as ResolvedHistoryReference;
+}
+
 describe("composer send four-state presentation", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     localStorage.removeItem("agentkib.send-while-running");
     doubles.flushModelDraft = undefined;
+    doubles.setResources = undefined;
     doubles.control.mockResolvedValue(true);
     doubles.runSessionAction.mockResolvedValue({ accepted: true });
     doubles.session = defaultSession("zh-CN");
@@ -201,40 +265,53 @@ describe("composer send four-state presentation", () => {
     vi.useRealTimers();
   });
 
-  describe("state 1: ready", () => {
-    it("stays visually quiet on empty and direct-ready drafts without adding aria-describedby", () => {
+  describe("state 1: ready (ready-empty, ready-direct, ready-command, ready-handoff)", () => {
+    it("stays quiet on ready-empty, ready-direct, ready-command, and ready-handoff with ArrowUp icon", () => {
       const { form, input, statusBar, primaryButton } = renderComposer("");
-      expect(form).toHaveAttribute("data-send-state", "ready");
-      expect(form).toHaveAttribute("data-send-substate", "ready-empty");
+      expectMountedState(form, "ready", "ready-empty");
       expect(statusBar()).toBeNull();
       expect(input).not.toHaveAttribute("aria-describedby");
       expect(primaryButton()).toBeDisabled();
       expect(primaryButton()).toHaveAttribute("data-send-state", "ready");
+      expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
 
+      // Direct ready draft uses ArrowUp (never ListPlus or CornerDownRight)
       fireEvent.change(input, { target: { value: "准备发送" } });
-      expect(form).toHaveAttribute("data-send-state", "ready");
-      expect(form).toHaveAttribute("data-send-substate", "ready-direct");
+      expectMountedState(form, "ready", "ready-direct");
       expect(statusBar()).toBeNull();
       expect(primaryButton()).toBeEnabled();
       expect(primaryButton()).not.toHaveAttribute("data-send-mode");
-    });
+      expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+      expect(primaryButton()?.querySelector("svg.lucide-list-plus")).toBeNull();
+      expect(primaryButton()?.querySelector("svg.lucide-corner-down-right")).toBeNull();
 
-    it("annotates owner-handoff sends with a handoff tooltip while staying quiet", () => {
+      // Local slash panel command (/model) enters ready-command
+      fireEvent.change(input, { target: { value: "/model" } });
+      expectMountedState(form, "ready", "ready-command");
+      expect(statusBar()).toBeNull();
+      expect(primaryButton()).toBeEnabled();
+      expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+      cleanup();
+
+      // Owner-handoff draft enters ready-handoff with handoff tooltip
       doubles.session.live = {
         ...doubles.session.live!,
         ownerHandoff: true,
       };
-      const { form, statusBar, primaryButton } = renderComposer("接管并发送");
-      expect(form).toHaveAttribute("data-send-state", "ready");
-      expect(form).toHaveAttribute("data-send-substate", "ready-handoff");
-      expect(statusBar()).toBeNull();
-      expect(primaryButton()).toBeEnabled();
-      expect(primaryButton()).toHaveAttribute("title", composerSendStateCopy["zh-CN"].handoffTitle);
+      const handoff = renderComposer("接管并发送");
+      expectMountedState(handoff.form, "ready", "ready-handoff");
+      expect(handoff.statusBar()).toBeNull();
+      expect(handoff.primaryButton()).toBeEnabled();
+      expect(handoff.primaryButton()).toHaveAttribute(
+        "title",
+        composerSendStateCopy["zh-CN"].handoffTitle,
+      );
+      expect(handoff.primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
     });
   });
 
-  describe("state 2: queue / follow-up", () => {
-    it("shows queue-auto button mode, queue count, and alternate shortcut during a running turn", async () => {
+  describe("state 2: queue / follow-up and F1 continuous same-session regressions", () => {
+    it("uses ListPlus icon for queue-auto and CornerDownRight icon for queue-steer during a running turn", async () => {
       doubles.session.canSend = false;
       doubles.session.canStop = true;
       doubles.session.sendAdmissionPhase = "denied";
@@ -246,22 +323,32 @@ describe("composer send four-state presentation", () => {
         stopEnabled: true,
         executionLocation: "agentkib",
       };
-      doubles.session.client!.sessionQueue = vi.fn().mockResolvedValue({
-        sessionId: "session",
-        paused: false,
-        data: [
-          { id: "q1", status: "pending", text: "First" },
-          { id: "q2", status: "pending", text: "Second" },
-        ],
-      });
+      const queueRead = deferred<{
+        sessionId: string;
+        paused: boolean;
+        data: { id: string; status: string; text: string }[];
+      }>();
+      doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+      const pref = deferred<{ preference: SendWhileRunning }>();
 
-      const { form, input, statusBar, primaryButton } = renderComposer("", { mode: "queue" });
-
-      // Empty draft while running: Stop stays available, status bar explains typing queues.
-      await waitFor(() => {
-        expect(form).toHaveAttribute("data-send-state", "queue");
-        expect(form).toHaveAttribute("data-send-substate", "queue-empty-running");
+      const { form, input, statusBar, primaryButton } = renderComposer("", {
+        preferencePromise: pref.promise,
       });
+      await act(async () => {
+        pref.resolve({ preference: "queue" });
+        queueRead.resolve({
+          sessionId: "session",
+          paused: false,
+          data: [
+            { id: "q1", status: "pending", text: "First" },
+            { id: "q2", status: "pending", text: "Second" },
+          ],
+        });
+        await Promise.all([pref.promise, queueRead.promise]);
+      });
+      await flushMicrotasks();
+
+      expectMountedState(form, "queue", "queue-empty-running");
       expect(primaryButton()).toHaveAttribute("data-kind", "stop");
       expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
       expect(statusBar()?.querySelector('[data-slot="composer-send-state-dot"]')).toHaveAttribute(
@@ -269,76 +356,434 @@ describe("composer send four-state presentation", () => {
         "",
       );
 
-      // Typing switches primary action to queue-add mode with queue count + steer shortcut hint.
+      // Typing switches to queue-auto with ListPlus icon
       fireEvent.change(input, { target: { value: "下一条消息" } });
-      await waitFor(() => {
-        expect(form).toHaveAttribute("data-send-substate", "queue-auto");
-      });
+      expectMountedState(form, "queue", "queue-auto");
       expect(primaryButton()).toHaveAttribute("data-kind", "send");
       expect(primaryButton()).toHaveAttribute("data-send-state", "queue");
       expect(primaryButton()).toHaveAttribute("data-send-mode", "queue-add");
       expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].queueAdd);
+      expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
+      expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).toBeNull();
       expect(statusBar()).toHaveAttribute("data-tone", "info");
       expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueAutoCount(2));
       expect(
         statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
       ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortSteer);
+      cleanup();
+
+      // Steer preference uses CornerDownRight icon and teal tone
+      const steerPref = deferred<{ preference: SendWhileRunning }>();
+      doubles.session.client!.sessionQueue = vi.fn().mockResolvedValue({
+        sessionId: "session",
+        paused: false,
+        data: [],
+      });
+      const steerView = renderComposer("追加指令", { preferencePromise: steerPref.promise });
+      await act(async () => {
+        steerPref.resolve({ preference: "steer" });
+        await steerPref.promise;
+      });
+      await flushMicrotasks();
+
+      expectMountedState(steerView.form, "queue", "queue-steer");
+      expect(steerView.primaryButton()).toHaveAttribute("data-send-mode", "steer");
+      expect(steerView.primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].steer);
+      expect(
+        steerView.primaryButton()?.querySelector("svg.lucide-corner-down-right"),
+      ).not.toBeNull();
+      expect(steerView.primaryButton()?.querySelector("svg.lucide-arrow-up")).toBeNull();
+      expect(steerView.statusBar()).toHaveAttribute("data-tone", "teal");
+      expect(steerView.statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueSteer);
+      expect(
+        steerView.statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
+      ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortQueue);
     });
 
-    it("switches to steer mode and teal visual identity when follow-up preference is steer", async () => {
+    it("F1: keeps idle paused Claude copy factual and dispatches direct send on Enter in one continuous session (user-paused & cancelled)", async () => {
+      for (const pauseReason of ["user-paused", "cancelled"] as const) {
+        cleanup();
+        vi.clearAllMocks();
+        doubles.control.mockResolvedValue(true);
+        doubles.runSessionAction.mockResolvedValue({ accepted: true });
+        doubles.session = defaultSession("zh-CN");
+        doubles.session.current = {
+          id: "session",
+          agent: "claude-code",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "idle",
+          executionMode: "claude-managed",
+          sendEnabled: true,
+          schedule: { paused: true, reason: pauseReason, revision: 2 },
+        };
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          features: {
+            ...doubles.session.capabilities!.features,
+            "stop-pauses-queue": { available: true },
+            "queue-resume": { available: true },
+          },
+        };
+        const queueRead = deferred<{
+          sessionId: string;
+          paused: boolean;
+          requiresResume: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+
+        // Single continuous mount: empty draft -> typing -> Enter -> cleared back to empty.
+        const { form, input, statusBar, primaryButton } = renderComposer("");
+        await act(async () => {
+          queueRead.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q1", status: "pending", text: "Pending item" }],
+          });
+          await queueRead.promise;
+        });
+        await flushMicrotasks();
+
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute("data-kind", "resume");
+        expect(statusBar()).toHaveAttribute("data-tone", "amber");
+        expect(statusBar()).toHaveTextContent("队列已暂停 · 恢复后继续处理待发消息");
+        expect(statusBar()).not.toHaveTextContent(/排队|加入队列/);
+
+        // Typing in the SAME composer switches directly to ready-direct (no queue promise broken)
+        fireEvent.change(input, { target: { value: `直接发送(${pauseReason})` } });
+        expectMountedState(form, "ready", "ready-direct");
+        expect(statusBar()).toBeNull();
+        expect(primaryButton()).toHaveAttribute("data-kind", "send");
+        expect(primaryButton()).toHaveAttribute("aria-label", "发送");
+        expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+
+        // Pressing Enter dispatches direct control("send"), never queue-add
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.control).toHaveBeenCalledTimes(1);
+        expect(doubles.control.mock.calls[0]?.[0]).toBe("send");
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        // Clearing back to empty restores paused resume state immediately
+        fireEvent.change(input, { target: { value: "" } });
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute("data-kind", "resume");
+      }
+    });
+
+    it.each([
+      ["claude-code", "claude-managed"],
+      ["codex", "codex-managed"],
+    ] as const)(
+      "F1: aligns paused running %s queue-add button label with paused status bar and dispatches queue-add on Enter",
+      async (agent, executionMode) => {
+        doubles.session.current = {
+          id: "session",
+          agent,
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.canSend = false;
+        doubles.session.canStop = true;
+        doubles.session.sendAdmissionPhase = "denied";
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "running",
+          executionMode,
+          executionLocation: "agentkib",
+          turnId: "turn-paused",
+          sendEnabled: false,
+          stopEnabled: true,
+          schedule: { paused: true, reason: "user-paused", revision: 3 },
+        };
+        const queueRead = deferred<{
+          sessionId: string;
+          paused: boolean;
+          requiresResume: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+        const pref = deferred<{ preference: SendWhileRunning }>();
+
+        const { form, input, statusBar, primaryButton } = renderComposer("", {
+          preferencePromise: pref.promise,
+        });
+        await act(async () => {
+          pref.resolve({ preference: "queue" });
+          queueRead.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q1", status: "pending", text: "Existing" }],
+          });
+          await Promise.all([pref.promise, queueRead.promise]);
+        });
+        await flushMicrotasks();
+
+        // Empty while running+paused: stop remains usable, status explains queue is paused
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute("data-kind", "stop");
+
+        // Typing in the SAME session enters paused queue-add with aligned non-auto button label
+        fireEvent.change(input, { target: { value: "暂停队列内追加" } });
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute("data-kind", "send");
+        expect(primaryButton()).toHaveAttribute("data-send-mode", "queue-add");
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["zh-CN"].queueAddPaused,
+        );
+        expect(primaryButton()?.getAttribute("aria-label")).not.toMatch(/自动执行/);
+        expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
+        expect(statusBar()).toHaveAttribute("data-tone", "amber");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedDraft);
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledTimes(1);
+        expect(doubles.runSessionAction.mock.calls[0]?.[0]).toBe("queue-add");
+        expect(doubles.control).not.toHaveBeenCalled();
+      },
+    );
+
+    it("F1: keeps Devin serial backlog behavior distinct for unpaused vs paused queues in continuous flow", async () => {
+      for (const paused of [false, true]) {
+        cleanup();
+        vi.clearAllMocks();
+        doubles.control.mockResolvedValue(true);
+        doubles.runSessionAction.mockResolvedValue({ accepted: true });
+        doubles.session = defaultSession("zh-CN");
+        doubles.session.current = {
+          id: "session",
+          agent: "devin",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "idle",
+          executionMode: "devin-print",
+          sendEnabled: true,
+        };
+        const queueRead = deferred<{
+          sessionId: string;
+          paused: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+
+        const { form, input, statusBar, primaryButton } = renderComposer("Devin 积压排队");
+        await act(async () => {
+          queueRead.resolve({
+            sessionId: "session",
+            paused,
+            data: [{ id: "q1", status: "pending", text: "Backlog item" }],
+          });
+          await queueRead.promise;
+        });
+        await flushMicrotasks();
+
+        if (paused) {
+          expectMountedState(form, "queue", "queue-paused");
+          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedDraft);
+          expect(primaryButton()).toHaveAttribute(
+            "aria-label",
+            composerSendStateCopy["zh-CN"].queueAddPaused,
+          );
+        } else {
+          expectMountedState(form, "queue", "queue-auto");
+          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueHeldAuto);
+          expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].queueAdd);
+        }
+        expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledTimes(1);
+        expect(doubles.runSessionAction.mock.calls[0]?.[0]).toBe("queue-add");
+        expect(doubles.control).not.toHaveBeenCalled();
+      }
+    });
+
+    it("enforces the 800ms stop-to-resume cooldown guard (Mutation 10)", async () => {
+      vi.useFakeTimers();
+      doubles.session.current = {
+        id: "session",
+        agent: "claude-code",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
       doubles.session.canSend = false;
       doubles.session.canStop = true;
       doubles.session.sendAdmissionPhase = "denied";
       doubles.session.live = {
         ...doubles.session.live!,
         status: "running",
-        turnId: "turn-1",
+        executionMode: "claude-managed",
+        executionLocation: "agentkib",
+        turnId: "turn-cool",
         sendEnabled: false,
         stopEnabled: true,
-        executionLocation: "agentkib",
       };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "stop-pauses-queue": { available: true },
+          "queue-resume": { available: true },
+        },
+      };
+      const initialQueueRead = deferred<{
+        sessionId: string;
+        paused: boolean;
+        requiresResume: boolean;
+        data: { id: string; status: string; text: string }[];
+      }>();
+      const settledQueueRead = deferred<{
+        sessionId: string;
+        paused: boolean;
+        requiresResume: boolean;
+        data: { id: string; status: string; text: string }[];
+      }>();
+      doubles.session.client!.sessionQueue = vi
+        .fn()
+        .mockReturnValueOnce(initialQueueRead.promise)
+        .mockReturnValue(settledQueueRead.promise);
 
-      const { form, statusBar, primaryButton } = renderComposer("追加指令", { mode: "steer" });
-      await waitFor(() => {
-        expect(form).toHaveAttribute("data-send-state", "queue");
-        expect(form).toHaveAttribute("data-send-substate", "queue-steer");
+      const view = renderComposer("");
+      await act(async () => {
+        initialQueueRead.resolve({
+          sessionId: "session",
+          paused: false,
+          requiresResume: false,
+          data: [{ id: "q1", status: "pending", text: "Waiting after stop" }],
+        });
+        await initialQueueRead.promise;
       });
-      expect(primaryButton()).toHaveAttribute("data-send-mode", "steer");
-      expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].steer);
-      expect(statusBar()).toHaveAttribute("data-tone", "teal");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueSteer);
-      expect(
-        statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-      ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortQueue);
+      await flushMicrotasks();
+      expect(view.primaryButton()).toHaveAttribute("data-kind", "stop");
+
+      // Click Stop to arm the 800ms stop-to-resume guard
+      await act(async () => {
+        fireEvent.click(view.primaryButton()!);
+        await Promise.resolve();
+      });
+
+      // Turn settles into paused queue with empty draft
+      doubles.session = {
+        ...doubles.session,
+        canSend: true,
+        canStop: false,
+        sendAdmissionPhase: "allowed",
+        live: {
+          ...doubles.session.live!,
+          status: "idle",
+          revision: 4,
+          turnId: undefined,
+          sendEnabled: true,
+          stopEnabled: false,
+          schedule: { paused: true, reason: "cancelled", revision: 4 },
+        },
+        capabilities: {
+          ...doubles.session.capabilities!,
+          features: {
+            ...doubles.session.capabilities!.features,
+            stop: { available: false },
+            "queue-resume": { available: true },
+          },
+        },
+      };
+      view.rerender(<SessionComposer />);
+      await act(async () => {
+        settledQueueRead.resolve({
+          sessionId: "session",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q1", status: "pending", text: "Waiting after stop" }],
+        });
+        await settledQueueRead.promise;
+      });
+      await flushMicrotasks();
+
+      expectMountedState(view.form, "queue", "queue-paused");
+      expect(view.primaryButton()).toHaveAttribute("data-kind", "resume");
+
+      // At 10ms and 799ms the guard MUST still be cooling and reject clicks
+      act(() => {
+        vi.advanceTimersByTime(10);
+      });
+      expect(view.primaryButton()).toHaveAttribute("data-guard", "cooling");
+      expect(view.primaryButton()).toBeDisabled();
+      fireEvent.click(view.primaryButton()!);
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(789);
+      });
+      expect(view.primaryButton()).toHaveAttribute("data-guard", "cooling");
+      expect(view.primaryButton()).toBeDisabled();
+
+      // At 800ms cooldown ends and fresh click dispatches queue-resume
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(view.primaryButton()).not.toHaveAttribute("data-guard");
+      expect(view.primaryButton()).toBeEnabled();
+      fireEvent.mouseDown(view.primaryButton()!);
+      fireEvent.click(view.primaryButton()!);
+      await flushMicrotasks();
+      expect(doubles.runSessionAction).toHaveBeenCalledTimes(1);
+      expect(doubles.runSessionAction.mock.calls[0]?.[0]).toBe("queue-resume");
     });
+  });
 
-    it("explains compacting queue behavior for both queue and steer preferences", async () => {
-      doubles.session.canSend = false;
-      doubles.session.sendAdmissionPhase = "denied";
-      doubles.session.live = {
-        ...doubles.session.live!,
-        status: "running",
-        activity: "compacting",
-        sendEnabled: false,
-        executionLocation: "agentkib",
-      };
+  describe("state 3: in-progress, F3 detached send, F4 button/bar sync, and S3 settingsOnlyBlocked", () => {
+    it("synchronizes U44 300ms reveal between status bar and disabled submit button for sending and resuming-queue", async () => {
+      vi.useFakeTimers();
+      const pending = deferred<boolean>();
+      doubles.control.mockReturnValueOnce(pending.promise);
 
-      const { form, statusBar } = renderComposer("压缩后继续", { mode: "queue" });
-      await waitFor(() => {
-        expect(form).toHaveAttribute("data-send-state", "queue");
-        expect(form).toHaveAttribute("data-send-substate", "queue-auto");
+      const { form, statusBar, primaryButton } = renderComposer("提交一条消息");
+      act(() => {
+        fireEvent.submit(form);
       });
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueCompacting);
 
+      expectMountedState(form, "in-progress", "sending");
+      expect(primaryButton()).toBeDisabled();
+      expect(primaryButton()).not.toHaveAttribute("aria-busy");
+      expect(primaryButton()?.querySelector("svg.lucide-loader-circle")).toBeNull();
+      expect(statusBar()).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(299);
+      });
+      expect(primaryButton()).not.toHaveAttribute("aria-busy");
+      expect(statusBar()).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(primaryButton()).toHaveAttribute("aria-busy", "true");
+      expect(primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
+      expect(statusBar()).toHaveAttribute("data-send-substate", "sending");
+      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].progressSending);
+
+      await act(async () => {
+        pending.resolve(true);
+        await pending.promise;
+      });
+      expectMountedState(form, "ready", "ready-empty");
+      expect(statusBar()).toBeNull();
       cleanup();
-      const steerView = renderComposer("压缩中偏好追加", { mode: "steer" });
-      await waitFor(() => {
-        expect(steerView.form).toHaveAttribute("data-send-state", "queue");
-      });
-      expect(steerView.statusBar()).toHaveTextContent(/暂不可追加/);
-    });
 
-    it("distinguishes paused queue empty-draft Resume (P31) vs paused queue draft enqueue", async () => {
+      // resuming-queue: 0-299ms silent, 300ms status bar + resume spinner appear together
+      doubles.session = defaultSession("zh-CN");
       doubles.session.current = {
         id: "session",
         agent: "claude-code",
@@ -350,7 +795,7 @@ describe("composer send four-state presentation", () => {
         status: "idle",
         executionMode: "claude-managed",
         sendEnabled: true,
-        schedule: { paused: true, reason: "cancelled", revision: 2 },
+        schedule: { paused: true, reason: "user-paused", revision: 2 },
       };
       doubles.session.capabilities = {
         ...doubles.session.capabilities!,
@@ -360,105 +805,144 @@ describe("composer send four-state presentation", () => {
           "queue-resume": { available: true },
         },
       };
-      doubles.session.client!.sessionQueue = vi.fn().mockResolvedValue({
-        sessionId: "session",
-        paused: true,
-        requiresResume: true,
-        data: [{ id: "q1", status: "pending", text: "Pending task" }],
+      const queueRead = deferred<{
+        sessionId: string;
+        paused: boolean;
+        requiresResume: boolean;
+        data: { id: string; status: string; text: string }[];
+      }>();
+      doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+      const pendingResume = deferred<{ accepted: boolean }>();
+      doubles.runSessionAction.mockReturnValueOnce(pendingResume.promise);
+
+      const resumeView = renderComposer("");
+      await act(async () => {
+        queueRead.resolve({
+          sessionId: "session",
+          paused: true,
+          requiresResume: true,
+          data: [{ id: "q1", status: "pending", text: "Queued" }],
+        });
+        await queueRead.promise;
       });
+      await flushMicrotasks();
 
-      const { form, statusBar, primaryButton } = renderComposer("");
-      await waitFor(() => {
-        expect(primaryButton()).toHaveAttribute("data-kind", "resume");
-      });
-      expect(form).toHaveAttribute("data-send-state", "queue");
-      expect(form).toHaveAttribute("data-send-substate", "queue-paused");
-      expect(statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedEmpty);
+      expect(resumeView.primaryButton()).toHaveAttribute("data-kind", "resume");
+      fireEvent.mouseDown(resumeView.primaryButton()!);
+      fireEvent.click(resumeView.primaryButton()!);
 
-      // Running with a paused queue and a non-empty draft tells the user the queued item waits for resume.
-      cleanup();
-      doubles.session.canSend = false;
-      doubles.session.sendAdmissionPhase = "denied";
-      doubles.session.live = {
-        ...doubles.session.live!,
-        status: "running",
-        executionLocation: "agentkib",
-        turnId: "turn-2",
-        sendEnabled: false,
-        schedule: { paused: true, reason: "user-paused", revision: 3 },
-      };
-      const pausedDraft = renderComposer("暂停时排入", { mode: "queue" });
-      await waitFor(() => {
-        expect(pausedDraft.form).toHaveAttribute("data-send-substate", "queue-paused");
-      });
-      expect(pausedDraft.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(pausedDraft.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].queuePausedDraft,
-      );
-    });
-  });
-
-  describe("state 3: in-progress", () => {
-    it("respects the U44 300ms delay threshold during sending and verifies each phase", async () => {
-      vi.useFakeTimers();
-      const pending = deferred<boolean>();
-      doubles.control.mockReturnValueOnce(pending.promise);
-
-      const { form, statusBar, primaryButton } = renderComposer("提交一条消息");
-      act(() => {
-        fireEvent.submit(form);
-      });
-
-      expect(form).toHaveAttribute("data-send-state", "in-progress");
-      expect(form).toHaveAttribute("data-send-substate", "sending");
-      expect(primaryButton()).toBeDisabled();
-      expect(primaryButton()).not.toHaveAttribute("aria-busy");
-      expect(statusBar()).toBeNull();
+      expectMountedState(resumeView.form, "in-progress", "resuming-queue");
+      expect(resumeView.statusBar()).toBeNull();
+      expect(resumeView.primaryButton()).not.toHaveAttribute("aria-busy");
 
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(primaryButton()).toHaveAttribute("aria-busy", "true");
-      expect(statusBar()).toHaveAttribute("data-send-substate", "sending");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].progressSending);
+      expect(resumeView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].progressResumingQueue,
+      );
+      expect(resumeView.primaryButton()).toHaveAttribute("aria-busy", "true");
+      expect(resumeView.primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
 
       await act(async () => {
-        pending.resolve(true);
-        await pending.promise;
+        pendingResume.resolve({ accepted: true });
+        await pendingResume.promise;
       });
-      expect(form).toHaveAttribute("data-send-state", "ready");
-      expect(statusBar()).toBeNull();
     });
 
-    it("shows immediate progress for flushing settings, uploading attachments, and stopping", async () => {
-      // 1. Flushing model settings before send
+    it("F3: keeps detached managed Claude slow send in sending (not other-busy), keeps editor editable, and yields text bar when transcript owns receipt", () => {
+      vi.useFakeTimers();
+      doubles.session.current = {
+        id: "session",
+        agent: "claude-code",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "idle",
+        executionMode: "claude-managed",
+        sendEnabled: true,
+      };
+      doubles.session.registerSendDraft = vi.fn(() => () => {});
+      doubles.session.busy = true;
+      doubles.session.pendingSend = {
+        sessionId: "session",
+        requestId: "req-detached-1",
+        text: "慢路径直发消息",
+        sending: true,
+      };
+
+      // Case A: no transcript receipt preview yet -> 300ms reveals sending bar + button spinner
+      const withoutReceipt = renderComposer("");
+      expectMountedState(withoutReceipt.form, "in-progress", "sending");
+      expect(withoutReceipt.input).toBeEnabled();
+      expect(withoutReceipt.statusBar()).toBeNull();
+      expect(withoutReceipt.primaryButton()).not.toHaveAttribute("aria-busy");
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(withoutReceipt.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].progressSending,
+      );
+      expect(withoutReceipt.statusBar()).not.toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedOtherBusy,
+      );
+      expect(withoutReceipt.primaryButton()).toHaveAttribute("aria-busy", "true");
+      expect(withoutReceipt.input).toBeEnabled();
+      cleanup();
+
+      // Case B: transcript preview already owns in-flight receipt -> text bar yields, button spins at 300ms
+      doubles.session.pendingMessagePreviews = [
+        {
+          requestId: "req-detached-1",
+          text: "慢路径直发消息",
+          sending: true,
+        },
+      ];
+      const withReceipt = renderComposer("起草下一条");
+      expectMountedState(withReceipt.form, "in-progress", "sending");
+      expect(withReceipt.input).toBeEnabled();
+      expect(withReceipt.statusBar()).toBeNull();
+      expect(withReceipt.primaryButton()).not.toHaveAttribute("aria-busy");
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(withReceipt.statusBar()).toBeNull();
+      expect(withReceipt.primaryButton()).toHaveAttribute("aria-busy", "true");
+      expect(withReceipt.primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
+      expect(withReceipt.input).toBeEnabled();
+    });
+
+    it("shows immediate progress for flushing-settings, uploading, and stopping", async () => {
+      // 1. flushing-settings
       const flush = deferred<boolean>();
       doubles.flushModelDraft = () => flush.promise;
       const settingsView = renderComposer("先应用设置再发");
       act(() => {
         fireEvent.submit(settingsView.form);
       });
-      expect(settingsView.form).toHaveAttribute("data-send-state", "in-progress");
-      expect(settingsView.form).toHaveAttribute("data-send-substate", "flushing-settings");
+      expectMountedState(settingsView.form, "in-progress", "flushing-settings");
       expect(settingsView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].progressSettings,
       );
+      expect(settingsView.primaryButton()).toHaveAttribute("aria-busy", "true");
       await act(async () => {
         flush.resolve(false);
         await flush.promise;
       });
       cleanup();
 
-      // 2. Uploading attachments
+      // 2. uploading
       const upload = deferred<UploadedAttachment>();
       doubles.upload.mockReturnValueOnce(upload.promise);
       const uploadView = renderComposer("带附件");
       fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
         target: { files: [new File(["hello"], "report.txt", { type: "text/plain" })] },
       });
-      expect(uploadView.form).toHaveAttribute("data-send-state", "in-progress");
-      expect(uploadView.form).toHaveAttribute("data-send-substate", "uploading");
+      expectMountedState(uploadView.form, "in-progress", "uploading");
       expect(uploadView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].progressUploading,
       );
@@ -472,11 +956,11 @@ describe("composer send four-state presentation", () => {
         });
         await upload.promise;
       });
-      expect(uploadView.form).toHaveAttribute("data-send-state", "ready");
+      expectMountedState(uploadView.form, "ready", "ready-direct");
       expect(uploadView.statusBar()).toBeNull();
       cleanup();
 
-      // 3. Stopping current turn
+      // 3. stopping
       doubles.session.canSend = false;
       doubles.session.canStop = false;
       doubles.session.sendAdmissionPhase = "denied";
@@ -489,66 +973,137 @@ describe("composer send four-state presentation", () => {
         sendEnabled: false,
       };
       const stopView = renderComposer("");
-      expect(stopView.form).toHaveAttribute("data-send-state", "in-progress");
-      expect(stopView.form).toHaveAttribute("data-send-substate", "stopping");
+      expectMountedState(stopView.form, "in-progress", "stopping");
       expect(stopView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].progressStopping,
       );
     });
 
     it.each([
-      ["unverified", false, "verifying", composerSendStateCopy["zh-CN"].progressVerifying],
-      ["busy", false, "verifying-busy", composerSendStateCopy["zh-CN"].progressVerifyingBusy],
-      ["busy", true, "waiting-stream", composerSendStateCopy["zh-CN"].progressWaitingStream],
-    ] as const)(
-      "delays %s (waitingForStream=%s) verification bar by 300ms (U44)",
-      (phase, waitingForStream, expectedSubstate, expectedText) => {
+      [
+        "unverified",
+        {
+          sendAdmissionPhase: "unverified" as SendAdmissionPhase,
+          controlReady: false,
+          canSend: false,
+        },
+        "verifying" as ComposerSendSubstate,
+        composerSendStateCopy["zh-CN"].progressVerifying,
+      ],
+      [
+        "verifying-busy",
+        { sendAdmissionPhase: "busy" as SendAdmissionPhase, controlReady: false, canSend: false },
+        "verifying-busy" as ComposerSendSubstate,
+        composerSendStateCopy["zh-CN"].progressVerifyingBusy,
+      ],
+      [
+        "waiting-stream",
+        {
+          sendAdmissionPhase: "busy" as SendAdmissionPhase,
+          sendAdmissionWaitingForStream: true,
+          controlReady: false,
+          canSend: false,
+        },
+        "waiting-stream" as ComposerSendSubstate,
+        composerSendStateCopy["zh-CN"].progressWaitingStream,
+      ],
+      [
+        "settingsOnlyBlocked (S3)",
+        {
+          sendAdmissionPhase: "allowed" as SendAdmissionPhase,
+          settingsOnlyBlocked: true,
+          busy: true,
+        },
+        "verifying" as ComposerSendSubstate,
+        composerSendStateCopy["zh-CN"].progressSettingsWait,
+      ],
+    ])(
+      "F4 + S3: reveals status bar and disabled submit spinner together at 300ms for %s",
+      (_label, overrides, expectedSubstate, expectedText) => {
         vi.useFakeTimers();
-        doubles.session.canSend = false;
-        doubles.session.controlReady = false;
-        doubles.session.sendAdmissionPhase = phase;
-        doubles.session.sendAdmissionWaitingForStream = waitingForStream;
-        const { form, statusBar } = renderComposer("等待核验");
+        Object.assign(doubles.session, overrides);
+        const { form, statusBar, primaryButton } = renderComposer("等待核验");
 
-        expect(form).toHaveAttribute("data-send-state", "in-progress");
-        expect(form).toHaveAttribute("data-send-substate", expectedSubstate);
+        expectMountedState(form, "in-progress", expectedSubstate);
         expect(statusBar()).toBeNull();
+        expect(primaryButton()).toBeDisabled();
+        expect(primaryButton()).not.toHaveAttribute("aria-busy");
+        expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
 
         act(() => {
-          vi.advanceTimersByTime(300);
+          vi.advanceTimersByTime(299);
+        });
+        expect(statusBar()).toBeNull();
+        expect(primaryButton()).not.toHaveAttribute("aria-busy");
+
+        act(() => {
+          vi.advanceTimersByTime(1);
         });
         expect(statusBar()).toHaveTextContent(expectedText);
+        expect(primaryButton()).toHaveAttribute("aria-busy", "true");
+        expect(primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
       },
     );
+
+    it("F4: keeps Stop enabled when running turn is checking follow-up preference", () => {
+      vi.useFakeTimers();
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionLocation: "agentkib",
+        turnId: "turn-check",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      const neverSettledPref = deferred<{ preference: SendWhileRunning }>();
+      const { form, statusBar, primaryButton } = renderComposer("正在核对偏好", {
+        preferencePromise: neverSettledPref.promise,
+      });
+
+      expectMountedState(form, "in-progress", "verifying");
+      expect(primaryButton()).toHaveAttribute("data-kind", "stop");
+      expect(primaryButton()).toBeEnabled();
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].progressVerifying);
+      expect(primaryButton()).toHaveAttribute("data-kind", "stop");
+      expect(primaryButton()).toBeEnabled();
+      expect(primaryButton()).not.toHaveAttribute("aria-busy");
+    });
   });
 
-  describe("state 4: blocked reason-family matrix", () => {
+  describe("state 4: complete blocked matrix, F2 length/references, and F5 access permission", () => {
     it.each([
       [
         "unlisted",
         { sendAdmissionPhase: "unlisted" as SendAdmissionPhase, canSend: false },
-        "unlisted",
+        "unlisted" as ComposerSendSubstate,
         "red",
         composerSendStateCopy["zh-CN"].blockedUnlisted,
       ],
       [
         "workspace",
         { sendAdmissionPhase: "workspace" as SendAdmissionPhase, canSend: false },
-        "workspace",
+        "workspace" as ComposerSendSubstate,
         "amber",
         composerSendStateCopy["zh-CN"].blockedWorkspace,
       ],
       [
         "authority",
         { sendAdmissionPhase: "authority" as SendAdmissionPhase, canSend: false },
-        "authority",
+        "authority" as ComposerSendSubstate,
         "amber",
         composerSendStateCopy["zh-CN"].blockedAuthority,
       ],
       [
         "inconsistent",
         { sendAdmissionPhase: "inconsistent" as SendAdmissionPhase, canSend: false },
-        "inconsistent",
+        "inconsistent" as ComposerSendSubstate,
         "amber",
         composerSendStateCopy["zh-CN"].blockedInconsistent,
       ],
@@ -559,7 +1114,7 @@ describe("composer send four-state presentation", () => {
           online: false,
           canSend: false,
         },
-        "disconnected",
+        "disconnected" as ComposerSendSubstate,
         "amber",
         composerSendStateCopy["zh-CN"].blockedDisconnected,
       ],
@@ -568,8 +1123,7 @@ describe("composer send four-state presentation", () => {
       (_name, overrides, expectedSubstate, expectedTone, expectedCopy) => {
         Object.assign(doubles.session, overrides);
         const { form, statusBar, primaryButton, primaryShell } = renderComposer("被阻塞的草稿");
-        expect(form).toHaveAttribute("data-send-state", "blocked");
-        expect(form).toHaveAttribute("data-send-substate", expectedSubstate);
+        expectMountedState(form, "blocked", expectedSubstate);
         expect(statusBar()).toHaveAttribute("data-tone", expectedTone);
         expect(statusBar()).toHaveTextContent(expectedCopy);
         expect(primaryButton()).toBeDisabled();
@@ -577,8 +1131,39 @@ describe("composer send four-state presentation", () => {
       },
     );
 
-    it("renders external-owner, waiting-interaction, no-queue running, access-denied, and read-only families", () => {
-      // External owner
+    it("mounts all remaining blocked substates: degraded, provider-disabled, external-owner, waiting-interaction, compacting-no-queue, running-no-queue, queue-draft-unsupported, queue-unavailable, access-denied, other-busy, and read-only", async () => {
+      // 1. degraded (deduplicated against SessionDegradationSlot)
+      const degradedView = renderComposer("降级受阻", {
+        degradation: {
+          state: { kind: "refused", reason: "write_refused" },
+          copy: {
+            refusedTitle: "无法发送",
+            refusedBody: "请在新会话继续",
+            continueAction: "在新会话继续",
+          },
+          rejectedDrafts: [],
+        } as unknown as ComposerDegradation,
+      });
+      expectMountedState(degradedView.form, "blocked", "degraded");
+      expect(degradedView.statusBar()).toBeNull();
+      cleanup();
+
+      // 2. provider-disabled
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.access = {
+        ...doubles.session.access!,
+        disabledSessionProviders: { codex: "session_unavailable" },
+      };
+      const providerView = renderComposer("停用提供方");
+      expectMountedState(providerView.form, "blocked", "provider-disabled");
+      expect(providerView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedProviderDisabled,
+      );
+      expect(providerView.statusBar()).not.toHaveTextContent("session_unavailable");
+      cleanup();
+
+      // 3. external-owner
+      doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.sendAdmissionPhase = "denied";
       doubles.session.live = {
@@ -587,14 +1172,14 @@ describe("composer send four-state presentation", () => {
         ownershipReason: "codex-owner-busy",
         reason: "codex-owner-busy",
       };
-      let view = renderComposer("外部占用草稿");
-      expect(view.form).toHaveAttribute("data-send-substate", "external-owner");
-      expect(view.statusBar()).toHaveTextContent(
+      const externalView = renderComposer("外部占用草稿");
+      expectMountedState(externalView.form, "blocked", "external-owner");
+      expect(externalView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedExternalOwner,
       );
       cleanup();
 
-      // Waiting interaction (approval)
+      // 4. waiting-interaction
       doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.sendAdmissionPhase = "denied";
@@ -604,15 +1189,41 @@ describe("composer send four-state presentation", () => {
         executionLocation: "agentkib",
         sendEnabled: false,
       };
-      view = renderComposer("");
-      expect(view.form).toHaveAttribute("data-send-substate", "waiting-interaction");
-      expect(view.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(view.statusBar()).toHaveTextContent(
+      const waitView = renderComposer("");
+      expectMountedState(waitView.form, "blocked", "waiting-interaction");
+      expect(waitView.statusBar()).toHaveAttribute("data-tone", "amber");
+      expect(waitView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedWaitingInteraction,
       );
       cleanup();
 
-      // Running without queue support (e.g. follower without queue-add / steer)
+      // 5. compacting-no-queue
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        activity: "compacting",
+        executionLocation: "agentkib",
+        sendEnabled: false,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: false },
+          steer: { available: false },
+        },
+      };
+      const compactView = renderComposer("压缩期无队列");
+      expectMountedState(compactView.form, "blocked", "compacting-no-queue");
+      expect(compactView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedCompacting,
+      );
+      cleanup();
+
+      // 6. running-no-queue
       doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.canStop = true;
@@ -634,15 +1245,108 @@ describe("composer send four-state presentation", () => {
           steer: { available: false },
         },
       };
-      view = renderComposer("不能排队的运行态");
-      expect(view.form).toHaveAttribute("data-send-substate", "running-no-queue");
-      expect(view.statusBar()).toHaveTextContent(
+      const runningView = renderComposer("不能排队的运行态");
+      expectMountedState(runningView.form, "blocked", "running-no-queue");
+      expect(runningView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
       );
-      expect(view.primaryButton()).toHaveAttribute("data-kind", "stop");
+      expect(runningView.primaryButton()).toHaveAttribute("data-kind", "stop");
       cleanup();
 
-      // Access denied (no send permission)
+      // 7. queue-draft-unsupported (serial queue running with draft attachment not permitted by queue-add)
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.current = {
+        id: "session",
+        agent: "devin",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
+      doubles.session.canSend = false;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionMode: "devin-print",
+        executionLocation: "agentkib",
+        turnId: "t-qdraft",
+        sendEnabled: false,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: true, attachmentKinds: { files: false, image: false } },
+          steer: { available: false },
+        },
+      };
+      const upload = deferred<UploadedAttachment>();
+      doubles.upload.mockReturnValueOnce(upload.promise);
+      const unsupportedQueue = renderComposer("带图排队");
+      fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
+        target: { files: [new File(["img"], "shot.png", { type: "image/png" })] },
+      });
+      await act(async () => {
+        upload.resolve({
+          id: "att-q",
+          name: "shot.png",
+          mime: "image/png",
+          size: 3,
+          version: "1",
+        });
+        await upload.promise;
+      });
+      await flushMicrotasks();
+      expectMountedState(unsupportedQueue.form, "blocked", "queue-draft-unsupported");
+      expect(unsupportedQueue.statusBar()).toHaveAttribute("data-tone", "amber");
+      expect(unsupportedQueue.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported,
+      );
+      cleanup();
+
+      // 8. queue-unavailable (Devin serial backlog exists while queue-add is unavailable)
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.current = {
+        id: "session",
+        agent: "devin",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "idle",
+        executionMode: "devin-print",
+        sendEnabled: true,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: false },
+        },
+      };
+      const backlog = deferred<{
+        sessionId: string;
+        paused: boolean;
+        data: { id: string; status: string; text: string }[];
+      }>();
+      doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(backlog.promise);
+      const unavailableQueue = renderComposer("积压但入队关闭");
+      await act(async () => {
+        backlog.resolve({
+          sessionId: "session",
+          paused: false,
+          data: [{ id: "q1", status: "pending", text: "Existing backlog" }],
+        });
+        await backlog.promise;
+      });
+      await flushMicrotasks();
+      expectMountedState(unavailableQueue.form, "blocked", "queue-unavailable");
+      expect(unavailableQueue.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedQueueUnavailable,
+      );
+      cleanup();
+
+      // 9. access-denied
       doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.sendAdmissionPhase = "denied";
@@ -650,107 +1354,397 @@ describe("composer send four-state presentation", () => {
         ...doubles.session.access!,
         device: { ...doubles.session.access!.device!, send: false },
       };
-      view = renderComposer("");
-      expect(view.form).toHaveAttribute("data-send-substate", "access-denied");
-      expect(view.statusBar()).toHaveTextContent(
+      const accessView = renderComposer("");
+      expectMountedState(accessView.form, "blocked", "access-denied");
+      expect(accessView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedAccessNoSend,
       );
       cleanup();
 
-      // Unknown raw reason code never leaks raw code string (keep composer mounted via settings read capability)
+      // 10. other-busy (delayed 300ms)
+      vi.useFakeTimers();
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.busy = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      const busyView = renderComposer("互斥操作中");
+      expectMountedState(busyView.form, "blocked", "other-busy");
+      expect(busyView.statusBar()).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(busyView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedOtherBusy,
+      );
+      vi.useRealTimers();
+      cleanup();
+
+      // 11. read-only (unknown reason code never leaks raw string; generic read-only; terminal-watch)
       doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.sendAdmissionPhase = "denied";
-      doubles.session.capabilities = {
-        ...doubles.session.capabilities!,
-        features: {
-          ...doubles.session.capabilities!.features,
-          settings: { available: true },
-        },
-      };
       doubles.session.live = {
         ...doubles.session.live!,
         sendEnabled: false,
         reason: "internal-unregistered-reason-xyz",
       };
-      view = renderComposer("");
-      expect(view.form).toHaveAttribute("data-send-substate", "read-only");
-      expect(view.statusBar()).toHaveTextContent(sessionCopy["zh-CN"].unavailable);
-      expect(view.statusBar()).not.toHaveTextContent("internal-unregistered-reason-xyz");
+      const unknownReasonView = renderComposer("");
+      expectMountedState(unknownReasonView.form, "blocked", "read-only");
+      expect(unknownReasonView.statusBar()).toHaveTextContent(sessionCopy["zh-CN"].unavailable);
+      expect(unknownReasonView.statusBar()).not.toHaveTextContent(
+        "internal-unregistered-reason-xyz",
+      );
       cleanup();
 
-      // View-only without an explicit reason code uses generic read-only copy
       doubles.session.live = {
         ...doubles.session.live!,
         sendEnabled: false,
         reason: undefined,
       };
-      view = renderComposer("");
-      expect(view.form).toHaveAttribute("data-send-substate", "read-only");
-      expect(view.statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].blockedReadOnly);
+      const genericReadOnly = renderComposer("");
+      expectMountedState(genericReadOnly.form, "blocked", "read-only");
+      expect(genericReadOnly.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedReadOnly,
+      );
     });
 
-    it("surfaces draft errors (oversized message and failed attachment) and keeps draft intact", async () => {
-      // Oversized message (exceeds SESSION_MESSAGE_LIMITS.bytes)
-      doubles.session.access = {
-        ...doubles.session.access!,
-        messageTextLimitBytes: SESSION_MESSAGE_LIMITS.bytes,
-      };
-      const tooLong = "中".repeat(Math.floor(SESSION_MESSAGE_LIMITS.bytes / 3) + 1);
-      const { form, input, statusBar, primaryButton } = renderComposer(tooLong);
-      expect(form).toHaveAttribute("data-send-state", "blocked");
-      expect(form).toHaveAttribute("data-send-substate", "draft-too-long");
-      expect(statusBar()).toHaveAttribute("data-tone", "red");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].blockedDraftTooLong);
-      expect(input).toHaveValue(tooLong);
-      expect(primaryButton()).toBeDisabled();
+    it("F5: reports access-denied instead of running-no-queue on idle full-access Devin and Antigravity sessions without send permission", () => {
+      for (const [agent, executionMode] of [
+        ["devin", "devin-print"],
+        ["antigravity", "acp-managed"],
+      ] as const) {
+        for (const draft of ["", "无发送权限草稿"]) {
+          cleanup();
+          doubles.session = defaultSession("zh-CN");
+          doubles.session.current = {
+            id: "session",
+            agent,
+            availability: "readable",
+            workspace_id: "workspace",
+          } as SessionController["current"];
+          doubles.session.canSend = false;
+          doubles.session.sendAdmissionPhase = "allowed";
+          doubles.session.live = {
+            ...doubles.session.live!,
+            status: "idle",
+            executionMode,
+            sendEnabled: true,
+          };
+          doubles.session.access = {
+            ...doubles.session.access!,
+            device: {
+              ...doubles.session.access!.device!,
+              accessMode: "full",
+              advancedControl: true,
+              send: false,
+            },
+          };
+          doubles.session.capabilities = {
+            ...doubles.session.capabilities!,
+            features: {
+              ...doubles.session.capabilities!.features,
+              "queue-add": { available: false },
+              steer: { available: false },
+            },
+          };
+
+          const { form, statusBar, primaryButton } = renderComposer(draft);
+          expectMountedState(form, "blocked", "access-denied");
+          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].blockedAccessNoSend);
+          expect(statusBar()).not.toHaveTextContent(
+            composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
+          );
+          expect(primaryButton()).toBeDisabled();
+        }
+      }
+    });
+
+    it("F2: matches 16 KiB character cap, combined history reference budget, and all draft-level blocked substates", async () => {
+      // 1. Restricted 16 KiB route (omitted messageTextLimitBytes -> 16,000 char / 16,384 byte cap)
+      const sixteenKibCharCap = 16_000;
+      const exact16k = "a".repeat(sixteenKibCharCap);
+      const view16k = renderComposer(exact16k);
+      expectMountedState(view16k.form, "ready", "ready-direct");
+      expect(view16k.primaryButton()).toBeEnabled();
+
+      // 16,001 ASCII chars -> draft-too-long
+      const over16k = "a".repeat(sixteenKibCharCap + 1);
+      fireEvent.change(view16k.input, { target: { value: over16k } });
+      expectMountedState(view16k.form, "blocked", "draft-too-long");
+      expect(view16k.statusBar()).toHaveAttribute("data-tone", "red");
+      expect(view16k.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedDraftTooLong,
+      );
+      expect(view16k.input).toHaveValue(over16k);
+      expect(view16k.primaryButton()).toBeDisabled();
       cleanup();
 
-      // Failed attachment
+      // 2. 15,999 ASCII chars + 480-char history reference exceeds 16 KiB cap -> draft-too-long
+      const longRef = makeHistoryReference("r".repeat(480));
+      doubles.session.historyReferences = [longRef];
+      const refBudgetView = renderComposer("a".repeat(15999));
+      expectMountedState(refBudgetView.form, "blocked", "draft-too-long");
+      expect(refBudgetView.statusBar()).toHaveAttribute("data-tone", "red");
+      expect(refBudgetView.primaryButton()).toBeDisabled();
+
+      // Removing reference restores ready-direct
+      doubles.session.historyReferences = [];
+      refBudgetView.rerender(<SessionComposer />);
+      expectMountedState(refBudgetView.form, "ready", "ready-direct");
+      expect(refBudgetView.primaryButton()).toBeEnabled();
+      cleanup();
+
+      // 3. Invalid history reference (unreferenceable private archive tool output) -> draft-resource-invalid with visible bar
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.historyReferences = [
+        makeHistoryReference("已省略内部调度回执。", {
+          agent: "codex",
+          kind: "tool-output",
+          toolName: "mcp__agentkib__session_read_chunk",
+        }),
+      ];
+      const invalidHistoryRefView = renderComposer("引用了不可引用历史");
+      expectMountedState(invalidHistoryRefView.form, "blocked", "draft-resource-invalid");
+      expect(invalidHistoryRefView.statusBar()).toHaveAttribute("data-tone", "amber");
+      expect(invalidHistoryRefView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedResourceInvalid,
+      );
+      cleanup();
+
+      // 4. Unavailable workspace resource -> draft-resource-invalid deduplicated with ComposerFloatingNotices
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          context: { available: true },
+        },
+      };
+      doubles.session.resourceDraft = {
+        resources: [
+          {
+            id: "res-1",
+            name: "gone.ts",
+            path: "gone.ts",
+            available: false,
+          } as unknown as SessionResource,
+        ],
+        setResources: vi.fn(),
+        settleResources: vi.fn(),
+      } as unknown as SessionController["resourceDraft"];
+      const invalidWorkspaceResource = renderComposer("引用了失效文件");
+      expectMountedState(invalidWorkspaceResource.form, "blocked", "draft-resource-invalid");
+      expect(invalidWorkspaceResource.statusBar()).toBeNull();
+      cleanup();
+
+      // 5. draft-attachment-failed
       doubles.session = defaultSession("zh-CN");
       doubles.upload.mockRejectedValueOnce(new Error("boom"));
       const failedView = renderComposer("附带失败文件");
       fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
         target: { files: [new File(["x"], "broken.png", { type: "image/png" })] },
       });
-      await waitFor(() => {
-        expect(failedView.form).toHaveAttribute("data-send-substate", "draft-attachment-failed");
-      });
+      await flushMicrotasks();
+      expectMountedState(failedView.form, "blocked", "draft-attachment-failed");
       expect(failedView.statusBar()).toHaveAttribute("data-tone", "red");
       expect(failedView.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedAttachmentFailed,
       );
+      cleanup();
+
+      // 6. draft-capability-blocked (uploaded attachment present when attachments capability turns off)
+      doubles.session = defaultSession("zh-CN");
+      const capUpload = deferred<UploadedAttachment>();
+      doubles.upload.mockReturnValueOnce(capUpload.promise);
+      const capView = renderComposer("能力受限草稿");
+      fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
+        target: { files: [new File(["ok"], "doc.txt", { type: "text/plain" })] },
+      });
+      await act(async () => {
+        capUpload.resolve({
+          id: "att-cap",
+          name: "doc.txt",
+          mime: "text/plain",
+          size: 2,
+          version: "1",
+        });
+        await capUpload.promise;
+      });
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          attachments: { available: false, reason: "unsupported" },
+        },
+      };
+      capView.rerender(<SessionComposer />);
+      expectMountedState(capView.form, "blocked", "draft-capability-blocked");
+      expect(capView.statusBar()).toHaveAttribute("data-tone", "amber");
+      expect(capView.statusBar()).not.toBeNull();
+      cleanup();
+
+      // 7. draft-occupied (source session input currently claimed in flight on a degradation-registered agent)
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.current = {
+        id: "session",
+        agent: "antigravity",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
+      doubles.session.live = {
+        ...doubles.session.live!,
+        executionMode: "acp-managed",
+      };
+      const occupiedText = "正在交接占用的草稿";
+      const claim = claimSourceSessionInput(
+        doubles.session.client!,
+        doubles.session.current!,
+        doubles.session.access!,
+        { text: occupiedText, files: [], references: [] },
+      );
+      expect(claim).toBeDefined();
+      const bound = claim!.bind({
+        requestId: "req-occupied-1",
+        current: doubles.session.current!,
+        access: doubles.session.access!,
+        observed: { revision: 1, runtimeBootId: "boot-1" },
+        draft: { text: occupiedText, files: [], references: [] },
+      });
+      expect(bound).toBe(true);
+      const occupiedView = renderComposer(occupiedText);
+      expectMountedState(occupiedView.form, "blocked", "draft-occupied");
+      expect(occupiedView.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].blockedDraftOccupied,
+      );
+      claim!.finish();
     });
 
-    it("deduplicates against writeLockLabel, banner disconnect, and U118 outcome blocks", () => {
-      // writeLockLabel already owns primary status
+    it("deduplicates write-lock, banner disconnect, and U118 outcome-blocked surfaces", () => {
       const locked = renderComposer("锁定中", { writeLockLabel: "写入锁定" });
-      expect(locked.form).toHaveAttribute("data-send-substate", "write-lock");
+      expectMountedState(locked.form, "blocked", "write-lock");
       expect(locked.statusBar()).toBeNull();
       cleanup();
 
-      // connectionStatusInBanner suppresses duplicate disconnect bar
       doubles.session = defaultSession("zh-CN");
       doubles.session.online = false;
       doubles.session.canSend = false;
       doubles.session.sendAdmissionPhase = "disconnected";
       const bannerOffline = renderComposer("离线草稿", { connectionStatusInBanner: true });
-      expect(bannerOffline.form).toHaveAttribute("data-send-substate", "disconnected");
+      expectMountedState(bannerOffline.form, "blocked", "disconnected");
       expect(bannerOffline.statusBar()).toBeNull();
       cleanup();
 
-      // U118 outcome block renders no duplicate text or unconfirmed banner
       doubles.session = defaultSession("zh-CN");
       doubles.session.canSend = false;
       doubles.session.blocksOutcome = (kind) => kind === "send";
       const outcomeBlocked = renderComposer("结果未确认");
-      expect(outcomeBlocked.form).toHaveAttribute("data-send-substate", "outcome-blocked");
+      expectMountedState(outcomeBlocked.form, "blocked", "outcome-blocked");
       expect(outcomeBlocked.statusBar()).toBeNull();
+      expect(document.body).not.toHaveTextContent("结果未确认提示");
     });
   });
 
-  describe("state machine controller projection integration", () => {
-    it("projects sendAdmissionPhase transitions from useSessionController without mutating drafts or auto-resending", async () => {
+  describe("state machine & hook projection integration (Mutation 4 & Mutation 7)", () => {
+    it("wires real useDeferredSessionRefresh waitingForStream output into mounted SessionComposer DOM (Mutation 7)", () => {
+      vi.useFakeTimers();
+      const hookApiRef: { current?: ReturnType<typeof useDeferredSessionRefresh> } = {};
+
+      function LiveAdmissionHarness() {
+        const generation = useRef(1);
+        const selection = useRef("session");
+        const accessRef = useRef<Access | undefined>(doubles.session.access);
+        const catalog = useRef<ConversationSessionSummary[]>([
+          doubles.session.current as ConversationSessionSummary,
+        ]);
+        const [controlReady, setControlReady] = useState(true);
+        const refresh = useDeferredSessionRefresh(
+          generation,
+          selection,
+          accessRef,
+          setControlReady,
+          catalog,
+        );
+        useLayoutEffect(() => {
+          hookApiRef.current = refresh;
+        });
+        doubles.session = {
+          ...doubles.session,
+          controlReady,
+          canSend: controlReady && refresh.sendAdmissionProjection.sendAdmissionPhase === "allowed",
+          sendAdmissionPhase: refresh.sendAdmissionProjection.sendAdmissionPhase,
+          sendAdmissionWaitingForStream:
+            refresh.sendAdmissionProjection.sendAdmissionWaitingForStream,
+        };
+        return <SessionComposer />;
+      }
+
+      render(<LiveAdmissionHarness />);
+      const input = screen.getByRole("textbox", { name: "输入消息" });
+      fireEvent.change(input, { target: { value: "等待实时流配对" } });
+      const form = input.closest("form")!;
+
+      // First establish live evidence, then busy fence + verified({ waitForStream: true }) must project waitingForStream=true to DOM
+      act(() => {
+        hookApiRef.current!.observeLive(
+          {
+            sessionId: "session",
+            status: "idle",
+            revision: 1,
+            sendEnabled: true,
+            workspaceId: "workspace",
+            executionMode: "codex-managed",
+            approvals: [],
+            questions: [],
+          },
+          undefined,
+          true,
+          "stream",
+          true,
+        );
+        hookApiRef.current!.invalidateControlEvidence("busy");
+        hookApiRef.current!.finishControlRefresh(true, true);
+      });
+      expectMountedState(form, "in-progress", "waiting-stream");
+      expect(document.querySelector('[data-slot="composer-send-state"]')).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      const statusBar = document.querySelector<HTMLElement>('[data-slot="composer-send-state"]');
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-slot="composer-primary-action"]',
+      );
+      expect(statusBar).toHaveTextContent(composerSendStateCopy["zh-CN"].progressWaitingStream);
+      expect(button).toHaveAttribute("aria-busy", "true");
+      expect(button?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
+
+      // Stream ready + live snapshot unlocks ready-direct
+      act(() => {
+        hookApiRef.current!.observeLive(
+          {
+            sessionId: "session",
+            status: "idle",
+            revision: 2,
+            sendEnabled: true,
+            workspaceId: "workspace",
+            executionMode: "codex-managed",
+            approvals: [],
+            questions: [],
+          },
+          undefined,
+          true,
+          "stream",
+          true,
+        );
+        hookApiRef.current!.noteTransport(true);
+        hookApiRef.current!.finishControlRefresh(true, false);
+      });
+      expectMountedState(form, "ready", "ready-direct");
+      expect(document.querySelector('[data-slot="composer-send-state"]')).toBeNull();
+      expect(button).toBeEnabled();
+    });
+
+    it("projects disconnected -> allowed -> unlisted transitions from useSessionController without mutating drafts or auto-resending (Mutation 4)", async () => {
       let currentLive: Live = {
         sessionId: "s-1",
         status: "idle",
@@ -884,15 +1878,14 @@ describe("composer send four-state presentation", () => {
         result.current.setMessage("断连保护草稿");
       });
 
-      // Stream drops -> phase becomes disconnected, draft kept, no auto send.
       act(() => {
         emitEvent?.("unavailable", "{}");
       });
-      await waitFor(() => expect(result.current.sendAdmissionPhase).toBe("disconnected"));
+      await flushMicrotasks();
+      expect(result.current.sendAdmissionPhase).toBe("disconnected");
       expect(result.current.message).toBe("断连保护草稿");
       expect(sendCalls).toBe(0);
 
-      // Stream recovers with snapshot -> phase returns to allowed, draft preserved, still zero auto sends.
       currentLive = { ...currentLive, revision: 2 };
       act(() => {
         emitEvent?.(
@@ -911,11 +1904,11 @@ describe("composer send four-state presentation", () => {
         );
         emitEvent?.("session-ready", JSON.stringify({ cursor: "c-1" }));
       });
-      await waitFor(() => expect(result.current.sendAdmissionPhase).toBe("allowed"));
+      await flushMicrotasks();
+      expect(result.current.sendAdmissionPhase).toBe("allowed");
       expect(result.current.message).toBe("断连保护草稿");
       expect(sendCalls).toBe(0);
 
-      // Session disappears from directory -> phase projects hard unlisted fence.
       act(() => {
         receiveCatalog?.({
           indexEnabled: true,
@@ -923,14 +1916,15 @@ describe("composer send four-state presentation", () => {
           sessions: [],
         });
       });
-      await waitFor(() => expect(result.current.sendAdmissionPhase).toBe("unlisted"));
+      await flushMicrotasks();
+      expect(result.current.sendAdmissionPhase).toBe("unlisted");
       expect(result.current.canSend).toBe(false);
       expect(result.current.message).toBe("断连保护草稿");
       expect(sendCalls).toBe(0);
     });
   });
 
-  describe("four-locale copy integrity", () => {
+  describe("four-locale rendered DOM semantics (Mutation 3 & Mutation 9)", () => {
     const locales: readonly InteractionLocale[] = ["zh-CN", "zh-Hant", "en-US", "ja-JP"];
 
     it("provides non-empty localized copy without trailing sentence periods or host jargon across all four locales", () => {
@@ -952,90 +1946,157 @@ describe("composer send four-state presentation", () => {
       }
     });
 
-    it.each(locales)("renders blocked, queue, and progress states cleanly in %s", (locale) => {
-      const base = {
+    it.each([
+      {
+        locale: "zh-CN" as const,
+        workspaceMatch: /会话工作区已变更/,
+        pausedEmptyMatch: /队列已暂停.*恢复后继续/,
+        pausedEmptyForbid: /排队|已恢复/,
+        pausedButtonMatch: /加入队列（队列已暂停）/,
+        pausedButtonForbid: /自动执行/,
+      },
+      {
+        locale: "zh-Hant" as const,
+        workspaceMatch: /工作區已變更/,
+        pausedEmptyMatch: /佇列已暫停.*恢復後繼續/,
+        pausedEmptyForbid: /排隊|已恢復/,
+        pausedButtonMatch: /加入佇列（佇列已暫停）/,
+        pausedButtonForbid: /自動執行/,
+      },
+      {
+        locale: "en-US" as const,
+        workspaceMatch: /Workspace changed/,
+        pausedEmptyMatch: /Queue paused.*Resume to continue/,
+        pausedEmptyForbid: /type to queue|Queue resumed/i,
+        pausedButtonMatch: /Add to paused queue/,
+        pausedButtonForbid: /runs automatically/i,
+      },
+      {
+        locale: "ja-JP" as const,
+        workspaceMatch: /ワークスペースが変更されました/,
+        pausedEmptyMatch: /キュー一時停止.*再開すると/,
+        pausedEmptyForbid: /キューに追加|再開済み|再開しました/,
+        pausedButtonMatch: /一時停止中のキューに追加/,
+        pausedButtonForbid: /自動実行/,
+      },
+    ])(
+      "renders real SessionComposer DOM with independent semantic copy checks in $locale",
+      async ({
         locale,
-        online: true,
-        directSendReady: true,
-        controlReady: true,
-        canSend: false,
-        canSubmit: false,
-        canStop: false,
-        busy: false,
-        submitted: false,
-        waitingForSettings: false,
-        resumingQueue: false,
-        cancelling: false,
-        lastSendAction: "send" as const,
-        followUp: false,
-        followUpRequired: false,
-        checkingFollowUp: false,
-        runningReady: false,
-        runningAction: "queue-add" as const,
-        alternateAction: "steer" as const,
-        alternateAvailable: false,
-        queueAddGranted: false,
-        queueAddReady: false,
-        queueDraftAllowed: true,
-        steerReady: false,
-        queueHeld: false,
-        queuePaused: false,
-        queuePendingCount: 0,
-        showResumePrimary: false,
-        compacting: false,
-        draftEmpty: false,
-        draftTooLong: false,
-        occupiedDraft: false,
-        hasUploadingAttachments: false,
-        hasFailedAttachments: false,
-        hasUnavailableResources: false,
-        localCommandReady: false,
-        providerDisabled: false,
-        degradedWriteBlocked: false,
-        blocksSendOutcome: false,
-        hasTerminalInteractionNotice: false,
-        connectionReasonShown: false,
-        workspaceResume: false,
-        selected: "session",
-      };
+        workspaceMatch,
+        pausedEmptyMatch,
+        pausedEmptyForbid,
+        pausedButtonMatch,
+        pausedButtonForbid,
+      }) => {
+        // 1. Workspace blocked rendered in SessionComposer
+        doubles.session = defaultSession(locale);
+        doubles.session.canSend = false;
+        doubles.session.sendAdmissionPhase = "workspace";
+        const wsView = renderComposer("draft");
+        expect(wsView.statusBar()).toHaveTextContent(workspaceMatch);
+        cleanup();
 
-      const workspaceBlocked = resolveComposerSendState({
-        ...base,
-        admissionPhase: "workspace",
-      });
-      expect(workspaceBlocked).toMatchObject({
-        state: "blocked",
-        substate: "workspace",
-        label: composerSendStateCopy[locale].blockedWorkspace,
-      });
+        // 2. Idle paused queue empty draft (P31) rendered in SessionComposer
+        doubles.session = defaultSession(locale);
+        doubles.session.current = {
+          id: "session",
+          agent: "claude-code",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "idle",
+          executionMode: "claude-managed",
+          sendEnabled: true,
+          schedule: { paused: true, reason: "user-paused", revision: 2 },
+        };
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          features: {
+            ...doubles.session.capabilities!.features,
+            "stop-pauses-queue": { available: true },
+            "queue-resume": { available: true },
+          },
+        };
+        const queueRead = deferred<{
+          sessionId: string;
+          paused: boolean;
+          requiresResume: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+        const pausedEmpty = renderComposer("");
+        await act(async () => {
+          queueRead.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q1", status: "pending", text: "Waiting" }],
+          });
+          await queueRead.promise;
+        });
+        await flushMicrotasks();
+        expect(pausedEmpty.statusBar()).toHaveTextContent(pausedEmptyMatch);
+        expect(pausedEmpty.statusBar()).not.toHaveTextContent(pausedEmptyForbid);
+        cleanup();
 
-      const queued = resolveComposerSendState({
-        ...base,
-        admissionPhase: "denied",
-        followUp: true,
-        followUpRequired: true,
-        runningReady: true,
-        queueAddGranted: true,
-        queueAddReady: true,
-      });
-      expect(queued).toMatchObject({
-        state: "queue",
-        substate: "queue-auto",
-        primaryMode: "queue-add",
-        label: composerSendStateCopy[locale].queueAuto,
-      });
+        // 3. Running paused queue draft enqueue rendered in SessionComposer
+        doubles.session = defaultSession(locale);
+        doubles.session.current = {
+          id: "session",
+          agent: "claude-code",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.canSend = false;
+        doubles.session.sendAdmissionPhase = "denied";
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "running",
+          executionMode: "claude-managed",
+          executionLocation: "agentkib",
+          turnId: "turn-i18n",
+          sendEnabled: false,
+          schedule: { paused: true, reason: "user-paused", revision: 3 },
+        };
+        const pausedRead = deferred<{
+          sessionId: string;
+          paused: boolean;
+          requiresResume: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(pausedRead.promise);
+        const pausedRunning = renderComposer("follow up", { mode: "queue" });
+        await act(async () => {
+          pausedRead.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q1", status: "pending", text: "Waiting" }],
+          });
+          await pausedRead.promise;
+        });
+        await flushMicrotasks();
+        expect(pausedRunning.primaryButton()?.getAttribute("aria-label")).toMatch(
+          pausedButtonMatch,
+        );
+        expect(pausedRunning.primaryButton()?.getAttribute("aria-label")).not.toMatch(
+          pausedButtonForbid,
+        );
+      },
+    );
+  });
 
-      const waitingStream = resolveComposerSendState({
-        ...base,
-        admissionPhase: "busy",
-        waitingForStream: true,
-      });
-      expect(waitingStream).toMatchObject({
-        state: "in-progress",
-        substate: "waiting-stream",
-        delayed: true,
-        label: composerSendStateCopy[locale].progressWaitingStream,
-      });
+  describe("exhaustive 39/39 mounted substate coverage guard", () => {
+    it("verifies that every single ComposerSendSubstate was mounted in real SessionComposer DOM", () => {
+      const missing = ALL_COMPOSER_SEND_SUBSTATES.filter(
+        (substate) => !mountedSubstates.has(substate),
+      );
+      expect(missing).toEqual([]);
+      expect(mountedSubstates.size).toBe(ALL_COMPOSER_SEND_SUBSTATES.length);
+      expect(ALL_COMPOSER_SEND_SUBSTATES.length).toBe(39);
     });
   });
 });

@@ -4,10 +4,16 @@ import type { ComposerSendPresentation } from "./composer-send-state";
 
 export function ComposerSendStatusBar({
   presentation,
+  delayedVisible: controlledDelayedVisible,
 }: {
   presentation: ComposerSendPresentation;
+  /** Shared U44 300ms delay state so the status bar and disabled submit button reveal together. */
+  delayedVisible?: boolean;
 }) {
-  const delayedVisible = useDelayedBusy(presentation.showBar && presentation.delayed);
+  const internalDelayedVisible = useDelayedBusy(
+    controlledDelayedVisible === undefined && presentation.showBar && presentation.delayed,
+  );
+  const delayedVisible = controlledDelayedVisible ?? internalDelayedVisible;
   const visible = presentation.showBar && (!presentation.delayed || delayedVisible);
 
   if (!visible || !presentation.label) return null;

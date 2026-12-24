@@ -4,7 +4,7 @@ import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft
 import type { ComposerDegradation } from "../../agents/session-degradation-slot";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionContextUsageGauge } from "../../session-context-usage-gauge";
-import type { createSessionControl } from "../../session-control";
+import type { createSessionControl, PendingSend, PendingSendPreview } from "../../session-control";
 import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import type { useComposerAttachments } from "../../use-composer-attachments";
 import type { SendAdmissionPhase } from "./composer-send-state";
@@ -29,6 +29,8 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     captureControlEvidence?: () => ControlEvidenceCheck;
     sendAdmissionPhase?: SendAdmissionPhase;
     sendAdmissionWaitingForStream?: boolean;
+    pendingSend?: PendingSend & { sessionId: string };
+    pendingMessagePreviews?: readonly PendingSendPreview[];
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;

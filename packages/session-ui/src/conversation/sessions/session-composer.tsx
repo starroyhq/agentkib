@@ -58,7 +58,6 @@ import {
 import { validHistoryMessage } from "../history/history-reference-model";
 import { emptyResourceDraft, resourceSelection } from "./session-resource-draft";
 import {
-  alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
   runningSendAction,
 } from "../preferences/send-while-running";
@@ -75,6 +74,8 @@ import {
   deriveInlineComposerSendState,
   isComposerDraftEmpty,
   isReadOnlyComposerReplacement,
+  resolveDetachedSendFlight,
+  resolveRunningActionCopy,
   useInlineComposerState,
 } from "./inline-composer-state";
 import {
@@ -966,14 +967,6 @@ export function SessionComposer({
   const directReady = localCommandReady || (!followUpRequired && canSubmit);
   const canPromptForMessage =
     resourceNeedsMessage && ready && directReady && !draftUnknown && !busy && !submitted;
-  const runningLabel = runningAction === "steer" ? copy.steer : copy.queueAdd;
-  const alternateLabel = alternateAction === "steer" ? copy.steer : copy.queueAdd;
-  const runningTitle =
-    followUp && steerOffered && canFollowUp(alternateAction)
-      ? locale === "en-US"
-        ? `${runningLabel} (${alternateFollowUpShortcut(desktop?.isMacOS)} ${alternateLabel})`
-        : `${runningLabel}（${alternateFollowUpShortcut(desktop?.isMacOS)} ${alternateLabel}）`
-      : runningLabel;
   const stopAllowed =
     canStop &&
     live?.sessionId === selected &&
@@ -1077,18 +1070,35 @@ export function SessionComposer({
     runSessionAction,
   });
   const showResuming = useDelayedBusy(resumingQueue);
+  const { runningLabel, runningTitle } = resolveRunningActionCopy({
+    locale,
+    queuePaused,
+    runningAction,
+    alternateAction,
+    alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
+    isMacOS: desktop?.isMacOS,
+    queueAddLabel: copy.queueAdd,
+    steerLabel: copy.steer,
+  });
+  const { inFlightSend, sendReceiptInTranscript } = resolveDetachedSendFlight({
+    selected,
+    detachDirect,
+    busy,
+    settingsOnlyBlocked,
+    pendingSend: session.pendingSend,
+    pendingMessagePreviews: session.pendingMessagePreviews,
+  });
   const sendPresentation = deriveInlineComposerSendState({
     locale,
     admissionPhase: session.sendAdmissionPhase,
     waitingForStream: session.sendAdmissionWaitingForStream,
     online,
     directSendReady,
-    controlReady,
-    canSend,
     canSubmit,
-    canStop,
     busy,
     submitted,
+    inFlightSend,
+    sendReceiptInTranscript,
     waitingForSettings,
     settingsOnlyBlocked,
     resumingQueue,
@@ -1112,6 +1122,7 @@ export function SessionComposer({
     compacting,
     draftEmpty,
     draft,
+    historyReferences,
     limitBytes: limit,
     draftReason,
     occupiedDraft,
@@ -1134,6 +1145,18 @@ export function SessionComposer({
     isMacOS: desktop?.isMacOS,
     explainReason: reason,
   });
+  const showDelayedPresentation = useDelayedBusy(
+    sendPresentation.delayed &&
+      (sendPresentation.showBar || sendPresentation.state === "in-progress"),
+  );
+  const showSubmitProgress =
+    waitingForSettings ||
+    showSending ||
+    (sendPresentation.state === "in-progress" &&
+      sendPresentation.substate !== "stopping" &&
+      sendPresentation.substate !== "resuming-queue" &&
+      sendPresentation.substate !== "uploading" &&
+      (!sendPresentation.delayed || showDelayedPresentation));
   const standardPrimaryAction = renderComposerPrimaryAction({
     sendState: sendPresentation.state,
     sendMode: sendPresentation.primaryMode,
@@ -1171,7 +1194,7 @@ export function SessionComposer({
     runningLabel,
     sendLabel: t.send,
     runningTitle,
-    sending: waitingForSettings || showSending,
+    sending: showSubmitProgress,
     directReady,
     valid,
     busy,
@@ -1200,7 +1223,12 @@ export function SessionComposer({
         editorContextKey={selected}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
-        statusBar={<ComposerSendStatusBar presentation={sendPresentation} />}
+        statusBar={
+          <ComposerSendStatusBar
+            presentation={sendPresentation}
+            delayedVisible={showDelayedPresentation}
+          />
+        }
         onSubmit={() => {
           if (canPromptForMessage) setPromptForMessage(true);
           else if (directReady) void send("send");

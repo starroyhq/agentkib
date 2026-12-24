@@ -225,7 +225,7 @@ describe("Antigravity composer shortcuts", () => {
       },
     } as unknown as SessionController;
     render(<SessionReader />);
-    await screen.findByRole("button", { name: "Queue for automatic execution" });
+    await screen.findByRole("button", { name: "Add to paused queue" });
     const input = screen.getByRole("textbox", { name: "Message" });
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter", metaKey: true });

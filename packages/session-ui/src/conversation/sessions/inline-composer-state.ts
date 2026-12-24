@@ -1,5 +1,11 @@
 import { useContext, useLayoutEffect } from "react";
-import type { Live, SessionCapabilities } from "@agentkib/web-client";
+import {
+  projectPublicHistoryText,
+  sessionMessageFits,
+  type ResolvedHistoryReference,
+} from "@agentkib/web-client";
+import { historyMessageText, referencesWithinBudget } from "../history/history-reference-model";
+import { historyReferenceUnavailable } from "../history/history-reference-validity";
 import { InlineQueueRecoveryContext } from "./inline-queue-context";
 import { bindQueueAction } from "./queue-write-grant";
 import { useComposerQueueResume } from "./queue-pause-generation";
@@ -15,6 +21,10 @@ import {
   type ComposerSendPresentation,
   type ComposerSendStateInput,
 } from "./composer-send-state";
+import { composerSendStateCopy } from "./composer-send-state-copy";
+import { alternateFollowUpShortcut } from "../preferences/send-while-running";
+import type { InteractionLocale } from "../../interaction-model";
+import type { PendingSend, PendingSendPreview } from "../../session-control";
 
 type QueuePanel = Parameters<typeof resolveComposerQueueResume>[0]["queuePanel"];
 type ResumeInput = Parameters<typeof resolveComposerQueueResume>[0];
@@ -213,28 +223,98 @@ export function useInlineComposerState({
 export function deriveInlineComposerSendState(
   input: Omit<
     ComposerSendStateInput,
-    "draftTooLong" | "hasUploadingAttachments" | "hasFailedAttachments" | "hasUnavailableResources"
+    | "draftTooLong"
+    | "hasUploadingAttachments"
+    | "hasFailedAttachments"
+    | "hasUnavailableResources"
+    | "hasInvalidHistoryReferences"
   > & {
     draft: string;
+    historyReferences: readonly ResolvedHistoryReference[];
     limitBytes: number;
     uploads: readonly { failed?: boolean; result?: unknown }[];
     resources: readonly { available: boolean }[];
   },
 ): ComposerSendPresentation {
-  const { draft, limitBytes, uploads, resources, ...rest } = input;
-  const trimmed = draft.trim();
+  const { draft, historyReferences, limitBytes, uploads, resources, ...rest } = input;
+  const hasInvalidHistoryReferences = historyReferences.some(
+    (item) => historyReferenceUnavailable(item) || !projectPublicHistoryText(item).referenceable,
+  );
+  const combinedText = historyMessageText(draft, historyReferences);
+  const exceedsReferencesBudget =
+    historyReferences.length > 0 && !referencesWithinBudget(historyReferences);
+  const exceedsMessageBudget =
+    combinedText.length > 0 && !sessionMessageFits(combinedText, limitBytes);
   const draftTooLong =
-    trimmed.length > 0 && new TextEncoder().encode(trimmed).byteLength > limitBytes;
+    !hasInvalidHistoryReferences && (exceedsReferencesBudget || exceedsMessageBudget);
   return resolveComposerSendState({
     ...rest,
     draftTooLong,
     hasUploadingAttachments: uploads.some((item) => !item.failed && !item.result),
     hasFailedAttachments: uploads.some((item) => Boolean(item.failed)),
     hasUnavailableResources: resources.some((item) => !item.available),
+    hasInvalidHistoryReferences,
   });
 }
 
-export type InlineComposerQueueMeta = {
-  live?: Live;
-  capabilities?: SessionCapabilities;
-};
+export function resolveRunningActionCopy({
+  locale,
+  queuePaused,
+  runningAction,
+  alternateAction,
+  alternateAvailable,
+  isMacOS,
+  queueAddLabel: baseQueueAddLabel,
+  steerLabel,
+}: {
+  locale: InteractionLocale;
+  queuePaused: boolean;
+  runningAction: "queue-add" | "steer";
+  alternateAction: "queue-add" | "steer";
+  alternateAvailable: boolean;
+  isMacOS?: boolean;
+  queueAddLabel: string;
+  steerLabel: string;
+}) {
+  const queueAddLabel = queuePaused
+    ? composerSendStateCopy[locale].queueAddPaused
+    : baseQueueAddLabel;
+  const runningLabel = runningAction === "steer" ? steerLabel : queueAddLabel;
+  const alternateLabel = alternateAction === "steer" ? steerLabel : queueAddLabel;
+  const runningTitle = alternateAvailable
+    ? locale === "en-US"
+      ? `${runningLabel} (${alternateFollowUpShortcut(isMacOS)} ${alternateLabel})`
+      : `${runningLabel}（${alternateFollowUpShortcut(isMacOS)} ${alternateLabel}）`
+    : runningLabel;
+  return { runningLabel, alternateLabel, runningTitle };
+}
+
+export function resolveDetachedSendFlight({
+  selected,
+  detachDirect,
+  busy,
+  settingsOnlyBlocked,
+  pendingSend,
+  pendingMessagePreviews,
+}: {
+  selected: string;
+  detachDirect: boolean;
+  busy: boolean;
+  settingsOnlyBlocked?: boolean;
+  pendingSend?: PendingSend & { sessionId: string };
+  pendingMessagePreviews?: readonly PendingSendPreview[];
+}) {
+  const selectedPendingSend = pendingSend?.sessionId === selected ? pendingSend : undefined;
+  const hasSendingPreview = Boolean(pendingMessagePreviews?.some((item) => item.sending === true));
+  const inFlightSend =
+    selectedPendingSend?.sending === true ||
+    Boolean(detachDirect && busy && !settingsOnlyBlocked && hasSendingPreview);
+  const sendReceiptInTranscript = Boolean(
+    (selectedPendingSend?.requestId &&
+      pendingMessagePreviews?.some(
+        (item) => item.requestId === selectedPendingSend.requestId && item.sending === true,
+      )) ||
+    (!selectedPendingSend && hasSendingPreview),
+  );
+  return { inFlightSend, sendReceiptInTranscript };
+}

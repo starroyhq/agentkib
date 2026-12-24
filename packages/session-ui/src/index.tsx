@@ -151,6 +151,7 @@ export {
   type SessionComposerProps,
 } from "./conversation/sessions/session-composer";
 export {
+  ALL_COMPOSER_SEND_SUBSTATES,
   resolveComposerSendState,
   type ComposerPrimarySendMode,
   type ComposerSendPresentation,
@@ -646,7 +647,11 @@ export {
   type WorkerReportLocale,
   type WorkerReportTone,
 } from "./worker-report-copy";
-export { sessionTurnStatus } from "./session-turn-status";
+export {
+  isExternalSessionOwnershipReason,
+  isWaitingInteractionStatus,
+  sessionTurnStatus,
+} from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
 export {

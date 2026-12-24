@@ -1,5 +1,9 @@
 import type { Access, Live, SessionCapabilities } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
+import {
+  isExternalSessionOwnershipReason,
+  isWaitingInteractionStatus,
+} from "../../session-turn-status";
 import { alternateFollowUpShortcut } from "../preferences/send-while-running";
 import type { sendAdmissionPhase } from "./session-send-admission";
 import { composerSendStateCopy } from "./composer-send-state-copy";
@@ -8,46 +12,49 @@ export type SendAdmissionPhase = ReturnType<typeof sendAdmissionPhase>;
 
 export type ComposerSendState = "ready" | "queue" | "in-progress" | "blocked";
 
-export type ComposerSendSubstate =
-  | "ready-empty"
-  | "ready-direct"
-  | "ready-command"
-  | "ready-handoff"
-  | "queue-auto"
-  | "queue-paused"
-  | "queue-steer"
-  | "queue-empty-running"
-  | "stopping"
-  | "resuming-queue"
-  | "flushing-settings"
-  | "sending"
-  | "uploading"
-  | "verifying-busy"
-  | "waiting-stream"
-  | "verifying"
-  | "unlisted"
-  | "workspace"
-  | "authority"
-  | "inconsistent"
-  | "disconnected"
-  | "write-lock"
-  | "degraded"
-  | "provider-disabled"
-  | "external-owner"
-  | "waiting-interaction"
-  | "compacting-no-queue"
-  | "running-no-queue"
-  | "queue-draft-unsupported"
-  | "queue-unavailable"
-  | "access-denied"
-  | "draft-attachment-failed"
-  | "draft-resource-invalid"
-  | "draft-capability-blocked"
-  | "draft-too-long"
-  | "draft-occupied"
-  | "outcome-blocked"
-  | "other-busy"
-  | "read-only";
+export const ALL_COMPOSER_SEND_SUBSTATES = [
+  "ready-empty",
+  "ready-direct",
+  "ready-command",
+  "ready-handoff",
+  "queue-auto",
+  "queue-paused",
+  "queue-steer",
+  "queue-empty-running",
+  "stopping",
+  "resuming-queue",
+  "flushing-settings",
+  "sending",
+  "uploading",
+  "verifying-busy",
+  "waiting-stream",
+  "verifying",
+  "unlisted",
+  "workspace",
+  "authority",
+  "inconsistent",
+  "disconnected",
+  "write-lock",
+  "degraded",
+  "provider-disabled",
+  "external-owner",
+  "waiting-interaction",
+  "compacting-no-queue",
+  "running-no-queue",
+  "queue-draft-unsupported",
+  "queue-unavailable",
+  "access-denied",
+  "draft-attachment-failed",
+  "draft-resource-invalid",
+  "draft-capability-blocked",
+  "draft-too-long",
+  "draft-occupied",
+  "outcome-blocked",
+  "other-busy",
+  "read-only",
+] as const;
+
+export type ComposerSendSubstate = (typeof ALL_COMPOSER_SEND_SUBSTATES)[number];
 
 export type ComposerPrimarySendMode = "send" | "queue-add" | "steer";
 export type ComposerSendTone = "muted" | "info" | "teal" | "amber" | "red";
@@ -73,12 +80,13 @@ export interface ComposerSendStateInput {
   waitingForStream?: boolean;
   online: boolean;
   directSendReady: boolean;
-  controlReady: boolean;
-  canSend: boolean;
   canSubmit: boolean;
-  canStop: boolean;
   busy: boolean;
   submitted: boolean;
+  /** Detached in-flight send tracked by controller pendingSend / pendingMessagePreviews (e.g. managed Claude). */
+  inFlightSend?: boolean;
+  /** True when the transcript message row already carries the in-flight sending receipt. */
+  sendReceiptInTranscript?: boolean;
   waitingForSettings: boolean;
   settingsOnlyBlocked?: boolean;
   resumingQueue: boolean;
@@ -107,6 +115,7 @@ export interface ComposerSendStateInput {
   hasUploadingAttachments: boolean;
   hasFailedAttachments: boolean;
   hasUnavailableResources: boolean;
+  hasInvalidHistoryReferences?: boolean;
   localCommandReady: boolean;
   writeLockLabel?: string;
   providerDisabled: boolean;
@@ -125,15 +134,6 @@ export interface ComposerSendStateInput {
   explainReason?: (code: string) => string;
 }
 
-const EXTERNAL_OWNERSHIP_REASONS = new Set([
-  "codex-owner-busy",
-  "claude-owner-busy",
-  "claude-background-session-running",
-  "owner-opened-elsewhere",
-]);
-
-const WAITING_LIVE_STATUSES = new Set(["awaiting-approval", "waiting-approval", "waiting-input"]);
-
 function stripTrailingSentencePunctuation(text: string): string {
   return text.trim().replace(/[。．.]+$/, "");
 }
@@ -146,6 +146,25 @@ function readableReason(
   const explained = explainReason(code).trim();
   if (!explained || explained === code) return undefined;
   return stripTrailingSentencePunctuation(explained);
+}
+
+function accessDeniedCopy(
+  access: Access | undefined,
+  copy: (typeof composerSendStateCopy)[InteractionLocale],
+): string | undefined {
+  if (access?.status !== undefined && access.status !== "approved") {
+    return copy.blockedAccessUnapproved;
+  }
+  if (access?.protocolVersion !== undefined && access.protocolVersion !== 2) {
+    return copy.blockedAccessProtocol;
+  }
+  if (access?.experimentalEnabled === false) {
+    return copy.blockedAccessDisabled;
+  }
+  if (access?.device?.send === false) {
+    return copy.blockedAccessNoSend;
+  }
+  return undefined;
 }
 
 /**
@@ -163,6 +182,8 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     canSubmit,
     busy,
     submitted,
+    inFlightSend = false,
+    sendReceiptInTranscript = false,
     waitingForSettings,
     settingsOnlyBlocked,
     resumingQueue,
@@ -191,6 +212,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     hasUploadingAttachments,
     hasFailedAttachments,
     hasUnavailableResources,
+    hasInvalidHistoryReferences = false,
     localCommandReady,
     writeLockLabel,
     providerDisabled,
@@ -249,6 +271,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     options?: {
       tone?: ComposerSendTone;
       delayed?: boolean;
+      showBar?: boolean;
       primaryMode?: ComposerPrimarySendMode;
     },
   ): ComposerSendPresentation => ({
@@ -259,7 +282,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     label,
     buttonTooltip: label,
     delayed: options?.delayed ?? false,
-    showBar: true,
+    showBar: options?.showBar ?? true,
     showSpinner: true,
     showDot: false,
     pulseDot: false,
@@ -317,17 +340,22 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
       delayed: false,
     });
   }
-  if (submitted) {
+  if (submitted || inFlightSend) {
+    const action = submitted ? lastSendAction : "send";
     const label =
-      lastSendAction === "queue-add"
+      action === "queue-add"
         ? copy.progressQueueing
-        : lastSendAction === "steer"
+        : action === "steer"
           ? copy.progressSteering
           : copy.progressSending;
+    // Detached managed sends yield the inline text bar when the transcript row already owns
+    // the sending receipt, while keeping the in-progress state and delayed button indicator.
+    const yieldToTranscript = !submitted && sendReceiptInTranscript;
     return inProgress("sending", label, {
       tone: "info",
       delayed: true,
-      primaryMode: lastSendAction,
+      showBar: !yieldToTranscript,
+      primaryMode: action,
     });
   }
 
@@ -373,18 +401,22 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   if (hasUploadingAttachments) {
     return inProgress(
       "uploading",
-      followUpRequired ? copy.progressUploadingQueue : copy.progressUploading,
+      followUpRequired && (followUp || queueHeld)
+        ? copy.progressUploadingQueue
+        : copy.progressUploading,
       {
         tone: "info",
         delayed: false,
-        primaryMode: followUpRequired ? "queue-add" : "send",
+        primaryMode: followUpRequired && (followUp || queueHeld) ? "queue-add" : "send",
       },
     );
   }
-  if (hasUnavailableResources) {
+  if (hasUnavailableResources || hasInvalidHistoryReferences) {
     return blocked("draft-resource-invalid", copy.blockedResourceInvalid, {
       tone: "amber",
-      showBar: false,
+      // ComposerFloatingNotices already shows resourceRemoved for workspace resources,
+      // while invalid history references need the inline composer status bar.
+      showBar: !hasUnavailableResources,
     });
   }
   if (draftReason) {
@@ -401,9 +433,9 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     return blocked("draft-too-long", copy.blockedDraftTooLong, { tone: "red" });
   }
 
-  // 5. Verification / settings-write in-flight phases.
+  // 5. Verification / settings-write in-flight phases (U44: 300ms silent threshold).
   if (settingsOnlyBlocked) {
-    return inProgress("verifying", copy.progressSettingsWait, { tone: "muted", delayed: false });
+    return inProgress("verifying", copy.progressSettingsWait, { tone: "muted", delayed: true });
   }
   if (checkingFollowUp) {
     return inProgress("verifying", copy.progressVerifying, { tone: "muted", delayed: true });
@@ -426,6 +458,8 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   }
 
   // 7. Paused queue empty-draft resume primary action (P31).
+  // State only the verified pause/resume fact; never promise that typing queues when idle
+  // non-serial composers dispatch directly to `send` on Enter.
   if (showResumePrimary) {
     return queue("queue-paused", copy.queuePausedEmpty, {
       primaryMode: "send",
@@ -433,8 +467,8 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     });
   }
 
-  // 8. Follow-up / queue phase (running turn, compacting, or serial queue backlog).
-  if (followUpRequired) {
+  // 8. Follow-up / queue phase (only when a real turn is active or a serial queue holds backlog).
+  if (followUpRequired && (runningReady || followUp || queueHeld)) {
     if (runningReady) {
       if (runningAction === "steer") {
         return queue("queue-steer", copy.queueSteer, {
@@ -482,8 +516,18 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
           },
         );
       }
+      const deniedByAccess = accessDeniedCopy(access, copy);
+      if (deniedByAccess) {
+        return blocked("access-denied", deniedByAccess, { tone: "muted" });
+      }
       if (!directSendReady && admissionPhase === "unverified") {
         return inProgress("verifying", copy.progressVerifying, { tone: "muted", delayed: true });
+      }
+      if (queueHeld && !followUp) {
+        return blocked("queue-unavailable", copy.blockedQueueUnavailable, {
+          tone: "muted",
+          primaryMode: "queue-add",
+        });
       }
       return blocked(
         compacting ? "compacting-no-queue" : "running-no-queue",
@@ -505,6 +549,10 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
         tone: "amber",
         primaryMode: queueHeld ? "queue-add" : "send",
       });
+    }
+    const deniedByAccess = accessDeniedCopy(access, copy);
+    if (deniedByAccess) {
+      return blocked("access-denied", deniedByAccess, { tone: "muted" });
     }
     if (queueHeld && !queueAddGranted) {
       return blocked("queue-unavailable", copy.blockedQueueUnavailable, {
@@ -574,14 +622,14 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   // 10. Non-sendable reasons when idle / denied / unverified.
   if (
     displayContinuation === "busy" ||
-    EXTERNAL_OWNERSHIP_REASONS.has(selectedLive?.ownershipReason ?? "") ||
-    EXTERNAL_OWNERSHIP_REASONS.has(selectedLive?.reason ?? "")
+    isExternalSessionOwnershipReason(selectedLive?.ownershipReason) ||
+    isExternalSessionOwnershipReason(selectedLive?.reason)
   ) {
     return blocked("external-owner", copy.blockedExternalOwner, { tone: "muted" });
   }
 
   if (
-    WAITING_LIVE_STATUSES.has(selectedLive?.status ?? "") ||
+    isWaitingInteractionStatus(selectedLive?.status) ||
     (selectedLive?.approvals?.length ?? 0) > 0 ||
     (selectedLive?.questions?.length ?? 0) > 0
   ) {
@@ -603,17 +651,9 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     });
   }
 
-  if (access?.status !== undefined && access.status !== "approved") {
-    return blocked("access-denied", copy.blockedAccessUnapproved, { tone: "muted" });
-  }
-  if (access?.protocolVersion !== undefined && access.protocolVersion !== 2) {
-    return blocked("access-denied", copy.blockedAccessProtocol, { tone: "muted" });
-  }
-  if (access?.experimentalEnabled === false) {
-    return blocked("access-denied", copy.blockedAccessDisabled, { tone: "muted" });
-  }
-  if (access?.device?.send === false) {
-    return blocked("access-denied", copy.blockedAccessNoSend, { tone: "muted" });
+  const deniedByAccess = accessDeniedCopy(access, copy);
+  if (deniedByAccess) {
+    return blocked("access-denied", deniedByAccess, { tone: "muted" });
   }
 
   if (displayContinuation === "terminal-watch") {

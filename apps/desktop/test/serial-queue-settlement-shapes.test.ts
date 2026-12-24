@@ -650,3 +650,69 @@ it.each(
       expect(JSON.parse(String(row?.result))).toMatchObject({ controlOutcome: "not-dispatched" });
   },
 );
+
+it.each(
+  providers.flatMap((provider) =>
+    (["origin", "attempt", "clean"] as const).flatMap((claim) =>
+      (["omitted", "changed"] as const).map((proposal) => ({ provider, claim, proposal })),
+    ),
+  ),
+)(
+  "settlement uses the complete same-queue relations / $provider / $claim / $proposal",
+  async ({ provider, claim, proposal }) => {
+    const f = await fixture(provider);
+    const request = await f.prepare();
+    const observed = interceptSettlement(f);
+    await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+    const observation = observed();
+    seedSerialQueueFixture(f.queue.stateStore, f.scope.key, (state) => {
+      const item = target(state, request.itemId);
+      const neighbor = target(state, f.second.id);
+      if (claim === "origin") neighbor.originRequestId = item.originRequestId;
+      if (claim === "attempt") neighbor.requestId = item.requestId;
+    });
+    const prior = f.read();
+    nativeAccepted(f, request, prior);
+    const database = openManagedLedger(f.directory)!;
+    try {
+      beginManagedLedgerWrite(database);
+      const local = structuredClone(prior.state);
+      if (proposal === "omitted") local.work = local.work.filter(({ id }) => id !== f.second.id);
+      else {
+        const neighbor = target(local, f.second.id);
+        neighbor.requestId = f.second.requestId;
+        neighbor.originRequestId = f.second.originRequestId;
+      }
+      const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+      const decision = adjudicateSerialSettlement(local, database, observation);
+      if (decision.verdict === "accepted") {
+        commit.stage(acceptedQueue(prior.state, request.itemId, 1), {
+          action: "settle",
+          itemId: request.itemId,
+          proof: decision.proof!,
+        });
+        commit.commit();
+      }
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    if (claim === "clean")
+      expect(f.read().state).toEqual(acceptedQueue(prior.state, request.itemId, 1));
+    else {
+      expect(f.read()).toEqual(prior);
+      const reopened = f.open(f.queue.bootId);
+      expect(reopened.stateStore.settleSerialDispatch(observation).verdict).toBe("unresolved");
+      const after = f.read();
+      expect(target(after.state, request.itemId)).toEqual({
+        ...target(prior.state, request.itemId),
+        status: "unknown",
+      });
+      expect(target(after.state, f.second.id)).toEqual(target(prior.state, f.second.id));
+      expect(after.state.settledRequests).toEqual(prior.state.settledRequests);
+    }
+    expect(f.read().commands).toEqual(prior.commands);
+    expect(f.native).toEqual([request.requestId]);
+  },
+);

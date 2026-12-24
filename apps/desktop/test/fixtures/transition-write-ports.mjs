@@ -112,16 +112,14 @@ const groups = [
     ["state.settledRequests ??= []"],
   ],
   [
-    "agents/claude/claude-host-state.ts",
-    "transaction",
+    "agents/claude/claude-host-transaction.ts",
+    "commitClaudeHostTransaction",
     "permit",
     permit(
-      'authorizeQueueEvidenceWrite("settle", workerId',
+      'authorizeQueueEvidenceWrite("settle", origin.requestId',
       "orchestration/worker-dispatch-ledger.ts",
     ),
-    [
-      'settleWorkerDispatchQueueItem(database, workerId, workId, { status, ...(status === "unknown" && { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }), })',
-    ],
+    ["commitWorkerDispatchQueueSettlement(database, plan)"],
   ],
   [
     "agents/claude/claude-host-state.ts",
@@ -503,35 +501,22 @@ const groups = [
   ],
   [
     "orchestration/worker-dispatch-ledger.ts",
-    "settleWorkerDispatchQueueItem",
+    "commitWorkerDispatchQueueSettlement",
     "permit",
-    permit(
-      'authorizeQueueEvidenceWrite("settle", workerId',
-      "orchestration/worker-dispatch-ledger.ts",
-    ),
+    permit('authorizeQueueEvidenceWrite("settle", origin.requestId'),
     [
-      "db .prepare( `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1 WHERE request_id=(SELECT dispatch_id FROM worker_dispatch_queue_items WHERE worker_id=? AND work_id=? AND steer_request_id IS ?) AND worker_id=? AND status IN ('queued','unknown') AND (status<>? OR reason IS NOT ? OR observed_receipt=0) RETURNING lead_id`, )",
+      "db .prepare(`UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1 WHERE request_id=? AND worker_id=? AND device_id=? AND workspace_id=? AND lead_id=? AND operation='queue-add' AND source=? AND status=? AND reason IS ? AND observed_receipt=? AND EXISTS (SELECT 1 FROM worker_dispatch_queue_items WHERE dispatch_id=? AND worker_id=? AND work_id=? AND steer_request_id IS ?)`)",
     ],
   ],
   [
     "orchestration/worker-dispatch-ledger.ts",
-    "started",
+    "projectQueue",
     "permit",
     permit(
-      'authorizeQueueEvidenceWrite("settle", workerId',
+      'authorizeQueueEvidenceWrite("settle", origin.requestId',
       "orchestration/worker-dispatch-ledger.ts",
     ),
-    ['settleWorkerDispatchQueueItem(db, workerId, workId, { status: "sent" })'],
-  ],
-  [
-    "orchestration/worker-dispatch-ledger.ts",
-    "reconcile",
-    "permit",
-    permit(
-      'authorizeQueueEvidenceWrite("settle", workerId',
-      "orchestration/worker-dispatch-ledger.ts",
-    ),
-    ["settleWorkerDispatchQueueItem(db, workerId, workId, outcome, steerRequestId)"],
+    ["commitWorkerDispatchQueueSettlement(db, plan)"],
   ],
   [
     "orchestration-registry.ts",
@@ -910,18 +895,6 @@ const groups = [
     [
       "state.work = state.work.filter(({ id }) => id !== item.id)",
       "state.settledRequests = [...state.settledRequests, item.originRequestId].slice(-200)",
-    ],
-  ],
-  [
-    "sessions/serial-queue-dispatch.ts",
-    "settleRefusedQueueWork",
-    "permit",
-    permit(
-      'authorizeQueueEvidenceWrite("settle", workerId',
-      "orchestration/worker-dispatch-ledger.ts",
-    ),
-    [
-      'settleWorkerDispatchQueueItem(database, target.sessionId, item.id, { status: "not-dispatched", reason: REMOTE_ERROR_CODES.accessChanged, })',
     ],
   ],
   [

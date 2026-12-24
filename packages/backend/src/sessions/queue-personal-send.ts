@@ -188,6 +188,7 @@ export function enqueuePersonalSend(
   readInput: () => { input: unknown; requiresAttachments: boolean },
   policy: PersonalSendQueuePolicy,
   currentRuntimeBootId: string,
+  queueKey?: string,
 ):
   | { ack: Record<string, unknown>; appended: false }
   | { ack: Record<string, unknown>; appended: true; itemId: string }
@@ -275,11 +276,16 @@ export function enqueuePersonalSend(
     executionMode: receiptEvidence.executionMode,
     evidence,
   };
-  finishControlReceiptInTransaction(database, {
-    ...envelope,
-    evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence,
-    result: ack,
-  });
+  finishControlReceiptInTransaction(
+    database,
+    {
+      ...envelope,
+      evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence,
+      result: ack,
+    },
+    "command",
+    { queueKey },
+  );
   return { ack, appended: true, itemId: queuedSubmission.id };
 }
 

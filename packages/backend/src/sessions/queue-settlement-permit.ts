@@ -4,6 +4,7 @@ import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-ho
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 import type { queueReportCustody } from "./agy-legacy-queue-hold";
 import type { ScheduledSend } from "./scheduled-send-proof";
+import { queueAuthorityImage } from "./queue-commit-preimage";
 import { stableJson } from "./control-fingerprint";
 import {
   consumeTransitionPermit,
@@ -24,7 +25,7 @@ const settlementTransactions = new WeakMap<
   {
     database: DatabaseSync;
     live: () => boolean;
-    recheck?: () => boolean;
+    recheck?: (before: ClaudeHostState) => boolean;
     expectedRecord?: () => string | undefined;
   }
 >();
@@ -38,7 +39,7 @@ export function registerQueueSettlementAuthority() {
   return (
     database: DatabaseSync,
     decision: QueueSettlementPermit,
-    recheck?: () => boolean,
+    recheck?: (before: ClaudeHostState) => boolean,
     expectedRecord?: () => string | undefined,
   ): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
@@ -57,15 +58,7 @@ export function queueSettlementSubject(
   item: ClaudeHostWork,
   proof: Pick<QueueSettlementPermit, "target" | "request" | "nextId">,
 ) {
-  return stableJson([
-    proof.target,
-    state.bootId,
-    state.revision,
-    state.usageLimit,
-    item,
-    proof.request,
-    proof.nextId,
-  ]);
+  return stableJson([proof.target, queueAuthorityImage(state), item, proof.request, proof.nextId]);
 }
 
 export function consumeQueueSettlementPermit(
@@ -102,7 +95,7 @@ export function consumeQueueSettlementPermit(
     [`queue:item:${proof.transition}`],
   );
   settlementTransactions.delete(proof.permit);
-  return () => issued.live() && issued.recheck?.() !== false && issued.live();
+  return () => issued.live() && issued.recheck?.(before) !== false && issued.live();
 }
 
 export type QueueRefusedWithdrawal = { itemId: string; subject: string; permit: TransitionPermit };

@@ -2,7 +2,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import { freshClaudeHostState } from "./queue-store-initial";
-import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
+import {
+  captureManagedWriteEpoch,
+  requireManagedWriteOnCommit,
+} from "../managed/managed-write-epoch";
 import { registerManagedCommitter } from "../managed/transition-write-sink";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { journalRow, migrationSignature, originalDshQueueOwner } from "./dsh-queue-origin";
@@ -13,7 +16,13 @@ import {
 } from "./control-attempt-facts";
 import { personalQueueClaim } from "./queue-dispatch-lineage";
 import { queueFact, readQueueFact } from "./queue-evidence-row";
-import type { ControlReceiptWrite } from "./control-receipts";
+import {
+  assertReceiptNumberAvailable,
+  consumeLocalControlReceiptBinding,
+  retainReceiptNumber,
+  type ControlReceiptWrite,
+  type LocalControlReceiptBinding,
+} from "./control-receipts";
 import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import {
   commitQueueWithdrawalProof,
@@ -41,6 +50,7 @@ import {
   hasActivationWork,
   knowsActivationWork,
 } from "./provider-activation-work";
+import { commitQueuedUploadWithdrawal, type QueuedUploadWithdrawal } from "./queued-acp-uploads";
 import { isQueuedAcpAttachmentReference } from "../acp-prompt-attachments";
 import { serialQueueItemAccess, serialQueueMode } from "./validate/serial-queue";
 import {
@@ -61,6 +71,9 @@ import {
   type TransitionPermit,
 } from "./transition-authority";
 import { consumeQueueSchedulePermit, type QueueScheduleIntent } from "./queue-schedule-commit";
+import { registerQueuePreimageOwner } from "./queue-commit-preimage";
+
+const verifyQueuePreimage = registerQueuePreimageOwner();
 
 export type QueueStoreIntent =
   | {
@@ -84,7 +97,7 @@ export type QueueStoreIntent =
       itemId: string;
       codexWithdrawal?: true;
       control?: ControlBinding;
-      withdrawalReceipt?: ControlReceiptWrite;
+      withdrawalReceipt?: BoundQueueWithdrawal;
       proof?: QueueRefusedWithdrawal;
     }
   | { action: "edit"; itemId: string; control: ControlBinding }
@@ -183,6 +196,12 @@ function consumeNativeQueueEffect(
   return issued.live;
 }
 
+export type BoundQueueWithdrawal = {
+  binding: LocalControlReceiptBinding;
+  attachment?: QueuedUploadWithdrawal;
+  receipt: ControlReceiptWrite;
+};
+
 type ControlBinding = {
   scope: SerialQueueScope;
   requestId: string;
@@ -197,7 +216,7 @@ type ControlBinding = {
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,
-  withdrawalReceipt?: ControlReceiptWrite,
+  withdrawalReceipt?: BoundQueueWithdrawal,
   nativePrefix?: readonly string[] | null,
 ): QueueStoreIntent | undefined {
   const { operation, requestId, queuedSubmissionId, deviceId, runtimeBootId, expectedRevision } =
@@ -211,7 +230,7 @@ export function queueCommandIntent(
       (operation !== "queue-delete" ||
         !runtimeBootId ||
         typeof queuedSubmissionId !== "string" ||
-        withdrawalReceipt.evidence.runtimeBootId !== runtimeBootId))
+        withdrawalReceipt.receipt.evidence.runtimeBootId !== runtimeBootId))
   ) {
     if (withdrawalReceipt) throw refusals();
     return;
@@ -381,6 +400,8 @@ function validArchivedDiscard(
 }
 
 type QueueWithdrawalCommit = {
+  binding: LocalControlReceiptBinding;
+  attachment?: QueuedUploadWithdrawal;
   receipt: ControlReceiptWrite;
   record: string;
   original: ClaudeHostWork;
@@ -396,13 +417,10 @@ function validControlWithdrawal(
   database: DatabaseSync,
   before: ClaudeHostState,
   after: ClaudeHostState,
-  {
-    itemId,
-    control,
-    withdrawalReceipt: receipt,
-  }: Extract<QueueStoreIntent, { action: "withdraw" }>,
+  { itemId, control, withdrawalReceipt: bound }: Extract<QueueStoreIntent, { action: "withdraw" }>,
   currentBoot: string | undefined,
 ) {
+  const receipt = bound?.receipt;
   if (!control || !receipt || !currentBoot || control.bootId !== currentBoot) return false;
   const { request, scope } = control;
   const item = before.work.find(({ id }) => id === itemId);
@@ -421,6 +439,7 @@ function validControlWithdrawal(
     receipt.requestId !== control.requestId ||
     controlReceiptFingerprint(claudeCommandFingerprintInput(request)) !== receipt.fingerprint ||
     !readQueueControl(database, control, receipt) ||
+    (bound?.attachment && !matches(bound.attachment.proof, receipt.evidence.queuedWithdrawal)) ||
     receipt.evidence.queueProofV1 !== undefined ||
     receipt.evidence.queueTailV1 !== undefined ||
     receipt.result.completed !== true ||
@@ -449,7 +468,7 @@ function validControlWithdrawal(
   return (
     (item.status === "pending" || item.status === "unknown") &&
     !access.unconfirmed &&
-    validWithdrawalAttachment(database, item, receipt) &&
+    validWithdrawalAttachment(database, item, receipt, !!bound?.attachment) &&
     mayWithdrawQueueItem(database, before.work, item, target) &&
     (!usesQueuePrivateEvidence(target.executionMode) ||
       (ownsSerialQueueItem(database, before.work, item, target) &&
@@ -466,6 +485,7 @@ function validWithdrawalAttachment(
   database: DatabaseSync,
   item: ClaudeHostWork,
   receipt: ControlReceiptWrite,
+  proposed: boolean = false,
 ) {
   const proof = queueFact(receipt.evidence.queuedWithdrawal);
   const protectedUpload =
@@ -483,12 +503,14 @@ function validWithdrawalAttachment(
     proof.attemptRequestId === item.requestId &&
     typeof proof.initialRequestId === "string" &&
     proof.initialRequestId === queueFact(queued)?.requestId &&
-    matches(fixed, {
-      id: item.id,
-      requestId: item.requestId,
-      status: "cancelled",
-      withdrawalRequestId: receipt.requestId,
-    })
+    (proposed
+      ? fixed === undefined
+      : matches(fixed, {
+          id: item.id,
+          requestId: item.requestId,
+          status: "cancelled",
+          withdrawalRequestId: receipt.requestId,
+        }))
   );
 }
 
@@ -533,9 +555,13 @@ function commitQueueWithdrawal(
   consumeTransitionPermit(permit, action, subject, writes);
   database.exec("SAVEPOINT serial_queue_withdrawal");
   try {
-    const { receipt, original, scope: target } = withdrawal;
+    const { binding, receipt, original, scope: target } = withdrawal;
+    consumeLocalControlReceiptBinding(database, binding, receipt);
     // A released root checks earlier settlements against the stored queue row.
     // Advance its conditional tail while that row still contains the original item.
+    if (withdrawal.attachment) commitQueuedUploadWithdrawal(database, withdrawal.attachment);
+    if (withdrawal.attachment && !validWithdrawalAttachment(database, original, receipt))
+      throw refusals();
     const tail =
       action === "withdraw" &&
       commitQueueWithdrawalProof(database, original, {
@@ -546,16 +572,45 @@ function commitQueueWithdrawal(
         executionMode: serialQueueExecutionModes[target.agent],
       });
     if (!writeQueueStoreRecord(database, scope, previous, verified)) throw refusals();
-    insertWithdrawalReceipt(
-      database,
-      tail ? { ...receipt, evidence: { ...receipt.evidence, queueProofV1: tail.proof } } : receipt,
-    );
+    const persistedReceipt = tail
+      ? { ...receipt, evidence: { ...receipt.evidence, queueProofV1: tail.proof } }
+      : receipt;
+    insertWithdrawalReceipt(database, persistedReceipt);
     if (
       database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(scope)
         ?.record !== verified
     )
       throw refusals();
-    if (tail) tail.verify();
+    const attachment =
+      withdrawal.attachment && original.originRequestId
+        ? { origin: original.originRequestId, item: original.id, attempt: original.requestId }
+        : undefined;
+    retainReceiptNumber(
+      database,
+      receipt.requestId,
+      () => {
+        const stored = personalQueueClaim(database, receipt.requestId);
+        if (!stored || !matches({ ...stored }, withdrawalReceiptRow(persistedReceipt)))
+          throw refusals();
+        if (withdrawal.attachment && !validWithdrawalAttachment(database, original, receipt))
+          throw refusals();
+        if (tail)
+          tail.verify(
+            attachment && {
+              origin: attachment.origin,
+              marker: {
+                id: attachment.item,
+                requestId: attachment.attempt,
+                status: "cancelled",
+                withdrawalRequestId: receipt.requestId,
+              },
+            },
+          );
+      },
+      tail ? tail.reference : undefined,
+      undefined,
+      attachment,
+    );
     database.exec("RELEASE serial_queue_withdrawal");
     return true;
   } catch (error) {
@@ -1127,10 +1182,21 @@ export function beginQueueStoreCommit(
   // A stage that depends on a receipt or another row must still have valid facts
   // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
+  const settlementChecks: (() => boolean)[] = [];
   let lastStage = live;
+  let stageNumber = 0;
   let committed = false;
   let withdrawal: QueueWithdrawalCommit | undefined;
   return {
+    preimage() {
+      const stage = stageNumber;
+      return verifyQueuePreimage(
+        database,
+        scope,
+        () => !committed && stage === stageNumber && live() && lastStage(),
+        verified,
+      );
+    },
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
       if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
@@ -1166,29 +1232,43 @@ export function beginQueueStoreCommit(
             throw refusals();
           if (intent.action === "claim" || intent.action === "handoff")
             checks.push(consumeQueueSchedulePermit(database, scope, before, intent));
-          else if (intent.action === "settle")
-            checks.push(
-              consumeQueueSettlementPermit(
-                database,
-                scope,
-                before,
-                after,
-                intent.itemId,
-                intent.proof,
-              ),
+          else if (intent.action === "settle") {
+            const check = consumeQueueSettlementPermit(
+              database,
+              scope,
+              before,
+              after,
+              intent.itemId,
+              intent.proof,
             );
-          else if (intent.action === "settle-codex" || intent.action === "retire")
+            checks.push(check);
+            if (intent.proof.transition === "settle-delivery") settlementChecks.push(check);
+          } else if (intent.action === "settle-codex" || intent.action === "retire")
             checks.push(consumeNativeQueueEffect(database, scope, before, after, intent));
           else if (intent.action === "withdraw" && intent.proof) {
             if (intent.itemId !== intent.proof.itemId) throw refusals();
             consumeQueueRefusedWithdrawal(database, scope, before, intent.proof);
           }
-          const stagedIntent = structuredClone(intent);
+          const stagedIntent =
+            intent.action === "withdraw" && intent.withdrawalReceipt
+              ? {
+                  ...structuredClone({ ...intent, withdrawalReceipt: undefined }),
+                  withdrawalReceipt: {
+                    ...intent.withdrawalReceipt,
+                    receipt: structuredClone(intent.withdrawalReceipt.receipt),
+                  },
+                }
+              : structuredClone(intent);
           checks.push(() =>
             validQueueEffect(database, scope, before, after, stagedIntent, currentBoot?.()),
           );
           if (stagedIntent.action === "withdraw" && stagedIntent.withdrawalReceipt) {
-            const { withdrawalReceipt: receipt, control, itemId } = stagedIntent;
+            const {
+              withdrawalReceipt: { binding, receipt, attachment },
+              control,
+              itemId,
+            } = stagedIntent;
+            assertReceiptNumberAvailable(database, receipt.requestId);
             const original = before.work.find(({ id }) => id === itemId)!;
             const action =
               receipt.evidence.archivedQueueDiscard === undefined ? "withdraw" : "discard";
@@ -1217,6 +1297,8 @@ export function beginQueueStoreCommit(
             });
             if (decision.effect !== "allow-queue-change") throw refusals();
             withdrawal = {
+              binding,
+              attachment,
               receipt,
               record,
               original,
@@ -1232,15 +1314,31 @@ export function beginQueueStoreCommit(
         lastStage = captureManagedWriteEpoch(database);
       }
       verified = record;
+      stageNumber++;
     },
     commit() {
       if (committed) throw refusals();
       committed = true;
       if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
         throw refusals();
-      return withdrawal
-        ? commitQueueWithdrawal(database, scope, previous, verified, withdrawal)
-        : writeQueueStoreRecord(database, scope, previous, verified);
+      if (withdrawal) return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
+      if (!settlementChecks.length)
+        return writeQueueStoreRecord(database, scope, previous, verified);
+      database.exec("SAVEPOINT serial_queue_settlement");
+      try {
+        const written = writeQueueStoreRecord(database, scope, previous, verified);
+        const verify = () => {
+          if (!settlementChecks.every((check) => check())) throw refusals();
+        };
+        verify();
+        requireManagedWriteOnCommit(database, verify);
+        database.exec("RELEASE serial_queue_settlement");
+        return written;
+      } catch (error) {
+        if (database.isTransaction)
+          database.exec("ROLLBACK TO serial_queue_settlement; RELEASE serial_queue_settlement");
+        throw error;
+      }
     },
   };
 }

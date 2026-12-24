@@ -156,6 +156,7 @@ async function fixture(followingDelegated = true) {
     command,
     snapshot,
     notified,
+    ledger,
     target,
     targetDispatch,
     following,
@@ -219,6 +220,131 @@ it.each(delegationStates)("separates lead and queue eligibility with %s", async 
   );
   expect(f.queue.list(workerId)).toMatchObject({ paused: false, data: [] });
 });
+
+const mismatchedProjections = [
+  "crossed mapping",
+  "foreign workspace",
+  "foreign lead",
+  "late ownership change",
+  "projection side write",
+] as const;
+
+it.each(
+  (["withdraw", "settle"] as const).flatMap((action) =>
+    (["consistent", "edited", ...mismatchedProjections] as const).map((relation) => ({
+      action,
+      relation,
+    })),
+  ),
+)(
+  "commits $action independently of a $relation between queue work and dispatch cards",
+  async ({ action, relation }) => {
+    const f = await fixture();
+    const changes = relation === "consistent" || relation === "edited";
+    if (relation === "edited") {
+      const edit = f.command("queue-update", { queuedSubmissionId: f.target.id, text: "Edited" });
+      await expect(f.queue.control(edit)).resolves.toMatchObject({
+        accepted: true,
+        queuedSubmission: { id: f.target.id, clientUserMessageId: edit.requestId },
+      });
+    }
+    const request = f.command("queue-delete", { queuedSubmissionId: f.target.id });
+    const schedule = action === "settle" ? await f.prepare() : undefined;
+    const second = f.snapshot().mappings.find(({ work_id }) => work_id === f.following.id)!;
+    for (const [id, work] of [
+      [f.targetDispatch, f.target],
+      [second.dispatch_id as string, f.following],
+    ] as const) {
+      expect(readControlReceipt(f.directory, { requestId: id, deviceId })).toMatchObject({
+        ack: { queuedSubmission: { id: work.id, clientUserMessageId: id } },
+      });
+    }
+    f.read((db) => {
+      if (relation === "crossed mapping") {
+        db.exec("BEGIN IMMEDIATE");
+        const setWork = db.prepare(
+          "UPDATE worker_dispatch_queue_items SET work_id=? WHERE dispatch_id=?",
+        );
+        setWork.run("temporary-work-id", f.targetDispatch);
+        setWork.run(f.target.id, second.dispatch_id);
+        setWork.run(f.following.id, f.targetDispatch);
+        db.exec("COMMIT");
+      }
+      if (relation === "foreign workspace")
+        db.prepare("UPDATE worker_dispatches SET workspace_id='elsewhere' WHERE request_id=?").run(
+          f.targetDispatch,
+        );
+      if (relation === "foreign lead")
+        db.prepare("UPDATE worker_dispatches SET lead_id='other-lead' WHERE request_id=?").run(
+          f.targetDispatch,
+        );
+      // Queue commit happens after proposal collection. A change there is
+      // visible only to the terminal projection, which may skip independently.
+      if (relation === "late ownership change")
+        db.exec(`CREATE TRIGGER move_card_after_queue AFTER UPDATE OF record ON claude_host_states
+          WHEN NOT EXISTS (SELECT 1 FROM json_each(NEW.record,'$.work')
+            WHERE json_extract(value,'$.id')='${f.target.id}' AND json_extract(value,'$.status')<>'succeeded')
+          BEGIN UPDATE worker_dispatch_queue_items SET steer_request_id='later-claim'
+            WHERE dispatch_id='${f.targetDispatch}'; END`);
+      if (relation === "projection side write")
+        db.exec(`CREATE TRIGGER move_card_after_projection AFTER UPDATE OF status ON worker_dispatches
+          WHEN NEW.request_id='${f.targetDispatch}' AND NEW.status IN ('sent','not-dispatched')
+          BEGIN UPDATE worker_dispatch_queue_items SET steer_request_id='later-claim'
+            WHERE dispatch_id=NEW.request_id; END`);
+    });
+    const before = f.snapshot();
+    f.notified.mockClear();
+    const settlement = vi.spyOn(f.queue.stateStore, "settleSerialDispatch");
+    await expect(
+      schedule ? f.queue.schedule(schedule) : f.queue.control(request),
+    ).resolves.toMatchObject({
+      accepted: true,
+    });
+    const after = f.snapshot();
+    expect(after.cards).toEqual(
+      before.cards.map((row) =>
+        changes && row.request_id === f.targetDispatch
+          ? { ...row, status: schedule ? "sent" : "not-dispatched", observed_receipt: 1 }
+          : row,
+      ),
+    );
+    expect(after.mappings).toEqual(
+      before.mappings.map((mapping) =>
+        relation === "late ownership change" && mapping.dispatch_id === f.targetDispatch
+          ? { ...mapping, steer_request_id: "later-claim" }
+          : mapping,
+      ),
+    );
+    if (changes) expect(f.notified).toHaveBeenCalledExactlyOnceWith(leadId);
+    else expect(f.notified).not.toHaveBeenCalled();
+    const restarted = f.openQueue();
+    const state = JSON.parse(after.record) as ClaudeHostState;
+    if (schedule) {
+      expect(state.work[0]).toMatchObject({ id: f.target.id, input: "", status: "succeeded" });
+      expect(restarted.stateStore.settleSerialDispatch(settlement.mock.calls[0]![0]).verdict).toBe(
+        "superseded",
+      );
+    } else {
+      expect(state.work.map(({ id }) => id)).toEqual([f.following.id]);
+      await expect(restarted.control(request)).resolves.toMatchObject({ accepted: true });
+    }
+    expect(f.snapshot()).toEqual(after);
+    await expect(f.queue.schedule(await f.prepare(f.following.id))).resolves.toMatchObject({
+      accepted: true,
+    });
+    expect(f.nativeWrites).toHaveLength(schedule ? 2 : 1);
+    f.ledger.reconcile();
+    const afterNext = f.snapshot();
+    expect(afterNext.cards).toEqual(
+      after.cards.map((row) =>
+        relation !== "crossed mapping" && row.request_id === second.dispatch_id
+          ? { ...row, status: "sent", observed_receipt: 1 }
+          : row,
+      ),
+    );
+    expect(f.notified).toHaveBeenCalledTimes(changes ? 2 : relation === "crossed mapping" ? 0 : 1);
+  },
+);
 
 const histories = [
   { history: "queued mapping", changes: true },

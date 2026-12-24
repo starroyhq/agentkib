@@ -22,7 +22,7 @@ import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejectio
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { settleWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
+import { readQueueCommitPreimage, type QueueCommitPreimage } from "./queue-commit-preimage";
 import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
@@ -508,13 +508,7 @@ export function settleRefusedQueueWork(
   state.work = state.work.filter(({ id }) => id !== item.id);
   if (item.originRequestId)
     state.settledRequests = [...state.settledRequests, item.originRequestId].slice(-200);
-  const lead = refusal.worker
-    ? settleWorkerDispatchQueueItem(database, target.sessionId, item.id, {
-        status: "not-dispatched",
-        reason: REMOTE_ERROR_CODES.accessChanged,
-      })?.lead_id
-    : undefined;
-  return { lead, wake, proof };
+  return { wake, proof };
 }
 
 export type SerialSettlement = {
@@ -534,6 +528,7 @@ function settleCurrentSerialAttempt(
   { original, request, target, result, attempt }: SerialSettlement,
   issue: (permit: QueueSettlementPermit) => void,
   expectedRecord: () => string | undefined,
+  before: ClaudeHostState,
 ): "accepted" | "rotated" | "unresolved" | "superseded" {
   if (
     request.requestId !== original.requestId ||
@@ -551,11 +546,13 @@ function settleCurrentSerialAttempt(
   )
     return "superseded";
 
+  const prior = before.work.find((entry) => sameQueuedDispatchAttempt(entry, original));
+  if (!prior || stableJson(prior) !== stableJson(item)) return "superseded";
   const nextId = replacementDispatchId(item.id, item.requestId);
   const { row, verdict } = scheduledSettlement(
     database,
-    state,
-    item,
+    before,
+    prior,
     request,
     target,
     result,
@@ -571,17 +568,18 @@ function settleCurrentSerialAttempt(
         : attempt.noRegistrationProof || row
           ? "preflight-closed"
           : "not-started";
-  const subject = queueSettlementSubject(state, item, { target, request, nextId });
+  const subject = queueSettlementSubject(before, prior, { target, request, nextId });
+  const lifecycle = queueWorkLifecycle(database, before.work, prior, target);
   const { transition, permit } = transitionAuthority({
     kind: "checked-delivery",
-    lifecycle: queueWorkLifecycle(database, state.work, item, target),
+    lifecycle,
     stage,
     verdict,
     revoked: attempt.revoked,
     subject,
   });
   if (!permit) throw new Error("control-outcome-unconfirmed");
-  const bind = (recheck?: () => boolean) =>
+  const bind = (recheck?: (before: ClaudeHostState) => boolean) =>
     issue(
       bindQueueSettlementPermit(
         database,
@@ -591,24 +589,26 @@ function settleCurrentSerialAttempt(
       ),
     );
   if (transition === "settle-delivery") {
-    const originalState = structuredClone(state);
-    const originalItem = structuredClone(item);
     const observedRequest = structuredClone(request);
     const observedResult = structuredClone(result);
     const observedAttempt = { ...attempt };
     const observedTarget = { ...target };
-    bind(
-      () =>
+    bind((actual) => {
+      const current = actual.work.find(({ id }) => id === prior.id);
+      return (
+        !!current &&
         scheduledSettlement(
           database,
-          originalState,
-          originalItem,
+          actual,
+          current,
           observedRequest,
           observedTarget,
           observedResult,
           observedAttempt,
-        ).verdict === verdict,
-    );
+        ).verdict === verdict &&
+        queueWorkLifecycle(database, actual.work, current, observedTarget) === lifecycle
+      );
+    });
   } else bind();
   if (transition === "settle-delivery") return "accepted";
   if (transition === "preserve") {
@@ -657,7 +657,11 @@ export function adjudicateSerialSettlement(
   state: ClaudeHostState,
   database: DatabaseSync,
   settlement: SerialSettlement,
+  preimage?: QueueCommitPreimage,
 ) {
+  const key = settlement.target.key;
+  if (!key) throw new Error("control-outcome-unconfirmed");
+  const before = readQueueCommitPreimage(database, key, preimage);
   let proof: QueueSettlementPermit | undefined;
   let expectedRecord: string | undefined;
   const verdict = settleCurrentSerialAttempt(
@@ -666,6 +670,7 @@ export function adjudicateSerialSettlement(
     settlement,
     (permit) => (proof = permit),
     () => expectedRecord,
+    before,
   );
   let { rejection } = settlement;
   let schedulePaused = false;

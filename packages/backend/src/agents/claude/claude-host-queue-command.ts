@@ -1,6 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
-import { captureManagedWriteEpoch } from "../../managed/managed-write-epoch";
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
 import { claudeCommandFingerprintInput, stableJson } from "../../sessions/control-fingerprint";
 import {
@@ -26,16 +25,25 @@ import {
   type SerialQueueScope,
 } from "../../sessions/serial-queue-requests";
 import type { QueuedReportRouting } from "../../report-delivery";
-import type { QueuedWithdrawalProof } from "../../sessions/personal-queue-attempt-facts";
+import type {
+  PersonalQueueScope,
+  QueuedWithdrawalProof,
+} from "../../sessions/personal-queue-attempt-facts";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state-record";
 import { mayDiscardHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import {
   isHeldQueueWithdrawalRequest,
   archivedQueueDiscardProof,
 } from "../../sessions/agy-legacy-queue-discard";
-import type { ControlReceiptWrite } from "../../sessions/control-receipts";
+import type { QueuedUploadWithdrawal } from "../../sessions/queued-acp-uploads";
+import type { BoundQueueWithdrawal } from "../../sessions/queue-store-commit";
 
-type Settle = (id: string, status: "sent" | "not-dispatched" | "unknown", worker?: string) => void;
+type Settle = (
+  id: string,
+  status: "sent" | "not-dispatched" | "unknown",
+  worker?: string,
+  scope?: PersonalQueueScope,
+) => void;
 export type HostQueueCommand = [
   value: Record<string, unknown>,
   workspaceId: string,
@@ -49,6 +57,7 @@ export type HostQueueCommand = [
     projectAgentLeadCreatedAt?: string | null;
     projectAgentReportRouting?: QueuedReportRouting;
     queuedWithdrawal?: QueuedWithdrawalProof;
+    withdrawalAttachment?: QueuedUploadWithdrawal;
   },
   nativeReorderPrefix?: readonly string[] | null,
 ];
@@ -98,8 +107,7 @@ export function localHostQueueCommand(
     fingerprint,
     deviceId: value.deviceId as string,
   };
-  let withdrawalReceipt: ControlReceiptWrite | undefined;
-  let withdrawalLive = () => true;
+  let withdrawalReceipt: BoundQueueWithdrawal | undefined;
   let applied = false;
   let replayed = false;
   const apply = (state: ClaudeHostState, database: DatabaseSync, settle: Settle) => {
@@ -157,7 +165,6 @@ export function localHostQueueCommand(
     );
     const discardProof =
       preserveDraft && deleting ? archivedQueueDiscardProof(deleting) : undefined;
-    if (serialWithdrawal && !preserveDraft) withdrawalLive = captureManagedWriteEpoch(database);
     const queueProof = serialWithdrawal
       ? undefined
       : localQueueProofWriter(
@@ -190,22 +197,35 @@ export function localHostQueueCommand(
       !preserveDraft &&
       (deleting.status === "cancelled" || !state.work.includes(deleting))
     )
-      settle(deleting.id, "not-dispatched", receiptSessionId);
+      settle(
+        deleting.id,
+        "not-dispatched",
+        receiptSessionId,
+        scope && {
+          ...scope,
+          executionMode: serialQueueExecutionModes[scope.agent],
+        },
+      );
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
     });
     if (serialWithdrawal && result.accepted === true && result.controlOutcome === "accepted") {
       // The submitter publishes this receipt only with the exact withdrawal effect.
       withdrawalReceipt = {
-        ...storedCommand,
-        result,
-        evidence: { ...evidence, ...(discardProof && { archivedQueueDiscard: discardProof }) },
+        binding: receiptWrite.binding,
+        attachment: receipt?.withdrawalAttachment,
+        receipt: {
+          ...storedCommand,
+          result,
+          evidence: { ...evidence, ...(discardProof && { archivedQueueDiscard: discardProof }) },
+        },
       };
     } else {
-      receiptWrite.finish({
-        result,
-        evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },
-      });
+      const proof = queueProof?.(state.work, result, fingerprint, evidence);
+      receiptWrite.finish(
+        { result, evidence: { ...evidence, ...proof?.evidence } },
+        { queueKey: scope?.key, appendTail: proof?.append },
+      );
     }
     return result;
   };
@@ -216,7 +236,6 @@ export function localHostQueueCommand(
     intent:
       scope &&
       (() => {
-        if (withdrawalReceipt && !withdrawalLive()) throw new Error("control-outcome-unconfirmed");
         return applied
           ? queueCommandIntent(scope, value, withdrawalReceipt, nativeReorderPrefix)
           : undefined;

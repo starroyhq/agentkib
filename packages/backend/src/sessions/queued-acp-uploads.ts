@@ -164,6 +164,34 @@ const keys = (b: Binding) => [
   b.itemId,
 ];
 
+export type QueuedUploadWithdrawal = Readonly<{ proof: QueuedWithdrawalProof }>;
+
+const withdrawalWrites = new WeakMap<
+  QueuedUploadWithdrawal,
+  {
+    database: DatabaseSync;
+    origin: string;
+    receipt: { request_id?: unknown; evidence?: unknown };
+    value: Record<string, unknown>;
+  }
+>();
+
+export function commitQueuedUploadWithdrawal(
+  database: DatabaseSync,
+  plan: QueuedUploadWithdrawal,
+): void {
+  const pending = withdrawalWrites.get(plan);
+  if (pending?.database !== database || !database.isTransaction)
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  withdrawalWrites.delete(plan);
+  writeUploadObservation(database, {
+    action: "attachment-withdrawn",
+    origin: pending.origin,
+    receipt: pending.receipt,
+    value: pending.value,
+  });
+}
+
 export function withdrawQueuedUploads(
   database: DatabaseSync,
   dataDir: string,
@@ -199,26 +227,26 @@ export function withdrawQueuedUploads(
     !dispatchLineageVerified(database, b.itemId, [initial], b.attempt, scope, b.deviceId)
   )
     return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
-  writeUploadObservation(database, {
-    action: "attachment-withdrawn",
-    origin: current.originRequestId,
-    receipt: receipt!,
-    value: {
-      ...prior,
-      queuedSubmission: {
-        id: b.itemId,
-        requestId: b.attempt,
-        status: "cancelled",
-        withdrawalRequestId: withdrawal.requestId,
-      },
-    },
-  });
-  return {
+  const proof = {
     originRequestId: b.requestId,
     itemId: b.itemId,
     initialRequestId: initial,
     attemptRequestId: b.attempt,
   } satisfies QueuedWithdrawalProof;
+  const marker = {
+    id: b.itemId,
+    requestId: b.attempt,
+    status: "cancelled",
+    withdrawalRequestId: withdrawal.requestId,
+  };
+  const plan = Object.freeze({ proof: Object.freeze(proof) });
+  withdrawalWrites.set(plan, {
+    database,
+    origin: b.requestId,
+    receipt: receipt!,
+    value: { ...prior, queuedSubmission: marker },
+  });
+  return plan;
 }
 
 function writeUploadObservation(

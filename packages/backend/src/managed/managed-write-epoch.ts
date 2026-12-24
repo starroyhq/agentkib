@@ -5,6 +5,9 @@ type Connection = {
   nextMarker: number;
   insert: StatementSync;
   exists: StatementSync;
+  checks: { live: () => boolean; verify: () => void }[];
+  savepoints: string[];
+  began: boolean;
 };
 
 const connections = new WeakMap<DatabaseSync, Connection>();
@@ -89,6 +92,9 @@ export function installManagedWriteEpoch(
   const state: Connection = {
     epoch: 0,
     nextMarker: 0,
+    checks: [],
+    savepoints: [],
+    began: false,
     insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
     exists: prepare("SELECT 1 FROM temp.managed_write_markers WHERE id=?"),
   };
@@ -102,6 +108,9 @@ export function installManagedWriteEpoch(
     } catch (error) {
       if (database.isTransaction) {
         state.epoch++;
+        state.checks = [];
+        state.savepoints = [];
+        state.began = false;
         exec("ROLLBACK");
         exec("DELETE FROM temp.managed_write_markers");
       }
@@ -110,17 +119,54 @@ export function installManagedWriteEpoch(
       refreshing = false;
     }
   }
-  function tracked<T>(run: () => T, boundary: boolean, opensWrite = false) {
+  function savepointName(sql: string) {
+    const tokens = [...sql.matchAll(sqlToken)]
+      .map(([token]) => token)
+      .filter((token) => token !== ";" && !token.startsWith("--") && !token.startsWith("/*"));
+    const name = tokens.at(-1);
+    if (!name) return;
+    return name.replace(/^["'`\[]|["'`\]]$/gu, "").toLowerCase();
+  }
+  function verifyBeforeCommit(sql: string, kind: string | undefined) {
+    if (
+      kind === "COMMIT" ||
+      kind === "END" ||
+      (kind === "RELEASE" &&
+        !state.began &&
+        state.savepoints.length > 0 &&
+        state.savepoints.lastIndexOf(savepointName(sql) ?? "") === 0)
+    ) {
+      for (const check of state.checks) if (check.live()) check.verify();
+    }
+  }
+  function tracked<T>(run: () => T, boundary: boolean, opensWrite = false, sql = "") {
     // Check before running. Even a failed multi-statement exec may have committed
     // its first statement and begun another transaction before reporting failure.
     const previous = database.isTransaction;
     if (boundary) state.epoch++;
+    let ran = false;
     try {
-      return run();
+      const result = run();
+      ran = true;
+      return result;
     } finally {
       const current = database.isTransaction;
       if (!boundary && previous !== current) state.epoch++;
-      if (!current && (boundary || previous)) exec("DELETE FROM temp.managed_write_markers");
+      if (!current && (boundary || previous)) {
+        state.checks = [];
+        state.savepoints = [];
+        state.began = false;
+        exec("DELETE FROM temp.managed_write_markers");
+      }
+      if (ran && current) {
+        const kind = statementKind(sql);
+        if (kind === "BEGIN") state.began = true;
+        if (kind === "SAVEPOINT") state.savepoints.push(savepointName(sql)!);
+        if (kind === "RELEASE" || kind === "ROLLBACK") {
+          const index = state.savepoints.lastIndexOf(savepointName(sql) ?? "");
+          if (index >= 0) state.savepoints.length = index + (kind === "ROLLBACK" ? 1 : 0);
+        }
+      }
       if (!previous && current && opensWrite) ensureGuards();
     }
   }
@@ -137,8 +183,9 @@ export function installManagedWriteEpoch(
     return false;
   }
   function execute<T>(run: () => T, sql: string, boundary: boolean, kind = statementKind(sql)): T {
+    if (!refreshing && state.checks.length) verifyBeforeCommit(sql, kind);
     if (refreshing || !canMutateRows(kind) || guardsComplete)
-      return tracked(run, boundary, couldOpenWrite(sql, kind));
+      return tracked(run, boundary, couldOpenWrite(sql, kind), sql);
     // An implicit write must use the same schema snapshot as guard refresh.
     // A deferred reader that lost its snapshot will fail SQLite's promotion
     // to writer instead of using the new schema without its triggers.
@@ -156,8 +203,14 @@ export function installManagedWriteEpoch(
   }
   database.exec = (sql) => {
     if (!database.isTransaction) ensureGuards();
-    if (guardsComplete || refreshing) {
-      tracked(() => exec(sql), endsEpoch(sql));
+    if (
+      refreshing ||
+      (guardsComplete &&
+        !state.checks.length &&
+        !state.savepoints.length &&
+        !/\b(?:SAVEPOINT|RELEASE)\b/iu.test(sql))
+    ) {
+      tracked(() => exec(sql), endsEpoch(sql), false, sql);
       return;
     }
     // With a table still absent, a single batch could create it, start a new
@@ -236,4 +289,10 @@ export function captureManagedWriteEpoch(database: DatabaseSync): () => boolean 
       return false;
     }
   };
+}
+
+/** Keep a consumed effect valid through the outer write transaction, including sibling writes. */
+export function requireManagedWriteOnCommit(database: DatabaseSync, verify: () => void): void {
+  const live = captureManagedWriteEpoch(database);
+  connections.get(database)!.checks.push({ live, verify });
 }

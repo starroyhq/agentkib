@@ -505,21 +505,43 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
 export type QueueEvidenceSnapshot = ReturnType<typeof queueEvidenceSnapshot>;
 
 /** The outer command owns its receipt only after accounting for still-reserved attempts. */
-export function queueAttemptReserved(db: DatabaseSync, requestId: string): boolean {
+export function queueAttemptReserved(
+  db: DatabaseSync,
+  requestId: string,
+  item?: WrittenQueueReceipt["item"],
+): boolean {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get())
     return false;
   return !!db
     .prepare(`SELECT 1 FROM claude_host_states,
     json_each(${jsonObject("record")}, '$.work') AS work
     WHERE session_id >= ? AND session_id < ?
-      AND CASE WHEN work.type='object' THEN json_extract(work.value,'$.requestId')=$id OR
-        (json_extract(work.value,'$.kind')='queue' AND
-          $id IN (json_extract(work.value,'$.id'), json_extract(work.value,'$.originRequestId'))) END
+      AND CASE WHEN work.type='object' THEN
+        (json_extract(work.value,'$.requestId')=?5 AND NOT (session_id IS ?3 AND
+          json_extract(work.value,'$.id') IS ?4 AND json_extract(work.value,'$.requestId') IS ?6)) OR
+        (json_extract(work.value,'$.kind')='queue' AND (
+          json_extract(work.value,'$.id')=?5 AND NOT (session_id IS ?3 AND json_extract(work.value,'$.id') IS ?4) OR
+          json_extract(work.value,'$.originRequestId')=?5 AND NOT (session_id IS ?3 AND
+            json_extract(work.value,'$.id') IS ?4 AND json_extract(work.value,'$.originRequestId') IS ?7)
+        )) END
     LIMIT 1`)
-    .get({ id: requestId }, serialQueuePrefix, `${serialQueuePrefix}\uffff`);
+    .get(
+      serialQueuePrefix,
+      `${serialQueuePrefix}\uffff`,
+      item?.key ?? null,
+      item?.id ?? null,
+      requestId,
+      item?.attempt ?? null,
+      item?.origin ?? null,
+    );
 }
 
 type QueueReferenceRow = Pick<QueueEvidenceRow, "result" | "evidence">;
+
+export type WrittenQueueReceipt = QueueReferenceRow & {
+  request_id: string;
+  item?: { key: string; id: string; origin?: string; attempt?: string };
+};
 
 function isHostQueueReceipt(evidence: Fact | undefined, result: Fact | undefined) {
   const mode = evidence?.executionMode;
@@ -533,28 +555,73 @@ function isHostQueueReceipt(evidence: Fact | undefined, result: Fact | undefined
   );
 }
 
-function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
+export type QueueTailReference = { rootRequestId: string; requestId: string; digest: string };
+export type QueueAttachmentReference = { origin: string; item: string; attempt: string };
+
+function queueCommandNumberReferenced(
+  db: DatabaseSync,
+  id: string,
+  tail?: QueueTailReference,
+  receipt?: WrittenQueueReceipt,
+  attachment?: QueueAttachmentReference,
+) {
+  const proposed = [
+    receipt?.request_id ?? null,
+    receipt?.result ?? null,
+    receipt?.evidence ?? null,
+  ] as const;
   if (
     db
       .prepare(`SELECT 1 FROM managed_commands WHERE
         CASE WHEN json_valid(evidence) THEN ?1 IN (
-          ${privateNumberPaths.map((path) => `json_extract(evidence,'${path}')`).join(", ")}
+          ${privateNumberPaths
+            .map((path) => {
+              const value = `json_extract(evidence,'${path}')`;
+              if (path === "$.queueTailV1.requestId")
+                return `CASE WHEN (request_id=?2 AND json_extract(evidence,'$.queueTailV1.digest')=?3)
+                    OR (request_id IS ?4 AND result IS ?5 AND evidence IS ?6
+                      AND json_extract(evidence,'$.queueProofV1.kind')='root')
+                    THEN NULL ELSE ${value} END`;
+              if (path === "$.queueProofV1.itemId")
+                return `CASE WHEN request_id IS ?4 AND result IS ?5 AND evidence IS ?6
+                    AND json_extract(evidence,'$.queueProofV1.kind')='root'
+                    AND ${value}=json_extract(result,'$.queuedSubmission.id')
+                    THEN NULL ELSE ${value} END`;
+              if (path === "$.queuedSubmission.withdrawalRequestId")
+                return `CASE WHEN request_id IS ?7 AND json_extract(evidence,'$.queuedSubmission.id') IS ?8
+                    AND json_extract(evidence,'$.queuedSubmission.requestId') IS ?9
+                    AND json_extract(evidence,'$.queuedSubmission.status')='cancelled'
+                    THEN NULL ELSE ${value} END`;
+              return value;
+            })
+            .join(", ")}
         ) END LIMIT 1`)
-      .get(id)
+      .get(
+        id,
+        tail?.rootRequestId ?? null,
+        tail?.digest ?? null,
+        ...proposed,
+        attachment?.origin ?? null,
+        attachment?.item ?? null,
+        attachment?.attempt ?? null,
+      )
   )
     return true;
   const candidates = db
     .prepare(`SELECT result,evidence FROM managed_commands
     WHERE CASE WHEN json_valid(result) THEN ?1 IN (
-        json_extract(result,'$.queuedSubmission.id'),
+        CASE WHEN request_id IS ?2 AND result IS ?3 AND evidence IS ?4
+          AND json_extract(result,'$.queuedSubmission.clientUserMessageId')=?1 THEN NULL
+          ELSE json_extract(result,'$.queuedSubmission.id') END,
         json_extract(result,'$.queuedSubmission.requestId'),
-        json_extract(result,'$.queuedSubmission.clientUserMessageId')
+        CASE WHEN request_id IS ?2 AND result IS ?3 AND evidence IS ?4 THEN NULL
+          ELSE json_extract(result,'$.queuedSubmission.clientUserMessageId') END
       ) END OR CASE WHEN json_valid(evidence) THEN ?1 IN (
         json_extract(evidence,'$.queuedSubmission.id'),
         json_extract(evidence,'$.queuedSubmission.requestId')
       ) END
     `)
-    .iterate(id) as Iterable<QueueReferenceRow>;
+    .iterate(id, ...proposed) as Iterable<QueueReferenceRow>;
   for (const row of candidates) {
     if (isHostQueueReceipt(readQueueFact(row.evidence), readQueueFact(row.result))) return true;
   }
@@ -577,10 +644,22 @@ function queueMigrationNumberReserved(
 }
 
 /** A removed serial item can still own a number. Claude's native schedule has its own claim path. */
-export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
+export function queueAttemptOwned(
+  db: DatabaseSync,
+  requestId: string,
+  tail?: QueueTailReference,
+  receipt?: WrittenQueueReceipt,
+  attachment?: QueueAttachmentReference,
+): boolean {
   return (
-    queueAttemptReserved(db, requestId) ||
-    queueCommandNumberReferenced(db, requestId) ||
+    queueAttemptReserved(db, requestId, receipt?.item) ||
+    queueCommandNumberReferenced(
+      db,
+      requestId,
+      tail?.requestId === requestId ? tail : undefined,
+      receipt?.request_id === requestId ? receipt : undefined,
+      attachment,
+    ) ||
     queueMigrationNumberReserved(db, requestId) ||
     (requestId[14] === "8" &&
       queueEvidenceSnapshot(db, [], { sessionId: "", workspaceId: "" }).lineageOwns(requestId))

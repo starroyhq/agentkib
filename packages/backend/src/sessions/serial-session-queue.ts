@@ -38,10 +38,7 @@ import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
 } from "../orchestration/queued-lead-report";
-import {
-  bindWorkerDispatchQueueItem,
-  notifyWorkerDispatchHistory,
-} from "../orchestration/worker-dispatch-ledger";
+import { bindWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
 import { privateQueueFirstAttempt } from "./queue-private-evidence";
 import {
   heldAgyDraftIds,
@@ -905,7 +902,8 @@ export class SerialSessionQueue {
             { requestId: request.requestId, work: state.work },
           );
           if (typeof proof === "string") return refusal(proof);
-          receipt.queuedWithdrawal = proof;
+          receipt.queuedWithdrawal = proof.proof;
+          receipt.withdrawalAttachment = proof;
         }
         if (
           item.originRequestId &&
@@ -1433,7 +1431,6 @@ export class SerialSessionQueue {
         return refusal(REMOTE_ERROR_CODES.workerBusy);
       }
       if (settled) {
-        if (settled.lead) notifyWorkerDispatchHistory(this.#store.dataDir, settled.lead);
         settled.wake?.();
         return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
       }

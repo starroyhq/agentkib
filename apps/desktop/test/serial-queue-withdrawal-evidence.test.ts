@@ -24,6 +24,7 @@ import {
   stableDshWireValue,
   stableJson,
 } from "../../../packages/backend/src/sessions/control-fingerprint";
+import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
 import { queueEvidenceSnapshot } from "../../../packages/backend/src/sessions/queue-evidence-snapshot";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
 import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
@@ -777,3 +778,144 @@ it("enumerates each historical-withdrawal and ownership crossing once", () => {
   expect(new Set(historicalShapes.map((shape) => JSON.stringify(shape))).size).toBe(84);
   expect(new Set(ownershipShapes.map((shape) => JSON.stringify(shape))).size).toBe(108);
 });
+
+for (const agent of providers)
+  for (const caseId of [
+    "beforeRollback",
+    "during",
+    "undo",
+    "after",
+    "unrelated",
+    "closed",
+    "outer",
+    "after-effect",
+  ])
+    it("withdrawal final request ownership / " + agent + " / " + caseId, async () => {
+      const f = await fixture(agent),
+        q = f.first,
+        scope = q.scope(sessionId)!,
+        a = await f.add(q, text),
+        b = await f.add(q, neighboringText);
+      const request = f.request(q, "queue-delete", a.id),
+        W = request.requestId,
+        R = randomUUID(),
+        I = randomUUID();
+      const peer = (d: DatabaseSync) => {
+        const claim = caseId === "unrelated" ? randomUUID() : W;
+        const owner = { requestId: R, sessionId: "peer-session", fingerprint: "peer", deviceId };
+        const evidence = {
+          operation: "queue-add",
+          runtimeBootId: q.bootId,
+          executionMode: f.executionMode,
+          workspaceId,
+          expectedRevision,
+        };
+        finishControlReceiptInTransaction(d, {
+          ...owner,
+          result: {
+            requestId: R,
+            sessionId: owner.sessionId,
+            runtimeBootId: q.bootId,
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+            queuedSubmission: {
+              id: I,
+              status: "pending",
+              requestId: claim,
+              clientUserMessageId: R,
+            },
+          },
+          evidence,
+        });
+      };
+      let applied = false;
+      const prior = f.persisted(scope);
+      f.read((d) => {
+        beginManagedLedgerWrite(d);
+        try {
+          if (caseId === "beforeRollback") {
+            d.exec("savepoint pre");
+            peer(d);
+            d.exec("rollback to pre;release pre");
+          }
+
+          const init = JSON.parse(String(prior.queue)) as ClaudeHostState;
+          const commit = beginQueueStoreCommit(
+            d,
+            scope.key,
+            String(prior.queue),
+            init,
+            () => q.bootId,
+          );
+          const mutate = (state: ClaudeHostState, db: DatabaseSync) => {
+            applied = true;
+            authorizeSerialQueueEdit(
+              db,
+              { ...scope, executionMode: f.executionMode },
+              state,
+              state.work[0]!,
+              request,
+            );
+            if (["during", "undo", "unrelated"].includes(caseId)) {
+              db.exec("SAVEPOINT peerStep");
+              peer(db);
+              if (caseId === "undo") db.exec("ROLLBACK TO peerStep");
+              db.exec("RELEASE peerStep");
+            }
+            state.work.shift();
+            state.settledRequests.push(a.originRequestId!);
+            return {};
+          };
+          const call = localHostQueueCommand(
+            scope.key,
+            q.bootId,
+            [
+              { ...request, serialQueueTarget: scope.key },
+              workspaceId,
+              mutate,
+              false,
+              {
+                sessionId,
+                executionMode: f.executionMode,
+                runtimeBootId: q.bootId,
+                expectedRevision,
+              },
+            ],
+            scope,
+          );
+          call.apply(init, d, () => {});
+          if (applied) commit.stage(init, call.intent!());
+          if (caseId === "after" || caseId === "outer") peer(d);
+
+          if (applied) commit.commit();
+          if (caseId === "after-effect") peer(d);
+          if (caseId === "outer") {
+            d.exec("ROLLBACK");
+            return;
+          }
+          d.exec("COMMIT");
+        } catch (error) {
+          expect(error).toBeInstanceOf(Error);
+          if (d.isTransaction) d.exec("ROLLBACK");
+        }
+      });
+      const post = f.persisted(scope);
+      if (caseId === "outer") expect(prior).toEqual(post);
+      const raw = JSON.parse(String(post.queue)) as ClaudeHostState,
+        dbW = post.commands.find((r) => r.request_id === W),
+        foreign = post.commands.find((r) => r.request_id === R);
+      const ownedByOther =
+        !!foreign && JSON.parse(String(foreign.result)).queuedSubmission.requestId === W;
+
+      const rejected = ["during", "after", "outer", "after-effect"].includes(caseId);
+      expect(!!dbW && ownedByOther).toBe(false);
+      expect(raw.work).toEqual(rejected ? JSON.parse(String(prior.queue)).work : [b]);
+      expect(dbW?.result ?? null).toEqual(rejected ? null : expect.any(String));
+      if (rejected) expect(post).toEqual(prior);
+      const reopened = f.open("reopened");
+      await expect(
+        reopened.control({ ...request, runtimeBootId: reopened.bootId }),
+      ).resolves.toMatchObject({ accepted: true });
+      expect(f.frames).toEqual([]);
+    });

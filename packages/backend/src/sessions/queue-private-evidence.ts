@@ -830,12 +830,21 @@ export function commitQueueWithdrawalProof(db: DatabaseSync, item: Facts, envelo
   };
   return {
     proof,
-    verify() {
+    reference: {
+      rootRequestId: chain.root.requestId,
+      requestId: envelope.requestId,
+      digest: proof.digest,
+    },
+    verify(attachment?: { origin: string; marker: Facts }) {
       const after = personalQueueClaim(db, chain.root.requestId);
+      const expected =
+        attachment?.origin === chain.root.requestId
+          ? { ...evidence, queuedSubmission: attachment.marker }
+          : evidence;
       if (
         !after ||
         stableJson({ ...after, evidence: readQueueFact(after.evidence) }) !==
-          stableJson({ ...before, evidence })
+          stableJson({ ...before, evidence: expected })
       )
         throw new Error("control-outcome-unconfirmed");
     },
@@ -983,8 +992,9 @@ export function localQueueProofWriter(
   };
   const chain = original && readQueuePrivateEvidence(db, original, scope);
   const frozen = original && { id: original.id, requestId: original.requestId };
-  return (work: readonly Facts[], result: Facts, fingerprint: string, evidence: Facts): Facts => {
-    if (!enabled || result.accepted !== true || result.controlOutcome !== "accepted") return {};
+  return (work: readonly Facts[], result: Facts, fingerprint: string, evidence: Facts) => {
+    if (!enabled || result.accepted !== true || result.controlOutcome !== "accepted")
+      return { evidence: {} };
     const envelope = {
       ...scope,
       requestId: String(request.requestId),
@@ -996,22 +1006,53 @@ export function localQueueProofWriter(
     if (operation === "queue-add" && typeof submission?.requestId === "string") {
       const item = work.find((entry) => entry.id === submission.id);
       if (!item) throw new Error("control-outcome-unconfirmed");
-      return queueRootEvidence(envelope, item, submission.requestId);
+      return { evidence: queueRootEvidence(envelope, item, submission.requestId) };
     }
-    if (!frozen || (operation !== "queue-update" && operation !== "queue-delete")) return {};
+    if (!frozen || (operation !== "queue-update" && operation !== "queue-delete"))
+      return { evidence: {} };
     if (chain?.status !== "verified" || (chain.priorFormatRoot && operation === "queue-update"))
       throw new Error("control-outcome-unconfirmed");
     const item =
       operation === "queue-update" ? work.find((entry) => entry.id === frozen.id) : frozen;
     if (!item) throw new Error("control-outcome-unconfirmed");
     return {
-      queueProofV1: appendQueueProof(
-        db,
-        chain,
-        envelope,
-        item,
-        operation === "queue-update" ? "edit" : "withdraw",
-      ),
+      evidence: {},
+      append() {
+        const before = personalQueueClaim(db, chain.root.requestId);
+        if (!before) throw new Error("control-outcome-unconfirmed");
+        const proof = appendQueueProof(
+          db,
+          chain,
+          envelope,
+          item,
+          operation === "queue-update" ? "edit" : "withdraw",
+        );
+        const reference = {
+          rootRequestId: chain.root.requestId,
+          requestId: envelope.requestId,
+          digest: proof.digest,
+        };
+        return {
+          proof,
+          reference,
+          verify() {
+            const after = personalQueueClaim(db, chain.root.requestId);
+            const evidence = {
+              ...readQueueFact(before.evidence),
+              queueTailV1: {
+                requestId: reference.requestId,
+                digest: reference.digest,
+              },
+            };
+            if (
+              !after ||
+              stableJson({ ...after, evidence: readQueueFact(after.evidence) }) !==
+                stableJson({ ...before, evidence })
+            )
+              throw new Error("control-outcome-unconfirmed");
+          },
+        };
+      },
     };
   };
 }

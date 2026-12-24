@@ -1216,3 +1216,138 @@ it.each(
     }
   },
 );
+
+it.each(
+  (["prebound", "direct", "rebind"] as const).flatMap((route) =>
+    (["none", "submission", "tail", "rolled-back", "new-transaction"] as const).map((claim) => ({
+      route,
+      claim,
+    })),
+  ),
+)("receipt ownership at the final write / $route / $claim", async ({ route, claim }) => {
+  const { open } = await fixture(rows[0]);
+  const database = open();
+  try {
+    beginManagedLedgerWrite(database);
+    const bound = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
+    expect(bound.finish).toBeDefined();
+    if (claim === "new-transaction") {
+      database.exec("ROLLBACK");
+      beginManagedLedgerWrite(database);
+    }
+    const peerId = "de04320d-0d14-43f1-8031-c0c61e966abb";
+    const itemId = "556ce9b1-52d8-48b3-b3cc-73e539a5f681";
+    const peer = {
+      ...owner,
+      requestId: peerId,
+      sessionId: "other-session",
+      result: {
+        ...accepted,
+        requestId: peerId,
+        sessionId: "other-session",
+        queuedSubmission: {
+          id: itemId,
+          requestId: claim === "tail" ? itemId : owner.requestId,
+        },
+      },
+      evidence: {
+        ...ordinaryEvidence,
+        executionMode: "devin-print",
+        ...(claim === "tail" && { queueTailV1: { requestId: owner.requestId, digest: "peer" } }),
+      },
+    };
+    database.exec("SAVEPOINT peer");
+    if (claim !== "none" && claim !== "new-transaction")
+      finishControlReceiptInTransaction(database, peer);
+    if (claim === "rolled-back") database.exec("ROLLBACK TO peer");
+    database.exec("RELEASE peer");
+    const facts = { result: accepted, evidence: ordinaryEvidence };
+    try {
+      if (route === "direct") finishControlReceiptInTransaction(database, { ...owner, ...facts });
+      else {
+        const receipt =
+          route === "prebound"
+            ? bound
+            : bindLocalControlReceiptInTransaction(database, owner, "original-boot");
+        receipt.finish?.(facts);
+      }
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+    }
+    database.exec("COMMIT");
+    const reopened = open();
+    try {
+      const conflicts = claim === "submission" || claim === "tail";
+      const expired = route === "prebound" && claim === "new-transaction";
+      expect(loadReceipt(reopened)?.result ?? null).toBe(
+        conflicts || expired ? null : JSON.stringify(accepted),
+      );
+      expect(
+        reopened.prepare("SELECT request_id FROM managed_commands WHERE request_id=?").get(peerId),
+      ).toEqual(conflicts ? { request_id: peerId } : undefined);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+});
+
+it.each(["batch", "prepared", "outer savepoint", "shadowed savepoint"] as const)(
+  "verifies receipt ownership at the actual parent commit / %s",
+  async (boundary) => {
+    const { open } = await fixture(rows[0]);
+    const database = open();
+    try {
+      if (boundary.includes("savepoint")) database.exec("SAVEPOINT outer_step");
+      else beginManagedLedgerWrite(database);
+      const finish = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
+      finish.finish!({ evidence: ordinaryEvidence, result: accepted });
+      const peerId = "de04320d-0d14-43f1-8031-c0c61e966abb";
+      const insert = () =>
+        finishControlReceiptInTransaction(database, {
+          ...owner,
+          requestId: peerId,
+          sessionId: "other-session",
+          evidence: { ...ordinaryEvidence, executionMode: "devin-print" },
+          result: {
+            ...accepted,
+            requestId: peerId,
+            sessionId: "other-session",
+            queuedSubmission: { id: peerId, requestId: owner.requestId },
+          },
+        });
+      if (boundary === "shadowed savepoint") {
+        database.exec("SAVEPOINT outer_step");
+        insert();
+        database.exec("RELEASE outer_step");
+      } else insert();
+      const commit = () =>
+        boundary === "prepared"
+          ? database.prepare("COMMIT").run()
+          : database.exec(
+              boundary.includes("savepoint") ? "RELEASE outer_step" : "SELECT 1; COMMIT",
+            );
+      expect(commit).toThrow("request-id-reused-with-different-input");
+      expect(database.isTransaction).toBe(true);
+      database.exec("ROLLBACK");
+      expect(loadReceipt(database)).toBeUndefined();
+      expect(observedWrites(database)).toBe(0);
+      expect(
+        database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(peerId),
+      ).toBeUndefined();
+      beginManagedLedgerWrite(database);
+      finishControlReceiptInTransaction(database, {
+        ...owner,
+        evidence: ordinaryEvidence,
+        result: accepted,
+      });
+      database.exec("COMMIT");
+      expect(loadReceipt(database)?.result).toBe(JSON.stringify(accepted));
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+  },
+);

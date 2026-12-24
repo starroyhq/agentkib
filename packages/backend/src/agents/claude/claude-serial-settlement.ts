@@ -5,6 +5,8 @@ import {
   type SerialSettlement,
 } from "../../sessions/serial-queue-dispatch";
 import type { ClaudeHostState } from "./claude-host-state";
+import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
+import type { QueueCommitPreimage } from "../../sessions/queue-commit-preimage";
 import type { QueueStoreIntent } from "../../sessions/queue-store-commit";
 import { completeClaudeHostWork } from "./claude-host-work-completion";
 export type { SerialSettlement } from "../../sessions/serial-queue-dispatch";
@@ -38,12 +40,18 @@ export function rejectProtectedSerialCompletion(
 export function settleSerialDispatchInTransaction(
   state: ClaudeHostState,
   database: DatabaseSync,
-  settle: (id: string, status: "sent" | "not-dispatched" | "unknown", worker?: string) => void,
+  settle: (
+    id: string,
+    status: "sent" | "not-dispatched" | "unknown",
+    worker?: string,
+    scope?: PersonalQueueScope,
+  ) => void,
   settlement: SerialSettlement,
+  preimage: QueueCommitPreimage,
 ) {
-  const decision = adjudicateSerialSettlement(state, database, settlement);
+  const decision = adjudicateSerialSettlement(state, database, settlement, preimage);
   if (decision.verdict === "accepted")
-    settle(settlement.original.id, "sent", settlement.target.sessionId);
+    settle(settlement.original.id, "sent", settlement.target.sessionId, settlement.target);
   return decision;
 }
 
@@ -54,6 +62,7 @@ export function settleSerialDispatch(
       state: ClaudeHostState,
       database: DatabaseSync,
       settle: Parameters<typeof settleSerialDispatchInTransaction>[2],
+      preimage: QueueCommitPreimage,
     ) => T,
     writeState?: (result: T) => boolean,
     completingTurn?: boolean,
@@ -71,8 +80,14 @@ export function settleSerialDispatch(
     throw new Error("control-outcome-unconfirmed");
   return transaction(
     key,
-    (state, database, settle) => {
-      const decision = settleSerialDispatchInTransaction(state, database, settle, settlement);
+    (state, database, settle, preimage) => {
+      const decision = settleSerialDispatchInTransaction(
+        state,
+        database,
+        settle,
+        settlement,
+        preimage,
+      );
       if (decision.verdict === "accepted")
         completeClaudeHostWork(
           state,

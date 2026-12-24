@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
+import { queueAuthorityImage } from "./queue-commit-preimage";
 import { stableJson } from "./control-fingerprint";
 import type { SerialQueuePreparation } from "./serial-queue-requests";
 import type { ScheduledSend } from "./scheduled-send-proof";
@@ -17,7 +18,7 @@ const writeSets = {
 
 const issuedFor = new WeakMap<
   TransitionPermit,
-  { database: DatabaseSync; live: () => boolean; recheck?: () => boolean }
+  { database: DatabaseSync; live: () => boolean; recheck?: (before: ClaudeHostState) => boolean }
 >();
 let authorityRegistered = false;
 
@@ -25,7 +26,11 @@ let authorityRegistered = false;
 export function registerQueueScheduleAuthority() {
   if (authorityRegistered) throw new Error("queue-schedule-authority-already-registered");
   authorityRegistered = true;
-  return (database: DatabaseSync, permit: TransitionPermit, recheck?: () => boolean) => {
+  return (
+    database: DatabaseSync,
+    permit: TransitionPermit,
+    recheck?: (before: ClaudeHostState) => boolean,
+  ) => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
     issuedFor.set(permit, { database, live: captureManagedWriteEpoch(database), recheck });
     return permit;
@@ -38,7 +43,7 @@ export function queueScheduleSubject(
   item: Readonly<ClaudeHostWork>,
   request: SerialQueuePreparation | ScheduledSend,
 ): string {
-  return stableJson([scope, state.bootId, state.revision, item, request]);
+  return stableJson([scope, queueAuthorityImage(state), item, request]);
 }
 
 export function consumeQueueSchedulePermit(
@@ -59,5 +64,5 @@ export function consumeQueueSchedulePermit(
     writeSets[action],
   );
   issuedFor.delete(intent.permit);
-  return () => issued.live() && issued.recheck?.() !== false && issued.live();
+  return () => issued.live() && issued.recheck?.(state) !== false && issued.live();
 }

@@ -1,10 +1,9 @@
 import {
-  beginQueueStoreCommit,
   deleteQueueStoreRecord,
   updateQueueStoreDraft,
   type QueueStoreIntent,
 } from "../../sessions/queue-store-commit";
-import { registerManagedRecordGuard } from "../../managed/transition-write-sink";
+import { type QueueCommitPreimage } from "../../sessions/queue-commit-preimage";
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
 export { validClaudeDeviceId } from "../../sessions/managed-control-device";
 import {
@@ -74,11 +73,7 @@ import {
   prepareManagedCommandInTransaction,
   withManagedLedgerReader,
 } from "../../managed-ledger";
-import {
-  bindWorkerDispatchQueueSteer,
-  notifyWorkerDispatchHistory,
-  settleWorkerDispatchQueueItem,
-} from "../../orchestration/worker-dispatch-ledger";
+import { bindWorkerDispatchQueueSteer } from "../../orchestration/worker-dispatch-ledger";
 import {
   admitControlReceipt,
   controlReceiptFingerprint,
@@ -106,18 +101,14 @@ import { pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import {
   active,
   canRecoverClaudeSchedulePause,
-  changedClaudeSchedule,
   claudeScheduleBlocksWork,
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
-  claudeScheduleSignature,
   claudeUserScheduleStopped,
   clearClaudeSchedulePause,
   clearObservedClaudeSchedulePause,
-  normalizeClaudeScheduleStop,
   normalizeSchedulePause,
   projectClaudeScheduleRestart,
-  normalizeStoredSchedule,
   type ScheduleNormalization,
   retireScheduleWork,
   resumeClaudeScheduleQueue,
@@ -144,7 +135,10 @@ import {
   settleSerialDispatch,
   type SerialSettlement,
 } from "./claude-serial-settlement";
-import { recoverGoalUsage } from "./claude-goal-usage";
+import {
+  commitClaudeHostTransaction,
+  type QueueDispatchSettlement,
+} from "./claude-host-transaction";
 import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
 import { acceptNativeHandoverModel, beginNativeHandoverModel } from "./claude-handover-model-state";
 import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
@@ -203,11 +197,6 @@ export type {
 } from "./claude-host-state-record";
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
-type QueueDispatchSettlement = (
-  workId: string,
-  status: "sent" | "not-dispatched" | "unknown",
-  workerId?: string,
-) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
 export class ClaudeHostStateStore {
   #resumeSpacing = new UsageLimitResumeSpacing();
@@ -285,82 +274,30 @@ export class ClaudeHostStateStore {
 
   #transaction<T>(
     sessionId: string,
-    fn: (state: ClaudeHostState, database: DatabaseSync, settle: QueueDispatchSettlement) => T,
+    fn: (
+      state: ClaudeHostState,
+      database: DatabaseSync,
+      settle: QueueDispatchSettlement,
+      preimage: QueueCommitPreimage,
+    ) => T,
     writeState?: (result: T) => boolean,
     completingTurn = false,
     intent?: QueueStoreIntent | ((result: T) => QueueStoreIntent | undefined),
     currentBoot?: () => string | undefined,
   ): T {
-    const database = openManagedLedger(this.dataDir, true)!;
-    const changedLeads = new Set<string>();
-    let scheduleChanged = false;
-    let result: T;
-    try {
-      database.exec(
-        "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
-      );
-      registerManagedRecordGuard(database);
-      beginManagedLedgerWrite(database);
-      const row = database
-        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-        .get(sessionId) as { record: string } | undefined;
-      const state: ClaudeHostState = row
-        ? JSON.parse(row.record)
-        : freshClaudeHostState(this.bootId);
-      if (
-        state.version !== 1 ||
-        !Array.isArray(state.work) ||
-        !Number.isSafeInteger(state.revision)
-      )
-        throw new Error("invalid-Claude-host-state");
-      const commit = beginQueueStoreCommit(database, sessionId, row?.record, state, currentBoot);
-      const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
-      const turnMayHitLimit = this.scheduling.turnMayHitLimit?.(sessionId) === true;
-      const archived = normalizeStoredSchedule(
-        state,
-        database,
-        sessionId,
-        this.bootId,
-        this.scheduling,
-        completingTurn || turnMayHitLimit,
-      );
-      state.settledRequests ??= [];
-      recoverGoalUsage(state);
-      const normalization = { action: "normalize", bootId: this.bootId } as const;
-      commit.stage(state, normalization);
-      const previousPause = state.paused ? state.reason : null;
-      const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
-      result = fn(state, database, (workId, status, workerId = sessionId) => {
-        const change = settleWorkerDispatchQueueItem(database, workerId, workId, {
-          status,
-          ...(status === "unknown" && { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-        });
-        if (change) changedLeads.add(change.lead_id);
-      });
-      const write = !writeState || writeState(result);
-      if (write) commit.stage(state, typeof intent === "function" ? intent(result) : intent);
-      normalizeClaudeScheduleStop(
-        state,
-        this.scheduling.requireQueueConfirmation,
-        (state.paused && state.reason !== previousPause) || (turnMayHitLimit && !hadWork),
-        archived,
-      );
-      if (write) {
-        commit.stage(state, normalization);
-        if (commit.commit()) scheduleChanged = !!before && changedClaudeSchedule(before, state);
-      }
-      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
-    } catch (error) {
-      try {
-        if (database.isTransaction) database.exec("ROLLBACK");
-      } catch {}
-      throw error;
-    } finally {
-      database.close();
-    }
-    if (scheduleChanged) this.publishQueueChange(sessionId);
-    for (const leadId of changedLeads) notifyWorkerDispatchHistory(this.dataDir, leadId);
-    return result;
+    return commitClaudeHostTransaction(
+      this.dataDir,
+      this.bootId,
+      this.scheduling,
+      (key) => this.#queueReadChanged(key),
+      (key) => this.publishQueueChange(key),
+      sessionId,
+      fn,
+      writeState,
+      completingTurn,
+      intent,
+      currentBoot,
+    );
   }
 
   publishQueueChange(sessionId: string): void {
@@ -453,10 +390,31 @@ export class ClaudeHostStateStore {
   ) {
     assertSerialQueueScope(scope);
     if (scope.agent !== "codex" && !refusal.serial) throw new Error("control-outcome-unconfirmed");
-    return this.#update(
+    return this.#transaction(
       scope.key,
-      (state, database) =>
-        settleRefusedQueueWork(state, database, item, serialQueueBinding(scope), refusal),
+      (state, database, settle) => {
+        const result = settleRefusedQueueWork(
+          state,
+          database,
+          item,
+          serialQueueBinding(scope),
+          refusal,
+        );
+        if (result) {
+          state.revision++;
+          if (refusal.worker)
+            settle(
+              item.id,
+              "not-dispatched",
+              scope.sessionId,
+              serialQueueBinding(scope),
+              REMOTE_ERROR_CODES.accessChanged,
+            );
+        }
+        return result;
+      },
+      undefined,
+      false,
       (result) =>
         result && {
           action: "withdraw",
@@ -521,7 +479,15 @@ export class ClaudeHostStateStore {
     return this.#transaction(
       key,
       (state, database) =>
-        enqueuePersonalSend(database, state, admission, readInput, policy, currentRuntimeBootId),
+        enqueuePersonalSend(
+          database,
+          state,
+          admission,
+          readInput,
+          policy,
+          currentRuntimeBootId,
+          scope?.key,
+        ),
       (result) => result?.appended === true,
       false,
       scope && { action: "admit", requestId: admission.requestId, scope, send: admission },
@@ -1322,7 +1288,12 @@ export class ClaudeHostStateStore {
         if (!work) return false;
         permit = retireNativeQueueWork(database, scope, state, work);
         if (work.kind === "queue")
-          settle(work.id, "unknown", this.scheduling.workerSessionId?.(sessionId));
+          settle(
+            work.id,
+            "unknown",
+            this.scheduling.workerSessionId?.(sessionId),
+            serialQueueBinding(scope),
+          );
         return true;
       },
       (retired) => retired,
@@ -1458,7 +1429,8 @@ export class ClaudeHostStateStore {
         if (authorize?.(state, database) === false) return false;
         const work = dispatchedQueueItem(state, requestId, queueWorkerId, result);
         const confirmation = this.scheduling.requireQueueConfirmation === true;
-        if (work && queueWorkerId) settle(work.id, "sent", queueWorkerId);
+        if (work && queueWorkerId)
+          settle(work.id, "sent", queueWorkerId, native && serialQueueBinding(native));
         if (work && native)
           permit = completeNativeQueueDispatch(database, native, state, work, confirmation);
         else completeClaudeHostWork(state, database, sessionId, requestId, result, confirmation);

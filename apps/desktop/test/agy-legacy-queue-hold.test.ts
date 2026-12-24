@@ -1736,6 +1736,15 @@ it.each(settlementShapes)(
       expect(observation.proof).toBeDefined();
       return observation.proof!;
     }
+    function expectNoNewProof() {
+      // The durable row is already settled even when a caller supplies the old draft.
+      expect(adjudicateSerialSettlement(structuredClone(queueBefore), db, observed!)).toMatchObject(
+        {
+          verdict: "superseded",
+          proof: undefined,
+        },
+      );
+    }
     const settled = {
       ...queueBefore,
       revision: queueBefore.revision + 1,
@@ -1784,14 +1793,14 @@ it.each(settlementShapes)(
         db.exec("COMMIT");
         const committed = raw();
         beginManagedLedgerWrite(db);
-        let stale = proof;
+        const stale = proof;
         if (permit === "rolled back") {
           db.exec("SAVEPOINT duplicate_settlement_matrix");
-          stale = prepareProof();
+          expectNoNewProof();
           db.exec("ROLLBACK TO duplicate_settlement_matrix");
           db.exec("RELEASE duplicate_settlement_matrix");
         } else if (permit === "earlier transaction") {
-          stale = prepareProof();
+          expectNoNewProof();
           db.exec("ROLLBACK");
           beginManagedLedgerWrite(db);
         }

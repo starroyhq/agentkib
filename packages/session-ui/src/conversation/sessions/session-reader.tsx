@@ -96,6 +96,7 @@ import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
+import { isArchivedQueueItem } from "./archive-queue-model";
 import {
   CompactionComposerSubmitContext,
   InlineQueueRecoveryContext,
@@ -501,7 +502,9 @@ function SessionReaderContent({
             abort.signal,
             queue,
           ),
-          present: queue.data.some((item) => item.status !== "dispatched"),
+          present: queue.data.some(
+            (item) => !isArchivedQueueItem(item) && item.status !== "dispatched",
+          ),
           paused: sessionQueueNeedsResume(queue),
         });
       },

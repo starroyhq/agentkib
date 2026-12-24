@@ -1,4 +1,9 @@
-import type { ConversationEventPage, ResolvedHistoryReference } from "@agentkib/web-client";
+import type {
+  ConversationEventPage,
+  ResolvedHistoryReference,
+  SessionActionBody,
+} from "@agentkib/web-client";
+import type { ArchiveDiscardResult } from "./archive-queue-discard";
 import type { createSessionControl } from "../../session-control";
 import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import type { useComposerAttachments } from "../../use-composer-attachments";
@@ -19,6 +24,9 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     message: string;
     setMessage: (message: string) => void;
     control: ReturnType<typeof createSessionControl>;
+    discardArchivedQueueItem?: (
+      fields?: Partial<SessionActionBody>,
+    ) => Promise<ArchiveDiscardResult>;
     canSend: boolean;
     captureControlEvidence?: () => ControlEvidenceCheck;
     canStop: boolean;

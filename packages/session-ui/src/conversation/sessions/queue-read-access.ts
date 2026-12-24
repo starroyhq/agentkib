@@ -13,6 +13,7 @@ import { capabilityAccessBinding } from "../../use-session-capabilities";
 import {
   capabilityReadStart,
   nextQueueObservationOrder,
+  subscribeQueueReadAuthorityRevocation,
   subscribeQueueReadRevocation,
 } from "./queue-read-order";
 import {
@@ -51,11 +52,12 @@ function queueAuthority({ selected, current, access, live, capabilities }: Queue
 
 type QueueReadState = {
   generation: number;
+  archivedRevokedSince: number;
   blocked?: { kind: "released" | "unverified"; since: number; reason?: string };
 };
 
 function createQueueReadBoundary(client: WebClient, sessionId: string, authority: string) {
-  let state: QueueReadState = { generation: 0 };
+  let state: QueueReadState = { generation: 0, archivedRevokedSince: 0 };
   const listeners = new Set<() => void>();
   let revokedAt = 0;
   let latest: { started: number; after: number; fingerprint: string; token: object } | undefined;
@@ -68,11 +70,19 @@ function createQueueReadBoundary(client: WebClient, sessionId: string, authority
     latest = undefined;
     publish({ ...next });
   };
+  const revokeArchivedAuthority = () => {
+    const order = nextQueueObservationOrder();
+    revokedAt = order;
+    latest = undefined;
+    publish({ ...state, archivedRevokedSince: order });
+  };
   const block = (kind: NonNullable<QueueReadState["blocked"]>["kind"], reason?: string) => {
     if (state.blocked?.kind === kind && state.blocked.reason === reason) return;
+    const since = nextQueueObservationOrder();
     invalidateQueue({
       generation: state.generation + 1,
-      blocked: { kind, since: nextQueueObservationOrder(), reason },
+      archivedRevokedSince: since,
+      blocked: { kind, since, reason },
     });
   };
   const readCurrent = (generation: number, started = Number.POSITIVE_INFINITY) =>
@@ -107,6 +117,7 @@ function createQueueReadBoundary(client: WebClient, sessionId: string, authority
     },
     queueCurrent: (token: object | undefined) => token !== undefined && token === latest?.token,
     invalidateQueue: () => invalidateQueue(),
+    revokeArchivedAuthority,
     rejectQueueRead(error: unknown, started: number, providerReasons?: readonly string[]) {
       if (started <= revokedAt) return false;
       if (isReleasedQueueRead(error)) block("released");
@@ -126,8 +137,16 @@ function createQueueReadBoundary(client: WebClient, sessionId: string, authority
       if (!feature.available && feature.reason === REMOTE_ERROR_CODES.sessionReleased)
         block("released");
       else if (invalid) block("unverified", feature.reason);
-      else if (!feature.available) invalidateQueue({ generation: state.generation });
-      else if (state.blocked) publish({ generation: state.generation });
+      else if (!feature.available)
+        invalidateQueue({
+          generation: state.generation,
+          archivedRevokedSince: state.archivedRevokedSince,
+        });
+      else if (state.blocked)
+        publish({
+          generation: state.generation,
+          archivedRevokedSince: state.archivedRevokedSince,
+        });
     },
   };
 }
@@ -155,9 +174,13 @@ export function useQueueReadBoundary(
     const unsubscribeRevocation = subscribeQueueReadRevocation(client, (id) => {
       if (id === selected) local.invalidateQueue();
     });
+    const unsubscribeAuthorityRevocation = subscribeQueueReadAuthorityRevocation(client, (id) => {
+      if (id === selected) local.revokeArchivedAuthority();
+    });
     return () => {
       unsubscribe();
       unsubscribeRevocation();
+      unsubscribeAuthorityRevocation();
       local.invalidateQueue();
     };
   }, [client, inherited, local, selected]);
@@ -200,6 +223,7 @@ export function useQueueReadAccess(
   return {
     scope,
     generation: observed.generation,
+    archivedRevokedSince: observed.archivedRevokedSince,
     blocked,
     released,
     reason,

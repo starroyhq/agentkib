@@ -19,6 +19,7 @@ import {
   Pencil,
   Play,
   RotateCw,
+  ShieldAlert,
   Trash2,
 } from "lucide-react";
 import {
@@ -72,6 +73,19 @@ import {
   queueWriteAllowed,
   queueWriteGrant,
 } from "./queue-write-grant";
+import { archiveQueueCopy } from "./archive-queue-copy";
+import {
+  runDirectArchiveDiscard,
+  type ArchiveDiscardResult,
+  type QueueReadSettlement,
+} from "./archive-queue-discard";
+import {
+  classifyArchivedDiscard,
+  classifyUnverifiedQueueItem,
+  isArchivedQueueItem,
+  partitionQueueItems,
+} from "./archive-queue-model";
+import { ArchiveCopyButton, ArchiveQueueTray } from "./archive-queue-tray";
 
 type QueueControl = "update" | "delete" | "reorder" | "steer" | "pause" | "resume";
 type QueueAction = `queue-${QueueControl}`;
@@ -83,6 +97,7 @@ type SendQueueSession = {
   current?: ConversationSessionSummary;
   capabilities?: SessionCapabilities;
   runSessionAction: (action: QueueAction | "queue-add", fields?: QueueFields) => Promise<unknown>;
+  discardArchivedQueueItem?: (fields: QueueFields) => Promise<ArchiveDiscardResult>;
   blocksOutcome?: (action: QueueAction) => boolean;
   busy: boolean;
   online: boolean;
@@ -117,6 +132,7 @@ export function SessionSendQueue({
     client,
     capabilities,
     runSessionAction,
+    discardArchivedQueueItem,
     blocksOutcome,
     busy,
     online,
@@ -128,6 +144,7 @@ export function SessionSendQueue({
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const copy = sessionCopyForSurface(locale, kind);
   const agentCopy = sessionAgentCopy[locale];
+  const archiveCopy = archiveQueueCopy[locale];
   const panel = sessionQueuePanel(
     agent,
     resolveSessionProvider({ id: selected, agent }, capabilities),
@@ -151,11 +168,8 @@ export function SessionSendQueue({
     canReadSessionQueue(panel, selected, capabilities, access) &&
     (!panel?.automatic || queueList?.available === true);
   const permitted = !!panel && queueAccessGranted(access);
-  const { scope, generation, blocked, released, reason, canRetainReleased } = useQueueReadAccess(
-    session,
-    permitted,
-    panel?.readBindingRefusals,
-  );
+  const { scope, generation, archivedRevokedSince, blocked, released, reason, canRetainReleased } =
+    useQueueReadAccess(session, permitted, panel?.readBindingRefusals);
   const bootId = access?.bootId;
   const deviceId = access?.device?.id;
   const runtimeBootId = live?.sessionId === selected ? live.runtimeBootId : undefined;
@@ -189,6 +203,7 @@ export function SessionSendQueue({
     authority: typeof authority;
     readKey: string;
     readVersion: number;
+    started: number;
     queue?: SessionQueue;
     grant?: ReturnType<typeof queueWriteGrant>;
     error?: "too-large" | "unavailable";
@@ -198,7 +213,16 @@ export function SessionSendQueue({
   const composing = useRef(false);
   const enterSaves = useEnterSends();
   const [operation, setOperation] = useState(false);
+  const [archiveSubmitting, setArchiveSubmitting] = useState(false);
   const [reload, setReload] = useState(0);
+  const activeListRef = useRef<HTMLUListElement>(null);
+  const queuedWaitersRef = useRef<
+    Array<{
+      scope: typeof scope;
+      generation: number;
+      resolve: (settlement: QueueReadSettlement) => void;
+    }>
+  >([]);
   const readEnabled = permitted && !blocked && readable;
   useLayoutEffect(() => {
     // Returning to the same refusal does not reopen a completed manual read.
@@ -208,6 +232,26 @@ export function SessionSendQueue({
     activeRead.current?.abort();
     setReload((n) => n + 1);
   }, []);
+  const refreshQueueAndObserve = useCallback((): Promise<QueueReadSettlement> => {
+    if (blocked || released || scope.getSnapshot().blocked !== undefined) {
+      return Promise.resolve({ status: "revoked" });
+    }
+    if (!readEnabled || !online || !scope.readCurrent(generation)) {
+      return Promise.resolve({ status: "failed" });
+    }
+    return new Promise<QueueReadSettlement>((resolve) => {
+      queuedWaitersRef.current.push({ scope, generation, resolve });
+      activeRead.current?.abort();
+      setReload((n) => n + 1);
+    });
+  }, [blocked, generation, online, readEnabled, released, scope]);
+  useEffect(
+    () => () => {
+      for (const waiter of queuedWaitersRef.current) waiter.resolve({ status: "stale" });
+      queuedWaitersRef.current = [];
+    },
+    [],
+  );
   const readKey = JSON.stringify([
     generation,
     manualRead
@@ -221,6 +265,44 @@ export function SessionSendQueue({
     panel?.hideDispatchedInline && !locked
       ? queue?.data.filter((item) => item.status !== "dispatched")
       : queue?.data;
+  const currentSnapshotStarted = current?.started ?? 0;
+  const currentSnapshotStartedRef = useRef(0);
+  currentSnapshotStartedRef.current = currentSnapshotStarted;
+  const mayDisplayArchivedRows =
+    !blocked &&
+    !released &&
+    (readable || !!manualRead) &&
+    currentSnapshotStarted > archivedRevokedSince;
+  const { activeItems: activeRows, archivedItems: rawArchivedRows } = useMemo(
+    () => partitionQueueItems(rows),
+    [rows],
+  );
+  const archivedRows = mayDisplayArchivedRows ? rawArchivedRows : [];
+  const isAuthorityRevoked = useCallback(() => {
+    const observed = scope.getSnapshot();
+    return (
+      blocked ||
+      released ||
+      observed.blocked !== undefined ||
+      observed.archivedRevokedSince >= currentSnapshotStartedRef.current
+    );
+  }, [blocked, released, scope]);
+  const hostLifecycleRef = useRef({ mounted: true, sessionId: selected });
+  hostLifecycleRef.current.sessionId = selected;
+  useEffect(() => {
+    hostLifecycleRef.current.mounted = true;
+    return () => {
+      hostLifecycleRef.current.mounted = false;
+    };
+  }, []);
+  const isHostSessionCurrent = useCallback(
+    (targetSessionId: string) =>
+      hostLifecycleRef.current.mounted && hostLifecycleRef.current.sessionId === targetSessionId,
+    [],
+  );
+  const revokeArchivedAuthority = useCallback(() => {
+    scope.revokeArchivedAuthority();
+  }, [scope]);
   const error =
     current?.error === "too-large" ? copy.queueTooLarge : current?.error && copy.unavailableQueue;
   const settled =
@@ -251,8 +333,35 @@ export function SessionSendQueue({
     });
   }, [client, selected, readEnabled, scope, generation, refreshQueue]);
   useLayoutEffect(() => {
-    if ((!readEnabled && !manualRead) || !online || !scope.readCurrent(generation)) return;
-    if (manualRead && startedManual.current === manualRead) return;
+    const pendingWaiters = queuedWaitersRef.current;
+    queuedWaitersRef.current = [];
+    const claimedWaiters: typeof pendingWaiters = [];
+    for (const waiter of pendingWaiters) {
+      if (waiter.scope === scope && waiter.generation === generation) claimedWaiters.push(waiter);
+      else waiter.resolve({ status: "stale" });
+    }
+    let settledWaiters = false;
+    const settleWaiters = (settlement: QueueReadSettlement) => {
+      if (settledWaiters || !claimedWaiters.length) return;
+      settledWaiters = true;
+      for (const waiter of claimedWaiters) waiter.resolve(settlement);
+    };
+    if ((!readEnabled && !manualRead) || !online || !scope.readCurrent(generation)) {
+      if (claimedWaiters.length) {
+        if (blocked || released || scope.getSnapshot().blocked !== undefined) {
+          settleWaiters({ status: "revoked" });
+        } else if (!online) {
+          settleWaiters({ status: "failed" });
+        } else {
+          settleWaiters({ status: "stale" });
+        }
+      }
+      return;
+    }
+    if (manualRead && startedManual.current === manualRead) {
+      settleWaiters({ status: "stale" });
+      return;
+    }
     if (manualRead) startedManual.current = manualRead;
     const abort = new AbortController();
     activeRead.current = abort;
@@ -264,37 +373,55 @@ export function SessionSendQueue({
       !abort.signal.aborted && scope.readCurrent(generation, read);
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
-        if (!isCurrent(started)) return;
+        if (!isCurrent(started)) {
+          settleWaiters({ status: "stale" });
+          return;
+        }
         if (!matchesQueueRead(value, selected)) {
           scope.invalidateQueue();
           setSnapshot((prior) => ({
             authority,
             readKey,
             readVersion,
+            started: prior?.authority === authority ? prior.started : 0,
             queue: prior?.authority === authority ? prior.queue : undefined,
             error: "unavailable",
             retryable: true,
           }));
+          settleWaiters({ status: "failed" });
           return;
         }
         setSnapshot({
           authority,
           readKey,
           readVersion,
+          started,
           queue: value,
           grant: readEnabled
             ? queueWriteGrant(scope, selected, generation, started, abort.signal, value)
             : undefined,
         });
+        if (scope.getSnapshot().archivedRevokedSince >= started) {
+          settleWaiters({ status: "revoked" });
+        } else {
+          settleWaiters({ status: "ok", queue: value, readVersion, started });
+        }
       },
       (reason) => {
-        if (!isCurrent()) return;
-        if (scope.rejectQueueRead(reason, started, panel?.readBindingRefusals)) return;
+        if (!isCurrent()) {
+          settleWaiters({ status: "stale" });
+          return;
+        }
+        if (scope.rejectQueueRead(reason, started, panel?.readBindingRefusals)) {
+          settleWaiters({ status: "revoked" });
+          return;
+        }
         // Keep the last known items in view; the note says they may be out of date.
         setSnapshot((prior) => ({
           authority,
           readKey,
           readVersion,
+          started: prior?.authority === authority ? prior.started : 0,
           queue: prior?.authority === authority ? prior.queue : undefined,
           retryable:
             !(reason instanceof ApiError) ||
@@ -304,9 +431,13 @@ export function SessionSendQueue({
               ? "too-large"
               : "unavailable",
         }));
+        settleWaiters({ status: "failed" });
       },
     );
-    return () => abort.abort();
+    return () => {
+      abort.abort();
+      settleWaiters({ status: "stale" });
+    };
   }, [
     client,
     selected,
@@ -318,11 +449,14 @@ export function SessionSendQueue({
     authority,
     scope,
     generation,
+    blocked,
+    released,
     panel?.readBindingRefusals,
   ]);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
+  const hasActiveQueueData = !!queue?.data.some((item) => !isArchivedQueueItem(item));
   const queueHeld =
-    !blocked && serial && (queuePaused || !!queue?.data.length || schedule?.paused === true);
+    !blocked && serial && (queuePaused || hasActiveQueueData || schedule?.paused === true);
   useLayoutEffect(() => {
     if (!queueHeld || !onQueueHeld) return;
     onQueueHeld(selected);
@@ -334,8 +468,12 @@ export function SessionSendQueue({
       capabilities?.sessionId === selected &&
       capabilities.features[`queue-${action}`]?.available
     );
-  const hasRows = !!rows?.length;
-  const hasPendingItems = !!queue?.data.some((item) => item.status !== "dispatched");
+  const hasActiveRows = activeRows.length > 0;
+  const hasArchivedRows = archivedRows.length > 0;
+  const hasRows = hasActiveRows || hasArchivedRows;
+  const hasPendingItems = !!queue?.data.some(
+    (item) => !isArchivedQueueItem(item) && item.status !== "dispatched",
+  );
   const retryRead = !blocked && online && !locked && current?.retryable === true;
   const retry = () => {
     if (manualRead) requestManual();
@@ -358,14 +496,14 @@ export function SessionSendQueue({
     !stopPausesQueue &&
     !blocked &&
     !locked &&
-    hasRows &&
+    hasActiveRows &&
     !error &&
     schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed" &&
     (resumeQueue || (!queuePaused && queueActionAvailable("pause")));
   const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
   const inlineRecovery =
-    !stopPausesQueue && ((resumeQueue && toggleQueue) || (hasRows && retryRead));
+    !stopPausesQueue && ((resumeQueue && toggleQueue) || (hasActiveRows && retryRead));
   useLayoutEffect(() => {
     if (!inlineRecovery || !reportInlineRecovery) return;
     reportInlineRecovery(selected);
@@ -421,12 +559,21 @@ export function SessionSendQueue({
     [onSnapshotChange],
   );
   if (!panel) return null;
-  const reorderable = reorderableQueueItems(rows, panel);
+  const reorderable = reorderableQueueItems(activeRows, panel);
+  const effectiveOperation = operation || archiveSubmitting;
+  const deleteCapabilitySynced = capabilities?.sessionId === selected;
+  const deleteStructurallyPermitted = !!(
+    access?.experimentalEnabled &&
+    queueActionGranted(panel, "delete", access) &&
+    (!locked || canDeleteLockedQueue(live, capabilities, access)) &&
+    capabilities?.sessionId === selected &&
+    capabilities.features["queue-delete"]?.available
+  );
   const enabled = (action: QueueControl) =>
     !!(
       access?.experimentalEnabled &&
       !busy &&
-      !operation &&
+      !effectiveOperation &&
       online &&
       (locked
         ? action === "delete" && canDeleteLockedQueue(live, capabilities, access)
@@ -435,6 +582,38 @@ export function SessionSendQueue({
       !blocksOutcome?.(`queue-${action}`) &&
       queueActionAvailable(action)
     );
+  const enabledAfterDiscard = !!(
+    access?.experimentalEnabled &&
+    !busy &&
+    online &&
+    (locked ? canDeleteLockedQueue(live, capabilities, access) : controlReady) &&
+    !blocksOutcome?.("queue-delete") &&
+    queueActionAvailable("delete")
+  );
+  const getArchiveDiscardAvailability = (item: SessionQueue["data"][number]) =>
+    classifyArchivedDiscard(item, {
+      deleteCapabilitySynced,
+      deleteStructurallyPermitted,
+      deleteRealtimeEnabled: enabled("delete"),
+    });
+  const isFreshArchiveDiscardReady = (item: SessionQueue["data"][number]) =>
+    classifyArchivedDiscard(item, {
+      deleteCapabilitySynced,
+      deleteStructurallyPermitted,
+      deleteRealtimeEnabled: enabledAfterDiscard,
+    }) === "ready";
+  async function runArchiveDiscard(
+    _item: SessionQueue["data"][number],
+    bound: { queuedSubmissionId: string },
+  ): Promise<ArchiveDiscardResult> {
+    if (discardArchivedQueueItem) return discardArchivedQueueItem(bound);
+    return runDirectArchiveDiscard(runSessionAction, bound, {
+      client,
+      sessionId: selected,
+      agent,
+      isStillCurrent: () => scope.getSnapshot().generation === generation,
+    });
+  }
   async function run(action: QueueControl, fields?: QueueFields) {
     const operation = `queue-${action}` as const;
     const bound = bindQueueAction(operation, writeGrant, fields);
@@ -504,16 +683,18 @@ export function SessionSendQueue({
   const actionEnabled = retryRead ? settled : enabled(queueAction);
   const showBay = !stopPausesQueue && (toggleQueue || retryRead);
   const inlineRetryOnly = stopPausesQueue && retryRead;
-  const isPausedVisual = released
-    ? queuePaused
-    : (lastKnown && queuePaused) ||
-      (stopPausesQueue
-        ? hasRows &&
-          schedule?.paused !== false &&
-          !retryRead &&
-          (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
-        : showResume);
+  const isPausedVisual = !hasActiveRows
+    ? false
+    : released
+      ? queuePaused
+      : (lastKnown && queuePaused) ||
+        (stopPausesQueue
+          ? schedule?.paused !== false &&
+            !retryRead &&
+            (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
+          : showResume);
   const showRowNumbers = stopPausesQueue || showBay;
+  let activeRowNumber = 0;
   return (
     // Opaque: the conversation scrolls behind the composer area.
     <div
@@ -523,289 +704,407 @@ export function SessionSendQueue({
       className={`inline-send-queue @container overflow-hidden border bg-card text-sm ${composerLocked ? "rounded-2xl" : "mx-4 -mb-6 rounded-t-2xl border-b-0"}`}
     >
       {releaseNotice}
-      <div className={`grid ${showBay ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-1"}`}>
-        {showBay && (
-          <div className="inline-queue-control flex w-14 flex-col border-r @min-[460px]:w-auto">
-            <button
-              type="button"
-              className="flex min-h-10 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] leading-none font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[460px]:flex-row @min-[460px]:gap-1.5 @min-[460px]:px-3 @min-[460px]:text-xs"
-              aria-label={actionLabel}
-              title={actionEnabled ? actionLabel : undefined}
-              disabled={!actionEnabled}
-              onClick={() => {
-                if (retryRead) retry();
-                else void run(queueAction);
-              }}
+      {(hasActiveRows || showBay || error) && (
+        <div className={`grid ${showBay ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-1"}`}>
+          {showBay && (
+            <div className="inline-queue-control flex w-14 flex-col border-r @min-[460px]:w-auto">
+              <button
+                type="button"
+                className="flex min-h-10 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] leading-none font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[460px]:flex-row @min-[460px]:gap-1.5 @min-[460px]:px-3 @min-[460px]:text-xs"
+                aria-label={actionLabel}
+                title={actionEnabled ? actionLabel : undefined}
+                disabled={!actionEnabled}
+                onClick={() => {
+                  if (retryRead) retry();
+                  else void run(queueAction);
+                }}
+              >
+                <ActionIcon
+                  size={14}
+                  aria-hidden="true"
+                  className={showResume ? "shrink-0 fill-current" : "shrink-0"}
+                />
+                <span aria-hidden="true" className="@min-[460px]:hidden">
+                  {compactLabel}
+                </span>
+                <span aria-hidden="true" className="hidden @min-[460px]:inline">
+                  {actionLabel}
+                </span>
+              </button>
+              {!composerLocked && !hasArchivedRows && (
+                <div aria-hidden="true" className="h-6 shrink-0" />
+              )}
+            </div>
+          )}
+          <div className="min-w-0" data-queue-section="active">
+            <ul
+              ref={activeListRef}
+              aria-label={copy.queue}
+              className="inline-queue-items divide-y empty:hidden"
             >
-              <ActionIcon
-                size={14}
-                aria-hidden="true"
-                className={showResume ? "shrink-0 fill-current" : "shrink-0"}
-              />
-              <span aria-hidden="true" className="@min-[460px]:hidden">
-                {compactLabel}
-              </span>
-              <span aria-hidden="true" className="hidden @min-[460px]:inline">
-                {actionLabel}
-              </span>
-            </button>
-            {!composerLocked && <div aria-hidden="true" className="h-6 shrink-0" />}
-          </div>
-        )}
-        <div className="min-w-0">
-          <ul aria-label={copy.queue} className="inline-queue-items divide-y empty:hidden">
-            {rows?.map((item, index) => {
-              const pending = queueItemPending(item, panel);
-              const preview = queueItemPreview(item.text);
-              const itemStatus =
-                item.status === "unknown"
-                  ? agentCopy.queueItemUnconfirmed
-                  : item.reason && panel.itemStatusReasons?.includes(item.reason)
-                    ? sessionReason(locale, item.reason, kind, unavailableReason).text
-                    : undefined;
-              const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
-              const removable = panel.strictItemActions
-                ? (item.actions?.delete?.available ?? pending)
-                : editable ||
-                  (item.status === "unknown" &&
-                    (!panel.automatic || item.actions?.delete?.available));
-              const editableText =
-                editable && !item.hasAttachments && item.actions?.update?.available !== false;
-              const canEdit = editableText && enabled("update");
-              const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
-              const canRemove =
-                (locked ? item.status === "pending" : removable) &&
-                enabled("delete") &&
-                item.actions?.delete?.available !== false;
-              const canSteer =
-                pending &&
-                enabled("steer") &&
-                (panel.strictItemActions
-                  ? item.actions?.steer?.available === true
-                  : item.actions?.steer?.available !== false);
-              const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
-              const canMoveUp = reorderIndex > 0 && enabled("reorder");
-              return (
-                <li
-                  key={item.id}
-                  className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
-                >
-                  {showRowNumbers ? (
-                    <span
-                      aria-hidden="true"
-                      className="inline-queue-number mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums @min-[460px]:mr-0"
+              {activeRows.map((item, index) => {
+                const pending = queueItemPending(item, panel);
+                const preview = queueItemPreview(item.text);
+                if (item.status === "unknown") {
+                  const unverified = classifyUnverifiedQueueItem(item, {
+                    locked,
+                    strictItemActions: panel.strictItemActions === true,
+                    automatic: panel.automatic === true,
+                    deleteCapabilitySynced,
+                    deleteStructurallyPermitted,
+                    deleteRealtimeEnabled: enabled("delete"),
+                  });
+                  const note =
+                    unverified.state === "unverified-locked"
+                      ? archiveCopy.unverifiedLockedNote
+                      : archiveCopy.unverifiedRemovableNote;
+                  const canCopyUnverified = !blocked && !released && Boolean(item.text?.trim());
+                  return (
+                    <li
+                      key={item.id}
+                      data-queue-item-state={unverified.state}
+                      className="inline-queue-unverified-row flex min-h-10 min-w-0 flex-col gap-1 py-1.5 pr-2 pl-2.5 @min-[460px]:pr-2.5 @min-[460px]:pl-3"
                     >
-                      {index + 1}
-                    </span>
-                  ) : (
-                    <ListEnd
-                      size={16}
-                      aria-hidden="true"
-                      className="mr-1 shrink-0 text-muted-foreground"
-                    />
-                  )}
-                  {!locked && editing === item.id && editableText ? (
-                    <form
-                      className="flex min-w-0 flex-1 items-center gap-2 py-1"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        if (canSave) void run("update", { queuedSubmissionId: item.id, text });
-                      }}
-                    >
-                      <Textarea
-                        aria-label={copy.text}
-                        className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
-                        value={text}
-                        autoFocus
-                        onChange={(event) =>
-                          current &&
-                          setEdit({
-                            readVersion: current.readVersion,
-                            id: item.id,
-                            text: event.target.value,
-                          })
-                        }
-                        onCompositionStart={() => {
-                          composing.current = true;
-                        }}
-                        onCompositionEnd={() => {
-                          composing.current = false;
-                        }}
-                        onBlur={() => {
-                          composing.current = false;
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Escape") {
-                            setEdit(undefined);
-                            return;
-                          }
-                          if (!enterSaves || !isSendEnter(event, composing.current)) return;
-                          event.preventDefault();
-                          if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
-                        }}
-                      />
-                      <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
-                        {copy.queueSave}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setEdit(undefined)}
-                      >
-                        {copy.cancel}
-                      </Button>
-                    </form>
-                  ) : (
-                    <>
-                      {/* DSH edits text only, so a message with images can be withdrawn but not edited. */}
-                      {item.hasAttachments && (
-                        <span className="mr-1 shrink-0 text-muted-foreground @min-[460px]:mr-0">
-                          <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
-                        </span>
-                      )}
-                      <span
-                        className="mr-1 min-w-0 flex-1 truncate @min-[460px]:mr-0"
-                        title={preview}
-                      >
-                        {preview || (item.hasAttachments ? "" : item.id)}
-                      </span>
-                      {itemStatus && (
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <ShieldAlert
+                          size={15}
+                          aria-hidden="true"
+                          className="inline-queue-unverified-icon shrink-0"
+                        />
+                        {item.hasAttachments && (
+                          <span className="shrink-0 text-muted-foreground">
+                            <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
+                          </span>
+                        )}
                         <span
                           role="status"
-                          className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                          className="inline-queue-unverified-badge shrink-0 rounded-full border px-2 py-0.5 text-[11px] leading-none font-medium"
                         >
-                          {itemStatus}
+                          {archiveCopy.unverifiedOutcomeBadge}
                         </span>
-                      )}
+                        <span className="min-w-0 flex-1 truncate" title={preview}>
+                          {preview || (item.hasAttachments ? "" : item.id)}
+                        </span>
+                        {canCopyUnverified && (
+                          <ArchiveCopyButton text={item.text!.trim()} locale={locale} />
+                        )}
+                        {unverified.state === "unverified-removable" && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="inline-queue-unverified-remove size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={copy.queueDelete}
+                            title={unverified.canRemove ? copy.queueDelete : undefined}
+                            disabled={!unverified.canRemove}
+                            onClick={() =>
+                              unverified.canRemove &&
+                              void run("delete", { queuedSubmissionId: item.id })
+                            }
+                          >
+                            <Trash2 size={16} aria-hidden="true" />
+                          </Button>
+                        )}
+                        {inlineRetryOnly && index === 0 && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={retryLabel}
+                            title={settled ? retryLabel : undefined}
+                            disabled={!settled}
+                            onClick={retry}
+                          >
+                            <RotateCw size={15} aria-hidden="true" />
+                          </Button>
+                        )}
+                      </div>
+                      <p className="inline-queue-unverified-note pl-5 text-xs leading-snug">
+                        {note}
+                      </p>
+                    </li>
+                  );
+                }
 
-                      {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
+                activeRowNumber += 1;
+                const itemStatus =
+                  item.reason && panel.itemStatusReasons?.includes(item.reason)
+                    ? sessionReason(locale, item.reason, kind, unavailableReason).text
+                    : undefined;
+                const editable =
+                  pending || (!panel.strictItemActions && !serial && !panel.automatic);
+                const removable = panel.strictItemActions
+                  ? (item.actions?.delete?.available ?? pending)
+                  : editable;
+                const editableText =
+                  editable && !item.hasAttachments && item.actions?.update?.available !== false;
+                const canEdit = editableText && enabled("update");
+                const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
+                const canRemove =
+                  (locked ? item.status === "pending" : removable) &&
+                  enabled("delete") &&
+                  item.actions?.delete?.available !== false;
+                const canSteer =
+                  pending &&
+                  enabled("steer") &&
+                  (panel.strictItemActions
+                    ? item.actions?.steer?.available === true
+                    : item.actions?.steer?.available !== false);
+                const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);
+                const canMoveUp = reorderIndex > 0 && enabled("reorder");
+                return (
+                  <li
+                    key={item.id}
+                    data-queue-item-state="active"
+                    className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
+                  >
+                    {showRowNumbers ? (
+                      <span
+                        aria-hidden="true"
+                        className="inline-queue-number mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums @min-[460px]:mr-0"
+                      >
+                        {activeRowNumber}
+                      </span>
+                    ) : (
+                      <ListEnd
+                        size={16}
+                        aria-hidden="true"
+                        className="mr-1 shrink-0 text-muted-foreground"
+                      />
+                    )}
+                    {!locked && editing === item.id && editableText ? (
+                      <form
+                        className="flex min-w-0 flex-1 items-center gap-2 py-1"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          if (canSave) void run("update", { queuedSubmissionId: item.id, text });
+                        }}
+                      >
+                        <Textarea
+                          aria-label={copy.text}
+                          className="max-h-40 min-w-0 flex-1 resize-y overflow-y-auto"
+                          value={text}
+                          autoFocus
+                          onChange={(event) =>
+                            current &&
+                            setEdit({
+                              readVersion: current.readVersion,
+                              id: item.id,
+                              text: event.target.value,
+                            })
+                          }
+                          onCompositionStart={() => {
+                            composing.current = true;
+                          }}
+                          onCompositionEnd={() => {
+                            composing.current = false;
+                          }}
+                          onBlur={() => {
+                            composing.current = false;
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              setEdit(undefined);
+                              return;
+                            }
+                            if (!enterSaves || !isSendEnter(event, composing.current)) return;
+                            event.preventDefault();
+                            if (!event.repeat && canSave) event.currentTarget.form?.requestSubmit();
+                          }}
+                        />
+                        <Button type="submit" size="sm" variant="outline" disabled={!canSave}>
+                          {copy.queueSave}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setEdit(undefined)}
+                        >
+                          {copy.cancel}
+                        </Button>
+                      </form>
+                    ) : (
+                      <>
+                        {/* DSH edits text only, so a message with images can be withdrawn but not edited. */}
+                        {item.hasAttachments && (
+                          <span className="mr-1 shrink-0 text-muted-foreground @min-[460px]:mr-0">
+                            <Paperclip size={14} role="img" aria-label={copy.queueAttachments} />
+                          </span>
+                        )}
+                        <span
+                          className="mr-1 min-w-0 flex-1 truncate @min-[460px]:mr-0"
+                          title={preview}
+                        >
+                          {preview || (item.hasAttachments ? "" : item.id)}
+                        </span>
+                        {itemStatus && (
+                          <span
+                            role="status"
+                            className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+                          >
+                            {itemStatus}
+                          </span>
+                        )}
+
+                        {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={copy.queueSteerItem}
+                            title={canSteer ? copy.queueSteerItem : undefined}
+                            disabled={!canSteer}
+                            onClick={() =>
+                              canSteer && void run("steer", { queuedSubmissionId: item.id })
+                            }
+                          >
+                            <CornerDownRight size={16} aria-hidden="true" />
+                          </Button>
+                        )}
+
                         <Button
                           type="button"
                           variant="ghost"
                           size="icon"
                           className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                          aria-label={copy.queueSteerItem}
-                          title={canSteer ? copy.queueSteerItem : undefined}
-                          disabled={!canSteer}
+                          aria-label={copy.queueDelete}
+                          title={canRemove ? copy.queueDelete : undefined}
+                          disabled={!canRemove}
                           onClick={() =>
-                            canSteer && void run("steer", { queuedSubmissionId: item.id })
+                            canRemove && void run("delete", { queuedSubmissionId: item.id })
                           }
                         >
-                          <CornerDownRight size={16} aria-hidden="true" />
+                          <Trash2 size={16} aria-hidden="true" />
                         </Button>
-                      )}
 
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                        aria-label={copy.queueDelete}
-                        title={canRemove ? copy.queueDelete : undefined}
-                        disabled={!canRemove}
-                        onClick={() =>
-                          canRemove && void run("delete", { queuedSubmissionId: item.id })
-                        }
-                      >
-                        <Trash2 size={16} aria-hidden="true" />
-                      </Button>
-
-                      {!locked && (
-                        <>
+                        {!locked && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                              aria-label={copy.queueUp}
+                              title={canMoveUp ? copy.queueUp : undefined}
+                              disabled={!canMoveUp}
+                              onClick={() =>
+                                canMoveUp &&
+                                void run("reorder", {
+                                  queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
+                                })
+                              }
+                            >
+                              <ArrowUp size={16} aria-hidden="true" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                              aria-label={copy.queueEditItem}
+                              title={canEdit ? copy.queueEditItem : undefined}
+                              disabled={!canEdit}
+                              onClick={() =>
+                                canEdit &&
+                                queueWrite?.() &&
+                                current &&
+                                setEdit({
+                                  readVersion: current.readVersion,
+                                  id: item.id,
+                                  text: item.text ?? "",
+                                })
+                              }
+                            >
+                              <Pencil size={16} aria-hidden="true" />
+                            </Button>
+                          </>
+                        )}
+                        {inlineRetryOnly && index === 0 && (
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon"
                             className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                            aria-label={copy.queueUp}
-                            title={canMoveUp ? copy.queueUp : undefined}
-                            disabled={!canMoveUp}
-                            onClick={() =>
-                              canMoveUp &&
-                              void run("reorder", {
-                                queuedSubmissionIds: moveQueuedItemUp(reorderable, reorderIndex),
-                              })
-                            }
+                            aria-label={retryLabel}
+                            title={settled ? retryLabel : undefined}
+                            disabled={!settled}
+                            onClick={retry}
                           >
-                            <ArrowUp size={16} aria-hidden="true" />
+                            <RotateCw size={15} aria-hidden="true" />
                           </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                            aria-label={copy.queueEditItem}
-                            title={canEdit ? copy.queueEditItem : undefined}
-                            disabled={!canEdit}
-                            onClick={() =>
-                              canEdit &&
-                              queueWrite?.() &&
-                              current &&
-                              setEdit({
-                                readVersion: current.readVersion,
-                                id: item.id,
-                                text: item.text ?? "",
-                              })
-                            }
-                          >
-                            <Pencil size={16} aria-hidden="true" />
-                          </Button>
-                        </>
-                      )}
-                      {inlineRetryOnly && index === 0 && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                          aria-label={retryLabel}
-                          title={settled ? retryLabel : undefined}
-                          disabled={!settled}
-                          onClick={retry}
-                        >
-                          <RotateCw size={15} aria-hidden="true" />
-                        </Button>
-                      )}
-                    </>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-          {error &&
-            (inlineRetryOnly && !hasRows ? (
-              <div className="flex min-h-10 items-center justify-between gap-2 px-3 py-1.5">
-                <p role="status" className="min-w-0 truncate text-xs text-muted-foreground">
+                        )}
+                      </>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+            {error &&
+              (inlineRetryOnly && !hasActiveRows ? (
+                <div className="flex min-h-10 items-center justify-between gap-2 px-3 py-1.5">
+                  <p role="status" className="min-w-0 truncate text-xs text-muted-foreground">
+                    {error}
+                  </p>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-[26px] shrink-0 gap-1 rounded-[7px] px-2.5 text-xs font-medium"
+                    disabled={!settled}
+                    onClick={retry}
+                  >
+                    <RotateCw size={12} aria-hidden="true" />
+                    {retryLabel}
+                  </Button>
+                </div>
+              ) : (
+                <p
+                  role="status"
+                  className={
+                    hasRows
+                      ? "sr-only"
+                      : "flex min-h-10 items-center px-3 py-2.5 text-xs text-muted-foreground"
+                  }
+                >
                   {error}
                 </p>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  className="h-[26px] shrink-0 gap-1 rounded-[7px] px-2.5 text-xs font-medium"
-                  disabled={!settled}
-                  onClick={retry}
-                >
-                  <RotateCw size={12} aria-hidden="true" />
-                  {retryLabel}
-                </Button>
-              </div>
-            ) : (
-              <p
-                role="status"
-                className={
-                  hasRows
-                    ? "sr-only"
-                    : "flex min-h-10 items-center px-3 py-2.5 text-xs text-muted-foreground"
-                }
-              >
-                {error}
-              </p>
-            ))}
-          {!composerLocked && <div aria-hidden="true" className="h-6 shrink-0" />}
+              ))}
+            {!composerLocked && !hasArchivedRows && (
+              <div aria-hidden="true" className="h-6 shrink-0" />
+            )}
+          </div>
         </div>
-      </div>
+      )}
+      {hasArchivedRows && (
+        <ArchiveQueueTray
+          variant="inline"
+          sessionId={selected}
+          client={client}
+          locale={locale}
+          items={archivedRows}
+          hasActiveRows={hasActiveRows}
+          readVersion={snapshotReadVersion}
+          writeGrant={writeGrant}
+          online={online}
+          canCopy={mayDisplayArchivedRows}
+          isAuthorityRevoked={isAuthorityRevoked}
+          isHostSessionCurrent={isHostSessionCurrent}
+          revokeArchivedAuthority={revokeArchivedAuthority}
+          getDiscardAvailability={getArchiveDiscardAvailability}
+          isFreshItemDiscardReady={isFreshArchiveDiscardReady}
+          onDiscard={runArchiveDiscard}
+          onRefreshReadOnly={refreshQueueAndObserve}
+          onConfirmedDiscardRefresh={refreshQueue}
+          activeListRef={activeListRef}
+          onSubmittingChange={setArchiveSubmitting}
+        />
+      )}
+      {!composerLocked && hasArchivedRows && (
+        <div aria-hidden="true" className="archive-queue-surface h-6 shrink-0" />
+      )}
     </div>
   );
 }

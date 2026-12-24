@@ -13,6 +13,7 @@ import {
   type SessionQueueItem,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../interaction-model";
+import { isArchivedQueueItem } from "../conversation/sessions/archive-queue-model";
 import { claudeCodeQueuePanel } from "./claude-code/queue-panel";
 import { codexQueuePanel } from "./codex/queue-panel";
 import { deepSeekHarnessQueuePanel } from "./deepseek-harness/queue-panel";
@@ -224,6 +225,7 @@ export function sessionQueueNeedsResume(queue?: SessionQueue) {
 }
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {
+  if (isArchivedQueueItem(item)) return false;
   return item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus);
 }
 

@@ -105,12 +105,24 @@ describe("desktop and shared session-ui outcome copy gate", () => {
       'outcomeSend: "本次发送结果未确认 · 不会自动重发",',
       'outcomeSend: "今回の送信結果は未確認 · 自動再送なし",',
     ];
+    // Approved archived-draft copy from the archive queue UI specification §6.1.
+    const archiveCopyFile = path.join(sessionUiRoot, "conversation/sessions/archive-queue-copy.ts");
+    const archiveApprovedLines = [
+      'archiveDiscardConflict: "队列状态已变化，请核对最新列表后再操作",',
+      'archiveTrayInert: "Will not send automatically",',
+      '"Unsent messages preserved from an earlier version. They will not send automatically or affect this session",',
+      '"Could not reload the list. Refresh manually before checking again",',
+      '"Could not confirm whether this draft was discarded. Refresh manually to check",',
+      '"一覧を再読み込みできませんでした。手動で更新してから確認してください",',
+      '"破棄の結果を確認できませんでした。手動で一覧を更新して確認してください",',
+    ];
     for (const file of files) {
       const lines = readFileSync(file, "utf8").split("\n");
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         // The AGY split specification approves these exact flow-tail strings only.
         if (file === agyCopyFile && agyTailSentences.includes(line.trim())) continue;
+        if (file === archiveCopyFile && archiveApprovedLines.includes(line.trim())) continue;
         for (const pattern of BANNED_PATTERNS) {
           if (pattern.test(line)) {
             hits.push(`${path.relative(desktopRoot, file)}:${i + 1} [${pattern}] ${line.trim()}`);

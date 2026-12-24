@@ -537,6 +537,12 @@ it("keeps the queue visible outside the writer lock and lets only pending items 
   for (const [index, status] of statuses.entries()) {
     const row = within(rows[index]!);
     expect(row.getByText(`Queued ${status}`)).toBeVisible();
+    if (status === "unknown") {
+      // D-3 A: writer-locked unknown entries are structurally unremovable and hide the remove action.
+      expect(rows[index]).toHaveAttribute("data-queue-item-state", "unverified-locked");
+      expect(row.queryByRole("button", { name: "移除" })).not.toBeInTheDocument();
+      continue;
+    }
     const remove = row.getByRole("button", { name: "移除" });
     if (status === "pending") expect(remove).toBeEnabled();
     else {

@@ -7,6 +7,7 @@ import type {
   SessionSchedule,
 } from "@agentkib/web-client";
 import { latestSessionSchedule } from "./inline-queue-state";
+import { isArchivedQueueItem } from "./archive-queue-model";
 
 type PauseObservation = {
   authority: string;
@@ -50,7 +51,7 @@ function pendingQueueContent(queue?: SessionQueue) {
     queue.requiresResume ?? false,
     queue.unconfirmedItemIds ?? [],
     queue.data
-      .filter((item) => item.status !== "dispatched")
+      .filter((item) => !isArchivedQueueItem(item) && item.status !== "dispatched")
       .map((item) => [item.id, item.status, item.text, item.hasAttachments, item.attachmentIds]),
   ]);
 }
@@ -83,7 +84,7 @@ export function useQueuePauseGeneration({
     current?.turnId != null ||
     (queue !== undefined &&
       ((schedule?.paused !== true && queue.paused !== true && queue.requiresResume !== true) ||
-        (!queue.data.some((item) => item.status !== "dispatched") &&
+        (!queue.data.some((item) => !isArchivedQueueItem(item) && item.status !== "dispatched") &&
           schedule?.reason !== "scheduled-input-unconfirmed")));
   const revision = !ended && schedule?.paused ? schedule.revision : undefined;
   const queueContent = useMemo(() => pendingQueueContent(queue), [queue]);

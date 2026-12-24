@@ -122,7 +122,11 @@ const locations = {
   ],
   "queue.replay": [
     ["sessions/control-receipts.ts", "if (previous.fingerprint !== fingerprint)"],
-    ["agents/claude/claude-host-queue-command.ts", "if (previous !== undefined) return previous;"],
+    ["agents/claude/claude-host-queue-command.ts", "replayed = true;"],
+    [
+      "sessions/control-receipts.ts",
+      "const protectedReceipt = persistedQueueEffectReceipt(current);",
+    ],
   ],
   "queue.edit": [
     ["sessions/serial-session-queue.ts", "if (access.unconfirmed || !verified(item))"],
@@ -148,6 +152,7 @@ const locations = {
     ],
   ],
   "queue.settle": [
+    ["sessions/queue-store-commit.ts", "if (!item || changed.length !== 1) return false;"],
     [
       "sessions/serial-queue-dispatch.ts",
       "const scopeMatches = belongsToScheduledSend(row, evidence, request, scope);",
@@ -165,6 +170,11 @@ const locations = {
     ["agents/claude/claude-serial-settlement.ts", "completeClaudeHostWork("],
   ],
   "queue.withdraw": [
+    [
+      "sessions/queue-store-commit.ts",
+      "return validControlWithdrawal(database, before, after, intent, currentBoot);",
+    ],
+    ["sessions/queue-store-commit.ts", "insertWithdrawalReceipt(database, withdrawal);"],
     [
       "sessions/worker-queue-withdrawal.ts",
       "if (!serialPersonalQueueIsVerified(database, state.work, item, scope, facts)) continue;",

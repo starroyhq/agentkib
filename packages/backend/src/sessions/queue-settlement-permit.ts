@@ -61,6 +61,7 @@ export function queueSettlementSubject(
     proof.target,
     state.bootId,
     state.revision,
+    state.usageLimit,
     item,
     proof.request,
     proof.nextId,

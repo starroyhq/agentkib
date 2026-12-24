@@ -15,6 +15,7 @@ import {
   type OpenCodePathIdentity,
 } from "./physical";
 import {
+  assertOpenCodeDatabasePathOptions,
   captureOpenCodeEnvironment,
   openCodeEffectiveRoots,
   openCodeLaunchEnvironment,
@@ -86,7 +87,11 @@ const evidenceReasons = {
 } as const;
 
 type P0Evidence = Pick<BindingObservation, "artifact" | "selector" | "physical">;
-type P0Baseline = Readonly<{ scope: string; evidence: P0Evidence }>;
+type P0Baseline = Readonly<{
+  scope: string;
+  evidence: P0Evidence;
+  selector: { readonly path: string };
+}>;
 
 function assertEvidence(
   field: keyof BindingObservation,
@@ -132,6 +137,21 @@ function assertTargetGrant(target: string, grant: DatabaseGrant): void {
   if (!contains(grant.root.path, grant.parent.path)) throw new OpenCodeBindingError(reason);
   const root = directoryIdentity(grant.root.path, reason);
   if (openCodePathKey(root) !== openCodePathKey(grant.root)) throw new OpenCodeBindingError(reason);
+}
+
+function observeGrantedDatabase(target: string, grant: DatabaseGrant, baseline?: P0Baseline) {
+  assertTargetGrant(target, grant);
+  const database = observeOpenCodeDatabase(target);
+  if (openCodePathKey(database.parent) !== openCodePathKey(grant.parent)) {
+    throw new OpenCodeBindingError("physical-target-unverified");
+  }
+  const physicalKey = digest([
+    openCodePathKey(database.parent),
+    database.file ? openCodePathKey(database.file) : null,
+  ]);
+  if (baseline) assertEvidence("physical", baseline.evidence.physical, physicalKey);
+
+  return { database, physicalKey };
 }
 
 function sideEffectDirectories(
@@ -206,19 +226,18 @@ function captureP0(
   ]);
   if (baseline) assertEvidence("artifact", baseline.evidence.artifact, artifactKey);
 
-  // P0 and its subsequent P1 must agree on every input that the launch can consume.
-  const environmentSnapshot = captureOpenCodeEnvironment(() => input.environment);
-  const selector = selectOpenCodeDatabase(environmentSnapshot, cwd.path, input.databasePathOptions);
-  assertTargetGrant(selector.path, grant);
-  const database = observeOpenCodeDatabase(selector.path);
-  if (openCodePathKey(database.parent) !== openCodePathKey(grant.parent)) {
-    throw new OpenCodeBindingError("physical-target-unverified");
+  assertOpenCodeDatabasePathOptions(input.databasePathOptions);
+  // P0 and P1 consume one complete snapshot. If it fails, the prior authorized path is
+  // still enough to diagnose physical drift without selecting a path from partial inputs.
+  let environmentSnapshot: OpenCodeEnvironment;
+  try {
+    environmentSnapshot = captureOpenCodeEnvironment(() => input.environment);
+  } catch (error) {
+    if (baseline) observeGrantedDatabase(baseline.selector.path, grant, baseline);
+    throw error;
   }
-  const physicalKey = digest([
-    openCodePathKey(database.parent),
-    database.file ? openCodePathKey(database.file) : null,
-  ]);
-  if (baseline) assertEvidence("physical", baseline.evidence.physical, physicalKey);
+  const selector = selectOpenCodeDatabase(environmentSnapshot, cwd.path);
+  const { database, physicalKey } = observeGrantedDatabase(selector.path, grant, baseline);
 
   const roots = openCodeEffectiveRoots(environmentSnapshot, cwd.path);
   const directories = sideEffectDirectories(roots, environmentSnapshot);

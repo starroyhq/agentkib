@@ -85,16 +85,20 @@ function absoluteDirectory(value: string | undefined): string {
   return posix.resolve(value);
 }
 
+export function assertOpenCodeDatabasePathOptions(pathOptions: readonly string[] = []): void {
+  if (pathOptions.length > 0) {
+    throw new OpenCodeBindingError("physical-target-unverified");
+  }
+}
+
 // Fixed OpenCode 1.18.32 selection only. The binding observer verifies paths
 // and authority after this calculation, including relative database overrides.
 export function selectOpenCodeDatabase(
   environment: OpenCodeEnvironment,
   cwd: string,
-  pathOptions: readonly string[] = [],
+  pathOptions?: readonly string[],
 ): OpenCodeDatabaseSelection {
-  if (pathOptions.length > 0) {
-    throw new OpenCodeBindingError("physical-target-unverified");
-  }
+  assertOpenCodeDatabasePathOptions(pathOptions);
   const database = checkedEnvironmentValue(environment.OPENCODE_DB) || "opencode.db";
   // A creation candidate must name a file even when normalization would erase its terminal dot.
   const lastComponent = database.slice(database.lastIndexOf("/") + 1);

@@ -9,7 +9,6 @@ import {
   type SerialQueueScope as QueueScope,
 } from "./serial-queue-requests";
 export { isSerialQueueControl, type SerialQueueTarget } from "./serial-queue-requests";
-import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_CAPABILITIES,
@@ -103,7 +102,6 @@ import {
   unconfirmedScheduleDispatch,
   queuedSendRequest,
   scheduledSendFingerprint,
-  sameQueuedDispatchAttempt,
   serialPendingOriginsVerified,
   serialQueueItemMayAdvance,
   settleRefusedQueueWork,
@@ -1101,7 +1099,6 @@ export class SerialSessionQueue {
     }
     return sessions;
   }
-
   async observeSettings(sessionId: string, pending: Promise<unknown>): Promise<unknown> {
     // The serial ACP/DSH pause stores only a reason. A settings acknowledgement
     // cannot prove that the original item, generation and cause still match.
@@ -1120,7 +1117,6 @@ export class SerialSessionQueue {
       this.#store.resumeSerialQueueIf(scope.key, isActionPause);
     return reply;
   }
-
   async schedule(value: unknown): Promise<Record<string, unknown>> {
     const request = scheduleRequest.parse(value);
     const scope = this.#requireScope(request.sessionId);
@@ -1198,6 +1194,10 @@ export class SerialSessionQueue {
     }
     const permit = preparedPermit();
     if (!permit) throw new Error("schedule-permit-unavailable");
+    if (!nativeQueueEmpty(scope, live)) {
+      this.#releasePermit(request.permitId, permit);
+      return refusal(REMOTE_ERROR_CODES.workerBusy);
+    }
     permit.sending = true;
     const quotaRetry = this.#quotaRetries.get(scope.key);
     const mode = executionModes[scope.agent];

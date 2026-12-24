@@ -20,6 +20,7 @@ import {
   type SerialSettlement,
 } from "../../../packages/backend/src/sessions/serial-queue-dispatch";
 import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
+import { readAgyQueueArchive } from "../../../packages/backend/src/sessions/agy-legacy-queue-hold";
 import { archivedQueueDiscardProof } from "../../../packages/backend/src/sessions/agy-legacy-queue-discard";
 import {
   claudeCommandFingerprintInput,
@@ -326,6 +327,116 @@ it.each(["revision", "unregistered", "other owner", "claimed"] as const)(
     ).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
     expect(queue.stateStore.peek(scope.key)!.work[0]).toEqual(heldDraft);
     expect(f.frames).toHaveLength(0);
+  },
+);
+
+const archiveAnchors = [
+  { anchor: "no table", kept: "none", allowed: false },
+  { anchor: "no row", kept: "none", allowed: false },
+  { anchor: "other scope", kept: "other scope", allowed: false },
+  { anchor: "historical edition only", kept: "prior", allowed: false },
+  { anchor: "current edition only", kept: "current", allowed: false },
+  { anchor: "all editions", kept: "all", allowed: true },
+] as const;
+
+it.each(archiveAnchors)(
+  "distinguishes an identical released draft by its $anchor activation anchor",
+  async ({ anchor, kept, allowed }) => {
+    const f = await fixture("edited");
+    const queue = f.open("boot");
+    const scope = queue.scope(sessionId)!;
+    const item = queue.stateStore.peek(scope.key)!.work[0]!;
+    const ledger = new DatabaseSync(managedLedgerPath(f.directory));
+    try {
+      if (anchor === "no table") ledger.exec("DROP TABLE provider_activation_work");
+      else if (kept === "other scope")
+        ledger.prepare("UPDATE provider_activation_work SET owner=?").run("other-queue");
+      else if (kept !== "all") {
+        const current = JSON.stringify([item.id, item.originRequestId]);
+        const keep = (key: string) => {
+          if (kept === "none") return false;
+          return kept === "current" ? key === current : key !== current;
+        };
+        const read = ledger.prepare("SELECT item FROM provider_activation_work WHERE kind='queue'");
+        for (const { item: key } of read.all())
+          if (!keep(String(key)))
+            ledger.prepare("DELETE FROM provider_activation_work WHERE item=?").run(key);
+      }
+    } finally {
+      ledger.close();
+    }
+
+    const snapshot = () =>
+      f.readDb((database) => ({
+        queue: database
+          .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+          .get(scope.key),
+        original: database
+          .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+          .get(item.originRequestId!),
+      }));
+    const before = snapshot();
+    const archive = (owner: SerialSessionQueue) =>
+      f.readDb(
+        (database) =>
+          readAgyQueueArchive(database, owner.stateStore.peek(scope.key)!.work, item, {
+            ...scope,
+            executionMode: mode,
+          })?.lifecycle,
+      );
+    expect(archive(queue)).toBe(allowed ? "archived" : undefined);
+    const requestId = randomUUID();
+    const request = { requestId, queuedSubmissionId: item.id };
+    const reply = await f.control(queue, "queue-delete", request);
+    expect(reply).toMatchObject({ accepted: allowed });
+    const after = snapshot();
+    expect(after.original).toEqual(before.original);
+    if (allowed) {
+      expect(queue.stateStore.peek(scope.key)!.work).toEqual([
+        { ...item, status: "cancelled", outcomeUnconfirmed: true },
+      ]);
+      expect(queue.stateStore.peek(scope.key)!.settledRequests).not.toContain(item.originRequestId);
+    } else {
+      expect(after.queue).toEqual(before.queue);
+      expect(queue.stateStore.peek(scope.key)!.work).toEqual([item]);
+    }
+    const reopened = f.open("next-boot");
+    expect(await f.control(reopened, "queue-delete", request)).toEqual(reply);
+    expect(snapshot()).toEqual(after);
+    expect(await reopened.scheduleList()).not.toContainEqual(
+      expect.objectContaining({
+        next: expect.objectContaining({ itemId: item.id }),
+      }),
+    );
+    expect(f.frames).toEqual([]);
+  },
+);
+
+it.each([false, true])(
+  "requires a previously activated old draft before local discard (%s)",
+  async (initialize) => {
+    const f = await fixture("ordinary");
+    const queue = f.open("boot");
+    const scope = queue.scope(sessionId)!;
+    const item = queue.stateStore.peek(scope.key)!.work[0]!;
+    const database = new DatabaseSync(managedLedgerPath(f.directory));
+    try {
+      database.exec("DROP TABLE provider_activation_work");
+    } finally {
+      database.close();
+    }
+    if (initialize) f.boot();
+    const archived = f.readDb((db) =>
+      readAgyQueueArchive(db, [item], item, { ...scope, executionMode: mode }),
+    );
+    expect(archived?.lifecycle).toBe(initialize ? "archived" : undefined);
+    expect(await f.control(queue, "queue-delete", { queuedSubmissionId: item.id })).toMatchObject({
+      accepted: initialize,
+    });
+    expect(queue.stateStore.peek(scope.key)!.work[0]).toEqual(
+      initialize ? { ...item, status: "cancelled", outcomeUnconfirmed: true } : item,
+    );
+    expect(f.frames).toEqual([]);
   },
 );
 

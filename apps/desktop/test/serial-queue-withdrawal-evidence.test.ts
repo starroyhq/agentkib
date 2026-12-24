@@ -378,6 +378,53 @@ it.each(historicalShapes)(
   },
 );
 
+const clippedHistoryShapes = providers.flatMap((agent) =>
+  [false, true].map((itemAlreadySettled) => ({ agent, itemAlreadySettled })),
+);
+
+it.each(clippedHistoryShapes)(
+  "decides withdrawal before clipping the same after-list: $agent/$itemAlreadySettled",
+  async ({ agent, itemAlreadySettled }) => {
+    const f = await fixture(agent);
+    const item = historicalText(f, "queue-add");
+    const queue = f.first;
+    const scope = queue.scope(sessionId)!;
+    const neighbor = await f.add(queue, neighboringText);
+    const suffix = Array.from({ length: 199 }, (_, index) => `unrelated-${index}`);
+    const proposed = [...suffix, item.originRequestId!];
+    seedSerialQueueFixture(queue.stateStore, scope.key, (state) => {
+      state.settledRequests = [itemAlreadySettled ? item.id : "old-unrelated", ...suffix];
+    });
+    const request = f.request(queue, "queue-delete", item.id);
+    const before = f.persisted(scope);
+    const submit = () =>
+      submitterWithdrawal(f, scope, request, (draft) => {
+        draft.work = [neighbor];
+        draft.settledRequests = proposed;
+        return {};
+      });
+    if (itemAlreadySettled) {
+      expect(submit).toThrow("control-outcome-unconfirmed");
+      expect(f.persisted(scope)).toEqual(before);
+      expect(await queue.control(request)).toMatchObject({ accepted: false });
+      expect(f.persisted(scope).queue).toEqual(before.queue);
+    } else {
+      const reply = submit();
+      expect(reply).toMatchObject({ accepted: true, completed: true });
+      const after = f.persisted(scope);
+      expect(JSON.parse(String(after.queue))).toMatchObject({
+        work: [neighbor],
+        settledRequests: proposed,
+      });
+      expectWithdrawalReceipt(after, before, item, request.requestId);
+      const reopened = f.open("clipped-history-restart");
+      expect(await reopened.control({ ...request, runtimeBootId: reopened.bootId })).toEqual(reply);
+      expect(f.persisted(scope)).toEqual(after);
+    }
+    expect(f.frames).toEqual([]);
+  },
+);
+
 const collisions = [
   "none",
   "stable item",

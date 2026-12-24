@@ -693,9 +693,12 @@ export function parkProviderWork(
       // A native dispatch already recorded in the ledger must still settle on its own receipt.
       if (activation) {
         const previousReason = queue.reason;
-        retireActivationQueue(db, queue, session_id, id, session(id)?.workspace_id, unseen);
         for (const item of unseen)
           recordActivationWork(db, "queue", session_id, activationQueueKey(item));
+        // An exact legacy draft may enter archival custody on first activation.
+        // Keep its original status so it remains visible and explicitly disposable.
+        const actionable = unseen.filter((item) => !archived(item));
+        retireActivationQueue(db, queue, session_id, id, workspaceId, actionable);
         queue.reason = previousReason;
       } else for (const item of queue.work) if (item.status === "claimed") item.status = "pending";
       queue.revision++;

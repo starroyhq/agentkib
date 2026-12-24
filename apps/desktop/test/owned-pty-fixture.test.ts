@@ -4,9 +4,13 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { ownFixturePtys } from "./fixtures/owned-pty-fixture";
+import { armProcessExit, waitForFixtureExit } from "./fixtures/process-exit-witness.mjs";
+
+const ownerScript = fileURLToPath(new URL("./fixtures/owned-pty-test-owner.cjs", import.meta.url));
+const posix = process.platform === "darwin" || process.platform === "linux";
 
 describe.runIf(process.platform === "darwin" || process.platform === "linux")(
   "isolated native test command",
@@ -35,57 +39,64 @@ describe.runIf(process.platform === "darwin" || process.platform === "linux")(
           `,
         );
         // Pass the simulated owner PID into the lease after spawning, and share
-        // its stdout with the fixture so "close" witnesses EOF from all peers.
-        const owner = spawn(
-          process.execPath,
-          [
-            "-e",
-            `process.once("message", ([file, args]) => {
-              require("node:child_process").spawn(file, args, {
-                detached: true, stdio: ["ignore", 1, 2]
-              });
-            }); setInterval(() => {}, 1000);`,
-          ],
-          { stdio: ["ignore", "pipe", "inherit", "ipc"] },
-        );
+        // its stdout with the fixture so the pipe stays open for all writers.
+        const owner = spawn(process.execPath, [ownerScript], {
+          stdio: ["ignore", "pipe", "inherit", "ipc"],
+        });
         const scope = ownFixturePtys(root, owner.pid!);
         const output = createInterface({ input: owner.stdout! });
-        const deadline = new AbortController();
-        const done = once(owner, "close");
+        const eof = once(owner.stdout!, "end");
+        const ownerExited = once(owner, "exit");
         let group: number | undefined;
+        let witness: Awaited<ReturnType<typeof armProcessExit>> | undefined;
         let resumeForCleanup = false;
+        let shutdownConfirmed = false;
         try {
+          const readySignal = AbortSignal.timeout(3_000);
+          const [ownerReady] = await once(owner, "message", { signal: readySignal });
+          expect(ownerReady).toEqual({ phase: "ready", pid: owner.pid });
+          const launched = once(owner, "message", { signal: readySignal });
+          const payloadReady = Promise.race([
+            once(output, "line", { signal: readySignal }),
+            new Promise<never>((_, reject) => {
+              owner.on("message", (report: { phase: string }) => {
+                if (report.phase === "child-exit" || report.phase === "launch-error") {
+                  reject(
+                    new Error(`Fixture command exited before readiness: ${JSON.stringify(report)}`),
+                  );
+                }
+              });
+            }),
+          ]);
           owner.send(
             launch === "native"
               ? [process.execPath, scope.nativeCommand(process.execPath, [payload])]
-              : ["/bin/sh", ["-c", scope.command + " " + JSON.stringify(payload)]],
+              : ["/bin/sh", ["-c", `exec ${scope.command} "$1"`, "agentkib-fixture", payload]],
           );
-          const [line] = await once(output, "line", { signal: AbortSignal.timeout(3_000) });
+          const [[command], [line]] = await Promise.all([launched, payloadReady]);
+          expect(command.phase).toBe("launched");
           const started = JSON.parse(line) as { group: number; leader: number; leaf: number };
           group = started.group;
-          const members = [group, started.leader, started.leaf];
-          for (const pid of members) process.kill(pid, 0);
+          witness = await armProcessExit({
+            group,
+            pids: [owner.pid!, command.pid, group, started.leader, started.leaf],
+          });
+          expect(
+            witness.members.filter((member) => member.group === group).length,
+          ).toBeGreaterThanOrEqual(4);
+          expect(witness.members.every((member) => !member.state.startsWith("Z"))).toBe(true);
           if (suspendSupervisor) {
             process.kill(group, "SIGSTOP");
             resumeForCleanup = true;
           }
+          const deadline = performance.now() + 2_000;
           owner.kill("SIGKILL");
-          await Promise.race([
-            done,
-            delay(2_000, undefined, { signal: deadline.signal }).then(() => {
-              throw new Error("Fixture group kept running two seconds after owner death");
-            }),
-          ]);
+          await waitForFixtureExit(witness, eof, deadline);
+          shutdownConfirmed = true;
           resumeForCleanup = false;
-          await scope.close();
-          for (const pid of members) {
-            expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-          }
         } finally {
-          deadline.abort();
           owner.kill("SIGKILL");
-          // On a broken implementation, the suspended supervisor is still
-          // the verified group leader. Resume it and let the lease reap it.
+          await witness?.close();
           if (resumeForCleanup && group) {
             try {
               process.kill(group, "SIGCONT");
@@ -94,9 +105,12 @@ describe.runIf(process.platform === "darwin" || process.platform === "linux")(
             }
           }
           try {
-            await scope.close();
+            // Lease revocation is cleanup after a failed witness, not a condition
+            // that can make the tested parent-death recovery succeed.
+            if (!shutdownConfirmed) await scope.close();
           } finally {
             output.close();
+            await ownerExited;
             rmSync(root, { recursive: true, force: true });
           }
         }
@@ -188,53 +202,53 @@ describe.runIf(process.platform === "darwin" || process.platform === "linux")(
   },
 );
 
-it("reaps a blocked test fork when the runner dies without sending shutdown", async () => {
-  const guard = new URL("./fixtures/fork-owner-lifetime.mjs", import.meta.url).href;
-  const runner = spawn(
-    process.execPath,
-    [
-      "-e",
-      `
+it.runIf(posix)(
+  "reaps a blocked test fork when the runner dies without sending shutdown",
+  async () => {
+    const guard = new URL("./fixtures/fork-owner-lifetime.mjs", import.meta.url).href;
+    const runner = spawn(
+      process.execPath,
+      [
+        "-e",
+        `
       const fork = require("node:child_process").spawn(process.execPath, [
         "--import", process.argv[1], "-e",
         "console.log(process.pid); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);"
       ], { stdio: ["ignore", 1, 2, "ipc"] });
       fork.on("exit", (code) => { process.exitCode = code; });
       `,
-      guard,
-    ],
-    { stdio: ["ignore", "pipe", "inherit"] },
-  );
-  const output = createInterface({ input: runner.stdout! });
-  const deadline = new AbortController();
-  const done = once(runner, "close");
-  let forkPid: number | undefined;
-  let closed = false;
-  try {
-    const [line] = await once(output, "line", { signal: AbortSignal.timeout(3_000) });
-    forkPid = Number(line);
-    expect(forkPid).toBeGreaterThan(1);
-    process.kill(forkPid, 0);
-    runner.kill("SIGKILL");
-    await Promise.race([
-      done,
-      delay(2_000, undefined, { signal: deadline.signal }).then(() => {
-        throw new Error("Test fork survived its runner for two seconds");
-      }),
-    ]);
-    closed = true;
-    expect(() => process.kill(forkPid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-  } finally {
-    deadline.abort();
-    runner.kill("SIGKILL");
-    if (forkPid && !closed) {
-      try {
-        process.kill(forkPid, "SIGKILL");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        guard,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    const output = createInterface({ input: runner.stdout! });
+    const eof = once(runner.stdout!, "end");
+    const runnerExited = once(runner, "exit");
+    let forkPid: number | undefined;
+    let witness: Awaited<ReturnType<typeof armProcessExit>> | undefined;
+    let shutdownConfirmed = false;
+    try {
+      const [line] = await once(output, "line", { signal: AbortSignal.timeout(3_000) });
+      forkPid = Number(line);
+      expect(forkPid).toBeGreaterThan(1);
+      witness = await armProcessExit({ pids: [forkPid] });
+      expect(witness.members.every((member) => !member.state.startsWith("Z"))).toBe(true);
+      const deadline = performance.now() + 2_000;
+      runner.kill("SIGKILL");
+      await waitForFixtureExit(witness, eof, deadline);
+      shutdownConfirmed = true;
+    } finally {
+      runner.kill("SIGKILL");
+      await witness?.close();
+      if (forkPid && !shutdownConfirmed) {
+        try {
+          process.kill(forkPid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
       }
+      output.close();
+      await runnerExited;
     }
-    output.close();
-    await done;
-  }
-});
+  },
+);

@@ -4,6 +4,10 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import {
+  armProcessExit,
+  waitForFixtureExit,
+} from "../../apps/desktop/test/fixtures/process-exit-witness.mjs";
 
 test(
   "an isolated acceptance command and its descendant exit when their launcher is killed",
@@ -32,10 +36,12 @@ test(
     );
     const output = createInterface({ input: owner.stdout });
     const lines = output[Symbol.asyncIterator]();
-    const done = once(owner, "close");
-    const deadline = new AbortController();
+    const eof = once(owner.stdout, "end");
+    const ownerExited = once(owner, "exit");
+    const startupDeadline = new AbortController();
     let group;
-    let closed = false;
+    let witness;
+    let shutdownConfirmed = false;
     try {
       const [pid, ready] = await Promise.race([
         (async () => {
@@ -43,27 +49,24 @@ test(
           group = Number(launch.value);
           return [group, (await lines.next()).value];
         })(),
-        delay(3_000, undefined, { signal: deadline.signal }).then(() => {
+        delay(3_000, undefined, { signal: startupDeadline.signal }).then(() => {
           throw new Error("Acceptance command did not start");
         }),
       ]);
       const { leader, leaf } = JSON.parse(ready);
       assert.equal(leader, pid);
-      process.kill(leaf, 0);
+      witness = await armProcessExit({ group, pids: [owner.pid, leader, leaf] });
+      assert.ok(witness.members.filter((member) => member.group === group).length >= 3);
+      assert.ok(witness.members.every((member) => !member.state.startsWith("Z")));
+      const deadline = performance.now() + 2_000;
       owner.kill("SIGKILL");
-      await Promise.race([
-        done,
-        delay(2_000, undefined, { signal: deadline.signal }).then(() => {
-          throw new Error("Acceptance command survived the death of its launcher");
-        }),
-      ]);
-      closed = true;
-      for (const pid of [leader, leaf])
-        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      await waitForFixtureExit(witness, eof, deadline);
+      shutdownConfirmed = true;
     } finally {
-      deadline.abort();
+      startupDeadline.abort();
       owner.kill("SIGKILL");
-      if (group && !closed) {
+      await witness?.close();
+      if (group && !shutdownConfirmed) {
         try {
           process.kill(-group, "SIGKILL");
         } catch (error) {
@@ -71,7 +74,7 @@ test(
         }
       }
       output.close();
-      await done;
+      await ownerExited;
     }
   },
 );

@@ -3715,7 +3715,6 @@ export class DshBridge {
       if (!runtime || this.#inflight.get(id)?.requestId === command.requestId) continue;
       const evidence = command.evidence ?? {};
       const operation = String(evidence.operation);
-      if (operation === "queue-delete" && evidence.nativeId !== nativeId) continue;
       if (operation === "create") {
         const expected = createSelectionSchema.safeParse(evidence.modelSelection);
         const [catalog, permission] = await Promise.all([
@@ -3827,8 +3826,13 @@ export class DshBridge {
         continue;
       }
       if (!overdue) continue;
-      const state = this.#state(nativeId).state;
+      const { state, runtime: observedRuntime } = this.#state(nativeId);
       const row = this.#catalog.get(nativeId);
+      if (
+        operation === "queue-delete" &&
+        (evidence.nativeId !== nativeId || !state?.queue || observedRuntime !== runtime)
+      )
+        continue;
       let selected: DshModels["selected"] = null;
       if (operation === "settings" && typeof evidence.provider === "string") {
         const models = await this.#command(runtime, {
@@ -3897,12 +3901,8 @@ export class DshBridge {
     }
     if (updates.size) {
       this.#touch(nativeId);
-      this.#publish(
-        nativeId,
-        updates.has("history"),
-        false,
-        updates.has("settings") ? ["settings"] : [],
-      );
+      const domains = updates.has("settings") ? ["settings"] : [];
+      this.#publish(nativeId, updates.has("history"), false, domains);
       this.options.publish(id, "invalidate", { domains: ["receipts"] }, this.live(id, controls));
     }
     return {

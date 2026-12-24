@@ -1,0 +1,629 @@
+// @vitest-environment node
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, onTestFinished } from "vitest";
+import {
+  ClaudeHostStateStore,
+  type ClaudeHostState,
+  type ClaudeHostWork,
+} from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { localHostQueueCommand } from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
+import {
+  beginManagedLedgerWrite,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
+import {
+  claudeCommandFingerprintInput,
+  controlReceiptFingerprint,
+  stableDshWireValue,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-fingerprint";
+import { queueEvidenceSnapshot } from "../../../packages/backend/src/sessions/queue-evidence-snapshot";
+import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
+import { beginQueueStoreCommit } from "../../../packages/backend/src/sessions/queue-store-commit";
+import {
+  authorizeSerialQueueEdit,
+  queuedSendRequest,
+  scheduledSendFingerprint,
+} from "../../../packages/backend/src/sessions/serial-queue-dispatch";
+import {
+  serialQueueExecutionModes,
+  serialQueueKey,
+  type SerialQueueScope,
+} from "../../../packages/backend/src/sessions/serial-queue-requests";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import {
+  acceptScheduledFixture,
+  persistScheduledClaimFixture,
+} from "./fixtures/persist-scheduled-claim";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
+
+const providers = ["antigravity", "devin", "deepseek-harness"] as const;
+const sessionId = "withdrawal-session";
+const deviceId = "device-a";
+const workspaceId = "workspace";
+const expectedRevision = 4;
+const text = "Synthesized retained queue input";
+const neighboringText = "Independent following queue input";
+
+async function fixture(agent: (typeof providers)[number]) {
+  const directory = await mkdtemp(join(tmpdir(), "ak-withdrawal-evidence-"));
+  onTestFinished(() => rm(directory, { force: true, recursive: true }));
+  const executionMode = serialQueueExecutionModes[agent];
+  const frames: unknown[] = [];
+  const open = (bootId: string) =>
+    new SerialSessionQueue(
+      directory,
+      bootId,
+      () => ({ agent, workspaceId, nativeId: "native" }),
+      async () => ({
+        sessionId,
+        workspaceId,
+        revision: expectedRevision,
+        queuedCount: 0,
+        status: "idle",
+        sendEnabled: true,
+        runtimeBootId: bootId,
+      }),
+      (request, beforeWrite) =>
+        Promise.resolve(
+          acceptScheduledFixture(directory, request, workspaceId, executionMode, beforeWrite, () =>
+            frames.push(request.text),
+          ),
+        ),
+    );
+  const request = (queue: SerialSessionQueue, operation: string, queuedSubmissionId?: string) => ({
+    operation,
+    requestId: randomUUID(),
+    sessionId,
+    deviceId,
+    expectedRevision,
+    runtimeBootId: queue.bootId,
+    experimentalEnabled: true,
+    ...(queuedSubmissionId && { queuedSubmissionId }),
+  });
+  const add = async (queue: SerialSessionQueue, value: string) => {
+    const submitted = await queue.control({ ...request(queue, "queue-add"), text: value });
+    expect(submitted).toMatchObject({ accepted: true });
+    const { key } = queue.scope(sessionId)!;
+    const item = queue.stateStore.peek(key)?.work.at(-1);
+    expect(item?.input).toBe(value);
+    return item!;
+  };
+
+  const read = <T>(query: (database: DatabaseSync) => T) => {
+    const database = openManagedLedger(directory)!;
+    try {
+      return query(database);
+    } finally {
+      database.close();
+    }
+  };
+  const persisted = (scope: SerialQueueScope) =>
+    read((database) => ({
+      queue: database
+        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+        .get(scope.key)?.record,
+      commands: database.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+    }));
+  return {
+    directory,
+    executionMode,
+    frames,
+    first: open("persisted-boot"),
+    open,
+    request,
+    add,
+    read,
+    persisted,
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type HistoricalOperation = "queue-add" | "send";
+
+function historicalText(f: Fixture, operation: HistoricalOperation): ClaudeHostWork {
+  const queue = f.first;
+  const { key } = queue.scope(sessionId)!;
+  const originRequestId = randomUUID();
+  const id = operation === "send" ? originRequestId : randomUUID();
+  const attempt = randomUUID();
+  const request = {
+    operation,
+    requestId: originRequestId,
+    sessionId,
+    deviceId,
+    runtimeBootId: queue.bootId,
+    expectedRevision,
+    experimentalEnabled: true,
+    text,
+    ...(operation === "queue-add" && { serialQueueTarget: key }),
+  };
+  const encoded =
+    operation === "queue-add"
+      ? claudeCommandFingerprintInput(request)
+      : f.executionMode === "dsh-follower"
+        ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+        : stableJson(request);
+  persistScheduledClaimFixture(
+    f.directory,
+    originRequestId,
+    sessionId,
+    controlReceiptFingerprint(encoded),
+    deviceId,
+    {
+      operation,
+      workspaceId,
+      executionMode: f.executionMode,
+      runtimeBootId: queue.bootId,
+      expectedRevision,
+    },
+  );
+  finishManagedCommand(f.directory, originRequestId, {
+    accepted: true,
+    completed: false,
+    controlOutcome: "accepted",
+    requestId: originRequestId,
+    sessionId,
+    runtimeBootId: queue.bootId,
+    ...(operation === "send" && { status: "queued" }),
+    queuedSubmission: {
+      id,
+      requestId: attempt,
+      clientUserMessageId: originRequestId,
+      status: "pending",
+    },
+  });
+  const item = {
+    id,
+    requestId: attempt,
+    originRequestId,
+    deviceId,
+    originDeviceId: deviceId,
+    kind: "queue",
+    status: "pending",
+    input: text,
+    createdAt: "2026-12-24T00:00:00.000Z",
+    requiresAttachments: false,
+    report: null,
+    usage: null,
+  } satisfies ClaudeHostWork;
+  seedSerialQueueFixture(queue.stateStore, key, (state) => state.work.push(item));
+  return item;
+}
+
+function seedPreviousWithdrawal(
+  f: Fixture,
+  scope: SerialQueueScope,
+  item: ClaudeHostWork,
+  result: "refused" | "unresolved",
+) {
+  const previous = { ...f.request(f.first, "queue-delete", item.id), serialQueueTarget: scope.key };
+  persistScheduledClaimFixture(
+    f.directory,
+    previous.requestId,
+    sessionId,
+    controlReceiptFingerprint(claudeCommandFingerprintInput(previous)),
+    deviceId,
+    {
+      operation: "queue-delete",
+      workspaceId,
+      executionMode: f.executionMode,
+      runtimeBootId: f.first.bootId,
+      expectedRevision,
+    },
+  );
+  if (result === "refused")
+    finishManagedCommand(f.directory, previous.requestId, {
+      accepted: false,
+      completed: false,
+      requestId: previous.requestId,
+      sessionId,
+      runtimeBootId: previous.runtimeBootId,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+}
+
+function expectWithdrawalReceipt(
+  after: ReturnType<Fixture["persisted"]>,
+  before: ReturnType<Fixture["persisted"]>,
+  item: ClaudeHostWork,
+  requestId: string,
+) {
+  const root = after.commands.find((row) => row.request_id === item.originRequestId);
+  const beforeRoot = before.commands.find((row) => row.request_id === item.originRequestId);
+  const withdrawal = after.commands.find((row) => row.request_id === requestId);
+  expect(root?.result).toBe(beforeRoot?.result);
+  const event = JSON.parse(String(withdrawal?.evidence)).queueProofV1;
+  expect(event).toMatchObject({
+    kind: "withdraw",
+    itemId: item.id,
+    attemptRequestId: item.requestId,
+    originRequestId: item.originRequestId,
+  });
+  expect(JSON.parse(String(root?.evidence)).queueTailV1).toEqual({
+    requestId,
+    digest: event.digest,
+  });
+  expect(
+    after.commands.filter(
+      (row) => row.request_id !== item.originRequestId && row.request_id !== requestId,
+    ),
+  ).toEqual(before.commands.filter((row) => row.request_id !== item.originRequestId));
+}
+
+const histories = [
+  "clean",
+  "prior refusal",
+  "settled origin",
+  "settled item",
+  "unresolved withdrawal",
+  "unconfirmed upload",
+  "unconfirmed native send",
+] as const;
+const historicalShapes = providers.flatMap((agent) =>
+  (["queue-add", "send"] as const).flatMap((source) =>
+    (["same host", "reopened host"] as const).flatMap((host) =>
+      histories.map((history) => ({ agent, source, host, history })),
+    ),
+  ),
+);
+
+it.each(historicalShapes)(
+  "withdraws released text with exact history: $agent / $source / $host / $history",
+  async ({ agent, source, host, history }) => {
+    const f = await fixture(agent);
+    const item = historicalText(f, source);
+    const neighbor = await f.add(f.first, neighboringText);
+    const queue = host === "same host" ? f.first : f.open("current-boot");
+    const scope = queue.scope(sessionId)!;
+    if (history === "prior refusal" || history === "unresolved withdrawal")
+      seedPreviousWithdrawal(
+        f,
+        scope,
+        item,
+        history === "prior refusal" ? "refused" : "unresolved",
+      );
+    if (history === "settled origin" || history === "settled item")
+      seedSerialQueueFixture(queue.stateStore, scope.key, (state) => {
+        state.settledRequests.push(history === "settled origin" ? item.originRequestId : item.id);
+      });
+    if (history === "unconfirmed upload") {
+      seedSerialQueueFixture(queue.stateStore, scope.key, (state) => {
+        const stored = state.work[0]!;
+        stored.requiresAttachments = true;
+        stored.status = "unknown";
+        stored.outcomeUnconfirmed = true;
+      });
+    } else if (history === "unconfirmed native send") {
+      const attempt = queuedSendRequest(
+        { ...f.request(f.first, "send"), requestId: item.requestId },
+        item.input,
+      );
+      persistScheduledClaimFixture(
+        f.directory,
+        attempt.requestId,
+        sessionId,
+        scheduledSendFingerprint(attempt, f.executionMode),
+        deviceId,
+        {
+          operation: "send",
+          workspaceId,
+          executionMode: f.executionMode,
+          runtimeBootId: f.first.bootId,
+          expectedRevision,
+        },
+      );
+      dispatchManagedCommand(f.directory, attempt.requestId);
+    }
+
+    const allowed = history === "clean" || history === "prior refusal";
+    const storedItem = queue.stateStore.peek(scope.key)!.work[0]!;
+    const proof = f.read((database) =>
+      readQueuePrivateEvidence(database, storedItem, { ...scope, executionMode: f.executionMode }),
+    );
+    if (allowed) expect(proof).toMatchObject({ status: "verified", priorFormatRoot: true });
+    else expect(proof.status).toBe("invalid");
+    const visible = () =>
+      queue.listForDevice(sessionId, 100, deviceId).data.find((entry) => entry.id === item.id);
+    if (allowed) {
+      const renderHost = host === "same host" ? queue : f.first;
+      const offered = renderHost.listForDevice(sessionId, 100, deviceId).data;
+      expect(offered.find((entry) => entry.id === item.id)?.actions?.delete.available).toBe(true);
+    }
+
+    const before = f.persisted(scope);
+    const request = f.request(queue, "queue-delete", item.id);
+    if (!allowed) {
+      expect(await queue.control(request)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
+      const after = f.persisted(scope);
+      expect(after.queue).toEqual(before.queue);
+      expect(after.commands.filter((row) => row.request_id !== request.requestId)).toEqual(
+        before.commands,
+      );
+      expect(visible()?.text).toBe(text);
+    } else {
+      const reply = await queue.control(request);
+      expect(reply).toMatchObject({ accepted: true, completed: true });
+      expect(visible()).toBeUndefined();
+      const after = f.persisted(scope);
+      const state = JSON.parse(String(after.queue)) as ClaudeHostState;
+      const old = JSON.parse(String(before.queue)) as ClaudeHostState;
+      expect(state.work).toEqual([neighbor]);
+      expect(state.settledRequests).toEqual([...old.settledRequests, item.originRequestId]);
+      expect(state.bootId).toBe(queue.bootId);
+      expect(state.revision).toBe(old.revision + (old.bootId === queue.bootId ? 1 : 2));
+      expectWithdrawalReceipt(after, before, item, request.requestId);
+      const reopened = f.open("receipt-recheck-boot");
+      expect(await reopened.control({ ...request, runtimeBootId: reopened.bootId })).toEqual(reply);
+      expect(f.persisted(scope)).toEqual(after);
+      expect(await queue.control(f.request(queue, "queue-resume"))).toMatchObject({
+        accepted: true,
+      });
+      const [scheduled] = await queue.scheduleList();
+      expect(scheduled?.next?.itemId).toBe(neighbor.id);
+    }
+    expect(f.frames).toEqual([]);
+  },
+);
+
+const collisions = [
+  "none",
+  "stable item",
+  "origin",
+  "attempt",
+  "attempt used as origin",
+  "incomplete origin",
+] as const;
+type Collision = (typeof collisions)[number];
+
+function insertPeer(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  state: ClaudeHostState,
+  collision: Collision,
+  relation: "peer session" | "peer physical queue",
+) {
+  const ours = state.work[0]!;
+  const item = {
+    ...ours,
+    id: collision === "stable item" ? ours.id : randomUUID(),
+    requestId: collision === "attempt" ? ours.requestId : randomUUID(),
+    originRequestId:
+      collision === "origin" || collision === "incomplete origin"
+        ? ours.originRequestId
+        : collision === "attempt used as origin"
+          ? ours.requestId
+          : randomUUID(),
+    input: "Independent peer input",
+  };
+  const session = relation === "peer session" ? "different-session" : sessionId;
+  const key = serialQueueKey(session, { ...scope, nativeId: "other-native" });
+  database.prepare("INSERT INTO claude_host_states(session_id,record) VALUES(?,?)").run(
+    key,
+    JSON.stringify({
+      ...state,
+      work: [collision === "incomplete origin" ? { ...item, requestId: undefined } : item],
+    }),
+  );
+  return key;
+}
+
+const routes = ["public", "internal preauthorized", "submitter alone"] as const;
+
+function submitterWithdrawal(
+  f: Fixture,
+  scope: SerialQueueScope,
+  request: ReturnType<Fixture["request"]>,
+  removeTarget: (state: ClaudeHostState) => object,
+  prepareFault?: (database: DatabaseSync) => void,
+) {
+  return f.read((database) => {
+    beginManagedLedgerWrite(database);
+    try {
+      const raw = database
+        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+        .get(scope.key)?.record;
+      const original = JSON.parse(String(raw)) as ClaudeHostState;
+      const boot = request.runtimeBootId;
+      const committer = beginQueueStoreCommit(
+        database,
+        scope.key,
+        String(raw),
+        original,
+        () => boot,
+      );
+      const receipt = {
+        sessionId,
+        executionMode: f.executionMode,
+        runtimeBootId: boot,
+        expectedRevision,
+      };
+      const command = { ...request, serialQueueTarget: scope.key };
+      const call = localHostQueueCommand(
+        scope.key,
+        boot,
+        [command, workspaceId, removeTarget, false, receipt],
+        scope,
+      );
+      if (prepareFault) prepareFault(database);
+      const apply = () => {
+        const result = call.apply(original, database, () => {});
+        committer.stage(original, call.intent!());
+        expect(committer.commit()).toBe(true);
+        return result;
+      };
+      const result = prepareFault ? expect(apply).toThrow("control-outcome-unconfirmed") : apply();
+      database.exec("COMMIT");
+      return result;
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+    }
+  });
+}
+
+function withdrawFromState(state: ClaudeHostState, item: ClaudeHostWork) {
+  state.work = state.work.filter(({ id }) => id !== item.id);
+  state.settledRequests.push(item.originRequestId!);
+  return {};
+}
+
+const ownershipShapes = providers.flatMap((agent) =>
+  (["peer session", "peer physical queue"] as const).flatMap((relation) =>
+    collisions.flatMap((collision) =>
+      routes.map((route) => ({ agent, relation, collision, route })),
+    ),
+  ),
+);
+
+it.each(ownershipShapes)(
+  "binds ordinary withdrawal to exclusive ownership: $agent / $relation / $collision / $route",
+  async ({ agent, relation, collision, route }) => {
+    const f = await fixture(agent);
+    const queue = f.first;
+    const target = await f.add(queue, text);
+    const neighbor = await f.add(queue, neighboringText);
+    const scope = queue.scope(sessionId)!;
+    const receipt = {
+      sessionId,
+      executionMode: f.executionMode,
+      runtimeBootId: queue.bootId,
+      expectedRevision,
+    };
+    const candidate = { ...scope, executionMode: f.executionMode };
+    const peerKey = seedSerialQueueFixture(queue.stateStore, scope.key, (state, database) =>
+      insertPeer(database, scope, state, collision, relation),
+    );
+    const request = f.request(queue, "queue-delete", target.id);
+    const owns = f.read((database) => {
+      const current = queue.stateStore.peek(scope.key)!;
+      return queueEvidenceSnapshot(database, current.work, candidate).ownership(
+        [target.id, target.requestId, target.originRequestId],
+        { requireOrigin: true },
+      );
+    });
+    const allowed = collision === "none";
+    expect(owns === "P").toBe(allowed);
+
+    const submit = async (input = request) => {
+      const command = { ...input, serialQueueTarget: scope.key };
+      if (route === "public") return queue.control(input);
+      if (route === "internal preauthorized")
+        return queue.stateStore.serialCommand(
+          scope,
+          command,
+          workspaceId,
+          (state, database) => {
+            authorizeSerialQueueEdit(database, candidate, state, state.work[0]!, input);
+            return withdrawFromState(state, target);
+          },
+          false,
+          receipt,
+        );
+      return submitterWithdrawal(f, scope, input, (state) => withdrawFromState(state, target));
+    };
+
+    const before = f.persisted(scope);
+    if (allowed) {
+      const result = await submit();
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      const after = f.persisted(scope);
+      expect(JSON.parse(String(after.queue)).work).toEqual([neighbor]);
+      expectWithdrawalReceipt(after, before, target, request.requestId);
+      expect(await queue.control(request)).toEqual(result);
+      expect(f.persisted(scope)).toEqual(after);
+    } else {
+      let refusal;
+      if (route === "public") {
+        refusal = await submit();
+        expect(refusal).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      } else await expect(submit()).rejects.toThrow("control-outcome-unconfirmed");
+      const after = f.persisted(scope);
+      expect(after.queue).toEqual(before.queue);
+      expect(after.commands.filter((row) => row.request_id !== request.requestId)).toEqual(
+        before.commands,
+      );
+      if (route !== "public") expect(after.commands).toEqual(before.commands);
+      const isolated = new ClaudeHostStateStore(f.directory, queue.bootId);
+      expect(isolated.peek(peerKey)?.work).toHaveLength(1);
+      const storage = new DatabaseSync(managedLedgerPath(f.directory));
+      try {
+        expect(
+          storage.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(peerKey).changes,
+        ).toBe(1);
+      } finally {
+        storage.close();
+      }
+      if (route === "public") {
+        expect(await submit()).toEqual(refusal);
+        expect(f.persisted(scope)).toEqual(after);
+      }
+      const retry = route === "public" ? f.request(queue, "queue-delete", target.id) : request;
+      const outcome = await submit(retry);
+      expect(outcome).toMatchObject({ accepted: true, completed: true });
+      const recovered = f.persisted(scope);
+      expect(JSON.parse(String(recovered.queue)).work).toEqual([neighbor]);
+      expectWithdrawalReceipt(recovered, after, target, retry.requestId);
+      const reloaded = f.open("retry-receipt-boot");
+      expect(await reloaded.control({ ...retry, runtimeBootId: reloaded.bootId })).toEqual(outcome);
+      expect(f.persisted(scope)).toEqual(recovered);
+    }
+    expect(f.frames).toEqual([]);
+  },
+);
+
+it.each(providers)(
+  "rechecks the historical root after inserting the withdrawal receipt: %s",
+  async (agent) => {
+    const f = await fixture(agent);
+    const queue = f.first;
+    const item = historicalText(f, "queue-add");
+    const neighbor = await f.add(queue, neighboringText);
+    const scope = queue.scope(sessionId)!;
+    const request = f.request(queue, "queue-delete", item.id);
+    const before = f.persisted(scope);
+    submitterWithdrawal(
+      f,
+      scope,
+      request,
+      (state) => withdrawFromState(state, item),
+      (database) => {
+        database.exec(
+          "CREATE TEMP TABLE prior_withdrawal_tail AS SELECT request_id,evidence FROM managed_commands",
+        );
+        database.exec(`CREATE TEMP TRIGGER restore_tail_after_receipt AFTER INSERT ON main.managed_commands
+        WHEN json_extract(NEW.evidence,'$.queueProofV1.kind')='withdraw'
+        BEGIN UPDATE managed_commands SET evidence=(
+          SELECT evidence FROM prior_withdrawal_tail WHERE request_id=managed_commands.request_id
+        ) WHERE request_id=json_extract(NEW.evidence,'$.queueProofV1.originRequestId'); END`);
+      },
+    );
+    expect(f.persisted(scope)).toEqual(before);
+    const reply = await queue.control(request);
+    expect(reply).toMatchObject({ accepted: true, completed: true });
+    const after = f.persisted(scope);
+    expect(JSON.parse(String(after.queue)).work).toEqual([neighbor]);
+    expectWithdrawalReceipt(after, before, item, request.requestId);
+    expect(await queue.control(request)).toEqual(reply);
+    expect(f.persisted(scope)).toEqual(after);
+    expect(f.frames).toEqual([]);
+  },
+);
+
+it("enumerates each historical-withdrawal and ownership crossing once", () => {
+  expect(historicalShapes).toHaveLength(84);
+  expect(ownershipShapes).toHaveLength(108);
+  expect(new Set(historicalShapes.map((shape) => JSON.stringify(shape))).size).toBe(84);
+  expect(new Set(ownershipShapes.map((shape) => JSON.stringify(shape))).size).toBe(108);
+});

@@ -512,6 +512,45 @@ it.each(quotas.flatMap((quota) => quotaDeltas.map((delta) => ({ quota, delta }))
   },
 );
 
+it("consumes a settlement permit once across two contexts with the same persisted prestate", async () => {
+  const f = await fixture("devin");
+  const request = await f.prepare();
+  const observed = interceptSettlement(f);
+  await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+  const observation = observed();
+  const prior = f.read();
+  nativeAccepted(f, request, prior);
+  const exact = acceptedQueue(prior.state, request.itemId, 1);
+  const database = openManagedLedger(f.directory)!;
+  try {
+    beginManagedLedgerWrite(database);
+    const first = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+    const second = beginQueueStoreCommit(database, f.scope.key, prior.raw, prior.state);
+    const decision = adjudicateSerialSettlement(
+      structuredClone(prior.state),
+      database,
+      observation,
+    );
+    expect(decision.verdict).toBe("accepted");
+    const intent = { action: "settle", itemId: request.itemId, proof: decision.proof! } as const;
+    first.stage(exact, intent);
+    expect(
+      database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(f.scope.key)
+        ?.record,
+    ).toBe(prior.raw);
+    expect(() => second.stage(exact, intent)).toThrow("transition-permit-mismatch");
+    first.commit();
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  expect(f.read().state).toEqual(exact);
+  expect(f.read().commands).toEqual(prior.commands);
+  expect((await f.queue.scheduleList())[0]?.next?.itemId).toBe(exact.work[1]?.id);
+  expect(f.native).toEqual([request.requestId]);
+});
+
 it.each([
   { fault: "ignored write", timing: "BEFORE", failure: "IGNORE", error: /control-outcome|managed/ },
   {

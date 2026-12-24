@@ -634,6 +634,15 @@ const incomingEdges = [
   ),
 );
 
+it("enumerates each receipt census tuple once", () => {
+  const edges = [...retainedEdges, ...incomingEdges];
+  const keys = edges.map(({ route, retained, phase, oldName, evidenceName, proposal }) =>
+    JSON.stringify([route, retained, phase, oldName, evidenceName, proposal]),
+  );
+  expect(new Set(keys).size).toBe(edges.length);
+  expect(edges).toHaveLength(13035);
+});
+
 function predictedEffect(
   {
     shape,

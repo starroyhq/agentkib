@@ -769,6 +769,42 @@ it.each(["prepared", "dispatched"] as const)(
   },
 );
 
+it.each([
+  { shape: "current boot without an observation", generation: "original-boot", proof: "none" },
+  { shape: "new boot without an observation", generation: "new-boot", proof: "none" },
+  { shape: "new boot with the exact claim", generation: "new-boot", proof: "exact" },
+  { shape: "new boot with a replaced native item", generation: "new-boot", proof: "wrong item" },
+] as const)("binds native withdrawal recovery: $shape", async ({ generation, proof }) => {
+  const { directory, open, before } = await fixture({
+    phase: "dispatched",
+    result: null,
+    evidence: nativeDshEvidence,
+  });
+  const result = { ...accepted, runtimeBootId: generation };
+  const observed =
+    proof === "none"
+      ? undefined
+      : proof === "exact"
+        ? nativeDshEvidence
+        : { ...nativeDshEvidence, itemId: "replaced-item" };
+  const allowed = generation === "original-boot" || proof === "exact";
+  const finish = () => finishManagedCommand(directory, owner.requestId, result, observed);
+  if (allowed) expect(finish).not.toThrow();
+  else expect(finish).toThrow("control-outcome-unconfirmed");
+  const reopened = open();
+  try {
+    expect(observedWrites(reopened)).toBe(allowed ? 1 : 0);
+    if (allowed)
+      expect(loadReceipt(reopened)).toMatchObject({
+        phase: "resolved",
+        result: JSON.stringify(result),
+      });
+    else expect(loadReceipt(reopened)).toEqual(before);
+  } finally {
+    reopened.close();
+  }
+});
+
 it("native DSH publishes a new snapshot after a legitimate queue completion", async () => {
   const row = { ...rows[1], evidence: nativeDshEvidence };
   const { directory, open } = await fixture(row);

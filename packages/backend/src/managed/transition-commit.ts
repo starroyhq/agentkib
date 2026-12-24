@@ -5,8 +5,9 @@ export function finishManagedCommandWithAuthority(
   dataDir: string,
   result: Record<string, unknown>,
   expectedRuntimeBootId?: string,
+  recoveryEvidence?: Readonly<Record<string, unknown>>,
 ): void {
   assertManagedReceipt(result, expectedRuntimeBootId);
   const requestId = result.requestId as string;
-  finishManagedCommand(dataDir, requestId, result);
+  finishManagedCommand(dataDir, requestId, result, recoveryEvidence);
 }

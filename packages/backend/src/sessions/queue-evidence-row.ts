@@ -88,7 +88,8 @@ export function replayQueueEffectReceipt(
     evidence,
     ownerMatches = true,
     native = false,
-  }: { evidence?: Fact; ownerMatches?: boolean; native?: boolean } = {},
+    recoveryEvidence,
+  }: { evidence?: Fact; ownerMatches?: boolean; native?: boolean; recoveryEvidence?: Fact } = {},
 ): boolean {
   const incoming = receiptKind(evidence);
   if (incoming === "atomic" || (incoming !== "ordinary" && claimsWithdrawal(proposed)))
@@ -99,6 +100,14 @@ export function replayQueueEffectReceipt(
   const retained = readQueueFact(typeof current.evidence === "string" ? current.evidence : null);
   const previous = readQueueFact(typeof current.result === "string" ? current.result : null);
   const kind = receiptKind(retained);
+  // Reconciliation may observe an old native DSH claim from a new boot. It
+  // names the exact persisted claim and can only settle an in-flight attempt.
+  const recovering =
+    recoveryEvidence !== undefined &&
+    kind === "native-dsh" &&
+    current.phase === "dispatched" &&
+    stableJson(retained) === stableJson(recoveryEvidence);
+  if (recoveryEvidence !== undefined && !recovering) throw new Error("control-outcome-unconfirmed");
   const terminalWithdrawal =
     claimsWithdrawal(previous) ||
     (previous?.accepted === false && previous.controlOutcome === "not-dispatched");
@@ -119,7 +128,7 @@ export function replayQueueEffectReceipt(
     proposed.accepted === true &&
     proposed.requestId === current.request_id &&
     proposed.sessionId === current.session_id &&
-    proposed.runtimeBootId === retained?.runtimeBootId &&
+    (recovering || proposed.runtimeBootId === retained?.runtimeBootId) &&
     ((kind === "native-dsh" && proposed.controlOutcome === "accepted") ||
       (kind === "native-codex" &&
         proposed.completed === true &&

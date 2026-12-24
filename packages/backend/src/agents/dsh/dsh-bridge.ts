@@ -3699,6 +3699,7 @@ export class DshBridge {
       requestId: string,
       outcome: "accepted" | "not-dispatched" | "unknown",
       reason?: string,
+      recoveryEvidence?: Readonly<Record<string, unknown>>,
     ) => {
       finishManagedCommandWithAuthority(
         this.options.dataDir,
@@ -3707,6 +3708,7 @@ export class DshBridge {
           ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
         },
         this.options.bootId,
+        recoveryEvidence,
       );
       this.#unknownSince.delete(requestId);
       updates.add(operation === "settings" ? "settings" : "history");
@@ -3887,6 +3889,9 @@ export class DshBridge {
         command.requestId,
         applied ? "accepted" : "not-dispatched",
         applied ? undefined : "control-outcome-expired",
+        operation === "queue-delete" && applied && evidence.runtimeBootId !== this.options.bootId
+          ? evidence
+          : undefined,
       );
     }
     if (!readUnknownManagedCommands(this.options.dataDir, id).length) {

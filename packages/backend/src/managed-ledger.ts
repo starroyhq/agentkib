@@ -909,18 +909,20 @@ export function annotateManagedInputMessage(
     database.close();
   }
 }
-
 export function finishManagedCommand(
   dataDir: string,
   requestId: string,
   result: Record<string, unknown>,
+  recoveryEvidence?: Record<string, unknown>,
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
-    if (!current || replayQueueEffectReceipt(current, result, { native: true })) return;
+    if (!current) return;
+    const options = { native: true, recoveryEvidence };
+    if (replayQueueEffectReceipt(current, result, options)) return;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
@@ -934,7 +936,6 @@ export function finishManagedCommand(
     database.close();
   }
 }
-
 export function saveManagedSettingsReceipt(
   dataDir: string,
   record: { id: string } & Record<string, unknown>,
@@ -962,7 +963,6 @@ export function saveManagedSettingsReceipt(
     database.close();
   }
 }
-
 /** Add matching native completion evidence without replacing an accepted acknowledgement. */
 export function observeManagedCommandCompletion(
   dataDir: string,

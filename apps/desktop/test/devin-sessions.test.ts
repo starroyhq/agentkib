@@ -1,16 +1,21 @@
 // @vitest-environment node
 import { DatabaseSync } from "node:sqlite";
 import {
+  accessSync,
   chmodSync,
+  constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -38,9 +43,23 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import { startBackend } from "./session-baseline/harness";
 
+const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    accessSync: vi.fn(actual.accessSync),
+    lstatSync: vi.fn(actual.lstatSync),
+    openSync: vi.fn(actual.openSync),
+  };
+});
+
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn();
+  vi.mocked(accessSync).mockReset();
+  vi.mocked(lstatSync).mockReset();
+  vi.mocked(openSync).mockReset();
 });
 // A 1×1 PNG.
 const PNG =
@@ -811,20 +830,111 @@ describe("Devin sessions", () => {
     );
   });
 
+  const deniedCatalog = {
+    sessions: [],
+    incomplete: true,
+    sourceFailed: true,
+    issues: [{ code: "devin-source-denied", scope: "source" }],
+  };
+
+  function keepSourceCtime(file: string) {
+    const { ctimeNs } = fs.lstatSync(file, { bigint: true });
+    vi.mocked(lstatSync).mockImplementation((name, options) => {
+      const info = fs.lstatSync(name, options);
+      if (name === file && options?.bigint) (info as BigIntStats).ctimeNs = ctimeNs;
+      return info;
+    });
+  }
+
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "reports a database that the process has no permission to read",
+    "rejects a warm catalog after permission is revoked with unchanged ctime",
     () => {
       const { project, file, readers } = fixture();
+      chmodSync(file, 0o600);
+      keepSourceCtime(file);
       expect(readers.list(project).sessions).toHaveLength(1);
+      const before = lstatSync(file, { bigint: true });
       chmodSync(file, 0o000);
-      expect(readers.list(project)).toEqual({
-        sessions: [],
-        incomplete: true,
-        sourceFailed: true,
-        issues: [{ code: "devin-source-denied", scope: "source" }],
-      });
+      const denied = lstatSync(file, { bigint: true });
+      expect(denied.ctimeNs).toBe(before.ctimeNs);
+      expect(denied.mode).not.toBe(before.mode);
+      expect(() => fs.accessSync(file, constants.R_OK)).toThrow(
+        expect.objectContaining({ code: "EACCES" }),
+      );
+      expect(new DevinSessions({ HOME: project }, file).list(project)).toEqual(deniedCatalog);
+      expect(readers.list(project)).toEqual(deniedCatalog);
+      chmodSync(file, 0o600);
+      expect(readers.list(project).sessions).toHaveLength(1);
     },
   );
+
+  it.skipIf(process.platform === "win32")(
+    "refreshes the catalog revision when only the readable file mode changes",
+    () => {
+      const { project, file, readers } = fixture();
+      chmodSync(file, 0o600);
+      keepSourceCtime(file);
+      const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+      cleanup.push(() => prepare.mockRestore());
+      const reads = () =>
+        prepare.mock.calls.filter(([sql]) => sql.includes("FROM sessions WHERE hidden=0 ORDER BY"));
+      expect(readers.list(project).sessions).toHaveLength(1);
+      expect(readers.list(project).sessions).toHaveLength(1);
+      expect(reads()).toHaveLength(1);
+      chmodSync(file, 0o640);
+      expect(readers.list(project).sessions).toHaveLength(1);
+      expect(reads()).toHaveLength(2);
+      expect(readers.list(project).sessions).toHaveLength(1);
+      expect(reads()).toHaveLength(2);
+    },
+  );
+
+  it.each(["", "-wal", "-shm", "-journal"])(
+    "checks current access to a cached catalog's file %j with unchanged metadata",
+    (suffix) => {
+      const { project, file, readers } = fixture();
+      if (suffix) writeFileSync(file + suffix, "");
+      expect(readers.list(project).sessions).toHaveLength(1);
+      const deniedFile = file + suffix;
+      expect(existsSync(deniedFile)).toBe(true);
+      const before = fs.lstatSync(deniedFile, { bigint: true });
+      const denied = Object.assign(new Error("synthetic read permission"), { code: "EACCES" });
+      vi.mocked(accessSync).mockImplementation((name, mode) => {
+        if (name === deniedFile && mode === constants.R_OK) throw denied;
+        return fs.accessSync(name, mode);
+      });
+      vi.mocked(openSync).mockImplementation((name, flags, mode) => {
+        if (name === deniedFile && flags === "r") throw denied;
+        return fs.openSync(name, flags, mode);
+      });
+      expect(readers.list(project)).toEqual(deniedCatalog);
+      const after = fs.lstatSync(deniedFile, { bigint: true });
+      expect(after).toMatchObject({ mode: before.mode, ctimeNs: before.ctimeNs });
+      vi.mocked(accessSync).mockReset();
+      vi.mocked(openSync).mockReset();
+      expect(readers.list(project).sessions).toHaveLength(1);
+    },
+  );
+
+  it("honors a Windows ACL denial when accessSync would report success", () => {
+    const { project, file, readers } = fixture();
+    expect(readers.list(project).sessions).toHaveLength(1);
+    vi.mocked(accessSync).mockReturnValue(undefined);
+    vi.mocked(openSync).mockImplementation((name, flags, mode) => {
+      if (name === file && flags === "r") {
+        throw Object.assign(new Error("synthetic Windows ACL"), { code: "EACCES" });
+      }
+      return fs.openSync(name, flags, mode);
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      expect(readers.list(project)).toEqual(deniedCatalog);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+    expect(openSync).toHaveBeenCalledWith(file, "r");
+  });
 
   it("titles a session Devin has not titled yet with what the user first typed", () => {
     const { project, file, readers, id } = fixture();

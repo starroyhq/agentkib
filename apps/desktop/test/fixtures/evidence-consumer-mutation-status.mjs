@@ -123,24 +123,24 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "{ accepted: false, …(7) }" instead of rejecting',
   },
   "queue.edit": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "queue.edit",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/queue.edit.json",
+    log: "ak1190-sink-mutations-0ioc_0es/queue.edit.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.reorder": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "queue.reorder",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/queue.reorder.json",
+    log: "ak1190-sink-mutations-0ioc_0es/queue.reorder.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.dispatch": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "actual-dispatch-mark",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/queue.dispatch.json",
+    log: "ak1190-sink-mutations-0ioc_0es/queue.dispatch.json",
     message: "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality",
   },
   "queue.settle": {
@@ -159,10 +159,10 @@ export const currentMutationWitnesses = {
       "AssertionError: expected [ true, true, false, true, true ] to deeply equal [ false, true, true, false, false ]",
   },
   "queue.withdraw": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "queue.withdraw",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/queue.withdraw.json",
+    log: "ak1190-sink-mutations-0ioc_0es/queue.withdraw.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.clean-attachments": {
@@ -194,10 +194,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: withdrawn: expected true to be false // Object.is equality",
   },
   "queue.resume": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "queue.resume",
     source: "packages/backend/src/sessions/serial-session-queue.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/queue.resume.json",
+    log: "ak1190-sink-mutations-0ioc_0es/queue.resume.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.release-permit": {
@@ -258,10 +258,10 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.prepare": {
-    measuredHead: "441bca5bcd035409620ef940b5eaa9e5bc99b03a",
+    measuredHead: "4687b6a1b8db78c05280772d849acea1bb76031e",
     probe: "migration.prepare",
     source: "packages/backend/src/agents/claude/claude-host-state.ts",
-    log: "ak1190-sink-mutations-2hzazp2s/migration.prepare.json",
+    log: "ak1190-sink-mutations-0ioc_0es/migration.prepare.json",
     message: "AssertionError: expected [] to deeply equal [ [ 'Second', false ] ]",
   },
   "migration.dispatch": {

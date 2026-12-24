@@ -120,6 +120,9 @@ it("requires the pinned Claude review claim, both current participants and the o
   expect(check(pending.participants.author.sessionId)).toBeUndefined();
   expect(check(receiver, "other-request")).toBeUndefined();
   expect(check(receiver, request, "another-device")).toBeUndefined();
+  saveLead({ deviceId: "another-device" });
+  expect(check(receiver, request, "another-device")).toBeUndefined();
+  saveLead();
   saveLead({ paused: true, reason: "user-paused" });
   expect(check()).toBeUndefined();
   saveLead({ paused: true, reason: "usage-limit" });

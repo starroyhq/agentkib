@@ -1,0 +1,350 @@
+// @vitest-environment node
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { expect, it, onTestFinished, vi } from "vitest";
+import type { ClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state-record";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
+
+const workerId = "delegated-session";
+const leadId = "project-lead";
+const workspaceId = "workspace";
+const deviceId = "desktop";
+const bootId = "boot";
+const worker = {
+  id: "lane",
+  name: "Worker",
+  sessionId: workerId,
+  agent: "antigravity" as const,
+  workspaceId,
+  policyId: null,
+  title: null,
+  createdAt: "2026-12-24T00:00:00.000Z",
+  reportedTurns: [],
+  lastReport: null,
+};
+
+async function fixture(followingDelegated = true) {
+  const directory = await mkdtemp(join(tmpdir(), "ak-queue-dispatch-evidence-"));
+  const registry = new LeadRegistry(directory, bootId);
+  const lead = registry.create({
+    sessionId: leadId,
+    deviceId,
+    createdAt: worker.createdAt,
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope([workspaceId]),
+  });
+  registry.registerWorkers(leadId, () => [worker], null);
+  const read = <T>(query: (database: DatabaseSync) => T): T => {
+    const database = openManagedLedger(directory)!;
+    try {
+      return query(database);
+    } finally {
+      database.close();
+    }
+  };
+  const nativeWrites: string[] = [];
+  let beforeProviderWrite: (() => void) | undefined;
+  const openQueue = () =>
+    new SerialSessionQueue(
+      directory,
+      bootId,
+      () => ({ agent: worker.agent, workspaceId, nativeId: "native-session" }),
+      async () => ({
+        sessionId: workerId,
+        workspaceId,
+        revision: 4,
+        queuedCount: 0,
+        status: "idle",
+        sendEnabled: true,
+        runtimeBootId: bootId,
+      }),
+      async (request, beforeWrite) => {
+        const inject = beforeProviderWrite;
+        beforeProviderWrite = undefined;
+        inject?.();
+        return acceptScheduledFixture(
+          directory,
+          request,
+          workspaceId,
+          "antigravity-acp-managed",
+          beforeWrite,
+          () => nativeWrites.push(request.requestId),
+        );
+      },
+    );
+  const queue = openQueue();
+  const scope = queue.scope(workerId)!;
+  const snapshot = () =>
+    read((database) => ({
+      record: database
+        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+        .get(scope.key)?.record as string,
+      cards: database.prepare("SELECT * FROM worker_dispatches ORDER BY request_id").all(),
+      mappings: database
+        .prepare("SELECT * FROM worker_dispatch_queue_items ORDER BY dispatch_id")
+        .all(),
+    }));
+  const notified = vi.fn((_id: string) => snapshot());
+  const ledger = new WorkerDispatchLedger(registry, notified);
+  onTestFinished(async () => {
+    ledger.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const command = (operation: string, fields: Readonly<Record<string, unknown>> = {}) => ({
+    operation,
+    requestId: randomUUID(),
+    sessionId: workerId,
+    deviceId,
+    runtimeBootId: bootId,
+    expectedRevision: 4,
+    experimentalEnabled: true,
+    ...fields,
+  });
+  for (const text of ["Target", "Unrelated"]) {
+    const task = { operation: "queue-add" as const, requestId: randomUUID(), text };
+    const delegated = text === "Target" || followingDelegated;
+    if (delegated) ledger.registerTask(lead, worker, task, undefined, text.length, undefined)!();
+    expect(await queue.control(command(task.operation, task), delegated)).toMatchObject({
+      accepted: true,
+    });
+    if (delegated) ledger.initial(task, { controlOutcome: "accepted" }, "queued");
+  }
+  notified.mockClear();
+  const [target, following] = queue.list(workerId).data;
+  if (!target || !following) throw new Error("missing fixture work");
+  const targetDispatch = read(
+    (db) =>
+      db
+        .prepare(
+          "SELECT dispatch_id FROM worker_dispatch_queue_items WHERE worker_id=? AND work_id=?",
+        )
+        .get(workerId, target.id)?.dispatch_id,
+  );
+  if (typeof targetDispatch !== "string") throw new Error("missing fixture dispatch mapping");
+  const prepare = async (expected = target.id) => {
+    const [session] = await queue.scheduleList();
+    expect(session?.next?.itemId).toBe(expected);
+    const fields = {
+      sessionId: workerId,
+      itemId: expected,
+      requestId: session!.next!.requestId,
+      deviceId,
+      runtimeBootId: bootId,
+      expectedRevision: session!.revision,
+    };
+    const { permitId } = await queue.schedule({ operation: "schedule-prepare", ...fields });
+    return { operation: "schedule-dispatch", ...fields, permitId };
+  };
+  return {
+    directory,
+    read,
+    queue,
+    openQueue,
+    command,
+    snapshot,
+    notified,
+    target,
+    targetDispatch,
+    following,
+    prepare,
+    nativeWrites,
+    registry,
+    beforeWrite: (action: () => void) => {
+      beforeProviderWrite = action;
+    },
+  };
+}
+
+const delegationStates = [
+  "current lane",
+  "lead paused before selection",
+  "lane changed before claim",
+  "lane changed before handoff",
+] as const;
+
+it.each(delegationStates)("separates lead and queue eligibility with %s", async (state) => {
+  const f = await fixture(false);
+  const changeLane = () =>
+    f.registry.update(leadId, (lead) => {
+      lead.lanes[0]!.sessionId = "another-worker";
+    });
+  if (state === "lead paused before selection") {
+    f.registry.update(leadId, (lead) => {
+      lead.paused = true;
+      lead.reason = "user-paused";
+    });
+    expect(await f.queue.schedule(await f.prepare(f.following.id))).toMatchObject({
+      accepted: true,
+    });
+    expect(f.nativeWrites).toHaveLength(1);
+    expect(f.queue.list(workerId)).toMatchObject({ paused: false, data: [{ id: f.target.id }] });
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
+    expect(f.notified).not.toHaveBeenCalled();
+    return;
+  }
+  if (state === "lane changed before claim") changeLane();
+  const attempt = await f.prepare();
+  if (state === "lane changed before handoff") f.beforeWrite(changeLane);
+  const shouldSend = state === "current lane";
+  expect(await f.queue.schedule(attempt)).toMatchObject(
+    shouldSend
+      ? { accepted: true }
+      : {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: REMOTE_ERROR_CODES.accessChanged,
+        },
+  );
+  expect(f.nativeWrites).toEqual(shouldSend ? [attempt.requestId] : []);
+  expect(f.notified).toHaveBeenCalledExactlyOnceWith(leadId);
+  expect(f.snapshot().cards).toMatchObject([{ status: shouldSend ? "sent" : "not-dispatched" }]);
+  expect(f.queue.list(workerId)).toMatchObject({ paused: false, data: [{ id: f.following.id }] });
+  const successor = await f.prepare(f.following.id);
+  expect(await f.queue.schedule(successor)).toMatchObject({ accepted: true });
+  expect(f.nativeWrites).toEqual(
+    shouldSend ? [attempt.requestId, successor.requestId] : [successor.requestId],
+  );
+  expect(f.queue.list(workerId)).toMatchObject({ paused: false, data: [] });
+});
+
+const histories = [
+  { history: "queued mapping", changes: true },
+  { history: "held by another steer request", steer: "steer-request", changes: false },
+  { history: "no mapping", discard: true, changes: false },
+  { history: "mapping is for another worker", wrongMapping: true, changes: false },
+  { history: "card is for another worker", wrongCard: true, changes: false },
+  { history: "unknown with old refusal", status: "unknown", changes: true },
+  { history: "sent", status: "sent", changes: false },
+  { history: "not dispatched", status: "not-dispatched", changes: false },
+  { history: "primary queue write fails", fault: "queue", changes: false },
+  { history: "projection throws after its SQL write", fault: "projection", changes: false },
+  { history: "projection rolls back the parent transaction", fault: "transaction", changes: false },
+] as const;
+
+it.each(
+  (["withdraw", "settle"] as const).flatMap((action) =>
+    histories.map((shape) => ({ action, ...shape })),
+  ),
+)("binds original dispatch projection for $action / $history", async (shape) => {
+  const f = await fixture();
+  const fault = "fault" in shape ? shape.fault : undefined;
+  f.read((db) => {
+    if ("steer" in shape)
+      db.prepare(
+        "UPDATE worker_dispatch_queue_items SET steer_request_id=? WHERE dispatch_id=?",
+      ).run(shape.steer, f.targetDispatch);
+    if ("discard" in shape)
+      db.prepare("DELETE FROM worker_dispatch_queue_items WHERE dispatch_id=?").run(
+        f.targetDispatch,
+      );
+    if ("wrongMapping" in shape)
+      db.prepare(
+        "UPDATE worker_dispatch_queue_items SET worker_id='other' WHERE dispatch_id=?",
+      ).run(f.targetDispatch);
+    if ("wrongCard" in shape)
+      db.prepare("UPDATE worker_dispatches SET worker_id='other' WHERE request_id=?").run(
+        f.targetDispatch,
+      );
+    if ("status" in shape)
+      db.prepare(
+        "UPDATE worker_dispatches SET status=?,reason='old-reason',observed_receipt=1 WHERE request_id=?",
+      ).run(shape.status, f.targetDispatch);
+    if (fault === "projection" || fault === "transaction")
+      db.exec(`CREATE TRIGGER failing_projection AFTER UPDATE OF status ON worker_dispatches
+          WHEN NEW.status IN ('sent','not-dispatched')
+          BEGIN SELECT RAISE(${fault === "projection" ? "FAIL" : "ROLLBACK"}, 'projection fixture failure'); END`);
+    if (fault === "queue")
+      db.exec(`CREATE TRIGGER failing_queue BEFORE UPDATE OF record ON claude_host_states
+          WHEN NOT EXISTS (SELECT 1 FROM json_each(NEW.record,'$.work')
+            WHERE json_extract(value,'$.id')='${f.target.id}' AND json_extract(value,'$.status')<>'succeeded')
+          BEGIN SELECT RAISE(ABORT, 'queue fixture failure'); END`);
+  });
+  const request = f.command("queue-delete", { queuedSubmissionId: f.target.id });
+  const schedule = shape.action === "settle" ? await f.prepare() : undefined;
+  f.notified.mockClear();
+  f.nativeWrites.length = 0;
+  const before = f.snapshot();
+  const settlement = vi.spyOn(f.queue.stateStore, "settleSerialDispatch");
+  const execute = () => (schedule ? f.queue.schedule(schedule) : f.queue.control(request));
+  const rolledBack = fault === "queue" || fault === "transaction";
+  if (rolledBack) {
+    await expect(execute()).rejects.toThrow(
+      fault === "queue" ? "queue fixture failure" : "projection fixture failure",
+    );
+    const snapshot = f.snapshot();
+    expect(snapshot.cards).toEqual(before.cards);
+    expect(snapshot.mappings).toEqual(before.mappings);
+    expect(f.notified).not.toHaveBeenCalled();
+    const state = JSON.parse(snapshot.record) as ClaudeHostState;
+    expect(state.work[0]).toMatchObject({
+      id: f.target.id,
+      input: "Target",
+      status: schedule ? "dispatched" : "pending",
+    });
+    if (!schedule) {
+      expect(snapshot.record).toBe(before.record);
+      expect(
+        readControlReceipt(f.directory, { requestId: request.requestId, deviceId }),
+      ).toMatchObject({ found: false });
+    }
+    f.read((db) =>
+      db.exec(`DROP TRIGGER ${fault === "queue" ? "failing_queue" : "failing_projection"}`),
+    );
+    if (schedule) {
+      expect(settlement).toHaveBeenCalledOnce();
+      expect(f.queue.stateStore.settleSerialDispatch(settlement.mock.calls[0]![0]).verdict).toBe(
+        "accepted",
+      );
+    } else await expect(execute()).resolves.toMatchObject({ accepted: true, completed: true });
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(leadId);
+  } else {
+    await expect(execute()).resolves.toMatchObject({ accepted: true });
+  }
+
+  const after = f.snapshot();
+  const changed = shape.changes || rolledBack;
+  expect(after.cards).toEqual(
+    before.cards.map((card) =>
+      changed && card.request_id === f.targetDispatch
+        ? {
+            ...card,
+            status: schedule ? "sent" : "not-dispatched",
+            reason: null,
+            observed_receipt: 1,
+          }
+        : card,
+    ),
+  );
+  expect(after.mappings).toEqual(before.mappings);
+  if (changed) {
+    expect(f.notified).toHaveBeenCalledExactlyOnceWith(leadId);
+    expect(f.notified.mock.results[0]?.value).toEqual(after);
+  } else expect(f.notified).not.toHaveBeenCalled();
+  if (schedule) {
+    expect(f.nativeWrites).toEqual([schedule.requestId]);
+    const state = JSON.parse(after.record) as ClaudeHostState;
+    expect(state.work[0]).toMatchObject({ id: f.target.id, input: "", status: "succeeded" });
+    const sameObservation = settlement.mock.calls[0]![0];
+    expect(f.queue.stateStore.settleSerialDispatch(sameObservation).verdict).toBe("superseded");
+  } else {
+    expect(f.nativeWrites).toEqual([]);
+    expect(f.queue.list(workerId).data.map(({ id }) => id)).toEqual([f.following.id]);
+    await expect(execute()).resolves.toMatchObject({ accepted: true, completed: true });
+  }
+  expect(f.snapshot()).toEqual(after);
+  expect(f.notified).toHaveBeenCalledTimes(changed ? 1 : 0);
+  expect(await f.openQueue().scheduleList()).toMatchObject([{ next: { itemId: f.following.id } }]);
+});

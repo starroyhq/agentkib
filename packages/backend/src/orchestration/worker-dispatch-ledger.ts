@@ -491,10 +491,11 @@ export function settleWorkerDispatchQueueItem(
   outcome: DispatchOutcome,
   steerRequestId: string | null = null,
 ): { lead_id: string } | undefined {
+  db.exec("SAVEPOINT worker_dispatch_projection");
   try {
     const reason = outcome.reason ?? null;
     authorizeQueueEvidenceWrite("settle", workerId, workerId, [workId, steerRequestId, outcome]);
-    return db
+    const settled = db
       .prepare(
         `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1
         WHERE request_id=(SELECT dispatch_id FROM worker_dispatch_queue_items
@@ -513,8 +514,13 @@ export function settleWorkerDispatchQueueItem(
         outcome.status,
         reason,
       ) as { lead_id: string } | undefined;
-  } catch {
-    // Missing projection evidence or a projection failure cannot block a queue operation.
+    db.exec("RELEASE worker_dispatch_projection");
+    return settled;
+  } catch (error) {
+    // SQLite can fail after writing part of a statement. Roll back the optional
+    // projection without discarding the queue operation that owns it.
+    if (!db.isTransaction) throw error;
+    db.exec("ROLLBACK TO worker_dispatch_projection; RELEASE worker_dispatch_projection");
   }
 }
 

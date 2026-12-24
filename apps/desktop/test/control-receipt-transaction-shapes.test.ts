@@ -1294,61 +1294,67 @@ it.each(
   }
 });
 
-it.each(["batch", "prepared", "outer savepoint", "shadowed savepoint"] as const)(
-  "verifies receipt ownership at the actual parent commit / %s",
-  async (boundary) => {
-    const { open } = await fixture(rows[0]);
-    const database = open();
-    try {
-      if (boundary.includes("savepoint")) database.exec("SAVEPOINT outer_step");
-      else beginManagedLedgerWrite(database);
-      const finish = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
-      finish.finish!({ evidence: ordinaryEvidence, result: accepted });
-      const peerId = "de04320d-0d14-43f1-8031-c0c61e966abb";
-      const insert = () =>
-        database
-          .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
+it.each([
+  "batch",
+  "prepared",
+  "outer savepoint",
+  "shadowed savepoint",
+  "quoted savepoint",
+] as const)("verifies receipt ownership at the actual parent commit / %s", async (boundary) => {
+  const { open } = await fixture(rows[0]);
+  const database = open();
+  try {
+    const savepoint = boundary === "quoted savepoint" ? '"A""b"' : "outer_step";
+    if (boundary.includes("savepoint")) database.exec(`SAVEPOINT ${savepoint}`);
+    else beginManagedLedgerWrite(database);
+    const finish = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
+    finish.finish!({ evidence: ordinaryEvidence, result: accepted });
+    const peerId = "de04320d-0d14-43f1-8031-c0c61e966abb";
+    const insert = () =>
+      database
+        .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
           VALUES(?,'other-session','resolved','peer',?,?)`)
-          .run(
-            peerId,
-            JSON.stringify({
-              queuedSubmission: { id: "another-item", requestId: owner.requestId },
-            }),
-            JSON.stringify({ ...ordinaryEvidence, executionMode: "devin-print" }),
+        .run(
+          peerId,
+          JSON.stringify({
+            queuedSubmission: { id: "another-item", requestId: owner.requestId },
+          }),
+          JSON.stringify({ ...ordinaryEvidence, executionMode: "devin-print" }),
+        );
+    if (boundary === "shadowed savepoint") {
+      database.exec("SAVEPOINT outer_step");
+      insert();
+      database.exec("RELEASE outer_step");
+    } else insert();
+    const commit = () =>
+      boundary === "prepared"
+        ? database.prepare("COMMIT").run()
+        : database.exec(
+            boundary.includes("savepoint")
+              ? `RELEASE ${boundary === "quoted savepoint" ? '[a"B]' : savepoint}`
+              : "SELECT 1; COMMIT",
           );
-      if (boundary === "shadowed savepoint") {
-        database.exec("SAVEPOINT outer_step");
-        insert();
-        database.exec("RELEASE outer_step");
-      } else insert();
-      const commit = () =>
-        boundary === "prepared"
-          ? database.prepare("COMMIT").run()
-          : database.exec(
-              boundary.includes("savepoint") ? "RELEASE outer_step" : "SELECT 1; COMMIT",
-            );
-      expect(commit).toThrow("request-id-reused-with-different-input");
-      expect(database.isTransaction).toBe(true);
-      database.exec("ROLLBACK");
-      expect(loadReceipt(database)).toBeUndefined();
-      expect(observedWrites(database)).toBe(0);
-      expect(
-        database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(peerId),
-      ).toBeUndefined();
-      beginManagedLedgerWrite(database);
-      finishControlReceiptInTransaction(database, {
-        ...owner,
-        evidence: ordinaryEvidence,
-        result: accepted,
-      });
-      database.exec("COMMIT");
-      expect(loadReceipt(database)?.result).toBe(JSON.stringify(accepted));
-    } finally {
-      if (database.isTransaction) database.exec("ROLLBACK");
-      database.close();
-    }
-  },
-);
+    expect(commit).toThrow("request-id-reused-with-different-input");
+    expect(database.isTransaction).toBe(true);
+    database.exec("ROLLBACK");
+    expect(loadReceipt(database)).toBeUndefined();
+    expect(observedWrites(database)).toBe(0);
+    expect(
+      database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(peerId),
+    ).toBeUndefined();
+    beginManagedLedgerWrite(database);
+    finishControlReceiptInTransaction(database, {
+      ...owner,
+      evidence: ordinaryEvidence,
+      result: accepted,
+    });
+    database.exec("COMMIT");
+    expect(loadReceipt(database)?.result).toBe(JSON.stringify(accepted));
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+});
 
 it.each(["literal", "escaped value", "escaped field", "unrelated field", "invalid JSON"] as const)(
   "resolves only decoded queue references when scanning receipt numbers / %s",

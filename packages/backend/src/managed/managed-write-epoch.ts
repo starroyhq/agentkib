@@ -125,7 +125,14 @@ export function installManagedWriteEpoch(
       .filter((token) => token !== ";" && !token.startsWith("--") && !token.startsWith("/*"));
     const name = tokens.at(-1);
     if (!name) return;
-    return name.replace(/^["'`\[]|["'`\]]$/gu, "").toLowerCase();
+    const quote = name[0];
+    const unquoted =
+      quote === "["
+        ? name.slice(1, -1)
+        : quote === '"' || quote === "'" || quote === "`"
+          ? name.slice(1, -1).replaceAll(quote + quote, quote)
+          : name;
+    return unquoted.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
   }
   function verifyBeforeCommit(sql: string, kind: string | undefined) {
     if (

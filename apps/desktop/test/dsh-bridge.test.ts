@@ -2878,7 +2878,12 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.sessions.get("session-a")!.events).toEqual([]);
   });
 
-  it.each(["matching source", "other native source", "unavailable source"] as const)(
+  it.each([
+    "matching source",
+    "other native source",
+    "other workspace",
+    "unavailable source",
+  ] as const)(
     "reconciles an observed native withdrawal from the previous host generation: %s",
     async (source) => {
       const matching = source === "matching source";
@@ -2901,7 +2906,7 @@ describe("DeepSeek Harness bridge", () => {
           runtimeId: randomUUID(),
           nativeId: source === "other native source" ? "another-native-id" : "session-a",
           itemId: "prior-native-item",
-          workspaceId: "workspace",
+          workspaceId: source === "other workspace" ? "another-workspace" : "workspace",
           runtimeBootId: previousBoot,
         }),
       ).toBeNull();

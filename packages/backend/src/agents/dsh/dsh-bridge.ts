@@ -3682,11 +3682,7 @@ export class DshBridge {
       { ...this.#result(id, "", "accepted"), turnId },
     );
   }
-  /**
-   * Settle commands whose result never came back. A sent message carries its request ID into
-   * DSH's record. After a timeout, native history or state settles the original request without resending.
-   * Absence is conclusive only once DSH no longer works on that request.
-   */
+  /** Reconcile timed-out requests from native history or state after DSH stops working on them. */
   async #reconcile(id: string, nativeId: string, controls: boolean) {
     const runtime = this.#controlRuntime(nativeId);
     const unknown = readUnknownManagedCommands(this.options.dataDir, id);
@@ -3830,7 +3826,11 @@ export class DshBridge {
       const row = this.#catalog.get(nativeId);
       if (
         operation === "queue-delete" &&
-        (evidence.nativeId !== nativeId || !state?.queue || observedRuntime !== runtime)
+        (!state?.queue ||
+          observedRuntime !== runtime ||
+          !row ||
+          evidence.nativeId !== nativeId ||
+          evidence.workspaceId !== this.options.workspaceFor(row.cwd)?.id)
       )
         continue;
       let selected: DshModels["selected"] = null;

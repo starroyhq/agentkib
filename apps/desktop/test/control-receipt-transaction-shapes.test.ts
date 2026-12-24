@@ -1349,3 +1349,44 @@ it.each(["batch", "prepared", "outer savepoint", "shadowed savepoint"] as const)
     }
   },
 );
+
+it.each(["literal", "escaped value", "escaped field", "unrelated field", "invalid JSON"] as const)(
+  "resolves only decoded queue references when scanning receipt numbers / %s",
+  async (form) => {
+    const { open } = await fixture(rows[0]);
+    const database = open();
+    try {
+      beginManagedLedgerWrite(database);
+      const binding = bindLocalControlReceiptInTransaction(database, owner, "original-boot");
+      const number = owner.requestId;
+      const raw = {
+        literal: JSON.stringify({ queueTailV1: { requestId: number } }),
+        "escaped value":
+          '{"queueTailV1":{"requestId":"\\u' +
+          number.charCodeAt(0).toString(16).padStart(4, "0") +
+          number.slice(1) +
+          '"}}',
+        "escaped field": '{"queueTailV1":{"\\u0072equestId":' + JSON.stringify(number) + "}}",
+        "unrelated field": JSON.stringify({ another: number }),
+        "invalid JSON": '{"queueTailV1": "' + number,
+      }[form];
+      database
+        .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,evidence)
+        VALUES('unrelated-row','other-session','resolved','peer',?)`)
+        .run(raw);
+      const finish = () => binding.finish!({ evidence: ordinaryEvidence, result: accepted });
+      if (["literal", "escaped value", "escaped field"].includes(form))
+        expect(finish).toThrow("request-id-reused-with-different-input");
+      else finish();
+      database.exec("COMMIT");
+      expect(loadReceipt(database)?.result ?? null).toBe(
+        ["literal", "escaped value", "escaped field"].includes(form)
+          ? null
+          : JSON.stringify(accepted),
+      );
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+  },
+);

@@ -569,9 +569,10 @@ function queueCommandNumberReferenced(
   ] as const;
   const result = "result_json";
   const evidence = "evidence_json";
-  const possiblePrivate = ["queueTailV1", "queueProofV1", "queuedWithdrawal", "queuedSubmission"]
-    .map((key) => `json_type(${evidence},'$.${key}')='object'`)
-    .join(" OR ");
+  // A JSON string equal to a single identifier contains its raw text, an
+  // escaped code point, or an escaped delimiter. Limit this cheap filter to
+  // unescaped identifier alphabets and still compare decoded roles below.
+  const plainId = /^[A-Za-z0-9_:-]+$/u.test(id);
   // One pass over command evidence, with field-specific exceptions for our own committed links.
   const privateClaims = privateNumberPaths
     .map((path) => {
@@ -598,9 +599,10 @@ function queueCommandNumberReferenced(
     .prepare(`SELECT 1 FROM (
     SELECT request_id,result,evidence,${jsonObject("result")} AS result_json,${jsonObject("evidence")} AS evidence_json
     FROM managed_commands
-  ) WHERE CASE WHEN ${possiblePrivate} THEN ?1 IN (${privateClaims}) END
-    OR CASE WHEN json_type(${result},'$.queuedSubmission')='object'
-      OR json_type(${evidence},'$.queuedSubmission')='object' THEN (
+  ) WHERE CASE WHEN NOT ?10 OR
+      instr(coalesce(result,''),?1)>0 OR instr(coalesce(evidence,''),?1)>0 OR
+      instr(coalesce(result,''),char(92))>0 OR instr(coalesce(evidence,''),char(92))>0
+    THEN (?1 IN (${privateClaims}) OR (
       coalesce(json_extract(${evidence},'$.executionMode'),'') NOT IN ('claude-managed','codex-managed')
       AND (
         (json_type(${result},'$.queuedSubmission')='object'
@@ -620,7 +622,7 @@ function queueCommandNumberReferenced(
         json_extract(${evidence},'$.queuedSubmission.id'),
         json_extract(${evidence},'$.queuedSubmission.requestId')
       )
-    ) END LIMIT 1`)
+    )) END LIMIT 1`)
     .get(
       id,
       tail?.rootRequestId ?? null,
@@ -629,6 +631,7 @@ function queueCommandNumberReferenced(
       attachment?.origin ?? null,
       attachment?.item ?? null,
       attachment?.attempt ?? null,
+      Number(plainId),
     );
 }
 

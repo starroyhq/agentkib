@@ -8,12 +8,26 @@ export interface ComposerSendStateCopy {
   queuePausedDraft: string;
   queuePausedEmpty: string;
   queueAddPaused: string;
+  queueAddUnverified: string;
+  queueUnverifiedDraft: string;
+  queueUnverifiedEmpty: string;
   queueSteer: string;
   queueEmptyQueue: string;
+  queueEmptyHeld: string;
+  queueEmptyCompacting: string;
   queueEmptySteer: string;
+  queueEmptySteerPaused: string;
   queueCompactingAlternate: (shortcut: string) => string;
+  queueCompactingAlternatePaused: (shortcut: string) => string;
+  queueCompactingAlternateUnverified: (shortcut: string) => string;
+  queueSteerUnavailableAlternate: (shortcut: string) => string;
+  queueSteerUnavailableAlternatePaused: (shortcut: string) => string;
+  queueSteerUnavailableAlternateUnverified: (shortcut: string) => string;
+  queueQueueUnavailableAlternateSteer: (shortcut: string) => string;
   shortcutAlternate: (shortcut: string, action: string) => string;
   shortQueue: string;
+  shortQueuePaused: string;
+  shortQueueUnverified: string;
   shortSteer: string;
   progressSending: string;
   progressQueueing: string;
@@ -22,6 +36,8 @@ export interface ComposerSendStateCopy {
   progressSettingsWait: string;
   progressUploading: string;
   progressUploadingQueue: string;
+  progressUploadingSteer: string;
+  progressUploadingPending: string;
   progressStopping: string;
   progressResumingQueue: string;
   progressVerifying: string;
@@ -59,16 +75,36 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     queueAutoCount: (count) => `本轮运行中 · 发送后加入队列（已有 ${count} 条待发）`,
     queueCompacting: "正在整理上下文 · 发送后加入队列，完成后自动执行",
     queueHeldAuto: "已有待发队列 · 发送后排在后面依次执行",
-    queuePausedDraft: "队列已暂停 · 加入后需恢复队列才会发送",
+    queuePausedDraft: "队列已暂停 · 加入队列后需恢复队列才会发送",
     queuePausedEmpty: "队列已暂停 · 恢复后继续处理待发消息",
     queueAddPaused: "加入队列（队列已暂停）",
+    queueAddUnverified: "加入队列（状态待确认）",
+    queueUnverifiedDraft: "队列状态待确认 · 发送后加入队列，执行状态待重读确认",
+    queueUnverifiedEmpty: "队列状态待确认 · 输入内容可加入队列，执行状态待重读确认",
     queueSteer: "本轮运行中 · 发送后追加到当前轮次",
     queueEmptyQueue: "本轮运行中 · 输入内容可加入队列",
+    queueEmptyHeld: "已有待发队列 · 输入内容可排在后面依次执行",
+    queueEmptyCompacting: "正在整理上下文 · 输入内容可加入队列",
     queueEmptySteer: "本轮运行中 · 输入内容可追加到当前轮次",
+    queueEmptySteerPaused: "本轮运行中 · 输入内容可追加到当前轮次（队列已暂停）",
     queueCompactingAlternate: (shortcut) =>
       `正在整理上下文 · 暂不可追加，按 ${shortcut} 可加入队列`,
+    queueCompactingAlternatePaused: (shortcut) =>
+      `正在整理上下文 · 暂不可追加，按 ${shortcut} 加入已暂停队列（需恢复才发送）`,
+    queueCompactingAlternateUnverified: (shortcut) =>
+      `正在整理上下文 · 暂不可追加，按 ${shortcut} 可加入队列（状态待确认）`,
+    queueSteerUnavailableAlternate: (shortcut) =>
+      `本轮运行中 · 暂不可追加，按 ${shortcut} 可加入队列`,
+    queueSteerUnavailableAlternatePaused: (shortcut) =>
+      `本轮运行中 · 暂不可追加，按 ${shortcut} 加入已暂停队列（需恢复才发送）`,
+    queueSteerUnavailableAlternateUnverified: (shortcut) =>
+      `本轮运行中 · 暂不可追加，按 ${shortcut} 可加入队列（状态待确认）`,
+    queueQueueUnavailableAlternateSteer: (shortcut) =>
+      `本轮运行中 · 暂不可排队，按 ${shortcut} 可追加到当前轮次`,
     shortcutAlternate: (shortcut, action) => `${shortcut} ${action}`,
     shortQueue: "加入队列",
+    shortQueuePaused: "加入暂停队列",
+    shortQueueUnverified: "加入队列（待确认）",
     shortSteer: "追加到本轮",
     progressSending: "正在发送…",
     progressQueueing: "正在加入队列…",
@@ -77,6 +113,8 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     progressSettingsWait: "正在保存设置，完成后即可发送",
     progressUploading: "附件上传中，完成后即可发送",
     progressUploadingQueue: "附件上传中，完成后可加入队列",
+    progressUploadingSteer: "附件上传中，完成后可追加到当前轮次",
+    progressUploadingPending: "附件上传中…",
     progressStopping: "正在停止当前轮次…",
     progressResumingQueue: "正在恢复待发队列…",
     progressVerifying: "正在核验会话状态…",
@@ -112,16 +150,36 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     queueAutoCount: (count) => `本輪執行中 · 傳送後加入佇列（已有 ${count} 則待發）`,
     queueCompacting: "正在整理上下文 · 傳送後加入佇列，完成後自動執行",
     queueHeldAuto: "已有待發佇列 · 傳送後排在後面依序執行",
-    queuePausedDraft: "佇列已暫停 · 加入後需恢復佇列才會傳送",
+    queuePausedDraft: "佇列已暫停 · 加入佇列後需恢復佇列才會傳送",
     queuePausedEmpty: "佇列已暫停 · 恢復後繼續處理待發訊息",
     queueAddPaused: "加入佇列（佇列已暫停）",
+    queueAddUnverified: "加入佇列（狀態待確認）",
+    queueUnverifiedDraft: "佇列狀態待確認 · 傳送後加入佇列，執行狀態待重讀確認",
+    queueUnverifiedEmpty: "佇列狀態待確認 · 輸入內容可加入佇列，執行狀態待重讀確認",
     queueSteer: "本輪執行中 · 傳送後追加到目前輪次",
     queueEmptyQueue: "本輪執行中 · 輸入內容可加入佇列",
+    queueEmptyHeld: "已有待發佇列 · 輸入內容可排在後面依序執行",
+    queueEmptyCompacting: "正在整理上下文 · 輸入內容可加入佇列",
     queueEmptySteer: "本輪執行中 · 輸入內容可追加到目前輪次",
+    queueEmptySteerPaused: "本輪執行中 · 輸入內容可追加到目前輪次（佇列已暫停）",
     queueCompactingAlternate: (shortcut) =>
       `正在整理上下文 · 暫無法追加，按 ${shortcut} 可加入佇列`,
+    queueCompactingAlternatePaused: (shortcut) =>
+      `正在整理上下文 · 暫無法追加，按 ${shortcut} 加入已暫停佇列（需恢復才傳送）`,
+    queueCompactingAlternateUnverified: (shortcut) =>
+      `正在整理上下文 · 暫無法追加，按 ${shortcut} 可加入佇列（狀態待確認）`,
+    queueSteerUnavailableAlternate: (shortcut) =>
+      `本輪執行中 · 暫無法追加，按 ${shortcut} 可加入佇列`,
+    queueSteerUnavailableAlternatePaused: (shortcut) =>
+      `本輪執行中 · 暫無法追加，按 ${shortcut} 加入已暫停佇列（需恢復才傳送）`,
+    queueSteerUnavailableAlternateUnverified: (shortcut) =>
+      `本輪執行中 · 暫無法追加，按 ${shortcut} 可加入佇列（狀態待確認）`,
+    queueQueueUnavailableAlternateSteer: (shortcut) =>
+      `本輪執行中 · 暫無法排隊，按 ${shortcut} 可追加到目前輪次`,
     shortcutAlternate: (shortcut, action) => `${shortcut} ${action}`,
     shortQueue: "加入佇列",
+    shortQueuePaused: "加入暫停佇列",
+    shortQueueUnverified: "加入佇列（待確認）",
     shortSteer: "追加到本輪",
     progressSending: "正在傳送…",
     progressQueueing: "正在加入佇列…",
@@ -130,6 +188,8 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     progressSettingsWait: "正在儲存設定，完成後即可傳送",
     progressUploading: "附件上傳中，完成後即可傳送",
     progressUploadingQueue: "附件上傳中，完成後可加入佇列",
+    progressUploadingSteer: "附件上傳中，完成後可追加到目前輪次",
+    progressUploadingPending: "附件上傳中…",
     progressStopping: "正在停止目前輪次…",
     progressResumingQueue: "正在恢復待發佇列…",
     progressVerifying: "正在核驗對話狀態…",
@@ -168,21 +228,43 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     queuePausedDraft: "Queue paused · Queued messages wait until resumed",
     queuePausedEmpty: "Queue paused · Resume to continue queued messages",
     queueAddPaused: "Add to paused queue",
+    queueAddUnverified: "Add to queue (status unconfirmed)",
+    queueUnverifiedDraft: "Queue status unconfirmed · Sends to queue, execution pending refresh",
+    queueUnverifiedEmpty: "Queue status unconfirmed · Type to queue, execution pending refresh",
     queueSteer: "Turn running · Sends directly into this turn",
     queueEmptyQueue: "Turn running · Type to queue a follow-up",
+    queueEmptyHeld: "Queue active · Type to add to the back of the queue",
+    queueEmptyCompacting: "Compacting context · Type to queue a follow-up",
     queueEmptySteer: "Turn running · Type to add to this turn",
+    queueEmptySteerPaused: "Turn running · Type to add to this turn (queue paused)",
     queueCompactingAlternate: (shortcut) =>
       `Compacting context · Steer unavailable, press ${shortcut} to queue`,
+    queueCompactingAlternatePaused: (shortcut) =>
+      `Compacting context · Steer unavailable, press ${shortcut} to add to paused queue`,
+    queueCompactingAlternateUnverified: (shortcut) =>
+      `Compacting context · Steer unavailable, press ${shortcut} to queue (status unconfirmed)`,
+    queueSteerUnavailableAlternate: (shortcut) =>
+      `Turn running · Steer unavailable, press ${shortcut} to queue`,
+    queueSteerUnavailableAlternatePaused: (shortcut) =>
+      `Turn running · Steer unavailable, press ${shortcut} to add to paused queue`,
+    queueSteerUnavailableAlternateUnverified: (shortcut) =>
+      `Turn running · Steer unavailable, press ${shortcut} to queue (status unconfirmed)`,
+    queueQueueUnavailableAlternateSteer: (shortcut) =>
+      `Turn running · Queueing unavailable, press ${shortcut} to add to this turn`,
     shortcutAlternate: (shortcut, action) => `${shortcut} ${action}`,
     shortQueue: "Queue",
+    shortQueuePaused: "Queue (paused)",
+    shortQueueUnverified: "Queue (unconfirmed)",
     shortSteer: "Steer",
     progressSending: "Sending…",
     progressQueueing: "Adding to queue…",
     progressSteering: "Adding to current turn…",
     progressSettings: "Applying session settings…",
-    progressSettingsWait: "Saving settings · Sending resumes when done",
+    progressSettingsWait: "Saving settings · Ready to send when done",
     progressUploading: "Uploading attachments · Ready to send when done",
     progressUploadingQueue: "Uploading attachments · Ready to queue when done",
+    progressUploadingSteer: "Uploading attachments · Ready to add to this turn when done",
+    progressUploadingPending: "Uploading attachments…",
     progressStopping: "Stopping current turn…",
     progressResumingQueue: "Resuming queue…",
     progressVerifying: "Verifying session state…",
@@ -219,16 +301,36 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     queueAutoCount: (count) => `実行中 · キューに追加（待機中 ${count} 件）`,
     queueCompacting: "コンテキスト圧縮中 · キューに入り、完了後に自動実行",
     queueHeldAuto: "キュー待機中 · 送信すると末尾に追加して順次実行",
-    queuePausedDraft: "キュー一時停止 · 再開するまで送信されません",
+    queuePausedDraft: "キュー一時停止 · キューに追加したメッセージは再開するまで送信されません",
     queuePausedEmpty: "キュー一時停止 · 再開すると待機中のメッセージを続行します",
     queueAddPaused: "一時停止中のキューに追加",
+    queueAddUnverified: "キューに追加（状態未確認）",
+    queueUnverifiedDraft: "キュー状態未確認 · キューに追加（実行状態は再確認待ち）",
+    queueUnverifiedEmpty: "キュー状態未確認 · 入力するとキューに追加（実行状態は再確認待ち）",
     queueSteer: "実行中 · 現在のターンに追加送信します",
     queueEmptyQueue: "実行中 · 入力するとキューに追加できます",
+    queueEmptyHeld: "キュー待機中 · 入力すると末尾に追加して順次実行できます",
+    queueEmptyCompacting: "コンテキスト圧縮中 · 入力するとキューに追加できます",
     queueEmptySteer: "実行中 · 入力すると現在のターンに追加できます",
+    queueEmptySteerPaused: "実行中 · 入力すると現在のターンに追加できます（キューは一時停止中）",
     queueCompactingAlternate: (shortcut) =>
       `コンテキスト圧縮中 · 追加送信不可、${shortcut} でキューに追加`,
+    queueCompactingAlternatePaused: (shortcut) =>
+      `コンテキスト圧縮中 · 追加送信不可、${shortcut} で一時停止中のキューに追加（再開待ち）`,
+    queueCompactingAlternateUnverified: (shortcut) =>
+      `コンテキスト圧縮中 · 追加送信不可、${shortcut} でキューに追加（状態未確認）`,
+    queueSteerUnavailableAlternate: (shortcut) =>
+      `実行中 · 追加送信不可、${shortcut} でキューに追加`,
+    queueSteerUnavailableAlternatePaused: (shortcut) =>
+      `実行中 · 追加送信不可、${shortcut} で一時停止中のキューに追加（再開待ち）`,
+    queueSteerUnavailableAlternateUnverified: (shortcut) =>
+      `実行中 · 追加送信不可、${shortcut} でキューに追加（状態未確認）`,
+    queueQueueUnavailableAlternateSteer: (shortcut) =>
+      `実行中 · キュー追加不可、${shortcut} で現在のターンに追加`,
     shortcutAlternate: (shortcut, action) => `${shortcut} ${action}`,
     shortQueue: "キューに追加",
+    shortQueuePaused: "一時停止中キューへ",
+    shortQueueUnverified: "キュー追加（未確認）",
     shortSteer: "本ターンに追加",
     progressSending: "送信中…",
     progressQueueing: "キューに追加中…",
@@ -237,6 +339,8 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     progressSettingsWait: "設定を保存中 · 完了後に送信できます",
     progressUploading: "添付ファイルをアップロード中 · 完了後に送信できます",
     progressUploadingQueue: "添付ファイルをアップロード中 · 完了後にキュー追加できます",
+    progressUploadingSteer: "添付ファイルをアップロード中 · 完了後に現在のターンに追加できます",
+    progressUploadingPending: "添付ファイルをアップロード中…",
     progressStopping: "現在のターンを停止中…",
     progressResumingQueue: "キューを再開中…",
     progressVerifying: "会話の状態を確認中…",

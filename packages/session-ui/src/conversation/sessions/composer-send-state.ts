@@ -19,6 +19,7 @@ export const ALL_COMPOSER_SEND_SUBSTATES = [
   "ready-handoff",
   "queue-auto",
   "queue-paused",
+  "queue-unverified",
   "queue-steer",
   "queue-empty-running",
   "stopping",
@@ -58,6 +59,7 @@ export type ComposerSendSubstate = (typeof ALL_COMPOSER_SEND_SUBSTATES)[number];
 
 export type ComposerPrimarySendMode = "send" | "queue-add" | "steer";
 export type ComposerSendTone = "muted" | "info" | "teal" | "amber" | "red";
+export type QueuePauseEvidence = "active" | "paused" | "unverified";
 
 export interface ComposerSendPresentation {
   state: ComposerSendState;
@@ -105,6 +107,7 @@ export interface ComposerSendStateInput {
   steerReady: boolean;
   queueHeld: boolean;
   queuePaused: boolean;
+  queuePauseState?: QueuePauseEvidence;
   queuePendingCount: number;
   showResumePrimary: boolean;
   compacting: boolean;
@@ -202,6 +205,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     steerReady,
     queueHeld,
     queuePaused,
+    queuePauseState,
     queuePendingCount,
     showResumePrimary,
     compacting,
@@ -233,11 +237,18 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
 
   const selectedLive = live?.sessionId === selected ? live : undefined;
   const selectedCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
+  const pauseState: QueuePauseEvidence = queuePauseState ?? (queuePaused ? "paused" : "active");
   const shortcut = alternateFollowUpShortcut(isMacOS);
+  const shortQueueAction =
+    pauseState === "paused"
+      ? copy.shortQueuePaused
+      : pauseState === "unverified"
+        ? copy.shortQueueUnverified
+        : copy.shortQueue;
   const alternateHint = alternateAvailable
     ? copy.shortcutAlternate(
         shortcut,
-        alternateAction === "steer" ? copy.shortSteer : copy.shortQueue,
+        alternateAction === "steer" ? copy.shortSteer : shortQueueAction,
       )
     : undefined;
 
@@ -399,15 +410,22 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     return blocked("draft-attachment-failed", copy.blockedAttachmentFailed, { tone: "red" });
   }
   if (hasUploadingAttachments) {
+    const uploadFollowUp = followUpRequired && (followUp || queueHeld);
+    const uploadSteer = uploadFollowUp && runningAction === "steer" && steerReady && !compacting;
+    const uploadQueue = uploadFollowUp && !uploadSteer && queueAddGranted;
     return inProgress(
       "uploading",
-      followUpRequired && (followUp || queueHeld)
-        ? copy.progressUploadingQueue
-        : copy.progressUploading,
+      uploadSteer
+        ? copy.progressUploadingSteer
+        : uploadQueue
+          ? copy.progressUploadingQueue
+          : uploadFollowUp
+            ? copy.progressUploadingPending
+            : copy.progressUploading,
       {
         tone: "info",
         delayed: false,
-        primaryMode: followUpRequired && (followUp || queueHeld) ? "queue-add" : "send",
+        primaryMode: uploadSteer ? "steer" : uploadQueue ? "queue-add" : "send",
       },
     );
   }
@@ -433,16 +451,8 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     return blocked("draft-too-long", copy.blockedDraftTooLong, { tone: "red" });
   }
 
-  // 5. Verification / settings-write in-flight phases (U44: 300ms silent threshold).
-  if (settingsOnlyBlocked) {
-    return inProgress("verifying", copy.progressSettingsWait, { tone: "muted", delayed: true });
-  }
-  if (checkingFollowUp) {
-    return inProgress("verifying", copy.progressVerifying, { tone: "muted", delayed: true });
-  }
-
-  // 6. Local slash commands bypass turn follow-up gates.
-  if (localCommandReady && !draftEmpty) {
+  // 5. Permitted local slash commands bypass settings-write and turn follow-up gates (F4a).
+  if (localCommandReady && !draftEmpty && !compacting) {
     return {
       state: "ready",
       substate: "ready-command",
@@ -457,6 +467,14 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     };
   }
 
+  // 6. Verification / settings-write in-flight phases (U44: 300ms silent threshold).
+  if (settingsOnlyBlocked) {
+    return inProgress("verifying", copy.progressSettingsWait, { tone: "muted", delayed: true });
+  }
+  if (checkingFollowUp) {
+    return inProgress("verifying", copy.progressVerifying, { tone: "muted", delayed: true });
+  }
+
   // 7. Paused queue empty-draft resume primary action (P31).
   // State only the verified pause/resume fact; never promise that typing queues when idle
   // non-serial composers dispatch directly to `send` on Enter.
@@ -466,6 +484,48 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
       tone: "amber",
     });
   }
+
+  const alternateQueueOnly = (emptyDraft: boolean): ComposerSendPresentation => {
+    const hint = copy.shortcutAlternate(shortcut, shortQueueAction);
+    if (pauseState === "paused") {
+      return queue(
+        "queue-paused",
+        compacting
+          ? copy.queueCompactingAlternatePaused(shortcut)
+          : copy.queueSteerUnavailableAlternatePaused(shortcut),
+        {
+          primaryMode: "queue-add",
+          tone: "amber",
+          hint,
+        },
+      );
+    }
+    if (pauseState === "unverified") {
+      return queue(
+        "queue-unverified",
+        compacting
+          ? copy.queueCompactingAlternateUnverified(shortcut)
+          : copy.queueSteerUnavailableAlternateUnverified(shortcut),
+        {
+          primaryMode: "queue-add",
+          tone: "amber",
+          hint,
+        },
+      );
+    }
+    return queue(
+      emptyDraft ? "queue-empty-running" : "queue-auto",
+      compacting
+        ? copy.queueCompactingAlternate(shortcut)
+        : copy.queueSteerUnavailableAlternate(shortcut),
+      {
+        primaryMode: "queue-add",
+        tone: "info",
+        hint,
+        pulseDot: emptyDraft,
+      },
+    );
+  };
 
   // 8. Follow-up / queue phase (only when a real turn is active or a serial queue holds backlog).
   if (followUpRequired && (runningReady || followUp || queueHeld)) {
@@ -477,10 +537,18 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
           hint: alternateHint,
         });
       }
-      if (queuePaused) {
+      if (pauseState === "paused") {
         return queue("queue-paused", copy.queuePausedDraft, {
           primaryMode: "queue-add",
           tone: "amber",
+          hint: alternateHint,
+        });
+      }
+      if (pauseState === "unverified") {
+        return queue("queue-unverified", copy.queueUnverifiedDraft, {
+          primaryMode: "queue-add",
+          tone: "amber",
+          hint: alternateHint,
         });
       }
       const label = compacting
@@ -498,23 +566,61 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     }
 
     if (draftEmpty) {
-      if (queuePaused && queueAddGranted) {
-        return queue("queue-paused", copy.queuePausedDraft, {
-          primaryMode: "queue-add",
-          tone: "amber",
-        });
-      }
-      if (queueAddGranted || (steerReady && !compacting)) {
-        const prefersSteer = runningAction === "steer" && steerReady && !compacting;
+      // Evaluate the actual primary follow-up action first so paused queues never hide steer (F1a).
+      const primarySteerAvailable = runningAction === "steer" && steerReady && !compacting;
+      if (primarySteerAvailable) {
         return queue(
           "queue-empty-running",
-          prefersSteer ? copy.queueEmptySteer : copy.queueEmptyQueue,
+          pauseState === "paused" ? copy.queueEmptySteerPaused : copy.queueEmptySteer,
           {
-            primaryMode: prefersSteer ? "steer" : "queue-add",
-            tone: prefersSteer ? "teal" : "info",
+            primaryMode: "steer",
+            tone: "teal",
             pulseDot: true,
           },
         );
+      }
+      const primaryQueueAvailable = runningAction === "queue-add" && queueAddGranted;
+      if (primaryQueueAvailable) {
+        if (pauseState === "paused") {
+          return queue("queue-paused", copy.queuePausedDraft, {
+            primaryMode: "queue-add",
+            tone: "amber",
+          });
+        }
+        if (pauseState === "unverified") {
+          return queue("queue-unverified", copy.queueUnverifiedEmpty, {
+            primaryMode: "queue-add",
+            tone: "amber",
+          });
+        }
+        if (!followUp && queueHeld) {
+          return queue("queue-empty-running", copy.queueEmptyHeld, {
+            primaryMode: "queue-add",
+            tone: "info",
+            pulseDot: false,
+          });
+        }
+        return queue(
+          "queue-empty-running",
+          compacting ? copy.queueEmptyCompacting : copy.queueEmptyQueue,
+          {
+            primaryMode: "queue-add",
+            tone: "info",
+            pulseDot: true,
+          },
+        );
+      }
+      // Primary follow-up is unavailable; surface alternate shortcut honestly when granted.
+      if (runningAction === "steer" && queueAddGranted) {
+        return alternateQueueOnly(true);
+      }
+      if (runningAction === "queue-add" && !queueAddGranted && steerReady && !compacting) {
+        return queue("queue-empty-running", copy.queueQueueUnavailableAlternateSteer(shortcut), {
+          primaryMode: "steer",
+          tone: "teal",
+          pulseDot: true,
+          hint: copy.shortcutAlternate(shortcut, copy.shortSteer),
+        });
       }
       const deniedByAccess = accessDeniedCopy(access, copy);
       if (deniedByAccess) {
@@ -536,12 +642,25 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
       );
     }
 
-    // Non-empty draft that cannot follow up right now.
-    if (compacting && runningAction === "steer" && queueAddReady) {
-      return queue("queue-auto", copy.queueCompactingAlternate(shortcut), {
-        primaryMode: "queue-add",
-        tone: "info",
-        hint: copy.shortcutAlternate(shortcut, copy.shortQueue),
+    // Non-empty draft that cannot run the primary follow-up action right now.
+    if (
+      runningAction === "steer" &&
+      queueAddReady &&
+      (alternateAvailable || (compacting && !busy))
+    ) {
+      return alternateQueueOnly(false);
+    }
+    if (
+      runningAction === "queue-add" &&
+      !queueAddGranted &&
+      alternateAvailable &&
+      alternateAction === "steer" &&
+      !compacting
+    ) {
+      return queue("queue-steer", copy.queueQueueUnavailableAlternateSteer(shortcut), {
+        primaryMode: "steer",
+        tone: "teal",
+        hint: copy.shortcutAlternate(shortcut, copy.shortSteer),
       });
     }
     if (queueAddGranted && !queueDraftAllowed) {

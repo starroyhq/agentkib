@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PreferencesDialog,
   SendWhileRunningProvider,
+  composerSendStateCopy,
   type SendWhileRunning,
 } from "@agentkib/session-ui";
 import { dictionaries } from "@/features/conversation/i18n";
@@ -73,7 +74,7 @@ function renderComposer(message = "Draft message", mode?: SendWhileRunning) {
       <SessionComposer />
     ),
   );
-  const input = screen.getByRole("textbox", { name: "Message" });
+  const input = screen.getByRole("textbox", { name: doubles.session.t?.message ?? "Message" });
   fireEvent.change(input, { target: { value: message } });
   return { ...view, input, form: input.closest("form")! };
 }
@@ -457,7 +458,7 @@ describe("composer sending shortcuts", () => {
         </SendWhileRunningProvider>,
       );
       const copy = sessionCopy["en-US"];
-      const input = screen.getByRole("textbox", { name: "Message" });
+      const input = screen.getByRole("textbox", { name: doubles.session.t?.message ?? "Message" });
       const label = preference === "queue" ? copy.queueAdd : copy.steer;
       fireEvent.change(input, { target: { value: "Keep this draft through the failed read" } });
       expect(
@@ -526,7 +527,7 @@ describe("composer sending shortcuts", () => {
       </SendWhileRunningProvider>
     );
     const view = render(conversation("old-boot"));
-    const input = screen.getByRole("textbox", { name: "Message" });
+    const input = screen.getByRole("textbox", { name: doubles.session.t?.message ?? "Message" });
     fireEvent.change(input, { target: { value: "Follow-up" } });
     expect(await screen.findByRole("button", { name: sessionCopy["en-US"].steer })).toBeEnabled();
 
@@ -917,5 +918,94 @@ describe("composer sending shortcuts", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       sessionReason("en-US", "devin-run-stopped", "web").text,
     );
+  });
+
+  it("F1a (paired Web): keeps Japanese running paused steer copy truthful from empty draft through Enter (steer) and Ctrl+Enter (queue-add)", async () => {
+    doubles.session.locale = "ja-JP";
+    doubles.session.t = {
+      ...doubles.session.t!,
+      message: "メッセージを入力",
+      send: "送信",
+      stop: "停止",
+    };
+    doubles.session.current = {
+      id: "session",
+      agent: "claude-code",
+    } as SessionController["current"];
+    doubles.session.canSend = false;
+    doubles.session.canStop = true;
+    doubles.session.access = {
+      ...doubles.session.access!,
+      status: "approved",
+      experimentalEnabled: true,
+      bootId: "boot-web",
+      device: {
+        ...doubles.session.access!.device!,
+        id: "web-1",
+        accessMode: "full",
+        send: true,
+        advancedControl: true,
+      },
+    };
+    doubles.session.live = {
+      sessionId: "session",
+      revision: 1,
+      sendEnabled: false,
+      stopEnabled: true,
+      status: "running",
+      executionMode: "claude-managed",
+      executionLocation: "agentkib",
+      turnId: "turn-web-ja",
+      schedule: { paused: true, reason: "user-paused", revision: 2 },
+      approvals: [],
+      questions: [],
+    } as SessionController["live"];
+    doubles.session.capabilities = {
+      sessionId: "session",
+      features: {
+        send: { available: true },
+        stop: { available: true },
+        steer: { available: true },
+        "queue-add": { available: true },
+        "queue-list": { available: true },
+        "queue-resume": { available: true },
+      },
+    } as SessionController["capabilities"];
+    doubles.session.client = {
+      sessionQueue: vi.fn().mockResolvedValue({
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q1", status: "pending", text: "待機中" }],
+      }),
+    } as unknown as SessionController["client"];
+
+    const { input } = renderComposer("", "steer");
+    await waitFor(() =>
+      expect(document.querySelector('[data-slot="composer-send-state"]')).toHaveTextContent(
+        composerSendStateCopy["ja-JP"].queueEmptySteerPaused,
+      ),
+    );
+    expect(document.querySelector('[data-slot="composer-send-state"]')).not.toHaveTextContent(
+      /再開するまで送信されません/,
+    );
+
+    fireEvent.change(input, { target: { value: "今すぐ追加" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(doubles.runSessionAction).toHaveBeenNthCalledWith(1, "steer", {
+        text: "今すぐ追加",
+        turnId: "turn-web-ja",
+      }),
+    );
+
+    fireEvent.change(input, { target: { value: "一時停止キューへ" } });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(doubles.runSessionAction).toHaveBeenNthCalledWith(2, "queue-add", {
+        text: "一時停止キューへ",
+      }),
+    );
+    expect(doubles.control).not.toHaveBeenCalled();
   });
 });

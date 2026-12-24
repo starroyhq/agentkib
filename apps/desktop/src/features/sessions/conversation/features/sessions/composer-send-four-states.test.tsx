@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
@@ -37,6 +38,7 @@ const doubles = vi.hoisted(() => ({
   control: vi.fn(),
   runSessionAction: vi.fn(),
   upload: vi.fn(),
+  open: vi.fn(),
   flushModelDraft: undefined as (() => Promise<boolean> | undefined) | undefined,
   setResources: undefined as ((resources: SessionResource[]) => void) | undefined,
 }));
@@ -70,7 +72,7 @@ vi.mock("@agentkib/session-ui", async (importOriginal) => ({
     doubles.setResources = setResources;
     if (controlsRef) {
       controlsRef.current = {
-        open: () => false,
+        open: (target?: string) => doubles.open(target),
         plan: () => false,
         flushModelDraft: () => doubles.flushModelDraft?.(),
       };
@@ -254,6 +256,7 @@ describe("composer send four-state presentation", () => {
     localStorage.removeItem("agentkib.send-while-running");
     doubles.flushModelDraft = undefined;
     doubles.setResources = undefined;
+    doubles.open.mockReset().mockReturnValue(false);
     doubles.control.mockResolvedValue(true);
     doubles.runSessionAction.mockResolvedValue({ accepted: true });
     doubles.session = defaultSession("zh-CN");
@@ -543,6 +546,9 @@ describe("composer send four-state presentation", () => {
         expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
         expect(statusBar()).toHaveAttribute("data-tone", "amber");
         expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedDraft);
+        expect(
+          statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
+        ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortSteer);
 
         fireEvent.keyDown(input, { key: "Enter" });
         await flushMicrotasks();
@@ -551,6 +557,587 @@ describe("composer send four-state presentation", () => {
         expect(doubles.control).not.toHaveBeenCalled();
       },
     );
+
+    it.each([
+      {
+        locale: "zh-CN" as const,
+        steerEmptyMatch: /追加到当前轮次.*队列已暂停/,
+        steerEmptyForbid: /恢复队列才会发送|再開するまで送信されません/,
+        pausedDraftSubject: /队列已暂停.*加入队列后需恢复队列才会发送/,
+        pausedAltHint: /加入暂停队列/,
+      },
+      {
+        locale: "zh-Hant" as const,
+        steerEmptyMatch: /追加到目前輪次.*佇列已暫停/,
+        steerEmptyForbid: /恢復佇列才會傳送|再開するまで送信されません/,
+        pausedDraftSubject: /佇列已暫停.*加入佇列後需恢復佇列才會傳送/,
+        pausedAltHint: /加入暫停佇列/,
+      },
+      {
+        locale: "en-US" as const,
+        steerEmptyMatch: /add to this turn.*queue paused/i,
+        steerEmptyForbid: /wait until resumed/i,
+        pausedDraftSubject: /Queue paused.*Queued messages wait until resumed/,
+        pausedAltHint: /Queue \(paused\)/,
+      },
+      {
+        locale: "ja-JP" as const,
+        steerEmptyMatch: /現在のターンに追加できます.*キューは一時停止中/,
+        steerEmptyForbid: /再開するまで送信されません/,
+        pausedDraftSubject:
+          /キュー一時停止.*キューに追加したメッセージは再開するまで送信されません/,
+        pausedAltHint: /一時停止中キューへ/,
+      },
+    ])(
+      "F1a (C-15/16/19/20): aligns running paused queue copy, entries (Enter/mouse/shortcut), and subject across $locale for steer vs queue",
+      async ({ locale, steerEmptyMatch, steerEmptyForbid, pausedDraftSubject, pausedAltHint }) => {
+        for (const [agent, executionMode] of [
+          ["claude-code", "claude-managed"],
+          ["codex", "codex-managed"],
+          ["deepseek-harness", undefined],
+        ] as const) {
+          for (const preference of ["steer", "queue"] as const) {
+            cleanup();
+            vi.clearAllMocks();
+            doubles.control.mockResolvedValue(true);
+            doubles.runSessionAction.mockResolvedValue({ accepted: true });
+            doubles.session = defaultSession(locale);
+            doubles.session.current = {
+              id: "session",
+              agent,
+              availability: "readable",
+              workspace_id: "workspace",
+            } as SessionController["current"];
+            doubles.session.canSend = false;
+            doubles.session.canStop = true;
+            doubles.session.sendAdmissionPhase = "denied";
+            doubles.session.live = {
+              ...doubles.session.live!,
+              status: "running",
+              executionMode,
+              executionLocation: "agentkib",
+              turnId: "turn-f1a",
+              sendEnabled: false,
+              stopEnabled: true,
+              schedule: { paused: true, reason: "user-paused", revision: 4 },
+            };
+            const queueRead = deferred<{
+              sessionId: string;
+              paused: boolean;
+              requiresResume: boolean;
+              data: { id: string; status: string; text: string }[];
+            }>();
+            doubles.session.client!.sessionQueue = vi.fn().mockReturnValue(queueRead.promise);
+            const pref = deferred<{ preference: SendWhileRunning }>();
+
+            const { form, input, statusBar, primaryButton } = renderComposer("", {
+              preferencePromise: pref.promise,
+            });
+            await act(async () => {
+              pref.resolve({ preference });
+              queueRead.resolve({
+                sessionId: "session",
+                paused: true,
+                requiresResume: true,
+                data: [{ id: "q1", status: "pending", text: "Old paused item" }],
+              });
+              await Promise.all([pref.promise, queueRead.promise]);
+            });
+            await flushMicrotasks();
+
+            // 1. Empty draft in running + paused state
+            expect(primaryButton()).toHaveAttribute("data-kind", "stop");
+            if (preference === "steer") {
+              expectMountedState(form, "queue", "queue-empty-running");
+              expect(statusBar()).toHaveAttribute("data-tone", "teal");
+              expect(statusBar()).toHaveTextContent(steerEmptyMatch);
+              expect(statusBar()).not.toHaveTextContent(steerEmptyForbid);
+            } else {
+              expectMountedState(form, "queue", "queue-paused");
+              expect(statusBar()).toHaveAttribute("data-tone", "amber");
+              expect(statusBar()).toHaveTextContent(pausedDraftSubject);
+            }
+
+            // 2. Type into SAME mounted form -> check primary copy, button label/title, hint, Enter, Mouse, Alternate shortcut
+            fireEvent.change(input, { target: { value: "first-entry" } });
+            if (preference === "steer") {
+              expectMountedState(form, "queue", "queue-steer");
+              expect(primaryButton()).toHaveAttribute("data-send-mode", "steer");
+              expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy[locale].steer);
+              expect(primaryButton()?.getAttribute("title")).toContain(
+                composerSendStateCopy[locale].queueAddPaused,
+              );
+              expect(
+                statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
+              ).toHaveTextContent(pausedAltHint);
+
+              // Enter -> steer
+              fireEvent.keyDown(input, { key: "Enter" });
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(1, "steer", {
+                text: "first-entry",
+                turnId: "turn-f1a",
+              });
+
+              // Mouse click -> steer
+              fireEvent.change(input, { target: { value: "mouse-steer" } });
+              fireEvent.click(primaryButton()!);
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(2, "steer", {
+                text: "mouse-steer",
+                turnId: "turn-f1a",
+              });
+
+              // Alternate shortcut -> queue-add into paused queue
+              fireEvent.change(input, { target: { value: "alt-queue" } });
+              fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(3, "queue-add", {
+                text: "alt-queue",
+              });
+            } else {
+              expectMountedState(form, "queue", "queue-paused");
+              expect(primaryButton()).toHaveAttribute("data-send-mode", "queue-add");
+              expect(primaryButton()).toHaveAttribute(
+                "aria-label",
+                composerSendStateCopy[locale].queueAddPaused,
+              );
+              expect(primaryButton()?.getAttribute("title")).toContain(sessionCopy[locale].steer);
+              expect(
+                statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
+              ).toHaveTextContent(composerSendStateCopy[locale].shortSteer);
+
+              // Enter -> queue-add
+              fireEvent.keyDown(input, { key: "Enter" });
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(1, "queue-add", {
+                text: "first-entry",
+              });
+
+              // Mouse click -> queue-add
+              fireEvent.change(input, { target: { value: "mouse-queue" } });
+              fireEvent.click(primaryButton()!);
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(2, "queue-add", {
+                text: "mouse-queue",
+              });
+
+              // Alternate shortcut -> steer
+              fireEvent.change(input, { target: { value: "alt-steer" } });
+              fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+              await flushMicrotasks();
+              expect(doubles.runSessionAction).toHaveBeenNthCalledWith(3, "steer", {
+                text: "alt-steer",
+                turnId: "turn-f1a",
+              });
+            }
+            expect(doubles.control).not.toHaveBeenCalled();
+          }
+        }
+      },
+    );
+
+    it("F1b (C-11/12/21) & M-04 (C-07): keeps unverified serial queue re-reads out of automatic-execution promises and keeps idle unpaused backlog out of running copy", async () => {
+      for (const [agent, executionMode] of [
+        ["devin", "devin-print"],
+        ["antigravity", "acp-managed"],
+      ] as const) {
+        cleanup();
+        vi.clearAllMocks();
+        doubles.control.mockResolvedValue(true);
+        doubles.runSessionAction.mockResolvedValue({ accepted: true });
+        doubles.session = defaultSession("en-US");
+        doubles.session.current = {
+          id: "session",
+          agent,
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "idle",
+          executionMode,
+          sendEnabled: true,
+        };
+
+        type QueueResponse = {
+          sessionId: string;
+          paused: boolean;
+          data: {
+            id: string;
+            status: "pending" | "claimed" | "dispatched" | "unknown";
+            text: string;
+          }[];
+        };
+        const read1 = deferred<QueueResponse>();
+        let nextQueueRead: Promise<QueueResponse> = read1.promise;
+        doubles.session.client!.sessionQueue = vi.fn(() => nextQueueRead);
+
+        const { form, input, statusBar, primaryButton, rerender } = renderComposer("");
+        // 1. Fresh paused read
+        await act(async () => {
+          read1.resolve({
+            sessionId: "session",
+            paused: true,
+            data: [{ id: "q1", status: "pending", text: "Already waiting" }],
+          });
+          await read1.promise;
+        });
+        await flushMicrotasks();
+
+        fireEvent.change(input, { target: { value: "Queued follow-up" } });
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["en-US"].queueAddPaused,
+        );
+
+        // 2. Trigger queue invalidation -> second read PENDING (hangs)
+        const read2Pending = deferred<QueueResponse>();
+        nextQueueRead = read2Pending.promise;
+        act(() => {
+          publishSessionInvalidation(doubles.session.client!, "session", ["queue"]);
+        });
+        await flushMicrotasks();
+        expectMountedState(form, "queue", "queue-unverified");
+        expect(statusBar()).toHaveAttribute("data-tone", "amber");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedDraft);
+        expect(statusBar()).not.toHaveTextContent(/Queue active/);
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["en-US"].queueAddUnverified,
+        );
+        expect(primaryButton()?.getAttribute("aria-label")).not.toMatch(/automatic execution/i);
+
+        // Empty draft during unverified re-read must also stay queue-unverified
+        fireEvent.change(input, { target: { value: "" } });
+        expectMountedState(form, "queue", "queue-unverified");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedEmpty);
+
+        // Enter during pending re-read still queues once without claiming auto-execution
+        fireEvent.change(input, { target: { value: "During pending re-read" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledTimes(1);
+        expect(doubles.runSessionAction.mock.calls[0]?.[0]).toBe("queue-add");
+
+        // 3. Trigger invalidation -> third read FAILS (rejects)
+        const read3Fail = deferred<QueueResponse>();
+        nextQueueRead = read3Fail.promise;
+        act(() => {
+          publishSessionInvalidation(doubles.session.client!, "session", ["queue"]);
+        });
+        await act(async () => {
+          read3Fail.reject(new Error("Queue reload failed"));
+          await read3Fail.promise.catch(() => {});
+        });
+        await flushMicrotasks();
+        fireEvent.change(input, { target: { value: "During failed re-read" } });
+        expectMountedState(form, "queue", "queue-unverified");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedDraft);
+        expect(statusBar()).not.toHaveTextContent(/Queue active/);
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["en-US"].queueAddUnverified,
+        );
+        expect(primaryButton()?.getAttribute("aria-label")).not.toMatch(/automatic execution/i);
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledTimes(2);
+        expect(doubles.runSessionAction.mock.calls[1]?.[0]).toBe("queue-add");
+
+        // 4. Positive control: independent fresh paused schedule overrides failed queue read
+        const readOnSchedule = deferred<QueueResponse>();
+        nextQueueRead = readOnSchedule.promise;
+        doubles.session.live = {
+          ...doubles.session.live!,
+          schedule: { paused: true, reason: "user-paused", revision: 5 },
+        };
+        rerender(<SessionComposer />);
+        fireEvent.change(input, { target: { value: "Schedule confirms pause" } });
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["en-US"].queueAddPaused,
+        );
+
+        // Clear schedule and confirm fresh fourth read (paused=true)
+        const read4Paused = deferred<QueueResponse>();
+        nextQueueRead = read4Paused.promise;
+        doubles.session.live = { ...doubles.session.live!, schedule: undefined };
+        rerender(<SessionComposer />);
+        await act(async () => {
+          read4Paused.resolve({
+            sessionId: "session",
+            paused: true,
+            data: [{ id: "q1", status: "pending", text: "Already waiting" }],
+          });
+          await read4Paused.promise;
+        });
+        await flushMicrotasks();
+        expectMountedState(form, "queue", "queue-paused");
+        expect(primaryButton()).toHaveAttribute(
+          "aria-label",
+          composerSendStateCopy["en-US"].queueAddPaused,
+        );
+
+        // 5. Negative control + M-04 (C-07): fresh fifth read confirms unpaused backlog -> active copy, empty draft must NOT say "Turn running"
+        const read5Active = deferred<QueueResponse>();
+        nextQueueRead = read5Active.promise;
+        act(() => {
+          publishSessionInvalidation(doubles.session.client!, "session", ["queue"]);
+        });
+        await act(async () => {
+          read5Active.resolve({
+            sessionId: "session",
+            paused: false,
+            data: [{ id: "q1", status: "pending", text: "Already waiting" }],
+          });
+          await read5Active.promise;
+        });
+        await flushMicrotasks();
+        expectMountedState(form, "queue", "queue-auto");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueHeldAuto);
+        expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["en-US"].queueAdd);
+
+        // M-04: idle unpaused backlog with empty draft -> "Queue active", NOT "Turn running", no pulse dot
+        fireEvent.change(input, { target: { value: "" } });
+        expectMountedState(form, "queue", "queue-empty-running");
+        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueEmptyHeld);
+        expect(statusBar()).not.toHaveTextContent(/Turn running|本轮运行中|実行中/);
+        expect(
+          statusBar()?.querySelector('[data-slot="composer-send-state-dot"]'),
+        ).not.toHaveAttribute("data-pulse");
+        expect(doubles.control).not.toHaveBeenCalled();
+      }
+    });
+
+    it("M-05 & M-06 (C-23/24): surfaces single-side follow-up shortcut honestly instead of falling into running-no-queue or lying on empty draft", async () => {
+      // C-23: preference=steer, steer unavailable, queue-add granted -> Enter no-op, Ctrl+Enter queues (across active/paused/unverified)
+      for (const mode of ["active", "paused", "unverified"] as const) {
+        cleanup();
+        vi.clearAllMocks();
+        doubles.runSessionAction.mockResolvedValue({ accepted: true });
+        doubles.session = defaultSession("zh-CN");
+        doubles.session.current = {
+          id: "session",
+          agent: "claude-code",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.canSend = false;
+        doubles.session.canStop = true;
+        doubles.session.sendAdmissionPhase = "denied";
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "running",
+          executionMode: "claude-managed",
+          executionLocation: "agentkib",
+          turnId: "turn-c23",
+          sendEnabled: false,
+          stopEnabled: true,
+          schedule:
+            mode === "paused" ? { paused: true, reason: "user-paused", revision: 2 } : undefined,
+        };
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          features: {
+            ...doubles.session.capabilities!.features,
+            steer: { available: false },
+            "queue-add": { available: true },
+          },
+        };
+        if (mode === "unverified") {
+          doubles.session.client!.sessionQueue = vi
+            .fn()
+            .mockRejectedValue(new Error("queue read error"));
+        }
+        const pref = deferred<{ preference: SendWhileRunning }>();
+        const { form, input, statusBar } = renderComposer("", { preferencePromise: pref.promise });
+        await act(async () => {
+          pref.resolve({ preference: "steer" });
+          await pref.promise;
+        });
+        await flushMicrotasks();
+
+        const expectedSubstate =
+          mode === "paused"
+            ? "queue-paused"
+            : mode === "unverified"
+              ? "queue-unverified"
+              : "queue-empty-running";
+        expectMountedState(form, "queue", expectedSubstate);
+        expect(statusBar()).toHaveTextContent(/暂不可追加/);
+        expect(statusBar()).not.toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
+
+        fireEvent.change(input, { target: { value: "shortcut-queue" } });
+        expectMountedState(form, "queue", mode === "active" ? "queue-auto" : expectedSubstate);
+        expect(statusBar()).toHaveTextContent(/暂不可追加/);
+        expect(statusBar()).not.toHaveTextContent(
+          composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
+        );
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+          text: "shortcut-queue",
+        });
+      }
+
+      // C-24: preference=queue, queue-add unavailable, steer granted -> Enter no-op, Ctrl+Enter steers
+      cleanup();
+      vi.clearAllMocks();
+      doubles.runSessionAction.mockResolvedValue({ accepted: true });
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.current = {
+        id: "session",
+        agent: "codex",
+        availability: "readable",
+        workspace_id: "workspace",
+      } as SessionController["current"];
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionMode: "codex-managed",
+        executionLocation: "agentkib",
+        turnId: "turn-c24",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: false },
+          steer: { available: true },
+        },
+      };
+      const prefQueue = deferred<{ preference: SendWhileRunning }>();
+      const c24 = renderComposer("", { preferencePromise: prefQueue.promise });
+      await act(async () => {
+        prefQueue.resolve({ preference: "queue" });
+        await prefQueue.promise;
+      });
+      await flushMicrotasks();
+      expectMountedState(c24.form, "queue", "queue-empty-running");
+      expect(c24.statusBar()).toHaveTextContent(/暂不可排队/);
+      expect(c24.statusBar()).not.toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
+
+      fireEvent.change(c24.input, { target: { value: "shortcut-steer" } });
+      expectMountedState(c24.form, "queue", "queue-steer");
+      expect(c24.statusBar()).toHaveTextContent(/暂不可排队/);
+      fireEvent.keyDown(c24.input, { key: "Enter" });
+      await flushMicrotasks();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(c24.input, { key: "Enter", ctrlKey: true });
+      await flushMicrotasks();
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("steer", {
+        text: "shortcut-steer",
+        turnId: "turn-c24",
+      });
+    });
+
+    it("M-07 (C-25/26): aligns compacting empty & non-empty copy across steer/queue preferences and all 3 pause states", async () => {
+      // C-25: compacting + queue preference + empty draft -> queueEmptyCompacting (not "本轮运行中")
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        activity: "compacting",
+        executionLocation: "agentkib",
+        turnId: "turn-compact",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      const prefQ = deferred<{ preference: SendWhileRunning }>();
+      const compactQueue = renderComposer("", { preferencePromise: prefQ.promise });
+      await act(async () => {
+        prefQ.resolve({ preference: "queue" });
+        await prefQ.promise;
+      });
+      await flushMicrotasks();
+      expectMountedState(compactQueue.form, "queue", "queue-empty-running");
+      expect(compactQueue.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].queueEmptyCompacting,
+      );
+      expect(compactQueue.statusBar()).not.toHaveTextContent(/本轮运行中/);
+
+      // C-26: compacting + steer preference across active/paused/unverified -> Enter no-op, Ctrl+Enter queues
+      for (const mode of ["active", "paused", "unverified"] as const) {
+        cleanup();
+        vi.clearAllMocks();
+        doubles.runSessionAction.mockResolvedValue({ accepted: true });
+        doubles.session = defaultSession("zh-CN");
+        doubles.session.canSend = false;
+        doubles.session.canStop = true;
+        doubles.session.sendAdmissionPhase = "denied";
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "running",
+          activity: "compacting",
+          executionLocation: "agentkib",
+          turnId: "turn-compact-steer",
+          sendEnabled: false,
+          stopEnabled: true,
+          schedule:
+            mode === "paused" ? { paused: true, reason: "user-paused", revision: 6 } : undefined,
+        };
+        if (mode === "unverified") {
+          doubles.session.client!.sessionQueue = vi
+            .fn()
+            .mockRejectedValue(new Error("queue unavailable"));
+        }
+        const prefS = deferred<{ preference: SendWhileRunning }>();
+        const view = renderComposer("", { preferencePromise: prefS.promise });
+        await act(async () => {
+          prefS.resolve({ preference: "steer" });
+          await prefS.promise;
+        });
+        await flushMicrotasks();
+
+        const expectedEmptySubstate =
+          mode === "paused"
+            ? "queue-paused"
+            : mode === "unverified"
+              ? "queue-unverified"
+              : "queue-empty-running";
+        expectMountedState(view.form, "queue", expectedEmptySubstate);
+        expect(view.statusBar()).toHaveTextContent(/正在整理上下文.*暂不可追加/);
+        if (mode === "paused") {
+          expect(view.statusBar()).toHaveAttribute("data-tone", "amber");
+          expect(view.statusBar()).toHaveTextContent(/已暂停队列/);
+        } else if (mode === "unverified") {
+          expect(view.statusBar()).toHaveAttribute("data-tone", "amber");
+          expect(view.statusBar()).toHaveTextContent(/状态待确认/);
+        }
+
+        fireEvent.change(view.input, { target: { value: "compact-alt" } });
+        expectMountedState(
+          view.form,
+          "queue",
+          mode === "active" ? "queue-auto" : expectedEmptySubstate,
+        );
+        fireEvent.keyDown(view.input, { key: "Enter" });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(view.input, { key: "Enter", ctrlKey: true });
+        await flushMicrotasks();
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+          text: "compact-alt",
+        });
+      }
+    });
 
     it("F1: keeps Devin serial backlog behavior distinct for unpaused vs paused queues in continuous flow", async () => {
       for (const paused of [false, true]) {
@@ -1074,6 +1661,209 @@ describe("composer send four-state presentation", () => {
       expect(primaryButton()).toHaveAttribute("data-kind", "stop");
       expect(primaryButton()).toBeEnabled();
       expect(primaryButton()).not.toHaveAttribute("aria-busy");
+    });
+
+    it("F4a (C-28/29/30) & M-08 (C-31): keeps permitted /model mouse & Enter clickable at 0/299/300/301ms during settingsOnlyBlocked & checkingFollowUp, and blocks /model during compacting", () => {
+      vi.useFakeTimers();
+      doubles.open.mockReturnValue(true);
+      doubles.session.canSend = false;
+      doubles.session.settingsOnlyBlocked = true;
+      doubles.session.busy = false;
+      doubles.session.sendAdmissionPhase = "allowed";
+
+      // Check 0ms, 299ms, 300ms, 301ms for mouse click & Enter on /model
+      for (const elapsed of [0, 299, 300, 301] as const) {
+        cleanup();
+        doubles.open.mockClear().mockReturnValue(true);
+        doubles.control.mockClear();
+        doubles.runSessionAction.mockClear();
+
+        const view = renderComposer("/model");
+        if (elapsed > 0) {
+          act(() => {
+            vi.advanceTimersByTime(elapsed);
+          });
+        }
+        expectMountedState(view.form, "ready", "ready-command");
+        expect(view.statusBar()).toBeNull();
+        expect(view.primaryButton()).toBeEnabled();
+        expect(view.primaryButton()).not.toHaveAttribute("aria-busy");
+        expect(view.primaryButton()?.querySelector("svg.lucide-arrow-up")).not.toBeNull();
+
+        fireEvent.click(view.primaryButton()!);
+        expect(doubles.open).toHaveBeenCalledExactlyOnceWith("models");
+        expect(view.input).toHaveValue("");
+        expect(doubles.control).not.toHaveBeenCalled();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        // Enter also opens the panel at the exact same timestamp
+        doubles.open.mockClear();
+        fireEvent.change(view.input, { target: { value: "/model" } });
+        fireEvent.keyDown(view.input, { key: "Enter" });
+        expect(doubles.open).toHaveBeenCalledExactlyOnceWith("models");
+        expect(view.input).toHaveValue("");
+        expect(doubles.control).not.toHaveBeenCalled();
+      }
+
+      // Contrast: ordinary text during settingsOnlyBlocked still disables button & shows spinner at 301ms
+      cleanup();
+      doubles.session = defaultSession("en-US");
+      doubles.session.canSend = false;
+      doubles.session.settingsOnlyBlocked = true;
+      doubles.session.busy = false;
+      const ordinary = renderComposer("Ordinary draft during settings save");
+      act(() => {
+        vi.advanceTimersByTime(301);
+      });
+      expectMountedState(ordinary.form, "in-progress", "verifying");
+      expect(ordinary.primaryButton()).toBeDisabled();
+      expect(ordinary.primaryButton()).toHaveAttribute("aria-busy", "true");
+      expect(ordinary.statusBar()).toHaveTextContent("Saving settings · Ready to send when done");
+      expect(ordinary.statusBar()).not.toHaveTextContent(/Sending resumes/);
+
+      // After settings save completes, ordinary text returns to ready-direct
+      doubles.session.settingsOnlyBlocked = false;
+      doubles.session.canSend = true;
+      ordinary.rerender(<SessionComposer />);
+      expectMountedState(ordinary.form, "ready", "ready-direct");
+      expect(ordinary.primaryButton()).toBeEnabled();
+      expect(ordinary.primaryButton()).not.toHaveAttribute("aria-busy");
+
+      // C-29: checkingFollowUp + /model stays ready-command and clickable at 301ms
+      cleanup();
+      doubles.open.mockClear().mockReturnValue(true);
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionLocation: "agentkib",
+        turnId: "turn-cmd-check",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      const neverSettledPref = deferred<{ preference: SendWhileRunning }>();
+      const checkingCmd = renderComposer("/model", {
+        preferencePromise: neverSettledPref.promise,
+      });
+      act(() => {
+        vi.advanceTimersByTime(301);
+      });
+      expectMountedState(checkingCmd.form, "ready", "ready-command");
+      expect(checkingCmd.primaryButton()).toBeEnabled();
+      fireEvent.click(checkingCmd.primaryButton()!);
+      expect(doubles.open).toHaveBeenCalledExactlyOnceWith("models");
+
+      // C-29b: passive verifying-busy (301ms) must never disable an enabled local /model button (V-13b)
+      cleanup();
+      doubles.open.mockClear().mockReturnValue(true);
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.controlReady = false;
+      doubles.session.sendAdmissionPhase = "busy";
+      const busyCmd = renderComposer("/model");
+      act(() => {
+        vi.advanceTimersByTime(301);
+      });
+      expectMountedState(busyCmd.form, "in-progress", "verifying-busy");
+      expect(busyCmd.primaryButton()).toBeEnabled();
+      expect(busyCmd.primaryButton()).not.toHaveAttribute("aria-busy");
+      fireEvent.click(busyCmd.primaryButton()!);
+      expect(doubles.open).toHaveBeenCalledExactlyOnceWith("models");
+
+      // C-31 (M-08): compacting + /model must NOT falsely light up as ready-command
+      cleanup();
+      doubles.open.mockClear().mockReturnValue(true);
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        activity: "compacting",
+        executionLocation: "agentkib",
+        turnId: "turn-cmd-compact",
+        sendEnabled: false,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: false },
+        },
+      };
+      const compactCmd = renderComposer("/model");
+      expectMountedState(compactCmd.form, "blocked", "compacting-no-queue");
+      expect(compactCmd.primaryButton()).toBeDisabled();
+      fireEvent.click(compactCmd.primaryButton()!);
+      expect(doubles.open).not.toHaveBeenCalled();
+    });
+
+    it("M-10 (C-35): aligns uploading status copy with steer preference vs queue vs no follow-up grant", async () => {
+      // 1. Running + steer preference -> progressUploadingSteer
+      const upload1 = deferred<UploadedAttachment>();
+      doubles.upload.mockReturnValueOnce(upload1.promise);
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionLocation: "agentkib",
+        turnId: "turn-upload-steer",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      const prefSteer = deferred<{ preference: SendWhileRunning }>();
+      const steerUpload = renderComposer("带图追加", { preferencePromise: prefSteer.promise });
+      await act(async () => {
+        prefSteer.resolve({ preference: "steer" });
+        await prefSteer.promise;
+      });
+      await flushMicrotasks();
+      fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
+        target: { files: [new File(["img"], "a.png", { type: "image/png" })] },
+      });
+      expectMountedState(steerUpload.form, "in-progress", "uploading");
+      expect(steerUpload.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].progressUploadingSteer,
+      );
+      cleanup();
+
+      // 2. Running + no queue/steer grant -> progressUploadingPending (never falsely promises queueing)
+      const upload2 = deferred<UploadedAttachment>();
+      doubles.upload.mockReturnValueOnce(upload2.promise);
+      doubles.session = defaultSession("zh-CN");
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.sendAdmissionPhase = "denied";
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        executionLocation: "agentkib",
+        turnId: "turn-upload-noq",
+        sendEnabled: false,
+        stopEnabled: true,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "queue-add": { available: false },
+          steer: { available: false },
+        },
+      };
+      const noQueueUpload = renderComposer("无队列上传");
+      fireEvent.change(screen.getByLabelText(sessionCopy["zh-CN"].attachment), {
+        target: { files: [new File(["img"], "b.png", { type: "image/png" })] },
+      });
+      expectMountedState(noQueueUpload.form, "in-progress", "uploading");
+      expect(noQueueUpload.statusBar()).toHaveTextContent(
+        composerSendStateCopy["zh-CN"].progressUploadingPending,
+      );
+      expect(noQueueUpload.statusBar()).not.toHaveTextContent(/可加入队列/);
     });
   });
 
@@ -1922,6 +2712,161 @@ describe("composer send four-state presentation", () => {
       expect(result.current.message).toBe("断连保护草稿");
       expect(sendCalls).toBe(0);
     });
+    it("S2: contrasts idle Claude personal send with allowQueue:true for unpaused backlog (queued receipt) vs paused backlog (direct send)", async () => {
+      const sentBodies: Record<string, unknown>[] = [];
+      let queuePausedOnHost = false;
+
+      const access: Access = {
+        status: "approved",
+        protocolVersion: 2,
+        bootId: "host-1",
+        csrfToken: "csrf",
+        experimentalEnabled: true,
+        sendQueueVersion: 1,
+        device: {
+          id: "desktop-local",
+          name: "Desktop",
+          accessMode: "full",
+          send: true,
+          approve: true,
+          attachments: true,
+          advancedControl: true,
+        },
+      };
+
+      const currentLive = (): Live => ({
+        sessionId: "claude-s1",
+        status: "idle",
+        revision: 1,
+        sendEnabled: true,
+        executionMode: "claude-managed",
+        runtimeBootId: "boot-1",
+        schedule: queuePausedOnHost
+          ? { paused: true, reason: "user-paused", revision: 2 }
+          : undefined,
+        approvals: [],
+        questions: [],
+      });
+
+      const bridge: ConversationClientBridge = {
+        async request<T>(path: string, body?: unknown) {
+          const op = path.split("?")[0];
+          if (op === "access") return access as T;
+          if (op === "catalog")
+            return {
+              indexEnabled: true,
+              complete: true,
+              sessions: [
+                {
+                  id: "claude-s1",
+                  agent: "claude-code",
+                  availability: "readable",
+                  workspace_id: "ws-1",
+                  archived: false,
+                  sidechain: false,
+                },
+              ],
+            } as T;
+          if (op === "events") return { events: [], warnings: [] } as T;
+          if (op === "live") return currentLive() as T;
+          if (op === "managed/capabilities")
+            return {
+              sessionId: "claude-s1",
+              status: "idle",
+              executionMode: "claude-managed",
+              features: {
+                send: { available: true },
+                stop: { available: true },
+                "queue-list": { available: true },
+                "queue-add": { available: true },
+                "queue-resume": { available: queuePausedOnHost },
+                "stop-pauses-queue": { available: true },
+              },
+            } as T;
+          if (op === "send") {
+            const payload = (body ?? {}) as Record<string, unknown>;
+            sentBodies.push(payload);
+            // Mirrors packages/backend/src/sessions/queue-personal-send.ts:
+            // unpaused pending backlog -> status:"queued", paused -> direct dispatch
+            return (
+              queuePausedOnHost
+                ? { accepted: true, status: "accepted", controlOutcome: "accepted" }
+                : {
+                    accepted: true,
+                    completed: false,
+                    status: "queued",
+                    controlOutcome: "accepted",
+                    queuedSubmission: { id: "queued-2", status: "pending", text: payload.text },
+                  }
+            ) as T;
+          }
+          return {} as T;
+        },
+        stream(id, handlers) {
+          queueMicrotask(() => {
+            handlers.open();
+            if (id === "claude-s1") {
+              handlers.event(
+                "session-event",
+                JSON.stringify({
+                  protocolVersion: 2,
+                  subscriptionId: "claude-s1",
+                  sessionId: "claude-s1",
+                  runtimeBootId: "boot-1",
+                  epoch: "e-1",
+                  seq: 0,
+                  cursor: "c-0",
+                  type: "snapshot",
+                  payload: { live: currentLive() },
+                }),
+              );
+              handlers.event("session-ready", JSON.stringify({ cursor: "c-0" }));
+            }
+          });
+          return () => {};
+        },
+        uploadAttachment: vi.fn(),
+      };
+
+      const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+      const { result } = renderHook(() => useSessionController({ client, embedded: true }));
+      await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+      await act(async () => {
+        await result.current.choose("claude-s1");
+      });
+      await waitFor(() => expect(result.current.sendAdmissionPhase).toBe("allowed"));
+
+      // 1. Unpaused backlog: personal send carries allowQueue:true and receives queued outcome
+      act(() => {
+        result.current.setMessage("Unpaused backlog send");
+      });
+      let unpausedOutcome: unknown;
+      await act(async () => {
+        unpausedOutcome = await result.current.control("send");
+      });
+      expect(unpausedOutcome).toBeTruthy();
+      expect(sentBodies[0]).toMatchObject({
+        sessionId: "claude-s1",
+        text: "Unpaused backlog send",
+        allowQueue: true,
+      });
+
+      // 2. Paused backlog: same request shape with allowQueue:true dispatches directly on host
+      queuePausedOnHost = true;
+      act(() => {
+        result.current.setMessage("Paused backlog direct send");
+      });
+      let pausedOutcome: unknown;
+      await act(async () => {
+        pausedOutcome = await result.current.control("send");
+      });
+      expect(pausedOutcome).toBeTruthy();
+      expect(sentBodies[1]).toMatchObject({
+        sessionId: "claude-s1",
+        text: "Paused backlog direct send",
+        allowQueue: true,
+      });
+    });
   });
 
   describe("four-locale rendered DOM semantics (Mutation 3 & Mutation 9)", () => {
@@ -1954,6 +2899,8 @@ describe("composer send four-state presentation", () => {
         pausedEmptyForbid: /排队|已恢复/,
         pausedButtonMatch: /加入队列（队列已暂停）/,
         pausedButtonForbid: /自动执行/,
+        pausedDraftSubject: /加入队列后需恢复队列才会发送/,
+        unverifiedButtonMatch: /加入队列（状态待确认）/,
       },
       {
         locale: "zh-Hant" as const,
@@ -1962,6 +2909,8 @@ describe("composer send four-state presentation", () => {
         pausedEmptyForbid: /排隊|已恢復/,
         pausedButtonMatch: /加入佇列（佇列已暫停）/,
         pausedButtonForbid: /自動執行/,
+        pausedDraftSubject: /加入佇列後需恢復佇列才會傳送/,
+        unverifiedButtonMatch: /加入佇列（狀態待確認）/,
       },
       {
         locale: "en-US" as const,
@@ -1969,7 +2918,9 @@ describe("composer send four-state presentation", () => {
         pausedEmptyMatch: /Queue paused.*Resume to continue/,
         pausedEmptyForbid: /type to queue|Queue resumed/i,
         pausedButtonMatch: /Add to paused queue/,
-        pausedButtonForbid: /runs automatically/i,
+        pausedButtonForbid: /runs automatically|automatic execution/i,
+        pausedDraftSubject: /Queued messages wait until resumed/,
+        unverifiedButtonMatch: /Add to queue \(status unconfirmed\)/,
       },
       {
         locale: "ja-JP" as const,
@@ -1978,6 +2929,8 @@ describe("composer send four-state presentation", () => {
         pausedEmptyForbid: /キューに追加|再開済み|再開しました/,
         pausedButtonMatch: /一時停止中のキューに追加/,
         pausedButtonForbid: /自動実行/,
+        pausedDraftSubject: /キューに追加したメッセージは再開するまで送信されません/,
+        unverifiedButtonMatch: /キューに追加（状態未確認）/,
       },
     ])(
       "renders real SessionComposer DOM with independent semantic copy checks in $locale",
@@ -1988,6 +2941,8 @@ describe("composer send four-state presentation", () => {
         pausedEmptyForbid,
         pausedButtonMatch,
         pausedButtonForbid,
+        pausedDraftSubject,
+        unverifiedButtonMatch,
       }) => {
         // 1. Workspace blocked rendered in SessionComposer
         doubles.session = defaultSession(locale);
@@ -2085,18 +3040,69 @@ describe("composer send four-state presentation", () => {
         expect(pausedRunning.primaryButton()?.getAttribute("aria-label")).not.toMatch(
           pausedButtonForbid,
         );
+        expect(pausedRunning.statusBar()).toHaveTextContent(pausedDraftSubject);
+        cleanup();
+
+        // 4. Unverified queue read (F1b) rendered in SessionComposer across all 4 locales
+        doubles.session = defaultSession(locale);
+        doubles.session.current = {
+          id: "session",
+          agent: "devin",
+          availability: "readable",
+          workspace_id: "workspace",
+        } as SessionController["current"];
+        doubles.session.live = {
+          ...doubles.session.live!,
+          status: "idle",
+          executionMode: "devin-print",
+          sendEnabled: true,
+        };
+        const devinRead1 = deferred<{
+          sessionId: string;
+          paused: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        const devinRead2 = deferred<{
+          sessionId: string;
+          paused: boolean;
+          data: { id: string; status: string; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi
+          .fn()
+          .mockReturnValueOnce(devinRead1.promise)
+          .mockReturnValueOnce(devinRead2.promise);
+        const unverifiedView = renderComposer("check unverified");
+        await act(async () => {
+          devinRead1.resolve({
+            sessionId: "session",
+            paused: true,
+            data: [{ id: "q1", status: "pending", text: "Waiting" }],
+          });
+          await devinRead1.promise;
+        });
+        await flushMicrotasks();
+        act(() => {
+          publishSessionInvalidation(doubles.session.client!, "session", ["queue"]);
+        });
+        await flushMicrotasks();
+        expect(unverifiedView.primaryButton()?.getAttribute("aria-label")).toMatch(
+          unverifiedButtonMatch,
+        );
+        expect(unverifiedView.primaryButton()?.getAttribute("aria-label")).not.toMatch(
+          pausedButtonForbid,
+        );
       },
     );
   });
 
-  describe("exhaustive 39/39 mounted substate coverage guard", () => {
+  describe("exhaustive 40/40 mounted substate coverage guard", () => {
     it("verifies that every single ComposerSendSubstate was mounted in real SessionComposer DOM", () => {
       const missing = ALL_COMPOSER_SEND_SUBSTATES.filter(
         (substate) => !mountedSubstates.has(substate),
       );
       expect(missing).toEqual([]);
       expect(mountedSubstates.size).toBe(ALL_COMPOSER_SEND_SUBSTATES.length);
-      expect(ALL_COMPOSER_SEND_SUBSTATES.length).toBe(39);
+      expect(ALL_COMPOSER_SEND_SUBSTATES.length).toBe(40);
     });
   });
 });

@@ -159,6 +159,7 @@ export {
   type ComposerSendStateInput,
   type ComposerSendSubstate,
   type ComposerSendTone,
+  type QueuePauseEvidence,
   type SendAdmissionPhase,
 } from "./conversation/sessions/composer-send-state";
 export {

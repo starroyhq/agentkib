@@ -679,6 +679,8 @@ export function SessionComposer({
   const decision = commands.parse(draft);
   const localCommandReady =
     !providerDisabled &&
+    !compacting &&
+    !readOnlyTerminalWait &&
     draftReady &&
     !attachmentIds.length &&
     !resourceIds.length &&
@@ -1034,6 +1036,7 @@ export function SessionComposer({
     stopPausesQueue,
     showResumePrimary,
     queuePaused,
+    queuePauseState,
     queuePendingCount,
     resumeCooling,
     armStopGuard,
@@ -1073,6 +1076,7 @@ export function SessionComposer({
   const { runningLabel, runningTitle } = resolveRunningActionCopy({
     locale,
     queuePaused,
+    queuePauseState,
     runningAction,
     alternateAction,
     alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
@@ -1117,6 +1121,7 @@ export function SessionComposer({
     steerReady,
     queueHeld: !!queueHeld,
     queuePaused,
+    queuePauseState,
     queuePendingCount,
     showResumePrimary,
     compacting,
@@ -1149,10 +1154,13 @@ export function SessionComposer({
     sendPresentation.delayed &&
       (sendPresentation.showBar || sendPresentation.state === "in-progress"),
   );
+  const submitDisabledWithoutProgress =
+    (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending;
   const showSubmitProgress =
     waitingForSettings ||
     showSending ||
-    (sendPresentation.state === "in-progress" &&
+    (submitDisabledWithoutProgress &&
+      sendPresentation.state === "in-progress" &&
       sendPresentation.substate !== "stopping" &&
       sendPresentation.substate !== "resuming-queue" &&
       sendPresentation.substate !== "uploading" &&

@@ -3,6 +3,7 @@ import {
   projectPublicHistoryText,
   sessionMessageFits,
   type ResolvedHistoryReference,
+  type SessionSchedule,
 } from "@agentkib/web-client";
 import { historyMessageText, referencesWithinBudget } from "../history/history-reference-model";
 import { historyReferenceUnavailable } from "../history/history-reference-validity";
@@ -20,6 +21,7 @@ import {
   resolveComposerSendState,
   type ComposerSendPresentation,
   type ComposerSendStateInput,
+  type QueuePauseEvidence,
 } from "./composer-send-state";
 import { composerSendStateCopy } from "./composer-send-state-copy";
 import { alternateFollowUpShortcut } from "../preferences/send-while-running";
@@ -64,6 +66,35 @@ export function isReadOnlyComposerReplacement({
     !hasResources &&
     !hasStartupGoal
   );
+}
+
+/**
+ * Separates confirmed-paused, confirmed-active, and unverified (re-reading or failed read
+ * without independent schedule confirmation) queue evidence so stale/failed reads never
+ * regress into "automatic execution" promises (F1b).
+ */
+export function resolveQueuePauseEvidence({
+  selectedSchedule,
+  activeSnapshot,
+}: {
+  selectedSchedule?: SessionSchedule;
+  activeSnapshot?: InlineQueueSnapshot;
+}): QueuePauseEvidence {
+  if (selectedSchedule?.paused === false || selectedSchedule?.reason === "released") {
+    return "active";
+  }
+  if (selectedSchedule?.paused === true) {
+    return "paused";
+  }
+  if (activeSnapshot?.fresh && !activeSnapshot.error && activeSnapshot.queue) {
+    return activeSnapshot.queue.paused === true || activeSnapshot.queue.requiresResume === true
+      ? "paused"
+      : "active";
+  }
+  if (activeSnapshot?.error || (activeSnapshot && !activeSnapshot.fresh && activeSnapshot.queue)) {
+    return "unverified";
+  }
+  return "active";
 }
 
 export function isComposerDraftEmpty({
@@ -190,14 +221,8 @@ export function useInlineComposerState({
   const selectedSchedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   const freshQueue =
     activeSnapshot?.fresh && !activeSnapshot.error ? activeSnapshot.queue : undefined;
-  const queuePaused =
-    selectedSchedule?.paused !== false &&
-    selectedSchedule?.reason !== "released" &&
-    Boolean(
-      selectedSchedule?.paused === true ||
-      freshQueue?.paused === true ||
-      freshQueue?.requiresResume === true,
-    );
+  const queuePauseState = resolveQueuePauseEvidence({ selectedSchedule, activeSnapshot });
+  const queuePaused = queuePauseState === "paused";
   const queuePendingCount = freshQueue
     ? freshQueue.data.filter((item) => item.status !== "dispatched").length
     : 0;
@@ -208,6 +233,7 @@ export function useInlineComposerState({
     snapshotFresh,
     activeSnapshot,
     queuePaused,
+    queuePauseState,
     queuePendingCount,
     resumeCooling,
     armStopGuard,
@@ -260,6 +286,7 @@ export function deriveInlineComposerSendState(
 export function resolveRunningActionCopy({
   locale,
   queuePaused,
+  queuePauseState,
   runningAction,
   alternateAction,
   alternateAvailable,
@@ -269,6 +296,7 @@ export function resolveRunningActionCopy({
 }: {
   locale: InteractionLocale;
   queuePaused: boolean;
+  queuePauseState?: QueuePauseEvidence;
   runningAction: "queue-add" | "steer";
   alternateAction: "queue-add" | "steer";
   alternateAvailable: boolean;
@@ -276,9 +304,14 @@ export function resolveRunningActionCopy({
   queueAddLabel: string;
   steerLabel: string;
 }) {
-  const queueAddLabel = queuePaused
-    ? composerSendStateCopy[locale].queueAddPaused
-    : baseQueueAddLabel;
+  const resolvedPauseState: QueuePauseEvidence =
+    queuePauseState ?? (queuePaused ? "paused" : "active");
+  const queueAddLabel =
+    resolvedPauseState === "paused"
+      ? composerSendStateCopy[locale].queueAddPaused
+      : resolvedPauseState === "unverified"
+        ? composerSendStateCopy[locale].queueAddUnverified
+        : baseQueueAddLabel;
   const runningLabel = runningAction === "steer" ? steerLabel : queueAddLabel;
   const alternateLabel = alternateAction === "steer" ? steerLabel : queueAddLabel;
   const runningTitle = alternateAvailable

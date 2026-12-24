@@ -123,10 +123,7 @@ const locations = {
   "queue.replay": [
     ["sessions/control-receipts.ts", "if (previous.fingerprint !== fingerprint)"],
     ["agents/claude/claude-host-queue-command.ts", "replayed = true;"],
-    [
-      "sessions/control-receipts.ts",
-      "const protectedReceipt = persistedQueueEffectReceipt(current);",
-    ],
+    ["sessions/control-receipts.ts", "replayQueueEffectReceipt(current, result, {"],
   ],
   "queue.edit": [
     ["sessions/serial-session-queue.ts", "if (access.unconfirmed || !verified(item))"],

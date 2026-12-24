@@ -818,6 +818,120 @@ it.each([
   }
 });
 
+const nativeClaimVersions = ([0, 1, 2] as const).flatMap((claimVersion) => [
+  {
+    claimVersion,
+    mode: "Codex completes",
+    evidence: nativeCodexEvidence,
+    previous: null,
+    result: nativeCodexAccepted,
+  },
+  {
+    claimVersion,
+    mode: "DSH completes",
+    evidence: nativeDshEvidence,
+    previous: null,
+    result: accepted,
+  },
+  {
+    claimVersion,
+    mode: "DSH refreshes",
+    evidence: nativeDshEvidence,
+    previous: accepted,
+    result: { ...accepted, live: { revision: 2 } },
+  },
+]);
+
+it.each(nativeClaimVersions)(
+  "requires the known native claim format when $mode (version $claimVersion)",
+  async ({ claimVersion, evidence, previous, result }) => {
+    const { directory, open, before } = await fixture({
+      phase: previous ? "resolved" : "dispatched",
+      result: previous,
+      evidence,
+      claimVersion,
+    });
+    if (previous)
+      expect(() => finishManagedCommand(directory, owner.requestId, previous)).not.toThrow();
+    const write = () => finishManagedCommand(directory, owner.requestId, result);
+    if (claimVersion === 1) expect(write).not.toThrow();
+    else expect(write).toThrow("control-outcome-unconfirmed");
+    const reopened = open();
+    try {
+      expect(observedWrites(reopened)).toBe(claimVersion === 1 ? 1 : 0);
+      expect(loadReceipt(reopened)).toEqual(
+        claimVersion === 1
+          ? {
+              ...before,
+              phase: "resolved",
+              result: JSON.stringify(result),
+              prune_after: expect.any(Number),
+            }
+          : before,
+      );
+    } finally {
+      reopened.close();
+    }
+  },
+);
+
+const nativeResultEvidence = [
+  { fact: "coherent acceptance", extra: {}, allowed: true },
+  { fact: "legacy unknown", extra: { outcome: "unknown" }, allowed: false },
+  {
+    fact: "local queue acknowledgement",
+    extra: { queuedSubmission: { id: "other" } },
+    allowed: false,
+  },
+  { fact: "malformed completion", extra: { completionObserved: "yes" }, allowed: false },
+  { fact: "wrong mode", extra: { executionMode: "acp-managed" }, allowed: false },
+  { fact: "declined status", extra: { status: "not-dispatched" }, allowed: false },
+] as const;
+
+it.each([
+  ...nativeResultEvidence.map((entry) => ({
+    ...entry,
+    mode: "Codex",
+    evidence: nativeCodexEvidence,
+    accepted: nativeCodexAccepted,
+  })),
+  ...nativeResultEvidence.map((entry) => ({
+    ...entry,
+    mode: "DSH",
+    evidence: nativeDshEvidence,
+    accepted,
+  })),
+])(
+  "rejects counterevidence in the native $mode receipt: $fact",
+  async ({ evidence, accepted, extra, allowed }) => {
+    const { directory, open, before } = await fixture({
+      phase: "dispatched",
+      result: null,
+      evidence,
+    });
+    const result = { ...accepted, ...extra };
+    const write = () => finishManagedCommand(directory, owner.requestId, result);
+    if (allowed) expect(write).not.toThrow();
+    else expect(write).toThrow("control-outcome-unconfirmed");
+    const reopened = open();
+    try {
+      expect(observedWrites(reopened)).toBe(allowed ? 1 : 0);
+      expect(loadReceipt(reopened)).toEqual(
+        allowed
+          ? {
+              ...before,
+              phase: "resolved",
+              result: JSON.stringify(result),
+              prune_after: expect.any(Number),
+            }
+          : before,
+      );
+    } finally {
+      reopened.close();
+    }
+  },
+);
+
 it("native DSH publishes a new snapshot after a legitimate queue completion", async () => {
   const row = { ...rows[1], evidence: nativeDshEvidence };
   const { directory, open } = await fixture(row);

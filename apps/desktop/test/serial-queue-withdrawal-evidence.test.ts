@@ -378,6 +378,65 @@ it.each(historicalShapes)(
   },
 );
 
+const withdrawalObservations = [
+  { name: "definite refusal", extra: {}, evidence: false, allowed: true },
+  { name: "legacy unknown", extra: { outcome: "unknown" }, evidence: false, allowed: false },
+  { name: "completed", extra: { completed: true }, evidence: false, allowed: false },
+  {
+    name: "native observation",
+    extra: { nativeRequestId: "external" },
+    evidence: true,
+    allowed: false,
+  },
+  { name: "wrong result owner", extra: { requestId: "other" }, evidence: false, allowed: false },
+  { name: "wrong evidence owner", extra: { requestId: "other" }, evidence: true, allowed: false },
+] as const;
+
+it.each(withdrawalObservations)(
+  "honors only an uncontested historical withdrawal refusal: $name",
+  async ({ extra, evidence, allowed }) => {
+    const f = await fixture("antigravity");
+    const item = historicalText(f, "queue-add");
+    const queue = f.first;
+    const scope = queue.scope(sessionId)!;
+    const neighbor = await f.add(queue, neighboringText);
+    seedPreviousWithdrawal(f, scope, item, "refused");
+    seedSerialQueueFixture(queue.stateStore, scope.key, (_state, db) => {
+      const column = evidence ? "evidence" : "result";
+      const previous = db
+        .prepare(
+          "SELECT request_id, evidence, result FROM managed_commands WHERE json_extract(evidence,'$.operation')='queue-delete'",
+        )
+        .get()!;
+      db.prepare(`UPDATE managed_commands SET ${column}=? WHERE request_id=?`).run(
+        JSON.stringify({ ...JSON.parse(String(previous[column])), ...extra }),
+        previous.request_id,
+      );
+    });
+    const before = f.persisted(scope);
+    const request = f.request(queue, "queue-delete", item.id);
+    const result = await queue.control(request);
+    if (allowed) {
+      expect(result).toMatchObject({ accepted: true, completed: true });
+      const after = f.persisted(scope);
+      expectWithdrawalReceipt(after, before, item, request.requestId);
+      expect(queue.stateStore.peek(scope.key)!.work).toEqual([neighbor]);
+      const reopened = f.open("refusal-check");
+      expect(await reopened.control({ ...request, runtimeBootId: reopened.bootId })).toEqual(
+        result,
+      );
+      expect(f.persisted(scope)).toEqual(after);
+    } else {
+      expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(f.persisted(scope).queue).toEqual(before.queue);
+      expect(
+        f.persisted(scope).commands.filter((row) => row.request_id !== request.requestId),
+      ).toEqual(before.commands);
+    }
+    expect(f.frames).toEqual([]);
+  },
+);
+
 const clippedHistoryShapes = providers.flatMap((agent) =>
   [false, true].map((itemAlreadySettled) => ({ agent, itemAlreadySettled })),
 );

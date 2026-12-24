@@ -276,6 +276,30 @@ function readScopedQueueState(db: DatabaseSync, key: string | undefined) {
   return readQueueFact(typeof row?.record === "string" ? row.record : null);
 }
 
+function definitivelyRefusedPriorControl(
+  row: QueueEvidenceRow,
+  evidence: Facts | undefined,
+  result: Facts | undefined,
+  scope: Scope,
+) {
+  if (!evidence || row.phase !== "resolved") return false;
+  const expected = {
+    operation: evidence.operation,
+    requestId: row.request_id,
+    sessionId: scope.sessionId,
+    deviceId: row.device_id,
+    workspaceId: scope.workspaceId,
+    executionMode: scope.executionMode,
+    runtimeBootId: evidence.runtimeBootId,
+    expectedRevision: evidence.expectedRevision,
+  };
+  return (
+    row.session_id === expected.sessionId &&
+    controlAttemptResult(result, expected) === "unwritten" &&
+    !hasControlRefusalCounterevidence(evidence, expected)
+  );
+}
+
 function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, origin: Envelope) {
   const stored = readScopedQueueState(db, scope.key);
   const settled = stored?.settledRequests;
@@ -294,12 +318,7 @@ function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, orig
     )
       continue;
     const result = readQueueFact(typeof row.result === "string" ? row.result : null);
-    if (
-      row.phase === "resolved" &&
-      result?.accepted === false &&
-      result.controlOutcome === "not-dispatched"
-    )
-      continue;
+    if (definitivelyRefusedPriorControl(row as QueueEvidenceRow, evidence, result, scope)) continue;
     const discard = queueFact(evidence?.archivedQueueDiscard);
     if (discard && discard.itemId !== item.id && discard.originRequestId !== origin.requestId) {
       const archived = (Array.isArray(stored?.work) ? stored.work : []).find(
@@ -360,9 +379,7 @@ function provenPriorAdmission(
     rows.some(
       ({ e, row, result }) =>
         (e?.operation === "queue-update" || e?.operation === "queue-delete") &&
-        (row.phase !== "resolved" ||
-          result?.accepted !== false ||
-          result.controlOutcome !== "not-dispatched"),
+        !definitivelyRefusedPriorControl(row, e, result, scope),
     )
   )
     return;

@@ -1,3 +1,4 @@
+import { controlAttemptResult } from "./control-attempt-facts";
 import { stableJson } from "./control-fingerprint";
 
 export type Fact = Record<string, unknown>;
@@ -100,10 +101,22 @@ export function replayQueueEffectReceipt(
   const retained = readQueueFact(typeof current.evidence === "string" ? current.evidence : null);
   const previous = readQueueFact(typeof current.result === "string" ? current.result : null);
   const kind = receiptKind(retained);
+  const nativeClaim = native && current.claim_version === 1;
+  const scope = {
+    operation: retained?.operation,
+    requestId: current.request_id,
+    sessionId: current.session_id,
+    deviceId: current.device_id,
+    executionMode: retained?.executionMode,
+    workspaceId: retained?.workspaceId,
+    expectedRevision: retained?.expectedRevision,
+    runtimeBootId: retained?.runtimeBootId,
+  };
   // Reconciliation may observe an old native DSH claim from a new boot. It
   // names the exact persisted claim and can only settle an in-flight attempt.
   const recovering =
     recoveryEvidence !== undefined &&
+    nativeClaim &&
     kind === "native-dsh" &&
     current.phase === "dispatched" &&
     stableJson(retained) === stableJson(recoveryEvidence);
@@ -114,21 +127,34 @@ export function replayQueueEffectReceipt(
   if (kind === "atomic" || (kind !== "ordinary" && terminalWithdrawal)) {
     if (current.phase === "resolved" && previous) {
       if (stableJson(previous) === stableJson(proposed)) return true;
-      if (native && kind === "native-dsh" && sameOutcomeWithoutLive(previous, proposed))
+      if (
+        nativeClaim &&
+        kind === "native-dsh" &&
+        previous.runtimeBootId === scope.runtimeBootId &&
+        previous.requestId === scope.requestId &&
+        previous.sessionId === scope.sessionId &&
+        controlAttemptResult(previous, scope) !== "unresolved" &&
+        sameOutcomeWithoutLive(previous, proposed)
+      )
         return false;
     }
     throw new Error("control-outcome-unconfirmed");
   }
   if (kind === "ordinary" || !claimsWithdrawal(proposed)) return false;
   if (
-    native &&
+    nativeClaim &&
     (current.phase === "prepared" ||
       current.phase === "dispatched" ||
       (current.phase === "resolved" && previous?.controlOutcome === "unknown")) &&
-    proposed.accepted === true &&
-    proposed.requestId === current.request_id &&
-    proposed.sessionId === current.session_id &&
-    (recovering || proposed.runtimeBootId === retained?.runtimeBootId) &&
+    proposed.requestId === scope.requestId &&
+    proposed.sessionId === scope.sessionId &&
+    (recovering
+      ? populated(proposed.runtimeBootId)
+      : proposed.runtimeBootId === scope.runtimeBootId) &&
+    controlAttemptResult(proposed, {
+      ...scope,
+      runtimeBootId: recovering ? proposed.runtimeBootId : scope.runtimeBootId,
+    }) === "accepted" &&
     ((kind === "native-dsh" && proposed.controlOutcome === "accepted") ||
       (kind === "native-codex" &&
         proposed.completed === true &&

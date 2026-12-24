@@ -412,6 +412,136 @@ it.each(archiveAnchors)(
   },
 );
 
+const archiveBasis = [
+  {
+    name: "only missing the revision",
+    revision: false,
+    report: false,
+    members: false,
+    projection: false,
+    archived: true,
+  },
+  {
+    name: "only missing the original members",
+    revision: true,
+    report: true,
+    members: false,
+    projection: true,
+    archived: true,
+  },
+  {
+    name: "missing the revision and the original members",
+    revision: false,
+    report: true,
+    members: false,
+    projection: true,
+    archived: true,
+  },
+  {
+    name: "only missing the external projection",
+    revision: true,
+    report: true,
+    members: true,
+    projection: false,
+    archived: false,
+  },
+] as const;
+
+it.each(archiveBasis)(
+  "classifies an activated draft $name before allowing explicit discard",
+  async ({ revision, report, members, projection, archived }) => {
+    const f = await fixture(report ? "members" : "ordinary");
+    const queue = f.open("boot");
+    const scope = queue.scope(sessionId)!;
+    const item = queue.stateStore.peek(scope.key)!.work[0]!;
+    seedSerialQueueFixture(queue.stateStore, scope.key, (state, database) => {
+      const origin = item.originRequestId!;
+      const projected = report
+        ? database
+            .prepare("SELECT report_ids FROM worker_report_messages WHERE session_id=?")
+            .all(sessionId)
+        : [];
+      if (report) expect(projected.length).toBeGreaterThan(0);
+      if (report && !projection)
+        database.prepare("DELETE FROM worker_report_messages WHERE session_id=?").run(sessionId);
+      if (members) state.work[0]!.workerReportIds = JSON.parse(String(projected[0]!.report_ids));
+      if (revision) {
+        const fingerprint = controlReceiptFingerprint(
+          claudeCommandFingerprintInput({
+            operation: "queue-add",
+            sessionId,
+            requestId: origin,
+            deviceId: item.deviceId,
+            expectedRevision: 7,
+            experimentalEnabled: true,
+            text: item.input,
+            serialQueueTarget: scope.key,
+          }),
+        );
+        database
+          .prepare(`UPDATE managed_commands
+          SET fingerprint=?, evidence=json_set(evidence,'$.expectedRevision',7) WHERE request_id=?`)
+          .run(fingerprint, origin);
+      }
+    });
+    const before = queue.stateStore.peek(scope.key)!.work[0]!;
+    expect(
+      f.readDb((db) => readAgyQueueArchive(db, [before], before, { ...scope, executionMode: mode }))
+        ?.lifecycle,
+    ).toBe(archived ? "archived" : undefined);
+    const request = { requestId: randomUUID(), queuedSubmissionId: item.id };
+    const reply = await f.control(queue, "queue-delete", request);
+    expect(reply).toMatchObject({ accepted: archived });
+    const reopened = f.open("after-discard");
+    expect(await f.control(reopened, "queue-delete", request)).toEqual(reply);
+    expect(reopened.stateStore.peek(scope.key)!.work).toEqual([
+      archived ? { ...before, status: "cancelled", outcomeUnconfirmed: true } : before,
+    ]);
+    expect(f.frames).toEqual([]);
+  },
+);
+
+it.each(["exactly one", "no proof", "duplicate proof", "wrong device", "wrong digest"] as const)(
+  "reads a released discard after reopen with %s",
+  async (shape) => {
+    const f = await fixture("ordinary");
+    const owner = f.open("boot");
+    const scope = owner.scope(sessionId)!;
+    const item = owner.stateStore.peek(scope.key)!.work[0]!;
+    const request = { requestId: randomUUID(), queuedSubmissionId: item.id };
+    const reply = await f.control(owner, "queue-delete", request);
+    expect(reply).toMatchObject({ accepted: true, completed: true });
+    seedSerialQueueFixture(owner.stateStore, scope.key, (_state, db) => {
+      if (shape === "no proof")
+        db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(request.requestId);
+      if (shape === "duplicate proof")
+        db.prepare(`INSERT INTO managed_commands
+        (request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
+        SELECT ?,session_id,fingerprint,phase,result,evidence,device_id,claim_version
+        FROM managed_commands WHERE request_id=?`).run(randomUUID(), request.requestId);
+      if (shape === "wrong device")
+        db.prepare("UPDATE managed_commands SET device_id='device-b' WHERE request_id=?").run(
+          request.requestId,
+        );
+      if (shape === "wrong digest")
+        db.prepare(`UPDATE managed_commands
+        SET evidence=json_set(evidence,'$.archivedQueueDiscard.draftDigest',?) WHERE request_id=?`).run(
+          "0".repeat(64),
+          request.requestId,
+        );
+    });
+    const reopened = f.open("next-boot");
+    const work = reopened.stateStore.peek(scope.key)!.work;
+    expect(work).toEqual([{ ...item, status: "cancelled", outcomeUnconfirmed: true }]);
+    const archive = f.readDb((db) =>
+      readAgyQueueArchive(db, work, work[0]!, { ...scope, executionMode: mode }),
+    );
+    expect(archive?.lifecycle).toBe(shape === "exactly one" ? "discarded" : undefined);
+    expect(await reopened.scheduleList()).toEqual([]);
+    expect(f.frames).toEqual([]);
+  },
+);
+
 it.each([false, true])(
   "requires a previously activated old draft before local discard (%s)",
   async (initialize) => {

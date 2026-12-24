@@ -3714,7 +3714,6 @@ export class DshBridge {
       updates.add(operation === "settings" ? "settings" : "history");
     };
     for (const command of unknown) {
-      // A command still waiting for its result is not unconfirmed yet.
       if (!runtime || this.#inflight.get(id)?.requestId === command.requestId) continue;
       const evidence = command.evidence ?? {};
       const operation = String(evidence.operation);
@@ -3894,12 +3893,12 @@ export class DshBridge {
           : undefined,
       );
     }
-    if (!readUnknownManagedCommands(this.options.dataDir, id).length) {
+    const unresolved = readUnknownManagedCommands(this.options.dataDir, id).length > 0;
+    if (!unresolved) {
       this.#unknownSessions.delete(nativeId);
       this.#reconciledAt.delete(nativeId);
     }
-    const reconciled = updates.size > 0;
-    if (reconciled) {
+    if (updates.size) {
       this.#touch(nativeId);
       this.#publish(
         nativeId,
@@ -3907,18 +3906,15 @@ export class DshBridge {
         false,
         updates.has("settings") ? ["settings"] : [],
       );
-      // Clients fencing these requests read their receipts again.
       this.options.publish(id, "invalidate", { domains: ["receipts"] }, this.live(id, controls));
     }
     return {
       accepted: false,
       completed: false,
-      reconciled,
+      reconciled: updates.size > 0,
       sessionId: id,
       live: this.live(id, controls),
-      reason: readUnknownManagedCommands(this.options.dataDir, id).length
-        ? "control-outcome-unconfirmed"
-        : undefined,
+      reason: unresolved ? "control-outcome-unconfirmed" : undefined,
     };
   }
   receipt(value: unknown): unknown {

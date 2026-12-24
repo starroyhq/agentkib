@@ -35,6 +35,33 @@ test("accepts registered filenames, exact dynamic IDs, and fixed Chromium famili
   });
 });
 
+test("accepts only the registered OpenCode lock and v2 files", async (t) => {
+  const roots = await fixture(t);
+  const operation = "9a38bc43-ccbf-4682-91e7-dfd5702041dc";
+  const dir = `continuations/${"a".repeat(32)}/${operation}/import`;
+  for (const path of [
+    "opencode-import-authority.lock",
+    `opencode-import-operation-${"b".repeat(64)}.lock`,
+    `opencode-import-target-${"c".repeat(64)}.lock`,
+    ...["plan", "created", "receipt"].map((kind) => `${dir}/${kind}.v2.json`),
+  ]) {
+    await file(roots.dataDir, path);
+  }
+  assert.equal((await verifyDesktopPersistenceInventory(roots)).runtime.files, 6);
+
+  for (const name of [
+    `${dir}/plan.v3.json`,
+    dir.replace(/\/import$/, "/extra") + "/plan.v2.json",
+  ]) {
+    await file(roots.dataDir, name);
+    await assert.rejects(
+      verifyDesktopPersistenceInventory(roots),
+      /Unregistered persistence entry/,
+    );
+    await rm(path.join(roots.dataDir, name));
+  }
+});
+
 test("counts only known Chromium atomic-write files at the profile root", async (t) => {
   const roots = await fixture(t);
   const temporaryFiles = [

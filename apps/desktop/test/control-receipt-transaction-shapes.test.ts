@@ -618,18 +618,22 @@ const incomingEdges = [
     proposalAxes
       .filter((proposal) => "result" in proposal)
       .flatMap((proposal) =>
-        (["direct", "prebound", "scheduled refusal"] as const).map((route) => ({
-          retained: shape?.label ?? "absent",
-          shape,
-          phase: shape ? "resolved" : undefined,
-          previous: storedResultAxes[1],
-          oldName: shape ? "not dispatched" : "absent",
-          next: proposal,
-          proposal: proposal.proposal,
-          route,
-          incoming,
-          evidenceName: incoming.evidenceName,
-        })),
+        (["direct", "prebound", "scheduled refusal"] as const)
+          .filter(
+            (route) => !shape || incoming.kind !== "ordinary" || route === "scheduled refusal",
+          )
+          .map((route) => ({
+            retained: shape?.label ?? "absent",
+            shape,
+            phase: shape ? "resolved" : undefined,
+            previous: storedResultAxes[1],
+            oldName: shape ? "not dispatched" : "absent",
+            next: proposal,
+            proposal: proposal.proposal,
+            route,
+            incoming,
+            evidenceName: incoming.evidenceName,
+          })),
       ),
   ),
 );

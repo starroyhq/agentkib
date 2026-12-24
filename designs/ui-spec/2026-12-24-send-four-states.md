@@ -24,7 +24,7 @@
 | `unlisted` | 会话从可读目录中消失（硬终态围栏，无法被普通 `verified` 解除） | 返回会话列表重新选择或刷新目录 | `blocked` (`unlisted`) |
 | `inconsistent` | 观测到冲突的属主替换或回退的否定修订 | 刷新会话以重新核对一致状态 | `blocked` (`inconsistent`) |
 | `disconnected` | 流传输断开（`transportLost === true`） | 等待传输重连并收到 `stream-ready`；草稿保留且**不自动重发** | `blocked` (`disconnected`) |
-| 任一围栏 + `waitingForStream` | 控制刷新已核验通过，但仍在等待流就绪配对 | 收到 `stream-ready` 自动解除围栏 | `in-progress` (`waiting-stream`) |
+| 可解除围栏或非围栏阶段（`allowed` / `denied` / `disconnected` / `busy` / `authority` / `workspace` / `inconsistent` / `unverified`）+ `waitingForStream`（`unlisted` 为终态硬围栏不并存） | 控制刷新已核验通过，但仍在等待流就绪配对 | 收到 `stream-ready` 自动解除流等待 | `in-progress` (`waiting-stream`) |
 
 ### 1.2 现有呈现缺口
 
@@ -87,7 +87,7 @@
     - 颜色：
       - `queue-auto`：沉稳蓝靛实心圆（浅色 `#1d4ed8` / 白字，对比度 6.7:1；暗色 `#3b82f6` / 深字或 `#2563eb` / 白字 —— 选用浅色 `#1d4ed8` + `#ffffff`（6.7:1）、暗色 `#60a5fa` + `#0f172a`（7.6:1），高对比度浅色 `#1e3a8a` + `#ffffff`（10.4:1）、暗色 `#93c5fd` + `#0b0b0c`（10.5:1），全面满足 WCAG AA/AAA！）
       - `queue-paused`（有草稿入队）：复用队列蓝靛或琥珀边框标识；为避免与 P31 琥珀 `▶` 混淆，采用队列蓝靛实心 + 状态条琥珀圆点明示队列已暂停
-    - `aria-label`：保留 `copy.queueAdd`；`title` 保留快捷键提示 `runningTitle`
+    - `aria-label`：未暂停时为 `copy.queueAdd`（加入队列，将自动执行）；队列已暂停时为 `composerSendStateCopy[locale].queueAddPaused`（加入队列（队列已暂停），不再宣称自动执行）；`title` 同步使用上述标签并在支持切换时附快捷键提示 `runningTitle`
   - `queue-steer`（有草稿可追加）：
     - `data-kind="send"`、`data-send-state="queue"`、`data-send-mode="steer"`
     - 图标：`CornerDownRight`（18px，表达切入当前轮次）
@@ -101,7 +101,7 @@
   - `queue-auto`（有草稿时，或草稿空且 `queuePendingCount > 0` / 运行中）：
     - 蓝色圆点 + 一行短说明，告知「发送后加入队列，本轮结束后自动执行」（压缩中为「发送后加入队列，整理完成后自动执行」；若已有待发项显示计数；若可用快捷键切换追加则以紧凑副标签显示，如 `⌘Enter 追加`）。
   - `queue-paused`：
-    - 琥珀圆点 + 短说明：有草稿时「队列已暂停 · 加入后需恢复队列才会执行」；草稿空且 `showResumePrimary` 时「队列已暂停 · 点击右侧按钮恢复，或输入新消息加入队列」（注意此时 Slot B 已由 `composerOwnsQueueRecovery` 去重隐藏，不重复）。
+    - 琥珀圆点 + 短说明：有草稿且当前动作确为入队（运行中或串行积压）时「队列已暂停 · 加入后需恢复队列才会发送」；草稿空且 `showResumePrimary` 时「队列已暂停 · 恢复后继续处理待发消息」（仅陈述已核验的暂停/恢复事实，不对空草稿键入作出「排队」承诺；空闲非串行会话键入后切回 `ready-direct` 并直发，旧队列仍保持暂停。此时 Slot B 已由 `composerOwnsQueueRecovery` 去重隐藏，不重复）。
   - `queue-steer`：
     - 青色圆点 + 短说明：「发送后追加到当前轮次」（若可用快捷键切排队则附 `⌘Enter 加入队列`）。
   - `queue-empty-running`：
@@ -115,18 +115,18 @@
   1. `stopping`：正在停止当前轮次（`cancelling === true`）
   2. `resuming-queue`：正在恢复待发队列（`resumingQueue === true`）
   3. `flushing-settings`：发送前正在应用模型/推理强度草稿设置（`waitingForSettings === true`）
-  4. `sending`：已提交发送/入队/追加，等待宿主受理（`submitted === true`）
+  4. `sending`：已提交发送/入队/追加，或托管直发分离路径在途（`submitted === true` 或 `inFlightSend === true`）；当正文消息行已呈现同请求在途回执（`sendReceiptInTranscript === true`）时，输入区文字微条退让隐藏，保持编辑区可继续输入下一句并在 300ms 后由禁用发送按钮承接旋转反馈
   5. `uploading`：附件正在上传（`hasUploadingAttachments === true`）
   6. `verifying-busy`：状态机围栏 `busy`（读取繁忙，等待重新核验）
   7. `waiting-stream`：状态机 `waitingForStream === true`（已核验，等待实时流配对）
   8. `verifying`：状态机 `unverified`、或 `settingsOnlyBlocked`、或 `checkingFollowUp`、或在线但 `!directSendReady`
 - **进度与 300ms 延迟规则（U44）**：
-  - `stopping` 与 `uploading` 与 `flushing-settings`：明确属于可见阶段，立即显示对应状态微条（`uploading` 在附件卡也有进度条，状态微条说明「附件上传中，完成后即可发送」；`stopping` 按钮已有 `aria-busy="true"`）。
-  - `sending`、`resuming-queue`、`verifying`、`verifying-busy`、`waiting-stream`：**严格经过 300ms `useDelayedBusy` 门限**！300ms 内完成则全程静默零闪烁；超过 300ms 后按钮显示 `LoaderCircle` 旋转，状态微条同时平滑浮现并说明当前所处阶段。
+  - `stopping`、`uploading` 与 `flushing-settings`：明确属于可见阶段，立即显示对应状态微条（`uploading` 在附件卡也有进度条，状态微条说明「附件上传中，完成后即可发送」；`stopping` 按钮已有 `aria-busy="true"`）。
+  - `sending`、`resuming-queue`、`verifying`（含 `settingsOnlyBlocked`）、`verifying-busy`、`waiting-stream`：**严格经过 300ms `useDelayedBusy` 统一门限**！300ms 内完成则状态微条与主按钮全程静默零闪烁；达到 300ms 时状态微条与禁用主按钮（`aria-busy="true"` + `LoaderCircle`）同帧显形。
 - **主按钮**：
-  - `stopping`：`data-kind="stop"`，`aria-busy="true"`，禁用，显示旋转 `LoaderCircle`。
+  - `stopping`：`data-kind="stop"`，`aria-busy="true"`，禁用，显示旋转 `LoaderCircle`；运行中若停止可用，不锁死可用停止按钮。
   - `resuming-queue`：`data-kind="resume"`，300ms 后 `aria-busy="true"`，显示旋转 `LoaderCircle`。
-  - 其余子态：`data-kind="send"`、`data-send-state="in-progress"`，禁用，300ms 后显示旋转 `LoaderCircle`（`uploading` 在运行中保留 `separateStop` 独立停止按钮）。
+  - 其余子态（除 `uploading` 保留附件卡进度与运行中 `separateStop` 独立停止按钮外）：`data-kind="send"`、`data-send-state="in-progress"`，禁用，与状态微条同步在 300ms 后显示 `aria-busy="true"` 与旋转 `LoaderCircle`。
 - **动效**：`LoaderCircle` 旋转遵循 `motion-safe:animate-spin`（`prefers-reduced-motion: reduce` 静止显示图标不旋转）。
 
 ### 2.4 态 4：`blocked`（禁止发送 / 受阻）
@@ -152,9 +152,9 @@
 | `queue-unavailable` | 存在 `queueHeld` 或运行中且宿主 `queue-add` 不可用 | 等待待发队列排空或本轮结束 | 渲染（中性灰） |
 | `access-denied` | 未获批 / 协议非 v2 / 控制未启用 / 无发送权限 | 依具体子因在权限设置或升级后恢复 | 渲染（中性灰） |
 | `draft-attachment-failed` | 存在上传失败的附件 | 点击附件上的重试或移除 | 渲染（红色错误态） |
-| `draft-resource-invalid` | 存在失效的工作区引用 | 移除失效引用后重选 | **去重**：`ComposerFloatingNotices` 已有 `resourceRemoved` 时不重复渲染，否则渲染 |
+| `draft-resource-invalid` | 存在失效的工作区引用或不可引用历史引用 | 移除失效引用后重选 | **去重**：`ComposerFloatingNotices` 已有 `resourceRemoved` 时不重复渲染；失效历史引用时由状态微条渲染 |
 | `draft-capability-blocked` | `draftReason` 非空（当前执行器不支持草稿里的附件/引用/目标） | 移除受限内容或等恢复支持 | 渲染（琥珀色，复用 `sessionReason` 译文） |
-| `draft-too-long` | 草稿超出当前会话字节上限 | 精简消息长度后发送 | 渲染（红色错误态） |
+| `draft-too-long` | 草稿与历史引用组合后超出 `sessionMessageFits`（含 16 KiB 路由 16,000 字符上限）或 `referencesWithinBudget` 上限 | 精简消息或移除部分引用后发送 | 渲染（红色错误态） |
 | `draft-occupied` | 当前草稿正在来源交接占用中 | 等待处理结束或编辑新内容 | 渲染（中性灰） |
 | `outcome-blocked` | `blocksOutcome("send")` | 等待宿主确认结果 | **静默去重**（遵循 U118：不渲染「结果未确认」文字） |
 | `other-busy` | `busy && !submitted && !settingsOnlyBlocked` | 等待当前互斥操作完成 | 渲染（中性灰，300ms 延迟） |
@@ -213,7 +213,8 @@ stateDiagram-v2
 | `queueCompacting` | 正在整理上下文 · 发送后加入队列，完成后自动执行 | 正在整理上下文 · 傳送後加入佇列，完成後自動執行 | Compacting context · Sends to queue and runs next | コンテキスト圧縮中 · キューに入り、完了後に自動実行 |
 | `queueHeldAuto` | 已有待发队列 · 发送后排在后面依次执行 | 已有待發佇列 · 傳送後排在後面依序執行 | Queue active · Sends to the back of the queue | キュー待機中 · 送信すると末尾に追加して順次実行 |
 | `queuePausedDraft` | 队列已暂停 · 加入后需恢复队列才会发送 | 佇列已暫停 · 加入後需恢復佇列才會傳送 | Queue paused · Queued messages wait until resumed | キュー一時停止 · 再開するまで送信されません |
-| `queuePausedEmpty` | 队列已暂停 · 点击恢复继续执行，或输入新消息排队 | 佇列已暫停 · 點擊恢復繼續執行，或輸入新訊息排隊 | Queue paused · Click Resume or type to queue | キュー一時停止 · 再開するか入力してキューに追加 |
+| `queuePausedEmpty` | 队列已暂停 · 恢复后继续处理待发消息 | 佇列已暫停 · 恢復後繼續處理待發訊息 | Queue paused · Resume to continue queued messages | キュー一時停止 · 再開すると待機中のメッセージを続行します |
+| `queueAddPaused` | 加入队列（队列已暂停） | 加入佇列（佇列已暫停） | Add to paused queue | 一時停止中のキューに追加 |
 | `queueSteer` | 本轮运行中 · 发送后追加到当前轮次 | 本輪執行中 · 傳送後追加到目前輪次 | Turn running · Sends directly into this turn | 実行中 · 現在のターンに追加送信します |
 | `queueEmptyQueue` | 本轮运行中 · 输入内容可加入队列 | 本輪執行中 · 輸入內容可加入佇列 | Turn running · Type to queue a follow-up | 実行中 · 入力するとキューに追加できます |
 | `queueEmptySteer` | 本轮运行中 · 输入内容可追加到当前轮次 | 本輪執行中 · 輸入內容可追加到目前輪次 | Turn running · Type to add to this turn | 実行中 · 入力すると現在のターンに追加できます |
@@ -230,29 +231,29 @@ stateDiagram-v2
 | `progressStopping` | 正在停止当前轮次… | 正在停止目前輪次… | Stopping current turn… | 現在のターンを停止中… |
 | `progressResumingQueue` | 正在恢复待发队列… | 正在恢復待發佇列… | Resuming queue… | キューを再開中… |
 | `progressVerifying` | 正在核验会话状态… | 正在核驗對話狀態… | Verifying session state… | 会話の状態を確認中… |
-| `progressVerifyingBusy` | 会话状态正忙，正在重新核验… | 對話狀態忙碌中，正在重新核驗… | Session busy · Re-verifying state… | 状態が混み合っています · 再確認中… |
+| `progressVerifyingBusy` | 会话状态正忙，正在重新核验… | 對話狀態忙碌中，正在重新核驗… | Session busy · Re-verifying state… | 会話の状態を再確認しています… |
 | `progressWaitingStream` | 已核验，正在等待实时连接同步… | 已核驗，正在等待即時連線同步… | Verified · Waiting for live connection… | 確認済み · リアルタイム接続の同期待ち… |
 | `blockedUnlisted` | 当前会话已不在列表中，暂不可发送 | 目前對話已不在列表中，暫無法傳送 | Session is no longer listed · Sending unavailable | この会話は一覧にないため送信できません |
-| `blockedWorkspace` | 会话工作区已变更，等待重新绑定后才能发送 | 對話工作區已變更，等待重新繫結後才能傳送 | Workspace changed · Waiting for session state to update | ワークスペースが変更されました · 状態の更新後に送信できます |
+| `blockedWorkspace` | 会话工作区已变更，正在重新确认 | 工作區已變更，正在重新確認 | Workspace changed · Waiting for session state to update | ワークスペースが変更されました · 状態の更新後に送信できます |
 | `blockedAuthority` | 访问权限已变更，等待权限同步后才能发送 | 存取權限已變更，等待權限同步後才能傳送 | Access changed · Waiting for permissions to update | アクセス権限が変更されました · 権限の同期後に送信できます |
 | `blockedInconsistent` | 会话状态出现冲突，请刷新会话后再发送 | 對話狀態出現衝突，請重新整理對話後再傳送 | Session state out of sync · Refresh the session to continue | 会話の状態に不整合があります · 会話を更新してください |
 | `blockedDisconnected` | 连接已断开，草稿已保留，恢复后再发送 | 連線已中斷，草稿已保留，恢復後再傳送 | Disconnected · Draft kept until reconnected | 接続が切れました · 下書きは保持されます |
-| `blockedExternalOwner` | 会话正在其他客户端中使用，退出后自动恢复发送 | 對話正在其他客戶端中使用，結束後自動恢復傳送 | Open in another client · Sending resumes once it closes | 他のクライアントで使用中 · 終了すると送信できます |
+| `blockedExternalOwner` | 会话正在其他客户端中使用，其他客户端退出后可发送 | 對話正在其他客戶端中使用，其他客戶端結束後可傳送 | Open in another client · You can send once the other client closes | 他のクライアントで使用中 · 終了すると送信できます |
 | `blockedWaitingInteraction` | 请先处理待审批或提问后再发送 | 請先處理待核准或提問後再傳送 | Handle the pending approval or question before sending | 保留中の承認または質問に対応してから送信してください |
 | `blockedCompacting` | 正在整理上下文，完成后即可发送 | 正在整理上下文，完成後即可傳送 | Compacting context · Send once finished | コンテキスト圧縮中 · 完了後に送信できます |
 | `blockedRunningNoQueue` | 当前轮次运行中，结束后才能发送 | 目前輪次執行中，結束後才能傳送 | Turn running · Send once it finishes | ターン実行中 · 終了後に送信できます |
 | `blockedQueueDraftUnsupported` | 当前草稿暂不支持加入队列，可调整内容或等本轮结束后发送 | 目前草稿暫不支援加入佇列，可調整內容或等本輪結束後傳送 | This draft cannot be queued · Edit it or send after this turn | この下書きはキューに追加できません · 修正するか終了後に送信してください |
-| `blockedQueueUnavailable` | 当前暂不支持加入队列，请等待发消息或本轮结束 | 目前暫不支援加入佇列，請等待發訊息或本輪結束 | Queueing unavailable · Wait for current work to finish | キュー追加は利用できません · 完了をお待ちください |
+| `blockedQueueUnavailable` | 当前暂不支持加入队列，请等候队列清空或本轮结束 | 目前暫不支援加入佇列，請等候佇列清空或本輪結束 | Queueing unavailable · Wait for queued messages or this turn to finish | キュー追加は利用できません · 待機中または現在のターンの完了をお待ちください |
 | `blockedAccessUnapproved` | 等待批准访问后才能发送 | 等待核准存取後才能傳送 | Access approval needed before sending | アクセスの承認後に送信できます |
 | `blockedAccessProtocol` | 连接协议版本不兼容，更新后才能发送 | 連線協定版本不相容，更新後才能傳送 | Incompatible protocol · Update before sending | 接続プロトコル非対応 · 更新後に送信できます |
 | `blockedAccessDisabled` | 执行控制未启用，开启后才能发送 | 執行控制未啟用，開啟後才能傳送 | Execution control is disabled | 実行制御が無効です |
 | `blockedAccessNoSend` | 当前访问缺少发送权限 | 目前存取缺少傳送權限 | This access does not allow sending | 現在のアクセスには送信権限がありません |
 | `blockedProviderDisabled` | 当前会话仅可查看历史，暂不支持发送 | 目前對話僅可檢視歷史，暫不支援傳送 | History only · Sending is unavailable | 履歴の閲覧のみ · 送信は利用できません |
-| `blockedTerminalWatch` | 终端连接当前为只读同步，暂不可从此输入区发送 | 終端連線目前為唯讀同步，暫無法從此輸入區傳送 | Terminal connection is view-only here | ターミナル接続は閲覧同期のみのため送信できません |
+| `blockedTerminalWatch` | 终端连接当前为只读同步，暂不可从此输入区发送 | 終端連線目前為唯讀同步，暫無法從此輸入區傳送 | Terminal connection is view-only here | このターミナルは閲覧専用です |
 | `blockedReadOnly` | 当前会话仅可查看，暂不可发送 | 目前對話僅可檢視，暫無法傳送 | View only · Sending is unavailable | 閲覧のみ · 送信は利用できません |
 | `blockedAttachmentFailed` | 有附件上传失败，请重试或移除后再发送 | 有附件上傳失敗，請重試或移除後再傳送 | Attachment upload failed · Retry or remove to send | 添付ファイルのアップロードに失敗しました · 再試行か削除してください |
 | `blockedResourceInvalid` | 部分引用已失效，请移除后再发送 | 部分引用已失效，請移除後再傳送 | Selected references are unavailable · Remove them to send | 一部の参照が無効です · 削除してから送信してください |
-| `blockedDraftTooLong` | 消息内容超出当前长度限制，请精简后再发送 | 訊息內容超出目前長度限制，請精簡後再傳送 | Message exceeds the length limit · Shorten it to send | 文字数上限を超えています · 短くしてから送信してください |
+| `blockedDraftTooLong` | 消息内容超出当前长度限制，请精简后再发送 | 訊息內容超出目前長度限制，請精簡後再傳送 | Message exceeds the length limit · Shorten it to send | メッセージが長すぎます · 短くしてから送信してください |
 | `blockedDraftOccupied` | 这条草稿正在处理中，请稍候 | 這則草稿正在處理中，請稍候 | This draft is already being processed | この下書きは処理中です |
 | `blockedOtherBusy` | 正在处理其他操作，请稍候 | 正在處理其他操作，請稍候 | Another action is in progress | 別の操作を処理中です |
 | `handoffTitle` | 发送并连接会话 | 傳送並連接對話 | Send and connect session | 送信して会話に接続 |
@@ -265,7 +266,7 @@ stateDiagram-v2
 
 1. **`ready` + 空草稿**：零状态条、按钮实心灰禁用、不给 `textarea` 添加 `aria-describedby`、不展示快捷键长句。
 2. **`queue` + 运行中 + 空草稿**：主按钮保持「停止（`■`）」，状态条以极低干扰的中性/蓝调一行告知「本轮运行中 · 输入内容可加入队列 / 追加到当前轮次」，用户既知道随时可停，也知道无需等结束就能预先输入下一句。
-3. **`queue` + 队列暂停 + 空草稿（P31）**：主按钮保持琥珀色 `▶ 恢复队列`（含 800ms 防误触环），状态条一行告知「队列已暂停 · 点击恢复继续执行，或输入新消息排队」。
+3. **`queue` + 队列暂停 + 空草稿（P31）**：主按钮保持琥珀色 `▶ 恢复队列`（含 800ms 防误触环），状态条一行告知「队列已暂停 · 恢复后继续处理待发消息」（仅陈述暂停/恢复事实，不承诺输入即排队）。
 4. **`blocked` + 空草稿**：即使草稿为空，**禁止原因依然明确显示**（例如断连、工作区变更、外部占用、只读、会话不在列表），让用户在输入之前就知道「现在能不能发、为什么不能发」。
 5. **`in-progress` + 空草稿**：核验中（超 300ms）、停止中、恢复队列中如实显示当前阶段。
 

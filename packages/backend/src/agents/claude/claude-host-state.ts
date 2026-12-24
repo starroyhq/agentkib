@@ -16,6 +16,7 @@ import {
   settleRefusedQueueWork,
   serialCandidateAvailable,
 } from "../../sessions/serial-queue-dispatch";
+import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import { freezeQueuedProof } from "../../sessions/queue-private-evidence";
 import {
   serialQueuePrefix,
@@ -1048,14 +1049,18 @@ export class ClaudeHostStateStore {
   }
 
   pauseSerialQueueHead(
-    sessionId: string,
+    scope: SerialQueueScope,
     identity: { itemId?: string; requestId?: string; deviceId: string },
     reason: string | null,
   ): boolean {
     return this.#update(
-      sessionId,
-      (state) => {
-        const next = state.work.find(({ status }) => status === "pending" || status === "claimed");
+      scope.key,
+      (state, database) => {
+        const next = state.work.find(
+          (item) =>
+            (item.status === "pending" || item.status === "claimed") &&
+            !isHeldAgyDraft(database, state.work, item, serialQueueBinding(scope)),
+        );
         if (
           state.paused ||
           !next ||

@@ -127,6 +127,19 @@ it.each(["ordinary", "members", "nomembers"] as const)(
     expect(await queue.scheduleList()).toEqual([]);
     expect(work()[0]).toEqual(heldDraft);
     expect(queue.stateStore.peek(scope.key)?.bootId).toBe("boot");
+    expect(
+      await queue.schedule({
+        operation: "schedule-pause",
+        sessionId,
+        deviceId: heldDraft.deviceId,
+        itemId: heldDraft.id,
+        scheduledRequestId: heldDraft.requestId,
+        requestId: randomUUID(),
+        runtimeBootId: queue.bootId,
+        reason: "authorization-ended",
+      }),
+    ).toMatchObject({ accepted: true, schedulePaused: false });
+    expect(queue.list(sessionId).paused).toBe(false);
     // Physical session deletion must still protect the sole original.
     expect(queue.hasWork(sessionId)).toBe(true);
     expect(await f.control(queue, "queue-resume")).toMatchObject({ accepted: true });

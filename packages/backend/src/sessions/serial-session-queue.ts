@@ -1116,7 +1116,7 @@ export class SerialSessionQueue {
     if (request.operation === "schedule-pause") {
       if (request.itemId || request.scheduledRequestId) {
         const paused = this.#store.pauseSerialQueueHead(
-          scope.key,
+          scope,
           {
             itemId: request.itemId,
             requestId: request.scheduledRequestId,

@@ -47,7 +47,7 @@ import { privateQueueFirstAttempt } from "./queue-private-evidence";
 import {
   heldAgyDraftIds,
   mayDiscardHeldAgyDraft,
-  agyArchiveDiscardGrants,
+  agyQueueReadCustody,
   usesHeldAgyDrafts,
 } from "./agy-legacy-queue-hold";
 import { isHeldQueueWithdrawalRequest } from "./agy-legacy-queue-discard";
@@ -452,16 +452,16 @@ export class SerialSessionQueue {
     const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     const pending = state?.work.filter(isPendingWork) ?? [];
-    const archives =
+    const heldItems =
       usesHeldAgyDrafts(target) && state && pending.length
         ? withManagedLedgerReader(this.#store.dataDir, (database) =>
-            agyArchiveDiscardGrants(database, state.work, pending, target, deviceId),
+            agyQueueReadCustody(database, state.work, pending, target, deviceId),
           )
         : undefined;
     // Healthy rows get the ordinary list window even when preserved archives accumulate.
     const rows = [
-      ...pending.filter(({ id }) => !archives?.has(id)),
-      ...pending.filter(({ id }) => archives?.has(id)),
+      ...pending.filter(({ id }) => !heldItems?.get(id)?.archived),
+      ...pending.filter(({ id }) => heldItems?.get(id)?.archived),
     ].slice(0, Math.min(100, Math.max(1, limit)));
     const projected = new Set(rows.map(({ id }) => id));
     return {
@@ -473,13 +473,12 @@ export class SerialSessionQueue {
         .filter(({ id }) => projected.has(id))
         .map((item) => {
           const access = serialQueueItemAccess(item, structured, codex);
-          const mayDiscard = archives?.get(item.id);
-          const held = mayDiscard !== undefined;
+          const held = heldItems?.get(item.id);
           return {
             ...submission(item),
             ...(held && {
               status: "unknown" as const,
-              archived: true as const,
+              ...(held.archived && { archived: true as const }),
               reason: heldQueueReason,
             }),
             hasAttachments: access.hasAttachments,
@@ -491,7 +490,7 @@ export class SerialSessionQueue {
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
               delete:
-                stale || access.unconfirmed || mayDiscard === false
+                stale || access.unconfirmed || held?.mayDiscard === false
                   ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
                   : item.status === "pending" || item.status === "unknown"
                     ? { available: true }

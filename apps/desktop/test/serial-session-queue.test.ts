@@ -3156,6 +3156,11 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       }
       const before = queue.list(f.sessionId).data[0];
       expect.soft(before?.archived === true).toBe(archiveExpected);
+      expect(before).toMatchObject({
+        status: "unknown",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        actions: { update: { available: false }, delete: { available: false } },
+      });
       expect((await queue.scheduleList()).every(({ next }) => next === null)).toBe(true);
       if (variant !== "missing projection") expect(bindProjection()).toBe(true);
       if (variant === "restored after Lead replacement") {

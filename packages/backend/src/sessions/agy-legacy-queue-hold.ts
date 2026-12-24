@@ -299,14 +299,14 @@ export function heldAgyDraftIds(
   return held;
 }
 
-export function agyArchiveDiscardGrants(
+export function agyQueueReadCustody(
   database: DatabaseSync,
   work: readonly ClaudeHostWork[],
   candidates: readonly ClaudeHostWork[],
   scope: HeldAgyQueueScope,
   deviceId: string | undefined,
 ) {
-  const grants = new Map<string, boolean>();
+  const held = new Map<string, { archived: boolean; mayDiscard: boolean }>();
   let history: QueueEvidenceSnapshot | undefined;
   for (const item of candidates) {
     const archive = readAgyQueueArchive(
@@ -316,8 +316,24 @@ export function agyArchiveDiscardGrants(
       scope,
       () => (history ??= queueEvidenceSnapshot(database, work, scope)),
     );
-    if (archive)
-      grants.set(item.id, mayDiscardHeldAgyDraft(database, work, item, scope, deviceId, archive));
+    if (archive) {
+      held.set(item.id, {
+        archived: true,
+        mayDiscard: mayDiscardHeldAgyDraft(database, work, item, scope, deviceId, archive),
+      });
+    } else if (
+      item.workerReportIds?.length &&
+      item.originRequestId &&
+      typeof item.input === "string" &&
+      !hasVerifiedAgyReportMembers(
+        database,
+        scope.sessionId,
+        item.originRequestId,
+        item.input,
+        item.workerReportIds,
+      )
+    )
+      held.set(item.id, { archived: false, mayDiscard: false });
   }
-  return grants;
+  return held;
 }

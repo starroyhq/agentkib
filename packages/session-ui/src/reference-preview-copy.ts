@@ -6,11 +6,19 @@ export interface ReferencePreviewCopy {
   readonly quoteRegion: string;
   readonly quoteRegionBy: (author: string) => string;
   readonly unattributed: string;
+  readonly historyBadge: string;
+  readonly historyRegion: (title: string) => string;
+  readonly historyOriginHint: string;
+  readonly sameSessionBadge: string;
+  readonly sameSessionRegion: (title: string) => string;
+  readonly sameSessionOriginHint: string;
   readonly crossSessionBadge: string;
   readonly crossSessionRegion: (title: string) => string;
   readonly untitledSession: string;
   readonly jumpToSource: string;
   readonly jumpToSourceLabel: (author: string) => string;
+  readonly sourceAmbiguous: string;
+  readonly sourceAmbiguousHint: string;
   readonly sourceNotInView: string;
   readonly sourceNotInViewHint: string;
   readonly openSourceSession: string;
@@ -34,11 +42,19 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     quoteRegion: "引用内容",
     quoteRegionBy: (author) => `引用自 ${author}`,
     unattributed: "未标注来源",
+    historyBadge: "历史引用",
+    historyRegion: (title) => `历史引用：${title}`,
+    historyOriginHint: "历史记录引用片段",
+    sameSessionBadge: "本会话历史",
+    sameSessionRegion: (title) => `本会话历史引用：${title}`,
+    sameSessionOriginHint: "来自当前会话的历史片段",
     crossSessionBadge: "跨会话引用",
     crossSessionRegion: (title) => `跨会话引用：${title}`,
     untitledSession: "未命名会话",
     jumpToSource: "定位原消息",
     jumpToSourceLabel: (author) => `定位到 ${author} 的原消息`,
+    sourceAmbiguous: "无法确定原消息",
+    sourceAmbiguousHint: "当前视图存在多条相近消息或缺少时间依据，无法确认原消息",
     sourceNotInView: "原消息未在当前视图",
     sourceNotInViewHint: "原消息可能位于更早的未加载历史中，或已不在当前会话",
     openSourceSession: "打开来源会话",
@@ -60,11 +76,19 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     quoteRegion: "引用內容",
     quoteRegionBy: (author) => `引用自 ${author}`,
     unattributed: "未標註來源",
+    historyBadge: "歷史引用",
+    historyRegion: (title) => `歷史引用：${title}`,
+    historyOriginHint: "歷史紀錄引用片段",
+    sameSessionBadge: "目前對話歷史",
+    sameSessionRegion: (title) => `目前對話歷史引用：${title}`,
+    sameSessionOriginHint: "來自目前對話的歷史片段",
     crossSessionBadge: "跨對話引用",
     crossSessionRegion: (title) => `跨對話引用：${title}`,
     untitledSession: "未命名對話",
     jumpToSource: "定位原訊息",
     jumpToSourceLabel: (author) => `定位到 ${author} 的原訊息`,
+    sourceAmbiguous: "無法確定原訊息",
+    sourceAmbiguousHint: "目前檢視中存在多則相近訊息或缺少時間依據，無法確認原訊息",
     sourceNotInView: "原訊息未在目前檢視中",
     sourceNotInViewHint: "原訊息可能位於較早的未載入歷史中，或已不在目前對話",
     openSourceSession: "開啟來源對話",
@@ -86,11 +110,20 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     quoteRegion: "Quoted message",
     quoteRegionBy: (author) => `Quoted from ${author}`,
     unattributed: "Source unspecified",
+    historyBadge: "History reference",
+    historyRegion: (title) => `History reference: ${title}`,
+    historyOriginHint: "Referenced history excerpt",
+    sameSessionBadge: "Current session history",
+    sameSessionRegion: (title) => `Current session history reference: ${title}`,
+    sameSessionOriginHint: "History excerpt from this session",
     crossSessionBadge: "Cross-session",
     crossSessionRegion: (title) => `Cross-session reference: ${title}`,
     untitledSession: "Untitled session",
     jumpToSource: "Jump to original",
     jumpToSourceLabel: (author) => `Jump to original message from ${author}`,
+    sourceAmbiguous: "Original message ambiguous",
+    sourceAmbiguousHint:
+      "Multiple matching messages or missing timestamp metadata prevent confirming the original message",
     sourceNotInView: "Original not in view",
     sourceNotInViewHint:
       "The original message may be in earlier unloaded history or outside this session",
@@ -113,11 +146,20 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     quoteRegion: "引用メッセージ",
     quoteRegionBy: (author) => `${author} からの引用`,
     unattributed: "引用元不明",
+    historyBadge: "履歴引用",
+    historyRegion: (title) => `履歴引用：${title}`,
+    historyOriginHint: "履歴からの引用抜粋",
+    sameSessionBadge: "この会話の履歴",
+    sameSessionRegion: (title) => `この会話の履歴引用：${title}`,
+    sameSessionOriginHint: "この会話からの履歴抜粋",
     crossSessionBadge: "別の会話から引用",
     crossSessionRegion: (title) => `別の会話からの引用：${title}`,
     untitledSession: "無題の会話",
     jumpToSource: "元のメッセージへ移動",
     jumpToSourceLabel: (author) => `${author} の元のメッセージへ移動`,
+    sourceAmbiguous: "元のメッセージを特定できません",
+    sourceAmbiguousHint:
+      "表示範囲内に類似するメッセージが複数あるか、時刻情報が不足しているため特定できません",
     sourceNotInView: "元のメッセージは表示範囲外",
     sourceNotInViewHint: "元のメッセージは未読み込みの過去の履歴にあるか、この会話にありません",
     openSourceSession: "引用元の会話を開く",

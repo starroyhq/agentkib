@@ -11,6 +11,8 @@ export const REFERENCE_HOVER_CLOSE_DELAY_MS = 120;
 export const REFERENCE_JUMP_HIGHLIGHT_MS = 1800;
 
 export type ReferencePreviewKind = "quote" | "unattributed" | "cross-session";
+export type HistoryReferenceOrigin = "unverified" | "same-session" | "cross-session";
+export type QuoteSourceResolutionStatus = "matched" | "ambiguous" | "missing";
 
 export interface QuoteAttribution {
   author: string;
@@ -41,6 +43,7 @@ export interface ReferenceBodyMetrics {
 
 export interface QuoteSourceCandidate {
   eventId: string;
+  orderIndex: number;
   turnId?: string | null;
   role: "user" | "assistant";
   timestamp?: string;
@@ -55,6 +58,10 @@ export interface ResolvedQuoteSource {
   role: "user" | "assistant";
   timestamp?: string;
 }
+
+export type QuoteSourceResolution =
+  | { status: "matched"; source: ResolvedQuoteSource }
+  | { status: "ambiguous" | "missing"; source: null };
 
 const KNOWN_HISTORY_KINDS = new Set<HistoryRecordKind>([
   "user",
@@ -381,12 +388,36 @@ function formatCandidateTime(timestamp: string | undefined, locale: string): str
   return date.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
 }
 
+export function resolveHistoryReferenceOrigin({
+  sourceSessionId,
+  currentSessionId,
+}: {
+  sourceSessionId?: string;
+  currentSessionId?: string;
+}): HistoryReferenceOrigin {
+  const source = sourceSessionId?.trim();
+  const current = currentSessionId?.trim();
+  if (!source || !current) return "unverified";
+  return source === current ? "same-session" : "cross-session";
+}
+
+export function buildQuoteSourceEventOrder(
+  events: readonly ConversationEvent[],
+): Map<string, number> {
+  const order = new Map<string, number>();
+  for (let index = 0; index < events.length; index += 1) {
+    order.set(events[index]!.id, index);
+  }
+  return order;
+}
+
 export function buildQuoteSourceCandidates(
   events: readonly ConversationEvent[],
   locale: string,
 ): QuoteSourceCandidate[] {
   const candidates: QuoteSourceCandidate[] = [];
-  for (const event of events) {
+  for (let orderIndex = 0; orderIndex < events.length; orderIndex += 1) {
+    const event = events[orderIndex]!;
     if (event.kind !== "user-message" && event.kind !== "agent-message") continue;
     if (event.questionnaire || event.worker_reports?.parts?.length) continue;
     const raw =
@@ -403,10 +434,12 @@ export function buildQuoteSourceCandidates(
     const nonQuotedPlainText = normalizeMarkdownToSearchText(
       stripMarkdownBlockquotes(markdownOnly),
     );
-    if (!plainText && !nonQuotedPlainText) continue;
 
+    // Keep pure-quote and history-reference-only messages as non-searchable order anchors
+    // so the unfiltered event sequence boundary is preserved even without an external order map.
     candidates.push({
       eventId: event.id,
+      orderIndex,
       turnId: event.turn_id,
       role: event.kind === "user-message" ? "user" : "assistant",
       timestamp: event.timestamp,
@@ -418,67 +451,102 @@ export function buildQuoteSourceCandidates(
   return candidates;
 }
 
-export function resolveQuoteSource({
+function toResolvedQuoteSource(candidate: QuoteSourceCandidate): ResolvedQuoteSource {
+  return {
+    eventId: candidate.eventId,
+    turnId: candidate.turnId,
+    role: candidate.role,
+    timestamp: candidate.timestamp,
+  };
+}
+
+export function resolveQuoteSourceResult({
   currentEventId,
   candidates,
+  eventOrder,
   bodyText,
   author,
   timestampLabel,
 }: {
   currentEventId?: string;
   candidates: readonly QuoteSourceCandidate[];
+  eventOrder?: ReadonlyMap<string, number>;
   bodyText: string;
   author?: string;
   timestampLabel?: string;
-}): ResolvedQuoteSource | null {
-  if (!author?.trim()) return null;
-  const needle = normalizeQuoteMatchText(bodyText);
-  if (needle.length < 2) return null;
+}): QuoteSourceResolution {
+  if (!author?.trim()) return { status: "missing", source: null };
 
-  const currentIndex = currentEventId
-    ? candidates.findIndex((candidate) => candidate.eventId === currentEventId)
-    : -1;
-  const preceding = currentIndex >= 0 ? candidates.slice(0, currentIndex) : candidates;
-  if (preceding.length === 0) return null;
+  // Never open the whole window when the current message boundary is missing or unknown.
+  if (!currentEventId) return { status: "ambiguous", source: null };
+  const boundaryIndex = eventOrder
+    ? eventOrder.get(currentEventId)
+    : (() => {
+        const idx = candidates.findIndex((candidate) => candidate.eventId === currentEventId);
+        if (idx < 0) return undefined;
+        const candidate = candidates[idx]!;
+        return typeof candidate.orderIndex === "number" ? candidate.orderIndex : idx;
+      })();
+  if (boundaryIndex === undefined) return { status: "ambiguous", source: null };
+
+  const preceding = candidates.filter((candidate, index) => {
+    const candidateIndex = eventOrder
+      ? (eventOrder.get(candidate.eventId) ??
+        (typeof candidate.orderIndex === "number" ? candidate.orderIndex : undefined))
+      : typeof candidate.orderIndex === "number"
+        ? candidate.orderIndex
+        : index;
+    return candidateIndex !== undefined && candidateIndex < boundaryIndex;
+  });
+  if (preceding.length === 0) return { status: "missing", source: null };
 
   const expectedRole: "user" | "assistant" = USER_AUTHOR_LABELS.has(author.trim())
     ? "user"
     : "assistant";
   const roleScoped = preceding.filter((candidate) => candidate.role === expectedRole);
-  if (roleScoped.length === 0) return null;
+  if (roleScoped.length === 0) return { status: "missing", source: null };
+
+  const needle = normalizeQuoteMatchText(bodyText);
+  if (needle.length < 2) return { status: "ambiguous", source: null };
 
   const matchInField = (field: "nonQuotedPlainText" | "plainText") =>
-    roleScoped.filter((candidate) => candidate[field].includes(needle));
+    roleScoped.filter((candidate) => {
+      const haystack = candidate[field];
+      return haystack.length > 0 && haystack.includes(needle);
+    });
 
   let matches = matchInField("nonQuotedPlainText");
   if (matches.length === 0) {
     matches = matchInField("plainText");
   }
-  if (matches.length === 0) return null;
+  if (matches.length === 0) return { status: "missing", source: null };
 
   if (timestampLabel) {
-    const exactTimeMatches = matches.filter(
+    // Eliminate every candidate that explicitly conflicts with the attributed timestamp.
+    const nonConflicting = matches.filter(
+      (candidate) =>
+        candidate.formattedTime === undefined || candidate.formattedTime === timestampLabel,
+    );
+    if (nonConflicting.length === 0) return { status: "missing", source: null };
+
+    // Jump only when a single non-conflicting candidate is positively time-verified.
+    const exactTimeMatches = nonConflicting.filter(
       (candidate) => candidate.formattedTime === timestampLabel,
     );
-    if (exactTimeMatches.length > 0) {
-      matches = exactTimeMatches;
-    } else if (matches.every((candidate) => candidate.formattedTime !== undefined)) {
-      return null;
+    if (nonConflicting.length !== 1 || exactTimeMatches.length !== 1) {
+      return { status: "ambiguous", source: null };
     }
+    return { status: "matched", source: toResolvedQuoteSource(exactTimeMatches[0]!) };
   }
 
-  const exactMatch = [...matches]
-    .reverse()
-    .find((candidate) => candidate.nonQuotedPlainText === needle || candidate.plainText === needle);
-  const chosen = exactMatch ?? matches.at(-1);
-  if (!chosen) return null;
+  if (matches.length !== 1) return { status: "ambiguous", source: null };
+  return { status: "matched", source: toResolvedQuoteSource(matches[0]!) };
+}
 
-  return {
-    eventId: chosen.eventId,
-    turnId: chosen.turnId,
-    role: chosen.role,
-    timestamp: chosen.timestamp,
-  };
+export function resolveQuoteSource(
+  params: Parameters<typeof resolveQuoteSourceResult>[0],
+): ResolvedQuoteSource | null {
+  return resolveQuoteSourceResult(params).source;
 }
 
 interface HastNode {

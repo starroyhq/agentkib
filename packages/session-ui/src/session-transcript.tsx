@@ -28,7 +28,11 @@ import {
   type ReferencePreviewContextValue,
 } from "./reference-preview-card";
 import { referencePreviewCopy } from "./reference-preview-copy";
-import { REFERENCE_JUMP_HIGHLIGHT_MS, buildQuoteSourceCandidates } from "./reference-preview-model";
+import {
+  REFERENCE_JUMP_HIGHLIGHT_MS,
+  buildQuoteSourceCandidates,
+  buildQuoteSourceEventOrder,
+} from "./reference-preview-model";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
 import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
@@ -841,6 +845,7 @@ function MessageBlock({
 }
 
 export interface SessionTranscriptProps {
+  sessionId?: string;
   events: ConversationEvent[];
   pendingMessage?: PendingSend;
   pendingMessagePreviews?: readonly PendingSendPreview[];
@@ -877,6 +882,7 @@ export interface SessionTranscriptProps {
 }
 
 export function SessionTranscript({
+  sessionId,
   events,
   pendingMessage,
   pendingMessagePreviews,
@@ -1121,18 +1127,46 @@ export function SessionTranscript({
   useLayoutEffect(() => {
     onIndexEntries?.(indexEntries);
   }, [onIndexEntries, indexEntries]);
+  const quoteSourceEventOrder = useMemo(
+    () => buildQuoteSourceEventOrder(projectedEvents),
+    [projectedEvents],
+  );
   const quoteSourceCandidates = useMemo(
     () => buildQuoteSourceCandidates(projectedEvents, locale),
     [projectedEvents, locale],
   );
-  const jumpToEvent = useCallback(
-    (targetEventId: string) => {
+  const processSegmentByEventId = useMemo(() => {
+    const map = new Map<string, { key: string; defaultOpen: boolean }>();
+    for (const message of current.messages) {
+      for (const segment of message.segments) {
+        if (segment.kind !== "process") continue;
+        for (const event of segment.events) {
+          map.set(event.id, { key: segment.key, defaultOpen: segment.defaultOpen });
+        }
+      }
+    }
+    return map;
+  }, [current.messages]);
+  const openProcessesRef = useRef(openProcesses);
+  const processSegmentByEventIdRef = useRef(processSegmentByEventId);
+  useLayoutEffect(() => {
+    openProcessesRef.current = openProcesses;
+    processSegmentByEventIdRef.current = processSegmentByEventId;
+  }, [openProcesses, processSegmentByEventId]);
+
+  const [pendingJump, setPendingJump] = useState<{ eventId: string; nonce: number } | null>(null);
+  const jumpNonceRef = useRef(0);
+
+  const executeJumpToMountedTarget = useCallback(
+    (targetEventId: string): boolean => {
       const root = transcriptRef.current;
-      if (!root) return;
+      if (!root) return false;
       const target = Array.from(root.querySelectorAll<HTMLElement>("[data-event-id]")).find(
-        (element) => element.dataset.eventId === targetEventId,
+        (element) =>
+          element.dataset.eventId === targetEventId &&
+          !element.closest('[data-fold-state="exiting"]'),
       );
-      if (!target) return;
+      if (!target) return false;
       onBeforeJumpRef.current?.();
       const reducedMotion =
         typeof window !== "undefined" &&
@@ -1157,22 +1191,59 @@ export function SessionTranscript({
       setJumpAnnouncement(referencePreviewCopy(locale).jumpedAnnouncement);
       highlightTimerRef.current = setTimeout(() => {
         highlightTimerRef.current = undefined;
-        setHighlightedEventId((current) => (current === targetEventId ? null : current));
+        setHighlightedEventId((currentId) => (currentId === targetEventId ? null : currentId));
         setJumpAnnouncement("");
       }, REFERENCE_JUMP_HIGHLIGHT_MS);
+      return true;
     },
     [locale, quote?.viewportRef, viewportRef],
   );
+
+  const jumpToEvent = useCallback(
+    (targetEventId: string) => {
+      const processSegment = processSegmentByEventIdRef.current.get(targetEventId);
+      if (processSegment) {
+        const isOpen = openProcessesRef.current[processSegment.key] ?? processSegment.defaultOpen;
+        if (!isOpen) {
+          setOpenProcesses((prev) =>
+            prev[processSegment.key] === true ? prev : { ...prev, [processSegment.key]: true },
+          );
+          setPendingJump({ eventId: targetEventId, nonce: ++jumpNonceRef.current });
+          return;
+        }
+      }
+      setPendingJump(null);
+      executeJumpToMountedTarget(targetEventId);
+    },
+    [executeJumpToMountedTarget],
+  );
+
+  useEffect(() => {
+    if (!pendingJump) return;
+    executeJumpToMountedTarget(pendingJump.eventId);
+    setPendingJump(null);
+  }, [executeJumpToMountedTarget, pendingJump]);
+
   const referenceContext = useMemo<ReferencePreviewContextValue>(
     () => ({
       enabled: true,
       locale,
+      currentSessionId: sessionId,
       candidates: quoteSourceCandidates,
+      eventOrder: quoteSourceEventOrder,
       onJumpToEvent: jumpToEvent,
       onOpenSession,
       agentMark,
     }),
-    [agentMark, jumpToEvent, locale, onOpenSession, quoteSourceCandidates],
+    [
+      agentMark,
+      jumpToEvent,
+      locale,
+      onOpenSession,
+      quoteSourceCandidates,
+      quoteSourceEventOrder,
+      sessionId,
+    ],
   );
 
   const firstMessage = current.messages[0];

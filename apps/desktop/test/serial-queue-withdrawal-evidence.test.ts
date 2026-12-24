@@ -832,6 +832,7 @@ for (const agent of providers)
         });
       };
       let applied = false;
+      let expectedRejection = false;
       const prior = f.persisted(scope);
       f.read((d) => {
         if (caseId === "late-trigger")
@@ -900,15 +901,39 @@ for (const agent of providers)
           if (caseId === "after" || caseId === "outer") peer(d);
 
           if (caseId === "late-trigger") {
-            expect(() => commit.commit()).toThrow("request-id-reused-with-different-input");
-            expect(d.isTransaction).toBe(true);
-            d.exec("COMMIT");
+            try {
+              commit.commit();
+            } catch (error) {
+              if (
+                !(error instanceof Error) ||
+                error.message !== "request-id-reused-with-different-input"
+              )
+                throw error;
+              expectedRejection = true;
+            }
+            if (expectedRejection) {
+              expect(d.isTransaction).toBe(true);
+              d.exec("COMMIT");
+            } else d.exec("ROLLBACK");
             return;
           }
           if (applied) commit.commit();
           if (caseId === "after-effect") peer(d);
-          if (caseId === "blocked-later-writer")
-            expect(() => peer(d)).toThrow("request-id-reused-with-different-input");
+          if (caseId === "blocked-later-writer") {
+            try {
+              peer(d);
+            } catch (error) {
+              if (
+                !(error instanceof Error) ||
+                error.message !== "request-id-reused-with-different-input"
+              )
+                throw error;
+              expectedRejection = true;
+            }
+            if (expectedRejection) d.exec("COMMIT");
+            else d.exec("ROLLBACK");
+            return;
+          }
           if (caseId === "outer") {
             d.exec("ROLLBACK");
             return;
@@ -919,6 +944,8 @@ for (const agent of providers)
           if (d.isTransaction) d.exec("ROLLBACK");
         }
       });
+      if (caseId === "blocked-later-writer" || caseId === "late-trigger")
+        expect(expectedRejection).toBe(true);
       const post = f.persisted(scope);
       if (caseId === "outer") expect(prior).toEqual(post);
       const raw = JSON.parse(String(post.queue)) as ClaudeHostState,

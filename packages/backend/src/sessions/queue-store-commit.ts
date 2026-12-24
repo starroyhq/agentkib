@@ -399,16 +399,13 @@ function validArchivedDiscard(
 }
 
 type QueueWithdrawalCommit = {
+  before: ClaudeHostState;
   binding: LocalControlReceiptBinding;
   attachment?: QueuedUploadWithdrawal;
   receipt: ControlReceiptWrite;
   record: string;
   original: ClaudeHostWork;
   scope: SerialQueueScope;
-  action: "discard" | "withdraw";
-  subject: string;
-  writes: readonly string[];
-  permit: TransitionPermit;
 };
 
 /** The before-image, kind of receipt and only legal after-image describe one effect. */
@@ -549,13 +546,35 @@ function commitQueueWithdrawal(
   verified: string,
   withdrawal: QueueWithdrawalCommit,
 ) {
-  const { action, subject, writes, permit } = withdrawal;
   if (verified !== withdrawal.record) throw refusals();
+  const { binding, receipt, original, scope: target, attachment: proposed, before } = withdrawal;
+  consumeLocalControlReceiptBinding(database, binding, receipt);
+  const action = receipt.evidence.archivedQueueDiscard === undefined ? "withdraw" : "discard";
+  const reportScope = { ...target, executionMode: serialQueueExecutionModes[target.agent] };
+  const writes = [
+    action === "discard" ? "queue:item:discard" : "queue:item:remove",
+    action === "discard" ? "command:archive-receipt" : "command:withdraw-receipt",
+    ...(action === "withdraw" && usesQueuePrivateEvidence(reportScope.executionMode)
+      ? ["command:withdraw-tail"]
+      : []),
+    ...(proposed ? ["command:withdraw-attachment"] : []),
+  ];
+  const subject = stableJson([scope, before.revision, original, verified, receipt]);
+  const decision = transitionAuthority({
+    kind: "queue-change",
+    action,
+    subject,
+    writes,
+    lifecycle: queueWorkLifecycle(database, before.work, original, reportScope),
+    reportCustody: queueReportCustody(database, reportScope.sessionId, original),
+    inTransaction: database.isTransaction,
+    owned: true,
+  });
+  if (decision.effect !== "allow-queue-change") throw refusals();
+  const { permit } = decision;
   consumeTransitionPermit(permit, action, subject, writes);
   database.exec("SAVEPOINT serial_queue_withdrawal");
   try {
-    const { binding, receipt, original, scope: target } = withdrawal;
-    consumeLocalControlReceiptBinding(database, binding, receipt);
     // A released root checks earlier settlements against the stored queue row.
     // Advance its conditional tail while that row still contains the original item.
     if (withdrawal.attachment) commitQueuedUploadWithdrawal(database, withdrawal.attachment);
@@ -1268,43 +1287,14 @@ export function beginQueueStoreCommit(
               itemId,
             } = stagedIntent;
             const original = before.work.find(({ id }) => id === itemId)!;
-            const action =
-              receipt.evidence.archivedQueueDiscard === undefined ? "withdraw" : "discard";
-            const writes = [
-              action === "discard" ? "queue:item:discard" : "queue:item:remove",
-              action === "discard" ? "command:archive-receipt" : "command:withdraw-receipt",
-              ...(action === "withdraw" &&
-              usesQueuePrivateEvidence(serialQueueExecutionModes[control!.scope.agent])
-                ? ["command:withdraw-tail"]
-                : []),
-            ];
-            const subject = stableJson([scope, before.revision, original, record, receipt]);
-            const reportScope = {
-              ...control!.scope,
-              executionMode: serialQueueExecutionModes[control!.scope.agent],
-            };
-            const decision = transitionAuthority({
-              kind: "queue-change",
-              action,
-              lifecycle: queueWorkLifecycle(database, before.work, original, reportScope),
-              reportCustody: queueReportCustody(database, reportScope.sessionId, original),
-              inTransaction: database.isTransaction,
-              subject,
-              owned: true, // validQueueEffect bound the receipt and full projected row.
-              writes,
-            });
-            if (decision.effect !== "allow-queue-change") throw refusals();
             withdrawal = {
+              before,
               binding,
               attachment,
               receipt,
               record,
               original,
               scope: control!.scope,
-              action,
-              subject,
-              writes,
-              permit: decision.permit,
             };
           }
         }

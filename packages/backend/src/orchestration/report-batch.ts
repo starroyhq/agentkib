@@ -29,6 +29,47 @@ export function appendReportPart(report: ReportDelivery, part: ReportPart) {
   setReportParts(report, parts, parts.map(({ text }) => text).join("\n\n"));
 }
 
+export function mayExtendHeldReport(report: ReportDelivery): boolean {
+  return (
+    !report.quitLaneId &&
+    !report.attempted &&
+    !report.verifyTarget &&
+    report.kind !== "lead-briefing" &&
+    report.failure?.code === "usage-limit"
+  );
+}
+
+export function appendHeldReport(report: ReportDelivery, delivery: ReportDelivery): void {
+  report.parts = [
+    ...(report.parts ?? [reportPart(report)]),
+    ...(delivery.parts ?? [reportPart(delivery)]),
+  ];
+  report.text += "\n\n" + delivery.text;
+  report.sourceLaneIds = [
+    ...new Set([...(report.sourceLaneIds ?? []), ...(delivery.sourceLaneIds ?? [])]),
+  ];
+}
+
+// Immediate Worker reports can rejoin the unsent quota backlog. Keep source-less
+// Lead notices separate so that Worker routing and provider checks cannot block them.
+export function mergeableQuotaRefusal(report: ReportDelivery): boolean {
+  const parts = report.parts;
+  return (
+    !report.attempted &&
+    !report.quitLaneId &&
+    Boolean(report.sourceLaneIds?.length) &&
+    report.failure?.code === "usage-limit" &&
+    parts?.length === 1 &&
+    reportIsUrgent(parts[0]!)
+  );
+}
+
+export const usageReportTime = ({ attempted, occurredAt }: ReportDelivery) =>
+  attempted ? Number.MIN_SAFE_INTEGER : (occurredAt ?? Number.MIN_SAFE_INTEGER);
+
+export const standaloneUsageReport = ({ kind, verifyTarget }: ReportDelivery) =>
+  kind === "lead-briefing" || verifyTarget !== undefined;
+
 function setReportParts(report: ReportDelivery, parts: ReportPart[], text: string): void {
   report.parts = parts;
   report.text = text;
@@ -136,6 +177,22 @@ export function deliveryOf(part: ReportPart, reportId: string = randomUUID()): R
     sourceLaneIds: part.sourceLaneIds,
     parts: [part],
   };
+}
+
+export function heldReportDelivery(
+  text: string,
+  batch?: ReportPart[] | null,
+  reportId: string = randomUUID(),
+): ReportDelivery {
+  return batch?.length
+    ? {
+        reportId,
+        text,
+        parts: batch,
+        occurredAt: batch[0]?.occurredAt,
+        sourceLaneIds: [...new Set(batch.flatMap((part) => part.sourceLaneIds ?? []))],
+      }
+    : { reportId, text };
 }
 
 export function awaitsProviderResume(report: ReportDelivery): boolean {

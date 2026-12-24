@@ -7,6 +7,7 @@ import { stableJson } from "./control-fingerprint";
 import {
   consumeTransitionPermit,
   transitionAuthority,
+  type QueueLifecycle,
   type TransitionPermit,
 } from "./transition-authority";
 
@@ -120,11 +121,13 @@ export function registerQueueWithdrawalAuthority() {
     state: ClaudeHostState,
     item: ClaudeHostWork,
     observed: unknown,
+    lifecycle: QueueLifecycle,
   ): QueueRefusedWithdrawal {
     const owner = withdrawalOwner(scope, state, item);
     const subject = stableJson([owner, observed]);
     const decision = transitionAuthority({
       kind: "queue-change",
+      lifecycle,
       action: "withdraw",
       subject,
       inTransaction: database.isTransaction,

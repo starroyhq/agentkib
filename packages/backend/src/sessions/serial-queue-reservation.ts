@@ -28,6 +28,7 @@ import { queuedClaimRequest, type ScheduledSend } from "./scheduled-send-proof";
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 import { queueScheduleSubject, registerQueueScheduleAuthority } from "./queue-schedule-commit";
 import { transitionAuthority } from "./transition-authority";
+import { queueWorkLifecycle } from "./agy-legacy-queue-hold";
 
 const bindQueueSchedulePermit = registerQueueScheduleAuthority();
 const reservationBrand = Symbol("serial-queue-reservation");
@@ -284,7 +285,7 @@ export class SerialQueueReservations {
 function authorizeSerialQueuePreparation(
   database: DatabaseSync,
   request: SerialQueuePreparation,
-  scope: { key: string; sessionId: string; runtimeBootId?: string },
+  scope: SerialQueueScope,
   hostBootId: string,
   item: Readonly<ClaudeHostWork>,
   state: Readonly<ClaudeHostState>,
@@ -292,6 +293,7 @@ function authorizeSerialQueuePreparation(
   const subject = queueScheduleSubject(scope.key, state, item, request);
   const decision = transitionAuthority({
     kind: "queue-prepare",
+    lifecycle: queueWorkLifecycle(database, state.work, item, serialQueueBinding(scope)),
     inTransaction: database.isTransaction,
     subject,
     requested: stableJson([request.sessionId, request.itemId, request.requestId, request.deviceId]),
@@ -325,6 +327,12 @@ function authorizeSerialQueueHandoff(
   const subject = queueScheduleSubject(key, state, item, request);
   const decision = transitionAuthority({
     kind: "queue-handoff",
+    lifecycle: queueWorkLifecycle(database, state.work, item, {
+      workspaceId,
+      executionMode,
+      key,
+      sessionId: request.sessionId,
+    }),
     subject,
     inTransaction: database.isTransaction,
     H,

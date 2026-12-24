@@ -47,6 +47,7 @@ import { privateQueueFirstAttempt } from "./queue-private-evidence";
 import {
   heldAgyDraftIds,
   mayDiscardHeldAgyDraft,
+  agyArchiveDiscardGrants,
   usesHeldAgyDrafts,
 } from "./agy-legacy-queue-hold";
 import { isHeldQueueWithdrawalRequest } from "./agy-legacy-queue-discard";
@@ -436,7 +437,11 @@ export class SerialSessionQueue {
     };
   }
 
-  list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId)) {
+  listForDevice(sessionId: string, limit: number, deviceId?: string) {
+    return this.list(sessionId, limit, undefined, deviceId);
+  }
+
+  list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId), deviceId?: string) {
     const codex = this.codex !== undefined;
     const target = serialQueueReceiptScope(scope);
     const observed = this.#store.peek(scope.key, codex ? "no-wait" : undefined, codex);
@@ -447,16 +452,16 @@ export class SerialSessionQueue {
     const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     const pending = state?.work.filter(isPendingWork) ?? [];
-    const heldDrafts =
+    const archives =
       usesHeldAgyDrafts(target) && state && pending.length
         ? withManagedLedgerReader(this.#store.dataDir, (database) =>
-            heldAgyDraftIds(database, state.work, pending, target),
+            agyArchiveDiscardGrants(database, state.work, pending, target, deviceId),
           )
         : undefined;
     // Healthy rows get the ordinary list window even when preserved archives accumulate.
     const rows = [
-      ...pending.filter(({ id }) => !heldDrafts?.has(id)),
-      ...pending.filter(({ id }) => heldDrafts?.has(id)),
+      ...pending.filter(({ id }) => !archives?.has(id)),
+      ...pending.filter(({ id }) => archives?.has(id)),
     ].slice(0, Math.min(100, Math.max(1, limit)));
     const projected = new Set(rows.map(({ id }) => id));
     return {
@@ -468,7 +473,8 @@ export class SerialSessionQueue {
         .filter(({ id }) => projected.has(id))
         .map((item) => {
           const access = serialQueueItemAccess(item, structured, codex);
-          const held = heldDrafts?.has(item.id) ?? false;
+          const mayDiscard = archives?.get(item.id);
+          const held = mayDiscard !== undefined;
           return {
             ...submission(item),
             ...(held && {
@@ -485,7 +491,7 @@ export class SerialSessionQueue {
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
               delete:
-                stale || access.unconfirmed
+                stale || access.unconfirmed || mayDiscard === false
                   ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
                   : item.status === "pending" || item.status === "unknown"
                     ? { available: true }
@@ -819,7 +825,7 @@ export class SerialSessionQueue {
             )
               return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           }
-          authorizeSerialQueueChange(database, scope.key, state, "edit", pending, order);
+          authorizeSerialQueueChange(database, target, state, "edit", pending, order);
           state.work = work;
           return {};
         }
@@ -836,12 +842,10 @@ export class SerialSessionQueue {
             request.operation !== "queue-delete" ||
             delegated ||
             beforeQueueWithdrawal ||
-            request.deviceId !== item.deviceId ||
             !isHeldQueueWithdrawalRequest(scope, request, item.id) ||
-            !mayDiscardHeldAgyDraft(database, state.work, item, target)
+            !mayDiscardHeldAgyDraft(database, state.work, item, target, request.deviceId)
           )
             return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-          authorizeSerialQueueEdit(database, scope.key, state, item, request);
           item.status = "cancelled";
           item.outcomeUnconfirmed = true;
           return {};
@@ -883,7 +887,7 @@ export class SerialSessionQueue {
               ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
               : origin.routing;
         }
-        authorizeSerialQueueEdit(database, scope.key, state, item, request);
+        authorizeSerialQueueEdit(database, target, state, item, request);
         if (request.operation === "queue-delete" && access.protectedUpload) {
           const proof = withdrawQueuedUploads(
             database,

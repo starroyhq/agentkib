@@ -11,6 +11,7 @@ import { consumeTransitionPermit, transitionAuthority } from "../sessions/transi
 import { controlReceiptFingerprint, stableJson } from "../sessions/control-fingerprint";
 import { queueFact, readQueueFact, type QueueEvidenceRow } from "../sessions/queue-evidence-row";
 import { readQueuePrivateEvidence } from "../sessions/queue-private-evidence";
+import { queueWorkLifecycle } from "../sessions/agy-legacy-queue-hold";
 import { serialQueueKey } from "../sessions/serial-queue-requests";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
@@ -137,7 +138,16 @@ function queuedReportCustody(
   );
   if (
     isAgy &&
-    (!members?.length ||
+    (transitionAuthority({
+      kind: "queue-lifecycle",
+      action: "advance",
+      lifecycle: queueWorkLifecycle(database, state.work, item, {
+        ...scope,
+        sessionId,
+        executionMode: mode,
+      }),
+    }).effect !== "allow" ||
+      !members?.length ||
       !isDeepStrictEqual(item.workerReportIds, members) ||
       readQueuePrivateEvidence(database, item, { ...scope, sessionId, executionMode: mode })
         .status !== "verified")

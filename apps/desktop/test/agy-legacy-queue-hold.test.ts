@@ -110,7 +110,10 @@ it.each(["ordinary", "members", "nomembers"] as const)(
         (db) => readQueuePrivateEvidence(db, heldDraft, { ...scope, executionMode: mode }).status,
       ),
     ).toBe("invalid");
-    expect(sessionResultProjectors["queue-list"](agent, queue.list(sessionId)).data).toEqual([
+    expect(
+      sessionResultProjectors["queue-list"](agent, queue.listForDevice(sessionId, 100, "device-a"))
+        .data,
+    ).toEqual([
       expect.objectContaining({
         id: heldDraft.id,
         requestId: heldDraft.requestId,
@@ -298,7 +301,13 @@ it.each(["revision", "unregistered", "other owner", "claimed"] as const)(
   },
 );
 
-it.each(["remove", "replace text", "change attempt", "settle origin"] as const)(
+it.each([
+  "omit the state change",
+  "remove",
+  "replace text",
+  "change attempt",
+  "settle origin",
+] as const)(
   "rejects a local withdrawal callback that would %s instead of preserving the held draft",
   async (change) => {
     const f = await fixture("ordinary");
@@ -310,6 +319,7 @@ it.each(["remove", "replace text", "change attempt", "settle origin"] as const)(
     const [item] = before.work;
     const requestId = randomUUID();
     const mutate: HostQueueCommand[2] = (state) => {
+      if (change === "omit the state change") return {};
       const draft = state.work[0]!;
       draft.status = "cancelled";
       draft.outcomeUnconfirmed = true;
@@ -346,6 +356,83 @@ it.each(["remove", "replace text", "change attempt", "settle origin"] as const)(
       ),
     ).toBeUndefined();
     expect(f.frames).toHaveLength(0);
+  },
+);
+
+it.each(["ordinary", "edited", "nomembers"] as const)(
+  "commits exactly one archived discard and its receipt, or neither: %s",
+  async (source) => {
+    const f = await fixture(source);
+    f.boot();
+    const queue = f.open("boot");
+    const scope = queue.scope(sessionId)!;
+    const before = queue.stateStore.peek(scope.key)!;
+    const item = before.work[0]!;
+    const requestId = randomUUID();
+    const request = {
+      operation: "queue-delete",
+      sessionId,
+      requestId,
+      deviceId: item.deviceId,
+      runtimeBootId: queue.bootId,
+      expectedRevision: 7,
+      experimentalEnabled: true,
+      queuedSubmissionId: item.id,
+      serialQueueTarget: scope.key,
+    };
+    const stored = () =>
+      f.readDb((db) =>
+        db
+          .prepare("SELECT result, evidence FROM managed_commands WHERE request_id=?")
+          .get(requestId),
+      );
+    const write = (change: HostQueueCommand[2]) =>
+      queue.stateStore.serialCommand(
+        scope,
+        { ...request, publicInputHash: managedActionInputHash("queue-delete", request) },
+        workspaceId,
+        change,
+        false,
+        { sessionId, executionMode: mode, runtimeBootId: queue.bootId, expectedRevision: 7 },
+      );
+    const cancel = (state: Parameters<HostQueueCommand[2]>[0]) => {
+      state.work[0]!.status = "cancelled";
+      state.work[0]!.outcomeUnconfirmed = true;
+    };
+    for (const omitted of [
+      () => ({}),
+      (state: Parameters<HostQueueCommand[2]>[0]) => {
+        state.work[0]!.status = "cancelled";
+        return {};
+      },
+      (state: Parameters<HostQueueCommand[2]>[0]) => {
+        cancel(state);
+        state.paused = !state.paused;
+        return {};
+      },
+    ]) {
+      expect(() => write(omitted)).toThrow("control-outcome-unconfirmed");
+      expect(stored()).toBeUndefined();
+      expect(f.open("boot").stateStore.peek(scope.key)).toEqual(before);
+    }
+    const success = write((state) => {
+      cancel(state);
+      return {};
+    });
+    expect(success).toMatchObject({ accepted: true, completed: true });
+    const committed = f.open("boot").stateStore.peek(scope.key)!;
+    expect(committed.work).toEqual([{ ...item, status: "cancelled", outcomeUnconfirmed: true }]);
+    expect(committed.settledRequests).toEqual(before.settledRequests);
+    expect(JSON.parse(String(stored()?.evidence)).archivedQueueDiscard).toEqual(
+      archivedQueueDiscardProof(item),
+    );
+    expect(
+      write(() => {
+        throw new Error("replayed discard reentered callback");
+      }),
+    ).toEqual(success);
+    expect(queue.stateStore.peek(scope.key)).toEqual(committed);
+    expect(f.frames).toEqual([]);
   },
 );
 

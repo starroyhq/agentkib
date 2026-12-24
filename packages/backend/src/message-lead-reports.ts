@@ -1,4 +1,4 @@
-import { hasAgyArchiveMemberList } from "./sessions/agy-legacy-queue-hold";
+import { hasVerifiedAgyReportMembers, queueWorkLifecycle } from "./sessions/agy-legacy-queue-hold";
 import { authorizeQueueEvidenceWrite } from "./sessions/queue-evidence-commit";
 import { REMOTE_ERROR_CODES, sessionTurnInProgress } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "./control-delivery-trace";
@@ -351,7 +351,12 @@ function hasAgyReportCustody(
     item.requestId === fact.attemptId &&
     item.originRequestId === target.requestId &&
     item.input === batch.text &&
-    hasAgyArchiveMemberList(
+    transitionAuthority({
+      kind: "queue-lifecycle",
+      action: "advance",
+      lifecycle: queueWorkLifecycle(database, work, item, scope),
+    }).effect === "allow" &&
+    hasVerifiedAgyReportMembers(
       database,
       target.sessionId,
       target.requestId,

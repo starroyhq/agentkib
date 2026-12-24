@@ -605,8 +605,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         // Common capability reads include the PA-2 queue affordances and operation fencing.
         return this.host.querySession(request);
       case "queue-list": {
-        const { operation, sessionId, limit } = request;
-        return this.queue({ operation, sessionId, limit });
+        const { operation, sessionId, limit, deviceId } = request;
+        return this.queue({ operation, sessionId, limit, ...(deviceId && { deviceId }) });
       }
       case "settings-state":
         return this.host.settingsState(request);

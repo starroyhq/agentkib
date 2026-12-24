@@ -11,6 +11,7 @@ import { readQueueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 
 const uuid = z.uuid();
 type DiscardScope = { key?: string; sessionId: string; workspaceId: string; executionMode: string };
+type DiscardDraft = Pick<ClaudeHostWork, "id" | "originRequestId" | "requestId" | "deviceId">;
 
 type DiscardRequest = {
   requestId: string;
@@ -49,7 +50,9 @@ export function isHeldQueueWithdrawalRequest(
   );
 }
 
-export function archivedQueueDiscardProof(item: ClaudeHostWork) {
+export function archivedQueueDiscardProof(
+  item: DiscardDraft & { status?: unknown; outcomeUnconfirmed?: unknown },
+) {
   // A discard names its original draft without copying its text into another ledger.
   const { status: _status, outcomeUnconfirmed: _unconfirmed, ...retained } = item;
   return {
@@ -60,7 +63,7 @@ export function archivedQueueDiscardProof(item: ClaudeHostWork) {
   };
 }
 
-export function archivedQueueDiscardRows(database: DatabaseSync, item: ClaudeHostWork) {
+export function archivedQueueDiscardRows(database: DatabaseSync, item: DiscardDraft) {
   return database
     .prepare(
       `SELECT * FROM managed_commands WHERE CASE WHEN json_valid(evidence) THEN
@@ -74,7 +77,7 @@ export function archivedQueueDiscardRows(database: DatabaseSync, item: ClaudeHos
 export function verifiedArchivedQueueDiscard(
   row: QueueEvidenceRow,
   scope: DiscardScope,
-  item: ClaudeHostWork,
+  item: Parameters<typeof archivedQueueDiscardProof>[0],
 ): boolean {
   const evidence = readQueueFact(row.evidence);
   const result = readQueueFact(row.result);

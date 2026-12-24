@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtempSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -21,7 +22,13 @@ import {
 } from "../../../packages/backend/src/orchestration/report-transition-authority";
 import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
 import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestration/lead-report-wait";
-import { appendReportPart, sealReportBatch } from "../../../packages/backend/src/report-delivery";
+import {
+  appendReportPart,
+  orderUsageBacklog,
+  queueHeldReports,
+  sealReportBatch,
+  type ReportDelivery,
+} from "../../../packages/backend/src/report-delivery";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
@@ -251,6 +258,9 @@ it.each([
   "restore parked",
   "discard parked",
   "duplicate parked",
+  "copy parked under a new id",
+  "add without a parked source",
+  "restore a frozen parked draft",
   "seal open",
   "append sourced details while sealing",
   "repeat seal",
@@ -260,14 +270,27 @@ it.each([
   "append unattributed details while sealing",
   "serialize a different report",
 ] as const)("preserves the exact member transitions of resume or seal (%s)", (kind) => {
-  const { registry, sessionId, reread, before } = fixture();
+  const { registry, sessionId, reread } = fixture();
+  if (kind === "restore a frozen parked draft")
+    seedLeadFixture(registry, sessionId, (lead) => {
+      lead.providerParkedReports![0]!.failure = {
+        phase: "confirmation",
+        code: "legacy-outcome-unknown",
+      };
+    });
+  const before = reread();
   const perform = () =>
     registry.update(sessionId, (lead) => {
       if (kind.includes("parked")) {
         mutateLeadReport(lead, "resume", () => {
-          if (kind !== "discard parked")
+          if (kind === "copy parked under a new id")
+            lead.reportDeliveries!.unshift({ ...parked, reportId: randomUUID() });
+          else if (kind === "add without a parked source")
+            lead.reportDeliveries!.unshift({ reportId: randomUUID(), text: "invented" });
+          else if (kind !== "discard parked")
             lead.reportDeliveries!.unshift(...lead.providerParkedReports!);
-          if (kind !== "duplicate parked") delete lead.providerParkedReports;
+          if (kind.startsWith("restore ") || kind === "discard parked")
+            delete lead.providerParkedReports;
         });
         return;
       }
@@ -309,6 +332,106 @@ it.each([
       { reportId: first.reportId, text: first.text, batchDeadline: first.notBefore },
       second,
     ]);
+  } else {
+    expect(perform).toThrow("managed-report-effect-required");
+    expect(reread()).toEqual(before);
+  }
+});
+
+it.each([
+  "no source",
+  "retain source",
+  "discard source",
+  "reuse source",
+  "change text",
+  "change source member",
+  "reuse parked id",
+  "reuse active id",
+  "release in order",
+  "merge into quota tail",
+  "reassemble quota backlog",
+] as const)("consumes the exact held report source once on resume (%s)", (kind) => {
+  const { registry, sessionId, reread } = fixture();
+  const early = { text: "early report", occurredAt: 1_000, sourceLaneIds: ["early"] };
+  const later = { text: "later report", occurredAt: 3_000, sourceLaneIds: ["later"] };
+  const waitingPart = { text: "waiting report", occurredAt: 2_000, sourceLaneIds: ["waiting"] };
+  const waiting: ReportDelivery = {
+    reportId: "waiting",
+    ...waitingPart,
+    parts: [waitingPart],
+    failure: { phase: "enqueue", code: "usage-limit" },
+  };
+  seedLeadFixture(registry, sessionId, (lead) => {
+    lead.reportDeliveries = [first, waiting];
+    if (kind === "no source") {
+      delete lead.providerParkedReports;
+    } else {
+      lead.pendingReports = [early.text, later.text];
+      lead.pendingReportParts = [[early], [later]];
+      if (kind === "reuse parked id") lead.providerParkedReports![0]!.reportId = randomUUID();
+      if (kind === "reuse active id") lead.reportDeliveries[0]!.reportId = randomUUID();
+    }
+  });
+  const before = reread();
+  const perform = () =>
+    registry.updateReports(sessionId, (lead) => {
+      mutateLeadReport(lead, "resume", () => {
+        if (kind === "no source") {
+          lead.reportDeliveries!.push({ reportId: randomUUID(), text: "invented" });
+          return;
+        }
+        if (kind === "reassemble quota backlog") {
+          orderUsageBacklog(lead, (entry) => entry.reportId !== first.reportId);
+          return;
+        }
+        queueHeldReports(lead, () => kind === "merge into quota tail");
+        const released = lead.reportDeliveries![2];
+        switch (kind) {
+          case "retain source":
+            lead.pendingReports = [...before.pendingReports];
+            lead.pendingReportParts = structuredClone(before.pendingReportParts);
+            break;
+          case "discard source":
+            lead.reportDeliveries!.pop();
+            break;
+          case "reuse source":
+            lead.reportDeliveries!.push({ ...released!, reportId: randomUUID() });
+            break;
+          case "change text":
+            released!.text = "changed body";
+            break;
+          case "change source member":
+            released!.parts![0]!.sourceLaneIds = ["other"];
+            released!.sourceLaneIds = ["other"];
+            break;
+          case "reuse parked id":
+            released!.reportId = before.providerParkedReports![0]!.reportId;
+            break;
+          case "reuse active id":
+            released!.reportId = before.reportDeliveries![0]!.reportId;
+            lead.reportDeliveries!.shift();
+            break;
+        }
+      });
+    });
+  if (
+    kind === "release in order" ||
+    kind === "merge into quota tail" ||
+    kind === "reassemble quota backlog"
+  ) {
+    perform();
+    const current = reread();
+    expect(current.pendingReports).toEqual([]);
+    expect(current.pendingReportParts).toBeUndefined();
+    expect(current.providerParkedReports).toEqual(before.providerParkedReports);
+    expect(current.revision).toBe(before.revision + 1);
+    const expected =
+      kind === "release in order"
+        ? [first.text, waiting.text, early.text, later.text]
+        : kind === "merge into quota tail"
+          ? [first.text, [waiting.text, early.text, later.text].join("\n\n")]
+          : [first.text, [early.text, waiting.text, later.text].join("\n\n")];
+    expect(current.reportDeliveries?.map(({ text }) => text)).toEqual(expected);
   } else {
     expect(perform).toThrow("managed-report-effect-required");
     expect(reread()).toEqual(before);

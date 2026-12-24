@@ -7,7 +7,7 @@ import {
 } from "../../orchestration-turn-sources";
 import { hasReleasedWorkerTasks } from "../../orchestration/released-worker-tasks";
 import { serialQueuePrefix } from "../../orchestration/worker-queue-receipt-evidence";
-import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
+import { readAgyQueueArchive } from "../../sessions/agy-legacy-queue-hold";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { queueEvidenceSnapshot } from "../../sessions/queue-evidence-snapshot";
 import type { ClaudeHostWork } from "../claude/claude-host-state-record";
@@ -108,8 +108,9 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
     const origin = identifier(item.originRequestId);
     // An archive established as local-only cannot supply a native execution.
     // A separate task or native claim is still included in the union below.
-    if (origin && isHeldAgyDraft(db, queueItems, item, scope, queueHistory)) {
-      archivedLocalReceipts.add(origin);
+    const archive = readAgyQueueArchive(db, queueItems, item, scope, queueHistory);
+    if (archive) {
+      for (const receiptId of archive.localReceiptIds) archivedLocalReceipts.add(receiptId);
       continue;
     }
     // A claimed item can still be preparing. Its native attempt is checked at the write point.

@@ -65,11 +65,82 @@ describe("evidence adjudication", () => {
       expect(
         transitionAuthority({
           kind: "activation",
+          lifecycle: "active",
           status,
           durable,
           requireConfirmation,
         }),
       ).toEqual({ effect });
+    },
+  );
+
+  it.each(["active", "archived", "discarded"] as const)(
+    "keeps queue lifecycle %s at every object-effect admission",
+    (lifecycle) => {
+      const active = lifecycle === "active";
+      expect(
+        transitionAuthority({ kind: "queue-lifecycle", action: "advance", lifecycle }).effect,
+      ).toBe(active ? "allow" : "reject");
+      expect(
+        transitionAuthority({
+          kind: "queue-lifecycle",
+          action: "discard",
+          lifecycle,
+          ownerMatches: true,
+        }).effect,
+      ).toBe(lifecycle === "archived" ? "allow-withdraw" : "reject");
+      expect(
+        transitionAuthority({
+          kind: "queue-lifecycle",
+          action: "discard",
+          lifecycle,
+          ownerMatches: false,
+        }).effect,
+      ).toBe("reject");
+      expect(
+        transitionAuthority({
+          kind: "activation",
+          lifecycle,
+          status: "claimed",
+          durable: "settled",
+          requireConfirmation: false,
+        }).effect,
+      ).toBe(active ? "settle-delivery" : "preserve");
+      const input = { lifecycle, subject: "item", inTransaction: true };
+      const prepare = transitionAuthority({
+        ...input,
+        kind: "queue-prepare",
+        requested: "item",
+        current: "item",
+        bootId: "boot",
+        expectedBootId: "boot",
+      });
+      const handoff = transitionAuthority({ ...input, kind: "queue-handoff", H: "P", G: "P" });
+      const changes = (["edit", "withdraw", "retain", "recover"] as const).map((action) =>
+        transitionAuthority({
+          ...input,
+          kind: "queue-change",
+          action,
+          owned: true,
+          writes: ["queue:item"],
+        }),
+      );
+      for (const decision of [prepare, handoff, ...changes])
+        expect(Object.hasOwn(decision, "permit")).toBe(active);
+      for (const verdict of ["accepted", "replace"] as const) {
+        const result = transitionAuthority({
+          kind: "checked-delivery",
+          lifecycle,
+          stage: "dispatched",
+          verdict,
+          revoked: false,
+          subject: "item",
+        });
+        expect(result.transition).toBe(
+          active ? (verdict === "accepted" ? "settle-delivery" : "retire-attempt") : "preserve",
+        );
+        expect(Object.hasOwn(result, "permit")).toBe(active);
+      }
     },
   );
 

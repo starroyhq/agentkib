@@ -527,13 +527,15 @@ export function recoverClaudeScheduleBoot(
     state.work.some((item) => active(item) && !archived?.has(item.id)) ||
     state.goal?.status === "active";
   for (const item of state.work) {
-    if (archived?.has(item.id)) continue;
+    const lifecycle = archived?.has(item.id) ? "archived" : "active";
     const activation = transitionAuthority({
       kind: "activation",
+      lifecycle,
       status: item.status === "dispatched" ? "dispatched" : "claimed",
       durable: preserveUnprovenClaims ? "unknown" : protectedSerial ? "none" : "settled",
       requireConfirmation: requireQueueConfirmation && preserveUnprovenClaims,
     });
+    if (activation.effect === "preserve") continue;
     if (item.status === "claimed") {
       // A serial ACP queue has no durable distinction between a permit and in-flight preflight.
       item.status = activation.effect === "activation-hold" ? "unknown" : "pending";

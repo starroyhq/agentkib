@@ -40,7 +40,7 @@ import {
   controlReceiptFingerprint,
   stableJson,
 } from "./control-fingerprint";
-import { heldAgyDraftIds, isHeldAgyDraft } from "./agy-legacy-queue-hold";
+import { heldAgyDraftIds, queueWorkLifecycle, readAgyQueueArchive } from "./agy-legacy-queue-hold";
 import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import {
   consumeTransitionPermit,
@@ -125,6 +125,7 @@ export function authorizeNativeQueueEffect(
   const effect = action === "retire" ? "settle" : "recover";
   const decision = transitionAuthority({
     kind: "queue-change",
+    lifecycle: "active",
     action: effect === "settle" ? "withdraw" : "recover",
     subject: nativeQueueEffectSubject(native, state, item, change),
     inTransaction: true,
@@ -505,13 +506,24 @@ function validQueueEffect(
       executionMode: evidence.executionMode,
     };
   };
-  const isArchive = (item: ClaudeHostWork) => {
+  const mayAdvance = (item: ClaudeHostWork) => {
     const target = archiveScope(item);
-    return !!target && isHeldAgyDraft(database, before.work, item, target);
+    return (
+      transitionAuthority({
+        kind: "queue-lifecycle",
+        action: "advance",
+        lifecycle: target ? queueWorkLifecycle(database, before.work, item, target) : "active",
+      }).effect === "allow"
+    );
   };
+  const preservingDiscard = action === "withdraw" && intent.preserveDraft === true;
   if (
-    removed.some(isArchive) ||
-    (action !== "withdraw" && changed.some((item) => isArchive(oldItems.get(item.id)!)))
+    (preservingDiscard &&
+      (changed.length !== 1 ||
+        changed[0]?.id !== intent.itemId ||
+        !fieldsOnly(before, after, ["work", "revision"]))) ||
+    !removed.every(mayAdvance) ||
+    (!preservingDiscard && !changed.every((item) => mayAdvance(oldItems.get(item.id)!)))
   )
     return false;
   const maySettle = new Set<string>();
@@ -631,7 +643,7 @@ function validQueueEffect(
               },
               prior,
             ) ||
-            !isHeldAgyDraft(
+            readAgyQueueArchive(
               database,
               before.work,
               prior,
@@ -641,7 +653,7 @@ function validQueueEffect(
               },
               undefined,
               control.requestId,
-            ) ||
+            )?.lifecycle !== "archived" ||
             item.status !== "cancelled" ||
             item.outcomeUnconfirmed !== true ||
             !fieldsOnly(prior, item, ["status", "outcomeUnconfirmed"])
@@ -851,7 +863,10 @@ export function beginQueueStoreCommit(
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
       if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
-      if (record === verified && intent?.action !== "reorder") return;
+      const needsDelta =
+        intent?.action === "reorder" ||
+        (intent?.action === "withdraw" && intent.preserveDraft === true);
+      if (record === verified && !needsDelta) return;
       if (persisted) {
         // The same serialized record describes the delta and reaches the SQL row guard.
         const before = persisted;
@@ -868,7 +883,7 @@ export function beginQueueStoreCommit(
             nextRevision !== revision + 1)
         )
           throw refusals();
-        if (changed || intent?.action === "reorder") {
+        if (changed || needsDelta) {
           if (!intent || !validQueueEffect(database, scope, before, after, intent))
             throw refusals();
           if (intent.action === "claim" || intent.action === "handoff")

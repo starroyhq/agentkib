@@ -657,7 +657,7 @@ const groups = [
     "orderUsageBacklog",
     "pure",
     "Only sort the temporary batch in memory. LeadRegistry submits the resulting report delta through saveLeadWithReportCommit.",
-    ["lead.reportDeliveries = [...deliveries.filter(standalone), ...batches]"],
+    ["lead.reportDeliveries = [...deliveries.filter(standaloneUsageReport), ...batches]"],
   ],
   [
     "orchestration/retained-report-text.ts",

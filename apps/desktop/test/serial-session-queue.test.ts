@@ -3081,6 +3081,132 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  it.each([
+    "missing projection",
+    "restored projection",
+    "restored after Lead replacement",
+    "archived original",
+  ] as const)(
+    "distinguishes stable archives from missing AGY report projections: %s",
+    async (variant) => {
+      const f = await fixture("antigravity");
+      initializeProviderWork(
+        f.directory,
+        {
+          sessions: {
+            get: (id) =>
+              id === f.sessionId
+                ? { agent: "antigravity", title: null, workspace_id: "workspace" }
+                : null,
+          },
+          close: vi.fn(),
+        },
+        { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+      );
+      const { registry } = registerLead(f);
+      const queue = f.open(
+        "report-boot",
+        queuedLeadReportAuthority({
+          registry: () => registry,
+          enabled: () => true,
+          ready: () => true,
+          wake: () => {},
+        }),
+      );
+      const requestId = randomUUID();
+      const reportId = randomUUID();
+      const text = "Original projection evidence";
+      const bindProjection = () =>
+        bindWorkerReportMessage(
+          f.directory,
+          f.sessionId,
+          { type: "request", id: requestId },
+          [reportId],
+          text,
+        );
+      rememberWorkerReport(f.directory, f.sessionId, { reportId, text });
+      expect(bindProjection()).toBe(true);
+      expect(
+        await f.control(queue)("queue-add", { requestId, text }, { beforeDispatch() {} }),
+      ).toMatchObject({ accepted: true });
+      const scope = queue.scope(f.sessionId)!;
+      const archiveExpected = variant === "archived original";
+      if (archiveExpected)
+        seedSerialQueueFixture(queue.stateStore, scope.key, (state) => {
+          delete state.work[0]!.workerReportIds;
+        });
+      const state = () => queue.stateStore.peek(scope.key)!;
+      const original = state().work[0]!;
+      const receipts = () =>
+        withManagedLedgerReader(f.directory, (db) =>
+          db
+            .prepare("SELECT * FROM managed_commands WHERE session_id=? ORDER BY rowid")
+            .all(f.sessionId),
+        );
+      const prior = receipts();
+      const database = openManagedLedger(f.directory)!;
+      try {
+        expect(
+          database
+            .prepare("DELETE FROM worker_report_messages WHERE session_id=? AND proof_id=?")
+            .run(f.sessionId, requestId).changes,
+        ).toBe(1);
+      } finally {
+        database.close();
+      }
+      const before = queue.list(f.sessionId).data[0];
+      expect.soft(before?.archived === true).toBe(archiveExpected);
+      expect((await queue.scheduleList()).every(({ next }) => next === null)).toBe(true);
+      if (variant !== "missing projection") expect(bindProjection()).toBe(true);
+      if (variant === "restored after Lead replacement") {
+        expect(registry.remove(f.sessionId)).toBe(true);
+        registry.create({
+          sessionId: f.sessionId,
+          deviceId: "device-a",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          paused: false,
+          reason: null,
+          scope: defaultLeadScope(["workspace"]),
+        });
+      }
+      expect(queue.list(f.sessionId).data[0]?.archived === true).toBe(archiveExpected);
+      vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+      const prepares: unknown[] = [];
+      const scheduler = new ClaudeHostScheduler(async (input) => {
+        const request = input as Record<string, unknown>;
+        if (request.operation === "schedule-list") return { sessions: await queue.scheduleList() };
+        if (request.operation === "schedule-prepare") prepares.push(request.requestId);
+        return queue.schedule(request);
+      }, true);
+      const stop = scheduler.register({
+        owns: (id) => id === "device-a",
+        authorize: async () => {},
+        reserve: () => true,
+        release: () => {},
+        settled: async () => true,
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(40_000);
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+      if (variant === "missing projection" || archiveExpected) {
+        expect(prepares).toEqual([]);
+        expect(f.requests).toEqual([]);
+        expect(state().work).toEqual([original]);
+        expect(state().settledRequests).not.toContain(requestId);
+        expect(receipts()).toEqual(prior);
+      } else {
+        expect(prepares).toEqual([original.requestId]);
+        expect(f.requests.map((request) => request.text)).toEqual(
+          variant === "restored projection" ? [text] : [],
+        );
+        expect(state().settledRequests).toContain(requestId);
+      }
+    },
+  );
+
   it("only lets automatic reports extend the unchanged pending tail", async () => {
     const f = await fixture("devin");
     registerLead(f);

@@ -5,7 +5,7 @@ import {
   type QueueSettlementPermit,
 } from "./queue-settlement-permit";
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
-import { isHeldAgyDraft } from "./agy-legacy-queue-hold";
+import { isHeldAgyDraft, queueWorkLifecycle } from "./agy-legacy-queue-hold";
 import { observeAttempt, permits } from "./evidence-adjudication";
 import {
   consumeTransitionPermit,
@@ -102,7 +102,11 @@ export function serialQueueItemMayAdvance(
     item.dshQueueMigration?.cursor !== null &&
     serialPersonalQueueIsVerified(database, work, item, scope, facts) &&
     (scope.executionMode !== "antigravity-acp-managed" ||
-      (!isHeldAgyDraft(database, work, item, scope, facts) &&
+      (transitionAuthority({
+        kind: "queue-lifecycle",
+        action: "advance",
+        lifecycle: queueWorkLifecycle(database, work, item, scope, facts),
+      }).effect === "allow" &&
         !agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId) &&
         (!item.originRequestId ||
           !hasAgyQueuedReport(database, scope.sessionId, item.id, item.originRequestId) ||
@@ -395,16 +399,19 @@ export function assertSerialQueueCandidate(
 
 export function authorizeSerialQueueChange(
   database: DatabaseSync,
-  key: string,
+  scope: PersonalQueueScope,
   state: Readonly<ClaudeHostState>,
   action: "edit" | "withdraw" | "retain" | "recover",
   before: readonly ClaudeHostWork[],
   proposal: unknown,
   writes: readonly string[] = ["queue:order"],
 ): void {
-  const subject = stableJson([key, state.bootId, state.revision, before, proposal]);
+  const subject = stableJson([scope.key, state.bootId, state.revision, before, proposal]);
   const decision = transitionAuthority({
     kind: "queue-change",
+    lifecycle: before.some((item) => isHeldAgyDraft(database, state.work, item, scope))
+      ? "archived"
+      : "active",
     action,
     subject,
     inTransaction: database.isTransaction,
@@ -417,13 +424,13 @@ export function authorizeSerialQueueChange(
 
 export function authorizeSerialQueueEdit(
   database: DatabaseSync,
-  key: string,
+  scope: PersonalQueueScope,
   state: ClaudeHostState,
   item: ClaudeHostWork,
   request: { operation: string },
 ): void {
   const action = request.operation === "queue-delete" ? "withdraw" : "edit";
-  authorizeSerialQueueChange(database, key, state, action, [item], request, [
+  authorizeSerialQueueChange(database, scope, state, action, [item], request, [
     `queue:item:${action}`,
   ]);
 }
@@ -478,6 +485,7 @@ export function settleRefusedQueueWork(
     state,
     item,
     { worker: refusal.worker, report: refusal.report, observed: refusal.serial },
+    queueWorkLifecycle(database, state.work, item, target),
   );
   const wake = refusal.report && refusal.returnReport(refusal.report, database);
   state.work = state.work.filter(({ id }) => id !== item.id);
@@ -548,6 +556,7 @@ function settleCurrentSerialAttempt(
   const subject = queueSettlementSubject(state, item, { target, request, nextId });
   const { transition, permit } = transitionAuthority({
     kind: "checked-delivery",
+    lifecycle: queueWorkLifecycle(database, state.work, item, target),
     stage,
     verdict,
     revoked: attempt.revoked,

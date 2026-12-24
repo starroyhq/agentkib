@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:net";
 import {
   copyFileSync,
   mkdirSync,
@@ -8169,12 +8170,22 @@ async function sendSharedFixture(web: WebReadRequests, sessionId: string) {
   });
 }
 
-function seedReleasedSharedQueue(data: string, sessionId: string) {
+function seedReleasedSharedQueue(
+  data: string,
+  sessionId: string,
+  {
+    source = "ordinary",
+    owner = deviceId,
+  }: {
+    source?: "ordinary" | "edited" | "edited-twice";
+    owner?: string;
+  } = {},
+) {
   const previous = new DatabaseSync(":memory:");
   const database = new DatabaseSync(path.join(data, "codex-managed", "executions.sqlite"));
   try {
     previous.exec(
-      readFileSync(new URL("./fixtures/agy-v0405-queue/ordinary.sql", import.meta.url), "utf8"),
+      readFileSync(new URL(`./fixtures/agy-v0405-queue/${source}.sql`, import.meta.url), "utf8"),
     );
     const state = JSON.parse(
       String(previous.prepare("SELECT record FROM claude_host_states").get()?.record),
@@ -8184,13 +8195,11 @@ function seedReleasedSharedQueue(data: string, sessionId: string) {
     const [item] = state.work;
     const origin = item?.originRequestId;
     if (!item || !origin) throw new Error("Expected the original archived draft");
-    const row = previous.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(origin)!;
-    const { deviceId: oldDevice } = item;
-    expect(row.device_id).toBe(oldDevice);
-    item.deviceId = deviceId;
-    item.originDeviceId = deviceId;
-    const result = { ...JSON.parse(String(row.result)), sessionId };
-    const evidence = { ...JSON.parse(String(row.evidence)), workspaceId };
+    const rows = previous.prepare("SELECT * FROM managed_commands ORDER BY rowid").all();
+    for (const row of rows) expect(row.device_id).toBe(item.deviceId);
+    item.deviceId = owner;
+    item.originDeviceId = owner;
+    if (item.editedByDeviceId) item.editedByDeviceId = owner;
     const key = antigravityQueueEvidenceKey({ sessionId, workspaceId });
     database.exec("BEGIN IMMEDIATE");
     database.exec(
@@ -8198,33 +8207,39 @@ function seedReleasedSharedQueue(data: string, sessionId: string) {
     );
     database.exec(activationWorkTable);
     database.prepare("INSERT INTO claude_host_states VALUES(?,?)").run(key, JSON.stringify(state));
-    const activation = previous
+    const activationRows = previous
       .prepare("SELECT item FROM provider_activation_work WHERE kind='queue'")
-      .get();
-    database
-      .prepare("INSERT INTO provider_activation_work VALUES('queue',?,?)")
-      .run(key, String(activation?.item));
-    database
-      .prepare(`INSERT INTO managed_commands
+      .all();
+    const activate = database.prepare("INSERT INTO provider_activation_work VALUES('queue',?,?)");
+    for (const activation of activationRows) activate.run(key, String(activation.item));
+    const insert = database.prepare(`INSERT INTO managed_commands
       (request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
-      VALUES(?,?,?,?,?,?,?,?)`)
-      .run(
+      VALUES(?,?,?,?,?,?,?,?)`);
+    for (const row of rows) {
+      insert.run(
         row.request_id!,
         sessionId,
         row.fingerprint!,
         row.phase!,
-        JSON.stringify(result),
-        JSON.stringify(evidence),
-        deviceId,
+        JSON.stringify({ ...JSON.parse(String(row.result)), sessionId }),
+        JSON.stringify({ ...JSON.parse(String(row.evidence)), workspaceId }),
+        owner,
         row.claim_version!,
       );
+    }
     database.exec("COMMIT");
     return {
       item,
       key,
-      readClaim: (db: DatabaseSync) =>
-        db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(origin),
       origin,
+      receiptIds: rows.map(({ request_id }) => String(request_id)),
+      settledReceipts: state.settledRequests.filter((id) =>
+        rows.some((row) => row.request_id === id),
+      ),
+      readClaims: (db: DatabaseSync) =>
+        rows.map(({ request_id }) =>
+          db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(request_id!),
+        ),
     };
   } finally {
     previous.close();
@@ -8237,42 +8252,7 @@ async function discardThroughSharedGateway(
   sessionId: string,
   queuedSubmissionId: string,
 ) {
-  const live = await f.live(sessionId);
-  const forwarded = vi.fn((request: Record<string, unknown>) => f.web.managedControl(request));
-  const gateway = new WebAccessService({
-    dataDir: f.data,
-    staticDir: f.data,
-    verifiedExperimental: true,
-    verifiedAntigravityManaged: true,
-    scopeRuntime: () => ({
-      boot: live.runtimeBootId,
-      capabilities: [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY],
-    }),
-    workspaceRequest: async () => [{ id: workspaceId, name: "Synthetic", path: f.data }],
-    receiptRequest: async (receipt) => readControlReceipt(f.data, receipt),
-    sessionRequest: async ({ host: { request } }) => {
-      if (request.operation === "live")
-        return {
-          ...(await f.live(sessionId)),
-          workspaceId,
-          executionMode: "acp-managed",
-          sendEnabled: true,
-        };
-      if (request.operation === "capabilities")
-        return { executionMode: "acp-managed", features: { "queue-delete": { available: true } } };
-      if (request.operation === "provider-validate-control")
-        return validateEmbeddedControl(request.call as HostControlValidationCall);
-      if (request.operation === "queue-list") return f.web.managedQueueList(request);
-      if (request.operation === "queue-delete") return forwarded(request);
-      throw new Error(`Unexpected archive gateway action ${request.operation}`);
-    },
-  });
-  vi.spyOn(gateway, "catalogSession").mockResolvedValue({
-    id: sessionId,
-    agent: "antigravity",
-    workspace_id: workspaceId,
-    workspaceRegistered: true,
-  });
+  const { gateway, live, forwarded } = await sharedDiscardGateway(f, sessionId);
   const body = {
     bootId: gateway.bootId,
     sessionId,
@@ -8329,6 +8309,151 @@ async function discardThroughSharedGateway(
   }
 }
 
+async function sharedDiscardGateway(f: ReturnType<typeof fixture>, sessionId: string) {
+  const live = await f.live(sessionId);
+  const forwarded = vi.fn((request: Record<string, unknown>) => f.web.managedControl(request));
+  const gateway = new WebAccessService({
+    dataDir: f.data,
+    staticDir: f.data,
+    verifiedExperimental: true,
+    verifiedAntigravityManaged: true,
+    scopeRuntime: () => ({
+      boot: live.runtimeBootId,
+      capabilities: [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY],
+    }),
+    workspaceRequest: async () => [{ id: workspaceId, name: "Synthetic", path: f.data }],
+    receiptRequest: async (receipt) => readControlReceipt(f.data, receipt),
+    sessionRequest: async ({ host: { request } }) => {
+      if (request.operation === "live")
+        return {
+          ...(await f.live(sessionId)),
+          workspaceId,
+          executionMode: "acp-managed",
+          sendEnabled: true,
+        };
+      if (request.operation === "capabilities")
+        return { executionMode: "acp-managed", features: { "queue-delete": { available: true } } };
+      if (request.operation === "provider-validate-control")
+        return validateEmbeddedControl(request.call as HostControlValidationCall);
+      if (request.operation === "queue-list") return f.web.managedQueueList(request);
+      if (request.operation === "queue-delete") return forwarded(request);
+      throw new Error(`Unexpected archive gateway action ${request.operation}`);
+    },
+  });
+  vi.spyOn(gateway, "catalogSession").mockResolvedValue({
+    id: sessionId,
+    agent: "antigravity",
+    workspace_id: workspaceId,
+    workspaceRegistered: true,
+  });
+  return { gateway, live, forwarded };
+}
+
+it.each(["ordinary", "edited"] as const)(
+  "projects %s archive discard only for the owning device through the shared gateway",
+  async (source) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { gateway, forwarded } = await sharedDiscardGateway(f, sessionId);
+    onTestFinished(() => gateway.dispose());
+    await gateway.initialize();
+    const listener = createServer().listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = listener.address() as { port: number };
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await gateway.request({
+      operation: "configure",
+      enabled: true,
+      port,
+      externalOrigin: "",
+      allowedWorkspaceIds: [workspaceId],
+      experimentalEnabled: true,
+    });
+    const base = `http://127.0.0.1:${port}`;
+    const access = await fetch(`${base}/api/web/v1/access`, {
+      headers: { "X-AgentKib-Protocol": "2" },
+    });
+    const Cookie = access.headers.get("set-cookie")!.split(";")[0];
+    const { csrfToken } = (await access.json()) as { csrfToken: string };
+    const peerRequest = async (pathname: string, body?: unknown) => {
+      const response = await fetch(`${base}/api/web/v1${pathname}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          Cookie,
+          Origin: base,
+          "X-CSRF-Token": csrfToken,
+          "X-AgentKib-Protocol": "2",
+          "Content-Type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const { code } = await gateway.request({ operation: "generate-code" });
+    const paired = await peerRequest("/pair", { code: code!.value, name: "Queue fixture browser" });
+    expect(paired).toMatchObject({ status: 200 });
+    const peer = (paired.body as { device: { id: string } }).device.id;
+    expect(peer).toEqual(expect.any(String));
+    const owner = source === "ordinary" ? deviceId : peer;
+    const { item } = seedReleasedSharedQueue(f.data, sessionId, { source, owner });
+    initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
+    const queuePath = `/managed/queue?sessionId=${sessionId}`;
+    const desktopIsOwner = owner === deviceId;
+    const desktopQueue = await gateway.localRequest(`${queuePath}&deviceId=${peer}`);
+    const peerQueue = await peerRequest(`${queuePath}&deviceId=${deviceId}`);
+    for (const [reply, mayDiscard] of [
+      [desktopQueue, desktopIsOwner],
+      [peerQueue, !desktopIsOwner],
+    ] as const) {
+      expect(reply).toMatchObject({
+        status: 200,
+        body: {
+          data: [
+            {
+              id: item.id,
+              archived: true,
+              actions: { delete: { available: mayDiscard } },
+            },
+          ],
+        },
+      });
+      expect(JSON.stringify(reply.body)).not.toContain(peer);
+      expect(JSON.stringify(reply.body)).not.toContain(deviceId);
+    }
+    const firstFrame = f.writes.length;
+    const live = await f.live(sessionId);
+    const command = {
+      agent: "antigravity",
+      bootId: gateway.bootId,
+      sessionId,
+      operation: "queue-delete",
+      expectedRevision: live.revision,
+      queuedSubmissionId: item.id,
+    };
+    const wrongDevice = { ...command, requestId: randomUUID() };
+    expect(
+      desktopIsOwner
+        ? await peerRequest("/managed/action", wrongDevice)
+        : await gateway.localRequest("/managed/action", wrongDevice),
+    ).toMatchObject({ status: 409 });
+    const rightDevice = { ...command, requestId: randomUUID() };
+    const discarded = desktopIsOwner
+      ? await gateway.localRequest("/managed/action", rightDevice)
+      : await peerRequest("/managed/action", rightDevice);
+    expect(forwarded).toHaveBeenCalledTimes(2);
+    await expect(forwarded.mock.results.at(-1)!.value).resolves.toMatchObject({
+      accepted: true,
+    });
+    expect(discarded).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+    expect(forwarded.mock.calls.map(([request]) => request.deviceId)).toEqual([
+      desktopIsOwner ? peer : deviceId,
+      owner,
+    ]);
+    expect(f.writes).toHaveLength(firstFrame);
+  },
+);
+
 it.each([
   "direct",
   "cold direct",
@@ -8340,6 +8465,14 @@ it.each([
   "derived native task",
   "contradictory receipt",
   "unbound discard",
+  "edited direct",
+  "edited scheduled",
+  "edited discarded direct",
+  "edited discarded scheduled",
+  "edited twice scheduled",
+  "edited twice discarded scheduled",
+  "edited original receipt conflict",
+  "edited original native task",
 ] as const)(
   "keeps the released AGY draft separate from the shared-slot write gate (%s)",
   async (scenario) => {
@@ -8353,16 +8486,26 @@ it.each([
       scenario === "delegated send"
         ? await assignedWorker(f, sessionId, new AsyncLocalStorage())
         : undefined;
-    const { item, key, readClaim, origin } = seedReleasedSharedQueue(f.data, sessionId);
+    const source = scenario.startsWith("edited twice")
+      ? "edited-twice"
+      : scenario.startsWith("edited")
+        ? "edited"
+        : "ordinary";
+    const { item, key, readClaims, receiptIds, settledReceipts, origin } = seedReleasedSharedQueue(
+      f.data,
+      sessionId,
+      { source },
+    );
     initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
     const db = openManagedLedger(f.data, true)!;
     onTestFinished(() => db.close());
-    const dirtyReceipt = scenario === "contradictory receipt";
+    const dirtyReceipt =
+      scenario === "contradictory receipt" || scenario === "edited original receipt conflict";
     if (dirtyReceipt)
       seedQueueLedger(
         f.data,
         "UPDATE managed_commands SET result=json_set(result,'$.nativeMessageId','old native turn') WHERE request_id=?",
-        origin,
+        scenario === "edited original receipt conflict" ? receiptIds[0]! : origin,
       );
     const unboundDiscard = scenario === "unbound discard";
     if (unboundDiscard)
@@ -8373,7 +8516,7 @@ it.each([
          WHERE session_id=?`,
         key,
       );
-    const row = readClaim(db);
+    const rows = readClaims(db);
     const gate = () =>
       antigravityUpgradeBlocker(
         { dataDir: f.data, runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId },
@@ -8425,7 +8568,8 @@ it.each([
         deviceId,
       );
     }
-    const derived = scenario === "derived native task";
+    const derived =
+      scenario === "derived native task" || scenario === "edited original native task";
     if (derived) {
       db.exec(`CREATE TABLE orchestration_released_worker_tasks (
         session_id TEXT NOT NULL, request_id TEXT NOT NULL, turn_id TEXT,
@@ -8433,8 +8577,8 @@ it.each([
         PRIMARY KEY (session_id, request_id)) WITHOUT ROWID`);
       db.prepare("INSERT INTO orchestration_released_worker_tasks VALUES(?,?,?,'[]',1)").run(
         sessionId,
-        origin,
-        item.requestId,
+        scenario === "edited original native task" ? receiptIds[0]! : origin,
+        scenario === "edited original native task" ? receiptIds[0]! : item.requestId,
       );
     }
     if (otherAttempt || dirtyReceipt || derived || unboundDiscard) {
@@ -8442,10 +8586,10 @@ it.each([
       expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: false });
       expect(f.writes.slice(frames)).toEqual([]);
     } else {
-      if (scenario === "discarded") await discardThroughSharedGateway(f, sessionId, item.id);
+      if (scenario.includes("discarded")) await discardThroughSharedGateway(f, sessionId, item.id);
       // The archived item does not contribute any native execution to the upgrade gate.
       expect.soft(gate()).toBeNull();
-      const direct = scenario === "direct" || cold;
+      const direct = scenario.endsWith("direct") || cold;
       if (direct || worker) {
         const result = worker ? await worker.send() : await sendSharedFixture(f.web, sessionId);
         expect.soft(result.accepted).toBe(true);
@@ -8495,8 +8639,10 @@ it.each([
       ]);
     }
     expect(f.launches() - launched).toBe(cold ? 1 : 0);
-    expect(readClaim(db)).toEqual(row);
-    expect(readState().settledRequests).not.toContain(origin);
+    expect(readClaims(db)).toEqual(rows);
+    expect(readState().settledRequests.filter((id) => receiptIds.includes(id))).toEqual(
+      settledReceipts,
+    );
     const retained = readState().work.find((work) => work.id === item.id);
     expect(retained).toMatchObject({
       id: item.id,
@@ -8505,7 +8651,9 @@ it.each([
       input: item.input,
       createdAt: item.createdAt,
     });
-    if (scenario !== "discarded" && !unboundDiscard) expect(retained).toEqual(item);
+    if (scenario.includes("discarded"))
+      expect(retained).toEqual({ ...item, status: "cancelled", outcomeUnconfirmed: true });
+    else if (!unboundDiscard) expect(retained).toEqual(item);
   },
 );
 

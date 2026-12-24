@@ -1,6 +1,7 @@
 import { stableJson } from "./control-fingerprint";
 import type { ReportDelivery, ReportPart } from "../report-delivery";
 import type { ReportDraftState } from "../orchestration/lead-report-record";
+import { reportResumeIsBackedBySources } from "../orchestration/report-resume-evidence";
 import {
   appendReportPart,
   canAppendReportPart,
@@ -68,6 +69,7 @@ export type TransitionIntent =
     }
   | {
       kind: "checked-delivery";
+      lifecycle: QueueLifecycle;
       stage: DeliveryStage;
       verdict: AttemptTransition;
       revoked: boolean;
@@ -98,6 +100,7 @@ export type TransitionIntent =
     }
   | {
       kind: "activation";
+      lifecycle: QueueLifecycle;
       status: "claimed" | "dispatched";
       durable: "settled" | "successor" | "unwritten" | "unknown" | "none";
       requireConfirmation: boolean;
@@ -120,6 +123,7 @@ export type TransitionIntent =
     }
   | {
       kind: "queue-handoff";
+      lifecycle: QueueLifecycle;
       inTransaction: boolean;
       subject: string;
       H: EvidenceVector["H"];
@@ -127,6 +131,7 @@ export type TransitionIntent =
     }
   | {
       kind: "queue-prepare";
+      lifecycle: QueueLifecycle;
       inTransaction: boolean;
       subject: string;
       requested: string;
@@ -136,11 +141,23 @@ export type TransitionIntent =
     }
   | {
       kind: "queue-change";
+      lifecycle: QueueLifecycle;
       action: "edit" | "withdraw" | "retain" | "recover";
       subject: string;
       inTransaction: boolean;
       owned: boolean;
       writes: readonly string[];
+    }
+  | {
+      kind: "queue-lifecycle";
+      lifecycle: QueueLifecycle;
+      action: "advance";
+    }
+  | {
+      kind: "queue-lifecycle";
+      lifecycle: QueueLifecycle;
+      action: "discard";
+      ownerMatches: boolean;
     }
   | {
       kind: "queue-admission";
@@ -185,6 +202,8 @@ export type TransitionAction =
   | "retain"
   | "recover"
   | "native-write";
+
+export type QueueLifecycle = "active" | "archived" | "discarded";
 
 export type TransitionEffect =
   | "allow"
@@ -377,30 +396,6 @@ function reportMembersInOrder(old: readonly ReportDelivery[], next: readonly Rep
   );
 }
 
-function parkedReportsRestored(before: ReportDraftState, after: ReportDraftState) {
-  const { providerParkedReports: old } = before;
-  const { providerParkedReports: next } = after;
-  const same = (a: unknown, b: unknown) => stableJson(a) === stableJson(b);
-  const remaining = new Set(next.map(({ reportId }) => reportId));
-  const originalActive = new Set(before.reportDeliveries.map(({ reportId }) => reportId));
-  const added = new Set(
-    after.reportDeliveries
-      .map(({ reportId }) => reportId)
-      .filter((reportId) => !originalActive.has(reportId)),
-  );
-  if (old.some(({ reportId }) => remaining.has(reportId) && added.has(reportId))) return false;
-  if (same(old, next)) return true;
-  const restored = old.filter(({ reportId }) => !remaining.has(reportId));
-  return (
-    same(
-      next,
-      old.filter(({ reportId }) => remaining.has(reportId)),
-    ) &&
-    same(after.reportDeliveries, [...restored, ...before.reportDeliveries]) &&
-    heldFields.every((field) => same(before[field], after[field]))
-  );
-}
-
 function appendedReportParts(original: Readonly<ReportDelivery>, parts: readonly ReportPart[]) {
   const base = original.parts ?? [reportPart(original)];
   const appended: ReportPart[] = [];
@@ -501,17 +496,7 @@ function reportDraftDeltaAllowed(
           nextReports.has(item.reportId),
       );
     case "resume":
-      return (
-        parkedReportsRestored(before, after) &&
-        changed.every(
-          (item) =>
-            !item.attempted &&
-            !item.verifyTarget &&
-            item.failure?.code === "usage-limit" &&
-            (nextReports.has(item.reportId) ||
-              next.some((merged) => merged.parts?.some(({ text }) => text === item.text))),
-        )
-      );
+      return reportResumeIsBackedBySources(before, after);
     case "count":
       return after.autoTurns === before.autoTurns + 1;
     case "resetCount":
@@ -554,6 +539,9 @@ export function transitionAuthority(
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "queue-change" }>,
 ): { effect: "allow-queue-change"; permit: TransitionPermit } | { effect: "reject" };
+export function transitionAuthority(
+  intent: Extract<TransitionIntent, { kind: "queue-lifecycle" }>,
+): { effect: "allow" | "allow-withdraw" | "reject" };
 export function transitionAuthority(
   intent: Extract<TransitionIntent, { kind: "queue-evidence-write" }>,
 ): { effect: "allow-queue-evidence-write"; permit: TransitionPermit } | { effect: "reject" };
@@ -602,6 +590,21 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
   effect: TransitionEffect;
   permit?: TransitionPermit;
 } {
+  // A terminal queue object cannot receive an automation permit. Its only
+  // transition is a separately verified, explicit discard by the original owner.
+  if (intent.kind === "queue-lifecycle") {
+    if (intent.action === "discard")
+      return {
+        effect:
+          intent.lifecycle === "archived" && intent.ownerMatches ? "allow-withdraw" : "reject",
+      };
+    return { effect: intent.lifecycle === "active" ? "allow" : "reject" };
+  }
+  if ("lifecycle" in intent && intent.lifecycle !== "active") {
+    if (intent.kind === "checked-delivery") return { effect: "preserve", transition: "preserve" };
+    if (intent.kind === "activation") return { effect: "preserve" };
+    return { effect: "reject" };
+  }
   if (intent.kind === "report-draft-effect") {
     const writes = reportDraftWrites(intent.before, intent.after);
     const allowed: readonly string[] = reportDraftFields[intent.action];

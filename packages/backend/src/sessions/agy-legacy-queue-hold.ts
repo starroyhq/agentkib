@@ -1,7 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ClaudeHostWork } from "../agents/claude/claude-host-state-record";
-import { hasAgyQueuedReport } from "../orchestration/agy-report-custody";
 import { readWorkerReportRequestMembers } from "../worker-report-ledger";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -14,6 +13,7 @@ import { queueEvidenceSnapshot, type QueueEvidenceSnapshot } from "./queue-evide
 import { queueFact, readQueueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 import { archivedQueueDiscardRows, verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
+import { transitionAuthority, type QueueLifecycle } from "./transition-authority";
 
 export type HeldAgyQueueScope = {
   sessionId: string;
@@ -45,20 +45,33 @@ const knownResultFields = new Set([
   "queuedSubmission",
 ]);
 
+type TextDraft = {
+  id: string;
+  requestId: string;
+  originRequestId: string;
+  deviceId: string;
+  editedByDeviceId?: unknown;
+};
+
 export function mayDiscardHeldAgyDraft(
   database: DatabaseSync,
   work: readonly ClaudeHostWork[],
   item: ClaudeHostWork,
   scope: HeldAgyQueueScope,
+  deviceId: string | undefined,
+  archive = readAgyQueueArchive(database, work, item, scope),
 ) {
   return (
-    item.status === "pending" &&
-    isHeldAgyDraft(database, work, item, scope) &&
-    archivedQueueDiscardRows(database, item).length === 0
+    transitionAuthority({
+      kind: "queue-lifecycle",
+      action: "discard",
+      lifecycle: archive?.lifecycle ?? "active",
+      ownerMatches: deviceId !== undefined && deviceId === item.deviceId,
+    }).effect === "allow-withdraw"
   );
 }
 
-export function hasAgyArchiveMemberList(
+export function hasVerifiedAgyReportMembers(
   database: DatabaseSync,
   sessionId: string,
   requestId: string,
@@ -72,15 +85,20 @@ export function hasAgyArchiveMemberList(
   );
 }
 
+type Archive = {
+  lifecycle: Exclude<QueueLifecycle, "active">;
+  localReceiptIds: readonly string[];
+};
+
 /** Compatibility: Activated AGY drafts without enough evidence to resume stay in local custody. */
-export function isHeldAgyDraft(
+export function readAgyQueueArchive(
   database: DatabaseSync,
-  work: readonly ClaudeHostWork[],
-  item: ClaudeHostWork,
+  work: readonly (ClaudeHostWork | Record<string, unknown>)[],
+  item: ClaudeHostWork | Record<string, unknown>,
   scope: HeldAgyQueueScope,
   history?: QueueEvidenceSnapshot | (() => QueueEvidenceSnapshot),
   stagedDiscardId?: string,
-): boolean {
+): Archive | undefined {
   const { key, sessionId } = scope;
   const { id, requestId, originRequestId, deviceId } = item;
   const discarded = item.status === "cancelled" && item.outcomeUnconfirmed === true;
@@ -94,70 +112,95 @@ export function isHeldAgyDraft(
     (item.editedByDeviceId !== undefined && item.editedByDeviceId !== deviceId) ||
     item.requiresAttachments !== false ||
     typeof item.input !== "string" ||
-    !originRequestId ||
+    typeof id !== "string" ||
+    typeof requestId !== "string" ||
+    typeof originRequestId !== "string" ||
+    typeof deviceId !== "string" ||
     !uuid.safeParse(id).success ||
     !uuid.safeParse(requestId).success ||
     new Set([id, requestId, originRequestId]).size !== 3 ||
     deviceId !== item.originDeviceId ||
     !deviceId
   )
-    return false;
+    return;
+  const draft = { ...item, id, requestId, originRequestId, deviceId };
 
   const row = personalQueueClaim(database, originRequestId);
-  if (!row || personalQueueClaim(database, requestId)) return false;
-  const evidence = localReceipt(database, row, item, scope);
+  if (!row || personalQueueClaim(database, requestId)) return;
+  const evidence = localReceipt(database, row, draft, scope);
   if (!evidence || evidence.operation !== (item.editedByDeviceId ? "queue-update" : "queue-add"))
-    return false;
+    return;
 
   // The released writer could omit the revision or the report's own independent member list.
-  // The latter is identified by an exact original local admission, independent of the current Lead.
+  // A temporary loss or repair of the report projection cannot change an object's lifecycle.
   const missingRevision =
     uuidV4.safeParse(id).success &&
     uuidV4.safeParse(requestId).success &&
     hasActivationWork(database) &&
-    knowsActivationWork(database, "queue", key, activationQueueKey(item)) &&
+    knowsActivationWork(database, "queue", key, activationQueueKey(draft)) &&
     Object.keys(evidence).every((field) => knownAdmissionFields.has(field));
   const missingMembers =
     item.editedByDeviceId === undefined &&
     hasActivationWork(database) &&
-    knowsActivationWork(database, "queue", key, activationQueueKey(item)) &&
-    (evidence.projectAgentLeadCreatedAt !== undefined || item.workerReportIds !== undefined) &&
-    hasAgyQueuedReport(database, sessionId, item.id, originRequestId) &&
-    !hasAgyArchiveMemberList(
-      database,
-      sessionId,
-      originRequestId,
-      item.input,
-      item.workerReportIds,
-    );
-  if (!missingRevision && !missingMembers) return false;
+    knowsActivationWork(database, "queue", key, activationQueueKey(draft)) &&
+    typeof evidence.projectAgentLeadCreatedAt === "string" &&
+    item.workerReportIds === undefined;
+  if (!missingRevision && !missingMembers) return;
 
   const facts =
     typeof history === "function"
       ? history()
       : (history ?? queueEvidenceSnapshot(database, work, scope));
+  const admissions = facts.submissionsFor(id);
   if (
     facts.ownership([id, requestId, originRequestId], { requireOrigin: true }) !== "P" ||
-    !localArchiveAdmissions(database, facts.submissionsFor(id), row, item, scope) ||
+    !localArchiveAdmissions(database, admissions, row, draft, scope) ||
     facts.withdrawalsFor(originRequestId, id).length !== 0 ||
     (!missingRevision && readQueuePrivateEvidence(database, item, scope).status !== "verified")
   )
-    return false;
-  const discards = archivedQueueDiscardRows(database, item);
-  if (discarded || stagedDiscardId)
-    return (
-      discards.length === 1 &&
-      (stagedDiscardId === undefined || discards[0]?.request_id === stagedDiscardId) &&
-      verifiedArchivedQueueDiscard(discards[0]!, scope, item)
-    );
-  return discards.length === 0;
+    return;
+  const discards = archivedQueueDiscardRows(database, draft);
+  const discard = discards[0];
+  if (discarded || stagedDiscardId) {
+    if (
+      discards.length !== 1 ||
+      !discard ||
+      (stagedDiscardId !== undefined && discard.request_id !== stagedDiscardId) ||
+      !verifiedArchivedQueueDiscard(discard, scope, draft)
+    )
+      return;
+  } else if (discards.length) return;
+  return {
+    lifecycle: discarded ? "discarded" : "archived",
+    localReceiptIds: admissions.map(({ request_id }) => request_id),
+  };
+}
+
+export function isHeldAgyDraft(
+  database: DatabaseSync,
+  work: readonly ClaudeHostWork[],
+  item: ClaudeHostWork,
+  scope: HeldAgyQueueScope,
+  history?: QueueEvidenceSnapshot | (() => QueueEvidenceSnapshot),
+) {
+  return queueWorkLifecycle(database, work, item, scope, history) !== "active";
+}
+
+export function queueWorkLifecycle(
+  database: DatabaseSync,
+  work: readonly (ClaudeHostWork | Record<string, unknown>)[],
+  item: ClaudeHostWork | Record<string, unknown>,
+  scope: HeldAgyQueueScope,
+  history?: QueueEvidenceSnapshot | (() => QueueEvidenceSnapshot),
+): QueueLifecycle {
+  return readAgyQueueArchive(database, work, item, scope, history)?.lifecycle ?? "active";
 }
 
 /** Recover custody of a local text only. The receipt never proves native acceptance. */
 function localReceipt(
   database: DatabaseSync,
   row: QueueEvidenceRow,
-  item: ClaudeHostWork,
+  item: TextDraft,
   scope: HeldAgyQueueScope,
 ) {
   const evidence = readQueueFact(row.evidence);
@@ -201,7 +244,7 @@ function localArchiveAdmissions(
   database: DatabaseSync,
   receipts: readonly QueueEvidenceRow[],
   edition: QueueEvidenceRow,
-  item: ClaudeHostWork,
+  item: TextDraft,
   scope: HeldAgyQueueScope,
 ): boolean {
   if (item.editedByDeviceId === undefined)
@@ -254,4 +297,27 @@ export function heldAgyDraftIds(
       held.add(item.id);
   }
   return held;
+}
+
+export function agyArchiveDiscardGrants(
+  database: DatabaseSync,
+  work: readonly ClaudeHostWork[],
+  candidates: readonly ClaudeHostWork[],
+  scope: HeldAgyQueueScope,
+  deviceId: string | undefined,
+) {
+  const grants = new Map<string, boolean>();
+  let history: QueueEvidenceSnapshot | undefined;
+  for (const item of candidates) {
+    const archive = readAgyQueueArchive(
+      database,
+      work,
+      item,
+      scope,
+      () => (history ??= queueEvidenceSnapshot(database, work, scope)),
+    );
+    if (archive)
+      grants.set(item.id, mayDiscardHeldAgyDraft(database, work, item, scope, deviceId, archive));
+  }
+  return grants;
 }

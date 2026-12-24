@@ -111,16 +111,21 @@ export function localHostQueueCommand(
     preserveDraft = !!(
       deleting &&
       scope &&
-      deleting.deviceId === storedCommand.deviceId &&
       isHeldQueueWithdrawalRequest(
         scope,
         { ...value, requestId, deviceId: storedCommand.deviceId },
         deleting.id,
       ) &&
-      mayDiscardHeldAgyDraft(database, state.work, deleting, {
-        ...scope,
-        executionMode: serialQueueExecutionModes[scope.agent],
-      })
+      mayDiscardHeldAgyDraft(
+        database,
+        state.work,
+        deleting,
+        {
+          ...scope,
+          executionMode: serialQueueExecutionModes[scope.agent],
+        },
+        storedCommand.deviceId,
+      )
     );
     const discardProof =
       preserveDraft && deleting ? archivedQueueDiscardProof(deleting) : undefined;
@@ -157,13 +162,16 @@ export function localHostQueueCommand(
       (deleting.status === "cancelled" || !state.work.includes(deleting))
     )
       settle(deleting.id, "not-dispatched", receiptSessionId);
+    preserveDraft = !!(
+      discardProof &&
+      result.accepted === true &&
+      result.controlOutcome === "accepted"
+    );
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
-      ...(discardProof &&
-        result.accepted === true &&
-        result.controlOutcome === "accepted" && {
-          archivedQueueDiscard: discardProof,
-        }),
+      ...(preserveDraft && {
+        archivedQueueDiscard: discardProof,
+      }),
     });
     receiptWrite.finish({
       result,

@@ -11,7 +11,15 @@ import {
 } from "./session-capability-projection";
 
 const listKeys = new Set(["sessionId", "data", "paused", "requiresResume", "unconfirmedItemIds"]);
-const rowKeys = new Set(["id", "status", "reason", "actions", "hasAttachments", "text"]);
+const rowKeys = new Set([
+  "id",
+  "status",
+  "reason",
+  "actions",
+  "hasAttachments",
+  "text",
+  "archived",
+]);
 const actionKeys = new Set(["update", "delete", "reorder", "steer"]);
 const capabilityKeys = new Set([
   "sessionId",
@@ -93,6 +101,7 @@ function publicQueueRow(value: unknown): boolean {
     !item ||
     !allowedFields(item, rowKeys) ||
     !opaque(item.id) ||
+    (item.archived !== undefined && item.archived !== true) ||
     typeof item.text !== "string" ||
     typeof item.hasAttachments !== "boolean" ||
     (item.status !== undefined && !opaque(item.status)) ||
@@ -164,6 +173,7 @@ function matchesQueueRow(row: unknown, source: QueueEntry | undefined): boolean 
   return (
     item.text === queueEntryText(source) &&
     item.hasAttachments === queueEntryHasAttachments(source) &&
+    item.archived === source.archived &&
     (item.status === undefined || item.status === source.status) &&
     (item.reason === undefined || item.reason === source.reason) &&
     (!actions ||

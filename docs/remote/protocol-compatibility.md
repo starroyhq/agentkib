@@ -83,7 +83,7 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 
 ### Antigravity 队列归档
 
-`GET /managed/queue` 可在 Antigravity 队列项上返回 `archived: true`。归档项保留原队项号和正文预览，使用现有的 `status: "unknown"`。不参与派送或重排，不提供编辑、重试和引导操作；已有的 `actions.delete.available: true` 表示设备可通过 `queue-delete` 作废此归档项。作废后列表移除此项，宿主保留原始记录。旧客户端可忽略归档标志，继续按现有状态与动作声明处理。预览仍省略本机路径和设备标识。
+`GET /managed/queue` 可在 Antigravity 队列项上返回 `archived: true`。归档项保留原队项号和正文预览，使用现有的 `status: "unknown"`。归档项不参与派送、重排、编辑、重试或引导。`actions.delete.available: true` 表示当前已认证的查看设备可以通过 `queue-delete` 作废该项。宿主在提交时再次核对设备和归档原件。作废后列表移除此项，宿主保留原始记录。旧客户端可忽略归档标志，继续按现有状态与动作声明处理。预览仍省略本机路径和设备标识。
 
 ### 点击发送时的工作区和会话绑定
 

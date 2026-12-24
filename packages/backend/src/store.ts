@@ -14,6 +14,7 @@ import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 import { isDirectory } from "./paths";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { OpenCodeImportAuthorityRegistry } from "./sessions/opencode-import-authority";
 import {
   observeReadDeliveryDatabase,
   type ReadDeliveryDatabase,
@@ -55,6 +56,7 @@ function readIndexIdentity(databasePath: string): ReadDeliveryDatabase | undefin
 export class BackendStore {
   readonly #database: DatabaseSync;
   readonly workspaces: WorkspaceStore;
+  readonly openCodeImportAuthority: OpenCodeImportAuthorityRegistry;
   readonly sql: Sql;
   readonly catalog: Catalog;
   readonly insights: Insights;
@@ -89,6 +91,10 @@ export class BackendStore {
       }
       const dataDir = databasePath === ":memory:" ? undefined : path.dirname(databasePath);
       this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged, dataDir);
+      this.openCodeImportAuthority = new OpenCodeImportAuthorityRegistry(
+        this.#database,
+        readOnly ? undefined : dataDir,
+      );
       this.sql = new Sql(this.#database, dataDir);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);

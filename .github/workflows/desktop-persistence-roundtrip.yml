@@ -71,6 +71,8 @@ on:
       - "packages/backend/src/agents/codex/session-provider.ts"
       - "packages/backend/src/agents/devin/devin-session-settings.ts"
       - "packages/backend/src/agents/dsh/dsh-bridge.ts"
+      - "packages/backend/src/agents/opencode/import-records*.ts"
+      - "packages/backend/src/sessions/opencode-import-*.ts"
       - "packages/backend/src/agents/antigravity/session-lease.ts"
       - "packages/backend/src/agents/antigravity/shared-process*.ts"
       - "packages/backend/src/agent-tools.ts"

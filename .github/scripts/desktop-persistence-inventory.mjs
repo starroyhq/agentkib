@@ -8,6 +8,8 @@ const placeholders = {
   uuid,
   dev: "[0-9]+",
   ino: "[0-9]+",
+  "lock-hash": "[a-f0-9]{64}",
+  "archive-hash": "[a-f0-9]{32}",
   "session-id": `(?:[a-f0-9]{64}|${uuid})`,
   "attachment-id": uuid,
   "relay-key": "[a-f0-9]{24}",

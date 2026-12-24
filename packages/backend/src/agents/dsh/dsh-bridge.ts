@@ -3684,10 +3684,8 @@ export class DshBridge {
   }
   /**
    * Settle commands whose result never came back. A sent message carries its request ID into
-   * DSH's record, so finding it means accepted; once DSH no longer works on it and enough time
-   * passed, its absence means it never ran. Other controls leave no record: long overdue, the
-   * state they act on tells. Every later control is checked against the current state, so
-   * ending a wait this way cannot repeat an action, and nothing is ever resent.
+   * DSH's record. After a timeout, native history or state settles the original request without resending.
+   * Absence is conclusive only once DSH no longer works on that request.
    */
   async #reconcile(id: string, nativeId: string, controls: boolean) {
     const runtime = this.#controlRuntime(nativeId);
@@ -3717,6 +3715,7 @@ export class DshBridge {
       if (!runtime || this.#inflight.get(id)?.requestId === command.requestId) continue;
       const evidence = command.evidence ?? {};
       const operation = String(evidence.operation);
+      if (operation === "queue-delete" && evidence.nativeId !== nativeId) continue;
       if (operation === "create") {
         const expected = createSelectionSchema.safeParse(evidence.modelSelection);
         const [catalog, permission] = await Promise.all([
@@ -3856,8 +3855,7 @@ export class DshBridge {
         plan = parsed?.success ? planSelected(parsed.data.plan) : null;
       }
       const goal = state?.goal ?? null;
-      // A fork leaves no trace on its source, so it settles as not dispatched once overdue; a
-      // copy that was made anyway still shows up in the session list.
+      // A fork leaves no trace on its source. A completed copy still appears in the session list.
       const applied = ["queue-delete", "queue-update", "queue-steer"].includes(operation)
         ? !queuedFor(state).some((item) => item.id === evidence.itemId)
         : ["approve", "answer"].includes(operation)
@@ -3893,8 +3891,7 @@ export class DshBridge {
           : undefined,
       );
     }
-    const unresolved = readUnknownManagedCommands(this.options.dataDir, id).length > 0;
-    if (!unresolved) {
+    if (!readUnknownManagedCommands(this.options.dataDir, id).length) {
       this.#unknownSessions.delete(nativeId);
       this.#reconciledAt.delete(nativeId);
     }
@@ -3914,7 +3911,9 @@ export class DshBridge {
       reconciled: updates.size > 0,
       sessionId: id,
       live: this.live(id, controls),
-      reason: unresolved ? "control-outcome-unconfirmed" : undefined,
+      reason: readUnknownManagedCommands(this.options.dataDir, id).length
+        ? "control-outcome-unconfirmed"
+        : undefined,
     };
   }
   receipt(value: unknown): unknown {

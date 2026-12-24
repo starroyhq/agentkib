@@ -2878,41 +2878,44 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.sessions.get("session-a")!.events).toEqual([]);
   });
 
-  it("reconciles an observed native withdrawal from the previous host generation", async () => {
-    const f = await fixture({ reconcileGiveUpMs: 0 });
-    const requestId = randomUUID();
-    const receipt = admitControlReceipt(f.bridge.options.dataDir, requestId, "prior-withdrawal");
-    const previousBoot = randomUUID();
-    expect(
-      receipt.claim("ak-session-a", "device-1", {
-        operation: "queue-delete",
-        executionMode: "dsh-follower",
-        commandId: randomUUID(),
-        runtimeId: randomUUID(),
-        nativeId: "session-a",
-        itemId: "prior-native-item",
-        workspaceId: "workspace",
-        runtimeBootId: previousBoot,
-      }),
-    ).toBeNull();
-    receipt.dispatch();
+  it.each(["matching source", "other native source"] as const)(
+    "reconciles an observed native withdrawal from the previous host generation: %s",
+    async (source) => {
+      const matching = source === "matching source";
+      const f = await fixture({ reconcileGiveUpMs: 0 });
+      const requestId = randomUUID();
+      const receipt = admitControlReceipt(f.bridge.options.dataDir, requestId, "prior-withdrawal");
+      const previousBoot = randomUUID();
+      expect(
+        receipt.claim("ak-session-a", "device-1", {
+          operation: "queue-delete",
+          executionMode: "dsh-follower",
+          commandId: randomUUID(),
+          runtimeId: randomUUID(),
+          nativeId: matching ? "session-a" : "another-native-id",
+          itemId: "prior-native-item",
+          workspaceId: "workspace",
+          runtimeBootId: previousBoot,
+        }),
+      ).toBeNull();
+      receipt.dispatch();
 
-    await f.bridge.request({
-      operation: "reconcile",
-      sessionId: "ak-session-a",
-      experimentalEnabled: true,
-    });
-    const reread = () =>
-      readControlReceipt(f.bridge.options.dataDir, { requestId, deviceId: "device-1" });
-    expect(reread()).toMatchObject({
-      status: "accepted",
-      operation: "queue-delete",
-      ack: { requestId, runtimeBootId: f.bridge.options.bootId },
-    });
-    await f.bridge.request({ operation: "reconcile", sessionId: "ak-session-a" });
-    expect(reread()).toMatchObject({ status: "accepted" });
-    expect(f.dsh.queueUpdates).toEqual([]);
-  });
+      await f.bridge.request({
+        operation: "reconcile",
+        sessionId: "ak-session-a",
+        experimentalEnabled: true,
+      });
+      const reread = () =>
+        readControlReceipt(f.bridge.options.dataDir, { requestId, deviceId: "device-1" });
+      const settled = matching
+        ? { status: "accepted", ack: { requestId, runtimeBootId: f.bridge.options.bootId } }
+        : { status: "unknown", runtimeBootId: previousBoot };
+      expect(reread()).toMatchObject({ operation: "queue-delete", ...settled });
+      await f.bridge.request({ operation: "reconcile", sessionId: "ak-session-a" });
+      expect(reread()).toMatchObject(settled);
+      expect(f.dsh.queueUpdates).toEqual([]);
+    },
+  );
 
   it("protects queued DSH attachments while retaining native delete and steer", async () => {
     const f = await fixture();

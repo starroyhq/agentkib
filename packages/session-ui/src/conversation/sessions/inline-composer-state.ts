@@ -1,13 +1,20 @@
 import { useContext, useLayoutEffect } from "react";
+import type { Live, SessionCapabilities } from "@agentkib/web-client";
 import { InlineQueueRecoveryContext } from "./inline-queue-context";
 import { bindQueueAction } from "./queue-write-grant";
 import { useComposerQueueResume } from "./queue-pause-generation";
 import {
+  latestSessionSchedule,
   queueResumeWriteBlocked,
   resolveComposerQueueResume,
   useStopToResumeGuard,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
+import {
+  resolveComposerSendState,
+  type ComposerSendPresentation,
+  type ComposerSendStateInput,
+} from "./composer-send-state";
 
 type QueuePanel = Parameters<typeof resolveComposerQueueResume>[0]["queuePanel"];
 type ResumeInput = Parameters<typeof resolveComposerQueueResume>[0];
@@ -169,12 +176,29 @@ export function useInlineComposerState({
         return fields ? runSessionAction(action, fields) : runSessionAction(action);
       },
     });
+  const selectedLive = live?.sessionId === sessionId ? live : undefined;
+  const selectedSchedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
+  const freshQueue =
+    activeSnapshot?.fresh && !activeSnapshot.error ? activeSnapshot.queue : undefined;
+  const queuePaused =
+    selectedSchedule?.paused !== false &&
+    selectedSchedule?.reason !== "released" &&
+    Boolean(
+      selectedSchedule?.paused === true ||
+      freshQueue?.paused === true ||
+      freshQueue?.requiresResume === true,
+    );
+  const queuePendingCount = freshQueue
+    ? freshQueue.data.filter((item) => item.status !== "dispatched").length
+    : 0;
   return {
     stopPausesQueue,
     composerOwnsQueueRecovery,
     showResumePrimary,
     snapshotFresh,
     activeSnapshot,
+    queuePaused,
+    queuePendingCount,
     resumeCooling,
     armStopGuard,
     disarmStopGuard,
@@ -185,3 +209,32 @@ export function useInlineComposerState({
     queueReload,
   };
 }
+
+export function deriveInlineComposerSendState(
+  input: Omit<
+    ComposerSendStateInput,
+    "draftTooLong" | "hasUploadingAttachments" | "hasFailedAttachments" | "hasUnavailableResources"
+  > & {
+    draft: string;
+    limitBytes: number;
+    uploads: readonly { failed?: boolean; result?: unknown }[];
+    resources: readonly { available: boolean }[];
+  },
+): ComposerSendPresentation {
+  const { draft, limitBytes, uploads, resources, ...rest } = input;
+  const trimmed = draft.trim();
+  const draftTooLong =
+    trimmed.length > 0 && new TextEncoder().encode(trimmed).byteLength > limitBytes;
+  return resolveComposerSendState({
+    ...rest,
+    draftTooLong,
+    hasUploadingAttachments: uploads.some((item) => !item.failed && !item.result),
+    hasFailedAttachments: uploads.some((item) => Boolean(item.failed)),
+    hasUnavailableResources: resources.some((item) => !item.available),
+  });
+}
+
+export type InlineComposerQueueMeta = {
+  live?: Live;
+  capabilities?: SessionCapabilities;
+};

@@ -151,6 +151,21 @@ export {
   type SessionComposerProps,
 } from "./conversation/sessions/session-composer";
 export {
+  resolveComposerSendState,
+  type ComposerPrimarySendMode,
+  type ComposerSendPresentation,
+  type ComposerSendState,
+  type ComposerSendStateInput,
+  type ComposerSendSubstate,
+  type ComposerSendTone,
+  type SendAdmissionPhase,
+} from "./conversation/sessions/composer-send-state";
+export {
+  composerSendStateCopy,
+  type ComposerSendStateCopy,
+} from "./conversation/sessions/composer-send-state-copy";
+export { ComposerSendStatusBar } from "./conversation/sessions/composer-send-status-bar";
+export {
   SessionComposerControls,
   type SessionComposerControlsProps,
   type ComposerControlsHandle,

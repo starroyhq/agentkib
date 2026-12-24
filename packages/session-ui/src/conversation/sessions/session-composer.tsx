@@ -1,25 +1,7 @@
-import type { ControlEvidenceCheck } from "./session-send-admission";
 import { pendingScope } from "./pending-controls";
-import {
-  sessionMessageLimit,
-  sessionProviderDeclaration,
-  type Live,
-  type ConversationEventPage,
-  type ResolvedHistoryReference,
-} from "@agentkib/web-client";
-import { AlertTriangle } from "lucide-react";
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentProps,
-  type ComponentType,
-  type ReactNode,
-} from "react";
-import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
+import { ComposerSendStatusBar } from "./composer-send-status-bar";
+import { sessionMessageLimit, sessionProviderDeclaration } from "@agentkib/web-client";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   composerPanelShortcut,
@@ -44,10 +26,7 @@ import {
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import { sessionDegradationEntry } from "../../agents/session-degradation";
-import {
-  SessionDegradationSlot,
-  type ComposerDegradation,
-} from "../../agents/session-degradation-slot";
+import { SessionDegradationSlot } from "../../agents/session-degradation-slot";
 import {
   isWorkspaceResumeSend,
   type WorkspaceResumeIntent,
@@ -58,7 +37,6 @@ import { useDelayedBusy } from "../../delayed-busy";
 import { sessionTurnStatus } from "../../session-turn-status";
 import { settingsTurnLocked } from "../../session-settings-access";
 import type { ContextUsageHandle } from "../../context-usage-indicator";
-import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
 import { composerDraftUnavailableReason } from "../../session-composer-access";
 import { existingSessionComposerCapabilities } from "../../session-composer-capabilities";
@@ -66,8 +44,7 @@ import { SessionComposerInput } from "../../session-composer-input";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
-import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
+import type { OutcomeDraftItems } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
@@ -79,35 +56,23 @@ import {
   useSourceSessionInputBlocked,
 } from "../../session-continuation-drafts";
 import { validHistoryMessage } from "../history/history-reference-model";
-import type { DetachedOutcomeDraft } from "./outcome-drafts";
-import {
-  emptyResourceDraft,
-  resourceSelection,
-  type useSessionResourceDraft,
-} from "./session-resource-draft";
+import { emptyResourceDraft, resourceSelection } from "./session-resource-draft";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
   runningSendAction,
 } from "../preferences/send-while-running";
 import { useSendWhileRunningSetting } from "../preferences/send-while-running-provider";
-import type {
-  SessionComposerControlsProps,
-  ComposerControlsHandle,
-  ComposerPlanState,
-} from "./session-composer-controls";
+import type { ComposerControlsHandle, ComposerPlanState } from "./session-composer-controls";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { composerLayoutCopy, composerSettingsStatus } from "./composer-layout-copy";
-import {
-  continuationResources,
-  type ContinuationComposerDraft,
-  type MoveForkAttachments,
-} from "./continuation-draft";
+import { continuationResources } from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
 import { useInlineQueueSnapshotReporter } from "./inline-queue-context";
 import { queueDraftIsAllowed } from "./session-queue-attachments";
 import { queueResumeWriteBlocked, type InlineQueueSnapshot } from "./inline-queue-state";
 import {
+  deriveInlineComposerSendState,
   isComposerDraftEmpty,
   isReadOnlyComposerReplacement,
   useInlineComposerState,
@@ -124,78 +89,8 @@ import {
 import { sessionAgentCopy } from "./session-agent-copy";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
-import type { SessionPanels } from "./session-panels";
-import type { SessionOutcomeControls } from "./session-outcome-action";
-type ComposerSession = SessionComposerControlsProps["session"] &
-  SessionOutcomeControls & {
-    page?: ConversationEventPage;
-    historyReferences?: ResolvedHistoryReference[];
-    setHistoryReferences?: (references: ResolvedHistoryReference[]) => void;
-    t: Readonly<Record<string, string>>;
-    message: string;
-    setMessage: (message: string) => void;
-    control: ReturnType<typeof createSessionControl>;
-    canSend: boolean;
-    captureControlEvidence?: () => ControlEvidenceCheck;
-    canStop: boolean;
-    detachedOutcomeDraft?: DetachedOutcomeDraft;
-    consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
-    resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
-    attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
-    recoveredInput?: string;
-    registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
-    keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
-    checkContinuation?: () => unknown;
-    forkContinuation?: (
-      draft?: ContinuationComposerDraft,
-      moveAttachments?: MoveForkAttachments,
-    ) => Promise<string | undefined>;
-    takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
-  };
-type ComposerDisplay = {
-  label: string;
-  reason: string;
-  tone: "warning" | "active" | "muted";
-  loading?: boolean;
-  offline?: boolean;
-  continuation?:
-    | "idle"
-    | "starting"
-    | "running"
-    | "terminal"
-    | "terminal-watch"
-    | "busy"
-    | "codex"
-    | "dsh"
-    | "dsh-observed"
-    | "status-unknown"
-    | "view-only";
-};
-type ComposerPanels = Pick<
-  SessionPanels,
-  "statusOutsideComposer" | "setFilesOpen" | "setActionsOpen"
->;
-export type SessionComposerProps = {
-  session: ComposerSession;
-  panels?: ComposerPanels | null;
-  display: ComposerDisplay;
-  connectionStatusInBanner?: boolean;
-  connectionNoticeInToolbar?: boolean;
-  writeLockLabel?: string;
-  renderWriteLock?: (
-    draft?: WriterLockDraft,
-    fork?: () => Promise<string | undefined>,
-  ) => ReactNode;
-  retryRef?: { current: (() => Promise<unknown> | void) | null };
-  degradation?: ComposerDegradation;
-  Controls: ComponentType<SessionComposerControlsProps>;
-  TurnNotice: ComponentType<{
-    live?: Live;
-    locale: InteractionLocale;
-    surface?: "desktop" | "web";
-  }>;
-  ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
-};
+import type { SessionComposerProps } from "./session-composer-types";
+export type { SessionComposerProps } from "./session-composer-types";
 export function SessionComposer({
   session,
   panels,
@@ -1145,6 +1040,8 @@ export function SessionComposer({
   const {
     stopPausesQueue,
     showResumePrimary,
+    queuePaused,
+    queuePendingCount,
     resumeCooling,
     armStopGuard,
     disarmStopGuard,
@@ -1180,7 +1077,70 @@ export function SessionComposer({
     runSessionAction,
   });
   const showResuming = useDelayedBusy(resumingQueue);
+  const sendPresentation = deriveInlineComposerSendState({
+    locale,
+    admissionPhase: session.sendAdmissionPhase,
+    waitingForStream: session.sendAdmissionWaitingForStream,
+    online,
+    directSendReady,
+    controlReady,
+    canSend,
+    canSubmit,
+    canStop,
+    busy,
+    submitted,
+    waitingForSettings,
+    settingsOnlyBlocked,
+    resumingQueue,
+    cancelling: serialTurn?.kind === "cancelling" || live?.cancelling === true,
+    lastSendAction: lastSendAction.current,
+    followUp,
+    followUpRequired,
+    checkingFollowUp,
+    runningReady,
+    runningAction,
+    alternateAction,
+    alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
+    queueAddGranted,
+    queueAddReady,
+    queueDraftAllowed,
+    steerReady,
+    queueHeld: !!queueHeld,
+    queuePaused,
+    queuePendingCount,
+    showResumePrimary,
+    compacting,
+    draftEmpty,
+    draft,
+    limitBytes: limit,
+    draftReason,
+    occupiedDraft,
+    uploads,
+    resources,
+    localCommandReady,
+    writeLockLabel,
+    providerDisabled,
+    degradedWriteBlocked,
+    blocksSendOutcome: !!session.blocksOutcome?.("send"),
+    hasTerminalInteractionNotice: !!terminalInteraction,
+    connectionReasonShown: !!connectionReasonShown || connectionStatusInBanner,
+    workspaceResume,
+    displayContinuation: display.continuation,
+    displayReason: display.reason,
+    live,
+    capabilities,
+    access,
+    selected,
+    isMacOS: desktop?.isMacOS,
+    explainReason: reason,
+  });
   const standardPrimaryAction = renderComposerPrimaryAction({
+    sendState: sendPresentation.state,
+    sendMode: sendPresentation.primaryMode,
+    disabledTitle:
+      sendPresentation.state === "blocked" ? sendPresentation.buttonTooltip : undefined,
+    sendTitle:
+      sendPresentation.substate === "ready-handoff" ? sendPresentation.buttonTooltip : undefined,
     stopping: stopping && !queueDraftBlocked,
     separateStop: queueDraftBlocked,
     writeLockLabel,
@@ -1238,6 +1198,9 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
+        sendState={sendPresentation.state}
+        sendSubstate={sendPresentation.substate}
+        statusBar={<ComposerSendStatusBar presentation={sendPresentation} />}
         onSubmit={() => {
           if (canPromptForMessage) setPromptForMessage(true);
           else if (directReady) void send("send");

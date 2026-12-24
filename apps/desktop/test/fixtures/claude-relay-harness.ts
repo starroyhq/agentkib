@@ -19,6 +19,7 @@ import {
 } from "../../electron/main/web/relay/manager";
 
 import { ownFixturePtys } from "./owned-pty-fixture";
+import { spawnWindowsJobCommand } from "./windows-job-command";
 
 export const claudeRelayEnabled = process.env.AGENTKIB_TEST_CLAUDE_RELAY === "1";
 
@@ -123,7 +124,7 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
   );
   const servers: Server[] = [];
   const sockets = new Set<Duplex>();
-  const processes: ChildProcess[] = [];
+  const processes: Array<{ child: ChildProcess; close?: () => Promise<void> }> = [];
   const clients = new Set<WebSocket>();
   const logs: string[] = [];
   const group = process.platform === "win32" ? undefined : ownFixturePtys(directory);
@@ -138,7 +139,8 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
     }
     const stopped = await Promise.allSettled([
       group?.close(),
-      ...processes.map(async (child) => {
+      ...processes.map(async ({ child, close }) => {
+        if (close) return close();
         if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
         const exited = once(child, "exit");
         child.kill("SIGTERM");
@@ -252,12 +254,16 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
       [frpcPath, "frpc.toml"],
     ]) {
       const args = ["-c", join(directory, configuration!)];
-      const child = spawn(
-        group ? process.execPath : binary!,
-        group ? group.nativeCommand(binary!, args) : args,
-        { detached: !!group, stdio: ["ignore", "pipe", "pipe"] },
-      );
-      processes.push(child);
+      const processEntry = group
+        ? {
+            child: spawn(process.execPath, group.nativeCommand(binary!, args), {
+              detached: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            }),
+          }
+        : await spawnWindowsJobCommand(binary!, args);
+      processes.push(processEntry);
+      const { child } = processEntry;
       child.on("error", (error) => logs.push(error.message));
       for (const stream of [child.stdout, child.stderr])
         stream!.on("data", (chunk: Buffer) => {

@@ -2088,3 +2088,146 @@ describe("P16 compaction visibility contrast and reduced motion", () => {
     expect(arc.animation).toBe("none");
   });
 });
+
+describe("reference preview card contrast and accessibility", () => {
+  const referencePreviewCss = readFileSync(
+    new URL("../../../../packages/session-ui/src/reference-preview.css", import.meta.url),
+    "utf8",
+  );
+  const topBlocks = parseTopLevelBlocks(referencePreviewCss);
+
+  function referenceTokens(mode: "light" | "dark", media?: string): Palette {
+    const base = topBlocks.find(
+      (entry) => !entry.media && entry.selector === ".session-ref-card",
+    )?.values;
+    const dark = topBlocks.find(
+      (entry) =>
+        !entry.media && entry.selector === ':where(.dark, [data-theme="dark"]) .session-ref-card',
+    )?.values;
+    const mediaLight = media
+      ? topBlocks.find((entry) => entry.media === media && entry.selector === ".session-ref-card")
+          ?.values
+      : undefined;
+    const mediaDark = media
+      ? topBlocks.find(
+          (entry) =>
+            entry.media === media &&
+            entry.selector === ':where(.dark, [data-theme="dark"]) .session-ref-card',
+        )?.values
+      : undefined;
+    return {
+      ...base,
+      ...(mode === "dark" ? dark : undefined),
+      ...(mediaLight ?? undefined),
+      ...(mode === "dark" ? mediaDark : undefined),
+    };
+  }
+
+  it.each([
+    { label: "light", mode: "light" as const, media: undefined, textMin: 4.5, highContrast: false },
+    { label: "dark", mode: "dark" as const, media: undefined, textMin: 4.5, highContrast: false },
+    {
+      label: "high-contrast light",
+      mode: "light" as const,
+      media: "(prefers-contrast: more)",
+      textMin: 7,
+      highContrast: true,
+    },
+    {
+      label: "high-contrast dark",
+      mode: "dark" as const,
+      media: "(prefers-contrast: more)",
+      textMin: 7,
+      highContrast: true,
+    },
+  ])(
+    "$label keeps reference card text, metadata, actions, badges, and rails readable",
+    ({ label, mode, media, textMin, highContrast }) => {
+      const tokens = referenceTokens(mode, media);
+      const get = (name: string) => color(tokens[name]!, tokens);
+
+      // Primary ink across all card surfaces (AAA >= 7:1 in all modes).
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-nested-surface",
+        "--ref-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-fg"), get(surface)),
+          `${label} fg on ${surface}`,
+        ).toBeGreaterThanOrEqual(7);
+      }
+
+      // Secondary metadata ink across all card surfaces.
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-meta-fg"), get(surface)),
+          `${label} meta on ${surface}`,
+        ).toBeGreaterThanOrEqual(textMin);
+      }
+
+      // Interactive jump / expand action text.
+      for (const surface of [
+        "--ref-surface",
+        "--ref-surface-on-user",
+        "--ref-header-bg",
+        "--ref-action-hover-bg",
+      ]) {
+        expect(
+          contrast(get("--ref-action-fg"), get(surface)),
+          `${label} action on ${surface}`,
+        ).toBeGreaterThanOrEqual(textMin);
+      }
+
+      // Cross-session badge and record-kind pills.
+      expect(
+        contrast(get("--ref-cross-badge-fg"), get("--ref-cross-badge-bg")),
+        `${label} cross-session badge`,
+      ).toBeGreaterThanOrEqual(textMin);
+      expect(
+        contrast(get("--ref-kind-pill-fg"), get("--ref-kind-pill-bg")),
+        `${label} kind pill`,
+      ).toBeGreaterThanOrEqual(textMin);
+
+      // Left accent rails meet >= 3:1 non-text UI contrast against card surface.
+      for (const rail of ["--ref-rail-quote", "--ref-rail-plain", "--ref-rail-cross"]) {
+        expect(
+          contrast(get(rail), get("--ref-surface")),
+          `${label} ${rail} vs surface`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+
+      if (highContrast) {
+        expect(
+          contrast(get("--ref-border"), get("--ref-surface")),
+          `${label} border contrast`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    },
+  );
+
+  it("honors forced-colors and prefers-reduced-motion in reference-preview.css", () => {
+    const forcedCss = mediaBlocksContaining(referencePreviewCss, "(forced-colors: active)");
+    expect(forcedCss).toContain("CanvasText");
+    expect(forcedCss).toContain("Canvas");
+    expect(forcedCss).toContain("LinkText");
+
+    const reducedCss = mediaBlocksContaining(
+      referencePreviewCss,
+      "(prefers-reduced-motion: reduce)",
+    );
+    expect(reducedCss).toContain(".session-ref-action");
+    expect(reducedCss).toContain(".session-ref-fold");
+    expect(reducedCss).toContain(".session-ref-hover-preview");
+    expect(reducedCss).toContain('[data-reference-jump-highlight="true"]');
+    expect(reducedCss).toContain("animation: none");
+    expect(reducedCss).toContain("transition: none");
+  });
+});

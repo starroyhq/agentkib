@@ -7,6 +7,8 @@ import { pathToFileURL } from "node:url";
 
 import { createIsolatedWorkerEnvironment } from "../../apps/desktop/scripts/backend-worker-smoke-environment.cjs";
 
+import { spawnTestGroup } from "./spawn-test-group.mjs";
+
 const requiredMarks = ["runtime-handshake", "window-shown", "home-data-ready"];
 const defaultTimeoutMs = 75_000;
 const logLimit = 16_000;
@@ -212,11 +214,11 @@ export async function runDesktopStartupSmoke({
       }),
     );
 
-    child = spawn(target, args, {
+    const launch = process.platform === "win32" ? spawn : spawnTestGroup;
+    child = launch(target, args, {
       cwd: isolatedHome,
       env,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
       windowsHide: true,
     });
     child.stdout.on("data", (chunk) => {

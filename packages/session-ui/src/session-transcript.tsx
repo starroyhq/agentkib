@@ -7,6 +7,8 @@ import { groupConversationEvents, turnFileActivity } from "@agentkib/conversatio
 import { ChevronRight, CircleAlert } from "lucide-react";
 import {
   Fragment,
+  useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -18,6 +20,15 @@ import {
 } from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
+import {
+  ReferenceCurrentEventProvider,
+  ReferenceJumpHighlightProvider,
+  ReferencePreviewProvider,
+  useReferenceJumpHighlighted,
+  type ReferencePreviewContextValue,
+} from "./reference-preview-card";
+import { referencePreviewCopy } from "./reference-preview-copy";
+import { REFERENCE_JUMP_HIGHLIGHT_MS, buildQuoteSourceCandidates } from "./reference-preview-model";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
 import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
@@ -303,6 +314,7 @@ function EventRow({
 }) {
   const isTool = event.kind === "tool-summary";
   const isUser = event.kind === "user-message";
+  const isJumpHighlighted = useReferenceJumpHighlighted(event.id);
   const sentAttachments = !isTool || event.questionnaire ? (event.attachments ?? []) : [];
   const sentImageIds = new Set(
     sentAttachments.flatMap((item) => (item.imageId ? [item.imageId] : [])),
@@ -396,6 +408,7 @@ function EventRow({
   return (
     <div
       data-event-id={event.id}
+      data-reference-jump-highlight={isJumpHighlighted ? "true" : undefined}
       className={
         isUser ? "flex min-w-0 max-w-full flex-col items-end" : "aui-markdown min-w-0 break-words"
       }
@@ -420,7 +433,9 @@ function EventRow({
               data-quote-timestamp={event.timestamp ?? groupTimestamp ?? undefined}
               className="select-text"
             >
-              <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
+              <ReferenceCurrentEventProvider eventId={event.id}>
+                <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
+              </ReferenceCurrentEventProvider>
             </div>
           )}
           {(attachmentCount > 0 || event.truncated) && (
@@ -864,6 +879,8 @@ export interface SessionTranscriptProps {
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   historyDetailTurnId?: string;
   onIndexEntries?: (entries: readonly SessionIndexEntry[]) => void;
+  viewportRef?: RefObject<HTMLElement | null>;
+  onBeforeJump?: () => void;
   quote?: {
     layout: QuoteLayout;
     agentLabel?: string;
@@ -898,9 +915,20 @@ export function SessionTranscript({
   onOpenSession,
   historyDetailTurnId,
   onIndexEntries,
+  viewportRef,
+  onBeforeJump,
   quote,
 }: SessionTranscriptProps) {
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null);
+  const [jumpAnnouncement, setJumpAnnouncement] = useState("");
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const onBeforeJumpRef = useRef(onBeforeJump);
+  useLayoutEffect(() => {
+    onBeforeJumpRef.current = onBeforeJump;
+  }, [onBeforeJump]);
+
+  useEffect(() => () => clearTimeout(highlightTimerRef.current), []);
   const correlation = useMemo(
     () =>
       sendPreviewCorrelation ??
@@ -1107,6 +1135,60 @@ export function SessionTranscript({
   useLayoutEffect(() => {
     onIndexEntries?.(indexEntries);
   }, [onIndexEntries, indexEntries]);
+  const quoteSourceCandidates = useMemo(
+    () => buildQuoteSourceCandidates(projectedEvents, locale),
+    [projectedEvents, locale],
+  );
+  const jumpToEvent = useCallback(
+    (targetEventId: string) => {
+      const root = transcriptRef.current;
+      if (!root) return;
+      const target = Array.from(root.querySelectorAll<HTMLElement>("[data-event-id]")).find(
+        (element) => element.dataset.eventId === targetEventId,
+      );
+      if (!target) return;
+      onBeforeJumpRef.current?.();
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
+      const scroller = viewportRef?.current ?? quote?.viewportRef?.current ?? null;
+      if (scroller && scroller.contains(target)) {
+        const targetRect = target.getBoundingClientRect();
+        const scrollerRect = scroller.getBoundingClientRect();
+        const offset = Math.round(scroller.clientHeight * 0.24);
+        const top = Math.max(0, scroller.scrollTop + targetRect.top - scrollerRect.top - offset);
+        if (typeof scroller.scrollTo === "function") {
+          scroller.scrollTo({ top, behavior });
+        } else {
+          scroller.scrollTop = top;
+        }
+      } else if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center", behavior });
+      }
+      clearTimeout(highlightTimerRef.current);
+      setHighlightedEventId(targetEventId);
+      setJumpAnnouncement(referencePreviewCopy(locale).jumpedAnnouncement);
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = undefined;
+        setHighlightedEventId((current) => (current === targetEventId ? null : current));
+        setJumpAnnouncement("");
+      }, REFERENCE_JUMP_HIGHLIGHT_MS);
+    },
+    [locale, quote?.viewportRef, viewportRef],
+  );
+  const referenceContext = useMemo<ReferencePreviewContextValue>(
+    () => ({
+      enabled: true,
+      locale,
+      candidates: quoteSourceCandidates,
+      onJumpToEvent: jumpToEvent,
+      onOpenSession,
+      agentMark,
+    }),
+    [agentMark, jumpToEvent, locale, onOpenSession, quoteSourceCandidates],
+  );
+
   const firstMessage = current.messages[0];
   const lastMessages = resultMarker ? [...current.messages].reverse() : [];
   const resultMessage = resultMarker
@@ -1137,76 +1219,91 @@ export function SessionTranscript({
       ? firstMessage.segments.find((segment) => segment.kind === "process" && segment.outcome)?.key
       : undefined;
   return (
-    <div ref={transcriptRef} className="relative mx-auto flex w-full max-w-3xl flex-col gap-6">
-      {quote && (
-        <TranscriptQuoteToolbar
-          transcriptRef={transcriptRef}
-          viewportRef={quote.viewportRef}
-          layout={quote.layout}
-          locale={locale}
-          agentLabel={quote.agentLabel}
-          canQuote={quote.canQuote}
-          onQuote={quote.onQuote}
-        />
-      )}
-      {hasEarlier && loadingEarlier && (
-        <div
-          role="status"
-          aria-label={earlierLabel}
-          className="pointer-events-none absolute inset-x-0 top-0 z-10"
-        >
-          <DelayedSpinner active className="mx-auto size-3.5 text-muted-foreground" />
-        </div>
-      )}
-      {current.messages.map((message, index) => {
-        const compactionWindow =
-          compaction.latestBoundaryMessageIndex === -1 || message.role === "boundary"
-            ? undefined
-            : index < compaction.latestBoundaryMessageIndex
-              ? "out-of-window"
-              : "active";
-        return (
-          <Fragment key={message.id}>
-            {index === firstOutOfWindowIndex && compactionWords && (
-              <p
-                data-compaction-out-of-window-banner="true"
-                className="flex items-center gap-2 border-l-2 border-dashed border-amber-500/45 pl-3 text-[11.5px] font-medium dark:border-amber-400/40"
-              >
-                {compactionWords.outOfWindowBanner}
-              </p>
-            )}
-            <MessageBlock
-              message={message}
-              messageReceiptPhases={messageReceiptPhases}
-              recoverPending={[
-                ...(pendingMessagePreviews ?? []),
-                ...(pendingMessage ? [pendingMessage] : []),
-              ]}
-              labels={labels}
+    <ReferencePreviewProvider value={referenceContext}>
+      <ReferenceJumpHighlightProvider highlightedEventId={highlightedEventId}>
+        <div ref={transcriptRef} className="relative mx-auto flex w-full max-w-3xl flex-col gap-6">
+          {jumpAnnouncement && (
+            <span
+              role="status"
+              aria-live="polite"
+              data-reference-jump-status="true"
+              className="sr-only"
+              data-quote-ignore="true"
+            >
+              {jumpAnnouncement}
+            </span>
+          )}
+          {quote && (
+            <TranscriptQuoteToolbar
+              transcriptRef={transcriptRef}
+              viewportRef={quote.viewportRef}
+              layout={quote.layout}
               locale={locale}
-              imageLoader={imageLoader}
-              openProcesses={openProcesses}
-              onToggleProcess={(key, open) =>
-                setOpenProcesses((value) => ({ ...value, [key]: !open }))
-              }
-              earlierProcessKey={earlierProcessKey}
-              loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
-              loadingEarlier={loadingEarlier}
-              agentMark={agentMark}
-              onOpenSession={onOpenSession}
-              reportPeers={teamReportPeers}
-              boundaryMeta={compaction.boundaryMeta}
-              compactionWindow={compactionWindow}
+              agentLabel={quote.agentLabel}
+              canQuote={quote.canQuote}
+              onQuote={quote.onQuote}
             />
-            {resultMarker && resultMessage === message && (
-              <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
-                {resultMarker.label}
-              </p>
-            )}
-          </Fragment>
-        );
-      })}
-    </div>
+          )}
+          {hasEarlier && loadingEarlier && (
+            <div
+              role="status"
+              aria-label={earlierLabel}
+              className="pointer-events-none absolute inset-x-0 top-0 z-10"
+            >
+              <DelayedSpinner active className="mx-auto size-3.5 text-muted-foreground" />
+            </div>
+          )}
+          {current.messages.map((message, index) => {
+            const compactionWindow =
+              compaction.latestBoundaryMessageIndex === -1 || message.role === "boundary"
+                ? undefined
+                : index < compaction.latestBoundaryMessageIndex
+                  ? "out-of-window"
+                  : "active";
+            return (
+              <Fragment key={message.id}>
+                {index === firstOutOfWindowIndex && compactionWords && (
+                  <p
+                    data-compaction-out-of-window-banner="true"
+                    className="flex items-center gap-2 border-l-2 border-dashed border-amber-500/45 pl-3 text-[11.5px] font-medium dark:border-amber-400/40"
+                  >
+                    {compactionWords.outOfWindowBanner}
+                  </p>
+                )}
+                <MessageBlock
+                  message={message}
+                  messageReceiptPhases={messageReceiptPhases}
+                  recoverPending={[
+                    ...(pendingMessagePreviews ?? []),
+                    ...(pendingMessage ? [pendingMessage] : []),
+                  ]}
+                  labels={labels}
+                  locale={locale}
+                  imageLoader={imageLoader}
+                  openProcesses={openProcesses}
+                  onToggleProcess={(key, open) =>
+                    setOpenProcesses((value) => ({ ...value, [key]: !open }))
+                  }
+                  earlierProcessKey={earlierProcessKey}
+                  loadEarlierDetails={onLoadEarlier && (() => onLoadEarlier(historyDetailTurnId))}
+                  loadingEarlier={loadingEarlier}
+                  agentMark={agentMark}
+                  onOpenSession={onOpenSession}
+                  reportPeers={teamReportPeers}
+                  boundaryMeta={compaction.boundaryMeta}
+                  compactionWindow={compactionWindow}
+                />
+                {resultMarker && resultMessage === message && (
+                  <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
+                    {resultMarker.label}
+                  </p>
+                )}
+              </Fragment>
+            );
+          })}
+        </div>
+      </ReferenceJumpHighlightProvider>
+    </ReferencePreviewProvider>
   );
 }
 import { DelayedSpinner } from "./loading-feedback";

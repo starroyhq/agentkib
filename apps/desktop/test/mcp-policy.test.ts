@@ -76,7 +76,8 @@ function fixture() {
 const fs=require('node:fs'), readline=require('node:readline');
 const events=process.argv[2], gate=process.argv[3];
 const emit=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');
-const wait=(name,callback)=>{if(!fs.existsSync(gate+'.'+name)){callback();return;}const timer=setInterval(()=>{if(!fs.existsSync(gate+'.'+name)){clearInterval(timer);callback();}},5);};
+// The gate must not keep this child alive after its owner's stdin closes.
+const wait=(name,callback)=>{if(!fs.existsSync(gate+'.'+name)){callback();return;}const timer=setInterval(()=>{if(!fs.existsSync(gate+'.'+name)){clearInterval(timer);callback();}},5).unref();};
 readline.createInterface({input:process.stdin}).on('line',line=>{const request=JSON.parse(line); if(request.id===undefined)return;
 if(request.method==='initialize') emit(request.id,{protocolVersion:request.params.protocolVersion,serverInfo:{name:'fixture',version:'1'},capabilities:{tools:{}}});
 else if(request.method==='tools/list'){fs.appendFileSync(events,'list\\n');wait('list',()=>emit(request.id,{tools:(process.argv[4]?JSON.parse(process.argv[4]):['read','write']).map(name=>({name,inputSchema:{type:'object'},annotations:{readOnlyHint:name==='read'}}))}));}

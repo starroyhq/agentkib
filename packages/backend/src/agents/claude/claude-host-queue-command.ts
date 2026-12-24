@@ -122,6 +122,8 @@ export function localHostQueueCommand(
         executionMode: serialQueueExecutionModes[scope.agent],
       })
     );
+    const discardProof =
+      preserveDraft && deleting ? archivedQueueDiscardProof(deleting) : undefined;
     const queueProof = preserveDraft
       ? undefined
       : localQueueProofWriter(
@@ -157,11 +159,10 @@ export function localHostQueueCommand(
       settle(deleting.id, "not-dispatched", receiptSessionId);
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
-      ...(preserveDraft &&
-        deleting &&
+      ...(discardProof &&
         result.accepted === true &&
         result.controlOutcome === "accepted" && {
-          archivedQueueDiscard: archivedQueueDiscardProof(deleting),
+          archivedQueueDiscard: discardProof,
         }),
     });
     receiptWrite.finish({

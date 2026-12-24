@@ -2967,8 +2967,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           accepted: true,
         },
       );
+      const nextItem = (await owner.scheduleList())[0]?.next;
+      expect(nextItem).toMatchObject({ itemId: expect.any(String) });
+      expect(nextItem?.itemId).not.toBe(original.id);
       const next = await f.prepare(owner);
-      expect(next.itemId).not.toBe(original.id);
       expect(await owner.schedule(next)).toMatchObject({ accepted: true });
       expect(f.requests.map(({ text }) => text)).toEqual(["Independent next input"]);
       expect(owner.stateStore.peek(key)!.work.find(({ id }) => id === original.id)).toEqual(

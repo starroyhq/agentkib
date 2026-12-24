@@ -10,6 +10,7 @@ import { sessionResultProjectors } from "../../../packages/backend/src/session-p
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { initializeProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { archivedQueueDiscardProof } from "../../../packages/backend/src/sessions/agy-legacy-queue-discard";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
 import type { HostQueueCommand } from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
 import { managedActionInputHash } from "../electron/main/web/conversation-transport";
@@ -221,6 +222,14 @@ it.each(["ordinary", "members", "nomembers"] as const)(
       }),
     ).toMatchObject({ accepted: false });
     expect(queue.list(sessionId).data.map(({ id }) => id)).toEqual([firstId]);
+    expect(
+      f.readDb((db) => {
+        const row = db
+          .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+          .get(requestId);
+        return JSON.parse(String(row?.evidence)).archivedQueueDiscard;
+      }),
+    ).toEqual(archivedQueueDiscardProof(heldDraft));
     expect(work()[0]).toEqual({ ...heldDraft, status: "cancelled", outcomeUnconfirmed: true });
     expect(queue.stateStore.peek(scope.key)!.settledRequests).not.toContain(
       heldDraft.originRequestId,

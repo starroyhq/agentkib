@@ -6,12 +6,23 @@ import {
   looksLikeFilePath,
   type FileReferenceLines,
 } from "@agentkib/conversation-state";
-import { createContext, useContext, type MouseEvent, type ReactNode } from "react";
+import { createContext, Fragment, useContext, type MouseEvent, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { CodeBlock } from "./code-block";
 import { useClipboardFeedback } from "./message-actions";
+import {
+  CrossSessionReferenceCard,
+  ReferencePreviewCard,
+  useReferencePreviewContext,
+} from "./reference-preview-card";
+import {
+  annotateReferenceBlockquotes,
+  measureReferenceBody,
+  parseMessageContentBlocks,
+  type ReferencePreviewKind,
+} from "./reference-preview-model";
 import { useOptionalSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, transcriptWebUrl } from "./transcript-file-links";
 import { livePreviewCopy } from "./conversation/sessions/live-preview-copy";
@@ -290,6 +301,40 @@ const MarkdownPre: NonNullable<Components["pre"]> = ({ node, children, ...props 
   );
 };
 
+const MarkdownBlockquote: NonNullable<Components["blockquote"]> = ({ node, children }) => {
+  const locale = useContext(TranscriptLocale);
+  const props = node?.properties ?? {};
+  const rawKind = props.dataRefKind;
+  const kind: ReferencePreviewKind = rawKind === "quote" ? "quote" : "unattributed";
+  const depth = typeof props.dataRefDepth === "number" ? props.dataRefDepth : 1;
+  const author = typeof props.dataRefAuthor === "string" ? props.dataRefAuthor : undefined;
+  const timestampLabel = typeof props.dataRefTime === "string" ? props.dataRefTime : undefined;
+  const bodyText = typeof props.dataRefBodyText === "string" ? props.dataRefBodyText : "";
+  const lineCount = typeof props.dataRefLineCount === "number" ? props.dataRefLineCount : undefined;
+  const charCount = typeof props.dataRefCharCount === "number" ? props.dataRefCharCount : undefined;
+  const hasCodeBlock = props.dataRefHasCode === true;
+  const hasNestedQuote = props.dataRefHasNested === true;
+  const computed = measureReferenceBody(bodyText, { hasCodeBlock, hasNestedQuote });
+  const metrics =
+    lineCount !== undefined && charCount !== undefined
+      ? { ...computed, lineCount, charCount }
+      : computed;
+
+  return (
+    <ReferencePreviewCard
+      kind={kind}
+      depth={depth}
+      locale={locale}
+      author={author}
+      timestampLabel={timestampLabel}
+      bodyText={bodyText}
+      metrics={metrics}
+    >
+      {children}
+    </ReferencePreviewCard>
+  );
+};
+
 const markdownComponents: Components = {
   pre: MarkdownPre,
   table: ({ node: _node, children, ...props }) => (
@@ -312,6 +357,11 @@ const markdownComponents: Components = {
       );
     return <span>{label}</span>;
   },
+};
+
+const referenceMarkdownComponents: Components = {
+  ...markdownComponents,
+  blockquote: MarkdownBlockquote,
 };
 
 /** A Markdown tree node, as far as `remarkLiteral` reads it. */
@@ -378,6 +428,15 @@ function markInlineImageReferences() {
 
 const remarkPlugins = [remarkGfm];
 const literalRemarkPlugins = [remarkGfm, remarkLiteral];
+const baseRehypePlugins = [
+  [rehypeSanitize, sanitizeSchema],
+  markInlineImageReferences,
+] as unknown as NonNullable<Parameters<typeof Markdown>[0]["rehypePlugins"]>;
+const referenceRehypePlugins = [
+  [rehypeSanitize, sanitizeSchema],
+  markInlineImageReferences,
+  annotateReferenceBlockquotes,
+] as unknown as NonNullable<Parameters<typeof Markdown>[0]["rehypePlugins"]>;
 
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -394,21 +453,49 @@ export function SafeMarkdown({
   text,
   literal = false,
   locale,
+  referencePreview,
 }: {
   text: string;
   literal?: boolean;
   locale?: string;
+  referencePreview?: boolean;
 }) {
+  const referenceContext = useReferencePreviewContext();
+  const activeReferencePreview =
+    !literal && (referencePreview ?? referenceContext?.enabled ?? false);
+  const plugins = activeReferencePreview ? referenceRehypePlugins : baseRehypePlugins;
+  const components = activeReferencePreview ? referenceMarkdownComponents : markdownComponents;
+  const segments = activeReferencePreview ? parseMessageContentBlocks(text) : null;
+
   return (
     <TranscriptLocale.Provider value={locale}>
-      <Markdown
-        remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
-        rehypePlugins={[[rehypeSanitize, sanitizeSchema], markInlineImageReferences]}
-        urlTransform={safeUrlTransform}
-        components={markdownComponents}
-      >
-        {text}
-      </Markdown>
+      {segments && segments.some((segment) => segment.kind === "cross-session-reference") ? (
+        segments.map((segment, index) => (
+          <Fragment key={index}>
+            {segment.kind === "cross-session-reference" ? (
+              <CrossSessionReferenceCard reference={segment.reference} locale={locale} />
+            ) : (
+              <Markdown
+                remarkPlugins={remarkPlugins}
+                rehypePlugins={plugins}
+                urlTransform={safeUrlTransform}
+                components={components}
+              >
+                {segment.text}
+              </Markdown>
+            )}
+          </Fragment>
+        ))
+      ) : (
+        <Markdown
+          remarkPlugins={literal ? literalRemarkPlugins : remarkPlugins}
+          rehypePlugins={plugins}
+          urlTransform={safeUrlTransform}
+          components={components}
+        >
+          {text}
+        </Markdown>
+      )}
     </TranscriptLocale.Provider>
   );
 }

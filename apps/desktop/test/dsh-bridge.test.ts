@@ -2960,9 +2960,24 @@ describe("DeepSeek Harness bridge", () => {
     const steered = await f.control("queue-steer", { queuedSubmissionId: "q3" });
     expect(steered).toMatchObject({ accepted: true });
     await expect(f.bridge.request(f.lastBody())).resolves.toEqual(steered);
-    await expect(f.control("queue-delete", { queuedSubmissionId: "q4" })).resolves.toMatchObject({
+    const discarded = await f.control("queue-delete", { queuedSubmissionId: "q4" });
+    expect(discarded).toMatchObject({
       accepted: true,
+      live: { queuedCount: expect.any(Number) },
     });
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        requestId: discarded.requestId,
+        deviceId: "device-1",
+      }),
+    ).toMatchObject({
+      operation: "queue-delete",
+      status: "accepted",
+      ack: JSON.parse(JSON.stringify(discarded)),
+    });
+    await expect(f.bridge.request(f.lastBody())).resolves.toEqual(
+      JSON.parse(JSON.stringify(discarded)),
+    );
     expect(f.dsh.queueUpdates).toEqual([
       { sessionId: "session-a", itemId: "q3", action: { kind: "steer" } },
       { sessionId: "session-a", itemId: "q4", action: { kind: "remove" } },

@@ -8907,6 +8907,48 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it("settles and replays a confirmed native Codex queue withdrawal", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    expect(await f.send()).toMatchObject({ accepted: true });
+
+    const pending = { id: "native-item", clientUserMessageId: randomUUID() };
+    let queue = [pending];
+    f.intercept((method, params) => {
+      if (method === "thread/queue/list") return { data: queue, nextCursor: null };
+      if (method === "thread/queue/delete") {
+        expect(params).toEqual({ threadId: nativeId, queuedSubmissionId: pending.id });
+        queue = [];
+        return { deleted: true };
+      }
+    });
+    const live = await f.live();
+    const request = {
+      operation: "queue-delete",
+      queuedSubmissionId: pending.id,
+      sessionId: f.summary.id,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    };
+    const reply = await f.web.managedControl(request);
+    expect(reply).toMatchObject({ accepted: true, completed: true });
+    expect(
+      readControlReceipt(f.root, {
+        requestId: request.requestId,
+        deviceId: request.deviceId,
+      }),
+    ).toMatchObject({
+      operation: "queue-delete",
+      status: "accepted",
+      ack: reply,
+    });
+    await expect(f.web.managedControl(request)).resolves.toEqual(reply);
+    expect(f.methods.filter((method) => method === "thread/queue/delete")).toHaveLength(1);
+  });
+
   it.each(["resident", "temporary reader"] as const)(
     "discards an in-flight native queue after a binding change with a %s",
     async (mode) => {

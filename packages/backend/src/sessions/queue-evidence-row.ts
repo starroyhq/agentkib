@@ -24,47 +24,107 @@ export function readQueueFact(value: string | null) {
   }
 }
 
-/** A queue-effect receipt must be created by the operation that changes its target. */
-export function queueEffectReceipt(evidence: Fact | undefined, result: Fact | undefined) {
-  if (!evidence) return false;
+type ReceiptKind = "ordinary" | "atomic" | "host-withdrawal" | "native-codex" | "native-dsh";
+
+function populated(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function receiptKind(evidence: Fact | undefined): ReceiptKind {
+  if (!evidence) return "ordinary";
   if (
     Object.hasOwn(evidence, "archivedQueueDiscard") ||
+    Object.hasOwn(evidence, "queuedWithdrawal") ||
     queueFact(evidence.queueProofV1)?.kind === "withdraw"
   )
-    return true;
-  if (evidence.operation !== "queue-delete" || !result) return false;
+    return "atomic";
+  if (evidence.operation !== "queue-delete") return "ordinary";
   if (evidence.executionMode === "claude-managed" || evidence.executionMode === "claude-follower")
-    return false;
-  // Codex's own queue confirms with the native adapter's accepted/completed reply.
-  if (evidence.executionMode === "codex-managed") return result.controlOutcome === "accepted";
-  return result.accepted === true || result.controlOutcome === "accepted";
-}
-
-/** A prepared native command can finish, but an existing queue-effect receipt is immutable. */
-export function persistedQueueEffectReceipt(row: Record<string, unknown> | undefined) {
-  if (!row) return;
-  const result = readQueueFact(typeof row.result === "string" ? row.result : null);
-  const evidence = readQueueFact(typeof row.evidence === "string" ? row.evidence : null);
-  if (!queueEffectReceipt(evidence, result)) return;
-  // DSH's native bridge first settles its command, then republishes its live snapshot.
-  // It owns that separate queue; neither host-managed receipt proof can use this exception.
+    return "ordinary";
+  // The native Codex claim names an expected revision. Its hosted serial
+  // queue uses the same execution mode and omits the revision.
   if (
-    evidence?.executionMode === "dsh-follower" &&
-    !Object.hasOwn(evidence, "archivedQueueDiscard") &&
-    queueFact(evidence.queueProofV1)?.kind !== "withdraw" &&
-    typeof evidence.commandId === "string" &&
-    typeof evidence.runtimeId === "string" &&
-    typeof evidence.nativeId === "string" &&
-    typeof evidence.itemId === "string"
+    evidence.executionMode === "codex-managed" &&
+    typeof evidence.expectedRevision === "number" &&
+    Number.isSafeInteger(evidence.expectedRevision) &&
+    evidence.expectedRevision >= 0 &&
+    evidence.nativeRequestId === null &&
+    (evidence.turnId === null || populated(evidence.turnId)) &&
+    populated(evidence.runtimeBootId) &&
+    populated(evidence.workspaceId)
   )
-    return;
-  return { result: row.phase === "resolved" ? result : undefined };
+    return "native-codex";
+  // The DSH bridge can refresh a native queue receipt's live snapshot after settlement.
+  if (
+    evidence.executionMode === "dsh-follower" &&
+    [evidence.commandId, evidence.runtimeId, evidence.nativeId, evidence.itemId].every(populated)
+  )
+    return "native-dsh";
+  return "host-withdrawal";
 }
 
-export function replayQueueEffectReceipt(row: Record<string, unknown>, proposed: Fact): boolean {
-  const protectedReceipt = persistedQueueEffectReceipt(row);
-  if (!protectedReceipt) return false;
-  if (!protectedReceipt.result || stableJson(protectedReceipt.result) !== stableJson(proposed))
+function claimsWithdrawal(result: Fact | undefined) {
+  return (
+    result?.accepted === true ||
+    result?.controlOutcome === "accepted" ||
+    result?.status === "accepted"
+  );
+}
+
+function sameOutcomeWithoutLive(previous: Fact, proposed: Fact) {
+  const { live: _oldLive, ...oldOutcome } = previous;
+  const { live: _newLive, ...newOutcome } = proposed;
+  return stableJson(oldOutcome) === stableJson(newOutcome);
+}
+
+/**
+ * Receipt-only writers cannot create a host withdrawal. SQLite keeps the
+ * existing claim's evidence on update, so adjudicate the pair it would persist.
+ */
+export function replayQueueEffectReceipt(
+  current: Record<string, unknown> | undefined,
+  proposed: Fact,
+  {
+    evidence,
+    ownerMatches = true,
+    native = false,
+  }: { evidence?: Fact; ownerMatches?: boolean; native?: boolean } = {},
+): boolean {
+  const incoming = receiptKind(evidence);
+  if (incoming === "atomic" || (incoming !== "ordinary" && claimsWithdrawal(proposed)))
     throw new Error("control-outcome-unconfirmed");
-  return true;
+  if (!ownerMatches) throw new Error("request-id-reused-with-different-input");
+  if (!current) return false;
+
+  const retained = readQueueFact(typeof current.evidence === "string" ? current.evidence : null);
+  const previous = readQueueFact(typeof current.result === "string" ? current.result : null);
+  const kind = receiptKind(retained);
+  const terminalWithdrawal =
+    claimsWithdrawal(previous) ||
+    (previous?.accepted === false && previous.controlOutcome === "not-dispatched");
+  if (kind === "atomic" || (kind !== "ordinary" && terminalWithdrawal)) {
+    if (current.phase === "resolved" && previous) {
+      if (stableJson(previous) === stableJson(proposed)) return true;
+      if (native && kind === "native-dsh" && sameOutcomeWithoutLive(previous, proposed))
+        return false;
+    }
+    throw new Error("control-outcome-unconfirmed");
+  }
+  if (kind === "ordinary" || !claimsWithdrawal(proposed)) return false;
+  if (
+    native &&
+    (current.phase === "prepared" ||
+      current.phase === "dispatched" ||
+      (current.phase === "resolved" && previous?.controlOutcome === "unknown")) &&
+    proposed.accepted === true &&
+    proposed.requestId === current.request_id &&
+    proposed.sessionId === current.session_id &&
+    proposed.runtimeBootId === retained?.runtimeBootId &&
+    ((kind === "native-dsh" && proposed.controlOutcome === "accepted") ||
+      (kind === "native-codex" &&
+        proposed.completed === true &&
+        proposed.controlOutcome === undefined))
+  )
+    return false;
+  throw new Error("control-outcome-unconfirmed");
 }

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { stableJson } from "./control-fingerprint";
+import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import {
   consumeTransitionPermit,
   transitionAuthority,
@@ -61,6 +62,7 @@ export function resolvePreparedManagedCommand(
     .get(requestId);
   if (!current || current.session_id !== sessionId || current.phase !== "prepared")
     throw new Error("control-ledger-not-prepared");
+  if (replayQueueEffectReceipt(current, result)) return;
   authorizeQueueEvidenceWrite("settle", sessionId, current.session_id, [current, result]);
   const changed = database
     .prepare(

@@ -12,7 +12,7 @@ import {
 
 import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
 import { controlAttemptResult } from "./control-attempt-facts";
-import { persistedQueueEffectReceipt, queueEffectReceipt } from "./queue-evidence-row";
+import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
 export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
@@ -72,11 +72,9 @@ function writeControlReceipt(
   receipt: ControlReceiptWrite,
   onlyIfAbsent = false,
 ): void {
-  if (queueEffectReceipt(receipt.evidence, receipt.result))
-    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   const { requestId, sessionId, fingerprint, deviceId, result, evidence } = receipt;
   const read = database.prepare(
-    "SELECT session_id,fingerprint,device_id,phase,result,evidence,claim_version FROM managed_commands WHERE request_id=?",
+    "SELECT request_id,session_id,fingerprint,device_id,phase,result,evidence,claim_version FROM managed_commands WHERE request_id=?",
   );
   const current = read.get(requestId);
   if (onlyIfAbsent && current) throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
@@ -85,14 +83,13 @@ function writeControlReceipt(
     (current.session_id === sessionId &&
       current.fingerprint === fingerprint &&
       current.device_id === deviceId);
-  const protectedReceipt = persistedQueueEffectReceipt(current);
-  if (protectedReceipt) {
-    if (!database.isTransaction || !ownerMatches)
-      throw new Error("request-id-reused-with-different-input");
-    if (!protectedReceipt.result || stableJson(protectedReceipt.result) !== stableJson(result))
-      throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  if (
+    replayQueueEffectReceipt(current, result, {
+      evidence,
+      ownerMatches: database.isTransaction && ownerMatches,
+    })
+  )
     return;
-  }
   const subject = stableJson([
     requestId,
     sessionId,

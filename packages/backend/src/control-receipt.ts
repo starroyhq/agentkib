@@ -9,6 +9,7 @@ import {
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
+import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -89,30 +90,34 @@ export function acceptNativeControlReceipt(
   if (!database) return receipt;
   try {
     beginManagedLedgerWrite(database);
-    const { changes } = database
+    const target =
+      "request_id=? AND session_id=? AND device_id=? AND " +
+      "((phase='dispatched' AND result IS NULL) OR " +
+      "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1 " +
+      "AND COALESCE(json_extract(result,'$.recovery'),'')<>'orphaned-claude-command'))";
+    const args = [requestId, sessionId, deviceId, REMOTE_CONTROL_OUTCOMES.unknown] as const;
+    const result = {
+      accepted: true,
+      reconciled: true,
+      completed: completedTurnId !== undefined,
+      completionObserved: completedTurnId !== undefined,
+      ...(completedTurnId === undefined ? {} : { turnId: completedTurnId }),
+      controlOutcome: "accepted",
+      requestId,
+      sessionId,
+      runtimeBootId,
+    };
+    const current = database
       .prepare(
-        "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND device_id=? AND " +
-          "((phase='dispatched' AND result IS NULL) OR " +
-          "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1 " +
-          "AND COALESCE(json_extract(result,'$.recovery'),'')<>'orphaned-claude-command'))",
+        `SELECT request_id,session_id,phase,evidence,result FROM managed_commands WHERE ${target}`,
       )
-      .run(
-        JSON.stringify({
-          accepted: true,
-          reconciled: true,
-          completed: completedTurnId !== undefined,
-          completionObserved: completedTurnId !== undefined,
-          ...(completedTurnId === undefined ? {} : { turnId: completedTurnId }),
-          controlOutcome: "accepted",
-          requestId,
-          sessionId,
-          runtimeBootId,
-        }),
-        requestId,
-        sessionId,
-        deviceId,
-        REMOTE_CONTROL_OUTCOMES.unknown,
-      );
+      .get(...args);
+    const changes =
+      current && !replayQueueEffectReceipt(current, result)
+        ? database
+            .prepare(`UPDATE managed_commands SET phase='resolved',result=? WHERE ${target}`)
+            .run(JSON.stringify(result), ...args).changes
+        : 0;
     commitReadDeliveryFacts(database, dataDir, () => {
       if (changes) queueReadFactsChanged(dataDir, "ledger", [sessionId]);
     });

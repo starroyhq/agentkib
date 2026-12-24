@@ -920,7 +920,7 @@ export function finishManagedCommand(
   try {
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
-    if (!current || replayQueueEffectReceipt(current, result)) return;
+    if (!current || replayQueueEffectReceipt(current, result, { native: true })) return;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
@@ -1000,6 +1000,7 @@ export function observeManagedCommandCompletion(
         completed: true,
         completionObserved: true,
       };
+      if (replayQueueEffectReceipt(row, completed)) continue;
       authorizeQueueEvidenceWrite("settle", row.request_id, row.request_id, [
         sessionId,
         row,

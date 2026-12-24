@@ -5,9 +5,15 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import {
+  acceptNativeControlReceipt,
+  readControlReceipt,
+} from "../../../packages/backend/src/control-receipt";
+import {
   beginManagedLedgerWrite,
   finishManagedCommand,
+  observeManagedCommandCompletion,
   openManagedLedger,
+  resolvePreparedManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   bindLocalControlReceiptInTransaction,
@@ -57,10 +63,27 @@ const serialEvidence = { operation: "queue-delete", executionMode: "devin-print"
 const nativeDshEvidence = {
   operation: "queue-delete",
   executionMode: "dsh-follower",
+  runtimeBootId: "original-boot",
   commandId: "native-command",
   runtimeId: "native-runtime",
   nativeId: "native-session",
   itemId: "native-queue-item",
+};
+const nativeCodexEvidence = {
+  operation: "queue-delete",
+  executionMode: "codex-managed",
+  workspaceId: "native-workspace",
+  runtimeBootId: "original-boot",
+  expectedRevision: 4,
+  turnId: null,
+  nativeRequestId: null,
+};
+const nativeCodexAccepted = {
+  accepted: true,
+  completed: true,
+  requestId: owner.requestId,
+  sessionId: owner.sessionId,
+  runtimeBootId: "original-boot",
 };
 
 const rows = [
@@ -100,13 +123,6 @@ const rows = [
     result: accepted,
     evidence: serialEvidence,
     durable: true,
-  },
-  {
-    row: "native DSH snapshot refresh",
-    phase: "resolved",
-    result: accepted,
-    evidence: nativeDshEvidence,
-    durable: false,
   },
   {
     row: "DSH-shaped private withdrawal",
@@ -171,7 +187,18 @@ function observedWrites(database: DatabaseSync) {
   return database.prepare("SELECT count(*) AS count FROM receipt_matrix_writes").get()?.count;
 }
 
-async function fixture(row: (typeof rows)[number]) {
+type MatrixFact = Record<string, unknown>;
+
+type StoredReceipt = {
+  phase: string | undefined;
+  result: MatrixFact | null;
+  evidence: MatrixFact | null;
+  claimVersion?: 0 | 1 | 2;
+  encodedEvidence?: string;
+  encodedResult?: string;
+};
+
+async function fixture(row: StoredReceipt) {
   const directory = await mkdtemp(join(tmpdir(), "ak-control-receipt-shape-"));
   onTestFinished(() => rm(directory, { recursive: true, force: true }));
   const open = () => openManagedLedger(directory, true)!;
@@ -180,16 +207,17 @@ async function fixture(row: (typeof rows)[number]) {
     if (row.phase)
       database
         .prepare(
-          "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,?,?,?,?,1)",
+          "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,?,?,?,?,?)",
         )
         .run(
           owner.requestId,
           owner.sessionId,
           owner.fingerprint,
           row.phase,
-          row.result ? JSON.stringify(row.result) : null,
+          row.encodedResult ?? (row.result ? JSON.stringify(row.result) : null),
           owner.deviceId,
-          JSON.stringify(row.evidence),
+          row.encodedEvidence ?? (row.evidence === null ? null : JSON.stringify(row.evidence)),
+          row.claimVersion ?? 1,
         );
     database.exec(`
       CREATE TABLE receipt_matrix_writes(sequence INTEGER PRIMARY KEY);
@@ -340,18 +368,383 @@ it.each(rows.flatMap((row) => [false, true].map((same) => ({ ...row, same }))))(
   },
 );
 
+const q7HostEvidence = [
+  { origin: "AGY", evidence: { ...serialEvidence, executionMode: "antigravity-acp-managed" } },
+  { origin: "Devin", evidence: serialEvidence },
+  { origin: "DSH host", evidence: { ...serialEvidence, executionMode: "dsh-follower" } },
+  { origin: "Codex host", evidence: { ...serialEvidence, executionMode: "codex-managed" } },
+];
+
+it.each(
+  q7HostEvidence.flatMap((source) =>
+    (["direct", "prebound", "ledger", "scheduled refusal"] as const).flatMap((route) =>
+      [false, true].map((same) => ({ ...source, route, same })),
+    ),
+  ),
+)("Q7 retained $origin refusal / $route / identical=$same", async ({ route, evidence, same }) => {
+  const { directory, open, before } = await fixture({
+    ...rows[3],
+    evidence,
+    result: declined,
+  });
+  const result = same
+    ? Object.fromEntries(Object.entries(declined).reverse())
+    : nativeCodexAccepted;
+  const database = open();
+  try {
+    const finish = () => {
+      if (route === "ledger") return finishManagedCommand(directory, owner.requestId, result);
+      if (route === "prebound")
+        return bindLocalControlReceiptInTransaction(database, owner, "original-boot").finish!({
+          result,
+          evidence: ordinaryEvidence,
+        });
+      finishControlReceiptInTransaction(
+        database,
+        { ...owner, result, evidence: scheduledEvidence },
+        route === "scheduled refusal" ? "scheduled-refusal" : "command",
+      );
+    };
+    if (route !== "ledger") beginManagedLedgerWrite(database);
+    if (same && route !== "scheduled refusal") expect(finish).not.toThrow();
+    else expect(finish).toThrow("control-outcome-unconfirmed");
+    if (route !== "ledger") database.exec("COMMIT");
+  } finally {
+    database.close();
+  }
+  const reopened = open();
+  try {
+    expect(loadReceipt(reopened)).toEqual(before);
+    expect(observedWrites(reopened)).toBe(0);
+  } finally {
+    reopened.close();
+  }
+  expect(
+    readControlReceipt(directory, { requestId: owner.requestId, deviceId: owner.deviceId }),
+  ).toMatchObject({
+    status: "not-dispatched",
+    ack: declined,
+  });
+});
+
+it.each(["prepared", "dispatched", "native recovery"] as const)(
+  "Q7 $0 completion cannot manufacture a host withdrawal",
+  async (route) => {
+    const { directory, open, before } = await fixture({
+      ...rows[1],
+      phase: route === "prepared" ? "prepared" : "dispatched",
+      evidence: { ...serialEvidence, workspaceId: "workspace", runtimeBootId: "original-boot" },
+    });
+    const database = open();
+    try {
+      if (route === "prepared") {
+        beginManagedLedgerWrite(database);
+        expect(() =>
+          resolvePreparedManagedCommand(database, owner.sessionId, {
+            requestId: owner.requestId,
+            result: accepted,
+          }),
+        ).toThrow("control-outcome-unconfirmed");
+        database.exec("COMMIT");
+      } else {
+        expect(() =>
+          route === "dispatched"
+            ? observeManagedCommandCompletion(
+                directory,
+                owner.sessionId,
+                { operation: "queue-delete" },
+                accepted,
+              )
+            : acceptNativeControlReceipt(directory, owner.deviceId, {
+                found: true,
+                requestId: owner.requestId,
+                sessionId: owner.sessionId,
+                workspaceId: "workspace",
+                operation: "queue-delete",
+                status: "unknown",
+                runtimeBootId: "original-boot",
+              }),
+        ).toThrow("control-outcome-unconfirmed");
+      }
+      expect(loadReceipt(database)).toEqual(before);
+      expect(observedWrites(database)).toBe(0);
+    } finally {
+      database.close();
+    }
+  },
+);
+
+const nativeReceiptStyles = { codex: "implicit", dsh: "explicit" } as const;
+
+type EvidenceFixture = Pick<StoredReceipt, "evidence" | "encodedEvidence"> & {
+  label: string;
+  kind: "ordinary" | "atomic" | "host" | "codex" | "dsh";
+};
+
+const retainedEvidenceAxes: EvidenceFixture[] = [
+  { label: "send", evidence: ordinaryEvidence, kind: "ordinary" },
+  { label: "SQL null", evidence: null, kind: "ordinary" },
+  { label: "non-object JSON", evidence: null, encodedEvidence: "[]", kind: "ordinary" },
+  { label: "malformed JSON", evidence: null, encodedEvidence: "{", kind: "ordinary" },
+  { label: "missing operation", evidence: {}, kind: "ordinary" },
+  ...["claude-managed", "claude-follower"].map((executionMode): EvidenceFixture => ({
+    label: executionMode,
+    evidence: { operation: "queue-delete", executionMode },
+    kind: "ordinary",
+  })),
+  ...q7HostEvidence.map(({ origin, evidence }): EvidenceFixture => ({
+    label: origin,
+    evidence,
+    kind: "host",
+  })),
+  { label: "host without mode", evidence: { operation: "queue-delete" }, kind: "host" },
+  { label: "archive marker", evidence: archiveEvidence, kind: "atomic" },
+  { label: "private withdraw proof", evidence: withdrawalEvidence, kind: "atomic" },
+  {
+    label: "attachment withdrawal marker",
+    evidence: { ...serialEvidence, queuedWithdrawal: { itemId: "attachment-item" } },
+    kind: "atomic",
+  },
+  { label: "native Codex", evidence: nativeCodexEvidence, kind: "codex" },
+  { label: "native DSH", evidence: nativeDshEvidence, kind: "dsh" },
+  {
+    label: "native DSH with private marker",
+    evidence: { ...nativeDshEvidence, queueProofV1: { kind: "withdraw" } },
+    kind: "atomic",
+  },
+  {
+    label: "native Codex with private marker",
+    evidence: { ...nativeCodexEvidence, queuedWithdrawal: null },
+    kind: "atomic",
+  },
+  ...["commandId", "runtimeId", "nativeId", "itemId"].map((key): EvidenceFixture => ({
+    label: "native DSH missing " + key,
+    evidence: { ...nativeDshEvidence, [key]: "" },
+    kind: "host",
+  })),
+  ...[
+    { field: "workspaceId", value: null },
+    { field: "runtimeBootId", value: "" },
+    { field: "expectedRevision", value: -1 },
+    { field: "expectedRevision", value: Number.MAX_SAFE_INTEGER + 1 },
+    { field: "turnId", value: false },
+    { field: "nativeRequestId", value: "not-a-delete" },
+  ].map(({ field, value }): EvidenceFixture => ({
+    label: "native Codex invalid " + field + "=" + String(value),
+    evidence: { ...nativeCodexEvidence, [field]: value },
+    kind: "host",
+  })),
+];
+
+const proposedEvidenceAxes = [
+  { evidenceName: "ordinary", evidence: ordinaryEvidence, kind: "ordinary" },
+  { evidenceName: "host withdrawal", evidence: serialEvidence, kind: "host" },
+  { evidenceName: "native Codex", evidence: nativeCodexEvidence, kind: "codex" },
+  { evidenceName: "native DSH", evidence: nativeDshEvidence, kind: "dsh" },
+  { evidenceName: "protected withdrawal", evidence: archiveEvidence, kind: "atomic" },
+] as const;
+
+const receiptPhases = [
+  { phase: "prepared", label: "prepared" },
+  { phase: "dispatched", label: "dispatched" },
+  { phase: "resolved", label: "resolved" },
+] as const;
+
+const uncertain = { ...declined, controlOutcome: "unknown" };
+const storedResultAxes = [
+  { oldName: "SQL null", result: null, state: "unsettled" },
+  { oldName: "not dispatched", result: declined, state: "terminal" },
+  { oldName: "ack unknown", result: uncertain, state: "unknown" },
+  { oldName: "explicit accepted", result: accepted, state: "terminal", style: "explicit" },
+  { oldName: "native accepted", result: nativeCodexAccepted, state: "terminal", style: "implicit" },
+  {
+    oldName: "contradictory status",
+    result: { ...declined, status: "accepted" },
+    state: "terminal",
+    style: "contradictory",
+  },
+  { oldName: "malformed result", result: null, encodedResult: "{", state: "unsettled" },
+] as const;
+
+const proposalAxes = [
+  { proposal: "canonical replay", changes: false },
+  { proposal: "host accepted", result: accepted, style: "explicit" },
+  { proposal: "native accepted", result: nativeCodexAccepted, style: "implicit" },
+  { proposal: "status-only accepted", result: { status: "accepted" }, style: "contradictory" },
+  {
+    proposal: "contradictory accepted",
+    result: { ...accepted, accepted: false },
+    style: "contradictory",
+  },
+  { proposal: "late refusal", result: { ...declined, reason: "access-changed" }, style: "neutral" },
+  { proposal: "still unknown", result: uncertain, style: "neutral" },
+] as const;
+
+function proposalFor(edge: (typeof proposalAxes)[number], original: MatrixFact | null): MatrixFact {
+  if ("result" in edge) return edge.result;
+  return Object.fromEntries(Object.entries(original ?? waiting).reverse());
+}
+
+// These two blocks keep retained and incoming evidence axes independent. The
+// first block samples the persisted identity at each effective result class.
+// The second crosses all incoming classes where insertion or an update can
+// use them. Independent completion has no evidence input of its own.
+const retainedEdges = retainedEvidenceAxes.flatMap((shape) =>
+  receiptPhases.flatMap(({ phase }) =>
+    storedResultAxes.flatMap((previous) =>
+      proposalAxes.flatMap((proposal) =>
+        (["direct", "prebound", "ledger"] as const).map((route) => ({
+          retained: shape.label,
+          shape,
+          phase,
+          previous,
+          oldName: previous.oldName,
+          next: proposal,
+          proposal: proposal.proposal,
+          route,
+          incoming: proposedEvidenceAxes[0],
+          evidenceName: proposedEvidenceAxes[0].evidenceName,
+        })),
+      ),
+    ),
+  ),
+);
+
+const incomingEdges = [
+  undefined,
+  ...retainedEvidenceAxes.filter(({ label }) => label === "send" || label === "Devin"),
+].flatMap((shape) =>
+  proposedEvidenceAxes.flatMap((incoming) =>
+    proposalAxes
+      .filter((proposal) => "result" in proposal)
+      .flatMap((proposal) =>
+        (["direct", "prebound", "scheduled refusal"] as const).map((route) => ({
+          retained: shape?.label ?? "absent",
+          shape,
+          phase: shape ? "resolved" : undefined,
+          previous: storedResultAxes[1],
+          oldName: shape ? "not dispatched" : "absent",
+          next: proposal,
+          proposal: proposal.proposal,
+          route,
+          incoming,
+          evidenceName: incoming.evidenceName,
+        })),
+      ),
+  ),
+);
+
+function predictedEffect(
+  {
+    shape,
+    previous,
+    phase,
+    route,
+    incoming,
+    next,
+  }: (typeof retainedEdges)[number] | (typeof incomingEdges)[number],
+  identical: boolean,
+): "blocked" | "read" | "write" {
+  const style =
+    "style" in next
+      ? next.style
+      : "style" in previous
+        ? previous.style
+        : previous.result === null
+          ? "explicit" // A missing result has no replay. The fixture submits a new acceptance.
+          : "neutral";
+  if (route === "scheduled refusal")
+    return !shape && incoming.kind === "ordinary" && next.proposal === "late refusal"
+      ? "write"
+      : "blocked";
+  if (incoming.kind === "atomic" || (incoming.kind !== "ordinary" && style !== "neutral"))
+    return "blocked";
+  if (!shape || shape.kind === "ordinary") return "write";
+  if (shape.kind === "atomic" || previous.state === "terminal")
+    return phase === "resolved" && identical ? "read" : "blocked";
+  if (style === "neutral") return "write";
+  if (
+    route === "ledger" &&
+    (phase !== "resolved" || previous.state === "unknown") &&
+    shape.kind in nativeReceiptStyles &&
+    style === nativeReceiptStyles[shape.kind as keyof typeof nativeReceiptStyles]
+  )
+    return "write";
+  return "blocked";
+}
+
+it.each([...retainedEdges, ...incomingEdges])(
+  "Q7 census $route / $retained / $phase / $oldName / $evidenceName / $proposal",
+  async (edge) => {
+    const { shape, phase, previous, next, route, incoming } = edge;
+    const result = proposalFor(next, previous.result);
+    // The values have distinct reasons for a refusal and equivalent field order on replay.
+    const identical =
+      previous.result !== null &&
+      Object.entries(previous.result).length === Object.entries(result).length &&
+      Object.entries(previous.result).every(([key, value]) => result[key] === value);
+    const effect = predictedEffect(edge, identical);
+    const { directory, open, before } = await fixture({
+      phase,
+      evidence: shape?.evidence ?? null,
+      encodedEvidence: shape?.encodedEvidence,
+      result: previous.result,
+      encodedResult: "encodedResult" in previous ? previous.encodedResult : undefined,
+    });
+    const database = open();
+    try {
+      const evidence =
+        route === "scheduled refusal"
+          ? { ...incoming.evidence, deviceId: owner.deviceId }
+          : incoming.evidence;
+      const finish = () => {
+        if (route === "ledger") return finishManagedCommand(directory, owner.requestId, result);
+        if (route === "prebound")
+          return bindLocalControlReceiptInTransaction(database, owner, "original-boot").finish!({
+            result,
+            evidence,
+          });
+        finishControlReceiptInTransaction(
+          database,
+          { ...owner, result, evidence },
+          route === "scheduled refusal" ? "scheduled-refusal" : "command",
+        );
+      };
+      if (route !== "ledger") beginManagedLedgerWrite(database);
+      if (effect === "blocked") expect(finish).toThrow("control-outcome-unconfirmed");
+      else expect(finish).not.toThrow();
+      if (route !== "ledger") database.exec("COMMIT");
+      const reopened = open();
+      try {
+        expect(observedWrites(reopened)).toBe(effect === "write" ? 1 : 0);
+        if (effect !== "write") expect(loadReceipt(reopened)).toEqual(before);
+        else
+          expect(loadReceipt(reopened)).toMatchObject({
+            phase: "resolved",
+            result: JSON.stringify(result),
+            evidence: before ? before.evidence : JSON.stringify(evidence),
+          });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      database.close();
+    }
+  },
+);
+
 it.each(["prepared", "dispatched"] as const)(
   "native Codex completes its own %s withdrawal and later generic callbacks cannot rewrite it",
   async (phase) => {
     const row = {
-      row: phase,
       phase,
       result: null,
-      evidence: { operation: "queue-delete", executionMode: "codex-managed" } as const,
-      durable: false,
+      evidence: nativeCodexEvidence,
     };
     const { directory, open } = await fixture(row);
-    expect(() => finishManagedCommand(directory, owner.requestId, accepted)).not.toThrow();
+    expect(() =>
+      finishManagedCommand(directory, owner.requestId, nativeCodexAccepted),
+    ).not.toThrow();
     expect(() => finishManagedCommand(directory, owner.requestId, declined)).toThrow(
       "control-outcome-unconfirmed",
     );
@@ -359,7 +752,7 @@ it.each(["prepared", "dispatched"] as const)(
       finishManagedCommand(
         directory,
         owner.requestId,
-        Object.fromEntries(Object.entries(accepted).reverse()),
+        Object.fromEntries(Object.entries(nativeCodexAccepted).reverse()),
       ),
     ).not.toThrow();
     const reopened = open();
@@ -367,7 +760,7 @@ it.each(["prepared", "dispatched"] as const)(
       expect(loadReceipt(reopened)).toMatchObject({
         phase: "resolved",
         evidence: JSON.stringify(row.evidence),
-        result: JSON.stringify(accepted),
+        result: JSON.stringify(nativeCodexAccepted),
       });
       expect(observedWrites(reopened)).toBe(1);
     } finally {

@@ -2537,13 +2537,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
               },
             },
           );
-          finishManagedCommand(f.directory, withdrawalId, {
-            ...envelope,
-            requestId: withdrawalId,
-            accepted: true,
-            completed: true,
-            controlOutcome: "accepted",
-          });
+          // Seed the late observation as an already-committed withdrawal receipt.
+          db.prepare(
+            "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?",
+          ).run(
+            JSON.stringify({
+              ...envelope,
+              requestId: withdrawalId,
+              accepted: true,
+              completed: true,
+              controlOutcome: "accepted",
+            }),
+            withdrawalId,
+          );
         }
         if (fact !== "none")
           finishManagedCommand(
@@ -7512,14 +7518,20 @@ describe("released serial queue evidence", () => {
               runtimeBootId: f.queue.bootId,
             },
           );
-          finishManagedCommand(f.directory, withdrawal, {
-            accepted: true,
-            completed: true,
-            controlOutcome: "accepted",
-            requestId: withdrawal,
-            sessionId: f.sessionId,
-            runtimeBootId: f.queue.bootId,
-          });
+          // Complete the old-format fixture as the released host stored it.
+          db.prepare(
+            "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?",
+          ).run(
+            JSON.stringify({
+              accepted: true,
+              completed: true,
+              controlOutcome: "accepted",
+              requestId: withdrawal,
+              sessionId: f.sessionId,
+              runtimeBootId: f.queue.bootId,
+            }),
+            withdrawal,
+          );
           seedSerialQueueFixture(f.queue.stateStore, key, (queue) => {
             if (state === "independent") queue.work = [];
             queue.settledRequests.push(origin);

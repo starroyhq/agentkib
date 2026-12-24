@@ -669,5 +669,63 @@
         "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
       }
     ]
-  }
+  },
+  "savepoint_boundaries": [
+    {
+      "name": "q12-d15-parent-boundaries",
+      "head": "a912400b80a755fabe323ffd22f412aa7280460d",
+      "exit": 1,
+      "expectedFailures": 5,
+      "cases": [
+        {
+          "title": "verifies receipt ownership at the actual parent commit / batch",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / prepared",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / outer savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / shadowed savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / quoted savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d15-parent-boundaries.json",
+      "sourceEdits": [
+        "managed/managed-write-epoch.ts"
+      ]
+    },
+    {
+      "name": "q12-d15-quoted-name",
+      "head": "a912400b80a755fabe323ffd22f412aa7280460d",
+      "exit": 1,
+      "expectedFailures": 1,
+      "cases": [
+        {
+          "title": "verifies receipt ownership at the actual parent commit / quoted savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d15-quoted-name.json",
+      "sourceEdits": [
+        "managed/managed-write-epoch.ts"
+      ]
+    }
+  ]
 }

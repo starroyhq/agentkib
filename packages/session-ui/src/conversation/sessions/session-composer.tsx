@@ -680,17 +680,15 @@ export function SessionComposer({
   }, [draft, resourceNeedsMessage, selected]);
   const panelShortcut = composerPanelShortcut(draft, localSettings, localGoal);
   const decision = commands.parse(draft);
+  const declaredSlots =
+    commandProvider && "models" in commandProvider ? commandProvider.composer : undefined;
+  const declaredPanel = composerPanelShortcut(
+    draft,
+    declaredSlots?.modelPicker === true,
+    declaredSlots?.goal === true,
+  );
   const textOnly = !attachmentIds.length && !resourceIds.length && !historyReferences.length;
-  const localPanel =
-    textOnly &&
-    !!(
-      decision?.panel ||
-      composerPanelShortcut(
-        draft,
-        composerCapabilities.modelRegistered,
-        composerCapabilities.goalRegistered || localGoal,
-      )
-    );
+  const localPanel = textOnly && !!(panelShortcut || decision?.panel || declaredPanel);
   const localPanelBlocked = compacting && localPanel;
   const localCommandReady =
     !providerDisabled &&

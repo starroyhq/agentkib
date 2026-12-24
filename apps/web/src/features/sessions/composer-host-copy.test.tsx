@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { composerAddCopy, useSendWhileRunningSetting } from "@agentkib/session-ui";
 import {
   WebClient,
+  sessionProviderDeclaration,
   type Access,
   type ConversationClientBridge,
   type Live,
@@ -26,7 +27,12 @@ const labels = [
   ["ja-JP", "添付ファイルを選択"],
 ] as const;
 type Locale = (typeof labels)[number][0];
-type RunningFixture = { compacting: boolean; queueAdd: boolean; preference: "queue" | "steer" };
+type RunningFixture = {
+  compacting: boolean;
+  queueAdd: boolean;
+  preference: "queue" | "steer";
+  omitPanelSlots?: boolean;
+};
 function fixture(attachments = true, send = true, full = true, running?: RunningFixture) {
   const summary = {
     id: "session",
@@ -104,6 +110,9 @@ function fixture(attachments = true, send = true, full = true, running?: Running
         sessionId: "session",
         status: live.status,
         executionMode: "codex-managed",
+        ...(running?.omitPanelSlots
+          ? { provider: { ...sessionProviderDeclaration("codex"), composer: undefined } }
+          : {}),
         features: {
           attachments: { available: attachments },
           send: { available: !running && send },
@@ -112,7 +121,7 @@ function fixture(attachments = true, send = true, full = true, running?: Running
             ? {
                 "settings-state": { available: true },
                 settings: { available: !running.compacting },
-                goal: { available: true },
+                ...(running.omitPanelSlots ? {} : { goal: { available: true } }),
                 "queue-list": { available: true },
                 "queue-add": { available: running.queueAdd },
                 steer: { available: !running.compacting },
@@ -229,8 +238,13 @@ afterEach(() => {
 describe("paired Web commands during compaction", () => {
   const commands = ["/effort", "/model", "/goal"] as const;
   const entries = ["click", "Enter", "reverse"] as const;
+  const hostModes = [
+    { queueAdd: true, omitPanelSlots: false },
+    { queueAdd: false, omitPanelSlots: false },
+    { queueAdd: true, omitPanelSlots: true },
+  ];
   const cases = commands.flatMap((command) =>
-    [true, false].flatMap((queueAdd) => entries.map((entry) => ({ command, queueAdd, entry }))),
+    hostModes.flatMap((mode) => entries.map((entry) => ({ command, entry, ...mode }))),
   );
 
   async function openComposer(running: RunningFixture) {
@@ -265,12 +279,13 @@ describe("paired Web commands during compaction", () => {
   }
 
   it.each(cases)(
-    "keeps $command out of the queue on $entry when queue capability is $queueAdd",
-    async ({ command, queueAdd, entry }) => {
+    "keeps $command local on $entry (queue $queueAdd, panel slots omitted $omitPanelSlots)",
+    async ({ command, queueAdd, omitPanelSlots, entry }) => {
       const f = await openComposer({
         compacting: true,
         queueAdd,
         preference: entry === "reverse" ? "steer" : "queue",
+        omitPanelSlots,
       });
       const draft = enterDraft(command);
       const primary = await submit(draft, entry);

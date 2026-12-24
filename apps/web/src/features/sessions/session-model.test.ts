@@ -39,6 +39,61 @@ it("protects a proved HTTP row while allowing a matching confirmed update", () =
   expect(mergeNativeCoverage([current], { ...coverage, items: [update] })).toEqual([update]);
 });
 
+it.each([
+  { outcome: "completed", duration_ms: 9531 },
+  { outcome: "completed", duration_ms: 2312 },
+  { outcome: "aborted", duration_ms: 9531 },
+  { outcome: "failed", duration_ms: 9531 },
+] as const)(
+  "supersedes a retained standalone Codex result with the same-source body result (%j)",
+  (turn_meta) => {
+    const scope = "A".repeat(22);
+    const historyPagination = createHistoryPagination();
+    const marker: ConversationEvent = {
+      id: "codex-turn-end:turn",
+      kind: "agent-message",
+      turn_id: "turn",
+      attachment_count: 0,
+      truncated: false,
+      turn_meta: { outcome: "completed", duration_ms: 2312 },
+    };
+    const other: ConversationEvent = { ...marker, id: "codex-turn-end:other", turn_id: "other" };
+    recordLatestHistoryPage(historyPagination, {
+      events: [marker, other],
+      warnings: [],
+      block_source_scope: scope,
+    });
+    const coverage: NativeCoverage = {
+      items: [],
+      snapshotBlockSourceScope: scope,
+      authoritativeTurnIds: [],
+      removedTurnIds: [],
+      preserveItemsOutsideCoverage: true,
+      historyPagination,
+    };
+    const visible = mergeNativeCoverage([marker, other], coverage);
+    expect(visible).toEqual([marker, other]);
+
+    const result: ConversationEvent = {
+      ...marker,
+      id: "native-reply",
+      content: "Confirmed native result",
+      turn_meta,
+    };
+    expect(
+      mergeNativeCoverage(visible, { ...coverage, items: [{ ...result, ephemeral: true }] }),
+    ).toContainEqual(marker);
+    expect(
+      mergeNativeCoverage(visible, {
+        ...coverage,
+        items: [result],
+        snapshotBlockSourceScope: "C".repeat(22),
+      }),
+    ).toContainEqual(marker);
+    expect(mergeNativeCoverage(visible, { ...coverage, items: [result] })).toEqual([other, result]);
+  },
+);
+
 it("preserves verified attachment references across a sparse update and a history reread", () => {
   const attachments = [
     {

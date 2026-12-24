@@ -430,6 +430,318 @@ describe("session stream snapshot reads", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it.each(["new source", "unscoped replacement", "explicit abort", "removed turn", "active turn"])(
+    "retires Codex completion evidence on %s",
+    async (change) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const scope = change === "unscoped replacement" ? undefined : "a".repeat(22);
+      const live = {
+        sessionId,
+        executionMode: scope ? "codex-managed" : "codex-follower",
+        status: "idle",
+      };
+      const input = { id: "input", turn_id: turnId, kind: "user-message", content: "Question" };
+      const marker = {
+        id: `codex-turn-end:${turnId}`,
+        turn_id: turnId,
+        kind: "agent-message",
+        content: null,
+        turn_meta: { outcome: "completed" },
+      };
+      const read = vi
+        .fn()
+        .mockResolvedValue({ live, items: [input], completeItems: true, blockSourceScope: scope });
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      hub.publish(sessionId, "item-upsert", marker, live);
+      const current = {
+        live: change === "active turn" ? { ...live, status: "running", turnId } : live,
+        items:
+          change === "removed turn"
+            ? []
+            : change === "explicit abort"
+              ? [{ ...input, turn_meta: { outcome: "aborted" } }]
+              : change === "unscoped replacement"
+                ? [{ ...input, content: "Replaced text" }]
+                : [input],
+        completeItems: true,
+        blockSourceScope: change === "new source" ? "b".repeat(22) : scope,
+      };
+      read.mockResolvedValue(current);
+      await vi.advanceTimersByTimeAsync(250);
+      const last = notify.mock.lastCall?.[0];
+      expect(last).toMatchObject({
+        type: "snapshot",
+        payload: {
+          items: current.items,
+          removedTurnIds: change === "removed turn" ? [turnId] : [],
+        },
+      });
+      const removed = new Set(last?.payload.removedItemIds);
+      expect(removed).toEqual(
+        new Set(change === "removed turn" ? [input.id, marker.id] : [marker.id]),
+      );
+    },
+  );
+
+  const imageA = { id: "registered-image-a", mimeType: "image/png" };
+  const imageB = { id: "registered-image-b", mimeType: "image/png" };
+  const imageC = { id: "registered-image-c", mimeType: "image/png" };
+  const photo = { attachment_count: 2, images: [imageA, imageB] };
+  it.each([
+    { evidence: "matching text", retained: true },
+    { evidence: "missing time", current: { timestamp: null }, original: { timestamp: null } },
+    {
+      evidence: "changed tool detail",
+      original: { kind: "tool-summary", content: null, tool: { content: "Previous output" } },
+      current: { tool: { content: "Different output" } },
+    },
+    { evidence: "matching ordered images", original: photo, retained: true },
+    {
+      evidence: "changed image with the same count",
+      original: photo,
+      current: { images: [imageA, imageC] },
+    },
+    { evidence: "reordered images", original: photo, current: { images: [imageB, imageA] } },
+    { evidence: "missing image proof", original: photo, current: { images: [imageA] } },
+    {
+      evidence: "missing image identity",
+      original: { ...photo, images: [{ mimeType: "image/png" }, imageB] },
+    },
+    { evidence: "image-only input", original: { ...photo, content: null } },
+    { evidence: "images without time", original: { ...photo, timestamp: null } },
+  ])(
+    "requires substantive persisted evidence for an unscoped turn (%s)",
+    async ({ original, current, retained = false }) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const live = { sessionId, executionMode: "codex-follower", status: "idle", revision: 1 };
+      const anchor = {
+        id: "rollout-anchor",
+        turn_id: turnId,
+        kind: "user-message",
+        timestamp: "2026-12-24T01:01:00Z",
+        content: "User prompt",
+        ...original,
+      };
+      const newAnchor = { ...anchor, ...current };
+      const read = vi.fn().mockResolvedValue({ live, items: [anchor], completeItems: false });
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      const markerId = `codex-turn-end:${turnId}`;
+      hub.publish(
+        sessionId,
+        "item-upsert",
+        {
+          id: markerId,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: null,
+          turn_meta: { outcome: "completed" },
+        },
+        live,
+      );
+      const fileReply = {
+        id: "rollout-reply",
+        kind: "agent-message",
+        turn_id: turnId,
+        content: "Response",
+      };
+      read.mockResolvedValue({
+        live: { ...live, revision: 2 },
+        items: [newAnchor, fileReply],
+        completeItems: false,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      const payload = notify.mock.lastCall?.[0].payload;
+      expect(payload?.items?.some((item) => item.id === markerId)).toBe(retained);
+      expect(payload?.removedItemIds?.includes(markerId)).toBe(!retained);
+    },
+  );
+
+  it.each(["stable images", "reordered images", "replacement image", "missing image"] as const)(
+    "keeps an unscoped completion bound to its original image evidence across reads (%s)",
+    async (change) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const turnId = "turn";
+      const live = { sessionId, executionMode: "codex-follower", status: "idle", revision: 1 };
+      const prompt = {
+        id: "prompt",
+        kind: "user-message",
+        turn_id: turnId,
+        content: "Look at these images",
+        timestamp: "2026-12-24T01:01:00Z",
+        ...photo,
+      };
+      const reply = {
+        id: "reply",
+        kind: "agent-message",
+        turn_id: turnId,
+        content: "Response",
+        timestamp: "2026-12-24T01:01:02Z",
+      };
+      const page = { live, items: [prompt], completeItems: false };
+      const read = vi.fn().mockResolvedValue(page);
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+      const markerId = "codex-turn-end:turn";
+      hub.publish(
+        sessionId,
+        "item-upsert",
+        {
+          id: markerId,
+          kind: "agent-message",
+          turn_id: turnId,
+          content: null,
+          turn_meta: { outcome: "completed", duration_ms: 2312 },
+        },
+        live,
+      );
+
+      read.mockResolvedValue({ ...page, live: { ...live, revision: 2 }, items: [prompt, reply] });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(notify.mock.lastCall?.[0].payload.items).toContainEqual(
+        expect.objectContaining({
+          id: markerId,
+          turn_meta: { outcome: "completed", duration_ms: 2312 },
+        }),
+      );
+
+      const images = {
+        "stable images": [{ ...imageA, name: "display-only.png" }, imageB],
+        "reordered images": [imageB, imageA],
+        "replacement image": [imageA, imageC],
+        "missing image": [imageA],
+      }[change];
+      read.mockResolvedValue({
+        ...page,
+        live: { ...live, revision: 3 },
+        items: [{ ...prompt, images }, reply],
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      const retained = change === "stable images";
+      const payload = notify.mock.lastCall?.[0].payload;
+      expect(payload?.items?.some((item) => item.id === markerId)).toBe(retained);
+      expect(payload?.removedItemIds?.includes(markerId)).toBe(!retained);
+    },
+  );
+
+  it("retires an inherited completion after an intervening partial page omits its turn", async () => {
+    vi.useFakeTimers();
+    const sessionId = "session";
+    const live = { sessionId, executionMode: "codex-managed", status: "idle" };
+    const blockSourceScope = "a".repeat(22);
+    const reply = { id: "reply", kind: "agent-message", turn_id: "turn", content: "Progress" };
+    const markerId = "codex-turn-end:turn";
+    const read = vi.fn().mockResolvedValue({
+      live,
+      items: [reply],
+      completeItems: false,
+      blockSourceScope,
+    });
+    const { hub, notify } = createHub(read);
+    await hub.subscribe(sessionId);
+    hub.publish(sessionId, "item-upsert", { ...reply, turn_meta: { outcome: "completed" } }, live);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload.items).toContainEqual(
+      expect.objectContaining({ id: markerId }),
+    );
+
+    read.mockResolvedValue({
+      live,
+      items: [{ ...reply, id: "other-reply", turn_id: "other-turn" }],
+      completeItems: false,
+      blockSourceScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload.removedItemIds).not.toContain(markerId);
+
+    read.mockResolvedValue({
+      live,
+      items: [{ ...reply, turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+      completeItems: false,
+      blockSourceScope,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+      items: [{ id: reply.id, turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: [],
+      removedItemIds: [markerId],
+    });
+  });
+
+  it.each(["native", "inherited"] as const)(
+    "keeps page-out %s completions through the tracking limit and retires only a proven replacement",
+    async (source) => {
+      vi.useFakeTimers();
+      const sessionId = "session";
+      const live = { sessionId, executionMode: "codex-managed", status: "idle" };
+      const blockSourceScope = "a".repeat(22);
+      const reply = (turnId: string) => ({
+        id: `reply:${turnId}`,
+        kind: "agent-message",
+        turn_id: turnId,
+        content: "Progress",
+      });
+      const end = (turnId: string) => ({
+        id: `codex-turn-end:${turnId}`,
+        kind: "agent-message",
+        content: null,
+        turn_id: turnId,
+        turn_meta: { outcome: "completed" },
+      });
+      const read = vi
+        .fn()
+        .mockResolvedValue({ live, items: [], completeItems: false, blockSourceScope });
+      const { hub, notify } = createHub(read);
+      await hub.subscribe(sessionId);
+
+      for (let i = 1; i <= 131; i++) {
+        const turnId = `turn-${i}`;
+        const observation = { ...live, revision: i };
+        if (source === "inherited")
+          hub.publish(
+            sessionId,
+            "item-upsert",
+            { ...reply(turnId), turn_meta: end(turnId).turn_meta },
+            observation,
+          );
+        read.mockResolvedValue({
+          live: observation,
+          items: [source === "native" ? end(turnId) : reply(turnId)],
+          completeItems: false,
+          blockSourceScope,
+        });
+        await vi.advanceTimersByTimeAsync(250);
+        const payload = notify.mock.lastCall?.[0].payload;
+        expect(payload?.items).toContainEqual(expect.objectContaining({ id: end(turnId).id }));
+        expect(payload?.removedItemIds).toEqual([]);
+      }
+
+      // The native terminal either replaces the most recently seen native marker
+      // or reaches an inherited marker whose tracking entry already aged out.
+      const target = source === "native" ? "turn-131" : "turn-1";
+      read.mockResolvedValue({
+        live: { ...live, revision: 132 },
+        items: [{ ...reply(target), turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+        completeItems: false,
+        blockSourceScope,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+        items: [{ id: reply(target).id, turn_meta: { outcome: "aborted", duration_ms: 9531 } }],
+        preserveItemsOutsideCoverage: true,
+        removedItemIds: [end(target).id],
+        removedTurnIds: [],
+      });
+    },
+  );
+
   it("retires an old-generation preview when a bounded provider page proves a replacement", async () => {
     vi.useFakeTimers();
     const live = {

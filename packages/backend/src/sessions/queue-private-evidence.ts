@@ -8,7 +8,12 @@ import {
   stableDshWireValue,
   stableJson,
 } from "./control-fingerprint";
-import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
+import {
+  controlAttemptResult,
+  hasControlAcceptanceCounterevidence,
+  hasControlRefusalCounterevidence,
+  hasNativeWriteAnchor,
+} from "./control-attempt-facts";
 import { readQueueFact, queueFact, type QueueEvidenceRow } from "./queue-evidence-row";
 import { replacementDispatchId } from "./scheduled-send-proof";
 import { personalQueueClaim, walkDispatchLineage } from "./queue-dispatch-lineage";
@@ -300,6 +305,70 @@ function definitivelyRefusedPriorControl(
   );
 }
 
+function verifiedOtherWithdrawal(
+  db: DatabaseSync,
+  row: QueueEvidenceRow,
+  evidence: Facts | undefined,
+  result: Facts | undefined,
+  item: Facts,
+  origin: Envelope,
+  scope: Scope,
+) {
+  const envelope = evidence && rowEnvelope(row, evidence);
+  if (!envelope || !hasLocalEnvelope(envelope)) return false;
+  const expected = {
+    operation: "queue-delete",
+    requestId: envelope.requestId,
+    sessionId: scope.sessionId,
+    runtimeBootId: envelope.evidence.runtimeBootId,
+    deviceId: envelope.deviceId,
+    executionMode: scope.executionMode,
+    workspaceId: scope.workspaceId,
+    expectedRevision: envelope.evidence.expectedRevision,
+  };
+  if (
+    row.phase !== "resolved" ||
+    row.session_id !== scope.sessionId ||
+    result?.requestId !== expected.requestId ||
+    result.sessionId !== expected.sessionId ||
+    result.runtimeBootId !== expected.runtimeBootId ||
+    result.completed !== true ||
+    result.controlOutcome !== "accepted" ||
+    controlAttemptResult(result, expected) !== "accepted" ||
+    hasControlAcceptanceCounterevidence(envelope.evidence, expected) ||
+    hasNativeWriteAnchor(envelope.evidence) ||
+    hasNativeWriteAnchor(result)
+  )
+    return false;
+  const proof = withdrawalShape.safeParse(envelope.evidence.queueProofV1);
+  const upload = queueFact(envelope.evidence.queuedWithdrawal);
+  const neighbor = proof.data?.itemId ?? upload?.itemId;
+  if (
+    !id.safeParse(neighbor).success ||
+    neighbor === item.id ||
+    [proof.data?.originRequestId, upload?.originRequestId].includes(origin.requestId) ||
+    [proof.data?.attemptRequestId, upload?.attemptRequestId].includes(item.requestId)
+  )
+    return false;
+  if (proof.success) {
+    if (upload && upload.itemId !== neighbor) return false;
+    const predecessor = personalQueueClaim(db, proof.data.previousRequestId);
+    const oldResult = predecessor && readQueueFact(predecessor.result);
+    const oldEvidence = predecessor && readQueueFact(predecessor.evidence);
+    return (
+      predecessor?.session_id === scope.sessionId &&
+      (queueFact(oldResult?.queuedSubmission)?.id === neighbor ||
+        queueFact(oldEvidence?.queueProofV1)?.itemId === neighbor)
+    );
+  }
+  return (
+    envelope.evidence.queueProofV1 === undefined &&
+    id.safeParse(upload?.originRequestId).success &&
+    id.safeParse(upload?.initialRequestId).success &&
+    id.safeParse(upload?.attemptRequestId).success
+  );
+}
+
 function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, origin: Envelope) {
   const stored = readScopedQueueState(db, scope.key);
   const settled = stored?.settledRequests;
@@ -330,28 +399,8 @@ function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, orig
       if (archived && verifiedArchivedQueueDiscard(row as QueueEvidenceRow, scope, archived))
         continue;
     }
-    const proof = queueFact(evidence?.queueProofV1);
-    const withdrawal = queueFact(evidence?.queuedWithdrawal);
-    // An independent target can exclude this item. An unbound older withdrawal
-    // cannot: the list of settled IDs is bounded and may already have been pruned.
-    const modern = withdrawalShape.safeParse(proof);
-    // A legible target in a malformed envelope is still ambiguous. Exclude
-    // another item only when the withdrawal's own target evidence is consistent.
-    if (
-      modern.success &&
-      modern.data.itemId !== item.id &&
-      (withdrawal === undefined || withdrawal.itemId === modern.data.itemId)
-    )
-      continue;
-    if (
-      proof === undefined &&
-      id.safeParse(withdrawal?.originRequestId).success &&
-      id.safeParse(withdrawal?.itemId).success &&
-      id.safeParse(withdrawal?.initialRequestId).success &&
-      id.safeParse(withdrawal?.attemptRequestId).success &&
-      withdrawal?.itemId !== item.id &&
-      withdrawal?.originRequestId !== origin.requestId
-    )
+    // A witness for another item is useful only when its receipt and target agree.
+    if (verifiedOtherWithdrawal(db, row as QueueEvidenceRow, evidence, result, item, origin, scope))
       continue;
     return true;
   }

@@ -437,6 +437,50 @@ it.each(withdrawalObservations)(
   },
 );
 
+it.each(["proven unrelated", "unbound target", "contradictory unrelated"] as const)(
+  "separates proven unrelated withdrawals from ambiguous receipts: %s",
+  async (shape) => {
+    const f = await fixture("antigravity");
+    const queue = f.first;
+    const scope = queue.scope(sessionId)!;
+    const target = historicalText(f, "queue-add");
+    const neighbor = await f.add(queue, neighboringText);
+    const unrelated = f.request(queue, "queue-delete", neighbor.id);
+    expect(await queue.control(unrelated)).toMatchObject({ accepted: true });
+    if (shape !== "proven unrelated") {
+      seedSerialQueueFixture(queue.stateStore, scope.key, (_state, database) => {
+        if (shape === "unbound target")
+          database
+            .prepare(`UPDATE managed_commands
+          SET evidence=json_remove(evidence,'$.queueProofV1') WHERE request_id=?`)
+            .run(unrelated.requestId);
+        else
+          database
+            .prepare(`UPDATE managed_commands SET
+          result=json_set(result,'$.outcome','unknown') WHERE request_id=?`)
+            .run(unrelated.requestId);
+      });
+    }
+    const request = f.request(queue, "queue-delete", target.id);
+    const before = f.persisted(scope);
+    const reply = await queue.control(request);
+    expect(reply).toMatchObject({ accepted: shape === "proven unrelated" });
+    const after = f.persisted(scope);
+    if (shape === "proven unrelated")
+      expectWithdrawalReceipt(after, before, target, request.requestId);
+    else {
+      expect(after.queue).toEqual(before.queue);
+      expect(after.commands.filter((row) => row.request_id !== request.requestId)).toEqual(
+        before.commands,
+      );
+    }
+    const reopened = f.open("different-reopen");
+    expect(await reopened.control({ ...request, runtimeBootId: reopened.bootId })).toEqual(reply);
+    expect(f.persisted(scope)).toEqual(after);
+    expect(f.frames).toEqual([]);
+  },
+);
+
 const clippedHistoryShapes = providers.flatMap((agent) =>
   [false, true].map((itemAlreadySettled) => ({ agent, itemAlreadySettled })),
 );

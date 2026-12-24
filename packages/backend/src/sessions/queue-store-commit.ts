@@ -40,11 +40,8 @@ import {
   controlReceiptFingerprint,
   stableJson,
 } from "./control-fingerprint";
-import {
-  heldAgyDraftIds,
-  isHeldAgyDraft,
-  heldQueueWithdrawalFingerprint,
-} from "./agy-legacy-queue-hold";
+import { heldAgyDraftIds, isHeldAgyDraft } from "./agy-legacy-queue-hold";
+import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import {
   consumeTransitionPermit,
   transitionAuthority,
@@ -310,7 +307,7 @@ function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
     ) !== "accepted"
   )
     return;
-  return { evidence, result };
+  return { evidence, result, row };
 }
 
 function receiptProvesAdmission(
@@ -490,6 +487,33 @@ function validQueueEffect(
   if (!fieldsOnly(before, after, ["revision", "work", "settledRequests", ...metadata]))
     return false;
   if ((action === "pause" || action === "release") && !after.paused && before.paused) return false;
+  const archiveScope = (item: ClaudeHostWork) => {
+    const origin = item.originRequestId
+      ? personalQueueClaim(database, item.originRequestId)
+      : undefined;
+    const evidence = origin && readQueueFact(origin.evidence);
+    if (
+      !origin ||
+      typeof evidence?.workspaceId !== "string" ||
+      typeof evidence.executionMode !== "string"
+    )
+      return;
+    return {
+      key: scope,
+      sessionId: scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":")),
+      workspaceId: evidence.workspaceId,
+      executionMode: evidence.executionMode,
+    };
+  };
+  const isArchive = (item: ClaudeHostWork) => {
+    const target = archiveScope(item);
+    return !!target && isHeldAgyDraft(database, before.work, item, target);
+  };
+  if (
+    removed.some(isArchive) ||
+    (action !== "withdraw" && changed.some((item) => isArchive(oldItems.get(item.id)!)))
+  )
+    return false;
   const maySettle = new Set<string>();
   const allowSettlement = (item: ClaudeHostWork) => {
     if (item.originRequestId) maySettle.add(item.originRequestId);
@@ -532,11 +556,6 @@ function validQueueEffect(
     const item = removed[0];
     if (
       !item ||
-      (control &&
-        isHeldAgyDraft(database, before.work, item, {
-          ...control.scope,
-          executionMode: serialQueueExecutionModes[control.scope.agent],
-        })) ||
       (item.status === "dispatched" && !intent.codexWithdrawal) ||
       (control && item.status !== "pending" && item.status !== "unknown")
     )
@@ -591,15 +610,7 @@ function validQueueEffect(
             return false;
           break;
         case "resume":
-          if (
-            !fieldsOnly(prior, item, ["requiresUpgradeResume"]) ||
-            item.requiresUpgradeResume ||
-            (control &&
-              isHeldAgyDraft(database, before.work, prior, {
-                ...control.scope,
-                executionMode: serialQueueExecutionModes[control.scope.agent],
-              }))
-          )
+          if (!fieldsOnly(prior, item, ["requiresUpgradeResume"]) || item.requiresUpgradeResume)
             return false;
           break;
         case "withdraw":
@@ -612,12 +623,25 @@ function validQueueEffect(
             receipt.result.completed !== true ||
             receipt.result.queuedSubmission !== undefined ||
             receipt.evidence.queueProofV1 !== undefined ||
-            control.fingerprint !==
-              heldQueueWithdrawalFingerprint(control.scope, control, item.id) ||
-            !isHeldAgyDraft(database, before.work, prior, {
-              ...control.scope,
-              executionMode: serialQueueExecutionModes[control.scope.agent],
-            }) ||
+            !verifiedArchivedQueueDiscard(
+              receipt.row,
+              {
+                ...control.scope,
+                executionMode: serialQueueExecutionModes[control.scope.agent],
+              },
+              prior,
+            ) ||
+            !isHeldAgyDraft(
+              database,
+              before.work,
+              prior,
+              {
+                ...control.scope,
+                executionMode: serialQueueExecutionModes[control.scope.agent],
+              },
+              undefined,
+              control.requestId,
+            ) ||
             item.status !== "cancelled" ||
             item.outcomeUnconfirmed !== true ||
             !fieldsOnly(prior, item, ["status", "outcomeUnconfirmed"])

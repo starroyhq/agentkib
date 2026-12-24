@@ -46,9 +46,10 @@ import {
 import { privateQueueFirstAttempt } from "./queue-private-evidence";
 import {
   heldAgyDraftIds,
-  isHeldQueueWithdrawalRequest,
+  mayDiscardHeldAgyDraft,
   usesHeldAgyDrafts,
 } from "./agy-legacy-queue-hold";
+import { isHeldQueueWithdrawalRequest } from "./agy-legacy-queue-discard";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
@@ -206,6 +207,10 @@ export class SerialSessionQueue {
       requireQueueConfirmation: true,
       scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
       workerSessionId: sessionForQueueKey,
+      archivedQueueScope: (key) => {
+        const scope = this.scope(sessionForQueueKey(key));
+        return scope?.key === key ? serialQueueReceiptScope(scope) : undefined;
+      },
       queuedReports,
       ...(codex === undefined && { fenceSerialAcp: true }),
     });
@@ -432,57 +437,83 @@ export class SerialSessionQueue {
   }
 
   list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId)) {
-    const state = this.codex ? this.#store.peek(scope.key, "no-wait", true) : this.#state(scope);
     const codex = this.codex !== undefined;
+    const target = serialQueueReceiptScope(scope);
+    const observed = this.#store.peek(scope.key, codex ? "no-wait" : undefined, codex);
+    const state =
+      !codex && this.#hasActiveQueue(scope, observed) && observed?.bootId !== this.bootId
+        ? this.#state(scope)
+        : observed;
     const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
-    const target = serialQueueReceiptScope(scope);
-    const rows = (state?.work ?? [])
-      .filter(isPendingWork)
-      .slice(0, Math.min(100, Math.max(1, limit)));
+    const pending = state?.work.filter(isPendingWork) ?? [];
     const heldDrafts =
-      usesHeldAgyDrafts(target) && state && rows.length
+      usesHeldAgyDrafts(target) && state && pending.length
         ? withManagedLedgerReader(this.#store.dataDir, (database) =>
-            heldAgyDraftIds(database, state.work, rows, target),
+            heldAgyDraftIds(database, state.work, pending, target),
           )
         : undefined;
+    // Healthy rows get the ordinary list window even when preserved archives accumulate.
+    const rows = [
+      ...pending.filter(({ id }) => !heldDrafts?.has(id)),
+      ...pending.filter(({ id }) => heldDrafts?.has(id)),
+    ].slice(0, Math.min(100, Math.max(1, limit)));
+    const projected = new Set(rows.map(({ id }) => id));
     return {
       sessionId,
       paused: state?.paused ?? false,
       requiresResume: state?.paused ?? false,
       reason: state?.reason ?? null,
-      data: rows.map((item) => {
-        const access = serialQueueItemAccess(item, structured, codex);
-        const held = heldDrafts?.has(item.id) ?? false;
-        return {
-          ...submission(item),
-          ...(held && {
-            status: "unknown" as const,
-            reason: heldQueueReason,
-          }),
-          hasAttachments: access.hasAttachments,
-          ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
-          actions: {
-            update: held
-              ? { available: false, reason: heldQueueReason }
-              : !stale && item.status === "pending" && !access.protectedUpload
-                ? { available: true }
-                : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-            delete:
-              stale || access.unconfirmed
-                ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
-                : item.status === "pending" || item.status === "unknown"
+      data: pending
+        .filter(({ id }) => projected.has(id))
+        .map((item) => {
+          const access = serialQueueItemAccess(item, structured, codex);
+          const held = heldDrafts?.has(item.id) ?? false;
+          return {
+            ...submission(item),
+            ...(held && {
+              status: "unknown" as const,
+              archived: true as const,
+              reason: heldQueueReason,
+            }),
+            hasAttachments: access.hasAttachments,
+            ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
+            actions: {
+              update: held
+                ? { available: false, reason: heldQueueReason }
+                : !stale && item.status === "pending" && !access.protectedUpload
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-          },
-        };
-      }),
+              delete:
+                stale || access.unconfirmed
+                  ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
+                  : item.status === "pending" || item.status === "unknown"
+                    ? { available: true }
+                    : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+            },
+          };
+        }),
     };
   }
 
   hasWork(sessionId: string): boolean {
     const scope = this.scope(sessionId);
     return !!(scope && this.#state(scope)?.work.some(isPendingWork));
+  }
+
+  #hasActiveQueue(scope: QueueScope, state: ClaudeHostState | null, deviceId?: string): boolean {
+    const pending = state?.work.filter(
+      (item) => isPendingWork(item) && (!deviceId || deviceId === item.deviceId),
+    );
+    if (!state || !pending?.length) return false;
+    const target = serialQueueReceiptScope(scope);
+    if (!usesHeldAgyDrafts(target)) return true;
+    return (
+      withManagedLedgerReader(this.#store.dataDir, (db) => {
+        const archived = heldAgyDraftIds(db, state.work, pending, target);
+        return pending.some(({ id }) => !archived.has(id));
+      }) !== false
+    );
   }
 
   acpWorkerAdmission(sessionId: string) {
@@ -557,6 +588,10 @@ export class SerialSessionQueue {
       },
       {
         preservePause: true,
+        ...(usesHeldAgyDrafts(serialQueueReceiptScope(scope)) && {
+          archived: (database, state) =>
+            heldAgyDraftIds(database, state.work, state.work, serialQueueReceiptScope(scope)),
+        }),
         allowsWhilePaused: () => true,
         requiresQueue: (state, _sessionId, paused) =>
           paused ||
@@ -574,7 +609,7 @@ export class SerialSessionQueue {
 
   stopUserQueue(sessionId: string): void {
     const scope = this.scope(sessionId);
-    if (!scope || !this.#state(scope)?.work.some(isPendingWork)) return;
+    if (!scope || !this.#hasActiveQueue(scope, this.#state(scope))) return;
     this.#releasePermits(scope);
     this.#store.stopUserSchedule(scope.key);
   }
@@ -687,7 +722,7 @@ export class SerialSessionQueue {
         const verified = (item: ClaudeHostWork) =>
           codex || serialQueueItemMayAdvance(database, state.work, item, target);
         if (request.operation === "queue-add") {
-          if (state.work.filter(isPendingWork).length >= 100)
+          if (state.work.filter((item) => isPendingWork(item) && !held(item)).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
           const { input, requiresAttachments } = serialQueueAddition(
             request,
@@ -761,7 +796,7 @@ export class SerialSessionQueue {
           delete state.queueResumeRequired;
           delete state.userScheduleStopped;
           for (const item of state.work)
-            if (!item.requiresUpgradeResume || !held(item)) delete item.requiresUpgradeResume;
+            if (item.requiresUpgradeResume && !held(item)) delete item.requiresUpgradeResume;
           return {};
         }
         if (request.operation === "queue-reorder") {
@@ -799,9 +834,11 @@ export class SerialSessionQueue {
         if (held(item)) {
           if (
             request.operation !== "queue-delete" ||
+            delegated ||
             beforeQueueWithdrawal ||
             request.deviceId !== item.deviceId ||
-            !isHeldQueueWithdrawalRequest(scope, request, item.id)
+            !isHeldQueueWithdrawalRequest(scope, request, item.id) ||
+            !mayDiscardHeldAgyDraft(database, state.work, item, target)
           )
             return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           authorizeSerialQueueEdit(database, scope.key, state, item, request);
@@ -968,7 +1005,7 @@ export class SerialSessionQueue {
     for (const scope of this.#scopes()) {
       this.#releasePermits(scope, deviceId);
       const state = this.#state(scope);
-      if (!state?.work.some((item) => item.deviceId === deviceId && isPendingWork(item))) continue;
+      if (!this.#hasActiveQueue(scope, state, deviceId)) continue;
       this.#quotaRetries.delete(scope.key);
       this.#store.pause(
         scope.key,
@@ -995,7 +1032,10 @@ export class SerialSessionQueue {
     const sessions = [];
     for (const scope of scopes) {
       try {
-        if (!this.#state(scope)?.work.some(isPendingWork)) continue;
+        const stateAtStart = scopeRequiresReportCustody(scope)
+          ? this.#store.peek(scope.key)
+          : this.#state(scope);
+        if (!this.#hasActiveQueue(scope, stateAtStart)) continue;
         if (this.codex) await this.#recoverCodexDispatch(scope);
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
@@ -1087,11 +1127,7 @@ export class SerialSessionQueue {
         if (paused) this.#releasePermits(scope);
         return { accepted: true, completed: true, schedulePaused: paused };
       }
-      if (
-        this.#state(scope)?.work.some(
-          (item) => item.deviceId === request.deviceId && isPendingWork(item),
-        )
-      ) {
+      if (this.#hasActiveQueue(scope, this.#state(scope), request.deviceId)) {
         this.#releasePermits(scope);
         this.#store.pause(scope.key, request.reason ?? "authorization-ended");
       }

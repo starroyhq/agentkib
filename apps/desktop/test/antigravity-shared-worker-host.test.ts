@@ -48,6 +48,7 @@ import {
   antigravityResumeBlocker,
 } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+import { antigravityQueueEvidenceKey } from "../../../packages/backend/src/agents/antigravity/upgrade-derived-work";
 import {
   activateSharedSlotLease,
   beginSharedSlotLease,
@@ -95,6 +96,7 @@ import { readManagedActivity } from "../../../packages/backend/src/sessions/acti
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { reviewRequestId } from "../../../packages/backend/src/worker-review/state";
 import * as managedLedger from "../../../packages/backend/src/managed-ledger";
+import type { ClaudeHostState } from "../../../packages/backend/src/agents/claude/claude-host-state-record";
 import type { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import {
   ActiveTurnHistoryBusy,
@@ -107,7 +109,14 @@ import {
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import {
+  validateEmbeddedControl,
+  type HostControlValidationCall,
+} from "@agentkib/backend/session-control-validation";
+import { ACP_SEND_QUEUE_CAPABILITY, REMOTE_CAPABILITIES } from "@agentkib/runtime-protocol";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import { initializeProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
+import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 import {
   managedBindingHostId,
   readManagedBinding,
@@ -123,8 +132,14 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
+import { managedActionInputHash } from "../electron/main/web/conversation-transport";
+import { WebAccessService } from "../electron/main/web/service";
 
-type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
+type Frame = {
+  id: bigint;
+  method: string;
+  params: { cwd: string; sessionId: string; prompt?: unknown };
+};
 type PermissionOption = { optionId: string; name: string; kind: string };
 type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
 const workspaceId = "work";
@@ -8153,6 +8168,346 @@ async function sendSharedFixture(web: WebReadRequests, sessionId: string) {
     text: "Independent synthetic turn",
   });
 }
+
+function seedReleasedSharedQueue(data: string, sessionId: string) {
+  const previous = new DatabaseSync(":memory:");
+  const database = new DatabaseSync(path.join(data, "codex-managed", "executions.sqlite"));
+  try {
+    previous.exec(
+      readFileSync(new URL("./fixtures/agy-v0405-queue/ordinary.sql", import.meta.url), "utf8"),
+    );
+    const state = JSON.parse(
+      String(previous.prepare("SELECT record FROM claude_host_states").get()?.record),
+    ) as ClaudeHostState;
+    // Retarget only the sample's binding coordinates to this live test session.
+    // Its receipt format, old request and attempt IDs, text, and time stay intact.
+    const [item] = state.work;
+    const origin = item?.originRequestId;
+    if (!item || !origin) throw new Error("Expected the original archived draft");
+    const row = previous.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(origin)!;
+    const { deviceId: oldDevice } = item;
+    expect(row.device_id).toBe(oldDevice);
+    item.deviceId = deviceId;
+    item.originDeviceId = deviceId;
+    const result = { ...JSON.parse(String(row.result)), sessionId };
+    const evidence = { ...JSON.parse(String(row.evidence)), workspaceId };
+    const key = antigravityQueueEvidenceKey({ sessionId, workspaceId });
+    database.exec("BEGIN IMMEDIATE");
+    database.exec(
+      "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+    );
+    database.exec(activationWorkTable);
+    database.prepare("INSERT INTO claude_host_states VALUES(?,?)").run(key, JSON.stringify(state));
+    const activation = previous
+      .prepare("SELECT item FROM provider_activation_work WHERE kind='queue'")
+      .get();
+    database
+      .prepare("INSERT INTO provider_activation_work VALUES('queue',?,?)")
+      .run(key, String(activation?.item));
+    database
+      .prepare(`INSERT INTO managed_commands
+      (request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
+      VALUES(?,?,?,?,?,?,?,?)`)
+      .run(
+        row.request_id!,
+        sessionId,
+        row.fingerprint!,
+        row.phase!,
+        JSON.stringify(result),
+        JSON.stringify(evidence),
+        deviceId,
+        row.claim_version!,
+      );
+    database.exec("COMMIT");
+    return {
+      item,
+      key,
+      readClaim: (db: DatabaseSync) =>
+        db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(origin),
+      origin,
+    };
+  } finally {
+    previous.close();
+    database.close();
+  }
+}
+
+async function discardThroughSharedGateway(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  queuedSubmissionId: string,
+) {
+  const live = await f.live(sessionId);
+  const forwarded = vi.fn((request: Record<string, unknown>) => f.web.managedControl(request));
+  const gateway = new WebAccessService({
+    dataDir: f.data,
+    staticDir: f.data,
+    verifiedExperimental: true,
+    verifiedAntigravityManaged: true,
+    scopeRuntime: () => ({
+      boot: live.runtimeBootId,
+      capabilities: [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY],
+    }),
+    workspaceRequest: async () => [{ id: workspaceId, name: "Synthetic", path: f.data }],
+    receiptRequest: async (receipt) => readControlReceipt(f.data, receipt),
+    sessionRequest: async ({ host: { request } }) => {
+      if (request.operation === "live")
+        return {
+          ...(await f.live(sessionId)),
+          workspaceId,
+          executionMode: "acp-managed",
+          sendEnabled: true,
+        };
+      if (request.operation === "capabilities")
+        return { executionMode: "acp-managed", features: { "queue-delete": { available: true } } };
+      if (request.operation === "provider-validate-control")
+        return validateEmbeddedControl(request.call as HostControlValidationCall);
+      if (request.operation === "queue-list") return f.web.managedQueueList(request);
+      if (request.operation === "queue-delete") return forwarded(request);
+      throw new Error(`Unexpected archive gateway action ${request.operation}`);
+    },
+  });
+  vi.spyOn(gateway, "catalogSession").mockResolvedValue({
+    id: sessionId,
+    agent: "antigravity",
+    workspace_id: workspaceId,
+    workspaceRegistered: true,
+  });
+  const body = {
+    bootId: gateway.bootId,
+    sessionId,
+    requestId: randomUUID(),
+    operation: "queue-delete",
+    expectedRevision: live.revision,
+    queuedSubmissionId,
+  };
+  const publicInputHash = managedActionInputHash(body.operation, body);
+  const firstFrame = f.writes.length;
+  try {
+    const initial = await gateway.localRequest("/managed/action", body);
+    expect(initial).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+    expect(forwarded).toHaveBeenCalledExactlyOnceWith({
+      operation: "queue-delete",
+      sessionId,
+      requestId: body.requestId,
+      deviceId,
+      expectedRevision: body.expectedRevision,
+      runtimeBootId: live.runtimeBootId,
+      experimentalEnabled: true,
+      publicInputHash,
+      queuedSubmissionId,
+    });
+    const receipt = () => readControlReceipt(f.data, { requestId: body.requestId, deviceId });
+    const durable = receipt();
+    expect(durable).toMatchObject({
+      found: true,
+      status: "accepted",
+      operation: "queue-delete",
+      publicInputHash,
+      ack: initial.body,
+    });
+    const readQueueRecord = () => {
+      const db = openManagedLedger(f.data, true)!;
+      try {
+        const key = antigravityQueueEvidenceKey({ sessionId, workspaceId });
+        return db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(key);
+      } finally {
+        db.close();
+      }
+    };
+    const afterDiscard = readQueueRecord();
+    expect(await gateway.localRequest("/managed/action", body)).toMatchObject({
+      status: 200,
+      body: initial.body,
+    });
+    expect(readQueueRecord()).toEqual(afterDiscard);
+    expect(receipt()).toEqual(durable);
+    expect(forwarded).toHaveBeenCalledTimes(1);
+    expect(f.writes).toHaveLength(firstFrame);
+  } finally {
+    await gateway.dispose();
+  }
+}
+
+it.each([
+  "direct",
+  "cold direct",
+  "delegated send",
+  "scheduled",
+  "discarded",
+  "old native attempt",
+  "foreign attempt",
+  "derived native task",
+  "contradictory receipt",
+  "unbound discard",
+] as const)(
+  "keeps the released AGY draft separate from the shared-slot write gate (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const active = f.binding(sessionId);
+    if (active.status !== "active") throw new Error("Expected a shared binding");
+    expect(active.binding.storageScope).toBe("shared-slot");
+    const worker =
+      scenario === "delegated send"
+        ? await assignedWorker(f, sessionId, new AsyncLocalStorage())
+        : undefined;
+    const { item, key, readClaim, origin } = seedReleasedSharedQueue(f.data, sessionId);
+    initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const dirtyReceipt = scenario === "contradictory receipt";
+    if (dirtyReceipt)
+      seedQueueLedger(
+        f.data,
+        "UPDATE managed_commands SET result=json_set(result,'$.nativeMessageId','old native turn') WHERE request_id=?",
+        origin,
+      );
+    const unboundDiscard = scenario === "unbound discard";
+    if (unboundDiscard)
+      seedQueueLedger(
+        f.data,
+        `UPDATE claude_host_states
+         SET record=json_set(record,'$.work[0].status','cancelled','$.work[0].outcomeUnconfirmed',json('true'))
+         WHERE session_id=?`,
+        key,
+      );
+    const row = readClaim(db);
+    const gate = () =>
+      antigravityUpgradeBlocker(
+        { dataDir: f.data, runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId },
+        active.binding,
+      );
+    const cold = scenario === "cold direct";
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const frames = f.writes.length;
+    const launched = f.launches();
+    const readState = () =>
+      JSON.parse(
+        String(
+          db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(key)?.record,
+        ),
+      ) as ClaudeHostState;
+    const changeQueue = async (
+      operation: "queue-add" | "queue-delete" | "queue-resume",
+      fields: Record<string, unknown> = {},
+    ) => {
+      const live = await f.live(sessionId);
+      const payload = { sessionId, expectedRevision: live.revision, ...fields };
+      return f.web.managedControl({
+        ...payload,
+        operation,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        publicInputHash: managedActionInputHash(operation, payload),
+        experimentalEnabled: true,
+      });
+    };
+    const otherAttempt = scenario === "old native attempt" || scenario === "foreign attempt";
+    if (otherAttempt) {
+      const target = scenario === "old native attempt" ? sessionId : "other-session";
+      seedQueueLedger(
+        f.data,
+        `INSERT INTO managed_commands
+          (request_id,session_id,fingerprint,phase,result,evidence,device_id,claim_version)
+          VALUES(?,?,?,'dispatched',NULL,?,?,1)`,
+        item.requestId,
+        target,
+        "a".repeat(64),
+        JSON.stringify({
+          operation: "send",
+          workspaceId,
+          runtimeBootId: "old-worker",
+          executionMode: "antigravity-acp-managed",
+        }),
+        deviceId,
+      );
+    }
+    const derived = scenario === "derived native task";
+    if (derived) {
+      db.exec(`CREATE TABLE orchestration_released_worker_tasks (
+        session_id TEXT NOT NULL, request_id TEXT NOT NULL, turn_id TEXT,
+        aliases TEXT NOT NULL, released_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, request_id)) WITHOUT ROWID`);
+      db.prepare("INSERT INTO orchestration_released_worker_tasks VALUES(?,?,?,'[]',1)").run(
+        sessionId,
+        origin,
+        item.requestId,
+      );
+    }
+    if (otherAttempt || dirtyReceipt || derived || unboundDiscard) {
+      expect(gate()).not.toBeNull();
+      expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: false });
+      expect(f.writes.slice(frames)).toEqual([]);
+    } else {
+      if (scenario === "discarded") await discardThroughSharedGateway(f, sessionId, item.id);
+      // The archived item does not contribute any native execution to the upgrade gate.
+      expect.soft(gate()).toBeNull();
+      const direct = scenario === "direct" || cold;
+      if (direct || worker) {
+        const result = worker ? await worker.send() : await sendSharedFixture(f.web, sessionId);
+        expect.soft(result.accepted).toBe(true);
+        if (result.accepted) await f.finishTurn(sessionId);
+      } else {
+        if ((await f.web.managedQueueList({ operation: "queue-list", sessionId })).paused)
+          expect(await changeQueue("queue-resume")).toMatchObject({ accepted: true });
+        const added = await changeQueue("queue-add", { text: "New healthy" });
+        expect(added.accepted).toBe(true);
+        const target = (await f.web.serialScheduleList()).find(
+          (entry) => entry.sessionId === sessionId,
+        );
+        expect(target?.next?.itemId).toBe((added.queuedSubmission as { id: string })?.id);
+        if (!target?.next) throw new Error("Expected a healthy schedule candidate");
+        const schedule = {
+          sessionId,
+          requestId: target.next.requestId,
+          itemId: target.next.itemId,
+          deviceId: target.next.deviceId,
+          expectedRevision: target.revision,
+          runtimeBootId: target.runtimeBootId,
+        };
+        const prepared = await f.web.serialSchedule({ ...schedule, operation: "schedule-prepare" });
+        expect(prepared.accepted).toBe(true);
+        const result = await f.web.serialSchedule({
+          ...schedule,
+          operation: "schedule-dispatch",
+          permitId: prepared.permitId,
+          restrictNativePolicy: false,
+        });
+        expect.soft(result.accepted).toBe(true);
+        if (result.accepted) await f.finishTurn(sessionId);
+      }
+      const outbound = f.writes.slice(frames);
+      expect(outbound.map(({ method }) => method)).toEqual(
+        cold ? coldSendFrames : ["session/prompt"],
+      );
+      expect(outbound.at(-1)?.params.prompt).toEqual([
+        {
+          type: "text",
+          text: worker
+            ? "Synthetic trace task"
+            : direct
+              ? "Independent synthetic turn"
+              : "New healthy",
+        },
+      ]);
+    }
+    expect(f.launches() - launched).toBe(cold ? 1 : 0);
+    expect(readClaim(db)).toEqual(row);
+    expect(readState().settledRequests).not.toContain(origin);
+    const retained = readState().work.find((work) => work.id === item.id);
+    expect(retained).toMatchObject({
+      id: item.id,
+      requestId: item.requestId,
+      originRequestId: item.originRequestId,
+      input: item.input,
+      createdAt: item.createdAt,
+    });
+    if (scenario !== "discarded" && !unboundDiscard) expect(retained).toEqual(item);
+  },
+);
 
 const sharedSlotColdCases = (["history", "send", "worker send"] as const).flatMap((operation) =>
   (["closing", "attaching", "settled"] as const).map((repair) => ({ operation, repair })),

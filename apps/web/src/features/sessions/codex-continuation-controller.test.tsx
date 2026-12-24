@@ -28,6 +28,7 @@ import {
   queueWriteAllowed,
   queueWriteGrant,
 } from "../../../../../packages/session-ui/src/conversation/sessions/queue-write-grant";
+import { useRetryableSessionAction } from "../../../../../packages/session-ui/src/conversation/sessions/use-retryable-session-action";
 import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
 import {
   publishSessionInvalidation,
@@ -246,6 +247,57 @@ function deleteFromObservedQueue(client: WebClient, id: string) {
   );
   return bindQueueAction("queue-delete", observation, { queuedSubmissionId: id });
 }
+
+it("binds archived discard to its granted row and excludes it from follow-up retries", async () => {
+  const client = new WebClient();
+  const { result } = renderHook(() => useQueueReadBoundary({ client, selected: "original" }));
+  const deletable = { available: true };
+  const grant = queueWriteGrant(result.current, "original", 0, 1, new AbortController().signal, {
+    sessionId: "original",
+    data: [
+      {
+        id: "archive",
+        archived: true,
+        status: "unknown",
+        actions: { update: deletable, reorder: deletable, steer: deletable, delete: deletable },
+      },
+      { id: "foreign", archived: true, status: "unknown" },
+      { id: "next", status: "pending" },
+    ],
+  });
+  const allowed = (
+    action: "queue-update" | "queue-delete" | "queue-reorder" | "queue-steer",
+    fields: { queuedSubmissionId?: string; queuedSubmissionIds?: string[] },
+  ) => queueWriteAllowed(action, bindQueueAction(action, grant, fields)!, "original", client);
+  expect(allowed("queue-delete", { queuedSubmissionId: "archive" })).toBe(true);
+  expect(allowed("queue-delete", { queuedSubmissionId: "foreign" })).toBe(false);
+  expect(allowed("queue-update", { queuedSubmissionId: "archive" })).toBe(false);
+  expect(allowed("queue-steer", { queuedSubmissionId: "archive" })).toBe(false);
+  expect(allowed("queue-reorder", { queuedSubmissionIds: ["next", "archive"] })).toBe(false);
+  expect(allowed("queue-reorder", { queuedSubmissionIds: ["next"] })).toBe(true);
+
+  const { result: retry } = renderHook(() => useRetryableSessionAction());
+  const recordRefusal = (queuedSubmissionId: string) =>
+    retry.current[1].sync(true, {
+      sessionId: "original",
+      generation: 1,
+      action: "queue-delete",
+      fields: bindQueueAction("queue-delete", grant, { queuedSubmissionId })!,
+    });
+  const run = vi.fn();
+  act(() => recordRefusal("archive"));
+  expect(retry.current[0]).toBe(false);
+  await retry.current[1].runCurrent("original", 1, run);
+  expect(run).not.toHaveBeenCalled();
+  act(() => recordRefusal("next"));
+  expect(retry.current[0]).toBe(true);
+  await retry.current[1].runCurrent("original", 1, run);
+  expect(run).toHaveBeenCalledExactlyOnceWith(
+    "queue-delete",
+    { queuedSubmissionId: "next" },
+    undefined,
+  );
+});
 
 it("cannot revive an earlier queue read after another surface observes A → B → A", () => {
   const client = new WebClient();

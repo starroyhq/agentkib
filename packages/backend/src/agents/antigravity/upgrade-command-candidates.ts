@@ -1,4 +1,3 @@
-import { queueEvidenceSnapshot } from "../../sessions/queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { personalQueueAttemptFacts } from "../../sessions/personal-queue-attempt-facts";
@@ -12,11 +11,7 @@ import {
   hasNativeWriteAnchor,
   matchesBindingOrigin,
 } from "./upgrade-command-proof";
-import {
-  antigravityDerivedCandidates,
-  antigravityQueueEvidenceKey,
-  type DerivedCandidate,
-} from "./upgrade-derived-work";
+import { antigravityDerivedCandidates, type DerivedCandidate } from "./upgrade-derived-work";
 
 type JsonRecord = Record<string, unknown>;
 export type UpgradeCommandRow = {
@@ -110,6 +105,7 @@ export type AntigravityCommandCandidate = {
   missingCommand: boolean;
   derived?: DerivedCandidate;
   personalQueue?: ReturnType<typeof personalQueueAttemptFacts>;
+  archivedLocalReceipt?: true;
 };
 
 function hasOtherPhysicalOrigin(evidence: JsonRecord, binding: ManagedBinding) {
@@ -207,7 +203,8 @@ const json = (field: string) => `CASE WHEN json_valid(${field}) THEN ${field} EL
  * are checked only after this union is complete, for both admission and diagnosis.
  */
 export function* antigravityCommandCandidates(database: DatabaseSync, binding: ManagedBinding) {
-  const { derived, queueItems } = antigravityDerivedCandidates(database, binding);
+  const { derived, queueItems, queueHistory, scope, archivedLocalReceipts } =
+    antigravityDerivedCandidates(database, binding);
   const rows = database
     .prepare(`
     SELECT request_id, fingerprint, session_id, device_id, phase, claim_version, evidence, result
@@ -233,25 +230,28 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
       createdAt: binding.createdAt,
       derived: JSON.stringify([...derived.keys()]),
     }) as Iterable<UpgradeCommandRow>;
-  const scope = {
-    key: antigravityQueueEvidenceKey(binding),
-    sessionId: binding.sessionId,
-    workspaceId: binding.workspaceId,
-    executionMode: EXECUTION_MODE,
-  };
-  const queueHistory = queueEvidenceSnapshot(database, queueItems, scope);
   let firstCreate: AntigravityCommandCandidate | undefined;
   let duplicateCreate = false;
   for (const row of rows) {
     const candidate = commandBindingCandidate(row, binding, derived.get(row.request_id));
     derived.delete(row.request_id);
     if (!candidate) continue;
-    if (!candidate.linkedCreate)
-      yield {
-        ...candidate,
-        personalQueue: personalQueueAttemptFacts(database, queueItems, row, scope, queueHistory),
-      };
-    else if (!firstCreate) firstCreate = candidate;
+    if (!candidate.linkedCreate) {
+      const archive =
+        !candidate.conflict && !candidate.derived && archivedLocalReceipts.has(row.request_id);
+      yield archive
+        ? { ...candidate, archivedLocalReceipt: true as const }
+        : {
+            ...candidate,
+            personalQueue: personalQueueAttemptFacts(
+              database,
+              queueItems,
+              row,
+              scope,
+              queueHistory,
+            ),
+          };
+    } else if (!firstCreate) firstCreate = candidate;
     else {
       duplicateCreate = true;
       yield { ...candidate, conflict: true };

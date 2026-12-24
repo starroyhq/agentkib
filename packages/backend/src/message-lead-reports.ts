@@ -1,3 +1,4 @@
+import { hasAgyArchiveMemberList } from "./sessions/agy-legacy-queue-hold";
 import { authorizeQueueEvidenceWrite } from "./sessions/queue-evidence-commit";
 import { REMOTE_ERROR_CODES, sessionTurnInProgress } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "./control-delivery-trace";
@@ -350,6 +351,13 @@ function hasAgyReportCustody(
     item.requestId === fact.attemptId &&
     item.originRequestId === target.requestId &&
     item.input === batch.text &&
+    hasAgyArchiveMemberList(
+      database,
+      target.sessionId,
+      target.requestId,
+      batch.text,
+      item.workerReportIds,
+    ) &&
     !agyQueuedReportIsFrozen(database, target.sessionId, fact.itemId, target.requestId) &&
     readQueuePrivateEvidence(database, item, scope).status === "verified" &&
     serialPersonalQueueIsVerified(database, work, item, scope)
@@ -817,12 +825,14 @@ export class MessageLeadReports {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
     const rows = withManagedLedgerReader(dataDir, (database) =>
-      queue.data.map((row) => {
-        const requestId =
-          typeof row.clientUserMessageId === "string" ? row.clientUserMessageId : undefined;
-        if (typeof row.id !== "string") throw new Error("control-outcome-unconfirmed");
-        return { row, report: hasAgyQueuedReport(database, sessionId, row.id, requestId) };
-      }),
+      queue.data
+        .filter(({ archived }) => archived !== true)
+        .map((row) => {
+          const requestId =
+            typeof row.clientUserMessageId === "string" ? row.clientUserMessageId : undefined;
+          if (typeof row.id !== "string") throw new Error("control-outcome-unconfirmed");
+          return { row, report: hasAgyQueuedReport(database, sessionId, row.id, requestId) };
+        }),
     );
     if (!rows) throw new Error("report-receipt-unavailable");
     return rows.flatMap(({ row, report }) => {
@@ -1136,7 +1146,11 @@ export class MessageLeadReports {
     const operation =
       !appendAfter &&
       (codexAdmission ||
-        (!busy && complete && !queue.data.length && !queue.paused && !queue.requiresResume))
+        (!busy &&
+          complete &&
+          !queue.data.some(({ archived }) => archived !== true) &&
+          !queue.paused &&
+          !queue.requiresResume))
         ? "send"
         : "queue-add";
     const dataDir = this.controls.dataDir?.();

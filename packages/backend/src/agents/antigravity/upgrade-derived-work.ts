@@ -7,7 +7,11 @@ import {
 } from "../../orchestration-turn-sources";
 import { hasReleasedWorkerTasks } from "../../orchestration/released-worker-tasks";
 import { serialQueuePrefix } from "../../orchestration/worker-queue-receipt-evidence";
+import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
+import { queueEvidenceSnapshot } from "../../sessions/queue-evidence-snapshot";
+import type { ClaudeHostWork } from "../claude/claude-host-state-record";
+import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 
 const identifier = (value: unknown) =>
   typeof value === "string" && value.trim() ? value : undefined;
@@ -36,7 +40,8 @@ export function antigravityQueueEvidenceKey(
 
 export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedBinding) {
   const derived = new Map<string, DerivedCandidate>();
-  const queueItems: Record<string, unknown>[] = [];
+  const queueItems: ClaudeHostWork[] = [];
+  const archivedLocalReceipts = new Set<string>();
   const add = (candidate: DerivedCandidate) => {
     const prior = derived.get(candidate.requestId);
     if (!prior) derived.set(candidate.requestId, candidate);
@@ -55,12 +60,18 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
     }
   };
   const { sessionId, workspaceId } = binding;
+  const scope = {
+    key: antigravityQueueEvidenceKey(binding),
+    sessionId,
+    workspaceId,
+    executionMode: EXECUTION_MODE,
+  };
   if (
     db.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states' AND type='table'").get()
   ) {
     const row = db
       .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-      .get(antigravityQueueEvidenceKey(binding));
+      .get(scope.key);
     if (row) {
       const state: unknown = JSON.parse(String(row.record));
       if (
@@ -72,7 +83,7 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
         !Array.isArray(state.work)
       )
         throw new Error("Invalid Antigravity queue evidence");
-      for (const item of state.work as Array<Record<string, unknown>>) {
+      for (const item of state.work as ClaudeHostWork[]) {
         if (!item || typeof item !== "object" || typeof item.kind !== "string")
           throw new Error("Invalid Antigravity queue item evidence");
         if (item.kind !== "queue") continue;
@@ -88,28 +99,37 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
           ].includes(String(item.status))
         )
           throw new Error("Invalid Antigravity queue attempt status");
-        const execution = identifier(item.requestId);
-        const origin = identifier(item.originRequestId);
-        const deviceId = identifier(item.deviceId);
         queueItems.push(item);
-        // A claimed item can still be preparing. Its native attempt is checked at the write point.
-        const inFlight =
-          ["pending", "claimed", "cancelled"].includes(String(item.status)) &&
-          item.dispatchedAt === undefined &&
-          item.outcomeUnconfirmed !== true;
-        if (inFlight) continue;
-        if (!execution || execution === origin)
-          throw new Error("Missing Antigravity queue execution");
-        add({
-          requestId: execution,
-          originId: origin,
-          queue: true,
-          deviceId,
-          ...(!deviceId && { invalid: true as const }),
-          attempt: item.status === "succeeded" ? "started" : "possibly-dispatched",
-        });
       }
     }
+  }
+  const queueHistory = queueEvidenceSnapshot(db, queueItems, scope);
+  for (const item of queueItems) {
+    const origin = identifier(item.originRequestId);
+    // An archive established as local-only cannot supply a native execution.
+    // A separate task or native claim is still included in the union below.
+    if (origin && isHeldAgyDraft(db, queueItems, item, scope, queueHistory)) {
+      archivedLocalReceipts.add(origin);
+      continue;
+    }
+    // A claimed item can still be preparing. Its native attempt is checked at the write point.
+    if (
+      ["pending", "claimed", "cancelled"].includes(item.status) &&
+      item.dispatchedAt === undefined &&
+      item.outcomeUnconfirmed !== true
+    )
+      continue;
+    const execution = identifier(item.requestId);
+    const deviceId = identifier(item.deviceId);
+    if (!execution || execution === origin) throw new Error("Missing Antigravity queue execution");
+    add({
+      requestId: execution,
+      originId: origin,
+      queue: true,
+      deviceId,
+      ...(!deviceId && { invalid: true as const }),
+      attempt: item.status === "succeeded" ? "started" : "possibly-dispatched",
+    });
   }
   if (hasWorkerTasksTable(db)) {
     const tasks = db
@@ -166,7 +186,7 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
       else if (row.turn_id !== null) previous.attempt = "started";
     }
   }
-  return { derived, queueItems };
+  return { derived, queueItems, queueHistory, scope, archivedLocalReceipts };
 }
 
 export function currentUnsentAntigravityTask(candidate: DerivedCandidate) {

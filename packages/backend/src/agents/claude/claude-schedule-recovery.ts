@@ -19,6 +19,7 @@ import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./cl
 import { claudeAuthPause } from "./claude-dispatch-auth";
 import { transitionAuthority } from "../../sessions/transition-authority";
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
+import { heldAgyDraftIds, type HeldAgyQueueScope } from "../../sessions/agy-legacy-queue-hold";
 
 export type TaskStartObserver = (
   sessionId: string,
@@ -177,6 +178,7 @@ export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
   preservePersonPause = false,
+  archived?: ReadonlySet<string>,
 ): void {
   if (
     !requireQueueConfirmation &&
@@ -206,14 +208,14 @@ export function normalizeClaudeScheduleStop(
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
     delete state.userScheduleStopped;
-    for (const work of state.work) delete work.requiresUpgradeResume;
+    for (const work of state.work) if (!archived?.has(work.id)) delete work.requiresUpgradeResume;
   } else if (
     state.reason === "cancelled" &&
     !state.userScheduleStopped &&
     state.work.some((work) => work.requiresUpgradeResume) &&
     !claudeUpgradeQueuePaused(state)
   ) {
-    for (const work of state.work) delete work.requiresUpgradeResume;
+    for (const work of state.work) if (!archived?.has(work.id)) delete work.requiresUpgradeResume;
     state.paused = state.queueResumeRequired === true;
     state.reason = state.paused ? unconfirmedQueuePause : null;
   }
@@ -473,6 +475,44 @@ export function setClaudeSchedulePause(state: ClaudeHostState, reason: string): 
   return true;
 }
 
+export type ScheduleNormalization = {
+  requireQueueConfirmation?: true;
+  fenceSerialAcp?: true;
+  quitContinuationPending?: (sessionId: string) => boolean;
+  archivedQueueScope?: (queueKey: string) => HeldAgyQueueScope | undefined;
+};
+
+export function normalizeStoredSchedule(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+  bootId: string,
+  scheduling: ScheduleNormalization,
+  preservePersonPause: boolean,
+) {
+  const archiveScope = scheduling.archivedQueueScope?.(sessionId);
+  const archived = archiveScope && heldAgyDraftIds(database, state.work, state.work, archiveScope);
+  if (retireLegacyArchive(state)) state.revision++;
+  if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
+  normalizeClaudeScheduleStop(
+    state,
+    scheduling.requireQueueConfirmation,
+    preservePersonPause,
+    archived,
+  );
+  if (!scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
+  recoverClaudeScheduleBoot(
+    state,
+    bootId,
+    () => scheduling.quitContinuationPending?.(sessionId) === true,
+    scheduling.requireQueueConfirmation,
+    scheduling.requireQueueConfirmation && scheduling.fenceSerialAcp === true,
+    false,
+    archived,
+  );
+  return archived;
+}
+
 export function recoverClaudeScheduleBoot(
   state: ClaudeHostState,
   bootId: string,
@@ -480,10 +520,14 @@ export function recoverClaudeScheduleBoot(
   requireQueueConfirmation = false,
   preserveUnprovenClaims = false,
   protectedSerial = false,
+  archived?: ReadonlySet<string>,
 ): void {
   if (state.bootId === bootId) return;
-  const unfinished = state.work.some(active) || state.goal?.status === "active";
+  const unfinished =
+    state.work.some((item) => active(item) && !archived?.has(item.id)) ||
+    state.goal?.status === "active";
   for (const item of state.work) {
+    if (archived?.has(item.id)) continue;
     const activation = transitionAuthority({
       kind: "activation",
       status: item.status === "dispatched" ? "dispatched" : "claimed",

@@ -30,7 +30,7 @@ import {
 import { currentUnsentAntigravityTask } from "./upgrade-derived-work";
 
 export type Host = { dataDir: string; runtimeBootId: string | undefined };
-type State = "registered" | "zero-write" | "settled" | "resident" | "unresolved";
+type State = "registered" | "zero-write" | "settled" | "resident" | "unresolved" | "archived";
 type Reason = AntigravityRecoveryBlocker["reason"];
 type Fact = {
   candidate: Candidate;
@@ -204,6 +204,17 @@ function classify(
       ? fact("settled")
       : blocked("first-write-unverified");
   }
+  if (
+    candidate.archivedLocalReceipt &&
+    !derived &&
+    exactReceipt &&
+    noLease &&
+    !anchor &&
+    !unconfirmed &&
+    !hasNativeWriteAnchor(result) &&
+    source === undefined
+  )
+    return fact("archived", true);
   if (
     transitionAuthority({
       kind: "facts",

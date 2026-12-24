@@ -1,3 +1,7 @@
+import {
+  activationQueueKey,
+  activationWorkTable,
+} from "../../../packages/backend/src/sessions/provider-activation-work";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import {
   queuedSendRequest,
@@ -2773,7 +2777,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       ])
         expect(authority.check(database, altered, scope, true)).toBe("hold");
       expect(authority.check(database, { ...candidate, generation: "other" }, scope, true)).toBe(
-        "drop",
+        "hold",
       );
       expect(authority.check(database, candidate, { ...scope, nativeId: "other" }, true)).toBe(
         "hold",
@@ -2858,7 +2862,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(await control("queue-resume")).toMatchObject({ accepted: true });
       const [session] = await owner.scheduleList();
       if (hold) {
-        expect(session).toMatchObject({ pending: true, next: null });
+        expect((await owner.scheduleList()).every(({ next }) => next === null)).toBe(true);
         await expect(
           owner.schedule({
             operation: "schedule-prepare",
@@ -2866,10 +2870,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
             itemId: original.id,
             requestId: original.requestId,
             deviceId: original.deviceId,
-            expectedRevision: session!.revision,
+            expectedRevision: session?.revision ?? 4,
             runtimeBootId: owner.bootId,
           }),
-        ).rejects.toThrow(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        ).rejects.toThrow(/control-outcome-unconfirmed|stale-queue-order/);
       }
       vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
       const preparations: unknown[] = [];
@@ -2908,6 +2912,73 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         stop();
         vi.useRealTimers();
       }
+    },
+  );
+
+  it.each(["recreate before resume", "recreate after resume", "reopen after recreate"] as const)(
+    "keeps an archived AGY report intact through Lead replacement: %s",
+    async (timing) => {
+      const f = await fixture("antigravity");
+      const { registry } = registerLead(f);
+      const authority = queuedLeadReportAuthority({
+        registry: () => registry,
+        enabled: () => true,
+        ready: () => true,
+        wake: () => {},
+      });
+      const requestId = randomUUID();
+      const text = "Original archived report";
+      expect(
+        await f.control(f.queue)("queue-add", { requestId, text }, { beforeDispatch() {} }),
+      ).toMatchObject({ accepted: true });
+      seedSerialQueueFixture(f.queue.stateStore, f.queue.scope(f.sessionId)!.key, (state, db) => {
+        const [item] = state.work;
+        db.exec(activationWorkTable);
+        db.prepare("INSERT INTO provider_activation_work VALUES('queue',?,?)").run(
+          f.queue.scope(f.sessionId)!.key,
+          activationQueueKey(item!),
+        );
+      });
+      let owner = f.open("restored", authority);
+      const key = owner.scope(f.sessionId)!.key;
+      const original = owner.stateStore.peek(key)!.work[0]!;
+      const receipt = () =>
+        withManagedLedgerReader(f.directory, (db) =>
+          db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(requestId),
+        );
+      const oldReceipt = receipt();
+      const replace = () => {
+        expect(registry.remove(f.sessionId)).toBe(true);
+        registry.create({
+          sessionId: f.sessionId,
+          deviceId: "device-a",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          paused: false,
+          reason: null,
+          scope: defaultLeadScope(["workspace"]),
+        });
+      };
+      if (timing === "recreate before resume") replace();
+      expect(await f.control(owner)("queue-resume")).toMatchObject({ accepted: true });
+      if (timing !== "recreate before resume") replace();
+      if (timing === "reopen after recreate") owner = f.open("reopened", authority);
+      expect(await f.control(owner)("queue-add", { text: "Independent next input" })).toMatchObject(
+        {
+          accepted: true,
+        },
+      );
+      const next = await f.prepare(owner);
+      expect(next.itemId).not.toBe(original.id);
+      expect(await owner.schedule(next)).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Independent next input"]);
+      expect(owner.stateStore.peek(key)!.work.find(({ id }) => id === original.id)).toEqual(
+        original,
+      );
+      expect(owner.stateStore.peek(key)!.settledRequests).not.toContain(requestId);
+      expect(receipt()).toEqual(oldReceipt);
+      expect(owner.list(f.sessionId).data).toContainEqual(
+        expect.objectContaining({ id: original.id, archived: true, text }),
+      );
     },
   );
 

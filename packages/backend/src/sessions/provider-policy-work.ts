@@ -1,3 +1,4 @@
+import { isHeldAgyDraft, usesHeldAgyDrafts } from "./agy-legacy-queue-hold";
 import { commitQueueStoreChange } from "./queue-store-commit";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
@@ -56,6 +57,7 @@ import {
   recordActivationWork,
 } from "./provider-activation-work";
 import { switchableProviders, type SwitchableProvider } from "./provider-policy";
+import { serialQueueExecutionModes } from "./serial-queue-requests";
 
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
 
@@ -665,13 +667,21 @@ export function parkProviderWork(
       const id = session_id.slice(SERIAL_QUEUE_PREFIX.length, session_id.lastIndexOf(":"));
       if (!matches(id)) continue;
       const queue = JSON.parse(record) as ClaudeHostState;
-      const unseen = activation
-        ? queue.work.filter(
-            (item) =>
-              active(item) &&
-              !knowsActivationWork(db, "queue", session_id, activationQueueKey(item)),
-          )
-        : queue.work.filter(active);
+      const workspaceId = session(id)?.workspace_id;
+      const scope = {
+        key: session_id,
+        sessionId: id,
+        workspaceId: workspaceId ?? "",
+        executionMode: serialQueueExecutionModes[agent],
+      };
+      const archived = (item: ClaudeHostWork) =>
+        usesHeldAgyDrafts(scope) && !!workspaceId && isHeldAgyDraft(db, queue.work, item, scope);
+      const unseen = queue.work.filter(
+        (item) =>
+          active(item) &&
+          !archived(item) &&
+          (!activation || !knowsActivationWork(db, "queue", session_id, activationQueueKey(item))),
+      );
       if (!unseen.length) continue;
       const needsPause = !queue.paused || queue.reason === "usage-limit";
       if (!activation && !needsPause && !unseen.some(({ status }) => status === "claimed"))

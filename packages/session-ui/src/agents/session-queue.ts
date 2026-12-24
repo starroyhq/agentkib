@@ -224,7 +224,14 @@ export function sessionQueueNeedsResume(queue?: SessionQueue) {
 }
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {
-  return item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus);
+  return (
+    !item.archived &&
+    (item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus))
+  );
+}
+
+export function queueItemOutstanding(item: SessionQueueItem) {
+  return !item.archived && item.status !== "dispatched";
 }
 
 const workerTaskSeparator = "\n\nTask from your Project Agent:\n";

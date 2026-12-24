@@ -419,6 +419,86 @@ it("loads and edits the Antigravity queue through the managed session routes onl
   expect(request).toHaveBeenCalledTimes(3);
 });
 
+it("shows an archived Antigravity draft and explicitly discards only that row", async () => {
+  const user = userEvent.setup();
+  const archived = {
+    id: "archive",
+    status: "unknown" as const,
+    text: "Archived report body\nwith its original second line",
+    archived: true as const,
+    actions: { delete: available, update: available, reorder: available, steer: available },
+  };
+  const next = { id: "next", status: "pending" as const, text: "Independent message" };
+  state = session(
+    {
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-update": available,
+      "queue-reorder": available,
+      "queue-pause": available,
+      "queue-resume": available,
+    },
+    [archived, next],
+  );
+  const list = vi.mocked(state.client.sessionQueue);
+  render(<SessionSendQueue session={state} agent="antigravity" />);
+  const row = (await screen.findByText("Archived")).closest("li")!;
+  expect(row).toHaveTextContent("Archived report body with its original second line");
+  expect(within(row).queryByText("Outcome unconfirmed")).not.toBeInTheDocument();
+  const discard = within(row).getByRole("button", { name: "Discard archived message" });
+  expect(within(row).getAllByRole("button")).toEqual([discard]);
+  expect(discard).toBeEnabled();
+  const nextRow = screen.getByText("Independent message").closest("li")!;
+  expect(row.querySelector(".inline-queue-number")).toBeNull();
+  expect(nextRow.querySelector(".inline-queue-number")).toHaveTextContent("1");
+  expect(within(nextRow).getByRole("button", { name: "Edit message" })).toBeEnabled();
+  expect(within(nextRow).getByRole("button", { name: "Move up" })).toBeDisabled();
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+
+  const refreshed = deferred<SessionQueue>();
+  list.mockReturnValueOnce(refreshed.promise);
+  await user.click(discard);
+  expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
+    queuedSubmissionId: archived.id,
+  });
+  await act(async () => refreshed.resolve({ sessionId: "session", data: [next] }));
+  expect(screen.queryByText("Archived")).not.toBeInTheDocument();
+  expect(screen.getByText("Independent message")).toBeVisible();
+});
+
+it("does not let an archive-only Antigravity queue hold new input or offer queue actions", async () => {
+  state = session(
+    {
+      "queue-list": available,
+      "queue-delete": available,
+      "queue-update": available,
+      "queue-pause": available,
+      "queue-resume": available,
+    },
+    [{ id: "archive", status: "unknown", text: "Archived text", archived: true }],
+  );
+  const onQueueHeld = vi.fn();
+  const onSnapshotChange = vi.fn();
+  render(
+    <SessionSendQueue
+      session={state}
+      agent="antigravity"
+      onQueueHeld={onQueueHeld}
+      onSnapshotChange={onSnapshotChange}
+    />,
+  );
+  expect(await screen.findByText("Archived")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Discard archived message" })).toBeDisabled();
+  expect(onQueueHeld).not.toHaveBeenCalled();
+  expect(onSnapshotChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ hasPendingItems: false }),
+  );
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+});
+
 it.each(["devin", "antigravity"] as const)(
   "uses the shared session queue for %s and respects item status",
   async (agent) => {

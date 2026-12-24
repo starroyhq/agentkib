@@ -100,12 +100,13 @@ export function serialQueueItemMayAdvance(
 ): boolean {
   return (
     item.dshQueueMigration?.cursor !== null &&
+    serialPersonalQueueIsVerified(database, work, item, scope, facts) &&
     (scope.executionMode !== "antigravity-acp-managed" ||
-      (!agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId) &&
+      (!isHeldAgyDraft(database, work, item, scope, facts) &&
+        !agyQueuedReportIsFrozen(database, scope.sessionId, item.id, item.originRequestId) &&
         (!item.originRequestId ||
           !hasAgyQueuedReport(database, scope.sessionId, item.id, item.originRequestId) ||
-          !agyQueuedReportHasHold(database, scope.sessionId, item.originRequestId)))) &&
-    serialPersonalQueueIsVerified(database, work, item, scope, facts)
+          !agyQueuedReportHasHold(database, scope.sessionId, item.originRequestId))))
   );
 }
 

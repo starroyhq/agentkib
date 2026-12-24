@@ -1,3 +1,4 @@
+import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -276,11 +277,12 @@ function readScopedQueueState(db: DatabaseSync, key: string | undefined) {
 }
 
 function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, origin: Envelope) {
-  const settled = readScopedQueueState(db, scope.key)?.settledRequests;
+  const stored = readScopedQueueState(db, scope.key);
+  const settled = stored?.settledRequests;
   if (Array.isArray(settled) && (settled.includes(item.id) || settled.includes(origin.requestId)))
     return true;
   const rows = db
-    .prepare(`SELECT result,phase,evidence FROM managed_commands WHERE session_id=?
+    .prepare(`SELECT * FROM managed_commands WHERE session_id=?
     AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END='queue-delete'`)
     .iterate(scope.sessionId);
   for (const row of rows) {
@@ -298,6 +300,17 @@ function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, orig
       result.controlOutcome === "not-dispatched"
     )
       continue;
+    const discard = queueFact(evidence?.archivedQueueDiscard);
+    if (discard && discard.itemId !== item.id && discard.originRequestId !== origin.requestId) {
+      const archived = (Array.isArray(stored?.work) ? stored.work : []).find(
+        (entry) =>
+          entry?.id === discard.itemId &&
+          entry?.status === "cancelled" &&
+          entry.outcomeUnconfirmed === true,
+      );
+      if (archived && verifiedArchivedQueueDiscard(row as QueueEvidenceRow, scope, archived))
+        continue;
+    }
     const proof = queueFact(evidence?.queueProofV1);
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
     // An independent target can exclude this item. An unbound older withdrawal

@@ -12,6 +12,7 @@ import { initializeProviderWork } from "../../../packages/backend/src/sessions/p
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
 import type { HostQueueCommand } from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
+import { managedActionInputHash } from "../electron/main/web/conversation-transport";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
@@ -20,7 +21,7 @@ const workspaceId = "workspace";
 const agent = "antigravity";
 const mode = "antigravity-acp-managed";
 
-async function fixture(kind: "ordinary" | "members" | "nomembers") {
+async function fixture(kind: "ordinary" | "members" | "nomembers" | "mixed" | "edited") {
   const directory = await mkdtemp(join(tmpdir(), "ak-agy-legacy-hold-"));
   onTestFinished(() => rm(directory, { recursive: true, force: true }));
   const ledger = managedLedgerPath(directory);
@@ -114,6 +115,7 @@ it.each(["ordinary", "members", "nomembers"] as const)(
         requestId: heldDraft.requestId,
         text: heldDraft.input,
         status: "unknown",
+        archived: true,
         reason: "control-outcome-unconfirmed",
         actions: {
           update: { available: false, reason: "control-outcome-unconfirmed" },
@@ -121,7 +123,11 @@ it.each(["ordinary", "members", "nomembers"] as const)(
         },
       }),
     ]);
-    expect((await queue.scheduleList())[0]?.next).toBeNull();
+    expect(await queue.scheduleList()).toEqual([]);
+    expect(work()[0]).toEqual(heldDraft);
+    expect(queue.stateStore.peek(scope.key)?.bootId).toBe("boot");
+    // Physical session deletion must still protect the sole original.
+    expect(queue.hasWork(sessionId)).toBe(true);
     expect(await f.control(queue, "queue-resume")).toMatchObject({ accepted: true });
     expect(
       await f.control(queue, "queue-update", {
@@ -177,11 +183,43 @@ it.each(["ordinary", "members", "nomembers"] as const)(
     expect(originalReceipt()).toEqual(before);
     f.boot();
     queue = f.open("later-boot");
+    const archiveRevision = queue.stateStore.peek(scope.key)!.revision;
     const requestId = randomUUID();
-    const withdrawal = { queuedSubmissionId: heldDraft.id, requestId };
+    const withdrawal = {
+      queuedSubmissionId: heldDraft.id,
+      requestId,
+      publicInputHash: managedActionInputHash("queue-delete", {
+        sessionId,
+        expectedRevision: 7,
+        queuedSubmissionId: heldDraft.id,
+      }),
+    };
+    for (const invalid of [
+      { ...withdrawal, requestId: randomUUID(), publicInputHash: "a".repeat(64) },
+      { ...withdrawal, requestId: randomUUID(), deviceId: "device-b" },
+    ]) {
+      expect(await f.control(queue, "queue-delete", invalid)).toMatchObject({ accepted: false });
+      expect(work()[0]).toEqual(heldDraft);
+    }
+    for (const stale of [{ expectedRevision: 6 }, { runtimeBootId: "other-boot" }]) {
+      await expect(
+        f.control(queue, "queue-delete", {
+          ...withdrawal,
+          ...stale,
+          requestId: randomUUID(),
+        }),
+      ).rejects.toThrow("stale-or-disabled-control");
+    }
     const removed = await f.control(queue, "queue-delete", withdrawal);
     expect(removed).toMatchObject({ accepted: true, completed: true });
     expect(await f.control(queue, "queue-delete", withdrawal)).toEqual(removed);
+    expect(queue.stateStore.peek(scope.key)!.revision).toBeGreaterThanOrEqual(archiveRevision + 1);
+    expect(
+      await f.control(queue, "queue-delete", {
+        ...withdrawal,
+        requestId: randomUUID(),
+      }),
+    ).toMatchObject({ accepted: false });
     expect(queue.list(sessionId).data.map(({ id }) => id)).toEqual([firstId]);
     expect(work()[0]).toEqual({ ...heldDraft, status: "cancelled", outcomeUnconfirmed: true });
     expect(queue.stateStore.peek(scope.key)!.settledRequests).not.toContain(
@@ -288,3 +326,90 @@ it.each(["remove", "replace text", "change attempt", "settle origin"] as const)(
     expect(f.frames).toHaveLength(0);
   },
 );
+
+it.each(["retain", "discard before restart", "discard after restart"] as const)(
+  "keeps the separate released personal send eligible when an archive is %s",
+  async (disposal) => {
+    const f = await fixture("mixed");
+    f.boot();
+    let queue = f.open("first");
+    const { key } = queue.scope(sessionId)!;
+    const work = () => queue.stateStore.peek(key)!.work;
+    const [archive, healthy] = work();
+    const scope = { ...queue.scope(sessionId)!, executionMode: mode };
+    const privateProof = () =>
+      f.readDb((db) => readQueuePrivateEvidence(db, healthy!, scope).status);
+    expect(privateProof()).toBe("verified");
+    const discard = async () => {
+      const request = { sessionId, expectedRevision: 7, queuedSubmissionId: archive!.id };
+      expect(
+        await f.control(queue, "queue-delete", {
+          ...request,
+          publicInputHash: managedActionInputHash("queue-delete", request),
+        }),
+      ).toMatchObject({ accepted: true, completed: true });
+    };
+    if (disposal === "discard before restart") await discard();
+    f.boot();
+    queue = f.open("second");
+    if (disposal === "discard after restart") await discard();
+    expect(privateProof()).toBe("verified");
+    expect(await f.control(queue, "queue-resume")).toMatchObject({ accepted: true });
+    const [schedule] = await queue.scheduleList();
+    expect(schedule?.next?.itemId).toBe(healthy!.id);
+    const fields = {
+      sessionId,
+      requestId: healthy!.requestId,
+      deviceId: healthy!.deviceId,
+      itemId: healthy!.id,
+      expectedRevision: schedule!.revision,
+      runtimeBootId: queue.bootId,
+    };
+    const prepare = await queue.schedule({ ...fields, operation: "schedule-prepare" });
+    expect(
+      await queue.schedule({
+        ...fields,
+        operation: "schedule-dispatch",
+        permitId: prepare.permitId,
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(f.frames).toEqual(["Independent released personal message"]);
+    expect(work().find(({ id }) => id === archive!.id)).toEqual(
+      disposal === "retain"
+        ? archive
+        : { ...archive, status: "cancelled", outcomeUnconfirmed: true },
+    );
+  },
+);
+
+it("discards an edited released draft without changing its identity, text or time", async () => {
+  const f = await fixture("edited");
+  f.boot();
+  const queue = f.open("new-boot");
+  const { key } = queue.scope(sessionId)!;
+  const state = () => queue.stateStore.peek(key)!;
+  const before = state();
+  const item = before.work[0]!;
+  const commands = () =>
+    f.readDb((db) => db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all());
+  const receipts = commands();
+  expect(queue.list(sessionId).data).toMatchObject([
+    { id: item.id, archived: true, text: item.input },
+  ]);
+  expect(await queue.scheduleList()).toEqual([]);
+  const payload = { sessionId, expectedRevision: 7, queuedSubmissionId: item.id };
+  expect(
+    await f.control(queue, "queue-delete", {
+      ...payload,
+      publicInputHash: managedActionInputHash("queue-delete", payload),
+    }),
+  ).toMatchObject({ accepted: true, completed: true });
+  expect(queue.list(sessionId).data).toEqual([]);
+  const after = f.open("after").stateStore.peek(key)!;
+  expect(after.work).toEqual([{ ...item, status: "cancelled", outcomeUnconfirmed: true }]);
+  expect(after.settledRequests).toEqual(before.settledRequests);
+  expect(
+    commands().filter(({ request_id }) => receipts.some((row) => row.request_id === request_id)),
+  ).toEqual(receipts);
+  expect(f.frames).toEqual([]);
+});

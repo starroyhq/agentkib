@@ -180,9 +180,9 @@ export function queuedLeadReportAuthority(options: {
         executionMode[scope.agent as keyof typeof executionMode] === executionMode.antigravity;
       const registry = options.registry(sessionId);
       const lead = registry?.readReportLead(database, sessionId);
-      if (lead && lead.createdAt !== generation) return "drop";
       const provenCustody = agy && scope && queuedReportCustody(database, report, scope);
       if (agy && !provenCustody) return "hold";
+      if (lead && lead.createdAt !== generation) return "drop";
       if (!registry) return "return";
       if (!lead || lead.reason === "authorization-changed") return "drop";
       if (!scope || (take && !database.isTransaction)) return "hold";

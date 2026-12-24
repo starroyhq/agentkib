@@ -1,6 +1,10 @@
 import type { SessionAction, SessionActionBody } from "@agentkib/web-client";
 import { useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { queueActionSubscription, queueWriteAllowed } from "./queue-write-grant";
+import {
+  isArchivedQueueDiscard,
+  queueActionSubscription,
+  queueWriteAllowed,
+} from "./queue-write-grant";
 import { retryDraftItems, type OutcomeDraftItems } from "../../session-control";
 
 export type RetryableSessionActionFields = Omit<
@@ -39,9 +43,10 @@ export function useRetryableSessionAction() {
   const actions = useMemo(
     () => ({
       sync(keep: boolean, entry: RetryableSessionAction, draftItems?: OutcomeDraftItems) {
-        pendingRef.current = keep
-          ? { ...entry, draftItems: retryDraftItems(draftItems) }
-          : undefined;
+        pendingRef.current =
+          keep && !isArchivedQueueDiscard(entry.action, entry.fields)
+            ? { ...entry, draftItems: retryDraftItems(draftItems) }
+            : undefined;
         setPending(pendingRef.current);
       },
       clear() {

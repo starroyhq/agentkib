@@ -45,6 +45,7 @@ export type PersonalSendQueuePolicy = {
   blocks?: (state: ClaudeHostState) => boolean;
   requiresQueue?: (unpaused: ClaudeHostState, sessionId: string, wasPaused: boolean) => boolean;
   storageLimitReason?: string;
+  archived?(database: DatabaseSync, state: ClaudeHostState): ReadonlySet<string>;
   afterQueue?: (state: ClaudeHostState, wasPaused: boolean, database: DatabaseSync) => void;
 };
 
@@ -214,9 +215,11 @@ export function enqueuePersonalSend(
   )
     return;
 
+  const archived = policy.archived?.(database, state);
   const waiting = state.work.filter(
     (item) =>
       item.kind === "queue" &&
+      !archived?.has(item.id) &&
       (item.status === "pending" || item.status === "claimed") &&
       !item.requiresUpgradeResume,
   );
@@ -227,7 +230,8 @@ export function enqueuePersonalSend(
     return;
   if (state.work.some(({ id }) => id === requestId))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
-  if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
+  if (state.work.filter((item) => active(item) && !archived?.has(item.id)).length >= 100)
+    throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
   const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
   const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();

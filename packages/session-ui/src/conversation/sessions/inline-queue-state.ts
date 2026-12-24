@@ -11,6 +11,7 @@ import {
 } from "@agentkib/web-client";
 import {
   canReadSessionQueue,
+  queueItemOutstanding,
   queueResumeAccessGranted,
   type registeredSessionQueue,
 } from "../../agents/session-queue";
@@ -165,8 +166,7 @@ export function isQueueResumable({
 
   if (queue) {
     return (
-      queue.data.some((item) => item.status !== "dispatched") ||
-      schedule?.reason === "scheduled-input-unconfirmed"
+      queue.data.some(queueItemOutstanding) || schedule?.reason === "scheduled-input-unconfirmed"
     );
   }
   return hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed";

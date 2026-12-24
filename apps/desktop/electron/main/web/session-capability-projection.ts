@@ -38,6 +38,7 @@ export function sessionDeleteRequiresManage(
 export type QueueEntry = {
   id: string;
   status?: string;
+  archived?: true;
   reason?: string;
   input?: { type: string; text?: string }[];
   ownerWait?: boolean;

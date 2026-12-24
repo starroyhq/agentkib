@@ -81,6 +81,10 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 
 显式 `queue-add` 和已协商的 `send`（`allowQueue: true`）都沿用 `attachmentIds`，可只带附件。宿主核对设备权限和附件归属，派发时重新核对附件和原生能力。任一附件不可用时，整条消息不派发，不能只发正文。待发项沿用 `hasAttachments: true` 和 `actions`，未派发的附件项可用 `queue-delete` 撤回，不能用 `queue-update` 编辑。队列预览不返回附件 ID 或本机路径。见[共享样例](../../packages/runtime-protocol/test/fixtures/acp-queue-attachments.json)。
 
+### Antigravity 队列归档
+
+`GET /managed/queue` 可在 Antigravity 队列项上返回 `archived: true`。归档项保留原队项号和正文预览，使用现有的 `status: "unknown"`。不参与派送或重排，不提供编辑、重试和引导操作；已有的 `actions.delete.available: true` 表示设备可通过 `queue-delete` 作废此归档项。作废后列表移除此项，宿主保留原始记录。旧客户端可忽略归档标志，继续按现有状态与动作声明处理。预览仍省略本机路径和设备标识。
+
 ### 点击发送时的工作区和会话绑定
 
 只有宿主、桥和实际运行时都能在受理及最终写入时核对发送范围，且对应执行路径通过验收，宿主才在 `/access` 返回 `sendScopeVersion: 1`。当前会话获授权且能提供有效绑定时，`Live.sendScope` 携带 `workspaceId`、`runtimeBootId` 和 `bindingId`。三项均为不透明的非空字符串，每项最多 256 个 Unicode 码点，不接受其他键。运行时启动号与 `/access` 的启动号分别核对。

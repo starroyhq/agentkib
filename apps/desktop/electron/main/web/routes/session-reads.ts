@@ -522,6 +522,7 @@ export function matchSessionRead(
               ["pending", "claimed", "dispatched", "unknown"].includes(item.status)
                 ? { status: item.status }
                 : {}),
+              ...(!legacyCodex && item.archived === true && { archived: true }),
               ...(isOwnerWaitQueueEntry(item, workspaceId)
                 ? {
                     reason: item.reason,

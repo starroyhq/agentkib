@@ -22,10 +22,11 @@ import type { QueuedWithdrawalProof } from "../../sessions/personal-queue-attemp
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state-record";
 import { clearResolvedPause, recordQueueDispatchPause } from "../../sessions/serial-queue-dispatch";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
+import { mayDiscardHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import {
-  isHeldAgyDraft,
-  heldQueueWithdrawalFingerprint,
-} from "../../sessions/agy-legacy-queue-hold";
+  isHeldQueueWithdrawalRequest,
+  archivedQueueDiscardProof,
+} from "../../sessions/agy-legacy-queue-discard";
 
 type Settle = (id: string, status: "sent" | "not-dispatched" | "unknown", worker?: string) => void;
 export type HostQueueCommand = [
@@ -111,16 +112,12 @@ export function localHostQueueCommand(
       deleting &&
       scope &&
       deleting.deviceId === storedCommand.deviceId &&
-      fingerprint ===
-        heldQueueWithdrawalFingerprint(
-          scope,
-          {
-            ...storedCommand,
-            revision: receipt?.expectedRevision,
-          },
-          deleting.id,
-        ) &&
-      isHeldAgyDraft(database, state.work, deleting, {
+      isHeldQueueWithdrawalRequest(
+        scope,
+        { ...value, requestId, deviceId: storedCommand.deviceId },
+        deleting.id,
+      ) &&
+      mayDiscardHeldAgyDraft(database, state.work, deleting, {
         ...scope,
         executionMode: serialQueueExecutionModes[scope.agent],
       })
@@ -160,6 +157,12 @@ export function localHostQueueCommand(
       settle(deleting.id, "not-dispatched", receiptSessionId);
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
+      ...(preserveDraft &&
+        deleting &&
+        result.accepted === true &&
+        result.controlOutcome === "accepted" && {
+          archivedQueueDiscard: archivedQueueDiscardProof(deleting),
+        }),
     });
     receiptWrite.finish({
       result,

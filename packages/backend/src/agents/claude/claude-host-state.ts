@@ -104,7 +104,6 @@ import {
   active,
   canRecoverClaudeSchedulePause,
   changedClaudeSchedule,
-  checkClaudeQueueUpgrade,
   claudeScheduleBlocksWork,
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
@@ -115,8 +114,8 @@ import {
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
   projectClaudeScheduleRestart,
-  recoverClaudeScheduleBoot,
-  retireLegacyArchive,
+  normalizeStoredSchedule,
+  type ScheduleNormalization,
   retireScheduleWork,
   resumeClaudeScheduleQueue,
   stopClaudeUserSchedule,
@@ -214,11 +213,8 @@ export class ClaudeHostStateStore {
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
-    private readonly scheduling: {
-      requireQueueConfirmation?: true;
-      fenceSerialAcp?: true;
+    private readonly scheduling: ScheduleNormalization & {
       turnMayHitLimit?: (sessionId: string) => boolean;
-      quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
       workerSessionId?: (queueKey: string) => string;
@@ -314,21 +310,14 @@ export class ClaudeHostStateStore {
         throw new Error("invalid-Claude-host-state");
       const commit = beginQueueStoreCommit(database, sessionId, row?.record, state);
       const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
-      if (retireLegacyArchive(state)) state.revision++;
-      if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
       const turnMayHitLimit = this.scheduling.turnMayHitLimit?.(sessionId) === true;
-      normalizeClaudeScheduleStop(
+      const archived = normalizeStoredSchedule(
         state,
-        this.scheduling.requireQueueConfirmation,
-        completingTurn || turnMayHitLimit,
-      );
-      if (!this.scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
-      recoverClaudeScheduleBoot(
-        state,
+        database,
+        sessionId,
         this.bootId,
-        () => this.scheduling.quitContinuationPending?.(sessionId) === true,
-        this.scheduling.requireQueueConfirmation,
-        this.scheduling.requireQueueConfirmation && this.scheduling.fenceSerialAcp === true,
+        this.scheduling,
+        completingTurn || turnMayHitLimit,
       );
       state.settledRequests ??= [];
       recoverGoalUsage(state);
@@ -349,6 +338,7 @@ export class ClaudeHostStateStore {
         state,
         this.scheduling.requireQueueConfirmation,
         (state.paused && state.reason !== previousPause) || (turnMayHitLimit && !hadWork),
+        archived,
       );
       if (write) {
         commit.stage(state, normalization);

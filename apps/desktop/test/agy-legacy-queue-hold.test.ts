@@ -6,11 +6,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { sessionResultProjectors } from "../../../packages/backend/src/session-provider";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { initializeProviderWork } from "../../../packages/backend/src/sessions/provider-policy-work";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { archivedQueueDiscardProof } from "../../../packages/backend/src/sessions/agy-legacy-queue-discard";
+import {
+  claudeCommandFingerprintInput,
+  controlReceiptFingerprint,
+} from "../../../packages/backend/src/sessions/control-fingerprint";
+import {
+  bindLocalControlReceiptInTransaction,
+  finishControlReceiptInTransaction,
+} from "../../../packages/backend/src/sessions/control-receipts";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
 import type { HostQueueCommand } from "../../../packages/backend/src/agents/claude/claude-host-queue-command";
 import { managedActionInputHash } from "../electron/main/web/conversation-transport";
@@ -22,7 +34,9 @@ const workspaceId = "workspace";
 const agent = "antigravity";
 const mode = "antigravity-acp-managed";
 
-async function fixture(kind: "ordinary" | "members" | "nomembers" | "mixed" | "edited") {
+async function fixture(
+  kind: "ordinary" | "members" | "nomembers" | "mixed" | "edited" | "edited-twice",
+) {
   const directory = await mkdtemp(join(tmpdir(), "ak-agy-legacy-hold-"));
   onTestFinished(() => rm(directory, { recursive: true, force: true }));
   const ledger = managedLedgerPath(directory);
@@ -85,7 +99,7 @@ async function fixture(kind: "ordinary" | "members" | "nomembers" | "mixed" | "e
       db.close();
     }
   };
-  return { boot, open, control, frames, readDb };
+  return { boot, open, control, directory, frames, readDb };
 }
 
 it.each(["ordinary", "members", "nomembers"] as const)(
@@ -432,6 +446,206 @@ it.each(["ordinary", "edited", "nomembers"] as const)(
       }),
     ).toEqual(success);
     expect(queue.stateStore.peek(scope.key)).toEqual(committed);
+    expect(f.frames).toEqual([]);
+  },
+);
+
+const incompleteDiscardRequests = [
+  { envelope: "receipt boot and hash", receiptBoot: true, publicHash: true },
+  { envelope: "host boot and hash", receiptBoot: false, publicHash: true },
+  { envelope: "receipt boot without hash", receiptBoot: true, publicHash: false },
+] as const;
+
+it.each(["bound", "direct"] as const)(
+  "rejects an exact archive discard receipt from the generic writer without a queue effect (%s)",
+  async (entry) => {
+    const f = await fixture("ordinary");
+    f.boot();
+    const bootId = "boot";
+    const queue = f.open(bootId);
+    const scope = queue.scope(sessionId)!;
+    const before = queue.stateStore.peek(scope.key)!;
+    const target = before.work[0]!;
+    const requestId = randomUUID();
+    const fields = { sessionId, expectedRevision: 7, queuedSubmissionId: target.id };
+    const command = {
+      ...fields,
+      operation: "queue-delete",
+      requestId,
+      deviceId: target.deviceId,
+      experimentalEnabled: true,
+      runtimeBootId: bootId,
+      serialQueueTarget: scope.key,
+      publicInputHash: managedActionInputHash("queue-delete", fields),
+    };
+    const database = openManagedLedger(f.directory)!;
+    try {
+      beginManagedLedgerWrite(database);
+      const owner = {
+        requestId,
+        sessionId,
+        deviceId: target.deviceId,
+        fingerprint: controlReceiptFingerprint(claudeCommandFingerprintInput(command)),
+      };
+      const facts = {
+        result: {
+          requestId,
+          sessionId,
+          runtimeBootId: bootId,
+          publicInputHash: command.publicInputHash,
+          accepted: true,
+          completed: true,
+          controlOutcome: "accepted",
+        },
+        evidence: {
+          operation: command.operation,
+          workspaceId,
+          executionMode: mode,
+          runtimeBootId: bootId,
+          expectedRevision: command.expectedRevision,
+          publicInputHash: command.publicInputHash,
+          archivedQueueDiscard: archivedQueueDiscardProof(target),
+        },
+      };
+      const finish =
+        entry === "bound"
+          ? bindLocalControlReceiptInTransaction(database, owner, bootId).finish
+          : () => finishControlReceiptInTransaction(database, { ...owner, ...facts });
+      expect(finish).toBeTypeOf("function");
+      expect(() => finish!(facts)).toThrow("control-outcome-unconfirmed");
+      expect(
+        database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId),
+      ).toBeUndefined();
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    expect(queue.stateStore.peek(scope.key)).toEqual(before);
+    expect(f.frames).toEqual([]);
+  },
+);
+
+it.each(
+  (["ordinary", "edited", "edited-twice", "nomembers", "mixed"] as const).flatMap((source) =>
+    incompleteDiscardRequests.map((request) => ({ source, ...request })),
+  ),
+)(
+  "rolls back a discard without a request boot or target effect before same-number retry ($source, $envelope)",
+  async ({ source, receiptBoot, publicHash }) => {
+    const f = await fixture(source);
+    f.boot();
+    const bootId = "boot";
+    const queue = f.open(bootId);
+    const scope = queue.scope(sessionId)!;
+    const target = queue.stateStore.peek(scope.key)!.work[0]!;
+    const list = () => f.open(bootId).listForDevice(sessionId, 100, target.deviceId);
+    const visible = list();
+    expect(visible.data).toContainEqual(
+      expect.objectContaining({
+        id: target.id,
+        archived: true,
+        actions: expect.objectContaining({ delete: { available: true } }),
+      }),
+    );
+    const readState = () => f.open(bootId).stateStore.peek(scope.key)!;
+    const before = readState();
+    const commands = () =>
+      f.readDb((db) => db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all());
+    const originalReceipts = commands();
+    const requestId = randomUUID();
+    const fields = { sessionId, expectedRevision: 7, queuedSubmissionId: target.id };
+    const incomplete = {
+      ...fields,
+      operation: "queue-delete",
+      requestId,
+      deviceId: target.deviceId,
+      experimentalEnabled: true,
+      serialQueueTarget: scope.key,
+      ...(publicHash && { publicInputHash: managedActionInputHash("queue-delete", fields) }),
+    };
+    const receipt = { sessionId, executionMode: mode, expectedRevision: 7 };
+
+    expect(() =>
+      queue.stateStore.serialCommand(scope, incomplete, workspaceId, () => ({}), false, {
+        ...receipt,
+        ...(receiptBoot && { runtimeBootId: bootId }),
+      }),
+    ).toThrow("control-outcome-unconfirmed");
+    expect(readState()).toEqual(before);
+    expect(commands()).toEqual(originalReceipts);
+    expect(list()).toEqual(visible);
+
+    const complete = { ...incomplete, runtimeBootId: bootId };
+    const completeReceipt = { ...receipt, runtimeBootId: bootId };
+    const cancelDraft: HostQueueCommand[2] = (state) => {
+      const draft = state.work.find(({ id }) => id === target.id)!;
+      draft.status = "cancelled";
+      draft.outcomeUnconfirmed = true;
+      return {};
+    };
+    const cancel = vi.fn(cancelDraft);
+    const apply = (change: HostQueueCommand[2] = cancel) =>
+      f
+        .open(bootId)
+        .stateStore.serialCommand(scope, complete, workspaceId, change, false, completeReceipt);
+    if (source === "mixed" && receiptBoot && publicHash) {
+      for (const [write, rejection, failure] of [
+        [
+          "AFTER INSERT ON main.managed_commands WHEN json_type(NEW.evidence, '$.archivedQueueDiscard') = 'object'",
+          "ABORT, 'archive-receipt-write-failed'",
+          "archive-receipt-write-failed",
+        ],
+        [
+          "AFTER UPDATE ON main.claude_host_states WHEN NEW.record IS NOT OLD.record",
+          "ABORT, 'archive-state-write-failed'",
+          "archive-state-write-failed",
+        ],
+        [
+          "BEFORE INSERT ON main.managed_commands WHEN json_type(NEW.evidence, '$.archivedQueueDiscard') = 'object'",
+          "IGNORE",
+          "control-outcome-unconfirmed",
+        ],
+      ]) {
+        expect(() =>
+          apply((state, database) => {
+            const result = cancelDraft(state, database);
+            database.exec(`CREATE TEMP TRIGGER reject_archive_write ${write}
+              BEGIN SELECT RAISE(${rejection}); END`);
+            return result;
+          }),
+        ).toThrow(failure);
+        expect(readState()).toEqual(before);
+        expect(commands()).toEqual(originalReceipts);
+        expect(list()).toEqual(visible);
+      }
+    }
+    const result = apply();
+    expect(result).toMatchObject({ requestId, accepted: true, completed: true });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    const committed = {
+      ...before,
+      revision: before.revision + 1,
+      work: before.work.map((item) =>
+        item.id === target.id ? { ...item, status: "cancelled", outcomeUnconfirmed: true } : item,
+      ),
+    };
+    expect(readState()).toEqual(committed);
+    const withReceipt = commands();
+    const discard = withReceipt.find(({ request_id }) => request_id === requestId)!;
+    expect(discard.phase).toBe("resolved");
+    expect(JSON.parse(String(discard.result))).toEqual(result);
+    expect(JSON.parse(String(discard.evidence)).archivedQueueDiscard).toEqual(
+      archivedQueueDiscardProof(target),
+    );
+    expect(withReceipt.filter(({ request_id }) => request_id !== requestId)).toEqual(
+      originalReceipts,
+    );
+    expect(list().data).toEqual(visible.data.filter(({ id }) => id !== target.id));
+
+    expect(apply()).toEqual(result);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(readState()).toEqual(committed);
+    expect(commands()).toEqual(withReceipt);
     expect(f.frames).toEqual([]);
   },
 );

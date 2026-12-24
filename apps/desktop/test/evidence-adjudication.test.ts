@@ -121,6 +121,7 @@ describe("evidence adjudication", () => {
           ...input,
           kind: "queue-change",
           action,
+          reportCustody: "verified",
           owned: true,
           writes: ["queue:item"],
         }),
@@ -143,6 +144,47 @@ describe("evidence adjudication", () => {
       }
     },
   );
+
+  it("denies withdrawal at the permit and resulting-effect boundaries until report custody returns", () => {
+    for (const reportCustody of ["verified", "unverified"] as const) {
+      const lifecycle = "active";
+      const allowed = reportCustody === "verified";
+      expect(
+        transitionAuthority({
+          kind: "queue-lifecycle",
+          lifecycle,
+          action: "withdraw",
+          reportCustody,
+        }).effect,
+      ).toBe(allowed ? "allow" : "reject");
+      const decision = transitionAuthority({
+        kind: "queue-change",
+        lifecycle,
+        action: "withdraw",
+        reportCustody,
+        subject: "original",
+        inTransaction: true,
+        owned: true,
+        writes: ["queue:item:withdraw"],
+      });
+      expect(decision.effect).toBe(allowed ? "allow-queue-change" : "reject");
+      expect(Object.hasOwn(decision, "permit")).toBe(allowed);
+    }
+    for (const lifecycle of ["active", "archived", "discarded"] as const)
+      for (const owned of [true, false]) {
+        const decision = transitionAuthority({
+          kind: "queue-change",
+          lifecycle,
+          action: "discard",
+          reportCustody: "verified",
+          subject: "archive",
+          inTransaction: true,
+          owned,
+          writes: ["queue:item:discard", "command:archive-receipt"],
+        });
+        expect(Object.hasOwn(decision, "permit")).toBe(lifecycle === "archived" && owned);
+      }
+  });
 
   it("partitions all 16384 vectors and proposal choices exactly once", () => {
     const totals = { retain: 0, reject: 0, replace: 0, allow: 0 };

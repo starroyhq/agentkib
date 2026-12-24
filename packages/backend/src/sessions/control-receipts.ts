@@ -63,8 +63,11 @@ type ReceiptOwner = {
   deviceId: string;
 };
 type ReceiptFacts = { evidence: Record<string, unknown>; result: Record<string, unknown> };
+export type ControlReceiptWrite = ReceiptOwner & ReceiptFacts;
 
-function writeControlReceipt(database: DatabaseSync, receipt: ReceiptOwner & ReceiptFacts): void {
+function writeControlReceipt(database: DatabaseSync, receipt: ControlReceiptWrite): void {
+  if (Object.hasOwn(receipt.evidence, "archivedQueueDiscard"))
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   const { requestId, sessionId, fingerprint, deviceId, result, evidence } = receipt;
   const current = database
     .prepare("SELECT session_id,fingerprint,device_id FROM managed_commands WHERE request_id=?")

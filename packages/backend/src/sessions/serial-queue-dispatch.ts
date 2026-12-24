@@ -5,7 +5,7 @@ import {
   type QueueSettlementPermit,
 } from "./queue-settlement-permit";
 import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
-import { isHeldAgyDraft, queueWorkLifecycle } from "./agy-legacy-queue-hold";
+import { isHeldAgyDraft, queueReportCustody, queueWorkLifecycle } from "./agy-legacy-queue-hold";
 import { observeAttempt, permits } from "./evidence-adjudication";
 import {
   consumeTransitionPermit,
@@ -412,6 +412,11 @@ export function authorizeSerialQueueChange(
     lifecycle: before.some((item) => isHeldAgyDraft(database, state.work, item, scope))
       ? "archived"
       : "active",
+    reportCustody: before.some(
+      (item) => queueReportCustody(database, scope.sessionId, item) === "unverified",
+    )
+      ? "unverified"
+      : "verified",
     action,
     subject,
     inTransaction: database.isTransaction,
@@ -486,6 +491,7 @@ export function settleRefusedQueueWork(
     item,
     { worker: refusal.worker, report: refusal.report, observed: refusal.serial },
     queueWorkLifecycle(database, state.work, item, target),
+    queueReportCustody(database, target.sessionId, item),
   );
   const wake = refusal.report && refusal.returnReport(refusal.report, database);
   state.work = state.work.filter(({ id }) => id !== item.id);

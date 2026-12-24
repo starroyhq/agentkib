@@ -48,6 +48,7 @@ import {
   heldAgyDraftIds,
   mayDiscardHeldAgyDraft,
   agyQueueReadCustody,
+  mayWithdrawQueueItem,
   usesHeldAgyDrafts,
 } from "./agy-legacy-queue-hold";
 import { isHeldQueueWithdrawalRequest } from "./agy-legacy-queue-discard";
@@ -850,6 +851,11 @@ export class SerialSessionQueue {
           return {};
         }
         if (access.unconfirmed || !verified(item))
+          return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        if (
+          request.operation === "queue-delete" &&
+          !mayWithdrawQueueItem(database, state.work, item, target)
+        )
           return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
         if (beforeQueueWithdrawal) {
           if (item.status !== "pending" || access.protectedUpload)

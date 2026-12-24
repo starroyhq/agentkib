@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
+import type { queueReportCustody } from "./agy-legacy-queue-hold";
 import type { ScheduledSend } from "./scheduled-send-proof";
 import { stableJson } from "./control-fingerprint";
 import {
@@ -122,12 +123,14 @@ export function registerQueueWithdrawalAuthority() {
     item: ClaudeHostWork,
     observed: unknown,
     lifecycle: QueueLifecycle,
+    reportCustody: ReturnType<typeof queueReportCustody>,
   ): QueueRefusedWithdrawal {
     const owner = withdrawalOwner(scope, state, item);
     const subject = stableJson([owner, observed]);
     const decision = transitionAuthority({
       kind: "queue-change",
       lifecycle,
+      reportCustody,
       action: "withdraw",
       subject,
       inTransaction: database.isTransaction,

@@ -859,6 +859,15 @@ const groups = [
   ],
   [
     "sessions/queue-store-commit.ts",
+    "insertArchivedDiscard",
+    "permit",
+    permit('consumeTransitionPermit(decision.permit, "discard"'),
+    [
+      "statement.run( receipt.requestId, receipt.sessionId, receipt.fingerprint, result, receipt.deviceId, evidence, )",
+    ],
+  ],
+  [
+    "sessions/queue-store-commit.ts",
     "writeQueueStoreRecord",
     "pure",
     "Standalone Claude only. The serial namespace uses commitQueueRow.",

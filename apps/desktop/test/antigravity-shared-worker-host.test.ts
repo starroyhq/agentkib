@@ -81,7 +81,14 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
-import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+} from "../../../packages/backend/src/orchestration-registry";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -94,6 +101,7 @@ import {
 } from "../../../packages/backend/src/sessions/control-receipts";
 import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
 import { readManagedActivity } from "../../../packages/backend/src/sessions/activity-ledger";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { reviewRequestId } from "../../../packages/backend/src/worker-review/state";
 import * as managedLedger from "../../../packages/backend/src/managed-ledger";
@@ -8309,9 +8317,16 @@ async function discardThroughSharedGateway(
   }
 }
 
-async function sharedDiscardGateway(f: ReturnType<typeof fixture>, sessionId: string) {
+async function sharedDiscardGateway(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  beforeDelete?: () => Promise<void>,
+) {
   const live = await f.live(sessionId);
-  const forwarded = vi.fn((request: Record<string, unknown>) => f.web.managedControl(request));
+  const forwarded = vi.fn(async (request: Record<string, unknown>) => {
+    if (beforeDelete) await beforeDelete();
+    return f.web.managedControl(request);
+  });
   const gateway = new WebAccessService({
     dataDir: f.data,
     staticDir: f.data,
@@ -8331,8 +8346,7 @@ async function sharedDiscardGateway(f: ReturnType<typeof fixture>, sessionId: st
           executionMode: "acp-managed",
           sendEnabled: true,
         };
-      if (request.operation === "capabilities")
-        return { executionMode: "acp-managed", features: { "queue-delete": { available: true } } };
+      if (request.operation === "capabilities") return f.web.managedQuery(request);
       if (request.operation === "provider-validate-control")
         return validateEmbeddedControl(request.call as HostControlValidationCall);
       if (request.operation === "queue-list") return f.web.managedQueueList(request);
@@ -8348,6 +8362,261 @@ async function sharedDiscardGateway(f: ReturnType<typeof fixture>, sessionId: st
   });
   return { gateway, live, forwarded };
 }
+
+async function queuedReportForWithdrawal() {
+  const f = fixture();
+  initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const leads = new LeadRegistry(f.data, live.runtimeBootId);
+  leads.create({
+    sessionId,
+    deviceId,
+    createdAt: "2026-12-07T00:00:00.000Z",
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope([workspaceId]),
+  });
+  const origin = randomUUID();
+  const reportId = randomUUID();
+  const text = "One queued report with independently verified members";
+  const restore = () =>
+    bindWorkerReportMessage(f.data, sessionId, { type: "request", id: origin }, [reportId], text);
+  const lose = () => {
+    expect(
+      seedQueueLedger(
+        f.data,
+        "DELETE FROM worker_report_messages WHERE session_id=? AND proof_id=?",
+        sessionId,
+        origin,
+      ).changes,
+    ).toBe(1);
+  };
+  rememberWorkerReport(f.data, sessionId, { reportId, text });
+  expect(restore()).toBe(true);
+  const queueLive = await f.live(sessionId);
+  const added = await f.web.managedControl(
+    {
+      operation: "queue-add",
+      sessionId,
+      deviceId,
+      requestId: origin,
+      runtimeBootId: queueLive.runtimeBootId,
+      expectedRevision: queueLive.revision,
+      experimentalEnabled: true,
+      text,
+    },
+    false,
+    { report: { beforeDispatch() {} } },
+  );
+  expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const { id } = added.queuedSubmission as { id: string };
+  const key = antigravityQueueEvidenceKey({ sessionId, workspaceId });
+  const persisted = () => {
+    const db = openManagedLedger(f.data, true)!;
+    try {
+      const record = db
+        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+        .get(key);
+      return {
+        queue: JSON.parse(String(record?.record)) as ClaudeHostState,
+        originRow: db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(origin),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  return { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted };
+}
+
+it.each([
+  "complete",
+  "missing before the list",
+  "missing after the list",
+  "missing after preflight",
+  "restored before withdrawal",
+] as const)("protects AGY report withdrawal through the shared gateway: %s", async (timing) => {
+  const { f, sessionId, origin, reportId, text, id, restore, lose, persisted } =
+    await queuedReportForWithdrawal();
+  const expectHeld = (data: unknown) => {
+    expect(data).toMatchObject([
+      { id, status: "unknown", actions: { delete: { available: false } } },
+    ]);
+    expect(data).not.toMatchObject([{ archived: true }]);
+  };
+  let lossAtProvider = timing === "missing after preflight";
+  const {
+    gateway,
+    live: actionLive,
+    forwarded,
+  } = await sharedDiscardGateway(f, sessionId, async () => {
+    if (!lossAtProvider) return;
+    lossAtProvider = false;
+    lose();
+    expectHeld(
+      (await f.web.managedQueueList({ operation: "queue-list", sessionId, deviceId })).data,
+    );
+  });
+  onTestFinished(() => gateway.dispose());
+  const before = persisted();
+  expect(before.queue.work).toMatchObject([{ id, input: text, workerReportIds: [reportId] }]);
+  const frameCount = f.writes.length;
+  const queuePath = `/managed/queue?sessionId=${sessionId}`;
+  const request = {
+    bootId: gateway.bootId,
+    sessionId,
+    operation: "queue-delete",
+    expectedRevision: actionLive.revision,
+    queuedSubmissionId: id,
+  };
+  if (timing === "missing before the list" || timing === "restored before withdrawal") lose();
+  const listed = await gateway.localRequest(queuePath);
+  expect(listed.status).toBe(200);
+  if (timing === "missing before the list" || timing === "restored before withdrawal")
+    expectHeld((listed.body as { data: unknown }).data);
+  else
+    expect(listed.body).toMatchObject({
+      data: [{ id, status: "pending", actions: { delete: { available: true } } }],
+    });
+  if (timing === "missing after the list") lose();
+  if (timing === "restored before withdrawal") expect(restore()).toBe(true);
+
+  const initial = { ...request, requestId: randomUUID() };
+  const first = await gateway.localRequest("/managed/action", initial);
+  if (timing === "missing after preflight") {
+    expect(lossAtProvider).toBe(false);
+    expect(forwarded).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation: "queue-delete",
+        deviceId,
+        requestId: initial.requestId,
+        publicInputHash: managedActionInputHash(request.operation, request),
+      }),
+    );
+  }
+  let accepted = initial;
+  if (timing.startsWith("missing")) {
+    expect.soft(first.status).toBe(409);
+    const refused = readControlReceipt(f.data, { requestId: initial.requestId, deviceId });
+    expect.soft(refused.status).not.toBe("accepted");
+    expect.soft(persisted()).toEqual(before);
+    expect(f.writes).toHaveLength(frameCount);
+    expectHeld(((await gateway.localRequest(queuePath)).body as { data: unknown }).data);
+    expect(restore()).toBe(true);
+    expect(await gateway.localRequest(queuePath)).toMatchObject({
+      status: 200,
+      body: { data: [{ id, status: "pending", actions: { delete: { available: true } } }] },
+    });
+    expect((await gateway.localRequest("/managed/action", initial)).status).toBe(409);
+    expect(persisted()).toEqual(before);
+    expect(readControlReceipt(f.data, { requestId: initial.requestId, deviceId })).toEqual(refused);
+    accepted = { ...request, requestId: randomUUID() };
+  }
+  const result =
+    accepted === initial ? first : await gateway.localRequest("/managed/action", accepted);
+  expect(result).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+  expect(readControlReceipt(f.data, { requestId: accepted.requestId, deviceId })).toMatchObject({
+    found: true,
+    status: "accepted",
+    operation: "queue-delete",
+    publicInputHash: managedActionInputHash(request.operation, request),
+  });
+  const after = persisted();
+  expect(after.queue.work).toEqual([]);
+  expect(after.queue.settledRequests).toContain(origin);
+  const transfers = forwarded.mock.calls.length;
+  expect(await gateway.localRequest("/managed/action", accepted)).toMatchObject(result);
+  expect(forwarded).toHaveBeenCalledTimes(transfers);
+  expect(persisted()).toEqual(after);
+  expect(f.writes).toHaveLength(frameCount);
+});
+
+it.each(["missing at entry", "lost inside callback"] as const)(
+  "rejects an unverified AGY report removal at the queue commit boundary: %s",
+  async (timing) => {
+    const { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted } =
+      await queuedReportForWithdrawal();
+    const live = await f.live(sessionId);
+    const queue = new SerialSessionQueue(
+      f.data,
+      live.runtimeBootId,
+      () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
+      async () => live,
+      async () => {
+        throw new Error("Unexpected native dispatch");
+      },
+    );
+    const scope = queue.scope(sessionId)!;
+    expect(scope.key).toBe(key);
+    const before = persisted();
+    expect(before.queue.work).toMatchObject([{ id, input: text, workerReportIds: [reportId] }]);
+    const frameCount = f.writes.length;
+    const control = {
+      operation: "queue-delete",
+      sessionId,
+      expectedRevision: live.revision,
+      queuedSubmissionId: id,
+    };
+    const requestId = randomUUID();
+    const receipt = () => readControlReceipt(f.data, { requestId, deviceId });
+    let fault = timing === "lost inside callback";
+    const mutate = vi.fn((state: ClaudeHostState, db: DatabaseSync) => {
+      if (fault) {
+        expect(
+          db
+            .prepare("DELETE FROM worker_report_messages WHERE session_id=? AND proof_id=?")
+            .run(sessionId, origin).changes,
+        ).toBe(1);
+      }
+      state.work = state.work.filter((item) => item.id !== id);
+      state.settledRequests.push(origin);
+      return {};
+    });
+    const write = () =>
+      queue.stateStore.serialCommand(
+        scope,
+        {
+          ...control,
+          requestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          experimentalEnabled: true,
+          serialQueueTarget: key,
+          publicInputHash: managedActionInputHash(control.operation, control),
+        },
+        workspaceId,
+        mutate,
+        false,
+        {
+          sessionId,
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+        },
+      );
+    if (timing === "missing at entry") lose();
+    expect(write).toThrow("control-outcome-unconfirmed");
+    expect(persisted()).toEqual(before);
+    expect(receipt()).toMatchObject({ found: false });
+    if (timing === "missing at entry") expect(restore()).toBe(true);
+    else
+      expect(queue.listForDevice(sessionId, 100, deviceId).data).toMatchObject([
+        { id, status: "pending", actions: { delete: { available: true } } },
+      ]);
+    fault = false;
+    const accepted = write();
+    expect(accepted).toMatchObject({ accepted: true, completed: true });
+    expect(receipt()).toMatchObject({ found: true, status: "accepted" });
+    const after = persisted();
+    expect(after.queue.work).toEqual([]);
+    expect(after.queue.settledRequests).toContain(origin);
+    expect(write()).toEqual(accepted);
+    expect(mutate).toHaveBeenCalledTimes(2);
+    expect(persisted()).toEqual(after);
+    expect(f.writes).toHaveLength(frameCount);
+  },
+);
 
 it.each(["ordinary", "edited"] as const)(
   "projects %s archive discard only for the owning device through the shared gateway",

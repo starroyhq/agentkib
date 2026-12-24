@@ -27,6 +27,7 @@ import {
   isHeldQueueWithdrawalRequest,
   archivedQueueDiscardProof,
 } from "../../sessions/agy-legacy-queue-discard";
+import type { ControlReceiptWrite } from "../../sessions/control-receipts";
 
 type Settle = (id: string, status: "sent" | "not-dispatched" | "unknown", worker?: string) => void;
 export type HostQueueCommand = [
@@ -83,7 +84,7 @@ export function localHostQueueCommand(
     fingerprint,
     deviceId: value.deviceId as string,
   };
-  let preserveDraft = false;
+  let archiveReceipt: ControlReceiptWrite | undefined;
   let applied = false;
   const apply = (state: ClaudeHostState, database: DatabaseSync, settle: Settle) => {
     const previous = replayControlReceiptInTransaction(
@@ -108,7 +109,7 @@ export function localHostQueueCommand(
               item.status === "pending",
           )
         : undefined;
-    preserveDraft = !!(
+    const preserveDraft = !!(
       deleting &&
       scope &&
       isHeldQueueWithdrawalRequest(
@@ -162,21 +163,22 @@ export function localHostQueueCommand(
       (deleting.status === "cancelled" || !state.work.includes(deleting))
     )
       settle(deleting.id, "not-dispatched", receiptSessionId);
-    preserveDraft = !!(
-      discardProof &&
-      result.accepted === true &&
-      result.controlOutcome === "accepted"
-    );
     const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
       ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
-      ...(preserveDraft && {
-        archivedQueueDiscard: discardProof,
-      }),
     });
-    receiptWrite.finish({
-      result,
-      evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },
-    });
+    if (discardProof && result.accepted === true && result.controlOutcome === "accepted") {
+      // Only the queue commit can publish a receipt claiming the preserved draft was cancelled.
+      archiveReceipt = {
+        ...storedCommand,
+        result,
+        evidence: { ...evidence, archivedQueueDiscard: discardProof },
+      };
+    } else {
+      receiptWrite.finish({
+        result,
+        evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },
+      });
+    }
     return result;
   };
   return {
@@ -185,7 +187,9 @@ export function localHostQueueCommand(
     intent:
       scope &&
       (() =>
-        applied ? queueCommandIntent(scope, value, preserveDraft, nativeReorderPrefix) : undefined),
+        applied
+          ? queueCommandIntent(scope, value, archiveReceipt, nativeReorderPrefix)
+          : undefined),
   };
 }
 

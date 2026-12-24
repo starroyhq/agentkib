@@ -13,6 +13,8 @@ import {
 } from "./control-attempt-facts";
 import { personalQueueClaim } from "./queue-dispatch-lineage";
 import { readQueueFact } from "./queue-evidence-row";
+import type { ControlReceiptWrite } from "./control-receipts";
+import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import { readQueuePrivateEvidence, usesQueuePrivateEvidence } from "./queue-private-evidence";
 import {
   serialQueueExecutionModes,
@@ -43,8 +45,8 @@ import {
 import {
   heldAgyDraftIds,
   mayDiscardHeldAgyDraft,
+  mayWithdrawQueueItem,
   queueWorkLifecycle,
-  readAgyQueueArchive,
 } from "./agy-legacy-queue-hold";
 import {
   consumeTransitionPermit,
@@ -75,7 +77,7 @@ export type QueueStoreIntent =
       itemId: string;
       codexWithdrawal?: true;
       control?: ControlBinding;
-      preserveDraft?: true;
+      archiveReceipt?: ControlReceiptWrite;
       proof?: QueueRefusedWithdrawal;
     }
   | { action: "edit"; itemId: string; control: ControlBinding }
@@ -130,6 +132,7 @@ export function authorizeNativeQueueEffect(
   const decision = transitionAuthority({
     kind: "queue-change",
     lifecycle: "active",
+    reportCustody: "verified",
     action: effect === "settle" ? "withdraw" : "recover",
     subject: nativeQueueEffectSubject(native, state, item, change),
     inTransaction: true,
@@ -181,7 +184,7 @@ type ControlBinding = {
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,
-  preserveDraft = false,
+  archiveReceipt?: ControlReceiptWrite,
   nativePrefix?: readonly string[] | null,
 ): QueueStoreIntent | undefined {
   const { operation, requestId, queuedSubmissionId, deviceId, runtimeBootId, expectedRevision } =
@@ -190,9 +193,16 @@ export function queueCommandIntent(
     typeof requestId !== "string" ||
     typeof deviceId !== "string" ||
     typeof runtimeBootId !== "string" ||
-    typeof operation !== "string"
-  )
+    typeof operation !== "string" ||
+    (archiveReceipt !== undefined &&
+      (operation !== "queue-delete" ||
+        !runtimeBootId ||
+        typeof queuedSubmissionId !== "string" ||
+        archiveReceipt.evidence.runtimeBootId !== runtimeBootId))
+  ) {
+    if (archiveReceipt) throw refusals();
     return;
+  }
   const control = {
     scope,
     request: structuredClone(request),
@@ -217,7 +227,7 @@ export function queueCommandIntent(
             action: "withdraw",
             itemId: queuedSubmissionId,
             control,
-            ...(preserveDraft && { preserveDraft: true }),
+            ...(archiveReceipt && { archiveReceipt }),
           }
         : undefined;
     case "queue-pause":
@@ -313,6 +323,109 @@ function readQueueControl(database: DatabaseSync, binding: ControlBinding) {
   )
     return;
   return { evidence, result };
+}
+
+function validArchivedDiscard(
+  database: DatabaseSync,
+  before: ClaudeHostState,
+  changed: ClaudeHostWork | undefined,
+  { itemId, control, archiveReceipt }: Extract<QueueStoreIntent, { action: "withdraw" }>,
+) {
+  if (!control || !archiveReceipt || !changed || changed.id !== itemId) return false;
+  const { requestId, sessionId, deviceId, fingerprint, evidence, result } = archiveReceipt;
+  const target = {
+    ...control.scope,
+    executionMode: serialQueueExecutionModes[control.scope.agent],
+  };
+  const item = before.work.find(({ id }) => id === itemId);
+  return (
+    control.operation === "queue-delete" &&
+    control.request.operation === "queue-delete" &&
+    control.request.queuedSubmissionId === itemId &&
+    control.request.runtimeBootId === control.bootId &&
+    control.request.requestId === requestId &&
+    control.request.sessionId === sessionId &&
+    control.request.deviceId === deviceId &&
+    control.request.serialQueueTarget === target.key &&
+    control.request.expectedRevision === control.revision &&
+    controlReceiptFingerprint(claudeCommandFingerprintInput(control.request)) === fingerprint &&
+    requestId === control.requestId &&
+    sessionId === target.sessionId &&
+    fingerprint === control.fingerprint &&
+    deviceId === control.deviceId &&
+    !!control.bootId &&
+    evidence.runtimeBootId === control.bootId &&
+    evidence.expectedRevision === control.revision &&
+    !personalQueueClaim(database, requestId) &&
+    !!item &&
+    mayDiscardHeldAgyDraft(database, before.work, item, target, deviceId) &&
+    verifiedArchivedQueueDiscard(
+      {
+        request_id: requestId,
+        session_id: sessionId,
+        fingerprint,
+        device_id: deviceId,
+        phase: "resolved",
+        claim_version: 1,
+        evidence: JSON.stringify(evidence),
+        result: JSON.stringify(result),
+      },
+      target,
+      item,
+    ) &&
+    changed.status === "cancelled" &&
+    changed.outcomeUnconfirmed === true &&
+    fieldsOnly(item, changed, ["status", "outcomeUnconfirmed"])
+  );
+}
+
+function insertArchivedDiscard(
+  database: DatabaseSync,
+  scope: string,
+  receipt: ControlReceiptWrite,
+  original: ClaudeHostWork,
+  discarded: ClaudeHostWork,
+) {
+  const result = JSON.stringify(receipt.result);
+  const evidence = JSON.stringify(receipt.evidence);
+  const subject = stableJson([scope, original, discarded, receipt]);
+  const writes = ["queue:item:discard", "command:archive-receipt"];
+  const decision = transitionAuthority({
+    kind: "queue-change",
+    action: "discard",
+    lifecycle: "archived",
+    reportCustody: "verified",
+    inTransaction: database.isTransaction,
+    subject,
+    owned: receipt.deviceId === original.deviceId,
+    writes,
+  });
+  if (decision.effect !== "allow-queue-change") throw refusals();
+  consumeTransitionPermit(decision.permit, "discard", subject, writes);
+  const statement = database.prepare(`INSERT INTO managed_commands
+    (request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version)
+    VALUES(?,?,?,'resolved',?,?,?,1)`);
+  const insert = statement.run(
+    receipt.requestId,
+    receipt.sessionId,
+    receipt.fingerprint,
+    result,
+    receipt.deviceId,
+    evidence,
+  );
+  const stored = personalQueueClaim(database, receipt.requestId);
+  if (
+    insert.changes !== 1 ||
+    !stored ||
+    stored.phase !== "resolved" ||
+    stored.claim_version !== 1 ||
+    stored.session_id !== receipt.sessionId ||
+    stored.device_id !== receipt.deviceId ||
+    stored.fingerprint !== receipt.fingerprint ||
+    stored.result !== result ||
+    stored.evidence !== evidence
+  )
+    throw refusals();
 }
 
 function receiptProvesAdmission(
@@ -471,10 +584,19 @@ function validQueueEffect(
 
   const action = intent.action;
   const control = "control" in intent ? intent.control : undefined;
+  if (control && control.scope.key !== scope) return false;
+  if (action === "withdraw" && intent.archiveReceipt) {
+    return (
+      !added.length &&
+      !removed.length &&
+      changed.length === 1 &&
+      after.revision === before.revision + 1 &&
+      fieldsOnly(before, after, ["work", "revision"]) &&
+      validArchivedDiscard(database, before, changed[0], intent)
+    );
+  }
   const receipt = control && readQueueControl(database, control);
-  if (control && (!receipt || control.scope.key !== scope)) return false;
-  const preservingDiscard = action === "withdraw" && intent.preserveDraft === true;
-  if (preservingDiscard !== (receipt?.evidence.archivedQueueDiscard !== undefined)) return false;
+  if (control && (!receipt || receipt.evidence.archivedQueueDiscard !== undefined)) return false;
   if (
     (action === "settle-codex" || action === "retire") &&
     (!isNativeQueue(intent.native) ||
@@ -494,7 +616,10 @@ function validQueueEffect(
   if (!fieldsOnly(before, after, ["revision", "work", "settledRequests", ...metadata]))
     return false;
   if ((action === "pause" || action === "release") && !after.paused && before.paused) return false;
+  const sessionId = scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":"));
   const archiveScope = (item: ClaudeHostWork) => {
+    if (control)
+      return { ...control.scope, executionMode: serialQueueExecutionModes[control.scope.agent] };
     const origin = item.originRequestId
       ? personalQueueClaim(database, item.originRequestId)
       : undefined;
@@ -507,7 +632,7 @@ function validQueueEffect(
       return;
     return {
       key: scope,
-      sessionId: scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":")),
+      sessionId,
       workspaceId: evidence.workspaceId,
       executionMode: evidence.executionMode,
     };
@@ -522,17 +647,25 @@ function validQueueEffect(
       }).effect === "allow"
     );
   };
+  const mayWithdraw = (item: ClaudeHostWork) =>
+    mayWithdrawQueueItem(
+      database,
+      before.work,
+      item,
+      archiveScope(item) ?? { sessionId, workspaceId: "", executionMode: "" },
+    );
   if (
-    (preservingDiscard &&
-      (changed.length !== 1 ||
-        changed[0]?.id !== intent.itemId ||
-        !fieldsOnly(before, after, ["work", "revision"]))) ||
-    !removed.every(mayAdvance) ||
-    (!preservingDiscard && !changed.every((item) => mayAdvance(oldItems.get(item.id)!)))
+    !removed.every(mayWithdraw) ||
+    !changed.every((item) => {
+      const prior = oldItems.get(item.id)!;
+      return item.status === "cancelled" ? mayWithdraw(prior) : mayAdvance(prior);
+    })
   )
     return false;
   const maySettle = new Set<string>();
+  let preservesCustody = true;
   const allowSettlement = (item: ClaudeHostWork) => {
+    if (!mayWithdraw(item)) preservesCustody = false;
     if (item.originRequestId) maySettle.add(item.originRequestId);
   };
   if (action === "admit") {
@@ -567,7 +700,7 @@ function validQueueEffect(
         return false;
     }
   } else if (action === "withdraw" && removed.length) {
-    if ((!control && !intent.proof) || intent.preserveDraft) return false;
+    if (!control && !intent.proof) return false;
     if (added.length || changed.length || removed.length !== 1 || removed[0]?.id !== intent.itemId)
       return false;
     const item = removed[0];
@@ -630,41 +763,6 @@ function validQueueEffect(
           if (!fieldsOnly(prior, item, ["requiresUpgradeResume"]) || item.requiresUpgradeResume)
             return false;
           break;
-        case "withdraw": {
-          if (!control || !receipt || !intent.preserveDraft) return false;
-          const target = {
-            ...control.scope,
-            executionMode: serialQueueExecutionModes[control.scope.agent],
-          };
-          const archive = readAgyQueueArchive(
-            database,
-            before.work,
-            prior,
-            target,
-            undefined,
-            control.requestId,
-          );
-          if (
-            control.operation !== "queue-delete" ||
-            receipt.result.completed !== true ||
-            receipt.result.queuedSubmission !== undefined ||
-            receipt.evidence.queueProofV1 !== undefined ||
-            !archive ||
-            !mayDiscardHeldAgyDraft(
-              database,
-              before.work,
-              prior,
-              target,
-              control.deviceId,
-              archive,
-            ) ||
-            item.status !== "cancelled" ||
-            item.outcomeUnconfirmed !== true ||
-            !fieldsOnly(prior, item, ["status", "outcomeUnconfirmed"])
-          )
-            return false;
-          break;
-        }
         case "edit":
           if (
             prior.status !== "pending" ||
@@ -828,6 +926,7 @@ function validQueueEffect(
     }
   }
   return (
+    preservesCustody &&
     (action !== "normalize" || after.bootId === before.bootId || after.bootId === intent.bootId) &&
     (action !== "pause" || before.paused === after.paused || after.paused) &&
     validSettledRequests(before.settledRequests, after.settledRequests, maySettle)
@@ -864,17 +963,16 @@ export function beginQueueStoreCommit(
   const checks: (() => boolean)[] = [];
   let lastStage = live;
   let committed = false;
+  let archiveDiscard:
+    | { receipt: ControlReceiptWrite; original: ClaudeHostWork; item: ClaudeHostWork }
+    | undefined;
   return {
     stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
       if (committed || !live() || !lastStage()) throw refusals();
       const record = JSON.stringify(state);
-      const needsDelta =
-        intent?.action === "reorder" ||
-        (intent?.action === "withdraw" &&
-          (intent.preserveDraft === true ||
-            (intent.control &&
-              readQueueControl(database, intent.control)?.evidence.archivedQueueDiscard !==
-                undefined)));
+      const discard = intent?.action === "withdraw" ? intent.archiveReceipt : undefined;
+      if (discard && (!persisted || archiveDiscard)) throw refusals();
+      const needsDelta = intent?.action === "reorder" || discard !== undefined;
       if (record === verified && !needsDelta) return;
       if (persisted) {
         // The same serialized record describes the delta and reaches the SQL row guard.
@@ -916,6 +1014,12 @@ export function beginQueueStoreCommit(
           }
           const stagedIntent = structuredClone(intent);
           checks.push(() => validQueueEffect(database, scope, before, after, stagedIntent));
+          if (stagedIntent.action === "withdraw" && stagedIntent.archiveReceipt)
+            archiveDiscard = {
+              receipt: stagedIntent.archiveReceipt,
+              original: before.work.find(({ id }) => id === stagedIntent.itemId)!,
+              item: after.work.find(({ id }) => id === stagedIntent.itemId)!,
+            };
         }
         persisted = after;
         lastStage = captureManagedWriteEpoch(database);
@@ -927,7 +1031,19 @@ export function beginQueueStoreCommit(
       committed = true;
       if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
         throw refusals();
-      return writeQueueStoreRecord(database, scope, previous, verified);
+      const written = writeQueueStoreRecord(database, scope, previous, verified);
+      if (archiveDiscard) {
+        const { receipt, original, item } = archiveDiscard;
+        const retained = persisted?.work.find(({ id }) => id === item.id);
+        if (!written || !matches(retained, item)) throw refusals();
+        insertArchivedDiscard(database, scope, receipt, original, item);
+        if (
+          database.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(scope)
+            ?.record !== verified
+        )
+          throw refusals();
+      }
+      return written;
     },
   };
 }

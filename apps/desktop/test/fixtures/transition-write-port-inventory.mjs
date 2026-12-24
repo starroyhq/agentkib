@@ -178,6 +178,7 @@ export function findTransitionWritePorts(file, source) {
     const receiver = unwrap(node.callee)?.object;
     const restrictedCommandSink =
       queue ||
+      file === "sessions/queue-store-commit.ts" ||
       file === "sessions/managed-receipt-retention.ts" ||
       /^(?:managed-ledger|message-lead-reports|agents\/antigravity\/(?:control-command|create-first-write|prompt-terminal))\.ts$/u.test(
         file,

@@ -142,7 +142,8 @@ export type TransitionIntent =
   | {
       kind: "queue-change";
       lifecycle: QueueLifecycle;
-      action: "edit" | "withdraw" | "retain" | "recover";
+      reportCustody: QueueReportCustody;
+      action: "edit" | "withdraw" | "retain" | "recover" | "discard";
       subject: string;
       inTransaction: boolean;
       owned: boolean;
@@ -152,6 +153,12 @@ export type TransitionIntent =
       kind: "queue-lifecycle";
       lifecycle: QueueLifecycle;
       action: "advance";
+    }
+  | {
+      kind: "queue-lifecycle";
+      lifecycle: QueueLifecycle;
+      action: "withdraw";
+      reportCustody: QueueReportCustody;
     }
   | {
       kind: "queue-lifecycle";
@@ -204,6 +211,7 @@ export type TransitionAction =
   | "native-write";
 
 export type QueueLifecycle = "active" | "archived" | "discarded";
+type QueueReportCustody = "verified" | "unverified";
 
 export type TransitionEffect =
   | "allow"
@@ -598,12 +606,19 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
         effect:
           intent.lifecycle === "archived" && intent.ownerMatches ? "allow-withdraw" : "reject",
       };
+    if (intent.action === "withdraw" && intent.reportCustody !== "verified")
+      return { effect: "reject" };
     return { effect: intent.lifecycle === "active" ? "allow" : "reject" };
   }
   if ("lifecycle" in intent && intent.lifecycle !== "active") {
     if (intent.kind === "checked-delivery") return { effect: "preserve", transition: "preserve" };
     if (intent.kind === "activation") return { effect: "preserve" };
-    return { effect: "reject" };
+    if (
+      intent.kind !== "queue-change" ||
+      intent.action !== "discard" ||
+      intent.lifecycle !== "archived"
+    )
+      return { effect: "reject" };
   }
   if (intent.kind === "report-draft-effect") {
     const writes = reportDraftWrites(intent.before, intent.after);
@@ -719,7 +734,13 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
   }
 
   if (intent.kind === "queue-change") {
-    if (!intent.inTransaction || !intent.owned) return { effect: "reject" };
+    if (
+      !intent.inTransaction ||
+      !intent.owned ||
+      (intent.action === "discard" && intent.lifecycle !== "archived") ||
+      (intent.action === "withdraw" && intent.reportCustody !== "verified")
+    )
+      return { effect: "reject" };
     return {
       effect: "allow-queue-change",
       permit: issueTransitionPermit(intent.action, intent.subject, intent.writes),

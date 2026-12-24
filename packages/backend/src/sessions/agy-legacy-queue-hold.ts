@@ -85,6 +85,42 @@ export function hasVerifiedAgyReportMembers(
   );
 }
 
+/** Only AGY queues carry independent report members on the original item. */
+export function queueReportCustody(
+  database: DatabaseSync,
+  sessionId: string,
+  item: Pick<ClaudeHostWork, "workerReportIds" | "originRequestId" | "input">,
+): "verified" | "unverified" {
+  if (item.workerReportIds === undefined) return "verified";
+  return typeof item.input === "string" &&
+    item.originRequestId &&
+    hasVerifiedAgyReportMembers(
+      database,
+      sessionId,
+      item.originRequestId,
+      item.input,
+      item.workerReportIds,
+    )
+    ? "verified"
+    : "unverified";
+}
+
+export function mayWithdrawQueueItem(
+  database: DatabaseSync,
+  work: readonly ClaudeHostWork[],
+  item: ClaudeHostWork,
+  scope: HeldAgyQueueScope,
+) {
+  return (
+    transitionAuthority({
+      kind: "queue-lifecycle",
+      action: "withdraw",
+      lifecycle: queueWorkLifecycle(database, work, item, scope),
+      reportCustody: queueReportCustody(database, scope.sessionId, item),
+    }).effect === "allow"
+  );
+}
+
 type Archive = {
   lifecycle: Exclude<QueueLifecycle, "active">;
   localReceiptIds: readonly string[];
@@ -97,7 +133,6 @@ export function readAgyQueueArchive(
   item: ClaudeHostWork | Record<string, unknown>,
   scope: HeldAgyQueueScope,
   history?: QueueEvidenceSnapshot | (() => QueueEvidenceSnapshot),
-  stagedDiscardId?: string,
 ): Archive | undefined {
   const { key, sessionId } = scope;
   const { id, requestId, originRequestId, deviceId } = item;
@@ -161,13 +196,8 @@ export function readAgyQueueArchive(
     return;
   const discards = archivedQueueDiscardRows(database, draft);
   const discard = discards[0];
-  if (discarded || stagedDiscardId) {
-    if (
-      discards.length !== 1 ||
-      !discard ||
-      (stagedDiscardId !== undefined && discard.request_id !== stagedDiscardId) ||
-      !verifiedArchivedQueueDiscard(discard, scope, draft)
-    )
+  if (discarded) {
+    if (discards.length !== 1 || !discard || !verifiedArchivedQueueDiscard(discard, scope, draft))
       return;
   } else if (discards.length) return;
   return {
@@ -321,18 +351,7 @@ export function agyQueueReadCustody(
         archived: true,
         mayDiscard: mayDiscardHeldAgyDraft(database, work, item, scope, deviceId, archive),
       });
-    } else if (
-      item.workerReportIds?.length &&
-      item.originRequestId &&
-      typeof item.input === "string" &&
-      !hasVerifiedAgyReportMembers(
-        database,
-        scope.sessionId,
-        item.originRequestId,
-        item.input,
-        item.workerReportIds,
-      )
-    )
+    } else if (queueReportCustody(database, scope.sessionId, item) === "unverified")
       held.set(item.id, { archived: false, mayDiscard: false });
   }
   return held;

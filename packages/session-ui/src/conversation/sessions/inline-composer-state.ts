@@ -73,9 +73,8 @@ export function isReadOnlyComposerReplacement({
 }
 
 /**
- * Separates confirmed-paused, confirmed-active, and unverified (re-reading or failed read
- * without independent schedule confirmation) queue evidence so stale/failed reads never
- * regress into "automatic execution" promises (F1b).
+ * Confirm execution only from the selected schedule or a fresh, successful queue read.
+ * An initial read without a result gives the same uncertainty as a stale or failed read.
  */
 export function resolveQueuePauseEvidence({
   selectedSchedule,
@@ -95,10 +94,7 @@ export function resolveQueuePauseEvidence({
       ? "paused"
       : "active";
   }
-  if (activeSnapshot?.error || (activeSnapshot && !activeSnapshot.fresh && activeSnapshot.queue)) {
-    return "unverified";
-  }
-  return "active";
+  return "unverified";
 }
 
 export function isComposerDraftEmpty({
@@ -436,6 +432,7 @@ export function useInlineComposerSendPresentation({
   uploads,
   resources,
   localCommandReady,
+  localPanelBlocked,
   writeLockLabel,
   providerDisabled,
   degradedWriteBlocked,
@@ -501,6 +498,7 @@ export function useInlineComposerSendPresentation({
   uploads: readonly { failed?: boolean; result?: unknown }[];
   resources: readonly { available: boolean }[];
   localCommandReady: boolean;
+  localPanelBlocked: boolean;
   writeLockLabel?: string;
   providerDisabled: boolean;
   degradedWriteBlocked: boolean;
@@ -573,6 +571,7 @@ export function useInlineComposerSendPresentation({
     uploads,
     resources,
     localCommandReady,
+    localPanelBlocked,
     writeLockLabel,
     providerDisabled,
     degradedWriteBlocked,

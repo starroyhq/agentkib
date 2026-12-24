@@ -374,7 +374,9 @@ describe("composer sending shortcuts", () => {
   it("queues on a fresh install and steers one follow-up with Command+Enter", async () => {
     runningFixture();
     const { input } = renderComposer("First follow-up");
-    fireEvent.click(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd }));
+    fireEvent.click(
+      screen.getByRole("button", { name: composerSendStateCopy["en-US"].queueAddUnverified }),
+    );
     await waitFor(() => expect(input).toHaveValue(""));
     expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
       text: "First follow-up",
@@ -411,7 +413,9 @@ describe("composer sending shortcuts", () => {
     expect(
       screen.queryByRole("button", { name: sessionCopy["en-US"].steer }),
     ).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd }));
+    fireEvent.click(
+      screen.getByRole("button", { name: composerSendStateCopy["en-US"].queueAddUnverified }),
+    );
     await waitFor(() => expect(input).toHaveValue(""));
     expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith(
       "queue-add",
@@ -459,11 +463,13 @@ describe("composer sending shortcuts", () => {
       );
       const copy = sessionCopy["en-US"];
       const input = screen.getByRole("textbox", { name: doubles.session.t?.message ?? "Message" });
-      const label = preference === "queue" ? copy.queueAdd : copy.steer;
+      const label =
+        preference === "queue" ? composerSendStateCopy["en-US"].queueAddUnverified : copy.steer;
       fireEvent.change(input, { target: { value: "Keep this draft through the failed read" } });
       expect(
         await screen.findByRole("button", {
-          name: previous === "queue" ? copy.queueAdd : copy.steer,
+          name:
+            previous === "queue" ? composerSendStateCopy["en-US"].queueAddUnverified : copy.steer,
         }),
       ).toBeEnabled();
 
@@ -539,7 +545,9 @@ describe("composer sending shortcuts", () => {
       expect(read).toHaveBeenCalledTimes(3);
       await act(async () => vi.advanceTimersByTimeAsync(8000));
       expect(read).toHaveBeenCalledTimes(3);
-      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: composerSendStateCopy["en-US"].queueAddUnverified }),
+      ).toBeEnabled();
       expect(input).toHaveValue("Follow-up");
     } finally {
       vi.useRealTimers();

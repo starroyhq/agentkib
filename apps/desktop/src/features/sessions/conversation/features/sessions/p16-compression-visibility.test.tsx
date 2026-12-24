@@ -15,6 +15,7 @@ import {
   compactionBoundaryScopeText,
   compactionVisibilityCopy,
   compactionVisibilityText,
+  composerSendStateCopy,
   contextUsageCopy,
   createCompactionAttributionEpisode,
   findAttributedCompactionBoundary,
@@ -1361,11 +1362,28 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
 
     const input = screen.getByRole("textbox", { name: state.t.message });
     expect(input).toBeEnabled();
-    expect(screen.getByRole("button", { name: sessionCopy["zh-CN"].queueAdd })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: composerSendStateCopy["zh-CN"].queueAddUnverified }),
+    ).toBeEnabled();
 
     fireEvent.keyDown(input, { key: "Enter" });
     await act(async () => {});
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "next" });
+  });
+
+  it("keeps the compaction banner edit-only for a local panel shortcut", async () => {
+    setupCodexCompacting({ message: "/effort" });
+    const view = renderWithPreference(<DesktopSessionReader />, "queue");
+    await act(async () => {});
+
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toHaveAttribute(
+      "data-compaction-mode",
+      "edit-only",
+    );
+    const input = screen.getByRole("textbox", { name: state.t.message });
+    await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+    expect(input).toHaveValue("/effort");
   });
 
   it("shows queue-alternate when Codex prefers steer, keeps Stop primary, ignores Enter, and queues on Meta+Enter", async () => {

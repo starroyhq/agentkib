@@ -87,7 +87,13 @@ import {
   renderComposerPrimaryAction,
 } from "./inline-composer-parts";
 import { sessionAgentCopy } from "./session-agent-copy";
-import { takeNewSessionDraft } from "./new-session-draft";
+import {
+  firstMessageGrantCurrent,
+  takeNewSessionDraft,
+  useAutoSubmitFirstMessage,
+  type FirstMessageGrant,
+} from "./new-session-draft";
+import type { ControlEvidenceCheck } from "./session-send-admission";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionComposerProps } from "./session-composer-types";
 export type { SessionComposerProps } from "./session-composer-types";
@@ -197,8 +203,6 @@ export function SessionComposer({
         )
       : undefined;
   const separatePlan = provider && "create" in provider && provider.create.planMode === "mode";
-  const composerValue = message;
-  const setComposerText = setMessage;
   const [submitted, setSubmitted] = useState(false);
   const submitPending = useRef(false);
   const [waitingForSettings, setWaitingForSettings] = useState(false);
@@ -227,7 +231,7 @@ export function SessionComposer({
   const fileInput = useRef<HTMLInputElement>(null);
   const composerRoot = useRef<HTMLDivElement>(null);
   const [addMenuScope, setAddMenuScope] = useState<string>();
-  const firstMessage = useRef<{ sessionId: string; text: string; shown?: boolean }>(undefined);
+  const firstMessage = useRef<FirstMessageGrant>(undefined);
   const generation = useRef(0);
   const uploadPermission = !!(
     !providerDisabled &&
@@ -402,7 +406,7 @@ export function SessionComposer({
   const planState = fullAccess ? reportedPlan : { on: false, available: false };
   const planOption = useMemo(() => planSlashOption(locale), [locale]);
   const slash = useSlashCommandMenu({
-    value: composerValue,
+    value: message,
     options: commands.options,
     enabled: commands.enabled && draftReady,
     copy: { label: commands.label, empty: commands.empty },
@@ -454,7 +458,7 @@ export function SessionComposer({
     return () => {
       generation.current++;
     };
-  }, [selected, setComposerText, draftAuthority, restrictedPlan]);
+  }, [selected, setMessage, draftAuthority, restrictedPlan]);
   useEffect(() => {
     if (!restrictedPlan && (!canChooseAttachments || fullAccess)) setAddMenuScope(undefined);
   }, [restrictedPlan, canChooseAttachments, fullAccess]);
@@ -530,7 +534,9 @@ export function SessionComposer({
     loadStartupGoal(draft, draft.send);
     const hasMessage = !!draft.text.trim() || draft.files.length > 0;
     firstMessage.current =
-      draft.send && hasMessage ? { sessionId: selected, text: draft.text } : undefined;
+      draft.send && hasMessage
+        ? { sessionId: selected, text: draft.text, sendBefore: draft.sendBefore }
+        : undefined;
     if (!draft.files.length) return;
     if (uploadPermission) void add(draft.files);
     else {
@@ -626,7 +632,7 @@ export function SessionComposer({
   );
   const latestMessage = useRef(message);
   latestMessage.current = message;
-  const draft = composerValue;
+  const draft = message;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
   const occupiedDraft = useSourceSessionInputBlocked(client, current, access, {
     text: message,
@@ -674,14 +680,24 @@ export function SessionComposer({
   }, [draft, resourceNeedsMessage, selected]);
   const panelShortcut = composerPanelShortcut(draft, localSettings, localGoal);
   const decision = commands.parse(draft);
+  const textOnly = !attachmentIds.length && !resourceIds.length && !historyReferences.length;
+  const localPanel =
+    textOnly &&
+    !!(
+      decision?.panel ||
+      composerPanelShortcut(
+        draft,
+        composerCapabilities.modelRegistered,
+        composerCapabilities.goalRegistered || localGoal,
+      )
+    );
+  const localPanelBlocked = compacting && localPanel;
   const localCommandReady =
     !providerDisabled &&
     !compacting &&
     !readOnlyTerminalWait &&
     draftReady &&
-    !attachmentIds.length &&
-    !resourceIds.length &&
-    !historyReferences.length &&
+    textOnly &&
     (!!panelShortcut ||
       (!settingsOnlyBlocked &&
         !!decision &&
@@ -694,12 +710,13 @@ export function SessionComposer({
             (controlReady ||
               (composerCapabilities.goalDraftOffered &&
                 composerCapabilities.feature("goal-set")?.available !== true))))));
-  async function send(action: "send" | "steer" | "queue-add") {
-    if (degradedWriteBlocked) return;
+  async function send(action: "send" | "steer" | "queue-add", sendBefore?: number) {
+    if (degradedWriteBlocked || !firstMessageGrantCurrent(sendBefore)) return;
     if (
       providerDisabled ||
       !valid ||
       readOnlyTerminalWait ||
+      (localPanel && (compacting || action !== "send")) ||
       (action === "queue-add" && !queueAddReady) ||
       (action === "steer" && !steerReady) ||
       (action !== "send" && followUpRequired && !hasCurrentFollowUpPreference()) ||
@@ -714,11 +731,8 @@ export function SessionComposer({
       (live?.activity === "compacting" && action !== "queue-add")
     )
       return;
-    const plain =
-      action === "send" &&
-      !attachmentIds.length &&
-      !resourceIds.length &&
-      !historyReferences.length;
+    firstMessage.current = undefined;
+    const plain = action === "send" && textOnly;
     const panel = plain
       ? panelShortcut
         ? panelShortcut === "goal"
@@ -754,7 +768,11 @@ export function SessionComposer({
     }
     const direct = action === "send" && (!mapped || mapped.action === "send");
     if (direct ? !directSendReady || !canSend : !controlReady) return;
-    const admissionAtClick = direct ? session.captureControlEvidence?.() : undefined;
+    const evidence = direct ? session.captureControlEvidence?.() : undefined;
+    const admissionAtClick: ControlEvidenceCheck | undefined =
+      sendBefore !== undefined && evidence
+        ? (options) => firstMessageGrantCurrent(sendBefore) && evidence(options)
+        : evidence;
     const refusal = decision?.refusal;
     if (refusal && !(mapped && feature(mapped.action)?.available)) {
       setCommandNotice({
@@ -816,6 +834,11 @@ export function SessionComposer({
         setWaitingForSettings(true);
         const context = snapshotSendDraft();
         settingsRefused = !(await settings);
+        if (
+          sendBefore !== undefined &&
+          (!firstMessageGrantCurrent(sendBefore) || draftEdits.current !== editAtClick)
+        )
+          return;
         if (
           requestGeneration !== generation.current ||
           (admissionAtClick && !admissionAtClick({ send: !workspaceResume }))
@@ -894,7 +917,6 @@ export function SessionComposer({
           else {
             clearUploads();
             setHistoryReferences?.([]);
-            setComposerText("");
             setMessage(keptDraft ?? "");
           }
         }
@@ -955,6 +977,7 @@ export function SessionComposer({
   const canSendFollowUp =
     canAdvanced && !startupGoal && !draftUnknown && valid && !submitted && !readOnlyTerminalWait;
   const canFollowUp = (action: "queue-add" | "steer") =>
+    !localPanel &&
     canSendFollowUp &&
     !session.blocksOutcome?.(action) &&
     (action === "queue-add" ? queueAddReady : !compacting && steerReady);
@@ -978,28 +1001,14 @@ export function SessionComposer({
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
   const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
-  useEffect(() => {
-    const first = firstMessage.current;
-    if (!first) return;
-    if (composerValue === first.text) first.shown = true;
-    if (first.sessionId !== selected || (first.shown && composerValue !== first.text) || error) {
-      firstMessage.current = undefined;
-      return;
-    }
-    if (
-      !first.shown ||
-      !ready ||
-      !valid ||
-      !canSubmit ||
-      followUp ||
-      submitted ||
-      submitPending.current
-    )
-      return;
-    if (!directReady && !runningReady) return;
-    firstMessage.current = undefined;
-    void send(sendTarget);
-  });
+  useAutoSubmitFirstMessage(
+    firstMessage,
+    selected,
+    message,
+    ready && valid && canSubmit && !followUpRequired && !submitted && !submitPending.current,
+    !!error,
+    (sendBefore) => void send("send", sendBefore),
+  );
   const retrySendAction = useRef<() => Promise<unknown> | void>(() => undefined);
   useEffect(() => {
     retrySendAction.current = () => {
@@ -1078,6 +1087,7 @@ export function SessionComposer({
         ready &&
         !occupiedDraft &&
         !startupGoal &&
+        !localPanel &&
         !draftUnknown &&
         !submitted &&
         !readOnlyTerminalWait &&
@@ -1138,6 +1148,7 @@ export function SessionComposer({
     uploads,
     resources,
     localCommandReady,
+    localPanelBlocked,
     writeLockLabel,
     providerDisabled,
     degradedWriteBlocked,
@@ -1229,9 +1240,10 @@ export function SessionComposer({
         editor={{
           id: "message",
           "aria-label": t.message,
-          value: composerValue,
+          value: message,
           onChange: (event) => {
             draftEdits.current++;
+            firstMessage.current = undefined;
             if (event.currentTarget.value.trim()) disarmStopGuard();
             setMessage(event.currentTarget.value);
           },
@@ -1271,10 +1283,8 @@ export function SessionComposer({
           disabled: !uploadPermission || busy || submitted || sendOutcomePending,
           scope: addActionsScope,
           onFiles: (files) => {
-            if (files.length) {
-              disarmStopGuard();
-              if (serialQueue) firstMessage.current = undefined;
-            }
+            if (files.length) disarmStopGuard();
+            firstMessage.current = undefined;
             void add(files);
           },
         }}
@@ -1301,6 +1311,7 @@ export function SessionComposer({
             onRemove={(item) => {
               const target = uploads.find((entry) => entry.key === item.key);
               if (target) void remove(target);
+              firstMessage.current = undefined;
             }}
           />
         }
@@ -1342,7 +1353,10 @@ export function SessionComposer({
                 controlsRef={controls}
                 onPlan={setPlanState}
                 resources={resources}
-                setResources={setResources}
+                setResources={(next) => {
+                  firstMessage.current = undefined;
+                  setResources(next);
+                }}
                 openPhoneFiles={() => fileInput.current?.click()}
                 disabled={providerDisabled || degradedWriteBlocked || busy || submitted || !online}
                 action={primaryAction}
@@ -1448,7 +1462,7 @@ export function SessionComposer({
       )}
       {renderWriteLock?.(
         {
-          text: composerValue,
+          text: message,
           items: [
             ...uploads.map(({ name }) => name),
             ...resources.map(({ name }) => name),
@@ -1470,7 +1484,7 @@ export function SessionComposer({
                 : degradation
             }
             draft={{
-              text: composerValue,
+              text: message,
               files: uploads.flatMap(({ file }) => (file ? [file] : [])),
               references: historyReferences,
             }}

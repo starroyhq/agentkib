@@ -24,11 +24,11 @@
 
 ---
 
-## 2. 全部独立维度与完整取值域（无遗漏声明）
+## 2. 第三轮枚举维度
 
-任何影响发送行为、主按钮状态、状态微条文案、无障碍标签或快捷键提示的因素，均已拆分为以下 **8 个正交独立维度（D1–D8）**；缺失任一维度或任一取值即视为枚举不完备。
+下表保留第三轮的 D1–D8 编号，供各格引用。队内复核在 §6 拆分无法从原坐标唯一推出的状态。
 
-| 维度 | 名称 | 完整取值域 | 源码事实依据 |
+| 维度 | 名称 | 第三轮取值域 | 源码事实依据 |
 | --- | --- | --- | --- |
 | **D1** | **Provider 与队列拓扑** | 1. `claude-code`（`claude-managed`：非串行 `serial:false`、支持 `steer`、`stop-pauses-queue`、`detachDirect` 分离直发；及 `claude-follower` 终端跟随）<br>2. `codex`（`codex-managed`：非串行 `serial:false`、`automatic:true`、支持 `steer`、`stop-pauses-queue`、`ownerHandoff`/`workspaceResume`；及 `codex-follower` 跟随/IPC 不可用）<br>3. `deepseek-harness`（`plugin-bridge`：非串行 `serial:false`、支持 `steer`、含 `dsh-observed` / `dsh-native-status-unknown`）<br>4. `devin`（`devin-print`：串行 `serial:true`、无 `steer`、队列积压/暂停触发 `queueHeld`、队列纯文本/受限附件校验）<br>5. `antigravity`（`acp-managed`：串行 `serial:true`、无 `steer`、队列积压/暂停触发 `queueHeld`、无工作区资源）<br>6. `legacy-or-degraded`（老宿主缺 `stop-pauses-queue` / `queue-list` / `queue-add` / `steer`，或 `basic` / `SessionReadOnly` 只读替代面） | `packages/runtime-protocol/src/session-providers.ts:265-437`、`packages/session-ui/src/agents/session-queue.ts:46-93`、`packages/session-ui/src/agents/{claude-code,codex,deepseek-harness}/queue-panel.ts` |
 | **D2** | **会话轮次与准入阶段** | 1. `idle-allowed`（空闲可直发，含普通直发与 `ownerHandoff`/`workspaceResume` 接管就绪）<br>2. `running`（`live.status === "running"` 或 `serialTurn.kind === "running" \| "starting"`）<br>3. `compacting`（`live.activity === "compacting"`，`send` 与 `steer` 均被阻断，仅 `queue-add` 可用）<br>4. `in-progress`（8 子态：`stopping`、`resuming-queue`、`flushing-settings`、`sending`（普通提交 / 分离直发无回执 / 分离直发正文已有回执）、`uploading`、`verifying`（`unverified` / `settingsOnlyBlocked` / `checkingFollowUp`）、`verifying-busy`、`waiting-stream`；叠加 **U44 时间窗：`0–299ms` 静默 vs `≥300ms` 显形**）<br>5. `blocked`（23 子态：5 状态机围栏 `unlisted`/`workspace`/`authority`/`inconsistent`/`disconnected`、3 退让覆盖 `write-lock`/`degraded`/`outcome-blocked`、权限 `access-denied`、外部占用 `external-owner`、待审批/提问 `waiting-interaction`、停用 `provider-disabled`、运行/压缩无队列 `running-no-queue`/`compacting-no-queue`、队列不可用/草稿不兼容 `queue-unavailable`/`queue-draft-unsupported`、草稿错误 5 态 `draft-attachment-failed`/`draft-resource-invalid`/`draft-capability-blocked`/`draft-too-long`/`draft-occupied`、`other-busy`、`read-only`） | `session-send-admission.ts:165-172`、`composer-send-state.ts:15-58,295-685`、`session-composer.tsx:926-982` |
@@ -106,7 +106,7 @@
 | **C-39** | 任一 Provider（含 `devin`/`antigravity`/`claude-code`/`codex`）· `blocked / access-denied`（含 F5：`full + advancedControl + !device.send` 空闲串行） | 展示精确权限子因（未批准/协议不兼容/控制未启用/无发送权限），空闲串行绝不误报运行中 | 零写请求（`composer-send-state.ts:141-156,519,553,654`） | **一致**（保留） |
 | **C-40** | 任一 Provider · `blocked / external-owner \| waiting-interaction \| provider-disabled \| running-no-queue \| compacting-no-queue \| queue-draft-unsupported \| queue-unavailable \| other-busy \| read-only` | 各子态精确文案 + 壳体悬停提示；终端审批/提问浮动条已显时 `waiting-interaction` 去重；`provider-disabled`/`read-only` 过滤未知原始错误码不泄露；`other-busy` 300ms 延迟 | 均禁发送；`running-no-queue` 若 `stopAllowed` 保留可用 `■ Stop`；`queue-draft-unsupported` 保稿供移除附件或等轮末直发 | **一致**（保留） |
 | **C-41** | 任一 Provider · `blocked / draft-too-long \| draft-resource-invalid \| draft-attachment-failed \| draft-capability-blocked \| draft-occupied` | 16 KiB 路由 16,000 ASCII 可发，16,001 / 16,385 / 15,999+480 历史引用报 `draft-too-long`（red）；失效历史引用显 `draft-resource-invalid`（工作区资源失效与浮动提示去重）；附件失败 red；草稿占用 muted | 复用 `historyMessageText`/`referencesWithinBudget`/`sessionMessageFits`/`historyReferenceUnavailable`，零提交且完整保留原稿 | **一致**（保留） |
-| **C-42** | 任一 Provider · `resourceNeedsMessage`（仅有工作区资源、无正文/附件/历史引用）· Enter/鼠标 | 初始不弹警告，Enter/鼠标点击后浮动提示「请先输入消息再发送」 | `canPromptForMessage=true`，触发 `setPromptForMessage(true)`，零宿主请求（`session-composer.tsx:968,1233`） | **一致**（保留） |
+| **C-42** | 任一 Provider · `resourceNeedsMessage`（仅有工作区资源、无正文/附件/历史引用）· Enter/鼠标 | 初始无警告，细指针 Enter 后提示「请先输入消息再发送」；鼠标侧发送按钮维持禁用 | Enter 经 `canPromptForMessage` 显式显示提示；鼠标点击禁用按钮与 Enter 均零宿主写请求（`session-composer.tsx`、`inline-composer-parts.tsx`） | **现状**（保持既有行为，鼠标端提示可达性留产品确认） |
 
 ### 3.5 结构上不可达格清单（明确拦截条件）
 
@@ -141,7 +141,7 @@
 | **O-11** | **§6.6 桌面返回与分离式在途**：前端先反映本地接管与摆放；超时保留未知，不让延迟回包清掉后写草稿 | C-32、C-33、C-38 | **一致** | 托管 Claude 分离式直发（F3）在途显示 `in-progress / sending`、保持编辑区可写、正文有同请求回执时输入区文字条退让；`draftEdits` 与 `generation` 守卫防止迟到回包覆盖后写草稿；未确认结果遵循 U118 保留原稿且绝不自动重发。 |
 | **O-12** | **§4 & §7 队列控制、暂停实例与分层恢复**：旧 Resume 不解新暂停；单卡操作不解整队暂停；暂隐提示不等于解锁；无自动通解；Send all 批派 | C-05、C-11、C-12、C-32 | **一致（局部差异）** | AgentKib 通过 `useQueuePauseGeneration` + `queueResumeEvidenceChanged` + `queueWriteGrant` 保证旧点击不能解新暂停、单卡编辑/删除不解整队暂停、且将暂停证据严格三分（`active`/`paused`/`unverified`）。差异：AgentKib 无“Send all”一键批派按钮，暂停由宿主按 `stop-pauses-queue` 或显式 `queue-pause` 控制。 |
 | **O-13** | **§8 移动端待发与离线自动补发**：手机端维护本地离线队列，重连后按序自动单飞补发；长按发送按钮切换 Queue/Steer | D6（`enter-coarse` / `web`）、C-37 | **刻意差异** | **理由**：Orca §9 明确“未见本仓批准手机离线自动补发，不照移”。AgentKib 配对 Web 离线时恒入 `blocked / disconnected` 完整保稿，重连后必须由用户手动点击发送；粗指针触屏 Enter 换行、点按钮提交，不新增离线本地自动队列或长按菜单协议。 |
-| **O-14** | **§9.1 ready 空闲有暂停积压**：空稿只说明原队列受暂停；非串行输入后直发；同会话区分暂停直发（1 帧）与未暂停积压（`queued` 0 帧） | C-04、C-05、C-06 | **一致** | 本轮保留 F1 原修并补齐 S2 同会话 Claude 未暂停积压 `queued` 回执 vs 暂停直发 1 帧的端到端对照测试。 |
+| **O-14** | **§9.1 ready 空闲有暂停积压**：空稿只说明原队列受暂停；非串行输入后直发；同会话区分暂停直发（1 帧）与未暂停积压（`queued` 0 帧） | C-04、C-05、C-06 | **一致** | 本轮保留 F1 原修并保留两层 S2 常跑，一层核请求及受控回执，一层核真实账本的入队与旁路。独立宿主探针另核原生帧，范围见 §6.3。 |
 | **O-15** | **§9.2 queue 忙且允许两种动作**：同会话从空稿到有稿，两偏好走 Enter/按钮/反向键；主选插话只承诺加当前轮；日文写清被暂停的是队列 | C-13～C-21、C-23、C-24 | **一致（本轮 F1a + M-05/06/09 补齐）** | 彻底消除 F1a（含日文主语与空稿首选插话错位），并补齐主动作受限而反向键可用（C-23/C-24）及暂停/未确认副标对齐（C-16/C-20/C-21）。 |
 | **O-16** | **§9.3 queue 串行积压或压缩**：读取中、读取失败、确认暂停、已释放四分支分开；缺新鲜证据说“加入队列，执行状态待确认”绝不说“将自动执行”；压缩期间偏好插话仅反向键入队且不承诺自动执行 | C-07～C-12、C-25、C-26 | **一致（本轮 F1b + M-04 + M-07 补齐）** | 引入 `QueuePauseEvidence` 三态与 `queue-unverified`（40/40 子态），修复空闲串行空稿误称运行中（M-04）、重读挂起/失败误报自动执行（F1b）、以及压缩中偏好插话空稿/暂停/未确认提示（M-07）。 |
 | **O-17** | **§9.4 in-progress 设置保存、上传、发送、恢复**：进度只占实际冲突动作；本地面板命令在 0/299/300/301ms 及完成后分别核 Enter 与鼠标；上传未完成禁漏附件；回执让位正文；恢复成功核实际队列 | C-28～C-36 | **一致（本轮 F4a + M-08 + M-10 补齐）** | 桌面与配对 Web 均在 0/299/300/301ms 及完成后验证 `/model` 鼠标与键盘；修复 `en-US` `progressSettingsWait` 措辞与 `uploading` 偏好分流。 |
@@ -151,7 +151,7 @@
 
 ## 5. 全矩阵变异见证矩阵（改掉对齐校验必使对应格转红）
 
-> 任务卡 011 要求：“每格变异见证：改掉行为对齐校验应使该格测试转红”。下列 **18 组定向内存单点变异**（覆盖 R2 原 10 项 + 本轮枚举新增的 8 项核心行为对齐校验，映射全部 42 格与 40 子态），交付前逐项在独立 `--no-cache --no-fsModuleCache` Vitest 进程中运行并记录精确红灯数，绝不修改磁盘上的产品代码：
+> 任务卡 011 要求：“每格变异见证：改掉行为对齐校验应使该格测试转红”。第三轮记录的 18 组变异映射 29 个明列格号。语言变异只验证词条选择。§6 单独登记剩余格的动作、请求或结算见证。
 
 | 变异号 | 破坏的行为对齐校验 | 覆盖矩阵格 | 预期转红的测试目标 |
 | --- | --- | --- | --- |
@@ -173,3 +173,74 @@
 | **V-16** | **【M-07 专属】**压缩中 `runningAction==="steer"` 忽略 `queuePaused` 或空稿回退 `queueEmptyQueue` | C-25, C-26 | 压缩中×两偏好×三暂停态空稿/有稿 + Enter/反向键测试转红 |
 | **V-17** | **【M-08 专属】**`localCommandReady` 移除 `!compacting && !readOnlyTerminalWait` 守卫 | C-31 | 压缩中 `/model` 不得亮灯成 `ready-command` 测试转红 |
 | **V-18** | **【M-09 / M-10 专属】**`alternateHint` 忽略 `queuePauseState` 或 `en-US` `progressSettingsWait` 退回 `"Sending resumes"` 或 `uploading` 忽略 `steer` 偏好 | C-16, C-20, C-30, C-35 | 暂停副标、英文设置文案、上传×插话偏好测试转红 |
+
+## 6. 队内续轮的等价判据与枚举补齐
+
+一格的预期取实际载体、可用入口、请求操作和次数、正文与附件、排队与回执、草稿去向的组合。四语在各词条中表达同一含义。一次测试可覆盖多个格，但要有可定位的独立断言。通过 GitHub 或渲染了全部子态只说明该层现状。
+
+### 6.1 补充分区
+
+| 维度 | 可区分取值 | 分割依据 |
+| --- | --- | --- |
+| D3 暂停证据 | 没有开始读、首读在途且从无快照、重读在途且仅有旧值、失败、有效快照确认暂停或可运行、独立调度确认暂停或结束 | 在途与失败都可能无可用证据，只有当前会话的新鲜列表或独立调度能支持确定语气。首读缺证与重读缺证用不同输入组成。列表权限与加项权限分别判断。 |
+| D5 操作对象 | 空稿、纯文字、裸 `/model`、裸 `/effort`、裸 `/goal`、带参命令、原生文本、附件或引用混合稿、仅资源 | 先分辨操作对象，再核面板是否可开。三条裸命令按各自面板分开，不从关闭面板推断可入队。带参命令、混合稿仍由各自解析和草稿规则决定。 |
+| D6 入口 | 主钮、细指针 Enter、触屏 Enter、反向键、已授权交接而无按键 | 按键之外还要覆盖交接。输入法组合期、候选菜单先消费和禁止重复提交均属于入口门控。 |
+| D8 独立许可 | 普通写权、设备和宿主的加项/插话/恢复许可、上传许可、排队附件类别、设置及目标面板可操作 | 可上传与可入队是不同事实。串行路径再区分纯文字、支持图片、支持任意文件。无类别或未能确定上传结果的类别时，进度提示限于已知事实。 |
+| D9 稿件来源与归属 | 手录或本地保留、恢复的未派发稿、未知或在途、创建携带首稿、明确手动交接、当前稿被更改、相同文本但会话或所有者已换 | 相同文本不会合并请求授权。原会话仍在途或未知的稿件依旧使用原来的核对入口。 |
+| D10 创会自动首发许可 | 无许可、仅手动、首次接手时尚有效、首次接手已过期、接手时有效但等待期间到期 | 新建授权只可消费一次。过期或被取消的稿只手动发。输入框就绪、重新联网、上传完成和允许写入都不会为旧稿新发一次授权。 |
+| D11 回执后果 | 尚无写请求、本地面板打开、明确拒绝、已接受直发或插话、已入队、结果未知、迟到回执对应旧请求 | 无写请求和保稿都要测。收到入队回执只能确认被收进队列。宿主端原生帧需由真实宿主探针另证，受控桥只证明发了哪笔请求及其回显。 |
+
+### 6.2 新增等价格
+
+| 格号 | 条件与变化 | 文案承诺 | 实际入口及结果 |
+| --- | --- | --- | --- |
+| C-43 | 队列可加项，首读挂起，无旧快照、无独立调度 | 可加入，执行状态待确认 | 入队仍允许。回包确认暂停时，文案转暂停，不自行恢复。 |
+| C-44 | 首读挂起，有当前独立暂停调度 | 可加入暂停队列 | 入队，暂停保持。与从无计划证据分开。 |
+| C-45 | 首读挂起，有当前独立可运行或结束暂停调度 | 按已知队列状态表达 | 仍按队列许可判定，读取挂起不会撤销独立证据。 |
+| C-46a/b/c | 压缩中，分别是裸 `/model`、`/effort`、`/goal`，有或无队列许可，主钮、Enter、反向键 | 面板受阻，保留命令 | 0 次宿主写，保留原稿。已知本地命令不退为正文。 |
+| C-47 | 同一压缩会话换成普通文字 | 仅承诺许可范围内的排队动作 | 允许的入口发 1 笔 `queue-add`，无写权限入口 0 笔。 |
+| C-48a/b/c | 非压缩的三条裸命令，有各自本地面板许可 | 可开面板 | 主钮或 Enter 打开对应面板，0 次消息或队列写。 |
+| C-49 | 串行附件上传中，能加项也能上传，但未授予当前附件类型 | 只报上传进度 | 上传待定或完成均不可把该稿作纯文本入队，保持附件。 |
+| C-50 | 同一附件类型有已核实的队列许可，上传完成 | 可以加入队列；自动执行与否取独立暂停证据 | 允许的入口发一笔完整 `queue-add`，带原附件 ID。 |
+| C-51 | 在权限稳定时取得尚有效的创建首稿，允许写入，无按键 | 可按创建时所选方式发出 | 只自动提交一次，按回执结算。 |
+| C-52 | 首稿取得时已经过期，或明确要求手动，无按键 | 可手动发送 | 允许写入后零自动请求，保原稿，用户手动才发送。 |
+| C-53 | 首稿取得时有效，随后等待许可、附件上传或设置保存跨过期限 | 可手动发送 | 允许写入后零自动请求，保留原稿及成功上传。 |
+| C-54 | 普通离线稿恢复连接、交接来源换代或被用户改写 | 可手动发送或按当前阻断说明 | 零自动派发。迟到回执只核原请求。 |
+| C-55 | 发起创会时取得首发授权，创建回执延迟到 60 秒边界前后 | 按发起时间核原授权 | 期限内至多一次；期满后回执只交付手动稿。收到回执不会重置时限。 |
+| C-56 | 仍在授权期内，但首次可操作时实际主动作已变为排入串行积压 | 显示当前可排队 | 自动首发许可不转换为自动入队。明确按键仍可传入同一草稿。 |
+
+
+### 6.3 原矩阵剩余 13 格的反向见证
+
+在隔离树 `f5d839a42` 只替换四态测试文件，先跑四态组件 50/50、触屏及纯资源 2/2、Claude 宿主账本 1/1。每次只改表中指定逻辑，独立启动相应 Vitest 用例并恢复源文件。C-13 与 C-17 使用同一变异，两个偏好各有一次实际停止调用断言。测试锚点使用文件和用例名，避免行号随插入用例漂移。
+
+| 变异 | 格号 | 最小改动 | 实际转红锚点 |
+| --- | --- | --- | --- |
+| V-19 | C-01 | `session-composer.tsx` 令草稿校验接受空白 | 四态 **C-01**。跨四个入口本该零写，实际调用 `control` 一次。 |
+| V-20 | C-02 | `session-composer-input.tsx` 令粗指针 Enter 也发送 | `session-composer.test.tsx` **keeps coarse-pointer Enter**。原本不消费的 Enter 被提交。细指针 Enter 与鼠标同路由另由 **submits Enter through the same form path** 核请求。 |
+| V-21a/b | C-03 | 从 `composer-send-state.ts` 移除主控接管态；另从 `session-composer.tsx` 省略续接确认转发 | 四态 **C-03** 三条转红。Enter/点击分别核 `send`。续接按钮提交 `send`，并把会话、确认函数和票据交给同一意图。 |
+| V-22a/b | C-04 | `session-control.ts` 将 `allowQueue` 改为 false；另将 `queue-personal-send.ts` 的入队回执改成 accepted 状态 | 四态 **S2: contrasts idle Claude** 断言实际请求字段不符；`composer-send-behavior-host-contrast.test.ts` 断言真实账本控制的入队回执不符。 |
+| V-23 | C-06 | `queue-personal-send.ts` 移除手停队列不接受新项的守卫 | 同一 Claude 账本对照在手停支转红，应返回旁路提示时误追加了新项。停止后暂停与旧项维持另有同用例断言。 |
+| V-24 | C-10 | `inline-composer-parts.tsx` 令恢复主钮无动作 | 四态 **C-10** 的 Devin、Antigravity 都只收到文字入队，缺本应由空稿点击产生的 `queue-resume`。空稿 Enter 和反向键均不能恢复。 |
+| V-25 | C-12 | `inline-composer-state.ts` 丢弃独立暂停计划 | 四态 **F1b (C-11/12/21)**。重读不可核时转成“待确认”，与有效暂停证据矛盾。正常对照点击请求是同正文的 `queue-add`。 |
+| V-26 | C-13、C-17 | `inline-composer-parts.tsx` 令停止主钮无动作 | 四态 **empty draft only stops on click** 两个偏好各转红。Enter 和反向键零请求，显式点击应只调用 `stop` 一次。 |
+| V-27 | C-18 | `session-composer.tsx` 保留插话呈现，但把实际派发操作改为入队 | 四态 **C-18**。Enter 和点击本应为 `steer`，第三笔反向键必须为 `queue-add`，核操作、正文与轮号。 |
+| V-28 | C-27 | `inline-composer-parts.tsx` 仅在偏好待核时使停止按钮无动作 | 四态 **F4 (C-27)**。按钮看似可用，但点击缺一次 `stop`。同用例锁定零发送和未改稿。 |
+| V-29 | C-34 | `session-composer.tsx` 刷设置拒绝后仍调用发送 | 四态 **shows immediate progress**。设置在途不允许重复提交，拒绝回包后应保稿且零写，变异令发送调用出现。 |
+| V-30 | C-42 | `session-composer.tsx` 纯工作区资源时丢弃正文必填提示 | `session-composer.test.tsx` **does not send file references**。原本需要显式提示，变异后找不到提示。原头隔离对照另核鼠标按钮禁用、点击无提示且零写。 |
+
+原矩阵 §5 记录 29 个不同格，§6.3 增加剩余 13 个不同格的 14 次反向干预。映射覆盖 C-01 至 C-42；变异证明列举的具体错误能被检出。C-04/C-06 的受控桥只证明请求和前端对回执的响应，SQLite 只证明入队决策、回执和待发项。同一宿主的原生正文帧 0/1/1 来自第三轮独立探针，记录在本地复审 `designs/reviews/2026-12-24-rev-1211.md:248`。
+
+### 6.4 新区分的验收锚点
+
+| 格号 | 实测及反向见证 |
+| --- | --- |
+| C-43 | `composer-queue-evidence.test.tsx` 的 Codex、Devin、Antigravity 首读显式挂起。零自动写，主钮发一笔正确正文，首读返回后按实际暂停态更新。只撤销首次无证据守卫，3 格转红，独立调度对照仍绿。 |
+| C-44、C-45 | `composer-queue-evidence.test.tsx` **first read pending with independent schedule** 配对用例。首读保持挂起，分别确认暂停或可运行调度，只发同正文的一笔 `queue-add`，零直发或恢复。V-31a/b 各单撤对应计划判断，一个转红、另一个通过。C-12 另证读失败下独立暂停计划有效。 |
+| C-46a/b/c、C-47 | 桌面 `session-composer.test.tsx` 和配对 Web `composer-host-copy.test.tsx` 覆盖压缩中三条裸命令、排队许可开关及三入口。Web 核实际客户端请求为零及稿件保留。仅撤命令分类，Web 18 格转红，普通正文及本地面板的 6 个对照仍绿。 |
+| C-48a/b/c | Web 正常运行时打开对应的三个本地面板，宿主消息写入为零。桌面保留同类设置待写时的本地面板点击与键盘见证。 |
+| C-49、C-50 | `composer-queue-evidence.test.tsx` × Devin、Antigravity。覆盖无类型许可、允许图片、宿主回传非图片类型、允许普通文件。只撤销上传时检查队列附件资格，8 格转红。 |
+| C-51、C-52、C-53 | `session-composer.test.tsx` 核实 59,999 ms 有效、60,000/70,000 ms 转为手动、首次打开时已过期、明确手动、上传或设置完成后过期，分别断言原正文、附件 ID 与写入次数。V-32a 使接手后期限恒为有效，4 格转红。V-32b 忽略手动标记，1 格观察到未点击即发送。 |
+| C-54 | `session-composer.test.tsx` 的编辑首稿、宿主启动代变化、未知回执保稿分别取证。工作区与设备切换仍由既有草稿域边界重置。 |
+| C-55 | 桌面 `NewSessionComposer.test.tsx` 与 Web `new-session-composer.test.tsx` 用显式回执等待，分别核 59,999 ms 沿用原截止时间，60,000 ms 交付手动稿。恢复用回执时间发授权时，两端各 2 格转红。 |
+| C-56 | `session-composer.test.tsx` 的 **while a serial backlog owns** 先读入积压，随后开放发送。核自动直发和自动入队均为零，Enter 只入队一笔。V-33 恢复按当时默认动作自动提交，明确按键前即收到 `queue-add`。 |

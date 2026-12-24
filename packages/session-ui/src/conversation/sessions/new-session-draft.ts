@@ -1,3 +1,4 @@
+import { useEffect, type RefObject } from "react";
 import type { NewSessionDraft } from "../../new-session-draft";
 import { newSessionAgentOf } from "../../agents/session-creation";
 import type { NewSessionAgent } from "../../new-session";
@@ -7,7 +8,7 @@ import type { NewSessionAgent } from "../../new-session";
  * session; the session's own composer sends this, so a message that cannot go out yet stays there
  * as its draft. Held in memory only, like any unsent draft.
  */
-/** A first message goes out by itself only this soon after it was written. */
+/** A first message goes out by itself only this soon after the create gesture. */
 const SEND_WINDOW_MS = 60_000;
 const drafts = new Map<string, { draft: NewSessionDraft; at: number; manual?: boolean }>();
 
@@ -41,12 +42,54 @@ export function takeNewSessionDraft(
   sessionId: string,
   now = Date.now(),
   manualScope?: string,
-): (NewSessionDraft & { send: boolean }) | undefined {
+): (NewSessionDraft & ({ send: false } | { send: true; sendBefore: number })) | undefined {
   const scoped = manualScope ? JSON.stringify([manualScope, sessionId]) : undefined;
   const key = scoped && drafts.has(scoped) ? scoped : sessionId;
   const offer = drafts.get(key);
   drafts.delete(key);
-  return offer && { ...offer.draft, send: !offer.manual && now - offer.at < SEND_WINDOW_MS };
+  if (!offer) return;
+  const sendBefore = offer.at + SEND_WINDOW_MS;
+  return !offer.manual && now < sendBefore
+    ? { ...offer.draft, send: true, sendBefore }
+    : { ...offer.draft, send: false };
+}
+
+export type FirstMessageGrant = {
+  sessionId: string;
+  text: string;
+  sendBefore: number;
+  shown?: boolean;
+};
+
+export function firstMessageGrantCurrent(sendBefore: number | undefined) {
+  return sendBefore === undefined || Date.now() < sendBefore;
+}
+
+/** Consume the grant before dispatch. An expired or edited handoff stays a manual draft. */
+export function useAutoSubmitFirstMessage(
+  grant: RefObject<FirstMessageGrant | undefined>,
+  sessionId: string,
+  text: string,
+  ready: boolean,
+  failed: boolean,
+  submit: (sendBefore: number) => void,
+) {
+  useEffect(() => {
+    const first = grant.current;
+    if (!first) return;
+    if (first.text === text) first.shown = true;
+    if (
+      first.sessionId !== sessionId ||
+      (first.shown && first.text !== text) ||
+      failed ||
+      !firstMessageGrantCurrent(first.sendBefore)
+    ) {
+      grant.current = undefined;
+    } else if (first.shown && ready) {
+      grant.current = undefined;
+      submit(first.sendBefore);
+    }
+  });
 }
 
 /** The workspace and Agent the last new session used, the composer's next default. */

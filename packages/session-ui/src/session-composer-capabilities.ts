@@ -175,6 +175,7 @@ export function sessionComposerCapabilities({
     reservesPermissionSlot:
       !settingsAccessDenied &&
       (slots?.permissionPicker ?? settingsSlots?.permissionPicker) === true,
+    goalRegistered: provider?.composer?.goal === true,
     goalReadable,
     goalDraftOffered,
     goalOffered: slots?.goal === true || goalReadable || goalDraftOffered,

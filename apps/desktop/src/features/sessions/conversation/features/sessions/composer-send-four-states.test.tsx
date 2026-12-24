@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-l
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  REMOTE_ERROR_CODES,
   WebClient,
   type Access,
   type ConversationClientBridge,
@@ -26,6 +27,7 @@ import {
   type InteractionLocale,
   type SendAdmissionPhase,
   type SendWhileRunning,
+  type SessionPlatform,
 } from "@agentkib/session-ui";
 import { claimSourceSessionInput } from "../../../../../../../../packages/session-ui/src/session-continuation-drafts";
 import { useDeferredSessionRefresh } from "../../../../../../../../packages/session-ui/src/conversation/sessions/use-deferred-session-refresh";
@@ -33,12 +35,17 @@ import { SessionComposer } from "@/features/sessions/conversation/desktop-sessio
 import { sessionCopy } from "../../session-copy";
 import { useSessionController, type SessionController } from "../../desktop-session-controller";
 
+type WorkspaceResumeConfirmation = NonNullable<
+  NonNullable<SessionPlatform["desktop"]>["confirmWorkspaceResume"]
+>;
+
 const doubles = vi.hoisted(() => ({
   session: {} as Partial<SessionController>,
   control: vi.fn(),
   runSessionAction: vi.fn(),
   upload: vi.fn(),
   open: vi.fn(),
+  confirmWorkspaceResume: undefined as WorkspaceResumeConfirmation | undefined,
   flushModelDraft: undefined as (() => Promise<boolean> | undefined) | undefined,
   setResources: undefined as ((resources: SessionResource[]) => void) | undefined,
 }));
@@ -50,36 +57,68 @@ vi.mock("../../desktop-session-context", () => ({
     return { ...doubles.session, message, setMessage } as SessionController;
   },
 }));
-vi.mock("@agentkib/session-ui", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@agentkib/session-ui")>()),
-  useSessionPanels: () => null,
-  SessionContextUsageGauge: () => null,
-  SessionComposerControls: ({
-    action,
-    controlsRef,
-    setResources,
-  }: {
-    action: ReactNode;
-    controlsRef?: {
-      current: {
-        open: () => boolean;
-        plan: () => boolean;
-        flushModelDraft?: () => Promise<boolean> | undefined;
-      } | null;
-    };
-    setResources: (resources: SessionResource[]) => void;
-  }) => {
-    doubles.setResources = setResources;
-    if (controlsRef) {
-      controlsRef.current = {
-        open: (target?: string) => doubles.open(target),
-        plan: () => false,
-        flushModelDraft: () => doubles.flushModelDraft?.(),
+vi.mock("@agentkib/session-ui", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@agentkib/session-ui")>();
+  return {
+    ...original,
+    SessionPlatformProvider: ({
+      platform,
+      children,
+    }: Parameters<typeof original.SessionPlatformProvider>[0]) => (
+      <original.SessionPlatformProvider
+        platform={
+          platform.kind === "desktop" && doubles.confirmWorkspaceResume
+            ? {
+                ...platform,
+                desktop: {
+                  ...(platform.desktop ?? {
+                    isMacOS: false,
+                    requestBridge: vi.fn(),
+                    openExternal: vi.fn(),
+                    components: {
+                      Badge: () => null,
+                      DialogDescription: () => null,
+                      Switch: () => null,
+                    },
+                  }),
+                  confirmWorkspaceResume: doubles.confirmWorkspaceResume,
+                },
+              }
+            : platform
+        }
+      >
+        {children}
+      </original.SessionPlatformProvider>
+    ),
+    useSessionPanels: () => null,
+    SessionContextUsageGauge: () => null,
+    SessionComposerControls: ({
+      action,
+      controlsRef,
+      setResources,
+    }: {
+      action: ReactNode;
+      controlsRef?: {
+        current: {
+          open: () => boolean;
+          plan: () => boolean;
+          flushModelDraft?: () => Promise<boolean> | undefined;
+        } | null;
       };
-    }
-    return <>{action}</>;
-  },
-}));
+      setResources: (resources: SessionResource[]) => void;
+    }) => {
+      doubles.setResources = setResources;
+      if (controlsRef) {
+        controlsRef.current = {
+          open: (target?: string) => doubles.open(target),
+          plan: () => false,
+          flushModelDraft: () => doubles.flushModelDraft?.(),
+        };
+      }
+      return <>{action}</>;
+    },
+  };
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -254,6 +293,7 @@ describe("composer send four-state presentation", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     localStorage.removeItem("agentkib.send-while-running");
+    doubles.confirmWorkspaceResume = undefined;
     doubles.flushModelDraft = undefined;
     doubles.setResources = undefined;
     doubles.open.mockReset().mockReturnValue(false);
@@ -269,6 +309,66 @@ describe("composer send four-state presentation", () => {
   });
 
   describe("state 1: ready (ready-empty, ready-direct, ready-command, ready-handoff)", () => {
+    it("C-01: empty text dispatches nothing via Enter, alternate Enter, click or submit", async () => {
+      const { form, input, primaryButton } = renderComposer("   ");
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+        fireEvent.click(primaryButton()!);
+        fireEvent.submit(form);
+      });
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(primaryButton()).toBeDisabled();
+    });
+
+    it.each(["Enter", "click"] as const)(
+      "C-03: Codex owner handoff dispatches send via %s",
+      async (gesture) => {
+        doubles.session.live = { ...doubles.session.live!, ownerHandoff: true };
+        const { form, input, primaryButton } = renderComposer("接管并发送");
+        expectMountedState(form, "ready", "ready-handoff");
+        await act(async () => {
+          if (gesture === "Enter") fireEvent.keyDown(input, { key: "Enter" });
+          else fireEvent.click(primaryButton()!);
+        });
+        expect(doubles.control).toHaveBeenCalledTimes(1);
+        expect(doubles.control.mock.calls[0]?.[0]).toBe("send");
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      },
+    );
+
+    it("C-03: workspace resume forwards the confirmation for the selected Codex session", async () => {
+      const confirmWorkspaceResume = vi
+        .fn<WorkspaceResumeConfirmation>()
+        .mockResolvedValue({ session: "resume-ticket" });
+      doubles.confirmWorkspaceResume = confirmWorkspaceResume;
+      doubles.session.canSend = false;
+      doubles.session.live = {
+        ...doubles.session.live!,
+        sendEnabled: false,
+        sendDisabledReason: REMOTE_ERROR_CODES.nativePolicySandboxTmpdirMismatch,
+      };
+      const view = renderComposer("在工作区内继续");
+      expectMountedState(view.form, "ready", "ready-handoff");
+      await act(async () => fireEvent.click(view.primaryButton()!));
+      expect(doubles.control).toHaveBeenCalledTimes(1);
+      expect(doubles.control.mock.calls[0]?.[0]).toBe("send");
+      const context = doubles.control.mock.calls[0]?.[5];
+      const intent = { operation: "send", sessionId: "session" };
+      const stillCurrent = vi.fn(() => true);
+      expect(await context.confirmWorkspaceResume(intent, stillCurrent)).toEqual({
+        session: "resume-ticket",
+      });
+      expect(confirmWorkspaceResume).toHaveBeenCalledExactlyOnceWith(
+        intent,
+        [{ id: "session" }],
+        "zh-CN",
+        expect.any(Function),
+      );
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    });
+
     it("stays quiet on ready-empty, ready-direct, ready-command, and ready-handoff with ArrowUp icon", () => {
       const { form, input, statusBar, primaryButton } = renderComposer("");
       expectMountedState(form, "ready", "ready-empty");
@@ -314,7 +414,46 @@ describe("composer send four-state presentation", () => {
   });
 
   describe("state 2: queue / follow-up and F1 continuous same-session regressions", () => {
-    it("uses ListPlus icon for queue-auto and CornerDownRight icon for queue-steer during a running turn", async () => {
+    it.each([
+      ["queue", "C-13"],
+      ["steer", "C-17"],
+    ] as const)("%s preference, %s: empty draft only stops on click", async (mode, _cell) => {
+      doubles.session.canSend = false;
+      doubles.session.canStop = true;
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "running",
+        turnId: "turn-1",
+        sendEnabled: false,
+        stopEnabled: true,
+        executionLocation: "agentkib",
+      };
+      const preference = deferred<{ preference: SendWhileRunning }>();
+      const { input, statusBar, primaryButton } = renderComposer("", {
+        preferencePromise: preference.promise,
+      });
+      await act(async () => {
+        preference.resolve({ preference: mode });
+        await preference.promise;
+      });
+      expect(statusBar()).toHaveTextContent(
+        mode === "queue"
+          ? composerSendStateCopy["zh-CN"].queueEmptyQueue
+          : composerSendStateCopy["zh-CN"].queueEmptySteer,
+      );
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+      });
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+      await act(async () => fireEvent.click(primaryButton()!));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    });
+
+    it("C-18: active queue uses the steer preference for Enter and click, and queues on alternate Enter", async () => {
       doubles.session.canSend = false;
       doubles.session.canStop = true;
       doubles.session.sendAdmissionPhase = "denied";
@@ -401,6 +540,18 @@ describe("composer send four-state presentation", () => {
       expect(
         steerView.statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
       ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortQueue);
+
+      await act(async () => fireEvent.keyDown(steerView.input, { key: "Enter" }));
+      fireEvent.change(steerView.input, { target: { value: "点击追加" } });
+      await act(async () => fireEvent.click(steerView.primaryButton()!));
+      fireEvent.change(steerView.input, { target: { value: "快捷键加入" } });
+      await act(async () => fireEvent.keyDown(steerView.input, { key: "Enter", ctrlKey: true }));
+      expect(doubles.runSessionAction.mock.calls).toEqual([
+        ["steer", { text: "追加指令", turnId: "turn-1" }],
+        ["steer", { text: "点击追加", turnId: "turn-1" }],
+        ["queue-add", { text: "快捷键加入" }],
+      ]);
+      expect(doubles.control).not.toHaveBeenCalled();
     });
 
     it("F1: keeps idle paused Claude copy factual and dispatches direct send on Enter in one continuous session (user-paused & cancelled)", async () => {
@@ -737,6 +888,64 @@ describe("composer send four-state presentation", () => {
       },
     );
 
+    it.each([
+      ["devin", "devin-print"],
+      ["antigravity", "acp-managed"],
+    ] as const)(
+      "C-10: %s resumes only on empty click and queues typed text while paused",
+      async (agent, executionMode) => {
+        doubles.session.current = { ...doubles.session.current!, agent };
+        doubles.session.live = { ...doubles.session.live!, executionMode };
+        doubles.session.capabilities!.features["stop-pauses-queue"] = { available: true };
+        const list = deferred<{
+          sessionId: string;
+          paused: boolean;
+          requiresResume: boolean;
+          data: { id: string; status: "pending"; text: string }[];
+        }>();
+        doubles.session.client!.sessionQueue = vi.fn(() => list.promise);
+        const view = renderComposer("");
+        await act(async () => {
+          list.resolve({
+            sessionId: "session",
+            paused: true,
+            requiresResume: true,
+            data: [{ id: "q1", status: "pending", text: "待发旧项" }],
+          });
+          await list.promise;
+        });
+        expect(view.primaryButton()).toHaveAttribute("data-kind", "resume");
+        await act(async () => {
+          fireEvent.keyDown(view.input, { key: "Enter" });
+          fireEvent.keyDown(view.input, { key: "Enter", ctrlKey: true });
+        });
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+        for (const [index, entry] of ["Enter", "click", "alternate Enter"].entries()) {
+          const text = `保留暂停并入队 (${entry})`;
+          fireEvent.change(view.input, { target: { value: text } });
+          expect(view.primaryButton()).toHaveAttribute("data-send-mode", "queue-add");
+          expect(view.primaryButton()).toHaveAccessibleName(
+            composerSendStateCopy["zh-CN"].queueAddPaused,
+          );
+          await act(async () => {
+            if (entry === "click") fireEvent.click(view.primaryButton()!);
+            else
+              fireEvent.keyDown(view.input, { key: "Enter", ctrlKey: entry === "alternate Enter" });
+          });
+          expect(doubles.runSessionAction).toHaveBeenCalledTimes(index + 1);
+          expect(doubles.runSessionAction.mock.calls[index]?.slice(0, 2)).toEqual([
+            "queue-add",
+            { text },
+          ]);
+          expect(view.primaryButton()).toHaveAttribute("data-kind", "resume");
+        }
+        await act(async () => fireEvent.click(view.primaryButton()!));
+        expect(doubles.runSessionAction).toHaveBeenNthCalledWith(4, "queue-resume", {});
+        expect(doubles.control).not.toHaveBeenCalled();
+      },
+    );
+
     it("F1b (C-11/12/21) & M-04 (C-07): keeps unverified serial queue re-reads out of automatic-execution promises and keeps idle unpaused backlog out of running copy", async () => {
       for (const [agent, executionMode] of [
         ["devin", "devin-print"],
@@ -861,11 +1070,18 @@ describe("composer send four-state presentation", () => {
           composerSendStateCopy["en-US"].queueAddPaused,
         );
 
+        await act(async () => fireEvent.click(primaryButton()!));
+        expect(doubles.runSessionAction.mock.calls[2]?.slice(0, 2)).toEqual([
+          "queue-add",
+          { text: "Schedule confirms pause" },
+        ]);
+
         // Clear schedule and confirm fresh fourth read (paused=true)
         const read4Paused = deferred<QueueResponse>();
         nextQueueRead = read4Paused.promise;
         doubles.session.live = { ...doubles.session.live!, schedule: undefined };
         rerender(<SessionComposer />);
+        fireEvent.change(input, { target: { value: "Fresh queue read" } });
         await act(async () => {
           read4Paused.resolve({
             sessionId: "session",
@@ -1517,9 +1733,18 @@ describe("composer send four-state presentation", () => {
       );
       expect(settingsView.primaryButton()).toHaveAttribute("aria-busy", "true");
       await act(async () => {
+        fireEvent.submit(settingsView.form);
+        fireEvent.keyDown(settingsView.input, { key: "Enter" });
+      });
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      await act(async () => {
         flush.resolve(false);
         await flush.promise;
       });
+      expect(settingsView.input).toHaveValue("先应用设置再发");
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
       cleanup();
 
       // 2. uploading
@@ -1632,7 +1857,7 @@ describe("composer send four-state presentation", () => {
       },
     );
 
-    it("F4: keeps Stop enabled when running turn is checking follow-up preference", () => {
+    it("F4 (C-27): can stop, but cannot send, while the follow-up preference is pending", async () => {
       vi.useFakeTimers();
       doubles.session.canSend = false;
       doubles.session.canStop = true;
@@ -1646,7 +1871,7 @@ describe("composer send four-state presentation", () => {
         stopEnabled: true,
       };
       const neverSettledPref = deferred<{ preference: SendWhileRunning }>();
-      const { form, statusBar, primaryButton } = renderComposer("正在核对偏好", {
+      const { form, input, statusBar, primaryButton } = renderComposer("正在核对偏好", {
         preferencePromise: neverSettledPref.promise,
       });
 
@@ -1661,6 +1886,17 @@ describe("composer send four-state presentation", () => {
       expect(primaryButton()).toHaveAttribute("data-kind", "stop");
       expect(primaryButton()).toBeEnabled();
       expect(primaryButton()).not.toHaveAttribute("aria-busy");
+
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+      });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(doubles.control).not.toHaveBeenCalled();
+      await act(async () => fireEvent.click(primaryButton()!));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(input).toHaveValue("正在核对偏好");
     });
 
     it("F4a (C-28/29/30) & M-08 (C-31): keeps permitted /model mouse & Enter clickable at 0/299/300/301ms during settingsOnlyBlocked & checkingFollowUp, and blocks /model during compacting", () => {

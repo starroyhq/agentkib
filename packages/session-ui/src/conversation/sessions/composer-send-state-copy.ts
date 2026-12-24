@@ -51,6 +51,7 @@ export interface ComposerSendStateCopy {
   blockedExternalOwner: string;
   blockedWaitingInteraction: string;
   blockedCompacting: string;
+  blockedCompactingPanel: string;
   blockedRunningNoQueue: string;
   blockedQueueDraftUnsupported: string;
   blockedQueueUnavailable: string;
@@ -128,6 +129,7 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     blockedExternalOwner: "会话正在其他客户端中使用，其他客户端退出后可发送",
     blockedWaitingInteraction: "请先处理待审批或提问后再发送",
     blockedCompacting: "正在整理上下文，完成后即可发送",
+    blockedCompactingPanel: "整理上下文时无法打开此面板",
     blockedRunningNoQueue: "当前轮次运行中，结束后才能发送",
     blockedQueueDraftUnsupported: "当前草稿暂不支持加入队列，可调整内容或等本轮结束后发送",
     blockedQueueUnavailable: "当前暂不支持加入队列，请等候队列清空或本轮结束",
@@ -203,6 +205,7 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     blockedExternalOwner: "對話正在其他客戶端中使用，其他客戶端結束後可傳送",
     blockedWaitingInteraction: "請先處理待核准或提問後再傳送",
     blockedCompacting: "正在整理上下文，完成後即可傳送",
+    blockedCompactingPanel: "整理上下文時無法開啟此面板",
     blockedRunningNoQueue: "目前輪次執行中，結束後才能傳送",
     blockedQueueDraftUnsupported: "目前草稿暫不支援加入佇列，可調整內容或等本輪結束後傳送",
     blockedQueueUnavailable: "目前暫不支援加入佇列，請等候佇列清空或本輪結束",
@@ -278,6 +281,7 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     blockedExternalOwner: "Open in another client · You can send once the other client closes",
     blockedWaitingInteraction: "Handle the pending approval or question before sending",
     blockedCompacting: "Compacting context · Send once finished",
+    blockedCompactingPanel: "This panel is unavailable during context compaction",
     blockedRunningNoQueue: "Turn running · Send once it finishes",
     blockedQueueDraftUnsupported: "This draft cannot be queued · Edit it or send after this turn",
     blockedQueueUnavailable:
@@ -354,6 +358,7 @@ export const composerSendStateCopy: Record<Locale, ComposerSendStateCopy> = {
     blockedExternalOwner: "他のクライアントで使用中 · 終了すると送信できます",
     blockedWaitingInteraction: "保留中の承認または質問に対応してから送信してください",
     blockedCompacting: "コンテキスト圧縮中 · 完了後に送信できます",
+    blockedCompactingPanel: "コンテキストの圧縮中はこのパネルを開けません",
     blockedRunningNoQueue: "ターン実行中 · 終了後に送信できます",
     blockedQueueDraftUnsupported:
       "この下書きはキューに追加できません · 修正するか終了後に送信してください",

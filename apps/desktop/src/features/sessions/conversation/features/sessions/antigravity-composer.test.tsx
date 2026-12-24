@@ -188,7 +188,7 @@ describe("Antigravity composer shortcuts", () => {
     } as unknown as SessionController;
     render(<SessionReader />);
     expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
-    const queue = screen.getByRole("button", { name: "Queue for automatic execution" });
+    const queue = await screen.findByRole("button", { name: "Queue for automatic execution" });
     expect(queue).toBeEnabled();
     await act(async () => {
       fireEvent.click(queue);

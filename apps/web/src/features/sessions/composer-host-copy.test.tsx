@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useEffect } from "react";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { composerAddCopy } from "@agentkib/session-ui";
+import { composerAddCopy, useSendWhileRunningSetting } from "@agentkib/session-ui";
 import {
   WebClient,
   type Access,
@@ -26,7 +26,8 @@ const labels = [
   ["ja-JP", "添付ファイルを選択"],
 ] as const;
 type Locale = (typeof labels)[number][0];
-function fixture(attachments = true, send = true, full = true) {
+type RunningFixture = { compacting: boolean; queueAdd: boolean; preference: "queue" | "steer" };
+function fixture(attachments = true, send = true, full = true, running?: RunningFixture) {
   const summary = {
     id: "session",
     workspace_id: "workspace",
@@ -50,13 +51,21 @@ function fixture(attachments = true, send = true, full = true) {
       approve: send,
       attachments,
       advancedControl: send,
+      ...(running ? { settings: true } : {}),
     },
   };
   const live: Live = {
     sessionId: "session",
-    status: "idle",
+    status: running ? "running" : "idle",
     revision: 1,
-    sendEnabled: true,
+    sendEnabled: running ? false : send,
+    ...(running
+      ? {
+          turnId: "active-turn",
+          executionLocation: "agentkib" as const,
+          ...(running.compacting ? { activity: "compacting" as const } : {}),
+        }
+      : {}),
     executionMode: "codex-managed",
     approvals: [],
     questions: [],
@@ -68,7 +77,7 @@ function fixture(attachments = true, send = true, full = true) {
     size: file.size,
     version: "1",
   }));
-  const request = vi.fn(async (path: string, _body?: unknown) => {
+  const request = vi.fn(async (path: string, body?: unknown) => {
     const operation = path.split("?")[0];
     if (operation === "access") return access;
     if (operation === "catalog")
@@ -79,30 +88,56 @@ function fixture(attachments = true, send = true, full = true) {
       };
     if (operation === "events") return { events: [], warnings: [] };
     if (operation === "live") return live;
+    if (running && operation === "settings/send-while-running")
+      return { preference: running.preference };
+    if (running && operation === "codex/queue")
+      return { sessionId: "session", paused: false, data: [] };
+    if (running && operation === "managed/action")
+      return {
+        sessionId: "session",
+        requestId: (body as { requestId: string }).requestId,
+        accepted: true,
+        completed: true,
+      };
     if (operation === "managed/capabilities")
       return {
         sessionId: "session",
-        status: "idle",
+        status: live.status,
         executionMode: "codex-managed",
         features: {
           attachments: { available: attachments },
-          send: { available: send },
+          send: { available: !running && send },
           context: { available: true },
+          ...(running
+            ? {
+                "settings-state": { available: true },
+                settings: { available: !running.compacting },
+                goal: { available: true },
+                "queue-list": { available: true },
+                "queue-add": { available: running.queueAdd },
+                steer: { available: !running.compacting },
+              }
+            : {}),
         },
       };
     if (operation === "managed/settings")
       return {
         sessionId: "session",
         revision: 1,
-        available: false,
-        current: { modelId: "", effort: "", mode: "default" },
-        defaults: { modelId: "", effort: "" },
+        available: !!running,
+        current: running ? { modelId: "model", effort: "low" } : { mode: "default" },
+        defaults: running ? { modelId: "model", effort: "low" } : {},
         writable: {
-          model: { available: false },
-          effort: { available: false },
+          model: { available: !!running && !running.compacting },
+          effort: { available: !!running && !running.compacting },
           mode: { available: false },
         },
-        options: { models: [], collaborationModes: [], policies: [], serviceTiers: [] },
+        options: {
+          models: running ? [{ id: "model", name: "Fixture Model", efforts: ["low", "high"] }] : [],
+          collaborationModes: [],
+          policies: [],
+          serviceTiers: [],
+        },
       };
     if (operation === "codex/goals")
       return { sessionId: "session", revision: 1, available: false, actions: {} };
@@ -143,6 +178,7 @@ function fixture(attachments = true, send = true, full = true) {
               payload: { live },
             }),
           );
+        if (running) handlers.event("session-ready", JSON.stringify({ cursor: "cursor" }));
       });
       return () => {
         closed = true;
@@ -156,11 +192,16 @@ function fixture(attachments = true, send = true, full = true) {
     access,
   };
 }
-function Composer() {
-  const { access, sessions, selected, choose, page } = useSession();
+function Composer({ onReady }: { onReady?: () => void }) {
+  const { access, sessions, selected, choose, page, controlReady, capabilities } = useSession();
+  const { ready: preferenceReady } = useSendWhileRunningSetting();
   useEffect(() => {
     if (access?.status === "approved" && sessions.length && !selected) void choose("session");
   }, [access?.status, sessions.length, selected, choose]);
+  useEffect(() => {
+    if (page && controlReady && capabilities?.sessionId === selected && preferenceReady)
+      onReady?.();
+  }, [page, controlReady, capabilities?.sessionId, selected, preferenceReady, onReady]);
   return page ? <SessionComposer /> : null;
 }
 
@@ -185,6 +226,94 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
+describe("paired Web commands during compaction", () => {
+  const commands = ["/effort", "/model", "/goal"] as const;
+  const entries = ["click", "Enter", "reverse"] as const;
+  const cases = commands.flatMap((command) =>
+    [true, false].flatMap((queueAdd) => entries.map((entry) => ({ command, queueAdd, entry }))),
+  );
+
+  async function openComposer(running: RunningFixture) {
+    const f = fixture(true, true, true, running);
+    let onReady!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      onReady = resolve;
+    });
+    render(
+      <SessionProvider client={f.client} embedded initialLocale="en-US">
+        <Composer onReady={onReady} />
+      </SessionProvider>,
+    );
+    await ready;
+    return f;
+  }
+
+  function enterDraft(text: string) {
+    const draft = screen.getByRole("textbox", { name: "Send a message" });
+    fireEvent.change(draft, { target: { value: text } });
+    fireEvent.keyDown(draft, { key: "Escape" });
+    return draft;
+  }
+
+  async function submit(draft: HTMLElement, entry: (typeof entries)[number]) {
+    const primary = draft.closest("form")!.querySelector('[data-slot="composer-primary-action"]')!;
+    await act(async () => {
+      if (entry === "click") fireEvent.click(primary);
+      else fireEvent.keyDown(draft, { key: "Enter", ctrlKey: entry === "reverse" });
+    });
+    return primary;
+  }
+
+  it.each(cases)(
+    "keeps $command out of the queue on $entry when queue capability is $queueAdd",
+    async ({ command, queueAdd, entry }) => {
+      const f = await openComposer({
+        compacting: true,
+        queueAdd,
+        preference: entry === "reverse" ? "steer" : "queue",
+      });
+      const draft = enterDraft(command);
+      const primary = await submit(draft, entry);
+      expect(writes(f)).toEqual([]);
+      expect(draft).toHaveValue(command);
+      expect(primary).toBeDisabled();
+      expect(screen.getByText("This panel is unavailable during context compaction")).toBeVisible();
+    },
+  );
+
+  it.each(entries)("queues ordinary text through %s during compaction", async (entry) => {
+    const f = await openComposer({
+      compacting: true,
+      queueAdd: true,
+      preference: entry === "reverse" ? "steer" : "queue",
+    });
+    const draft = enterDraft("Keep this text");
+    await submit(draft, entry);
+    expect(writes(f)).toEqual([
+      [
+        "managed/action",
+        expect.objectContaining({
+          operation: "queue-add",
+          text: "Keep this text",
+        }),
+      ],
+    ]);
+    expect(draft).toHaveValue("");
+  });
+
+  it.each(commands)(
+    "still opens the local %s panel during a regular running turn",
+    async (command) => {
+      const f = await openComposer({ compacting: false, queueAdd: true, preference: "queue" });
+      const draft = enterDraft(command);
+      await submit(draft, "Enter");
+      expect(screen.getByRole("dialog")).toBeVisible();
+      expect(writes(f)).toEqual([]);
+      expect(draft).toHaveValue("");
+    },
+  );
+});
+
 describe("Web access attachment and permission copy", () => {
   it.each(labels)(
     "uses general file copy and the real attachment picker in %s",

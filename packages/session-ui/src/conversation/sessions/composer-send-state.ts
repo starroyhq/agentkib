@@ -120,6 +120,7 @@ export interface ComposerSendStateInput {
   hasUnavailableResources: boolean;
   hasInvalidHistoryReferences?: boolean;
   localCommandReady: boolean;
+  localPanelBlocked?: boolean;
   writeLockLabel?: string;
   providerDisabled: boolean;
   degradedWriteBlocked: boolean;
@@ -218,6 +219,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
     hasUnavailableResources,
     hasInvalidHistoryReferences = false,
     localCommandReady,
+    localPanelBlocked,
     writeLockLabel,
     providerDisabled,
     degradedWriteBlocked,
@@ -412,7 +414,8 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   if (hasUploadingAttachments) {
     const uploadFollowUp = followUpRequired && (followUp || queueHeld);
     const uploadSteer = uploadFollowUp && runningAction === "steer" && steerReady && !compacting;
-    const uploadQueue = uploadFollowUp && !uploadSteer && queueAddGranted;
+    // Queue operation permission is independent of the host-confirmed attachment types.
+    const uploadQueue = uploadFollowUp && !uploadSteer && queueAddGranted && queueDraftAllowed;
     return inProgress(
       "uploading",
       uploadSteer
@@ -449,6 +452,10 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   }
   if (draftTooLong) {
     return blocked("draft-too-long", copy.blockedDraftTooLong, { tone: "red" });
+  }
+
+  if (localPanelBlocked) {
+    return blocked("compacting-no-queue", copy.blockedCompactingPanel, { tone: "muted" });
   }
 
   // 5. Permitted local slash commands bypass settings-write and turn follow-up gates (F4a).

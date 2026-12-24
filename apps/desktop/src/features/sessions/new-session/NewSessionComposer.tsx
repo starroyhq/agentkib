@@ -170,6 +170,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     store: NewSessionDraftStore;
     snapshot: typeof snapshot;
     draft: NewSessionDraft;
+    submittedAt: number;
     promptAtCreate: boolean;
     target: NewSessionTarget;
   };
@@ -183,7 +184,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     rememberNewSessionTarget(submission.target);
     const reclaimDraft = submission.promptAtCreate
       ? undefined
-      : offerNewSessionDraft(sessionId, submission.draft);
+      : offerNewSessionDraft(sessionId, submission.draft, submission.submittedAt);
     if (!active) {
       keepNewSessionDraftUnsent(sessionId);
       consume(submission);
@@ -369,6 +370,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     const submission: Submission = {
       store,
       snapshot,
+      submittedAt: Date.now(),
       promptAtCreate,
       target: { workspaceId: workspace.id, agent },
       draft: {

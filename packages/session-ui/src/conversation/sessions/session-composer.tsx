@@ -1,12 +1,4 @@
-import type { ControlEvidenceCheck } from "./session-send-admission";
-import { pendingScope } from "./pending-controls";
-import {
-  sessionMessageLimit,
-  sessionProviderDeclaration,
-  type Live,
-  type ConversationEventPage,
-  type ResolvedHistoryReference,
-} from "@agentkib/web-client";
+import { sessionMessageLimit, sessionProviderDeclaration, type Live } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
   useEffect,
@@ -66,8 +58,9 @@ import { SessionComposerInput } from "../../session-composer-input";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
-import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
+import { pendingScope } from "./pending-controls";
+import type { ComposerDisplay, ComposerPanels, ComposerSession } from "./session-composer-types";
+import type { OutcomeDraftItems } from "../../session-control";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
@@ -79,12 +72,7 @@ import {
   useSourceSessionInputBlocked,
 } from "../../session-continuation-drafts";
 import { validHistoryMessage } from "../history/history-reference-model";
-import type { DetachedOutcomeDraft } from "./outcome-drafts";
-import {
-  emptyResourceDraft,
-  resourceSelection,
-  type useSessionResourceDraft,
-} from "./session-resource-draft";
+import { emptyResourceDraft, resourceSelection } from "./session-resource-draft";
 import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
@@ -98,11 +86,7 @@ import type {
 } from "./session-composer-controls";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { composerLayoutCopy, composerSettingsStatus } from "./composer-layout-copy";
-import {
-  continuationResources,
-  type ContinuationComposerDraft,
-  type MoveForkAttachments,
-} from "./continuation-draft";
+import { continuationResources } from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
 import { useInlineQueueSnapshotReporter } from "./inline-queue-context";
 import { queueDraftIsAllowed } from "./session-queue-attachments";
@@ -124,57 +108,6 @@ import {
 import { sessionAgentCopy } from "./session-agent-copy";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
-import type { SessionPanels } from "./session-panels";
-import type { SessionOutcomeControls } from "./session-outcome-action";
-type ComposerSession = SessionComposerControlsProps["session"] &
-  SessionOutcomeControls & {
-    page?: ConversationEventPage;
-    historyReferences?: ResolvedHistoryReference[];
-    setHistoryReferences?: (references: ResolvedHistoryReference[]) => void;
-    t: Readonly<Record<string, string>>;
-    message: string;
-    setMessage: (message: string) => void;
-    control: ReturnType<typeof createSessionControl>;
-    canSend: boolean;
-    captureControlEvidence?: () => ControlEvidenceCheck;
-    canStop: boolean;
-    detachedOutcomeDraft?: DetachedOutcomeDraft;
-    consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
-    resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
-    attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
-    recoveredInput?: string;
-    registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
-    keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
-    checkContinuation?: () => unknown;
-    forkContinuation?: (
-      draft?: ContinuationComposerDraft,
-      moveAttachments?: MoveForkAttachments,
-    ) => Promise<string | undefined>;
-    takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
-  };
-type ComposerDisplay = {
-  label: string;
-  reason: string;
-  tone: "warning" | "active" | "muted";
-  loading?: boolean;
-  offline?: boolean;
-  continuation?:
-    | "idle"
-    | "starting"
-    | "running"
-    | "terminal"
-    | "terminal-watch"
-    | "busy"
-    | "codex"
-    | "dsh"
-    | "dsh-observed"
-    | "status-unknown"
-    | "view-only";
-};
-type ComposerPanels = Pick<
-  SessionPanels,
-  "statusOutsideComposer" | "setFilesOpen" | "setActionsOpen"
->;
 export type SessionComposerProps = {
   session: ComposerSession;
   panels?: ComposerPanels | null;
@@ -1178,6 +1111,28 @@ export function SessionComposer({
     experimentalEnabled: access?.experimentalEnabled === true,
     blocksQueueResume: !!session.blocksOutcome?.("queue-resume"),
     runSessionAction,
+    compactionQueue: {
+      compacting,
+      readonly: isReadOnlyReplacement || display.continuation === "view-only",
+      eligible:
+        !renderWriteLock &&
+        !degradedReadOnly &&
+        canAdvanced &&
+        ready &&
+        !occupiedDraft &&
+        !startupGoal &&
+        !draftUnknown &&
+        !submitted &&
+        !readOnlyTerminalWait &&
+        !session.blocksOutcome?.("queue-add") &&
+        queueAddReady &&
+        followUpPreference !== undefined &&
+        (draftEmpty || valid),
+      localCommandReady,
+      runningAction,
+      alternateAction,
+      alternateShortcut: alternateFollowUpShortcut(desktop?.isMacOS),
+    },
   });
   const showResuming = useDelayedBusy(resumingQueue);
   const standardPrimaryAction = renderComposerPrimaryAction({

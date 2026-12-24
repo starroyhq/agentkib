@@ -14,6 +14,8 @@ export type SessionIndexEntry = {
   kind: "user" | "report";
   title: string;
   reply?: string;
+  /** True when this turn appears before the latest loaded compaction marker. */
+  beforeLatestCompactionMarker?: boolean;
 };
 
 type IndexMessage = {
@@ -100,9 +102,17 @@ export function projectSessionIndex(
   workerDisplayNames?: WorkerDisplayNameResolver,
   teamPeers: readonly WorkerDisplayCandidate[] = [],
 ) {
+  let latestBoundaryIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === "boundary" && messages[index]!.events.length > 0) {
+      latestBoundaryIndex = index;
+      break;
+    }
+  }
   const entries: SessionIndexEntry[] = [];
   let current: SessionIndexEntry | undefined;
-  for (const message of messages) {
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
     const anchorId = sessionIndexAnchor(message);
     if (anchorId) {
       const kind = message.role === "report" ? "report" : "user";
@@ -114,6 +124,9 @@ export function projectSessionIndex(
           kind === "report"
             ? reportHeading(message.events, locale, workerDisplayNames, teamPeers)
             : userHeading(message.events),
+        ...(latestBoundaryIndex > 0 && index < latestBoundaryIndex
+          ? { beforeLatestCompactionMarker: true }
+          : {}),
       };
       entries.push(current);
     } else if (current && message.role === "assistant") {

@@ -197,6 +197,19 @@ export function sessionDisplayState(
     // The Codex app holds the thread with no window on it: a message asks the app to take it.
     if (live.ownerHandoff === true && live.sendEnabled)
       return { label: copy.codexHandoff, reason: "", tone: "muted", continuation: "codex" };
+    if (
+      live.activity === "compacting" &&
+      !live.approvals?.length &&
+      !live.questions?.length &&
+      live.status !== "awaiting-approval" &&
+      live.status !== "waiting-approval"
+    )
+      return {
+        label: contextUsageCopyForSurface(locale, surface).compacting,
+        reason: "",
+        tone: "active",
+        ...(live.executionMode === "codex-follower" ? { continuation: "codex" as const } : {}),
+      };
     if (live.executionMode === "codex-follower")
       return {
         label: copy.codexConnected,
@@ -290,6 +303,21 @@ export function sessionDisplayState(
       )
     )
       return { label: copy.busy("Claude Code"), reason: "", tone: "muted", continuation: "busy" };
+    if (
+      live.activity === "compacting" &&
+      !live.approvals?.length &&
+      !live.questions?.length &&
+      live.status !== "awaiting-approval" &&
+      live.status !== "waiting-approval"
+    )
+      return {
+        label: contextUsageCopyForSurface(locale, surface).compacting,
+        reason: "",
+        tone: "active",
+        ...(live.executionLocation === "terminal"
+          ? { continuation: claudeTerminalDisplay(copy, live).continuation }
+          : {}),
+      };
     if (
       (state.pendingSend?.sessionId === state.selected &&
         !["agentkib", "terminal"].includes(live.executionLocation ?? "")) ||

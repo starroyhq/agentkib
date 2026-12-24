@@ -370,6 +370,35 @@ export {
   transcriptProcessLabel,
 } from "./transcript-process-copy";
 export { CompactionBoundaryRow, compactionBoundaryLabel } from "./compaction-boundary";
+export { CompactionLiveBanner, type CompactionLiveBannerProps } from "./compaction-live-banner";
+export {
+  CONTEXT_USAGE_CRITICAL_THRESHOLD,
+  CONTEXT_USAGE_HIGH_THRESHOLD,
+  createCompactionAttributionEpisode,
+  findAttributedCompactionBoundary,
+  latestCompactionBoundaryId,
+  projectTranscriptCompaction,
+  resolveCompactionLiveBannerState,
+  resolveContextUsageLevel,
+  type CompactionAttributionEpisode,
+  type CompactionBoundaryMeta,
+  type CompactionComposerQueueState,
+  type CompactionLiveBannerState,
+  type CompactionLiveMode,
+  type ContextUsageLevel,
+  type ProjectTranscriptCompactionOptions,
+  type TranscriptCompactionProjection,
+} from "./compaction-visibility";
+export {
+  compactionBoundaryScopeText,
+  compactionTriggerDetailText,
+  compactionVisibilityCopy,
+  compactionVisibilityText,
+  formatCompactionBoundaryTimestamp,
+  normalizeCompactionLocale,
+  type CompactionCopyLocale,
+  type CompactionVisibilityDictionary,
+} from "./compaction-visibility-copy";
 export {
   MessageImageCache,
   messageImageCache,

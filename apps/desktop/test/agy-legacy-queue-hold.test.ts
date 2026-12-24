@@ -412,6 +412,49 @@ it.each(archiveAnchors)(
   },
 );
 
+it.each(["personal", "delegated", "report withdrawal"] as const)(
+  "requires a personal explicit discard for the same archived draft: %s",
+  async (kind) => {
+    const f = await fixture("ordinary");
+    const owner = f.open("boot");
+    const scope = owner.scope(sessionId)!;
+    const before = owner.stateStore.peek(scope.key)!;
+    const item = before.work[0]!;
+    const requestId = randomUUID();
+    const request = {
+      operation: "queue-delete",
+      sessionId,
+      requestId,
+      deviceId: item.deviceId,
+      queuedSubmissionId: item.id,
+      expectedRevision: 7,
+      runtimeBootId: owner.bootId,
+      experimentalEnabled: true,
+    };
+    const beforeQueueWithdrawal = vi.fn();
+    const report =
+      kind === "report withdrawal" ? { beforeQueueWithdrawal, beforeDispatch: vi.fn() } : undefined;
+    const reply = await owner.control(request, kind === "delegated", report);
+    expect(reply).toMatchObject({ accepted: kind === "personal" });
+    expect(beforeQueueWithdrawal).not.toHaveBeenCalled();
+    const reopened = f.open("again");
+    const work = reopened.stateStore.peek(scope.key)!.work;
+    expect(work).toEqual([
+      kind === "personal" ? { ...item, status: "cancelled", outcomeUnconfirmed: true } : item,
+    ]);
+    expect(
+      f.readDb(
+        (db) =>
+          db
+            .prepare(`SELECT count(*) AS count FROM managed_commands
+      WHERE json_extract(evidence,'$.archivedQueueDiscard.itemId')=?`)
+            .get(item.id)?.count,
+      ),
+    ).toBe(kind === "personal" ? 1 : 0);
+    expect(f.frames).toEqual([]);
+  },
+);
+
 const archiveBasis = [
   {
     name: "only missing the revision",

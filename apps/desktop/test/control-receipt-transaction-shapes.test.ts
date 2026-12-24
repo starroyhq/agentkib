@@ -664,7 +664,7 @@ function predictedEffect(
       : "style" in previous
         ? previous.style
         : previous.result === null
-          ? "explicit" // A missing result has no replay. The fixture submits a new acceptance.
+          ? "contradictory" // An absent result falls back to the in-flight owner-wait observation.
           : "neutral";
   if (route === "scheduled refusal")
     return !shape && incoming.kind === "ordinary" && next.proposal === "late refusal"
@@ -931,6 +931,38 @@ it.each([
     }
   },
 );
+
+it.each([
+  { fact: "accepted", previous: accepted, allowed: true },
+  { fact: "not-dispatched", previous: declined, allowed: true },
+  { fact: "mixed outcome", previous: { ...accepted, outcome: "unknown" }, allowed: false },
+  { fact: "another boot", previous: { ...accepted, runtimeBootId: "other" }, allowed: false },
+  { fact: "another request", previous: { ...accepted, requestId: "other" }, allowed: false },
+  { fact: "another session", previous: { ...accepted, sessionId: "other" }, allowed: false },
+])("refreshes only a bound terminal DSH result: $fact", async ({ previous, allowed }) => {
+  const { directory, open, before } = await fixture({
+    phase: "resolved",
+    result: previous,
+    evidence: nativeDshEvidence,
+  });
+  expect(() => finishManagedCommand(directory, owner.requestId, previous)).not.toThrow();
+  const result = { ...previous, live: { revision: 2 } };
+  const refresh = () => finishManagedCommand(directory, owner.requestId, result);
+  if (allowed) expect(refresh).not.toThrow();
+  else expect(refresh).toThrow("control-outcome-unconfirmed");
+  const reopened = open();
+  try {
+    expect(observedWrites(reopened)).toBe(allowed ? 1 : 0);
+    if (!allowed) expect(loadReceipt(reopened)).toEqual(before);
+    else
+      expect(loadReceipt(reopened)).toMatchObject({
+        result: JSON.stringify(result),
+        evidence: before?.evidence,
+      });
+  } finally {
+    reopened.close();
+  }
+});
 
 it("native DSH publishes a new snapshot after a legitimate queue completion", async () => {
   const row = { ...rows[1], evidence: nativeDshEvidence };

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import { captureManagedWriteEpoch } from "../../managed/managed-write-epoch";
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
-import { claudeCommandFingerprintInput } from "../../sessions/control-fingerprint";
+import { claudeCommandFingerprintInput, stableJson } from "../../sessions/control-fingerprint";
 import {
   bindLocalControlReceiptInTransaction,
   controlReceiptFingerprint,
@@ -13,7 +13,14 @@ import {
   localQueueProofWriter,
 } from "../../sessions/queue-private-evidence";
 import { recordDshQueueEdit } from "../../sessions/dsh-queue-origin";
-import { queueCommandIntent } from "../../sessions/queue-store-commit";
+import {
+  queueCommandIntent,
+  registerNativeQueueSettlementAuthority,
+} from "../../sessions/queue-store-commit";
+import { completeClaudeHostWork } from "./claude-host-work-completion";
+import { retireScheduleWork } from "./claude-schedule-recovery";
+import { clearResolvedPause, recordQueueDispatchPause } from "../../sessions/serial-queue-dispatch";
+import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import {
   serialQueueExecutionModes,
   type SerialQueueScope,
@@ -21,8 +28,6 @@ import {
 import type { QueuedReportRouting } from "../../report-delivery";
 import type { QueuedWithdrawalProof } from "../../sessions/personal-queue-attempt-facts";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state-record";
-import { clearResolvedPause, recordQueueDispatchPause } from "../../sessions/serial-queue-dispatch";
-import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { mayDiscardHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import {
   isHeldQueueWithdrawalRequest,
@@ -219,6 +224,77 @@ export function localHostQueueCommand(
   };
 }
 
+const applyNativeQueueEffect = registerNativeQueueSettlementAuthority();
+
+export function settleNativeQueueObservation(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  observation: NativeQueueObservation,
+) {
+  let paused = false;
+  const intent = applyNativeQueueEffect(
+    database,
+    scope,
+    state,
+    item,
+    "settle-codex",
+    stableJson(observation),
+    () => {
+      paused = applyNativeQueueObservation(state, database, scope, item, observation);
+      state.revision++;
+    },
+  );
+  return { intent, paused };
+}
+
+export function completeNativeQueueDispatch(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  requireQueueConfirmation: boolean,
+) {
+  return applyNativeQueueEffect(
+    database,
+    scope,
+    state,
+    item,
+    "settle-codex",
+    "dispatch-accepted",
+    () =>
+      completeClaudeHostWork(
+        state,
+        database,
+        scope.key,
+        item.requestId,
+        { success: true, usage: null },
+        requireQueueConfirmation,
+      ),
+  );
+}
+
+export function retireNativeQueueWork(
+  database: DatabaseSync,
+  scope: SerialQueueScope,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+) {
+  return applyNativeQueueEffect(
+    database,
+    scope,
+    state,
+    item,
+    "retire",
+    "retired-unconfirmed",
+    () => {
+      retireScheduleWork(state, item, false);
+      state.revision++;
+    },
+  );
+}
+
 export type NativeQueueObservation =
   | { outcome: "accepted" | "not-dispatched"; status: "unknown" | "dispatched" }
   | {
@@ -229,7 +305,7 @@ export type NativeQueueObservation =
     };
 
 /** Apply only the observed attempt's local disposition. A native Codex task never uses ACP receipts. */
-export function applyNativeQueueObservation(
+function applyNativeQueueObservation(
   state: ClaudeHostState,
   database: DatabaseSync,
   scope: SerialQueueScope,

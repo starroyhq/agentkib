@@ -104,7 +104,7 @@ type NativeQueueStoreIntent = {
 };
 const nativeQueueWrites = new WeakMap<
   TransitionPermit,
-  { database: DatabaseSync; live: () => boolean }
+  { database: DatabaseSync; live: () => boolean; expectedRecord: string }
 >();
 
 function nativeQueueEffectSubject(
@@ -113,68 +113,74 @@ function nativeQueueEffectSubject(
   item: ClaudeHostWork,
   intent: Pick<NativeQueueStoreIntent, "action" | "observed">,
 ) {
-  return stableJson([
-    scope.key,
-    state.bootId,
-    state.revision,
-    item,
-    intent.action,
-    intent.observed,
-  ]);
+  return stableJson([scope, state, item.id, intent.action, intent.observed]);
 }
 
-/** The native adapter observation is useful only for the same stored item and transaction. */
-export function authorizeNativeQueueEffect(
+/** Bind the canonical native effect, including the exact record the SQL write may persist. */
+let nativeQueueAuthorityRegistered = false;
+
+export function registerNativeQueueSettlementAuthority() {
+  if (nativeQueueAuthorityRegistered) throw new Error("native-queue-authority-already-registered");
+  nativeQueueAuthorityRegistered = true;
+  return applyNativeQueueEffect;
+}
+
+function applyNativeQueueEffect(
   database: DatabaseSync,
   native: SerialQueueScope,
   state: ClaudeHostState,
   item: ClaudeHostWork,
   action: NativeQueueStoreIntent["action"],
   observed: string,
+  apply: () => void,
 ): NativeQueueStoreIntent {
-  if (!database.isTransaction || !isNativeQueue(native) || !observed || !state.work.includes(item))
+  if (!database.isTransaction || !isNativeQueue(native) || !state.work.includes(item))
     throw refusals();
   const change = { action, native, itemId: item.id, observed };
-  const effect = action === "retire" ? "settle" : "recover";
   const decision = transitionAuthority({
     kind: "queue-change",
     lifecycle: "active",
     reportCustody: "verified",
-    action: effect === "settle" ? "withdraw" : "recover",
+    action: action === "retire" ? "withdraw" : "recover",
     subject: nativeQueueEffectSubject(native, state, item, change),
     inTransaction: true,
     owned: true,
     writes: [`queue:item:${action}`],
   });
   if (decision.effect !== "allow-queue-change") throw refusals();
-  nativeQueueWrites.set(decision.permit, { database, live: captureManagedWriteEpoch(database) });
+  const live = captureManagedWriteEpoch(database);
+  apply();
+  nativeQueueWrites.set(decision.permit, { database, live, expectedRecord: stableJson(state) });
   return { ...change, permit: decision.permit };
 }
 
 function consumeNativeQueueEffect(
   database: DatabaseSync,
   scope: string,
-  state: ClaudeHostState,
+  before: ClaudeHostState,
+  after: ClaudeHostState,
   intent: NativeQueueStoreIntent,
 ) {
-  const item = state.work.find(({ id }) => id === intent.itemId);
+  const item = before.work.find(({ id }) => id === intent.itemId);
   const issued = nativeQueueWrites.get(intent.permit);
   if (
     !item ||
     !isNativeQueue(intent.native) ||
     intent.native.key !== scope ||
     issued?.database !== database ||
-    !issued.live()
+    !issued.live() ||
+    issued.expectedRecord !== stableJson(after)
   )
     throw refusals();
   const action = intent.action === "retire" ? "withdraw" : "recover";
   consumeTransitionPermit(
     intent.permit,
     action,
-    nativeQueueEffectSubject(intent.native, state, item, intent),
+    nativeQueueEffectSubject(intent.native, before, item, intent),
     [`queue:item:${intent.action}`],
   );
   nativeQueueWrites.delete(intent.permit);
+  return issued.live;
 }
 
 type ControlBinding = {
@@ -1172,7 +1178,7 @@ export function beginQueueStoreCommit(
               ),
             );
           else if (intent.action === "settle-codex" || intent.action === "retire")
-            consumeNativeQueueEffect(database, scope, before, intent);
+            checks.push(consumeNativeQueueEffect(database, scope, before, after, intent));
           else if (intent.action === "withdraw" && intent.proof) {
             if (intent.itemId !== intent.proof.itemId) throw refusals();
             consumeQueueRefusedWithdrawal(database, scope, before, intent.proof);

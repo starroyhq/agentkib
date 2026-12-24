@@ -1,5 +1,4 @@
 import {
-  authorizeNativeQueueEffect,
   beginQueueStoreCommit,
   deleteQueueStoreRecord,
   updateQueueStoreDraft,
@@ -39,11 +38,13 @@ import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
 import {
-  applyNativeQueueObservation,
+  completeNativeQueueDispatch,
+  retireNativeQueueWork,
+  settleNativeQueueObservation,
+  type NativeQueueObservation,
   hostQueueBoot,
   localHostQueueCommand,
   type HostQueueCommand,
-  type NativeQueueObservation,
 } from "./claude-host-queue-command";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
@@ -475,21 +476,17 @@ export class ClaudeHostStateStore {
     if (scope.agent !== "codex" || this.scheduling.fenceSerialAcp)
       throw new Error("control-outcome-unconfirmed");
     let permit: QueueStoreIntent | undefined;
-    return this.#update(
+    return this.#transaction(
       scope.key,
       (state, database) => {
         const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
         if (!item) return false;
-        permit = authorizeNativeQueueEffect(
-          database,
-          scope,
-          state,
-          item,
-          "settle-codex",
-          stableClaudeHostValue(observation),
-        );
-        return applyNativeQueueObservation(state, database, scope, item, observation);
+        const result = settleNativeQueueObservation(database, scope, state, item, observation);
+        permit = result.intent;
+        return result.paused;
       },
+      undefined,
+      false,
       () => permit,
     );
   }
@@ -1323,18 +1320,9 @@ export class ClaudeHostStateStore {
           (item) => item.requestId === requestId && item.status === "unknown",
         );
         if (!work) return false;
-        permit = authorizeNativeQueueEffect(
-          database,
-          scope,
-          state,
-          work,
-          "retire",
-          "retired-unconfirmed",
-        );
-        retireScheduleWork(state, work, false);
+        permit = retireNativeQueueWork(database, scope, state, work);
         if (work.kind === "queue")
           settle(work.id, "unknown", this.scheduling.workerSessionId?.(sessionId));
-        state.revision++;
         return true;
       },
       (retired) => retired,
@@ -1469,24 +1457,11 @@ export class ClaudeHostStateStore {
         rejectProtectedSerialCompletion(database, state, requestId, this.scheduling.fenceSerialAcp);
         if (authorize?.(state, database) === false) return false;
         const work = dispatchedQueueItem(state, requestId, queueWorkerId, result);
-        if (work && native)
-          permit = authorizeNativeQueueEffect(
-            database,
-            native,
-            state,
-            work,
-            "settle-codex",
-            stableClaudeHostValue(result),
-          );
+        const confirmation = this.scheduling.requireQueueConfirmation === true;
         if (work && queueWorkerId) settle(work.id, "sent", queueWorkerId);
-        completeClaudeHostWork(
-          state,
-          database,
-          sessionId,
-          requestId,
-          result,
-          this.scheduling.requireQueueConfirmation === true,
-        );
+        if (work && native)
+          permit = completeNativeQueueDispatch(database, native, state, work, confirmation);
+        else completeClaudeHostWork(state, database, sessionId, requestId, result, confirmation);
         return true;
       },
       undefined,

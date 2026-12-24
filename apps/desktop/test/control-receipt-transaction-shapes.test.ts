@@ -1306,18 +1306,16 @@ it.each(["batch", "prepared", "outer savepoint", "shadowed savepoint"] as const)
       finish.finish!({ evidence: ordinaryEvidence, result: accepted });
       const peerId = "de04320d-0d14-43f1-8031-c0c61e966abb";
       const insert = () =>
-        finishControlReceiptInTransaction(database, {
-          ...owner,
-          requestId: peerId,
-          sessionId: "other-session",
-          evidence: { ...ordinaryEvidence, executionMode: "devin-print" },
-          result: {
-            ...accepted,
-            requestId: peerId,
-            sessionId: "other-session",
-            queuedSubmission: { id: peerId, requestId: owner.requestId },
-          },
-        });
+        database
+          .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
+          VALUES(?,'other-session','resolved','peer',?,?)`)
+          .run(
+            peerId,
+            JSON.stringify({
+              queuedSubmission: { id: "another-item", requestId: owner.requestId },
+            }),
+            JSON.stringify({ ...ordinaryEvidence, executionMode: "devin-print" }),
+          );
       if (boundary === "shadowed savepoint") {
         database.exec("SAVEPOINT outer_step");
         insert();

@@ -1,3 +1,4 @@
+import type { SettlementPreimage } from "./queue-commit-preimage";
 import type { DatabaseSync } from "node:sqlite";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { z } from "zod";
@@ -35,6 +36,7 @@ export type PersonalQueueScope = {
   key?: string;
   nativeId?: string;
   historicalSettlement?: true;
+  settlementPreimage?: SettlementPreimage;
 };
 const uuid = z.uuid();
 

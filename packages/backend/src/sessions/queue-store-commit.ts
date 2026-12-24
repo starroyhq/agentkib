@@ -1322,11 +1322,11 @@ export function beginQueueStoreCommit(
       if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
         throw refusals();
       if (withdrawal) return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
-      if (!settlementChecks.length)
-        return writeQueueStoreRecord(database, scope, previous, verified);
+      const write = () => writeQueueStoreRecord(database, scope, previous, verified);
+      if (!settlementChecks.length) return write();
       database.exec("SAVEPOINT serial_queue_settlement");
       try {
-        const written = writeQueueStoreRecord(database, scope, previous, verified);
+        const written = write();
         const verify = () => {
           if (!settlementChecks.every((check) => check())) throw refusals();
         };

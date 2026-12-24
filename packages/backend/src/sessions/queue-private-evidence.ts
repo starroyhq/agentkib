@@ -1,3 +1,4 @@
+import { readSettlementSourceRow, type SettlementPreimage } from "./queue-commit-preimage";
 import { verifiedArchivedQueueDiscard } from "./agy-legacy-queue-discard";
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import type { DatabaseSync } from "node:sqlite";
@@ -66,6 +67,7 @@ type Scope = {
   key?: string;
   nativeId?: string;
   historicalSettlement?: true;
+  settlementPreimage?: SettlementPreimage;
 };
 type Envelope = Scope & {
   requestId: string;
@@ -370,7 +372,9 @@ function verifiedOtherWithdrawal(
 }
 
 function priorWithdrawalBlocks(db: DatabaseSync, item: Facts, scope: Scope, origin: Envelope) {
-  const stored = readScopedQueueState(db, scope.key);
+  const stored =
+    readSettlementSourceRow(db, scope.settlementPreimage, scope.key) ??
+    readScopedQueueState(db, scope.key);
   const settled = stored?.settledRequests;
   if (Array.isArray(settled) && (settled.includes(item.id) || settled.includes(origin.requestId)))
     return true;

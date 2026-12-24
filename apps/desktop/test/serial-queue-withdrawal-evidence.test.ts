@@ -789,6 +789,7 @@ for (const agent of providers)
     "closed",
     "outer",
     "after-effect",
+    "late-trigger",
   ])
     it("withdrawal final request ownership / " + agent + " / " + caseId, async () => {
       const f = await fixture(agent),
@@ -832,6 +833,15 @@ for (const agent of providers)
       let applied = false;
       const prior = f.persisted(scope);
       f.read((d) => {
+        if (caseId === "late-trigger")
+          d.exec(`
+          CREATE TEMP TRIGGER insert_withdrawal_reference AFTER INSERT ON managed_commands
+          WHEN NEW.request_id='${W}'
+          BEGIN INSERT INTO managed_commands(request_id, session_id, phase, fingerprint, result, evidence)
+          VALUES('${R}', 'peer-session', 'resolved', 'peer', json_object('queuedSubmission',
+            json_object('id','${I}','requestId','${W}')),
+            json_object('executionMode','devin-print')); END
+        `);
         beginManagedLedgerWrite(d);
         try {
           if (caseId === "beforeRollback") {
@@ -888,6 +898,12 @@ for (const agent of providers)
           if (applied) commit.stage(init, call.intent!());
           if (caseId === "after" || caseId === "outer") peer(d);
 
+          if (caseId === "late-trigger") {
+            expect(() => commit.commit()).toThrow("request-id-reused-with-different-input");
+            expect(d.isTransaction).toBe(true);
+            d.exec("COMMIT");
+            return;
+          }
           if (applied) commit.commit();
           if (caseId === "after-effect") peer(d);
           if (caseId === "outer") {
@@ -908,7 +924,9 @@ for (const agent of providers)
       const ownedByOther =
         !!foreign && JSON.parse(String(foreign.result)).queuedSubmission.requestId === W;
 
-      const rejected = ["during", "after", "outer", "after-effect"].includes(caseId);
+      const rejected = ["during", "after", "outer", "after-effect", "late-trigger"].includes(
+        caseId,
+      );
       expect(!!dbW && ownedByOther).toBe(false);
       expect(raw.work).toEqual(rejected ? JSON.parse(String(prior.queue)).work : [b]);
       expect(dbW?.result ?? null).toEqual(rejected ? null : expect.any(String));

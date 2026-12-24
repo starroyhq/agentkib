@@ -2,6 +2,29 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ClaudeHostState } from "../agents/claude/claude-host-state-record";
 
 export type QueueCommitPreimage = Readonly<{ key: string }>;
+export type SettlementPreimage = Readonly<{ key: string; state: ClaudeHostState }>;
+const finalReads = new WeakMap<SettlementPreimage, DatabaseSync>();
+
+/** Only the validated transaction consumer may normalize a successful settlement's own row. */
+function settlementPreimageReader() {
+  return {
+    attach(database: DatabaseSync, key: string, state: ClaudeHostState) {
+      const image = Object.freeze({ key, state });
+      finalReads.set(image, database);
+      return image;
+    },
+    resolve(
+      database: DatabaseSync,
+      image: SettlementPreimage | undefined,
+      key: string | undefined,
+    ) {
+      return image && image.key === key && finalReads.get(image) === database
+        ? image.state
+        : undefined;
+    },
+  };
+}
+
 const preimages = new WeakMap<
   QueueCommitPreimage,
   { database: DatabaseSync; live: () => boolean; record: string }
@@ -9,6 +32,16 @@ const preimages = new WeakMap<
 let ownerRegistered = false;
 
 /** Only the queue submitter may attest to a staged, validated normalization. */
+const settlementPreimages = settlementPreimageReader();
+export const readSettlementSourceRow = settlementPreimages.resolve;
+let settlementOwnerRegistered = false;
+export function registerSettlementPreimageOwner() {
+  if (settlementOwnerRegistered)
+    throw new Error("queue-settlement-preimage-owner-already-registered");
+  settlementOwnerRegistered = true;
+  return settlementPreimages.attach;
+}
+
 export function registerQueuePreimageOwner() {
   if (ownerRegistered) throw new Error("queue-preimage-owner-already-registered");
   ownerRegistered = true;

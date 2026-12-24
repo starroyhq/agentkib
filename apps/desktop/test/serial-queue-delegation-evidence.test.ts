@@ -227,6 +227,7 @@ const mismatchedProjections = [
   "foreign lead",
   "late ownership change",
   "projection side write",
+  "another card side write",
 ] as const;
 
 it.each(
@@ -291,6 +292,10 @@ it.each(
           WHEN NEW.request_id='${f.targetDispatch}' AND NEW.status IN ('sent','not-dispatched')
           BEGIN UPDATE worker_dispatch_queue_items SET steer_request_id='later-claim'
             WHERE dispatch_id=NEW.request_id; END`);
+      if (relation === "another card side write")
+        db.exec(`CREATE TRIGGER change_another_card AFTER UPDATE OF status ON worker_dispatches
+          WHEN NEW.request_id='${f.targetDispatch}' AND NEW.status IN ('sent','not-dispatched')
+          BEGIN UPDATE worker_dispatches SET status='sent' WHERE request_id='${second.dispatch_id}'; END`);
     });
     const before = f.snapshot();
     f.notified.mockClear();

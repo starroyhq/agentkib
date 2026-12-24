@@ -531,6 +531,7 @@ export function bindWorkerDispatchQueueSteer(
       stableJson(commandForProjection(db, requestId)) !== stableJson(steer)
     )
       throw new Error("worker-dispatch-projection-mismatch");
+    return true;
   });
 }
 
@@ -968,7 +969,14 @@ function projectionStillOwnsCard(
 function writeDispatchProjection<T>(db: DatabaseSync, write: () => T): T | undefined {
   db.exec("SAVEPOINT worker_dispatch_projection");
   try {
+    const changes = db.prepare("SELECT total_changes() AS writes");
+    const before = changes.get()?.writes;
     const result = write();
+    const after = changes.get()?.writes;
+    // SQLite's statement count omits trigger effects. The optional action has
+    // permission for one row, including when a trigger touches another object.
+    if (typeof before !== "number" || after !== before + (result ? 1 : 0))
+      throw new Error("worker-dispatch-projection-mismatch");
     db.exec("RELEASE worker_dispatch_projection");
     return result;
   } catch (error) {

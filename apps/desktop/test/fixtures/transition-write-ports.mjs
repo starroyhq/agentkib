@@ -105,8 +105,8 @@ const groups = [
     ],
   ],
   [
-    "agents/claude/claude-host-state.ts",
-    "transaction",
+    "agents/claude/claude-host-transaction.ts",
+    "commitClaudeHostTransaction",
     "pure",
     "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
     ["state.settledRequests ??= []"],
@@ -519,6 +519,16 @@ const groups = [
     ["commitWorkerDispatchQueueSettlement(db, plan)"],
   ],
   [
+    "orchestration/worker-dispatch-ledger.ts",
+    "outcome",
+    "permit",
+    permit(
+      'authorizeQueueEvidenceWrite("settle", origin.requestId',
+      "orchestration/worker-dispatch-ledger.ts",
+    ),
+    ["commitWorkerDispatchQueueSettlement(db, plan)"],
+  ],
+  [
     "orchestration-registry.ts",
     "beginReportAttempt",
     "pure",
@@ -766,7 +776,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
     [
-      "finishControlReceiptInTransaction(database, { ...envelope, evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence, result: ack, })",
+      'finishControlReceiptInTransaction( database, { ...envelope, evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence, result: ack, }, "command", { queueKey }, )',
     ],
   ],
   [

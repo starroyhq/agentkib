@@ -21,7 +21,7 @@ import {
 
 import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
 import { controlAttemptResult } from "./control-attempt-facts";
-import { queueFact, replayQueueEffectReceipt } from "./queue-evidence-row";
+import { queueFact, readQueueFact, replayQueueEffectReceipt } from "./queue-evidence-row";
 import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
 export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
@@ -149,6 +149,48 @@ export function retainReceiptNumber(
 }
 export type ControlReceiptWrite = ReceiptOwner & ReceiptFacts;
 
+function queueReceiptReferences(
+  result: Record<string, unknown>,
+  evidence: Record<string, unknown> | undefined,
+) {
+  if (evidence?.executionMode === "claude-managed" || evidence?.executionMode === "codex-managed")
+    return [];
+  const submission = queueFact(result.queuedSubmission);
+  const fixed = queueFact(evidence?.queuedSubmission);
+  const tail = queueFact(evidence?.queueTailV1);
+  return [
+    submission?.id,
+    submission?.requestId,
+    submission?.clientUserMessageId,
+    fixed?.id,
+    fixed?.requestId,
+    fixed?.withdrawalRequestId,
+    tail?.requestId,
+  ].filter((value): value is string => typeof value === "string");
+}
+
+function conflictingReceiptAlias(
+  database: DatabaseSync,
+  reference: string,
+  receipt: ControlReceiptWrite,
+) {
+  const existing = database
+    .prepare("SELECT session_id,device_id,evidence,result FROM managed_commands WHERE request_id=?")
+    .get(reference);
+  if (!existing) return false;
+  const evidence = readQueueFact(typeof existing.evidence === "string" ? existing.evidence : null);
+  const observed = readQueueFact(typeof existing.result === "string" ? existing.result : null);
+  const claim = queueFact(observed?.queuedSubmission);
+  const proposed = queueFact(receipt.result.queuedSubmission);
+  return (
+    existing.session_id !== receipt.sessionId ||
+    existing.device_id !== receipt.deviceId ||
+    !claim ||
+    claim.id !== proposed?.id ||
+    evidence?.workspaceId !== receipt.evidence.workspaceId
+  );
+}
+
 function writeControlReceipt(
   database: DatabaseSync,
   receipt: ControlReceiptWrite,
@@ -195,6 +237,19 @@ function writeControlReceipt(
   beforeWrite?.();
   consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
   const encodedResult = JSON.stringify(result);
+  const references = queueReceiptReferences(
+    result,
+    current
+      ? readQueueFact(typeof current.evidence === "string" ? current.evidence : null)
+      : evidence,
+  );
+  if (
+    references.some(
+      (reference) =>
+        reference !== requestId && conflictingReceiptAlias(database, reference, receipt),
+    )
+  )
+    throw new Error("request-id-reused-with-different-input");
   // The caller may catch a failed readback and continue its transaction.
   database.exec("SAVEPOINT managed_control_receipt");
   try {

@@ -716,3 +716,45 @@ it.each(
     expect(f.native).toEqual([request.requestId]);
   },
 );
+
+it("rejects a later same-transaction command claim after a settlement had cleared its item", async () => {
+  const f = await fixture("devin");
+  const request = await f.prepare();
+  const observed = interceptSettlement(f);
+  await expect(f.queue.schedule(request)).rejects.toThrow("before-settlement-fixture");
+  const observation = observed();
+  const prior = f.read();
+  const database = openManagedLedger(f.directory)!;
+  try {
+    beginManagedLedgerWrite(database);
+    const draft = structuredClone(prior.state);
+    const commit = beginQueueStoreCommit(database, f.scope.key, prior.raw, draft);
+    const decision = adjudicateSerialSettlement(draft, database, observation);
+    expect(decision.verdict).toBe("accepted");
+    commit.stage(acceptedQueue(draft, request.itemId, 1), {
+      action: "settle",
+      itemId: request.itemId,
+      proof: decision.proof!,
+    });
+    expect(commit.commit()).toBe(true);
+    const peerId = randomUUID();
+    database
+      .prepare(`INSERT INTO managed_commands(request_id,session_id,phase,fingerprint,result,evidence)
+      VALUES(?,?,'resolved','peer',?,?)`)
+      .run(
+        peerId,
+        "other-session",
+        JSON.stringify({ queuedSubmission: { id: randomUUID(), requestId: request.requestId } }),
+        JSON.stringify({ executionMode: "devin-print", operation: "queue-add", workspaceId }),
+      );
+    expect(() => database.exec("COMMIT")).toThrow("control-outcome-unconfirmed");
+    database.exec("ROLLBACK");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  expect(f.read()).toEqual(prior);
+  expect(f.queue.stateStore.settleSerialDispatch(observation).verdict).toBe("accepted");
+  expect(f.read().state).toEqual(acceptedQueue(prior.state, request.itemId, 1));
+  expect(f.native).toEqual([request.requestId]);
+});

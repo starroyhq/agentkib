@@ -4,7 +4,11 @@ import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-ho
 import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 import type { queueReportCustody } from "./agy-legacy-queue-hold";
 import type { ScheduledSend } from "./scheduled-send-proof";
-import { queueAuthorityImage } from "./queue-commit-preimage";
+import {
+  queueAuthorityImage,
+  registerSettlementPreimageOwner,
+  type SettlementPreimage,
+} from "./queue-commit-preimage";
 import { stableJson } from "./control-fingerprint";
 import {
   consumeTransitionPermit,
@@ -12,6 +16,8 @@ import {
   type QueueLifecycle,
   type TransitionPermit,
 } from "./transition-authority";
+
+const settlementSource = registerSettlementPreimageOwner();
 
 export type QueueSettlementPermit = {
   permit: TransitionPermit;
@@ -25,7 +31,7 @@ const settlementTransactions = new WeakMap<
   {
     database: DatabaseSync;
     live: () => boolean;
-    recheck?: (before: ClaudeHostState) => boolean;
+    recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean;
     expectedRecord?: () => string | undefined;
   }
 >();
@@ -39,7 +45,7 @@ export function registerQueueSettlementAuthority() {
   return (
     database: DatabaseSync,
     decision: QueueSettlementPermit,
-    recheck?: (before: ClaudeHostState) => boolean,
+    recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean,
     expectedRecord?: () => string | undefined,
   ): QueueSettlementPermit => {
     if (!database.isTransaction) throw new Error("transition-permit-mismatch");
@@ -95,7 +101,8 @@ export function consumeQueueSettlementPermit(
     [`queue:item:${proof.transition}`],
   );
   settlementTransactions.delete(proof.permit);
-  return () => issued.live() && issued.recheck?.(before) !== false && issued.live();
+  const source = settlementSource(database, scope, before);
+  return () => issued.live() && issued.recheck?.(before, source) !== false && issued.live();
 }
 
 export type QueueRefusedWithdrawal = { itemId: string; subject: string; permit: TransitionPermit };

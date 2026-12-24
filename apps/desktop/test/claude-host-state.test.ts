@@ -719,6 +719,7 @@ it.each([
   ["delete rollback", "queued"],
   ["delete projection failure", "queued"],
   ["steer", "sent"],
+  ["steer after ledger reopen", "sent"],
   ["steer as current queue owner", "sent"],
   ["interrupted steer", "unknown"],
   ["refused steer", "not-dispatched"],
@@ -894,6 +895,8 @@ it.each([
         }
         const nowQueued = store.peek(sessionId)!.work[0]!;
         store.dispatchQueueSteer(sessionId, nowQueued, steerId, steerId, steerEvidence);
+        const reopen = evidence === "steer after ledger reopen";
+        if (reopen) ledger.close();
         if (evidence !== "interrupted steer") {
           const accepted = evidence !== "refused steer";
           finishManagedCommand(directory, steerId, {
@@ -902,6 +905,7 @@ it.each([
           });
         }
         if (evidence === "interrupted steer") ledger.reconcile();
+        else if (reopen) new WorkerDispatchLedger(registry, changed).close();
         else ledger.readReceipt(steerId);
       }
       if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
@@ -922,7 +926,7 @@ it.each([
           dispatch_id: requestId,
           work_id: first.id,
           worker_id: sessionId,
-          steer_request_id: steerRequestId,
+          steer_request_id: evidence === "wrong workspace steer receipt" ? null : steerRequestId,
         });
         ledger.removeLead(leadId);
         expect(

@@ -22,7 +22,11 @@ import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejectio
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { readQueueCommitPreimage, type QueueCommitPreimage } from "./queue-commit-preimage";
+import {
+  readQueueCommitPreimage,
+  type QueueCommitPreimage,
+  type SettlementPreimage,
+} from "./queue-commit-preimage";
 import {
   type QueuedLeadReport,
   type QueuedLeadReportAuthority,
@@ -579,7 +583,7 @@ function settleCurrentSerialAttempt(
     subject,
   });
   if (!permit) throw new Error("control-outcome-unconfirmed");
-  const bind = (recheck?: (before: ClaudeHostState) => boolean) =>
+  const bind = (recheck?: (before: ClaudeHostState, source: SettlementPreimage) => boolean) =>
     issue(
       bindQueueSettlementPermit(
         database,
@@ -593,8 +597,9 @@ function settleCurrentSerialAttempt(
     const observedResult = structuredClone(result);
     const observedAttempt = { ...attempt };
     const observedTarget = { ...target };
-    bind((actual) => {
+    bind((actual, source) => {
       const current = actual.work.find(({ id }) => id === prior.id);
+      const observedScope = { ...observedTarget, settlementPreimage: source };
       return (
         !!current &&
         scheduledSettlement(
@@ -602,11 +607,11 @@ function settleCurrentSerialAttempt(
           actual,
           current,
           observedRequest,
-          observedTarget,
+          observedScope,
           observedResult,
           observedAttempt,
         ).verdict === verdict &&
-        queueWorkLifecycle(database, actual.work, current, observedTarget) === lifecycle
+        queueWorkLifecycle(database, actual.work, current, observedScope) === lifecycle
       );
     });
   } else bind();

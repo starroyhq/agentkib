@@ -1004,7 +1004,7 @@ export function SessionComposer({
     selected,
     message,
     ready && valid && canSubmit && !followUpRequired && !submitted && !submitPending.current,
-    !!error,
+    !!error || historyReferences.length > 0,
     (sendBefore) => void send("send", sendBefore),
   );
   const retrySendAction = useRef<() => Promise<unknown> | void>(() => undefined);

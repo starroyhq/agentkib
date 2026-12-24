@@ -1765,6 +1765,53 @@ describe("composer sending shortcuts", () => {
     expect(input).toHaveValue("Draft from old boot");
   });
 
+  it.each([false, true])(
+    "revokes an automatic first send when history is added, even if removed (%s)",
+    async (removed) => {
+      grantWorkspaceReferences();
+      Object.assign(doubles.session.access!, { historySearch: true, historySearchScope: "quotes" });
+      doubles.session.canSend = false;
+      offerNewSessionDraft("session", { text: "First message with later context", files: [] });
+      const { rerender } = render(<SessionComposer />);
+      const input = screen.getByRole("textbox", { name: "Message" });
+      expect(input).toHaveValue("First message with later context");
+      expect(doubles.control).not.toHaveBeenCalled();
+
+      doubles.session.historyReferences = [
+        {
+          title: "Earlier thread",
+          agent: "codex",
+          kind: "assistant",
+          toolName: null,
+          content: "A later quote",
+          reference: {
+            sessionId: "source",
+            recordId: "message",
+            chunkId: "chunk",
+            sourceRevision: "1",
+            start: 0,
+            end: 13,
+            contentHash: "fixture-hash",
+          },
+        },
+      ];
+      await act(async () => rerender(<SessionComposer />));
+      expect(
+        screen.getByRole("button", { name: "Remove reference: Earlier thread" }),
+      ).toBeVisible();
+      if (removed) doubles.session.historyReferences = [];
+      doubles.session.canSend = true;
+      await act(async () => rerender(<SessionComposer />));
+
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(input).toHaveValue("First message with later context");
+      if (!removed)
+        expect(screen.getByLabelText("Message preview")).toHaveTextContent("A later quote");
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(doubles.control).toHaveBeenCalledOnce();
+    },
+  );
+
   it.each([59_999, 60_000, 70_000])(
     "checks the original first-send expiry when delivery first becomes possible (%d ms)",
     async (elapsed) => {

@@ -71,7 +71,7 @@ export function useAutoSubmitFirstMessage(
   sessionId: string,
   text: string,
   ready: boolean,
-  failed: boolean,
+  invalidated: boolean,
   submit: (sendBefore: number) => void,
 ) {
   useEffect(() => {
@@ -81,7 +81,7 @@ export function useAutoSubmitFirstMessage(
     if (
       first.sessionId !== sessionId ||
       (first.shown && first.text !== text) ||
-      failed ||
+      invalidated ||
       !firstMessageGrantCurrent(first.sendBefore)
     ) {
       grant.current = undefined;

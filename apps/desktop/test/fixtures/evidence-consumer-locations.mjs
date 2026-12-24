@@ -8,14 +8,14 @@ const locations = {
     ],
     [
       "sessions/queue-private-evidence.ts",
-      "return queueRootEvidence(envelope, item, submission.requestId);",
+      "return { evidence: queueRootEvidence(envelope, item, submission.requestId) };",
     ],
   ],
   "private.edit": [
-    ["sessions/queue-private-evidence.ts", "queueProofV1: appendQueueProof("],
+    ["sessions/queue-private-evidence.ts", "const proof = appendQueueProof("],
     [
       "agents/claude/claude-host-queue-command.ts",
-      "evidence: { ...evidence, ...queueProof?.(state.work, result, fingerprint, evidence) },",
+      "const proof = queueProof?.(state.work, result, fingerprint, evidence);",
     ],
   ],
   "private.reopen": [
@@ -174,7 +174,7 @@ const locations = {
       "sessions/queue-store-commit.ts",
       "return validControlWithdrawal(database, before, after, intent, currentBoot);",
     ],
-    ["sessions/queue-store-commit.ts", "if (tail) tail.verify();"],
+    ["sessions/queue-store-commit.ts", "tail.verify("],
     [
       "sessions/worker-queue-withdrawal.ts",
       "if (!serialPersonalQueueIsVerified(database, state.work, item, scope, facts)) continue;",

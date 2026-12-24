@@ -569,6 +569,9 @@ function queueCommandNumberReferenced(
   ] as const;
   const result = "result_json";
   const evidence = "evidence_json";
+  const possiblePrivate = ["queueTailV1", "queueProofV1", "queuedWithdrawal", "queuedSubmission"]
+    .map((key) => `json_type(${evidence},'$.${key}')='object'`)
+    .join(" OR ");
   // One pass over command evidence, with field-specific exceptions for our own committed links.
   const privateClaims = privateNumberPaths
     .map((path) => {
@@ -595,8 +598,9 @@ function queueCommandNumberReferenced(
     .prepare(`SELECT 1 FROM (
     SELECT request_id,result,evidence,${jsonObject("result")} AS result_json,${jsonObject("evidence")} AS evidence_json
     FROM managed_commands
-  ) WHERE ?1 IN (${privateClaims})
-    OR (
+  ) WHERE CASE WHEN ${possiblePrivate} THEN ?1 IN (${privateClaims}) END
+    OR CASE WHEN json_type(${result},'$.queuedSubmission')='object'
+      OR json_type(${evidence},'$.queuedSubmission')='object' THEN (
       coalesce(json_extract(${evidence},'$.executionMode'),'') NOT IN ('claude-managed','codex-managed')
       AND (
         (json_type(${result},'$.queuedSubmission')='object'
@@ -616,7 +620,7 @@ function queueCommandNumberReferenced(
         json_extract(${evidence},'$.queuedSubmission.id'),
         json_extract(${evidence},'$.queuedSubmission.requestId')
       )
-    ) LIMIT 1`)
+    ) END LIMIT 1`)
     .get(
       id,
       tail?.rootRequestId ?? null,

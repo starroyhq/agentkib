@@ -135,7 +135,6 @@ it("stops on a released read, keeps only read-only rows, and refreshes after a n
   view.rerender(<Reader epoch={2} />);
   await act(async () => newGrant.resolve(capability()));
   expect(read).toHaveBeenCalledTimes(3);
-  expect(screen.getByText(/Last known queued messages/)).toBeVisible();
   const remove = screen.getAllByRole("button", { name: "Remove" })[0]!;
   expect(remove).toBeDisabled();
   const edit = screen.getAllByRole("button", { name: "Edit message" })[0]!;
@@ -244,7 +243,6 @@ it("replaces the write grant on a new physical read even when the queue key is u
   const stale = screen.getByRole("button", { name: "Remove" });
   fireEvent.click(stale);
   expect(stale).toBeDisabled();
-  expect(screen.getByText(/Last known queued messages/)).toBeVisible();
   expect(state.runSessionAction).not.toHaveBeenCalled();
 
   await act(async () =>

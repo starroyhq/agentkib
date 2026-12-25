@@ -88,6 +88,13 @@ export class AntigravityAttachmentLifecycle {
     )
       throw new AcpUndispatchedError("control-outcome-unconfirmed");
     authorize();
+    if (
+      !repair.retry(
+        () => undefined,
+        () => verifySource(record),
+      )
+    )
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     repair.assertSettled();
     record.idleCliVersion = verifySource(record);
     return record;
@@ -125,6 +132,14 @@ export class AntigravityAttachmentLifecycle {
 
   pending(sessionId: string) {
     return this.#flights.get(sessionId);
+  }
+
+  hasUnpublishedRepair(sessionId: string) {
+    return this.#unpublished.has(sessionId);
+  }
+
+  canRetryUnpublishedRepair(sessionId: string) {
+    return this.#unpublished.get(sessionId)?.repair.canRetry() === true;
   }
 
   startReplacement(

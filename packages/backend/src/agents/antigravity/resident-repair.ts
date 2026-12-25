@@ -64,6 +64,8 @@ export type ResidentRepair = {
   verify: RepairCheck;
   publish<T>(verify: () => T, connected: () => boolean): T;
   refuse(recheck: () => void, verifySource: () => unknown): boolean;
+  retry(recheck: () => void, verifySource: () => unknown): boolean;
+  canRetry(): boolean;
   assertSettled(): void;
 };
 
@@ -119,20 +121,26 @@ export async function replaceAntigravityResident<T>(
   let reserved = false;
   let attaching = false;
   let settled = false;
+  let settlementFailed = false;
   const settle = (recheck?: () => void, verifySource?: () => unknown) => {
     if (!reserved) return;
     // The caller may consult other ledger-backed host state.
     recheck?.();
-    transaction(dataDir, (db) => {
-      match(db);
-      verifySource?.();
-      const result = db
-        .prepare(
-          `UPDATE managed_antigravity_repairs_v1 SET state='settled' WHERE ${byRepair} AND state=?`,
-        )
-        .run(...original, attaching ? "attaching" : "closing");
-      if (result.changes !== 1) throw unconfirmed();
-    });
+    try {
+      transaction(dataDir, (db) => {
+        match(db);
+        verifySource?.();
+        const result = db
+          .prepare(
+            `UPDATE managed_antigravity_repairs_v1 SET state='settled' WHERE ${byRepair} AND state=?`,
+          )
+          .run(...original, attaching ? "attaching" : "closing");
+        if (result.changes !== 1) throw unconfirmed();
+      });
+    } catch (error) {
+      settlementFailed = true;
+      throw error;
+    }
     settled = true;
   };
   await runner.closeShared(
@@ -223,7 +231,11 @@ export async function replaceAntigravityResident<T>(
       verify: verifyRepair,
       publish: (verify, connected) => {
         if (!connected()) throw unconfirmed();
-        settle(verify);
+        try {
+          settle(verify);
+        } catch (error) {
+          throw error;
+        }
         if (!connected()) throw unconfirmed();
         const checked = withManagedLedgerReader(
           dataDir,
@@ -245,6 +257,18 @@ export async function replaceAntigravityResident<T>(
           return false;
         }
       },
+      retry: (recheck, verifySource) => {
+        try {
+          if (settled) return true;
+          if (!attaching || !settlementFailed) return false;
+          settle(recheck, verifySource);
+          settlementFailed = false;
+          return settled;
+        } catch {
+          return false;
+        }
+      },
+      canRetry: () => settlementFailed,
     });
   } catch (error) {
     // An acknowledged close counts even if reconnect was fenced before writing.

@@ -5729,7 +5729,61 @@ it("does not publish a shared replacement whose repair settlement fails", async 
   expect(
     f.publish.mock.calls.filter(([id, type]) => id === sessionId && type === "snapshot"),
   ).toEqual([]);
+  const recovered = openManagedLedger(f.data)!;
+  try {
+    recovered.exec("DROP TRIGGER synthetic_repair_settlement_failure");
+  } finally {
+    recovered.close();
+  }
+  const retryStart = f.writes.length;
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+  expect(
+    f.writes.slice(retryStart).filter(({ method }) => method === "session/prompt"),
+  ).toHaveLength(1);
 });
+
+it.each(["same generation", "changed generation"] as const)(
+  "retries a failed repair settlement without publishing before the %s probe",
+  async (shape) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    f.duringResume(() => {
+      const db = openManagedLedger(f.data)!;
+      try {
+        db.exec(`CREATE TRIGGER synthetic_retry_settlement_failure
+          BEFORE UPDATE OF state ON managed_antigravity_repairs_v1
+          WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT, 'fixture refused settlement'); END`);
+      } finally {
+        db.close();
+      }
+    });
+    const first = await sendSharedFixture(f.web, sessionId);
+    expect(first).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    const db = openManagedLedger(f.data)!;
+    try {
+      db.exec("DROP TRIGGER synthetic_retry_settlement_failure");
+      if (shape === "changed generation") {
+        db.prepare(
+          "UPDATE managed_antigravity_repairs_v1 SET host_instance_id=? WHERE session_id=?",
+        ).run(randomUUID(), sessionId);
+      }
+    } finally {
+      db.close();
+    }
+    const before = f.writes.length;
+    const second = await sendSharedFixture(f.web, sessionId);
+    const prompts = f.writes.slice(before).filter(({ method }) => method === "session/prompt");
+    if (shape === "same generation") {
+      expect(second).toMatchObject({ accepted: true });
+      expect(prompts).toHaveLength(1);
+    } else {
+      expect(second).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(prompts).toHaveLength(0);
+    }
+  },
+);
 
 it("keeps a committed repair unpublished if its binding changes at settlement", async () => {
   const f = fixture();

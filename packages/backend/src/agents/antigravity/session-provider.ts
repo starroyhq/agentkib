@@ -829,7 +829,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       operation === "stop" || operation === "approve",
     );
     const { nativeId, binding } = target;
-    if (binding?.storageScope === "shared-slot")
+    if (
+      binding?.storageScope === "shared-slot" &&
+      !(operation === "send" && this.#attachments.canRetryUnpublishedRepair(sessionId))
+    )
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     const cached = this.#attachments.get(sessionId);
     const database = () => this.#dispatchStore.version(nativeId, false, binding);

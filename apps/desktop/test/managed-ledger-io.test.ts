@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -439,6 +439,30 @@ describe("managed ledger reader lifetime", () => {
       expect(readManagedRecord(dir, "a")).toMatchObject({ title: "after" });
     } finally {
       writer.close();
+    }
+  });
+
+  it("installs the configured busy timeout before the first SQLite schema access", () => {
+    const { dir } = fixture();
+    saveManagedRecord(dir, { id: "a" });
+    const exec = DatabaseSync.prototype.exec;
+    const prepare = DatabaseSync.prototype.prepare;
+    for (const timeout of [0, 731]) {
+      const observed: number[] = [];
+      const observe = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql) {
+          if (sql.includes("CREATE TEMP TABLE IF NOT EXISTS managed_write_markers")) {
+            observed.push(Number(prepare.call(this, "PRAGMA busy_timeout").get()?.timeout));
+          }
+          return exec.call(this, sql);
+        });
+      try {
+        openManagedLedger(dir, false, timeout)!.close();
+      } finally {
+        observe.mockRestore();
+      }
+      expect(observed).toEqual([timeout]);
     }
   });
 

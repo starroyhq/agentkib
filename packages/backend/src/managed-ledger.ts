@@ -100,8 +100,8 @@ export function openManagedLedger(
 
   const database = new DatabaseSync(file);
   try {
-    guardLedgerWrites(database);
     database.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
+    guardLedgerWrites(database); // The guard can touch a recovering WAL before BEGIN.
     const journal = database.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
     if (journal.journal_mode !== "wal") database.exec("PRAGMA journal_mode = WAL");
     const columns = commandColumns(database);

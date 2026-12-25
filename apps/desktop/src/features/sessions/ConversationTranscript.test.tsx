@@ -567,4 +567,43 @@ describe("ConversationTranscript", () => {
     expect(screen.getByRole("region", { name: "Worker report: worker-1" })).toBeInTheDocument();
     expect(container.textContent).not.toContain("对接支付");
   });
+
+  it("keeps transcript report cards in the supplied chronological order", () => {
+    const report = (id: string, occurredAt: string): ConversationEvent => ({
+      id,
+      kind: "user-message",
+      content: "",
+      attachment_count: 0,
+      truncated: false,
+      turn_id: id,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            kind: "turn-ended",
+            workerSessionId: "worker-8",
+            workerName: "worker-8",
+            agent: "codex",
+            outcome: "completed",
+            occurredAt,
+            requiresUser: false,
+          },
+        ],
+      },
+    });
+    const { container } = render(
+      <ConversationTranscript
+        sessionKey="lead-order"
+        events={[
+          report("report-1186-r2", "2026-12-25T12:00:00.000Z"),
+          report("report-d2", "2026-12-25T12:10:00.000Z"),
+        ]}
+      />,
+    );
+    expect(
+      Array.from(container.querySelectorAll("[data-worker-report]")).map((node) =>
+        node.getAttribute("data-worker-report"),
+      ),
+    ).toEqual(["report-1186-r2", "report-d2"]);
+  });
 });

@@ -19,6 +19,29 @@ function groupAlive(group: number) {
 
 const shQuote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
+/** Signal each owned group while preserving a per-group EPERM diagnostic. */
+export function signalFixtureProcessGroups(
+  groupsToSignal: readonly number[],
+  signal: NodeJS.Signals,
+  send: (pid: number, signal: NodeJS.Signals) => void = (pid, value) => process.kill(pid, value),
+): number[] {
+  const denied: number[] = [];
+  for (const group of groupsToSignal) {
+    try {
+      send(-group, signal);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") continue;
+      if (code === "EPERM") {
+        denied.push(group);
+        continue;
+      }
+      throw error;
+    }
+  }
+  return denied;
+}
+
 /** Owns only the synthetic REPLs that confirmed an isolated group in this fixture. */
 export function ownFixturePtys(root: string, ownerPid = process.pid) {
   const lease = path.join(root, "pty-lifetime");
@@ -31,23 +54,8 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
       ...new Set(readFileSync(groups, "utf8").split("\n").filter(Boolean).map(Number)),
     ].filter((group) => Number.isSafeInteger(group) && group > 1 && groupAlive(group));
   }
-  const signalGroups = (groupsToSignal: readonly number[], signal: NodeJS.Signals) => {
-    const denied: number[] = [];
-    for (const group of groupsToSignal) {
-      try {
-        process.kill(-group, signal);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ESRCH") continue;
-        if (code === "EPERM") {
-          denied.push(group);
-          continue;
-        }
-        throw error;
-      }
-    }
-    return denied;
-  };
+  const signalGroups = (groupsToSignal: readonly number[], signal: NodeJS.Signals) =>
+    signalFixtureProcessGroups(groupsToSignal, signal);
   const waitForGroups = async (deadline: number) => {
     let live = activeGroups();
     while (live.length && performance.now() < deadline) {

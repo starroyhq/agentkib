@@ -126,6 +126,7 @@ const mainWorkspaceWorkspaceIdSessionsRoute =
   } as any)
 
 export interface FileRoutesByFullPath {
+  '/': typeof mainIndexRoute
   '/agents': typeof mainAgentsRoute
   '/catalog': typeof mainCatalogRoute
   '/insights': typeof mainInsightsRoute
@@ -133,7 +134,6 @@ export interface FileRoutesByFullPath {
   '/sessions': typeof mainSessionsRoute
   '/workspaces': typeof mainWorkspacesRoute
   '/settings': typeof settingsSettingsRoute
-  '/': typeof mainIndexRoute
   '/workspace/$workspaceId': typeof mainWorkspaceWorkspaceIdRouteRouteWithChildren
   '/workspace/$workspaceId/assets': typeof mainWorkspaceWorkspaceIdAssetsRoute
   '/workspace/$workspaceId/changes': typeof mainWorkspaceWorkspaceIdChangesRoute
@@ -144,6 +144,7 @@ export interface FileRoutesByFullPath {
   '/workspace/$workspaceId/': typeof mainWorkspaceWorkspaceIdIndexRoute
 }
 export interface FileRoutesByTo {
+  '/': typeof mainIndexRoute
   '/agents': typeof mainAgentsRoute
   '/catalog': typeof mainCatalogRoute
   '/insights': typeof mainInsightsRoute
@@ -151,7 +152,6 @@ export interface FileRoutesByTo {
   '/sessions': typeof mainSessionsRoute
   '/workspaces': typeof mainWorkspacesRoute
   '/settings': typeof settingsSettingsRoute
-  '/': typeof mainIndexRoute
   '/workspace/$workspaceId/assets': typeof mainWorkspaceWorkspaceIdAssetsRoute
   '/workspace/$workspaceId/changes': typeof mainWorkspaceWorkspaceIdChangesRoute
   '/workspace/$workspaceId/context': typeof mainWorkspaceWorkspaceIdContextRoute
@@ -184,6 +184,7 @@ export interface FileRoutesById {
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
+    | '/'
     | '/agents'
     | '/catalog'
     | '/insights'
@@ -191,7 +192,6 @@ export interface FileRouteTypes {
     | '/sessions'
     | '/workspaces'
     | '/settings'
-    | '/'
     | '/workspace/$workspaceId'
     | '/workspace/$workspaceId/assets'
     | '/workspace/$workspaceId/changes'
@@ -202,6 +202,7 @@ export interface FileRouteTypes {
     | '/workspace/$workspaceId/'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/'
     | '/agents'
     | '/catalog'
     | '/insights'
@@ -209,7 +210,6 @@ export interface FileRouteTypes {
     | '/sessions'
     | '/workspaces'
     | '/settings'
-    | '/'
     | '/workspace/$workspaceId/assets'
     | '/workspace/$workspaceId/changes'
     | '/workspace/$workspaceId/context'
@@ -249,14 +249,14 @@ declare module '@tanstack/react-router' {
     '/(main)': {
       id: '/(main)'
       path: ''
-      fullPath: ''
+      fullPath: '/'
       preLoaderRoute: typeof mainRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/(settings)': {
       id: '/(settings)'
       path: ''
-      fullPath: ''
+      fullPath: '/'
       preLoaderRoute: typeof settingsRouteRouteImport
       parentRoute: typeof rootRouteImport
     }

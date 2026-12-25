@@ -29,9 +29,9 @@
     "typecheck": "pnpm --filter @agentkib/backend typecheck && pnpm --filter @agentkib/desktop typecheck && pnpm --filter @agentkib/web typecheck"
   },
   "devDependencies": {
-    "oxfmt": "^0.64.0",
-    "oxlint": "^1.79.0",
-    "playwright-core": "1.65.1"
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "playwright-core": "1.66.1"
   },
   "packageManager": "pnpm@12.10.1"
 }

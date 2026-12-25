@@ -21,14 +21,14 @@
     "./textarea": "./src/textarea.tsx"
   },
   "dependencies": {
-    "@base-ui/react": "^1.9.0",
+    "@base-ui/react": "^1.10.0",
     "class-variance-authority": "^0.7.1",
-    "cn": "^0.5.0",
-    "lucide-react": "^1.59.0",
-    "react-resizable-panels": "^4.14.7"
+    "cn": "^0.5.2",
+    "lucide-react": "^1.96.0",
+    "react-resizable-panels": "^4.14.8"
   },
   "devDependencies": {
-    "@types/react": "^19.3.0"
+    "@types/react": "^19.3.4"
   },
   "peerDependencies": {
     "react": "^19.1.0"

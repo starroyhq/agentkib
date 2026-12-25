@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.41.0
+
+### English
+
+- Antigravity session recovery protection: after upgrading, queues and older in-progress work follow the new settlement and admission machine. Operations with confirmed ownership settle against their own receipts. Drafts and reports whose outcomes cannot be confirmed stay in verification instead of being sent again.
+- Archived legacy drafts keep their original content and stay visually distinct from sendable items. An irreversible discard requires explicit per-item confirmation on the device holding current permission, and the full text must be expanded before confirming; mismatched receipts are shown as unconfirmed instead of success.
+- Before a re-attached session opens new connections, the results of earlier repair requests are settled first. Re-verification now explains more precisely why an older session is still pending, using read-only evidence from a single consistent ledger snapshot.
+- **The recovery machinery ships verified but dormant.** Existing Antigravity workstations remain in evidence review and do not resume automatically after installing this version. Activation is flipped by separate, independent verification and is not tied to this install.
+- The composer on desktop and paired web now distinguishes ready-to-send, queued or follow-up, processing, and currently blocked states, each with its own icon. Blocked states explain why, and when the queue state cannot be read reliably the client says so instead of guessing.
+- Codex history pagination keeps confirmed completion marks and durations for the same turn; entries merge once native completion evidence arrives.
+- In sessions where the host provides compaction signals, the timeline shows context-compaction progress and the boundary beyond which compacted content can no longer be referenced. No signal means no speculation.
+- Quote references render as structured previews that make the source clear and support jumping back to the original message. Same-session and cross-session origins are only labeled when verified.
+- Removed the frequently appearing "last known queued messages" staleness label that showed up whenever browsing sessions without write access.
+- Companion mobile client: this release carries no mobile changes; the mobile client ships separately.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0410).
+
+### 简体中文
+
+- Antigravity 会话恢复保护：升级后，队列和旧工作使用新版结算与准入机。能确认归属的操作按各自的回执结算；结果不明的旧稿和汇报保留待核，不会重复发送。
+- 已归档旧稿保留原内容，并与可发送项区分。不可逆作废须在当前持有许可的设备上逐条确认，确认前必须展开全文；错配回执显示为「未确认」而非成功。
+- 重新挂接的会话在开放新连接前，先结算此前的修复请求结果。重新核验使用同一账本快照的只读证据，更准确地说明旧会话仍待核的原因。
+- **恢复机器随版验收但以冬眠态交付。** 现有 Antigravity 工位在安装本版本后仍保持证据待核，不会自动复活。激活由独立的验证流程翻转，与安装哪个版本无关。
+- 桌面和配对 Web 的输入区区分可直接发送、排队或跟进、正在处理、当前受阻四种状态，各有图标；受阻时可查看原因。队列状态无法可靠读取时如实提示，不作猜测。
+- Codex 历史换页时保留同一轮已确认的「已完成」和耗时；原生终态证据补齐后合并为一条。
+- 宿主提供压缩信号的会话会显示上下文整理进度，以及整理后无法继续引用的边界。没有信号时不推测。
+- 消息内引用使用结构化预览，便于看清来源和跳回原文；同会话与跨会话来源仅在核实后标注。
+- 移除了在浏览无写权限会话时频繁出现的「上次读取的待发消息」标记。
+- 手机伴随客户端：本版无手机端变更，手机客户端单独发布。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0410)。
+
+### 繁體中文
+
+- Antigravity 對話恢復保護：升級後，佇列和舊工作使用新版結算與准入機。能確認歸屬的操作按各自的回執結算；結果不明的舊稿和回報保留待核，不會重複傳送。
+- 已歸檔舊稿保留原內容，並與可傳送項目區分。不可逆作廢須在目前持有許可的裝置上逐條確認，確認前必須展開全文；錯配回執顯示為「未確認」而非成功。
+- 重新掛接的對話在開啟新連線前，先結算先前的修復請求結果。重新核驗使用同一帳本快照的唯讀證據，更準確地說明舊對話仍待核的原因。
+- **恢復機器隨版驗收但以冬眠態交付。** 現有 Antigravity 工位在安裝本版本後仍保持證據待核，不會自動復活。啟用由獨立的驗證流程翻轉，與安裝哪個版本無關。
+- 桌面和配對 Web 的輸入區區分可直接傳送、排隊或跟進、正在處理、目前受阻四種狀態，各有圖示；受阻時可查看原因。佇列狀態無法可靠讀取時如實提示，不作猜測。
+- Codex 歷史換頁時保留同一輪已確認的「已完成」和耗時；原生終態證據補齊後合併為一條。
+- 主機提供壓縮訊號的對話會顯示內容整理進度，以及整理後無法繼續引用的界線。沒有訊號時不推測。
+- 訊息內引用使用結構化預覽，便於看清來源和跳回原文；同對話與跨對話來源僅在核實後標註。
+- 移除了在瀏覽無寫入權限對話時頻繁出現的「上次讀取的待發訊息」標記。
+- 手機伴隨用戶端：本版無手機端變更，手機用戶端單獨發佈。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0410)。
+
+### 日本語
+
+- Antigravity セッション復旧保護：アップグレード後、キューと既存の処理中の作業は新しい決済・准入機に従います。帰属を確認できる操作はそれぞれのレシートで決済されます。結果を確認できない下書きや報告は再送されず、検証待ちとして保持されます。
+- アーカイブ済みの旧下書きは元の内容を保持し、送信可能な項目と区別して表示されます。不可逆な破棄には、現在有効な許可を持つデバイスでの個別確認が必要で、確認前に全文を展開する必要があります。不一致のレシートは成功ではなく「未確認」と表示されます。
+- 再接続したセッションは、新しい接続を開く前に以前の修復リクエストの結果を先に決済します。再検証では、同一台帳スナップショットの読み取り専用証拠を使い、旧セッションが保留中である理由をより正確に説明します。
+- **復旧機構は検証済みですが冬眠状態で提供されます。** 既存の Antigravity ワークステーションは、このバージョンをインストールしても証拠確認の状態のままとなり、自動的には再開しません。有効化は独立した検証プロセスで切り替えられ、インストールするバージョンとは連動しません。
+- デスクトップとペアリング済み Web の入力欄は、送信可能、キュー／フォローアップ、処理中、現在ブロック中の4状態をそれぞれのアイコンで区別します。ブロック時は理由を確認でき、キュー状態を確実に読み取れない場合は推測せずその旨を表示します。
+- Codex の履歴ページングでは、同じターンで確認済みの「完了」と所要時間を保持し、ネイティブの終了証拠が揃った時点で1件に統合します。
+- ホストが圧縮シグナルを提供するセッションでは、コンテキスト整理の進行と、整理後に参照できなくなる境界を表示します。シグナルがない場合は推測しません。
+- メッセージ内の引用は構造化プレビューで表示され、出典の確認と原文へのジャンプが容易になりました。同一セッションか別セッションかは、確認できた場合のみ表示されます。
+- 書き込み権限のないセッションを閲覧した際に頻繁に表示されていた「前回読み込んだ送信待ちメッセージ」ラベルを削除しました。
+- モバイルクライアント：本版にモバイル側の変更はありません。モバイルクライアントは別途公開されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0410)をご覧ください。
+
 ## 0.40.7
 
 ### English

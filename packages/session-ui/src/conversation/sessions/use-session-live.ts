@@ -316,15 +316,11 @@ export function useSessionLive({
             const ordered = hasLiveReport
               ? mergePersistedHistoryWithLive(
                   retained.filter(
-                    (item) =>
-                      !item.ephemeral &&
-                      (!hasWorkerReport(item) || previousPersistedIds.has(item.id)),
+                    (item) => !hasWorkerReport(item) || previousPersistedIds.has(item.id),
                   ),
                   page.events,
                   retained.filter(
-                    (item) =>
-                      item.ephemeral ||
-                      (hasWorkerReport(item) && !previousPersistedIds.has(item.id)),
+                    (item) => hasWorkerReport(item) && !previousPersistedIds.has(item.id),
                   ),
                   // This read has no cursor, so its persisted page is a
                   // latest window. Live rows are kept separate and appended

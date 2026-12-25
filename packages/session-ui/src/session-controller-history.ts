@@ -387,16 +387,12 @@ export function createEarlierSessionHistory({
               const ordered = hasLiveReport
                 ? mergePersistedHistoryWithLive(
                     retained.filter(
-                      (item) =>
-                        !item.ephemeral &&
-                        (!hasWorkerReport(item) || persistedIds?.has(item.id) === true),
+                      (item) => !hasWorkerReport(item) || persistedIds?.has(item.id) === true,
                     ),
                     page.events,
                     mergeConversationItems(
                       retained.filter(
-                        (item) =>
-                          item.ephemeral ||
-                          (hasWorkerReport(item) && persistedIds?.has(item.id) !== true),
+                        (item) => hasWorkerReport(item) && persistedIds?.has(item.id) !== true,
                       ),
                       liveOverlays,
                     ),

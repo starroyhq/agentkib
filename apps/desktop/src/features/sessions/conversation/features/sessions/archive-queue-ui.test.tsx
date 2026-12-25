@@ -34,6 +34,10 @@ import {
   type QueueItemWithArchive,
 } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import {
+  QueueReadBoundary,
+  useQueueReadBoundary,
+} from "../../../../../../../../packages/session-ui/src/conversation/sessions/queue-read-access";
 import { deferred } from "@/test/deferred";
 import { render } from "../../desktop-reader-test-utils";
 import { useDesktopSessionPlatform } from "../../session-platform";
@@ -936,6 +940,40 @@ describe("Acceptance #7: All six irreversible discard confirmation guardrails", 
     await waitFor(() => expect(discardKey).toHaveBeenCalledTimes(1));
   });
 
+  it("requires revealing the distinguishing text before discarding a draft with a shared headline", async () => {
+    const headline = "同一段很长的开头，换行后才能分辨这两份旧稿的正文";
+    const items = [
+      makeArchivedItem("arc-a", headline + "\n甲组方案"),
+      makeArchivedItem("arc-b", headline + "\n乙组方案"),
+    ];
+    const discard = vi.fn().mockResolvedValue({ outcome: "unconfirmed" });
+    const session = createQueueSession(fullFeatures, items, { discardArchivedQueueItem: discard });
+    const { container } = render(<SessionSendQueue session={session} agent="antigravity" />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Archived drafts/i }));
+    await user.click(container.querySelector('[data-archive-discard-trigger="arc-b"]')!);
+    const panel = screen.getByRole("group", {
+      name: archiveQueueCopy["en-US"].archiveDiscardConfirmTitle,
+    });
+    const confirm = within(panel).getByRole("button", { name: "Discard" });
+    expect(confirm).toBeDisabled();
+    await user.tab();
+    expect(confirm).not.toHaveFocus();
+    expect(discard).not.toHaveBeenCalled();
+    // Opening the full text does not itself submit a discard.
+    await user.click(within(panel).getByRole("button", { name: "Show full text" }));
+    expect(within(panel).getByText(/乙组方案/)).toBeVisible();
+    expect(within(panel).queryByText(/甲组方案/)).not.toBeInTheDocument();
+    expect(discard).not.toHaveBeenCalled();
+    expect(confirm).toBeEnabled();
+    await act(async () => {
+      confirm.focus();
+      fireEvent.click(confirm, { detail: 0 });
+    });
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard).toHaveBeenCalledWith(expect.objectContaining({ queuedSubmissionId: "arc-b" }));
+  });
+
   it("Guardrails 2, 3, 4: full-text expand, clipboard failure alert, Esc propagation stop, and focus recovery without cross-session steal", async () => {
     const longText = "Same first line\nLine two detail\nLine three unique suffix";
     const writeText = vi.fn().mockRejectedValue(new Error("clipboard denied"));
@@ -983,7 +1021,8 @@ describe("Acceptance #7: All six irreversible discard confirmation guardrails", 
     );
 
     // Guardrail 4: Esc closes confirm, stops propagation to parent dialog, returns focus to trigger.
-    fireEvent.keyDown(panel, { key: "Escape" });
+    firstTrigger.focus();
+    fireEvent.keyDown(firstTrigger, { key: "Escape" });
     expect(parentKeyDown).not.toHaveBeenCalled();
     expect(container.querySelector('[data-archive-discard-confirm="arc-1"]')).toBeNull();
     await flushAnimationFrame();
@@ -991,6 +1030,9 @@ describe("Acceptance #7: All six irreversible discard confirmation guardrails", 
 
     // Confirm and discard arc-1 -> focus recovers onto next visible archived row (arc-2).
     fireEvent.click(firstTrigger, { detail: 0 });
+    await userEvent.click(
+      within(screen.getByRole("group")).getByRole("button", { name: "Show full text" }),
+    );
     const confirmBtn = within(
       container.querySelector('[data-archive-discard-confirm="arc-1"]') as HTMLElement,
     ).getByRole("button", { name: "Discard" });
@@ -1525,164 +1567,383 @@ describe("Acceptance #8 & D-1 B / D-2 B: 5-level priority, read-only refresh ver
       await Promise.resolve();
     });
     expect(view.success).not.toHaveBeenCalled();
+  });
 
-    // 5. Real controller 200 { accepted: true, completed: true } -> emits success toast and unmounts tray!
-    cleanup();
-    sessionStorage.clear();
-    const clientOk = new WebClient();
-    vi.spyOn(clientOk, "access").mockResolvedValue({
-      status: "approved",
-      protocolVersion: 2,
-      csrfToken: "synthetic-test",
-      bootId: "boot-ok",
-      experimentalEnabled: true,
-      device: {
-        id: "dev-ok",
-        name: "Desktop",
-        advancedControl: true,
-        send: true,
-        approve: true,
-        manage: true,
-        accessMode: "full",
-      },
-    });
-    vi.spyOn(clientOk, "catalog").mockResolvedValue({
-      indexEnabled: true,
-      sessions: [
-        {
-          id: "s-ok",
-          workspace_id: "w-1",
-          agent: "antigravity",
-          archived: false,
-          sidechain: false,
-          availability: "readable",
-          title: "Success Session",
+  it.each(["legacy", "matching", "requestId", "sessionId", "runtimeBootId", "partial"] as const)(
+    "settles a real controller archive receipt only when it belongs to the operation (%s)",
+    async (receiptCase) => {
+      sessionStorage.clear();
+      const clientOk = new WebClient();
+      vi.spyOn(clientOk, "access").mockResolvedValue({
+        status: "approved",
+        protocolVersion: 2,
+        csrfToken: "synthetic-test",
+        bootId: "boot-ok",
+        experimentalEnabled: true,
+        device: {
+          id: "dev-ok",
+          name: "Desktop",
+          advancedControl: true,
+          send: true,
+          approve: true,
+          manage: true,
+          accessMode: "full",
         },
-      ],
-    });
-    vi.spyOn(clientOk, "events").mockResolvedValue({ events: [], warnings: [] });
-    const liveOk = {
-      sessionId: "s-ok",
-      revision: 2,
-      runtimeBootId: "rt-ok",
-      status: "idle" as const,
-      sendEnabled: true,
-      approvals: [],
-      questions: [],
-    };
-    vi.spyOn(clientOk, "live").mockResolvedValue(liveOk);
-    vi.spyOn(clientOk, "stream").mockImplementation((id, handlers) => {
-      queueMicrotask(() => {
-        handlers.open();
-        handlers.event(
-          "session-event",
-          JSON.stringify({
-            protocolVersion: 2,
-            subscriptionId: id,
-            sessionId: id,
-            runtimeBootId: "rt-ok",
-            epoch: "epoch-ok",
-            seq: 0,
-            cursor: "cursor-ok",
-            type: "snapshot",
-            payload: { live: liveOk },
-          }),
-        );
       });
-      return () => {};
-    });
-    vi.spyOn(clientOk, "receipt").mockImplementation(async (requestId) => ({
-      found: false,
-      requestId,
-    }));
-    vi.spyOn(clientOk, "sessionCapabilities").mockResolvedValue(
-      makeCapabilities("s-ok", fullFeatures, { runtimeBootId: "rt-ok" }),
-    );
-    vi.spyOn(clientOk, "sessionQueue")
-      .mockResolvedValueOnce({
+      vi.spyOn(clientOk, "catalog").mockResolvedValue({
+        indexEnabled: true,
+        sessions: [
+          {
+            id: "s-ok",
+            workspace_id: "w-1",
+            agent: "antigravity",
+            archived: false,
+            sidechain: false,
+            availability: "readable",
+            title: "Success Session",
+          },
+        ],
+      });
+      vi.spyOn(clientOk, "events").mockResolvedValue({ events: [], warnings: [] });
+      const liveOk = {
         sessionId: "s-ok",
-        data: [makeArchivedItem("arc-ok", "Will succeed")],
-      })
-      .mockResolvedValue({ sessionId: "s-ok", data: [] });
-    vi.spyOn(clientOk, "request").mockResolvedValueOnce({ accepted: true, completed: true });
-
-    function OkHarness() {
-      const controller = useDesktopSessionController({ client: clientOk });
-      return (
-        <div>
-          <button type="button" data-select-ok="" onClick={() => void controller.choose("s-ok")}>
-            open
-          </button>
-          <span data-control-ready={String(controller.controlReady)} />
-          {controller.selected === "s-ok" && (
-            <SessionSendQueue session={controller} agent="antigravity" />
-          )}
-        </div>
+        revision: 2,
+        runtimeBootId: "rt-ok",
+        status: "idle" as const,
+        sendEnabled: true,
+        approvals: [],
+        questions: [],
+      };
+      vi.spyOn(clientOk, "live").mockResolvedValue(liveOk);
+      vi.spyOn(clientOk, "stream").mockImplementation((id, handlers) => {
+        queueMicrotask(() => {
+          handlers.open();
+          handlers.event(
+            "session-event",
+            JSON.stringify({
+              protocolVersion: 2,
+              subscriptionId: id,
+              sessionId: id,
+              runtimeBootId: "rt-ok",
+              epoch: "epoch-ok",
+              seq: 0,
+              cursor: "cursor-ok",
+              type: "snapshot",
+              payload: { live: liveOk },
+            }),
+          );
+        });
+        return () => {};
+      });
+      vi.spyOn(clientOk, "receipt").mockImplementation(async (requestId) => ({
+        found: false,
+        requestId,
+      }));
+      vi.spyOn(clientOk, "sessionCapabilities").mockResolvedValue(
+        makeCapabilities("s-ok", fullFeatures, { runtimeBootId: "rt-ok" }),
       );
-    }
+      vi.spyOn(clientOk, "sessionQueue")
+        .mockResolvedValueOnce({
+          sessionId: "s-ok",
+          data: [makeArchivedItem("arc-ok", "Will succeed")],
+        })
+        .mockResolvedValue({ sessionId: "s-ok", data: [] });
+      const submit = vi.spyOn(clientOk, "request").mockImplementationOnce(async (_route, body) => {
+        const request = body as {
+          requestId: string;
+          sessionId: string;
+          queuedSubmissionId: string;
+        };
+        expect(request.queuedSubmissionId).toBe("arc-ok");
+        expect(request.requestId).toBeTruthy();
+        if (receiptCase === "legacy") return { accepted: true, completed: true };
+        return {
+          accepted: true,
+          completed: receiptCase !== "partial",
+          requestId: receiptCase === "requestId" ? "unrelated-request" : request.requestId,
+          sessionId: receiptCase === "sessionId" ? "unrelated-session" : request.sessionId,
+          runtimeBootId: receiptCase === "runtimeBootId" ? "unrelated-runtime" : "rt-ok",
+        };
+      });
 
-    const viewOk = renderWithNotifySpy(<OkHarness />);
-    await act(async () => {});
-    await userEvent.click(viewOk.container.querySelector("[data-select-ok]") as HTMLElement);
-    await waitFor(() =>
-      expect(viewOk.container.querySelector('[data-control-ready="true"]')).not.toBeNull(),
-    );
-    await userEvent.click(await screen.findByRole("button", { name: /已归档/i }));
-    fireEvent.click(screen.getByRole("button", { name: /作废归档旧稿/i }), { detail: 0 });
-    const confirmOk = within(
-      viewOk.container.querySelector('[data-archive-discard-confirm="arc-ok"]') as HTMLElement,
-    ).getByRole("button", { name: "确认作废" });
-    confirmOk.focus();
-    fireEvent.keyDown(confirmOk, { key: "Enter", repeat: false });
-    fireEvent.click(confirmOk, { detail: 0 });
+      const controlReady = deferred<void>();
+      function OkHarness() {
+        const controller = useDesktopSessionController({ client: clientOk });
+        useEffect(() => {
+          if (controller.selected === "s-ok" && controller.controlReady) controlReady.resolve();
+        }, [controller.selected, controller.controlReady]);
+        return (
+          <div>
+            <button type="button" data-select-ok="" onClick={() => void controller.choose("s-ok")}>
+              open
+            </button>
+            <span data-control-ready={String(controller.controlReady)} />
+            {controller.selected === "s-ok" && (
+              <SessionSendQueue session={controller} agent="antigravity" />
+            )}
+          </div>
+        );
+      }
 
-    await waitFor(() =>
-      expect(viewOk.success).toHaveBeenCalledWith(archiveQueueCopy["zh-CN"].archiveDiscardedToast),
+      const viewOk = renderWithNotifySpy(<OkHarness />);
+      await userEvent.click(viewOk.getByRole("button", { name: "open" }));
+      await controlReady.promise;
+      await userEvent.click(await screen.findByRole("button", { name: /已归档/i }));
+      fireEvent.click(screen.getByRole("button", { name: /作废归档旧稿/i }), { detail: 0 });
+      const confirmOk = within(
+        viewOk.container.querySelector('[data-archive-discard-confirm="arc-ok"]') as HTMLElement,
+      ).getByRole("button", { name: "确认作废" });
+      await act(async () => {
+        confirmOk.focus();
+        fireEvent.keyDown(confirmOk, { key: "Enter", repeat: false });
+        fireEvent.click(confirmOk, { detail: 0 });
+      });
+      expect(submit).toHaveBeenCalledTimes(1);
+      if (receiptCase === "legacy" || receiptCase === "matching") {
+        expect(viewOk.success).toHaveBeenCalledExactlyOnceWith(
+          archiveQueueCopy["zh-CN"].archiveDiscardedToast,
+        );
+        expect(viewOk.container.querySelector('[data-queue-section="archived"]')).toBeNull();
+      } else {
+        expect(viewOk.success).not.toHaveBeenCalled();
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          archiveQueueCopy["zh-CN"].archiveDiscardUnconfirmed,
+        );
+        expect(clientOk.sessionQueue).toHaveBeenCalledTimes(1);
+        await userEvent.click(
+          screen.getByRole("button", { name: archiveQueueCopy["zh-CN"].archiveRefresh }),
+        );
+        expect(clientOk.sessionQueue).toHaveBeenCalledTimes(2);
+        expect(submit).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+});
+
+describe("Archive operation settlement across queue observations", () => {
+  const oldItem = makeArchivedItem("old", "First archive");
+  const newItem = makeArchivedItem("new", "Fresh archive");
+  const queue = (item: SessionQueueItem): SessionQueue => ({
+    sessionId: "session-1",
+    data: [item],
+  });
+
+  function ReadSurfaces({ session, second = false }: { session: QueueSession; second?: boolean }) {
+    const scope = useQueueReadBoundary(session);
+    return (
+      <QueueReadBoundary.Provider value={scope}>
+        <div data-reader="first">
+          <SessionSendQueue session={session} agent="antigravity" />
+        </div>
+        {second && (
+          <div data-reader="second">
+            <SessionSendQueue session={session} agent="antigravity" />
+          </div>
+        )}
+      </QueueReadBoundary.Provider>
     );
-    await waitFor(() =>
-      expect(viewOk.container.querySelector('[data-queue-section="archived"]')).toBeNull(),
+  }
+
+  async function openTray(root: HTMLElement) {
+    await userEvent.click(await within(root).findByRole("button", { name: /archived draft/i }));
+  }
+
+  function openConfirmation(root: HTMLElement, id: string) {
+    const trigger = root.querySelector(`[data-archive-discard-trigger="${id}"]`)!;
+    expect(trigger).toBeEnabled();
+    fireEvent.click(trigger, { detail: 0 });
+    return within(root).getByRole("group", {
+      name: archiveQueueCopy["en-US"].archiveDiscardConfirmTitle,
+    });
+  }
+
+  function submitConfirmation(panel: HTMLElement) {
+    const confirm = within(panel).getByRole("button", { name: "Discard" });
+    confirm.focus();
+    fireEvent.click(confirm, { detail: 0 });
+  }
+
+  it("ignores an old completion after archive read authority has been revoked and recovered", async () => {
+    const receipt = deferred<ArchiveDiscardResult>();
+    const discard = vi.fn().mockReturnValue(receipt.promise);
+    const session = createQueueSession(fullFeatures, [oldItem], {
+      discardArchivedQueueItem: discard,
+    });
+    const reads = vi
+      .mocked(session.client.sessionQueue)
+      .mockResolvedValueOnce(queue(oldItem))
+      .mockResolvedValue(queue(newItem));
+    const view = renderWithNotifySpy(<ReadSurfaces session={session} />);
+    await openTray(view.container);
+    submitConfirmation(openConfirmation(view.container, oldItem.id));
+    expect(discard).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      revokeQueueReadAfterAuthorityFailure(
+        session.client,
+        "session-1",
+        "antigravity",
+        new ApiError(403, REMOTE_ERROR_CODES.permissionDenied),
+      );
+    });
+    expect(screen.queryByText(oldItem.text!)).not.toBeInTheDocument();
+    await act(async () => publishSessionInvalidation(session.client, "session-1", ["queue"]));
+    await openTray(view.container);
+    const newPanel = openConfirmation(view.container, newItem.id);
+    await act(async () => receipt.resolve({ outcome: "completed" }));
+
+    expect(newPanel).toBeVisible();
+    expect(view.success).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it("settles a conflict reread silently when the other surface already adopted a newer queue", async () => {
+    const late = deferred<SessionQueue>();
+    const conflictReadStarted = deferred<void>();
+    const discard = vi.fn().mockResolvedValue({ outcome: "conflict-not-dispatched" });
+    const session = createQueueSession(fullFeatures, [oldItem], {
+      discardArchivedQueueItem: discard,
+    });
+    const reads = vi
+      .mocked(session.client.sessionQueue)
+      .mockResolvedValueOnce(queue(oldItem))
+      .mockImplementationOnce(() => {
+        conflictReadStarted.resolve();
+        return late.promise;
+      })
+      .mockResolvedValue(queue(newItem));
+    const view = renderWithNotifySpy(<ReadSurfaces session={session} />);
+    const first = view.container.querySelector<HTMLElement>('[data-reader="first"]')!;
+    await openTray(first);
+    submitConfirmation(openConfirmation(first, oldItem.id));
+    await conflictReadStarted.promise;
+
+    view.rerender(<ReadSurfaces session={session} second />);
+    const second = view.container.querySelector<HTMLElement>('[data-reader="second"]')!;
+    await openTray(second);
+    await act(async () => late.resolve(queue(oldItem)));
+
+    expect(first.querySelector('[data-archive-discard-trigger="old"]')).toBeDisabled();
+    expect(second.querySelector('[data-archive-discard-trigger="new"]')).toBeEnabled();
+    expect(first.querySelector("[role=alert]")).toBeNull();
+    expect(view.success).not.toHaveBeenCalled();
+    expect(reads).toHaveBeenCalledTimes(3);
+    expect(discard).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a read-only review entry when the unconfirmed draft disappears in a separate list update", async () => {
+    const receipt = deferred<ArchiveDiscardResult>();
+    const discard = vi.fn().mockReturnValue(receipt.promise);
+    const session = createQueueSession(fullFeatures, [oldItem], {
+      discardArchivedQueueItem: discard,
+    });
+    const reads = vi
+      .mocked(session.client.sessionQueue)
+      .mockResolvedValueOnce(queue(oldItem))
+      .mockResolvedValue({ sessionId: "session-1", data: [] });
+    const view = renderWithNotifySpy(<ReadSurfaces session={session} />);
+    await openTray(view.container);
+    submitConfirmation(openConfirmation(view.container, oldItem.id));
+
+    await act(async () => publishSessionInvalidation(session.client, "session-1", ["queue"]));
+    expect(screen.queryByText(oldItem.text!)).not.toBeInTheDocument();
+    await act(async () => receipt.resolve({ outcome: "unconfirmed" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      archiveQueueCopy["en-US"].archiveDiscardUnconfirmed,
     );
+    expect(
+      screen.queryByRole("button", { name: /discard archived draft/i }),
+    ).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Refresh list" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(view.success).not.toHaveBeenCalled();
+    expect(reads).toHaveBeenCalledTimes(3);
+    expect(discard).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves focus to the first active row when the final archive disappears during submission", async () => {
+    const active: SessionQueueItem = { id: "active", text: "Active message", status: "pending" };
+    const receipt = deferred<ArchiveDiscardResult>();
+    const discard = vi.fn().mockReturnValue(receipt.promise);
+    const session = createQueueSession(fullFeatures, [active, oldItem], {
+      discardArchivedQueueItem: discard,
+    });
+    vi.mocked(session.client.sessionQueue)
+      .mockResolvedValueOnce({
+        sessionId: "session-1",
+        data: [active, oldItem],
+      })
+      .mockResolvedValue(queue(active));
+    const view = renderWithNotifySpy(
+      <>
+        <ReadSurfaces session={session} />
+        <textarea id="message" />
+      </>,
+    );
+    await openTray(view.container);
+    submitConfirmation(openConfirmation(view.container, oldItem.id));
+    await act(async () => publishSessionInvalidation(session.client, "session-1", ["queue"]));
+
+    const activeRow = screen.getByText("Active message").closest("li");
+    expect(activeRow?.contains(document.activeElement)).toBe(true);
+    await act(async () => receipt.resolve({ outcome: "completed" }));
+    expect(view.success).toHaveBeenCalledTimes(1);
+    expect(discard).toHaveBeenCalledTimes(1);
+  });
+
+  it("copies the unmodified text from both the row and the confirmation", async () => {
+    const text = "    print(1)\n";
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    const session = createQueueSession(fullFeatures, [makeArchivedItem("exact", text)]);
+    const view = renderWithNotifySpy(<ReadSurfaces session={session} />);
+    await openTray(view.container);
+    await user.click(screen.getByRole("button", { name: "Copy text" }));
+    const panel = openConfirmation(view.container, "exact");
+    await user.click(within(panel).getByRole("button", { name: "Copy text" }));
+    expect(writeText.mock.calls).toEqual([[text], [text]]);
   });
 });
 
 describe("Acceptance #9, #10, #11 & SessionTools parity: Large archive paging, 4-locale 36-key copy, and dialog view", () => {
-  it("progressively renders 40 and 100 archived drafts with zero false paging promise and recomputes count on snapshot update", async () => {
-    const makeMany = (n: number) =>
-      Array.from({ length: n }, (_, index) =>
-        makeArchivedItem(`arc-${index + 1}`, `Archived message #${index + 1}`),
-      );
-    const list100 = makeMany(100);
-    const session = createQueueSession(fullFeatures, list100);
-    const { container } = render(<SessionSendQueue session={session} agent="antigravity" />);
+  it.each([40, 100])(
+    "progressively renders %i archived drafts and recomputes the count on refresh",
+    async (count) => {
+      const makeMany = (n: number) =>
+        Array.from({ length: n }, (_, index) =>
+          makeArchivedItem(`arc-${index + 1}`, `Archived message #${index + 1}`),
+        );
+      const items = makeMany(count);
+      const session = createQueueSession(fullFeatures, items);
+      const { container } = render(<SessionSendQueue session={session} agent="antigravity" />);
+      const toggle = await screen.findByRole("button", { name: /Archived drafts/i });
+      const tray = toggle.closest<HTMLElement>('[data-queue-section="archived"]')!;
+      expect(tray).toHaveAttribute("data-archive-tray", "collapsed");
+      expect(tray).toHaveAttribute("data-archive-count", String(count));
 
-    const tray = (await waitFor(() => {
-      const el = container.querySelector('[data-queue-section="archived"]');
-      expect(el).not.toBeNull();
-      return el as HTMLElement;
-    })) as HTMLElement;
-    expect(tray).toHaveAttribute("data-archive-tray", "collapsed");
-    expect(tray).toHaveAttribute("data-archive-count", "100");
+      await userEvent.click(toggle);
+      expect(tray.textContent).not.toMatch(/discard.*reveal|earlier records|作废.*更早|更早记录/i);
+      for (let visible = 5; visible < count; visible += 10) {
+        expect(within(tray).getAllByRole("listitem")).toHaveLength(visible);
+        await userEvent.click(
+          within(tray).getByRole("button", {
+            name: formatArchiveShowMore("en-US", count - visible),
+          }),
+        );
+      }
+      expect(within(tray).getAllByRole("listitem")).toHaveLength(count);
+      expect(within(tray).queryByRole("button", { name: /show more/i })).not.toBeInTheDocument();
 
-    // Expand -> renders 5 items + Show more (95 remaining), zero false paging promise.
-    await userEvent.click(within(tray).getByRole("button", { name: /Archived drafts/i }));
-    expect(within(tray).getAllByRole("listitem")).toHaveLength(5);
-    expect(within(tray).getByRole("button", { name: "Show more (95 remaining)" })).toBeVisible();
-    expect(tray.textContent).not.toMatch(/discard.*reveal|earlier records|作废.*更早|更早记录/i);
-
-    // Click Show more -> renders 15 items + Show more (85 remaining).
-    await userEvent.click(within(tray).getByRole("button", { name: "Show more (95 remaining)" }));
-    expect(within(tray).getAllByRole("listitem")).toHaveLength(15);
-    expect(within(tray).getByRole("button", { name: "Show more (85 remaining)" })).toBeVisible();
-
-    // New snapshot with 99 items -> count recomputes cleanly to 99 (remaining 84).
-    vi.mocked(session.client.sessionQueue).mockResolvedValueOnce({
-      sessionId: "session-1",
-      data: list100.slice(1),
-    });
-    act(() => publishSessionInvalidation(session.client, "session-1", ["queue"]));
-    await waitFor(() => expect(tray).toHaveAttribute("data-archive-count", "99"));
-    expect(within(tray).getByRole("button", { name: "Show more (84 remaining)" })).toBeVisible();
-  });
+      vi.mocked(session.client.sessionQueue).mockResolvedValueOnce({
+        sessionId: "session-1",
+        data: items.slice(1),
+      });
+      await act(async () => publishSessionInvalidation(session.client, "session-1", ["queue"]));
+      expect(tray).toHaveAttribute("data-archive-count", String(count - 1));
+      expect(container.querySelector('[data-archive-item-id="arc-1"]')).toBeNull();
+    },
+  );
 
   it("handles empty-text archived drafts without exposing UUID as body and preserves attachment marker", async () => {
     const session = createQueueSession(fullFeatures, [

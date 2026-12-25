@@ -15,6 +15,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent,
   type MouseEvent,
   type RefObject,
 } from "react";
@@ -48,6 +49,7 @@ import {
   type ViewportPoint,
 } from "./archive-queue-model";
 import { OperationDisclosure, TOUCH_TARGET } from "./operation-layout";
+import type { useQueueReadBoundary } from "./queue-read-access";
 import { bindQueueAction, queueWriteAllowed, type queueWriteGrant } from "./queue-write-grant";
 
 type WriteGrant = ReturnType<typeof queueWriteGrant>;
@@ -79,7 +81,8 @@ export interface ArchiveQueueTrayProps {
   online: boolean;
   canCopy: boolean;
   isAuthorityRevoked: () => boolean;
-  /** True while the parent queue surface is still mounted on the same sessionId (even if tray unmounts at 0 items). */
+  readScope: Pick<ReturnType<typeof useQueueReadBoundary>, "getSnapshot" | "queueReadIsLatest">;
+  /** True while the parent queue surface is still mounted on the same session. */
   isHostSessionCurrent: (targetSessionId: string) => boolean;
   revokeArchivedAuthority: () => void;
   getDiscardAvailability: (item: SessionQueueItem) => ArchiveDiscardAvailability;
@@ -94,6 +97,7 @@ export interface ArchiveQueueTrayProps {
   activeListRef?: RefObject<HTMLElement | null>;
   onRecoverOuterFocus?: () => boolean;
   onSubmittingChange?: (submitting: boolean) => void;
+  onReviewPendingChange?: (pending: boolean) => void;
 }
 
 /** Shared copy action with 1600ms success check and 4000ms role="alert" failure feedback. */
@@ -152,10 +156,91 @@ export function ArchiveCopyButton({
   );
 }
 
+function textOverflows(element: HTMLElement | null) {
+  return !!element && element.scrollHeight > element.clientHeight;
+}
+
+function useArchivePreviewOverflow(
+  ref: RefObject<HTMLElement | null>,
+  text: string,
+  expanded: boolean,
+) {
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element || expanded) return;
+    const measure = () => setClipped(textOverflows(element));
+    measure();
+    const observer =
+      typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(element);
+    document.fonts?.addEventListener("loadingdone", measure);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      document.fonts?.removeEventListener("loadingdone", measure);
+      window.removeEventListener("resize", measure);
+    };
+  }, [ref, text, expanded]);
+  return clipped;
+}
+
+function ArchiveRowText({
+  item,
+  locale,
+  sharedHeadline,
+  expanded,
+  onToggle,
+}: {
+  item: SessionQueueItem;
+  locale: InteractionLocale;
+  sharedHeadline: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const copy = archiveQueueCopy[locale];
+  const text = item.text ?? "";
+  const preview = archivedDisplayPreview(text);
+  const ref = useRef<HTMLDivElement>(null);
+  const clipped = useArchivePreviewOverflow(ref, text, expanded);
+  const canToggle = expanded || sharedHeadline || preview.expandable || clipped;
+  if (!preview.trimmed) {
+    return (
+      <p className="archive-muted-text text-xs italic" title={item.id}>
+        {copy.archiveEmptyText}
+      </p>
+    );
+  }
+  return (
+    <>
+      <div
+        ref={ref}
+        className={`archive-fg-text whitespace-pre-wrap break-words select-text text-xs leading-relaxed ${expanded ? "max-h-48 overflow-y-auto" : "line-clamp-2"}`}
+        onClick={() => {
+          if (canToggle && !document.getSelection()?.toString()) onToggle();
+        }}
+      >
+        {text}
+      </div>
+      {canToggle && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          className={`archive-text-toggle mt-1 text-[11px] font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring ${TOUCH_TARGET}`}
+          onClick={onToggle}
+        >
+          {expanded ? copy.archiveCollapseText : copy.archiveExpandText}
+        </button>
+      )}
+    </>
+  );
+}
+
 function ArchiveDiscardConfirmPanel({
   item,
   locale,
   canCopy,
+  sharedHeadline,
   origin,
   openedByPointer,
   submitting,
@@ -166,6 +251,7 @@ function ArchiveDiscardConfirmPanel({
   item: SessionQueueItem;
   locale: InteractionLocale;
   canCopy: boolean;
+  sharedHeadline: boolean;
   origin: ViewportPoint | null;
   openedByPointer: boolean;
   submitting: boolean;
@@ -195,7 +281,11 @@ function ArchiveDiscardConfirmPanel({
 
   const showSpinner = useDelayedBusy(submitting, 300);
   const showLongWaitProgress = useDelayedBusy(submitting, 3000);
-  const { trimmed, expandable } = archivedDisplayPreview(item.text);
+  const text = item.text ?? "";
+  const { trimmed, expandable } = archivedDisplayPreview(text);
+  const previewRef = useRef<HTMLParagraphElement>(null);
+  const clipped = useArchivePreviewOverflow(previewRef, text, fullTextOpen);
+  const mustReveal = sharedHeadline || expandable || clipped;
 
   const scheduleSettle = useCallback(() => {
     settledRef.current = false;
@@ -232,6 +322,10 @@ function ArchiveDiscardConfirmPanel({
       setSettled(true);
     });
   }, [origin]);
+
+  useLayoutEffect(() => {
+    scheduleSettle();
+  }, [fullTextOpen, mustReveal, scheduleSettle]);
 
   // Guardrail 4: default focus lands on Cancel.
   useLayoutEffect(() => {
@@ -305,7 +399,9 @@ function ArchiveDiscardConfirmPanel({
   }, [origin, scheduleSettle, scrollContainerRef]);
 
   const handleConfirmClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (submitting) return;
+    if (submitting || (!fullTextOpen && (mustReveal || textOverflows(previewRef.current)))) {
+      return;
+    }
     // Keyboard positive path (detail === 0): only when focus actively moved onto confirm button
     // and non-repeating Enter/Space was used.
     if (event.detail === 0) {
@@ -365,13 +461,6 @@ function ArchiveDiscardConfirmPanel({
       data-confirm-layout-offset={layoutFlipped ? "flipped" : "default"}
       data-confirm-geometry-blocked={geometryBlocked ? "true" : "false"}
       className="archive-confirm-panel mt-1.5 rounded-lg border px-3 py-2.5 text-xs"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          event.preventDefault();
-          if (!submitting) onCancel();
-        }
-      }}
     >
       <p id={titleId} className="font-semibold">
         {copy.archiveDiscardConfirmTitle}
@@ -380,22 +469,24 @@ function ArchiveDiscardConfirmPanel({
         <div className="min-w-0 flex-1">
           {trimmed ? (
             <p
+              ref={previewRef}
               className={
                 fullTextOpen
                   ? "max-h-48 overflow-y-auto whitespace-pre-wrap break-words select-text leading-relaxed"
                   : "line-clamp-2 whitespace-pre-wrap break-words select-text leading-relaxed"
               }
             >
-              {trimmed}
+              {text}
             </p>
           ) : (
             <p className="archive-empty-text italic" title={item.id}>
               {copy.archiveEmptyText}
             </p>
           )}
-          {expandable && (
+          {(mustReveal || fullTextOpen) && (
             <button
               type="button"
+              aria-expanded={fullTextOpen}
               className={`archive-text-toggle mt-1 text-[11px] font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring ${TOUCH_TARGET}`}
               onClick={() => {
                 setFullTextOpen((open) => !open);
@@ -406,7 +497,7 @@ function ArchiveDiscardConfirmPanel({
             </button>
           )}
         </div>
-        {canCopy && trimmed && <ArchiveCopyButton text={trimmed} locale={locale} showLabel />}
+        {canCopy && trimmed && <ArchiveCopyButton text={text} locale={locale} showLabel />}
       </div>
       <p className="mt-1.5 leading-relaxed">{copy.archiveDiscardConfirmBody}</p>
       <div
@@ -428,7 +519,7 @@ function ArchiveDiscardConfirmPanel({
         <button
           ref={confirmButtonRef}
           type="button"
-          disabled={submitting}
+          disabled={submitting || (mustReveal && !fullTextOpen)}
           aria-busy={showSpinner || undefined}
           aria-label={showSpinner ? copy.archiveDiscarding : copy.archiveDiscardConfirmAction}
           data-archive-discard-confirm-action=""
@@ -508,6 +599,7 @@ export function ArchiveQueueTray({
   online,
   canCopy,
   isAuthorityRevoked,
+  readScope,
   isHostSessionCurrent,
   revokeArchivedAuthority,
   getDiscardAvailability,
@@ -518,6 +610,7 @@ export function ArchiveQueueTray({
   activeListRef,
   onRecoverOuterFocus,
   onSubmittingChange,
+  onReviewPendingChange,
 }: ArchiveQueueTrayProps) {
   const { notifications } = useSessionPlatform();
   const copy = archiveQueueCopy[locale];
@@ -554,6 +647,8 @@ export function ArchiveQueueTray({
   onSubmittingChangeRef.current = onSubmittingChange;
   const isHostSessionCurrentRef = useRef(isHostSessionCurrent);
   isHostSessionCurrentRef.current = isHostSessionCurrent;
+  const latestReadScope = useRef(readScope);
+  latestReadScope.current = readScope;
   const isAuthorityRevokedRef = useRef(isAuthorityRevoked);
   isAuthorityRevokedRef.current = isAuthorityRevoked;
   const onRecoverOuterFocusRef = useRef(onRecoverOuterFocus);
@@ -574,12 +669,14 @@ export function ArchiveQueueTray({
   });
 
   const recoverOuterFocus = useCallback(() => {
-    const activeTarget = activeListRef?.current?.querySelector<HTMLElement>(
-      'button:not(:disabled), [tabindex="0"], li',
+    const activeRow = activeListRef?.current?.querySelector<HTMLElement>("li[tabindex]");
+    const activeControl = activeRow?.querySelector<HTMLElement>(
+      ':is(button, [tabindex="0"]):not(:disabled):not([aria-disabled="true"])',
     );
-    if (activeTarget) {
-      activeTarget.focus();
-      if (document.activeElement === activeTarget) return true;
+    for (const target of [activeControl, activeRow]) {
+      if (!target) continue;
+      target.focus();
+      if (document.activeElement === target) return true;
     }
     if (onRecoverOuterFocusRef.current?.()) return true;
     if (variant === "inline") {
@@ -602,6 +699,11 @@ export function ArchiveQueueTray({
   const rowNotices = noticeState.sessionId === sessionId ? noticeState.byId : {};
   const activeConfirm =
     confirmState && confirmState.sessionId === sessionId ? confirmState : undefined;
+  const headlineCounts = new Map<string, number>();
+  for (const item of items) {
+    const { firstLine } = archivedDisplayPreview(item.text);
+    if (firstLine) headlineCounts.set(firstLine, (headlineCounts.get(firstLine) ?? 0) + 1);
+  }
 
   const setExpanded = useCallback(
     (nextOpen: boolean) => {
@@ -670,6 +772,18 @@ export function ArchiveQueueTray({
     pendingFocusRecoveryRef.current = null;
     lastFocusedRowRef.current = null;
   }, [sessionId]);
+
+  const archivedRevocation = readScope.getSnapshot().archivedRevokedSince;
+  useLayoutEffect(() => {
+    setNoticeState({ sessionId, byId: {} });
+    setManualRefreshingId(null);
+    setConfirmState(undefined);
+    if (submitLockRef.current) {
+      submitLockRef.current = null;
+      setSubmittingItemId(null);
+      onSubmittingChangeRef.current?.(false);
+    }
+  }, [readScope, archivedRevocation, sessionId]);
 
   // Guardrail 5: subscribe to the bound writeGrant so any invalidation immediately cancels
   // Confirming state (while never cancelling an already-in-flight Level 3 submission).
@@ -776,6 +890,15 @@ export function ArchiveQueueTray({
     recoverOuterFocus();
   }, [recoverOuterFocus, sessionId, visibleItems]);
 
+  const captureReadingVisit = () => {
+    const since = readScope.getSnapshot().archivedRevokedSince;
+    return () =>
+      mountedRef.current &&
+      activeSessionIdRef.current === sessionId &&
+      latestReadScope.current === readScope &&
+      readScope.getSnapshot().archivedRevokedSince === since;
+  };
+
   const openConfirm = (item: SessionQueueItem, event: MouseEvent<HTMLButtonElement>) => {
     if (
       submitLockRef.current ||
@@ -819,6 +942,13 @@ export function ArchiveQueueTray({
     });
   };
 
+  const handleTrayKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || !activeConfirm) return;
+    event.stopPropagation();
+    event.preventDefault();
+    cancelConfirm(activeConfirm.itemId);
+  };
+
   const handleConfirmSubmit = async (item: SessionQueueItem, itemIndex: number) => {
     const binding = activeConfirm;
     if (!binding || binding.itemId !== item.id) return;
@@ -844,6 +974,7 @@ export function ArchiveQueueTray({
       return;
     }
 
+    const isOriginalReadingVisit = captureReadingVisit();
     const token = ++submitTokenSeqRef.current;
     submitLockRef.current = { token, sessionId, itemId: item.id };
     setSubmittingItemId(item.id);
@@ -861,26 +992,7 @@ export function ArchiveQueueTray({
       result = { outcome: "unconfirmed" };
     }
 
-    // Priority 1: late reply / unmount / session switch / token mismatch isolation.
-    const activeLock = submitLockRef.current;
-    const hostStillCurrent = isHostSessionCurrentRef.current(sessionId);
-    const stillSameSubmission =
-      mountedRef.current && activeSessionIdRef.current === sessionId && activeLock?.token === token;
-    if (!stillSameSubmission) {
-      // If the tray itself unmounted ONLY because our own successful discard invalidated the
-      // queue and emptied the last archived item while still on the same session, Level 3
-      // completion must not be wiped out (spec §8.2 / review Level 3).
-      if (hostStillCurrent && result.outcome === "completed" && !isAuthorityRevokedRef.current()) {
-        onSubmittingChangeRef.current?.(false);
-        notifications.success(copy.archiveDiscardedToast);
-        return;
-      }
-      // Same-visit row switch must not swallow an active session read-authority revocation.
-      if (hostStillCurrent && result.outcome === "revoked") {
-        revokeArchivedAuthority();
-      }
-      return;
-    }
+    if (!isOriginalReadingVisit() || submitLockRef.current?.token !== token) return;
 
     submitLockRef.current = null;
     setSubmittingItemId(null);
@@ -915,7 +1027,7 @@ export function ArchiveQueueTray({
     if (result.outcome === "conflict-not-dispatched") {
       setConfirmState(undefined);
       const settlement = await onRefreshReadOnly();
-      if (!mountedRef.current || activeSessionIdRef.current !== sessionId) return;
+      if (!isOriginalReadingVisit()) return;
       if (settlement.status === "revoked" || isAuthorityRevoked()) {
         revokeArchivedAuthority();
         setNoticeState({ sessionId, byId: {} });
@@ -926,6 +1038,7 @@ export function ArchiveQueueTray({
         setRowNotice(item.id, "refresh-failed");
         return;
       }
+      if (!readScope.queueReadIsLatest(settlement.started)) return;
       const updated = settlement.queue.data.find(
         (entry) => entry.id === item.id && isArchivedQueueItem(entry),
       );
@@ -948,9 +1061,10 @@ export function ArchiveQueueTray({
 
   const handleManualRefresh = async (itemId: string) => {
     if (manualRefreshingId !== null || submitLockRef.current) return;
+    const isOriginalReadingVisit = captureReadingVisit();
     setManualRefreshingId(itemId);
     const settlement = await onRefreshReadOnly();
-    if (!mountedRef.current || activeSessionIdRef.current !== sessionId) return;
+    if (!isOriginalReadingVisit()) return;
     setManualRefreshingId(null);
     if (settlement.status === "revoked" || isAuthorityRevoked()) {
       revokeArchivedAuthority();
@@ -965,7 +1079,54 @@ export function ArchiveQueueTray({
     setRowNotice(itemId, undefined);
   };
 
-  if (items.length === 0) return null;
+  const reviewNotices = Object.entries(rowNotices).filter(
+    ([id, notice]) => notice !== "conflict" && !items.some((item) => item.id === id),
+  );
+  const needsReview = reviewNotices.length > 0;
+  useLayoutEffect(() => {
+    onReviewPendingChange?.(needsReview);
+    return () => onReviewPendingChange?.(false);
+  }, [needsReview, onReviewPendingChange]);
+
+  const renderNotice = (id: string, notice: ArchiveQueueItemNotice) => (
+    <div
+      key={id}
+      role="alert"
+      data-archive-item-alert={notice}
+      className="archive-row-alert mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
+    >
+      <span>
+        {notice === "conflict"
+          ? copy.archiveDiscardConflict
+          : notice === "refresh-failed"
+            ? copy.archiveDiscardRefreshFailed
+            : copy.archiveDiscardUnconfirmed}
+      </span>
+      {notice !== "conflict" && (
+        <button
+          type="button"
+          disabled={manualRefreshingId !== null || submittingItemId !== null}
+          className={`archive-refresh-btn inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${TOUCH_TARGET}`}
+          onClick={() => void handleManualRefresh(id)}
+        >
+          <RotateCw
+            size={12}
+            aria-hidden="true"
+            className={
+              manualRefreshingId === id ? "archive-discard-spinner animate-spin" : undefined
+            }
+          />
+          {copy.archiveRefresh}
+        </button>
+      )}
+    </div>
+  );
+  const pendingReview = needsReview && (
+    <div className="archive-queue-surface px-3 pb-1.5">
+      {reviewNotices.map(([id, notice]) => renderNotice(id, notice))}
+    </div>
+  );
+  if (items.length === 0) return pendingReview || null;
 
   const showOfflineSyncHint =
     (!online || !writeGrant?.isCurrent()) &&
@@ -1003,21 +1164,13 @@ export function ArchiveQueueTray({
           className="archive-items-list divide-y"
         >
           {visibleItems.map((item, itemIndex) => {
-            const { trimmed, firstLine, expandable } = archivedDisplayPreview(item.text);
+            const { trimmed, firstLine } = archivedDisplayPreview(item.text);
+            const sharedHeadline = (headlineCounts.get(firstLine) ?? 0) > 1;
             const textExpanded = expandedTextIds.has(item.id);
             const availability = getDiscardAvailability(item);
             const isConfirming = activeConfirm?.itemId === item.id;
             const isSubmittingThis = submittingItemId === item.id;
             const notice = rowNotices[item.id];
-            const noticeText =
-              notice === "conflict"
-                ? copy.archiveDiscardConflict
-                : notice === "refresh-failed"
-                  ? copy.archiveDiscardRefreshFailed
-                  : notice === "unconfirmed"
-                    ? copy.archiveDiscardUnconfirmed
-                    : undefined;
-            const showManualRefresh = notice === "refresh-failed" || notice === "unconfirmed";
 
             return (
               <li
@@ -1049,7 +1202,9 @@ export function ArchiveQueueTray({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {canCopy && trimmed && <ArchiveCopyButton text={trimmed} locale={locale} />}
+                    {canCopy && trimmed && (
+                      <ArchiveCopyButton text={item.text ?? ""} locale={locale} />
+                    )}
                     {availability === "unavailable" ? (
                       <span
                         data-archive-discard-unavailable=""
@@ -1081,82 +1236,23 @@ export function ArchiveQueueTray({
                 </div>
 
                 <div className="mt-1 min-w-0">
-                  {trimmed ? (
-                    <>
-                      <div
-                        className={
-                          textExpanded
-                            ? "archive-fg-text max-h-48 overflow-y-auto whitespace-pre-wrap break-words select-text text-xs leading-relaxed"
-                            : "archive-fg-text line-clamp-2 whitespace-pre-wrap break-words select-text text-xs leading-relaxed"
-                        }
-                        onClick={() => {
-                          if (!expandable) return;
-                          setExpandedTextState((previous) => {
-                            const next = new Set(
-                              previous.sessionId === sessionId ? previous.ids : [],
-                            );
-                            if (next.has(item.id)) next.delete(item.id);
-                            else next.add(item.id);
-                            return { sessionId, ids: next };
-                          });
-                        }}
-                      >
-                        {trimmed}
-                      </div>
-                      {expandable && (
-                        <button
-                          type="button"
-                          className={`archive-text-toggle mt-1 text-[11px] font-medium underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring ${TOUCH_TARGET}`}
-                          onClick={() => {
-                            setExpandedTextState((previous) => {
-                              const next = new Set(
-                                previous.sessionId === sessionId ? previous.ids : [],
-                              );
-                              if (next.has(item.id)) next.delete(item.id);
-                              else next.add(item.id);
-                              return { sessionId, ids: next };
-                            });
-                          }}
-                        >
-                          {textExpanded ? copy.archiveCollapseText : copy.archiveExpandText}
-                        </button>
-                      )}
-                    </>
-                  ) : (
-                    <p className="archive-muted-text text-xs italic" title={item.id}>
-                      {copy.archiveEmptyText}
-                    </p>
-                  )}
+                  <ArchiveRowText
+                    item={item}
+                    locale={locale}
+                    sharedHeadline={sharedHeadline}
+                    expanded={textExpanded}
+                    onToggle={() =>
+                      setExpandedTextState((previous) => {
+                        const ids = new Set(previous.sessionId === sessionId ? previous.ids : []);
+                        if (ids.has(item.id)) ids.delete(item.id);
+                        else ids.add(item.id);
+                        return { sessionId, ids };
+                      })
+                    }
+                  />
                 </div>
 
-                {noticeText && !isConfirming && (
-                  <div
-                    role="alert"
-                    data-archive-item-alert={notice}
-                    className="archive-row-alert mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs"
-                  >
-                    <span>{noticeText}</span>
-                    {showManualRefresh && (
-                      <button
-                        type="button"
-                        disabled={manualRefreshingId !== null || submittingItemId !== null}
-                        className={`archive-refresh-btn inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring ${TOUCH_TARGET}`}
-                        onClick={() => void handleManualRefresh(item.id)}
-                      >
-                        <RotateCw
-                          size={12}
-                          aria-hidden="true"
-                          className={
-                            manualRefreshingId === item.id
-                              ? "archive-discard-spinner animate-spin"
-                              : undefined
-                          }
-                        />
-                        {copy.archiveRefresh}
-                      </button>
-                    )}
-                  </div>
-                )}
+                {notice && !isConfirming && renderNotice(item.id, notice)}
 
                 {isConfirming && activeConfirm && (
                   <ArchiveDiscardConfirmPanel
@@ -1164,6 +1260,7 @@ export function ArchiveQueueTray({
                     item={item}
                     locale={locale}
                     canCopy={canCopy}
+                    sharedHeadline={sharedHeadline}
                     origin={activeConfirm.origin}
                     openedByPointer={activeConfirm.openedByPointer}
                     submitting={isSubmittingThis}
@@ -1205,6 +1302,7 @@ export function ArchiveQueueTray({
     return (
       <div
         ref={trayRootRef}
+        onKeyDown={handleTrayKeyDown}
         data-queue-section="archived"
         data-archive-tray={expanded ? "expanded" : "collapsed"}
         data-archive-count={items.length}
@@ -1223,6 +1321,7 @@ export function ArchiveQueueTray({
         >
           <div className="-mx-4 -my-3">{renderExpandedBody()}</div>
         </OperationDisclosure>
+        {pendingReview}
       </div>
     );
   }
@@ -1230,6 +1329,7 @@ export function ArchiveQueueTray({
   return (
     <div
       ref={trayRootRef}
+      onKeyDown={handleTrayKeyDown}
       data-queue-section="archived"
       data-archive-tray={expanded ? "expanded" : "collapsed"}
       data-archive-count={items.length}
@@ -1284,6 +1384,7 @@ export function ArchiveQueueTray({
       </button>
 
       <FoldRegion open={expanded}>{renderExpandedBody()}</FoldRegion>
+      {pendingReview}
     </div>
   );
 }

@@ -2491,11 +2491,17 @@ export function useSessionController<Words extends ControllerWords>(
         },
         currentQueueScope,
       );
-      finishPending();
-      if (queueAppend ? !stillCurrent() : generation.current !== g) {
-        onArchiveOutcome?.({ outcome: "stale" });
-        return;
+      if (onArchiveOutcome) {
+        const outcome = resolveArchiveSuccessOutcome(stillCurrent(), result, {
+          requestId,
+          sessionId: id,
+          runtimeBootId,
+        });
+        onArchiveOutcome(outcome);
+        if (outcome.outcome !== "completed") return;
       }
+      finishPending();
+      if (queueAppend ? !stillCurrent() : generation.current !== g) return;
       if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       retryAction.clear();
       setNotice("accepted", undefined, action);
@@ -2511,7 +2517,6 @@ export function useSessionController<Words extends ControllerWords>(
       if (action === "delete") dropDeletedSession(id);
       else if (action === "fork") void refresh(true);
       else await refresh(true);
-      onArchiveOutcome?.(resolveArchiveSuccessOutcome(generation.current === g, result));
       return result;
     } catch (error) {
       const currentAtCatch = stillCurrent();

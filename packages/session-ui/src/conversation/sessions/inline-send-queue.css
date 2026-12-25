@@ -233,7 +233,7 @@
   cursor: not-allowed;
 }
 
-.archive-queue-surface {
+.archive-queue-surface:not(:where(.inline-queue-unverified-row)) {
   background-color: var(--archive-bg);
   color: var(--archive-fg);
 }

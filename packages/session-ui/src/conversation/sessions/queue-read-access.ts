@@ -116,6 +116,7 @@ function createQueueReadBoundary(client: WebClient, sessionId: string, authority
       return token;
     },
     queueCurrent: (token: object | undefined) => token !== undefined && token === latest?.token,
+    queueReadIsLatest: (started: number) => latest?.started === started,
     invalidateQueue: () => invalidateQueue(),
     revokeArchivedAuthority,
     rejectQueueRead(error: unknown, started: number, providerReasons?: readonly string[]) {

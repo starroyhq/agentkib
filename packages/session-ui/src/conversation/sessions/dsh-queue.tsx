@@ -215,6 +215,7 @@ export function SessionSendQueue({
   const enterSaves = useEnterSends();
   const [operation, setOperation] = useState(false);
   const [archiveSubmitting, setArchiveSubmitting] = useState(false);
+  const [archiveHasReview, setArchiveHasReview] = useState(false);
   const [reload, setReload] = useState(0);
   const activeListRef = useRef<HTMLUListElement>(null);
   const queuedWaitersRef = useRef<
@@ -404,6 +405,8 @@ export function SessionSendQueue({
         });
         if (scope.getSnapshot().archivedRevokedSince >= started) {
           settleWaiters({ status: "revoked" });
+        } else if (!scope.queueReadIsLatest(started)) {
+          settleWaiters({ status: "stale" });
         } else {
           settleWaiters({ status: "ok", queue: value, readVersion, started });
         }
@@ -471,6 +474,7 @@ export function SessionSendQueue({
     );
   const hasActiveRows = activeRows.length > 0;
   const hasArchivedRows = archivedRows.length > 0;
+  const showArchiveSpace = hasArchivedRows || archiveHasReview;
   const hasRows = hasActiveRows || hasArchivedRows;
   const hasPendingItems = !!queue?.data.some(queueItemOutstanding);
   const retryRead = !blocked && online && !locked && current?.retryable === true;
@@ -609,8 +613,14 @@ export function SessionSendQueue({
     return runDirectArchiveDiscard(runSessionAction, bound, {
       client,
       sessionId: selected,
+      runtimeBootId,
       agent,
-      isStillCurrent: () => scope.getSnapshot().generation === generation,
+      isStillCurrent: () => {
+        const latest = scope.getSnapshot();
+        return (
+          latest.generation === generation && latest.archivedRevokedSince === archivedRevokedSince
+        );
+      },
     });
   }
   async function run(action: QueueControl, fields?: QueueFields) {
@@ -669,7 +679,7 @@ export function SessionSendQueue({
       );
     return null;
   }
-  if (!hasRows && !retryRead) return null;
+  if (!hasRows && !retryRead && !mayDisplayArchivedRows) return null;
   const showResume = toggleQueue && resumeQueue;
   const ActionIcon = retryRead ? RotateCw : showResume ? Play : Pause;
   const retryLabel = composerLayoutCopy[locale].retry;
@@ -699,6 +709,7 @@ export function SessionSendQueue({
     <div
       role="region"
       aria-label={copy.queue}
+      hidden={!hasRows && !retryRead && !archiveHasReview}
       data-tone={retryRead ? "retry" : isPausedVisual ? "paused" : "running"}
       className={`inline-send-queue @container overflow-hidden border bg-card text-sm ${composerLocked ? "rounded-2xl" : "mx-4 -mb-6 rounded-t-2xl border-b-0"}`}
     >
@@ -730,7 +741,7 @@ export function SessionSendQueue({
                   {actionLabel}
                 </span>
               </button>
-              {!composerLocked && !hasArchivedRows && (
+              {!composerLocked && !showArchiveSpace && (
                 <div aria-hidden="true" className="h-6 shrink-0" />
               )}
             </div>
@@ -761,6 +772,7 @@ export function SessionSendQueue({
                   return (
                     <li
                       key={item.id}
+                      tabIndex={-1}
                       data-queue-item-state={unverified.state}
                       className="inline-queue-unverified-row flex min-h-10 min-w-0 flex-col gap-1 py-1.5 pr-2 pl-2.5 @min-[460px]:pr-2.5 @min-[460px]:pl-3"
                     >
@@ -855,6 +867,7 @@ export function SessionSendQueue({
                 return (
                   <li
                     key={item.id}
+                    tabIndex={-1}
                     data-queue-item-state="active"
                     className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
                   >
@@ -1071,13 +1084,13 @@ export function SessionSendQueue({
                   {error}
                 </p>
               ))}
-            {!composerLocked && !hasArchivedRows && (
+            {!composerLocked && !showArchiveSpace && (
               <div aria-hidden="true" className="h-6 shrink-0" />
             )}
           </div>
         </div>
       )}
-      {hasArchivedRows && (
+      {mayDisplayArchivedRows && (
         <ArchiveQueueTray
           variant="inline"
           sessionId={selected}
@@ -1090,6 +1103,7 @@ export function SessionSendQueue({
           online={online}
           canCopy={mayDisplayArchivedRows}
           isAuthorityRevoked={isAuthorityRevoked}
+          readScope={scope}
           isHostSessionCurrent={isHostSessionCurrent}
           revokeArchivedAuthority={revokeArchivedAuthority}
           getDiscardAvailability={getArchiveDiscardAvailability}
@@ -1099,9 +1113,10 @@ export function SessionSendQueue({
           onConfirmedDiscardRefresh={refreshQueue}
           activeListRef={activeListRef}
           onSubmittingChange={setArchiveSubmitting}
+          onReviewPendingChange={setArchiveHasReview}
         />
       )}
-      {!composerLocked && hasArchivedRows && (
+      {!composerLocked && showArchiveSpace && (
         <div aria-hidden="true" className="archive-queue-surface h-6 shrink-0" />
       )}
     </div>

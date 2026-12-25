@@ -29,11 +29,27 @@ export type QueueReadSettlement =
 
 export type ArchiveQueueItemNotice = "conflict" | "refresh-failed" | "unconfirmed";
 
-/** Level 3 receipt check: only an explicit accepted + completed receipt confirms discard. */
-export function isCompletedArchiveDiscard(result: unknown): boolean {
+type ArchiveReceiptIdentity = Pick<
+  SessionActionResult,
+  "requestId" | "sessionId" | "runtimeBootId"
+>;
+
+const receiptIdentityFields = ["requestId", "sessionId", "runtimeBootId"] as const;
+
+/** Older hosts may omit identity. A supplied identity must match this exact submission. */
+export function isCompletedArchiveDiscard(
+  result: unknown,
+  expected: ArchiveReceiptIdentity = {},
+): boolean {
   if (!result || typeof result !== "object") return false;
   const receipt = result as SessionActionResult;
-  return receipt.accepted === true && receipt.completed === true;
+  return (
+    receipt.accepted === true &&
+    receipt.completed === true &&
+    receiptIdentityFields.every(
+      (field) => receipt[field] === undefined || receipt[field] === expected[field],
+    )
+  );
 }
 
 export function isArchiveAuthorityLossError(error: unknown, agent: string | undefined): boolean {
@@ -67,9 +83,12 @@ export function resolveArchivePreflightOutcome(
 export function resolveArchiveSuccessOutcome(
   sameGeneration: boolean,
   result: unknown,
+  expected: ArchiveReceiptIdentity,
 ): ArchiveDiscardResult {
   if (!sameGeneration) return { outcome: "stale" };
-  return isCompletedArchiveDiscard(result) ? { outcome: "completed" } : { outcome: "unconfirmed" };
+  return isCompletedArchiveDiscard(result, expected)
+    ? { outcome: "completed" }
+    : { outcome: "unconfirmed" };
 }
 
 /**
@@ -113,16 +132,14 @@ export async function runDirectArchiveDiscard(
   context: {
     client: WebClient;
     sessionId: string;
+    runtimeBootId?: string;
     agent: string | undefined;
     isStillCurrent(): boolean;
   },
 ): Promise<ArchiveDiscardResult> {
   try {
     const result = await runSessionAction("queue-delete", bound);
-    if (!context.isStillCurrent()) return { outcome: "stale" };
-    return isCompletedArchiveDiscard(result)
-      ? { outcome: "completed" }
-      : { outcome: "unconfirmed" };
+    return resolveArchiveSuccessOutcome(context.isStillCurrent(), result, context);
   } catch (error) {
     const sameVisit = context.isStillCurrent();
     if (sameVisit) {

@@ -365,7 +365,9 @@ export function SessionTools({
                 lastSettlement =
                   queueScope.getSnapshot().archivedRevokedSince >= started
                     ? { status: "revoked" }
-                    : { status: "ok", queue: result, readVersion, started };
+                    : !queueScope.queueReadIsLatest(started)
+                      ? { status: "stale" }
+                      : { status: "ok", queue: result, readVersion, started };
               } else {
                 queueScope.invalidateQueue();
                 setQueueSnapshot((prior) => ({
@@ -613,8 +615,15 @@ export function SessionTools({
     return runDirectArchiveDiscard(runSessionAction, bound, {
       client,
       sessionId: selected,
+      runtimeBootId: live?.sessionId === selected ? live.runtimeBootId : undefined,
       agent: queueAgent,
-      isStillCurrent: () => queueScope.getSnapshot().generation === queueGeneration,
+      isStillCurrent: () => {
+        const latest = queueScope.getSnapshot();
+        return (
+          latest.generation === queueGeneration &&
+          latest.archivedRevokedSince === archivedRevokedSince
+        );
+      },
     });
   };
   const refreshDialogQueueReadOnly = (): Promise<QueueReadSettlement> => {
@@ -1051,7 +1060,7 @@ export function SessionTools({
                   </OperationRow>
                 );
               })}
-              {archivedQueueItems.length > 0 && (
+              {mayDisplayArchivedQueue && (
                 <ArchiveQueueTray
                   variant="dialog"
                   sessionId={selected}
@@ -1064,6 +1073,7 @@ export function SessionTools({
                   online={online}
                   canCopy={mayDisplayArchivedQueue}
                   isAuthorityRevoked={isQueueAuthorityRevoked}
+                  readScope={queueScope}
                   isHostSessionCurrent={isHostSessionCurrent}
                   revokeArchivedAuthority={revokeArchivedQueueAuthority}
                   getDiscardAvailability={getDialogArchiveDiscardAvailability}

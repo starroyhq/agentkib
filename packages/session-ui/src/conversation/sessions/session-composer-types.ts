@@ -1,5 +1,10 @@
 import type { ComponentProps, ComponentType, ReactNode } from "react";
-import type { ConversationEventPage, Live, ResolvedHistoryReference, SessionActionBody } from "@agentkib/web-client";
+import type {
+  ConversationEventPage,
+  Live,
+  ResolvedHistoryReference,
+  SessionActionBody,
+} from "@agentkib/web-client";
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import type { ComposerDegradation } from "../../agents/session-degradation-slot";
 import type { InteractionLocale } from "../../interaction-model";

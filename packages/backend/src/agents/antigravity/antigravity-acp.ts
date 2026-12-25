@@ -6,17 +6,19 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { acpObject, parseAcpJson, stringifyAcpJson } from "../../acp-json";
-import {
-  acpPromptAttachmentSupport,
-  type AcpPromptAttachmentSupport,
-  type AcpPromptBlock,
-} from "../../acp-prompt-attachments";
+import type { AcpPromptBlock } from "../../acp-prompt-attachments";
+import { readAcpHandshake, type AcpHandshakeCapabilities } from "./acp-compatibility";
+export {
+  verifyAcpControlIdentity,
+  ANTIGRAVITY_CLI_CONTROL_VERSION,
+  readAcpHandshake as acpCompatibility,
+  type AcpHandshakeCapabilities as AcpCompatibility,
+} from "./acp-compatibility";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
 import { absolute, id, isRecord, sessionId, type AcpId } from "./antigravity-frame-value";
 import { traceAntigravityApprovalEnd } from "./approval-trace";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
-import { versionAtLeast } from "../../native-version";
 import {
   ACP_SESSION_QUEUE_LIMIT,
   AcpSessionCommandQueue,
@@ -25,6 +27,7 @@ import {
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { authorizeAntigravityFrame, issueAntigravityWritePermit } from "./write-gate";
+import { AcpResumeRefusals } from "./acp-resume-refusals";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -42,14 +45,6 @@ export class AcpUndispatchedError extends Error {
   constructor(readonly reason = "session-compacting") {
     super(reason);
   }
-}
-export interface AcpCompatibility {
-  loadSession: boolean;
-  listSessions: boolean;
-  deleteSession: boolean;
-  closeSession: boolean;
-  resumeSession: boolean;
-  promptAttachments: AcpPromptAttachmentSupport | undefined;
 }
 export type AcpEvent =
   | {
@@ -83,44 +78,6 @@ export type AcpEvent =
 const closedError = () => new Error("ACP connection is closed or unusable");
 const timeoutError = () =>
   new Error("ACP operation timed out; completion is unknown and the client must be closed");
-export function acpCompatibility(value: unknown): AcpCompatibility {
-  const result = acpObject(value);
-  if (result.protocolVersion !== 1n)
-    throw new Error("Unsupported ACP protocol version (requires ACP v1)");
-  const caps = acpObject(result.agentCapabilities),
-    sessions = caps.sessionCapabilities;
-  const object = (value: unknown) =>
-    value !== null && typeof value === "object" && !Array.isArray(value);
-  return {
-    loadSession: caps.loadSession === true,
-    listSessions: object(sessions) && object((sessions as Record<string, unknown>).list),
-    deleteSession: object(sessions) && object((sessions as Record<string, unknown>).delete),
-    closeSession: object(sessions) && object((sessions as Record<string, unknown>).close),
-    resumeSession: object(sessions) && object((sessions as Record<string, unknown>).resume),
-    promptAttachments: acpPromptAttachmentSupport(value),
-  };
-}
-/** The newest Antigravity CLI (`agy acp`) whose control AgentKib verified end to end. */
-export const ANTIGRAVITY_CLI_CONTROL_VERSION = "1.5.14";
-
-/**
- * Control is offered only to verified servers: the standalone ACP server (`antigravity-acp`,
- * `agy_acp_server_X.Y.Z` from 1.1.1), or the CLI's own `agy acp` (`Antigravity ACP Server`,
- * `X.Y.Z` from 1.5.14, which shares its sessions with the Antigravity App).
- */
-export function verifyAcpControlIdentity(value: unknown): string {
-  const agent = acpObject(acpObject(value).agentInfo);
-  const raw = typeof agent.version === "string" ? agent.version : "";
-  const cli = /^(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
-  if (
-    agent.name === "Antigravity ACP Server" &&
-    cli &&
-    versionAtLeast(cli, ANTIGRAVITY_CLI_CONTROL_VERSION)
-  )
-    return cli;
-  throw new Error("Unverified Antigravity ACP server identity or version");
-}
-
 type CompactionRecord = {
   compactionId: string;
   position: number;
@@ -319,11 +276,12 @@ export class AntigravityAcp {
   #closed = false;
   #fatal: Error | null = null;
   #initialized = false;
-  #compatibility: AcpCompatibility | null = null;
+  #compatibility: AcpHandshakeCapabilities | null = null;
   #nextId = 1n;
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  readonly #resumeRefusals = new AcpResumeRefusals();
   readonly #lateCloseReceipts = new Map<AcpId, () => void>();
   readonly #unconfirmedCloses = new Map<string, AcpId | null>();
   #newUnconfirmed = false;
@@ -420,7 +378,7 @@ export class AntigravityAcp {
     options.onSpawn?.(client, child);
     return client;
   }
-  get compatibility(): AcpCompatibility | null {
+  get compatibility(): AcpHandshakeCapabilities | null {
     return this.#compatibility;
   }
   get transportOpen(): boolean {
@@ -588,8 +546,9 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    onRefused?: () => boolean,
   ): Promise<AcpId> {
-    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch, onRefused);
   }
   #attach(
     method: "session/load" | "session/resume",
@@ -597,6 +556,7 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    onRefused?: () => boolean,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -616,6 +576,9 @@ export class AntigravityAcp {
           beforeDispatch?.();
           this.#shared?.setPhase(value, "attaching");
         },
+        this.#shared && onRefused && method === "session/resume"
+          ? (id, generation) => this.#resumeRefusals.remember(id, value, generation, onRefused)
+          : undefined,
       );
     }, value);
   }
@@ -896,17 +859,20 @@ export class AntigravityAcp {
     if (hasResult === hasError)
       throw new Error("ACP protocol error: response must contain result or error");
     let error: Extract<AcpEvent, { type: "response" }>["error"];
+    let repairErrorData: unknown;
     if (hasError) {
       const fields = acpObject(value.error),
         code = id(fields.code);
       if (typeof code !== "bigint" || typeof fields.message !== "string")
         throw new Error("ACP protocol error: invalid RPC error");
+      repairErrorData = fields.data;
       error = {
         code,
         message: fields.message,
         ...(fields.data === null || fields.data === undefined ? {} : { data: fields.data }),
       };
     }
+    const repairError = error && { code: error.code, data: repairErrorData };
     if (!pending) {
       // IDs are dense and monotonic. The issued range is a constant-size ledger of
       // completed/retired requests, including IDs newer than any individual session.
@@ -917,6 +883,8 @@ export class AntigravityAcp {
         responseId >= this.#nextId
       )
         throw new Error("ACP protocol error: response id is not pending");
+      const refusal = this.#resumeRefusals.consume(responseId, this.#shared, repairError);
+      if (refusal?.confirmed) this.#confirmSharedClose(refusal.target);
       const session = this.#retiredPrompts.get(responseId);
       if (session !== undefined) {
         this.#retiredPrompts.delete(responseId);
@@ -940,8 +908,20 @@ export class AntigravityAcp {
     }
     this.#pending.delete(responseId);
     this.#lateCloseReceipts.delete(responseId);
+    const refusal = this.#resumeRefusals.consume(responseId, this.#shared, repairError);
     // A valid RPC response settles transport observability even if its result is unusable.
     pending.trace?.("acknowledged");
+    if (refusal && (!refusal.matches || (error && !refusal.confirmed))) {
+      if (refusal.matches) this.#shared?.close(refusal.target);
+      return {
+        type: "request-unknown",
+        id: responseId,
+        method: pending.method,
+        sessionId: refusal.target,
+        generation: pending.generation,
+        reason: "connection",
+      };
+    }
     const session = pending.sessionId;
     let result = value.result;
     if (session !== null) {
@@ -963,7 +943,7 @@ export class AntigravityAcp {
       }
     }
     if (!error) {
-      if (pending.method === "initialize") this.#compatibility = acpCompatibility(value.result);
+      if (pending.method === "initialize") this.#compatibility = readAcpHandshake(value.result);
       else if (pending.method === "session/new") {
         const fields = acpObject(value.result);
         if (typeof fields.sessionId !== "string")
@@ -1032,6 +1012,7 @@ export class AntigravityAcp {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
     pending.trace?.("unconfirmed");
+    if (reason !== "timeout") this.#resumeRefusals.delete(id);
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1054,7 +1035,18 @@ export class AntigravityAcp {
           this.#unconfirmedCloses.set(session, id);
           continue;
         }
-        this.#shared?.close(session);
+        if (this.#shared) {
+          if (this.#shared.generation(session) !== pending.generation) {
+            this.#resumeRefusals.delete(id);
+            continue;
+          }
+          this.#shared.close(session);
+          this.#resumeRefusals.fenceTimeout(
+            id,
+            pending.generation,
+            this.#shared.generation(session),
+          );
+        }
         this.#sessions.delete(session);
         await this.#cancelPermissions(session);
       } else {
@@ -1128,7 +1120,7 @@ export class AntigravityAcp {
   #check(): void {
     if (this.#closed) throw this.#fatal ?? closedError();
   }
-  #ready(): AcpCompatibility {
+  #ready(): AcpHandshakeCapabilities {
     this.#check();
     if (!this.#compatibility) throw new Error("ACP initialize has not succeeded");
     return this.#compatibility;
@@ -1138,6 +1130,7 @@ export class AntigravityAcp {
     params: unknown,
     session: string | null,
     beforeDispatch?: () => void,
+    onWrite?: (id: AcpId, generation: number) => void,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1158,7 +1151,7 @@ export class AntigravityAcp {
         this.#pending.set(request, pending());
         this.#wakeRead?.();
       },
-      undefined,
+      onWrite && (() => onWrite(request, this.#pending.get(request)!.generation)),
       trace,
     );
     return request;
@@ -1446,6 +1439,7 @@ export class AntigravityAcp {
       this.#retiredPrompts.clear();
       this.#unconfirmedCloses.clear();
       this.#lateCloseReceipts.clear();
+      this.#resumeRefusals.clear();
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }

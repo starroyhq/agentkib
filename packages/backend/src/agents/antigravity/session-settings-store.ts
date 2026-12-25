@@ -1,6 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import type { AntigravityRunnerRecord } from "./session-target";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -32,6 +33,21 @@ export class AntigravitySessionSettings {
       settings[id] = value;
     }
     return settings;
+  }
+
+  verifyConfirmed(nativeId: string, confirmed: Readonly<Record<string, string>>) {
+    const saved = this.saved(nativeId);
+    if (Object.entries(saved).some(([id, value]) => confirmed[id] !== value))
+      throw new AcpUndispatchedError("stale-or-disabled-control");
+  }
+
+  observeNativeMode(record: AntigravityRunnerRecord | undefined, mode: string) {
+    if (!record?.runner.connected) return;
+    try {
+      this.save(record.nativeId, { mode });
+    } catch {
+      console.warn("Could not save the Antigravity native permission mode");
+    }
   }
 
   save(nativeId: string, values: Readonly<Record<string, string>>) {

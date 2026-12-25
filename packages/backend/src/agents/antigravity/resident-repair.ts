@@ -2,7 +2,11 @@ import type { AntigravityDispatchStore } from "./dispatch-store";
 import { traceAntigravityStoreCheck } from "./admission-trace";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import {
@@ -56,12 +60,20 @@ function transaction<T>(dataDir: string, write: (db: DatabaseSync) => T) {
 }
 
 export type RepairCheck = (phase: "attach" | "settings") => void;
+export type ResidentRepair = {
+  verify: RepairCheck;
+  publish<T>(verify: () => T, connected: () => boolean): T;
+  refuse(recheck: () => void, verifySource: () => unknown): boolean;
+  retry(recheck: () => void, verifySource: () => unknown): boolean;
+  canRetry(): boolean;
+  assertSettled(): void;
+};
 
 export async function replaceAntigravityResident<T>(
   dataDir: string,
   record: AntigravityRunnerRecord | undefined,
   verifyClose: (record: AntigravityRunnerRecord) => void,
-  connect: (verifyRepair?: RepairCheck) => Promise<T>,
+  connect: (repair?: ResidentRepair) => Promise<T>,
   nextDatabase?: string | null,
 ) {
   const binding = record?.binding;
@@ -108,17 +120,30 @@ export async function replaceAntigravityResident<T>(
     "AND slot_id=? AND lease_epoch=? AND host_instance_id=?";
   let reserved = false;
   let attaching = false;
-  const settle = () => {
+  let settled = false;
+  let retryAvailable = false;
+  let settlementWriteStarted = false;
+  const settle = (recheck?: () => void, verifySource?: () => unknown) => {
     if (!reserved) return;
-    transaction(dataDir, (db) => {
-      match(db);
-      const result = db
-        .prepare(
-          `UPDATE managed_antigravity_repairs_v1 SET state='settled' WHERE ${byRepair} AND state=?`,
-        )
-        .run(...original, attaching ? "attaching" : "closing");
-      if (result.changes !== 1) throw unconfirmed();
-    });
+    // The caller may consult other ledger-backed host state.
+    settlementWriteStarted = false;
+    try {
+      recheck?.();
+      settlementWriteStarted = true;
+      transaction(dataDir, (db) => {
+        match(db);
+        verifySource?.();
+        const result = db
+          .prepare(
+            `UPDATE managed_antigravity_repairs_v1 SET state='settled' WHERE ${byRepair} AND state=?`,
+          )
+          .run(...original, attaching ? "attaching" : "closing");
+        if (result.changes !== 1) throw unconfirmed();
+      });
+    } catch (error) {
+      throw error;
+    }
+    settled = true;
   };
   await runner.closeShared(
     (checkDeadline) => {
@@ -157,7 +182,7 @@ export async function replaceAntigravityResident<T>(
       // The ACP client invokes this only for the original timed-out close ID.
       // A failed settlement keeps the repair fenced without poisoning its neighbors.
       try {
-        settle();
+        settle(() => verifyClose(record));
       } catch {
         console.warn("Antigravity late close: repair settlement unconfirmed");
       }
@@ -185,16 +210,74 @@ export async function replaceAntigravityResident<T>(
     });
     attaching = true;
   };
-  let attached: T;
   try {
-    attached = await connect(verifyRepair);
+    return await connect({
+      assertSettled: () => {
+        if (
+          !settled ||
+          !withManagedLedgerReader(
+            dataDir,
+            (db) => {
+              match(db);
+              return !!db
+                .prepare(
+                  `SELECT 1 FROM managed_antigravity_repairs_v1 WHERE ${byRepair} AND state='settled'`,
+                )
+                .get(...original);
+            },
+            "no-wait",
+          )
+        )
+          throw unconfirmed();
+      },
+      verify: verifyRepair,
+      publish: (verify, connected) => {
+        if (!connected()) throw unconfirmed();
+        try {
+          settle(verify);
+        } catch (error) {
+          if (settlementWriteStarted) retryAvailable = true;
+          throw error;
+        }
+        if (!connected()) throw unconfirmed();
+        const checked = withManagedLedgerReader(
+          dataDir,
+          (db) => {
+            match(db);
+            return { value: verify() };
+          },
+          "no-wait",
+        );
+        if (!checked) throw unconfirmed();
+        return checked.value;
+      },
+      refuse: (recheck, verifySource) => {
+        try {
+          if (!attaching || settled) return false;
+          settle(recheck, verifySource);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      retry: (recheck, verifySource) => {
+        try {
+          if (settled) return true;
+          if (!attaching || !retryAvailable) return false;
+          retryAvailable = false;
+          settle(recheck, verifySource);
+          return settled;
+        } catch {
+          return false;
+        }
+      },
+      canRetry: () => retryAvailable,
+    });
   } catch (error) {
     // An acknowledged close counts even if reconnect was fenced before writing.
     if (!attaching) settle();
     throw error;
   }
-  settle();
-  return attached;
 }
 
 export function residentAntigravitySendVersion(

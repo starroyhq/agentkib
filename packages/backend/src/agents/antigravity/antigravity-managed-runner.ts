@@ -28,6 +28,7 @@ import type {
   AcpPermission,
   AntigravityAcp,
 } from "./antigravity-acp";
+import { waitForAntigravityAttachmentResponse } from "./acp-attachment-response";
 import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import {
   AcpUndispatchedError,
@@ -89,6 +90,7 @@ export type AntigravityAttachOptions = {
   beforeNativeStart?(): void;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  stageSharedRepair?(runner: AntigravityManagedRunner): void;
   deferAttachmentEvents?: boolean;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
@@ -101,6 +103,7 @@ export type AntigravityAttachOptions = {
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
   confirmSettings?: boolean;
+  onResumeRefused?(): boolean;
   onIdle?(): void;
   onNativeMode?(mode: string): void;
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
@@ -223,11 +226,15 @@ export class AntigravityManagedRunner {
       recoverHistory,
       observeTurn,
     );
+    const waitForResponse = (id: AcpId, method: string, deadline: number) =>
+      waitForAntigravityAttachmentResponse(client, id, method, deadline, (event) =>
+        runner.#apply(event, true),
+      );
     // Replacing a retired transport must not make an old control revision current again.
     runner.#revision = initialRevision;
     try {
       const initialize = await client.initialize(authorize);
-      const initialized = await runner.#waitForResponse(initialize, "initialize", deadline);
+      const initialized = await waitForResponse(initialize, "initialize", deadline);
       verifyAcpControlIdentity(initialized);
       runner.#cli =
         isRecord(initialized) && isRecord(initialized.agentInfo)
@@ -240,7 +247,7 @@ export class AntigravityManagedRunner {
       let attached: unknown;
       await options.beforeAttach?.();
       if (options.create) {
-        attached = await runner.#waitForResponse(
+        attached = await waitForResponse(
           await client.newSession(workspace, mcpServers),
           "session/new",
           deadline,
@@ -259,11 +266,11 @@ export class AntigravityManagedRunner {
         const attach = await (
           method === "session/resume" ? client.resumeSession : client.loadSession
         ).call(client, sessionId, workspace, mcpServers, write);
-        attached = await runner.#waitForResponse(attach, method, deadline);
+        attached = await waitForResponse(attach, method, deadline);
       }
       await options.beforeConfigure?.(runner.sessionId);
       await runner.#initializeSession(attached, initialRevision, options, async (id, value) =>
-        runner.#waitForResponse(
+        waitForResponse(
           await client.setConfigOption(runner.sessionId, id, value, () =>
             options.verifyManagedWrite?.("settings"),
           ),
@@ -328,6 +335,7 @@ export class AntigravityManagedRunner {
             nativeId,
             slotId: shared.slotId,
             beforeStart: options.beforeSharedStart,
+            onResumeRefused: options.onResumeRefused,
           })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
@@ -363,6 +371,7 @@ export class AntigravityManagedRunner {
       options.lease.transfer();
     }
     try {
+      options.stageSharedRepair?.(runner);
       await options.beforeConfigure?.(runner.sessionId);
       await runner.#initializeSession(
         attached.configuration,
@@ -373,9 +382,8 @@ export class AntigravityManagedRunner {
       );
       return runner;
     } catch (error) {
-      await runner
-        .closeShared(() => options.verifyManagedWrite?.("settings"))
-        .catch(() => undefined);
+      if (!options.stageSharedRepair)
+        await runner.closeShared(() => options.verifyManagedWrite?.("settings")).catch(() => {});
       throw error;
     }
   }
@@ -435,6 +443,10 @@ export class AntigravityManagedRunner {
     this.#status = "idle";
     this.#settingsRevisionFloor = this.#revision = initialRevision;
     if (!options.deferAttachmentEvents) this.#publishSnapshot();
+  }
+
+  publishAttachmentSnapshot() {
+    this.#publishSnapshot();
   }
 
   observeSharedTurn(observer: AntigravityTurnObserver) {
@@ -974,26 +986,6 @@ export class AntigravityManagedRunner {
     };
     if (this.#shared) void this.closeShared(verify).catch(() => undefined);
     else (this.client as AntigravityAcp).shutdown();
-  }
-
-  async #waitForResponse(id: AcpId, method: string, deadline: number): Promise<unknown> {
-    while (performance.now() < deadline) {
-      const event = await (this.client as AntigravityAcp).nextEvent(
-        Math.max(0, deadline - performance.now()),
-      );
-      if (!event) throw new Error(`Antigravity ACP ${method} timed out`);
-      if (event.type === "response" && event.id === id) {
-        if (event.method !== method) throw new Error("Antigravity ACP response method mismatch");
-        if (event.error) {
-          const refusal = antigravityAttachFailure(method, event.error.code);
-          if (refusal) throw new AcpUndispatchedError(refusal);
-          throw new Error(`Antigravity ACP ${method} failed: ${event.error.message}`);
-        }
-        return event.result;
-      }
-      this.#apply(event, true);
-    }
-    throw new Error(`Antigravity ACP ${method} timed out`);
   }
 
   async #consume(): Promise<void> {

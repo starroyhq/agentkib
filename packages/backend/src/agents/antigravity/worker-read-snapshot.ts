@@ -2,7 +2,14 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { WorkerReadSnapshot } from "../../orchestration/lane-host";
 import type { SerialSessionQueue } from "../../sessions/serial-session-queue";
-import { readableRunner, type AntigravityRunnerRecord } from "./session-target";
+import {
+  readableRunner,
+  type AntigravityRunnerRecord,
+  type AntigravityTargets,
+} from "./session-target";
+import type { AntigravitySharedBindings } from "./shared-binding";
+import type { AntigravitySessionHost } from "./session-host";
+import { AcpUndispatchedError } from "./antigravity-acp";
 import { projectAntigravitySettings } from "./session-options";
 
 function unresolvedCommand(dataDir: string, sessionId: string): boolean | null {
@@ -137,4 +144,48 @@ export function readAntigravityWorkerSnapshot(
   };
   const initial = refresh();
   return initial && { ...initial, refresh };
+}
+
+export function readAntigravityWorkerState(
+  host: AntigravitySessionHost,
+  sessionId: string,
+  workspaceId: string,
+  limit: number,
+  {
+    enabled,
+    deleting,
+    record,
+    targets,
+    shared,
+  }: {
+    enabled: () => boolean;
+    deleting: () => boolean;
+    record?: AntigravityRunnerRecord;
+    targets: AntigravityTargets;
+    shared: AntigravitySharedBindings;
+  },
+) {
+  if (!enabled()) return;
+  if (!record) {
+    const verify = targets.captureWorkerQueueBinding(sessionId, workspaceId);
+    return (
+      verify &&
+      readAntigravityWorkerQueue(host, sessionId, workspaceId, () => {
+        if (!enabled() || deleting()) throw new AcpUndispatchedError("session-unavailable");
+        verify();
+      })
+    );
+  }
+  if (record.workspaceId !== workspaceId) return;
+  return readAntigravityWorkerSnapshot(host, record, sessionId, limit, {
+    binding: () => {
+      if (deleting()) throw new AcpUndispatchedError("session-unavailable");
+      targets.verifyBinding(sessionId, record);
+    },
+    source: () => {
+      if (record.launchRevision !== host.launchRevision?.())
+        throw new AcpUndispatchedError("session-unavailable");
+      targets.verifyWorkerRead(sessionId, record, shared);
+    },
+  });
 }

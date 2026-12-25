@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1244,4 +1245,108 @@ it("signals idle recycle when preserving tool histories exhausts the connection"
   f.reply(turn, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ id: turn });
   expect(f.client.sharedWorkPending).toBe(false);
+});
+
+it.each([128, 129, 131])("keeps the last 128 of %i timed-out resume routes", async (count) => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => now.mockRestore());
+  const f = peer();
+  const other = peer();
+  await f.start("neighbor");
+  await other.start("neighbor");
+
+  const late: AcpId[] = [];
+  const settled: AcpId[] = [];
+  for (let index = 0; index < count; index++) {
+    const expectedTarget = `repair-${index}`;
+    const id: AcpId = await f.client.resumeSession(expectedTarget, cwd, [], undefined, () => {
+      settled.push(id);
+      return true;
+    });
+    late.push(id);
+    now.mockReturnValue((index + 1) * 1001);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "request-unknown",
+      id,
+      method: "session/resume",
+      sessionId: expectedTarget,
+    });
+  }
+  expect(settled).toEqual([]);
+
+  const otherCalls: AcpId[] = [];
+  const otherId: AcpId = await other.client.resumeSession("other", cwd, [], undefined, () => {
+    otherCalls.push(otherId);
+    return true;
+  });
+  expect(otherId).toBe(late[0]);
+  other.refuse(otherId, -32002n);
+  expect(await other.client.nextEvent()).toMatchObject({ id: otherId, sessionId: "other" });
+  expect(otherCalls).toEqual([otherId]);
+  expect(settled).toEqual([]);
+
+  for (const id of late.toReversed()) {
+    f.refuse(id, -32002n);
+    f.refuse(id, -32002n);
+  }
+  const fence = await f.client.prompt("neighbor", "barrier");
+  f.reply(fence, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: fence, sessionId: "neighbor" });
+  expect(settled).toEqual(late.slice(-128).reverse());
+  expect(otherCalls).toEqual([otherId]);
+});
+
+it.each(
+  (
+    ["null-target", "numeric-target", "null-data", "inconclusive-commit", "other-code"] as const
+  ).flatMap((shape) => [true, false].map((late) => ({ shape, late }))),
+)("keeps the repair fence on $shape (late=$late)", async ({ shape, late }) => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => now.mockRestore());
+  const f = peer();
+  await f.start("neighbor");
+  const settle = vi.fn(() => false);
+  const id = await f.client.resumeSession("target", cwd, [], undefined, settle);
+  if (late) {
+    now.mockReturnValue(1001);
+    expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id });
+  }
+  const data =
+    shape === "null-data"
+      ? null
+      : {
+          sessionId: shape === "null-target" ? null : shape === "numeric-target" ? 2n : "target",
+        };
+  f.send({
+    id,
+    error: { code: shape === "other-code" ? -32603n : -32002n, message: "Fixture", data },
+  });
+  if (!late) expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id });
+  f.refuse(id, -32002n);
+  const neighbor = await f.client.prompt("neighbor", "barrier");
+  f.reply(neighbor, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: neighbor });
+  expect(settle).toHaveBeenCalledTimes(shape === "inconclusive-commit" ? 1 : 0);
+  const written = f.frames.length;
+  await expect(f.client.resumeSession("target", cwd)).rejects.toThrow("session-unavailable");
+  expect(f.frames).toHaveLength(written);
+});
+
+it("settles a repair in the context of its original write", async () => {
+  const context = new AsyncLocalStorage<string>();
+  const f = peer();
+  await f.start("neighbor");
+  const settle = vi.fn(() => context.getStore() === "repair");
+  const original = await context.run("repair", () =>
+    f.client.resumeSession("target", cwd, [], undefined, settle),
+  );
+  f.refuse(original, -32002n);
+  expect(await context.run("reader", () => f.client.nextEvent())).toMatchObject({
+    type: "response",
+    id: original,
+  });
+  expect(settle).toHaveBeenCalledOnce();
+  const next = await context.run("next", () => f.client.resumeSession("target", cwd));
+  f.reply(next);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: next });
 });

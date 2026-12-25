@@ -1,3 +1,4 @@
+import { isRecord } from "./antigravity-frame-value";
 import type { ContextUsage } from "../../context-usage";
 import type { SessionProviders, SessionQuery } from "../../session-provider";
 import type { SessionReaders } from "../../session-readers";
@@ -45,3 +46,17 @@ export type AntigravitySessionHost = WorkerReadHost & {
 };
 
 export type AntigravityControl = import("zod").infer<typeof antigravityManagedControlSchema>;
+
+export function antigravityNativePublisher(
+  host: AntigravitySessionHost,
+  target: () => string | null,
+  workspaceId: string,
+): NonNullable<Parameters<typeof AntigravityManagedRunner.connect>[4]> {
+  return (type, payload, live) => {
+    const sessionId = target();
+    if (!sessionId) return;
+    const current = { ...live, sessionId, runtimeBootId: host.runtimeBootId, workspaceId };
+    const event = isRecord(payload.live) ? { ...payload, live: current } : payload;
+    host.publishConversationEvent?.(sessionId, type, event, current);
+  };
+}

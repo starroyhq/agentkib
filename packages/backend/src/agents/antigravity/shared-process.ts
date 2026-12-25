@@ -93,6 +93,7 @@ type Attach = {
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
   beforeStart?: () => void;
+  onResumeRefused?: () => boolean;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
 type HistoryRequest = HistoryTarget & {
@@ -133,6 +134,7 @@ type Connection = {
   operations: number;
   onClosed: Set<() => void>;
   ready: boolean;
+  cliVersion?: string;
   closing: boolean;
 };
 
@@ -288,11 +290,29 @@ export class AntigravitySharedProcess {
         onEvent: target.onEvent,
       };
       connection.refs.set(target.nativeId, reference);
+      const onResumeRefused = target.onResumeRefused;
       try {
-        const configuration = await this.#resume(connection, target.nativeId, reference, () => {
-          target.beforeDispatch?.();
-          this.#assertAttachmentLease(connection);
-        });
+        const configuration = await this.#resume(
+          connection,
+          target.nativeId,
+          reference,
+          () => {
+            target.beforeDispatch?.();
+            this.#assertAttachmentLease(connection);
+          },
+          onResumeRefused
+            ? () => {
+                try {
+                  // Compatibility: agy 1.5.27 provides a terminal management resume refusal.
+                  if (connection.cliVersion !== "1.5.27") return false;
+                  this.#assertAttachmentLease(connection);
+                  return onResumeRefused();
+                } catch {
+                  return false;
+                }
+              }
+            : undefined,
+        );
         return this.#reference(connection, target.nativeId, reference, configuration);
       } catch (error) {
         this.#forget(connection, target.nativeId, reference);
@@ -649,9 +669,15 @@ export class AntigravitySharedProcess {
     if (connection.refs.get(id) === reference) connection.refs.delete(id);
   }
 
-  #resume(connection: Connection, id: string, target: Reference, verify?: () => void) {
+  #resume(
+    connection: Connection,
+    id: string,
+    target: Reference,
+    verify?: () => void,
+    onRefused?: () => boolean,
+  ) {
     return this.#request(connection, () =>
-      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
+      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify, onRefused),
     );
   }
 
@@ -1034,6 +1060,7 @@ export class AntigravitySharedProcess {
         cliVersion,
       );
       if (!client.supportsSharedLifecycle()) throw unavailable();
+      connection.cliVersion = cliVersion;
       connection.ready = true;
       void this.#readEvents(connection);
       return connection;

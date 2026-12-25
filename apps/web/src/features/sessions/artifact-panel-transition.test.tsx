@@ -170,11 +170,11 @@ it.each([
   "reserves room for the opening 360px file panel before the first resize at %ipx",
   (width, stays) => {
     const slides = mockDockMotion();
-    const widths = vi
-      .spyOn(Element.prototype, "clientWidth", "get")
-      .mockImplementation(function (this: Element) {
-        return this.id === "conversation" || this.hasAttribute("data-group") ? width : 0;
-      });
+    const widths = vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (
+      this: Element,
+    ) {
+      return this.id === "conversation" || this.hasAttribute("data-group") ? width : 0;
+    });
     const session = {
       client: new WebClient(),
       locale: "en-US",
@@ -437,12 +437,12 @@ it("tracks the measured column on the toolbar until the closing frame and clears
 
 it("leaves 420px for conversation even during a constrained dock slide", () => {
   const { slides, update } = renderDock();
-  const width = vi
-    .spyOn(Element.prototype, "clientWidth", "get")
-    .mockImplementation(function (this: Element) {
-      if (this.hasAttribute("data-group")) return 761;
-      return this.getAttribute("data-slot") === "resizable-handle" ? 1 : 0;
-    });
+  const width = vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (
+    this: Element,
+  ) {
+    if (this.hasAttribute("data-group")) return 761;
+    return this.getAttribute("data-slot") === "resizable-handle" ? 1 : 0;
+  });
   try {
     update(true);
     expect(slides[0].frames.maxWidth).toEqual(["0px", "340px"]);
@@ -469,19 +469,19 @@ it.each([
       if (this.hasAttribute("data-group")) return available + 1;
       return this.hasAttribute("data-separator") ? 1 : 0;
     });
-    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
-      function (this: HTMLElement) {
-        if (this.id === "conversation") return available - 360;
-        if (this.id === "conversation-files") return 360;
-        return 1;
-      },
-    );
-    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
-      function (this: HTMLElement) {
-        if (this.id === "conversation-files") return available - 359;
-        return this.hasAttribute("data-separator") ? available - 360 : 0;
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.id === "conversation") return available - 360;
+      if (this.id === "conversation-files") return 360;
+      return 1;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.id === "conversation-files") return available - 359;
+      return this.hasAttribute("data-separator") ? available - 360 : 0;
+    });
 
     const { slides, update, column } = renderDock();
     update(true);
@@ -899,18 +899,18 @@ it.each([815, 816, 817])(
           ? 1
           : 0;
     });
-    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
-      function (this: HTMLElement) {
-        if (this.id === "conversation-files") return 360;
-        return this.id === "conversation" ? available - 360 : 1;
-      },
-    );
-    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
-      function (this: HTMLElement) {
-        if (this.hasAttribute("data-separator")) return available - 360;
-        return this.id === "conversation-files" ? available - 359 : 0;
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.id === "conversation-files") return 360;
+      return this.id === "conversation" ? available - 360 : 1;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.hasAttribute("data-separator")) return available - 360;
+      return this.id === "conversation-files" ? available - 359 : 0;
+    });
     const dock = renderActivityDock({ files: true });
     const toggle = screen.getByRole("button", { name: "Session activities" });
     const settle = () => act(async () => dock.slides.at(-1)?.complete());
@@ -1468,19 +1468,19 @@ function mockDockSplitMetrics() {
     if (this.hasAttribute("data-group")) return 1001;
     return this.hasAttribute("data-separator") ? 1 : 0;
   });
-  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
-    function (this: HTMLElement) {
-      if (this.id === "conversation-files") return 360;
-      if (this.id === "conversation") return 640;
-      return 1;
-    },
-  );
-  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
-    function (this: HTMLElement) {
-      if (this.hasAttribute("data-separator")) return 640;
-      return this.id === "conversation-files" ? 641 : 0;
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.id === "conversation-files") return 360;
+    if (this.id === "conversation") return 640;
+    return 1;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.hasAttribute("data-separator")) return 640;
+    return this.id === "conversation-files" ? 641 : 0;
+  });
 }
 
 function mockDockGrip(dock: HTMLElement, width: number, available = 1000) {
@@ -1649,20 +1649,20 @@ function prepareRememberedDock(reduced = false) {
     if (this.hasAttribute("data-group")) return available + 1;
     return this.hasAttribute("data-separator") ? 1 : 0;
   });
-  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
-    function (this: HTMLElement) {
-      if (this.id === "conversation") return available - 360;
-      if (this.id === "conversation-files") return 360;
-      return 1;
-    },
-  );
-  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
-    function (this: HTMLElement) {
-      if (this.id === "conversation-files") return available - 359;
-      if (this.hasAttribute("data-separator")) return available - 360;
-      return 0;
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.id === "conversation") return available - 360;
+    if (this.id === "conversation-files") return 360;
+    return 1;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.id === "conversation-files") return available - 359;
+    if (this.hasAttribute("data-separator")) return available - 360;
+    return 0;
+  });
   const dock = renderDock({ reduced });
   const finish = () => act(() => dock.slides.at(-1)?.onfinish?.());
   const layoutWidth = () => (Number(dock.column()!.style.flexGrow) * available) / 100;

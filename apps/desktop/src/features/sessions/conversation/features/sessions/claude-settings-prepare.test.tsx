@@ -1395,22 +1395,22 @@ it("retains the effort scale during an unresolved request and drops it on access
     device: { ...state.access!.device!, advancedControl: true },
   };
   forgetSessionModelDisplay(state.client, state.access, state.selected, "claude-code");
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      const width = this.hasAttribute("data-index") ? 28 : 240;
-      return {
-        left: 0,
-        right: width,
-        width,
-        top: 0,
-        bottom: 28,
-        height: 28,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      };
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    const width = this.hasAttribute("data-index") ? 28 : 240;
+    return {
+      left: 0,
+      right: width,
+      width,
+      top: 0,
+      bottom: 28,
+      height: 28,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+  });
   const loaded = settings();
   loaded.options.models[0].efforts = ["low", "medium", "high"];
   const partial = {

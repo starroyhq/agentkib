@@ -10,10 +10,7 @@ const OPAQUE =
 export function safeTerminalSubagentTitle(value) {
   if (typeof value !== "string" || value.length > 120) return "";
   const title = value.trim();
-  const normalized = title
-    .normalize("NFKC")
-    .replace(/['’]/g, "")
-    .trim();
+  const normalized = title.normalize("NFKC").replace(/['’]/g, "").trim();
   return TITLE_TEXT.test(title) &&
     TITLE_TEXT.test(normalized) &&
     !COMMAND.test(normalized) &&

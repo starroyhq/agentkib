@@ -1002,12 +1002,12 @@ describe("remote terminal handover", () => {
 describe("Claude Remote parity", () => {
   beforeEach(() => {
     // Base UI exposes the slider thumb after measuring it. jsdom has no layout.
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        const width = this.hasAttribute("data-index") ? 28 : 240;
-        return new DOMRect(0, 0, width, 28);
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const width = this.hasAttribute("data-index") ? 28 : 240;
+      return new DOMRect(0, 0, width, 28);
+    });
   });
 
   it("unlocks adopted Claude model and effort choices and locks them for the next turn", async () => {

@@ -893,15 +893,15 @@ describe("trusted desktop conversation routes", () => {
     const read = (url: string, headers?: HeadersInit) => handle(new Request(url, { headers }));
     const unavailable = await read(`${DESKTOP_ARTIFACT_ORIGIN}/p/${"A".repeat(32)}/report.html`);
     expect(unavailable.status).toBe(503);
-    const listen = vi
-      .spyOn(Server.prototype, "listen")
-      .mockImplementationOnce(function (this: Server) {
-        const error = Object.assign(new Error("synthetic first bind failure"), {
-          code: "EADDRINUSE",
-        });
-        queueMicrotask(() => this.emit("error", error));
-        return this;
+    const listen = vi.spyOn(Server.prototype, "listen").mockImplementationOnce(function (
+      this: Server,
+    ) {
+      const error = Object.assign(new Error("synthetic first bind failure"), {
+        code: "EADDRINUSE",
       });
+      queueMicrotask(() => this.emit("error", error));
+      return this;
+    });
     await writeFile(join(directory, "report.html"), "<h1>Desktop report</h1>");
     const failed = await service.localRequest("/files/list?workspaceId=w");
     expect(failed.status).toBe(500);

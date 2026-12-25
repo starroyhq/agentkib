@@ -228,12 +228,12 @@ describe("NewSessionComposer", () => {
       target: undefined,
     }));
     // BaseUI measures the slider before it exposes the thumb; jsdom has no layout.
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        const width = this.hasAttribute("data-index") ? 28 : 240;
-        return new DOMRect(0, 0, width, 28);
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const width = this.hasAttribute("data-index") ? 28 : 240;
+      return new DOMRect(0, 0, width, 28);
+    });
     localStorage.clear();
     sessionStorage.clear();
     doubles.client.access.mockResolvedValue({

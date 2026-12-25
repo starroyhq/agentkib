@@ -119,13 +119,11 @@ export function readRolloutPrefix(fd: number, file: string, limit: number): Buff
             return output.subarray(0, Math.min(output.length, limit));
           low = length;
         } catch (failure) {
-          if (
-            !(
-              failure instanceof Error &&
-              "code" in failure &&
-              failure.code === "ERR_BUFFER_TOO_LARGE"
-            )
-          )
+          if (!(
+            failure instanceof Error &&
+            "code" in failure &&
+            failure.code === "ERR_BUFFER_TOO_LARGE"
+          ))
             throw failure;
           high = length;
         }

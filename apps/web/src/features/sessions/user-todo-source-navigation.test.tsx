@@ -121,12 +121,13 @@ it.each(["desktop", "web"] as const)(
       scrolled = resolve;
     });
     const setScroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!.set!;
-    const scroll = vi
-      .spyOn(Element.prototype, "scrollTop", "set")
-      .mockImplementation(function (this: Element, value) {
-        setScroll.call(this, value);
-        if (value === 396 && this.matches(".reader-scroll")) scrolled();
-      });
+    const scroll = vi.spyOn(Element.prototype, "scrollTop", "set").mockImplementation(function (
+      this: Element,
+      value,
+    ) {
+      setScroll.call(this, value);
+      if (value === 396 && this.matches(".reader-scroll")) scrolled();
+    });
     try {
       const view = render(
         <UserTodoProvider client={client} access={access}>

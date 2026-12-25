@@ -15,22 +15,22 @@ let settings: SessionSettings;
 const props = { resources: [], setResources: vi.fn(), openPhoneFiles: vi.fn(), disabled: false };
 beforeEach(() => {
   // BaseUI measures its thumb before exposing the input; jsdom has no layout.
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      const width = this.hasAttribute("data-index") ? 28 : 240;
-      return {
-        left: 0,
-        right: width,
-        width,
-        top: 0,
-        bottom: 28,
-        height: 28,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      };
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    const width = this.hasAttribute("data-index") ? 28 : 240;
+    return {
+      left: 0,
+      right: width,
+      width,
+      top: 0,
+      bottom: 28,
+      height: 28,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+  });
   const writable = { available: true };
   settings = {
     sessionId: "session",

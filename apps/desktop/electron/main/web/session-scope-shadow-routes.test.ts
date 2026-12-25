@@ -376,14 +376,17 @@ it.each(["expiry", "quit", "deadline"] as const)(
     const original = WebAccessSnapshot.prototype.save;
     const save = vi
       .spyOn(WebAccessSnapshot.prototype, "save")
-      .mockImplementationOnce(
-        async function (this: WebAccessSnapshot, directory, contents, revoking) {
-          started.resolve();
-          await flush.promise;
-          await original.call(this, directory, contents, revoking);
-          saved.resolve();
-        },
-      );
+      .mockImplementationOnce(async function (
+        this: WebAccessSnapshot,
+        directory,
+        contents,
+        revoking,
+      ) {
+        started.resolve();
+        await flush.promise;
+        await original.call(this, directory, contents, revoking);
+        saved.resolve();
+      });
     try {
       let revoke: Promise<unknown> | undefined;
       if (kind !== "quit") {

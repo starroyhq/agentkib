@@ -79,6 +79,7 @@
 | `profile` | `menubar-glass-probe.json`                        | `menubar-glass-platform.ts`                                | 原生调用前写入、返回后删除的崩溃标记。降级到没有玻璃的版本后不会被读到，留着也没有作用。同版本残留时本版本停用玻璃；跨版本读到后删除；损坏内容按当前版本重写。只影响菜单栏弹窗材质；往返夹具不会触达，由 `menubar-glass-platform.test.ts` 覆盖。 |
 | `profile` | `Local Storage/**`                                | Electron Chromium、窗口会话与偏好存储                      | 由 Chromium 管理文件格式，应用按各项校验。记录回执引用和显示偏好。会话活动栏偏好 `agentkib.session-activity-dock.preferred`（桌面及配对 Web 各自按来源共享）仅存布尔值，缺省常驻，窄窗临时开合不落盘。                             |
 | `profile` | `Session Storage/**`                              | Electron Chromium                                          | 由 Chromium 管理文件格式，保存窗口生命周期内的状态。                                           |
+| `profile` | `Extension State/**`                              | Electron Chromium                                          | Chromium 管理的扩展内部状态数据库。应用不解析或迁移其文件，跨版本往返时保留。                   |
 | `profile` | `artifact-open/**`                                 | `ipc/artifact-actions.ts`                                  | 系统默认应用打开用的私有临时副本，可丢弃。启动和退出时清理，被系统占用时留到下次。旧版忽略。     |
 | `profile` | `Local State`                                     | Electron Chromium                                          | 引擎 profile 状态。                                                                            |
 | `profile` | `Preferences`                                     | Electron Chromium                                          | 引擎 profile 偏好。                                                                            |

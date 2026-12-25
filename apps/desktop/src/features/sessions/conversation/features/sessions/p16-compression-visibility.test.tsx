@@ -1587,19 +1587,18 @@ describe("F4: jumping to a newly completed compaction boundary pauses transcript
     ) {
       positions.set(this, Math.max(0, Math.min(next, contentHeight - viewportHeight)));
     });
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: Element) {
-        if (this.classList.contains("reader-composer"))
-          return new DOMRect(0, 0, 800, composerHeight);
-        if (this.classList.contains("reader-scroll")) return new DOMRect(0, 0, 800, viewportHeight);
-        if ((this as HTMLElement).dataset?.compactionAnchor === "codex-compaction:new") {
-          // With viewport.scrollTop = 600 and viewportRect.top = 0, target top = 600 + (-376) - 0 - 24 = 200.
-          const currentScroll = positions.get(this.closest(".reader-scroll")!) ?? 0;
-          return new DOMRect(0, 224 - currentScroll, 760, 28);
-        }
-        return new DOMRect(0, 0, 0, 0);
-      },
-    );
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.classList.contains("reader-composer")) return new DOMRect(0, 0, 800, composerHeight);
+      if (this.classList.contains("reader-scroll")) return new DOMRect(0, 0, 800, viewportHeight);
+      if ((this as HTMLElement).dataset?.compactionAnchor === "codex-compaction:new") {
+        // With viewport.scrollTop = 600 and viewportRect.top = 0, target top = 600 + (-376) - 0 - 24 = 200.
+        const currentScroll = positions.get(this.closest(".reader-scroll")!) ?? 0;
+        return new DOMRect(0, 224 - currentScroll, 760, 28);
+      }
+      return new DOMRect(0, 0, 0, 0);
+    });
 
     const initialEvents: ConversationEvent[] = [
       {

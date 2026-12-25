@@ -1632,8 +1632,7 @@ export class TypeScriptBackend {
       });
     if (method === RUNTIME_METHODS.sessionSourceCapability) {
       const { sessionId } = parameters(z.object({ sessionId: z.string() }), params);
-      return this.#sessions!
-        .resolve(sessionId)
+      return this.#sessions!.resolve(sessionId)
         .then(({ native }) =>
           // A DSH session is read whole through the running DSH; asking whether it can be read
           // must not read it every time a session is shown.

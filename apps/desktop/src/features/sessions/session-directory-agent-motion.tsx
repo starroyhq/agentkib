@@ -181,12 +181,9 @@ export function useSessionDirectoryAgentMotion({
         },
       });
       void transition.ready.catch((error: unknown) => {
-        if (
-          !(
-            error instanceof DOMException &&
-            ["AbortError", "InvalidStateError"].includes(error.name)
-          )
-        ) {
+        if (!(
+          error instanceof DOMException && ["AbortError", "InvalidStateError"].includes(error.name)
+        )) {
           console.error("Unable to animate the directory Agent switch", error);
         }
       });

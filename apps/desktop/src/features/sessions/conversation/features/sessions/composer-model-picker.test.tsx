@@ -61,22 +61,22 @@ function settings(): SessionSettings {
 let props: Props;
 beforeEach(() => {
   // jsdom has no layout; BaseUI measures the control before exposing the range input.
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      const width = this.hasAttribute("data-index") ? 28 : 240;
-      return {
-        left: 0,
-        right: width,
-        width,
-        top: 0,
-        bottom: 28,
-        height: 28,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      };
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    const width = this.hasAttribute("data-index") ? 28 : 240;
+    return {
+      left: 0,
+      right: width,
+      width,
+      top: 0,
+      bottom: 28,
+      height: 28,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+  });
   props = {
     locale: "en-US",
     settings: settings(),

@@ -235,11 +235,11 @@ describe("Web NewSessionComposer", () => {
     localStorage.clear();
     sessionStorage.clear();
     // The shared slider measures the control and thumb, which have no size in jsdom.
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        return new DOMRect(0, 0, this.hasAttribute("data-index") ? 28 : 240, 28);
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return new DOMRect(0, 0, this.hasAttribute("data-index") ? 28 : 240, 28);
+    });
   });
   afterEach(() => {
     cleanup();

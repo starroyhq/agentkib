@@ -211,11 +211,11 @@ describe("ArtifactBrowser", () => {
       if (path.startsWith("files/text?")) return { text: source };
       throw new Error(`unexpected path ${path}`);
     });
-    const rect = vi
-      .spyOn(Element.prototype, "getBoundingClientRect")
-      .mockImplementation(function (this: Element) {
-        return new DOMRect(0, this.tagName === "MARK" ? 326 : 10, 300, 10);
-      });
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      return new DOMRect(0, this.tagName === "MARK" ? 326 : 10, 300, 10);
+    });
     function Transcript() {
       const [reference, setReference] = useState<ArtifactBrowserControls["reference"]>();
       return (

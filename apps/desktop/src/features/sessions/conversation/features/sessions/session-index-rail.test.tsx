@@ -69,19 +69,19 @@ beforeEach(() => {
     addEventListener() {},
     removeEventListener() {},
   }));
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      const anchor = this.dataset.turnAnchor;
-      const top = anchor ? 100 + 120 * Math.max(0, anchors().indexOf(this)) : 0;
-      const height = this.classList.contains("reader-composer") ? composerHeight : readerHeight;
-      return new DOMRect(0, top, width, height);
-    },
-  );
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(
-    function (this: HTMLElement) {
-      return this.classList.contains("session-index-list") ? 400 : readerHeight;
-    },
-  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    const anchor = this.dataset.turnAnchor;
+    const top = anchor ? 100 + 120 * Math.max(0, anchors().indexOf(this)) : 0;
+    const height = this.classList.contains("reader-composer") ? composerHeight : readerHeight;
+    return new DOMRect(0, top, width, height);
+  });
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("session-index-list") ? 400 : readerHeight;
+  });
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5000);
   vi.stubGlobal("scrollTo", scroll);
   HTMLElement.prototype.scrollTo = scroll;

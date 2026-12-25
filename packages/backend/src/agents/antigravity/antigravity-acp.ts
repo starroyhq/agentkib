@@ -308,9 +308,10 @@ export class AntigravityAcp {
     readonly writer: Writable,
     readonly options: AcpTransportOptions = {},
   ) {
-    if (
-      !(options.timeout === undefined || (Number.isFinite(options.timeout) && options.timeout > 0))
-    )
+    if (!(
+      options.timeout === undefined ||
+      (Number.isFinite(options.timeout) && options.timeout > 0)
+    ))
       throw new Error("ACP timeout must be positive");
     if (options.deadline !== undefined && !Number.isFinite(options.deadline))
       throw new Error("Invalid ACP deadline");

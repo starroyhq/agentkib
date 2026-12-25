@@ -939,17 +939,17 @@ describe("retained transcript reading position", () => {
       coverage: { complete: true, sources: [] },
       userTodos: { count: 0, entries: [] },
     });
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: Element) {
-        if (this.classList.contains("reader-composer")) return new DOMRect(0, 0, 0, composerHeight);
-        if (this.getAttribute("data-transcript-turn-id") === "turn-target") {
-          const viewport = this.closest("section.reader-scroll");
-          const scrollTop = viewport ? (positions.get(viewport) ?? 0) : 0;
-          return new DOMRect(0, 524 - scrollTop, 300, 60);
-        }
-        return new DOMRect(0, 0, 0, 0);
-      },
-    );
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.classList.contains("reader-composer")) return new DOMRect(0, 0, 0, composerHeight);
+      if (this.getAttribute("data-transcript-turn-id") === "turn-target") {
+        const viewport = this.closest("section.reader-scroll");
+        const scrollTop = viewport ? (positions.get(viewport) ?? 0) : 0;
+        return new DOMRect(0, 524 - scrollTop, 300, 60);
+      }
+      return new DOMRect(0, 0, 0, 0);
+    });
     function DeepLinkHarness() {
       const todos = useUserTodos();
       const [mounted, setMounted] = useState(false);

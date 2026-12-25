@@ -107,22 +107,19 @@ async function scrollTo(top: number) {
 
 describe("windowed session rows", () => {
   beforeEach(() => {
-    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(
-      function (this: HTMLElement) {
-        return this.hasAttribute("data-windowed-session-viewport") ? 320 : 32;
-      },
-    );
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        const viewport = this.closest<HTMLElement>("[data-windowed-session-viewport]");
-        if (this === viewport) return rect(0, 320);
-        const row = this.closest<HTMLElement>("[data-windowed-session-key]");
-        return rect(
-          (Number.parseFloat(row?.style.top ?? "") || 0) - (viewport?.scrollTop ?? 0),
-          32,
-        );
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.hasAttribute("data-windowed-session-viewport") ? 320 : 32;
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const viewport = this.closest<HTMLElement>("[data-windowed-session-viewport]");
+      if (this === viewport) return rect(0, 320);
+      const row = this.closest<HTMLElement>("[data-windowed-session-key]");
+      return rect((Number.parseFloat(row?.style.top ?? "") || 0) - (viewport?.scrollTop ?? 0), 32);
+    });
   });
 
   afterEach(() => {

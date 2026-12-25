@@ -775,14 +775,14 @@ describe("relay TLS channels and certificate lifecycle", () => {
     const { internal } = setup(path);
     internal.key = key;
     internal.certificate = cert;
-    const listen = vi
-      .spyOn(TlsServer.prototype, "listen")
-      .mockImplementationOnce(function (this: TlsServer) {
-        process.nextTick(() =>
-          this.emit("error", Object.assign(new Error("EMFILE"), { code: "EMFILE" })),
-        );
-        return this;
-      });
+    const listen = vi.spyOn(TlsServer.prototype, "listen").mockImplementationOnce(function (
+      this: TlsServer,
+    ) {
+      process.nextTick(() =>
+        this.emit("error", Object.assign(new Error("EMFILE"), { code: "EMFILE" })),
+      );
+      return this;
+    });
     await expect(internal.startTls("control", 1)).rejects.toThrow("EMFILE");
     expect(internal.servers.has("control")).toBe(false);
     await internal.startTls("control", 1);

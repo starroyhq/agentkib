@@ -141,44 +141,42 @@ it.each(
   }
 });
 
-it("does not consume a schedule permit when the root commit rolls back", async () => {
+it("retains a prepared permit when the root commit fails at COMMIT", async () => {
   const { root, queue, scope, request } = await fixture();
   const store = queue.stateStore;
   const [item] = store.peek(scope.key)!.work;
   if (!item) throw new Error("missing queue item");
+  const [listed] = await queue.scheduleList();
+  const fields = {
+    sessionId,
+    requestId: item.requestId,
+    deviceId: item.deviceId,
+    runtimeBootId,
+    expectedRevision: listed!.revision,
+    itemId: item.id,
+  };
+  const ticket = await queue.schedule({ operation: "schedule-prepare", ...fields });
   const database = openManagedLedger(root)!;
+  database.exec(`CREATE TABLE IF NOT EXISTS schedule_commit_root (id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS deferred_schedule_failure (id INTEGER PRIMARY KEY REFERENCES schedule_commit_root(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER schedule_commit_failure AFTER UPDATE OF record ON claude_host_states
+    WHEN NEW.session_id='${scope.key}' AND json_extract(NEW.record, '$.work[0].status')='dispatched'
+    BEGIN INSERT INTO deferred_schedule_failure(id) VALUES(1); END;`);
   try {
-    database.exec(`CREATE TRIGGER schedule_row_after_write
-      AFTER UPDATE OF record ON claude_host_states
-      WHEN NEW.session_id='${scope.key}' AND json_extract(NEW.record, '$.work[0].status')='claimed'
-      BEGIN SELECT RAISE(ABORT, 'schedule row write failed'); END`);
-    await expect(
-      queue.schedule({
-        operation: "schedule-prepare",
-        sessionId,
-        requestId: item.requestId,
-        deviceId: item.deviceId,
-        runtimeBootId,
-        expectedRevision: (await queue.scheduleList())[0]!.revision,
-        itemId: item.id,
-      }),
-    ).rejects.toThrow("schedule row write failed");
-    database.exec("DROP TRIGGER schedule_row_after_write");
+    const dispatch = queue.schedule({
+      operation: "schedule-dispatch",
+      ...fields,
+      permitId: ticket.permitId,
+    });
+    await expect(dispatch).resolves.toMatchObject({ accepted: false });
   } finally {
+    database.exec(
+      "DROP TRIGGER IF EXISTS schedule_commit_failure; DROP TABLE IF EXISTS deferred_schedule_failure; DROP TABLE IF EXISTS schedule_commit_root;",
+    );
     database.close();
   }
-  expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "pending" });
-  await expect(
-    queue.schedule({
-      operation: "schedule-prepare",
-      sessionId,
-      requestId: item.requestId,
-      deviceId: item.deviceId,
-      runtimeBootId,
-      expectedRevision: (await queue.scheduleList())[0]!.revision,
-      itemId: item.id,
-    }),
-  ).resolves.toMatchObject({ accepted: true });
+  expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
+  expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
 });
 
 it.each([

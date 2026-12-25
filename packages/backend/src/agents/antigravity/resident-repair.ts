@@ -122,11 +122,14 @@ export async function replaceAntigravityResident<T>(
   let attaching = false;
   let settled = false;
   let retryAvailable = false;
+  let settlementWriteStarted = false;
   const settle = (recheck?: () => void, verifySource?: () => unknown) => {
     if (!reserved) return;
     // The caller may consult other ledger-backed host state.
-    recheck?.();
+    settlementWriteStarted = false;
     try {
+      recheck?.();
+      settlementWriteStarted = true;
       transaction(dataDir, (db) => {
         match(db);
         verifySource?.();
@@ -138,7 +141,6 @@ export async function replaceAntigravityResident<T>(
         if (result.changes !== 1) throw unconfirmed();
       });
     } catch (error) {
-      retryAvailable = true;
       throw error;
     }
     settled = true;
@@ -234,6 +236,7 @@ export async function replaceAntigravityResident<T>(
         try {
           settle(verify);
         } catch (error) {
+          if (settlementWriteStarted) retryAvailable = true;
           throw error;
         }
         if (!connected()) throw unconfirmed();

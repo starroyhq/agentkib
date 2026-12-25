@@ -5791,6 +5791,45 @@ it.each(["same generation", "changed generation"] as const)(
   },
 );
 
+it("consumes the only repair retry after two consecutive settlement failures", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.duringResume(() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      db.exec(`CREATE TRIGGER synthetic_two_retry_settlement_failures
+        BEFORE UPDATE OF state ON managed_antigravity_repairs_v1
+        WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT, 'fixture refused settlement'); END`);
+    } finally {
+      db.close();
+    }
+  });
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  const db = openManagedLedger(f.data)!;
+  try {
+    db.exec("DROP TRIGGER synthetic_two_retry_settlement_failures");
+  } finally {
+    db.close();
+  }
+  const before = f.writes.length;
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(f.writes.slice(before).filter(({ method }) => method === "session/prompt")).toHaveLength(
+    0,
+  );
+});
+
 it("keeps a committed repair unpublished if its binding changes at settlement", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

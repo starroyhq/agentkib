@@ -32,6 +32,7 @@ import {
   reconcileNativeImport,
   nativeImportLaunchInfo,
   NativeImportOutcomeUnknownError,
+  type NativeImportPlan,
 } from "../../../packages/backend/src/session-native-import-owner";
 
 const cleanup: Array<() => void> = [];
@@ -154,6 +155,7 @@ async function fixture(includePreCompactionHistory = false) {
   const recover = () => reconcileNativeImport(data, plan.launch_request, commands, env, store);
   return {
     store,
+    commands,
     document,
     exported,
     plan,
@@ -165,7 +167,7 @@ async function fixture(includePreCompactionHistory = false) {
     onSourceRead: (action: () => void) => {
       beforeSourceRead = action;
     },
-    onCommand: (action: (args: string[]) => void) => {
+    onCommand: (action?: (args: string[]) => void) => {
       beforeCommand = action;
     },
     replaceOwner: () => {
@@ -366,4 +368,145 @@ describe("native import durable reconciliation", () => {
       expect(f.attempts()).toBe(1);
     },
   );
+});
+
+type OpenCodeExport = {
+  messages: Array<{
+    info: Record<string, unknown> & {
+      role: "user" | "assistant";
+      model?: Record<string, unknown>;
+    };
+    parts: Record<string, unknown>[];
+  }>;
+};
+
+const modelFaults = (["user", "assistant"] as const).flatMap((role) =>
+  (["providerID", "modelID"] as const).flatMap((field) =>
+    (["missing", "different", "wrong type"] as const).map((fault) => ({ role, field, fault })),
+  ),
+);
+const modelMismatch = "Imported OpenCode model differs from preview";
+
+function openCodeModel(info: OpenCodeExport["messages"][number]["info"]) {
+  const model = info.role === "user" ? info.model : info;
+  if (!model) throw new Error("Fixture is missing the user model");
+  return model;
+}
+
+function withWrongModel(payload: string, { role, field, fault }: (typeof modelFaults)[number]) {
+  const value = JSON.parse(payload) as OpenCodeExport;
+  const message = value.messages.find(({ info }) => info.role === role);
+  if (!message) throw new Error("Fixture is missing the requested role");
+  const { info } = message;
+  const model = openCodeModel(info);
+  const original = model[field];
+  expect(typeof original).toBe("string");
+  if (fault === "missing") {
+    delete model[field];
+    if (role === "user") info[field] = original;
+    else info.model = { [field]: original };
+  } else {
+    model[field] = fault === "different" ? "other" : 32;
+  }
+  return JSON.stringify(value);
+}
+
+describe("native import model evidence", () => {
+  it.each(modelFaults)(
+    "keeps the first import and its pending recovery unresolved for $role $field ($fault)",
+    async (fault) => {
+      const f = await fixture();
+      f.onCommand((args) => {
+        if (args[0] !== "export") return;
+        writeFileSync(f.exported, withWrongModel(readFileSync(f.exported, "utf8"), fault));
+      });
+      await expect(f.proceed()).rejects.toMatchObject({
+        name: NativeImportOutcomeUnknownError.name,
+        message: expect.stringContaining(modelMismatch),
+      });
+      f.onCommand();
+      const attempted = path.join(path.dirname(f.receipt), "attempted.json");
+      expect(readFileSync(attempted, "utf8")).toBe(f.plan.launch_request.plan_hash);
+      expect(existsSync(f.receipt)).toBe(false);
+      await expect(f.recover()).rejects.toThrow(modelMismatch);
+      expect(existsSync(f.receipt)).toBe(false);
+      expect(f.attempts()).toBe(1);
+    },
+  );
+
+  it.each(
+    modelFaults.flatMap((fault) =>
+      (["recover", "launch"] as const).map((action) => ({ ...fault, action })),
+    ),
+  )("refuses to $action a receipt for $role $field ($fault)", async ({ action, ...fault }) => {
+    const f = await fixture();
+    await expect(f.proceed()).resolves.toMatchObject({ status: "verified" });
+    const original = readFileSync(f.receipt);
+    writeFileSync(f.exported, withWrongModel(readFileSync(f.exported, "utf8"), fault));
+
+    await expect(f[action]()).rejects.toThrow(modelMismatch);
+    expect(readFileSync(f.receipt)).toEqual(original);
+    expect(f.attempts()).toBe(1);
+  });
+
+  it.each(modelFaults)(
+    "rejects $role $field ($fault) through both read-task modes",
+    async (fault) => {
+      const f = await fixture();
+      const plan = JSON.parse(f.plan.change_set.changes[0]!.after) as NativeImportPlan;
+      const exported = Buffer.from(withWrongModel(plan.payload, fault));
+
+      for (const exact of [true, false])
+        await expect(
+          executeHandoffRead("opencode-verify", [plan, exported, exact], f.commands),
+        ).rejects.toThrow(modelMismatch);
+    },
+  );
+
+  it.each(
+    (["providerID", "modelID"] as const).flatMap((field) =>
+      [undefined, "", "  ", 32].map((value) => ({ field, value })),
+    ),
+  )(
+    "rejects an incomplete plan even if each export agrees with $field=$value",
+    async ({ field, value }) => {
+      const f = await fixture();
+      const stored = JSON.parse(f.plan.change_set.changes[0]!.after) as NativeImportPlan;
+      const key = field === "providerID" ? "provider_id" : "model_id";
+      const plan = { ...stored, model: { ...stored.model, [key]: value } };
+      const exported = JSON.parse(stored.payload) as OpenCodeExport;
+      for (const { info } of exported.messages) openCodeModel(info)[field] = value;
+      const bytes = Buffer.from(JSON.stringify(exported));
+
+      for (const exact of [true, false])
+        await expect(
+          executeHandoffRead(
+            "opencode-verify",
+            [plan as NativeImportPlan, bytes, exact],
+            f.commands,
+          ),
+        ).rejects.toThrow(modelMismatch);
+    },
+  );
+
+  it("verifies the original model while permitting a later turn to use another model", async () => {
+    const f = await fixture();
+    const { targetSessionId } = await f.proceed();
+    const value = JSON.parse(readFileSync(f.exported, "utf8")) as OpenCodeExport;
+    const last = structuredClone(value.messages[0]!);
+    last.info.id = "msg_later_turn";
+    last.info.time = { created: 2 };
+    last.info.model = { providerID: "later-provider", modelID: "later-model" };
+    last.parts = last.parts.map((part, index) => ({
+      ...part,
+      id: "prt_later_turn_" + index,
+      messageID: last.info.id,
+    }));
+    value.messages.push(last);
+    writeFileSync(f.exported, JSON.stringify(value));
+
+    await expect(f.recover()).resolves.toEqual({ verified: true, targetSessionId });
+    await expect(f.launch()).resolves.toMatchObject({ targetSessionId });
+    expect(f.attempts()).toBe(1);
+  });
 });

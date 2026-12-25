@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext } from "react";
+import type { CompactionComposerQueueState } from "../../compaction-visibility";
 import type { InlineQueueSnapshot } from "./inline-queue-state";
 
 export const InlineQueueRecoveryContext = createContext<
@@ -8,6 +9,16 @@ export const InlineQueueRecoveryContext = createContext<
 /** Reports the managed queue read already owned by the composer to Slot B. */
 export const InlineQueueSnapshotContext = createContext<
   ((snapshot: InlineQueueSnapshot | undefined) => void) | undefined
+>(undefined);
+
+export type CompactionComposerSubmitReport = {
+  sessionId: string;
+  state: CompactionComposerQueueState;
+};
+
+/** Shares the composer's live queue-submit state during compaction with SessionReader. */
+export const CompactionComposerSubmitContext = createContext<
+  ((report: CompactionComposerSubmitReport | undefined) => void) | undefined
 >(undefined);
 
 export function useInlineQueueSnapshotReporter(

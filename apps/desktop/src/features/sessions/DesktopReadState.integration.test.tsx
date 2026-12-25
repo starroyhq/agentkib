@@ -193,6 +193,52 @@ afterEach(() => {
   sessionStorage.clear();
 });
 describe("actual desktop reader read-state integration", () => {
+  it("shows a fresh Codex terminal with the same ID after retiring the old one on a partial page", async () => {
+    const live: Live = {
+      sessionId: "s",
+      executionMode: "codex-follower",
+      status: "idle",
+      revision: 1,
+      sendEnabled: false,
+      approvals: [],
+    };
+    const prompt = { ...event, id: "prompt", kind: "user-message" as const, content: "Prompt" };
+    const marker: ConversationEvent = {
+      ...event,
+      id: "codex-turn-end:turn",
+      content: undefined,
+      turn_meta: { outcome: "completed", duration_ms: 2312 },
+    };
+    const f = setup({
+      initial: { ...state, status: "read", firstUnread: null, latestResult: null },
+      events: [prompt],
+      live,
+    });
+    const { container, viewport } = await conversation(f.client);
+    scrollToEnd(viewport);
+    const terminals = () =>
+      [...container.querySelectorAll('[data-terminal-turn-id="turn"]')].map((row) =>
+        row.getAttribute("data-terminal-outcome"),
+      );
+    const publish = async (items: ConversationEvent[], removedItemIds: string[] = []) => {
+      await act(async () => {
+        f.emit("snapshot", {
+          live: { ...live, revision: ++live.revision },
+          items: [prompt, ...items],
+          replaceItems: true,
+          preserveItemsOutsideCoverage: true,
+          removedItemIds,
+        });
+      });
+    };
+    await publish([marker]);
+    expect(terminals()).toEqual(["completed"]);
+    await publish([], [marker.id]);
+    expect(terminals()).toEqual([]);
+    await publish([{ ...marker, turn_meta: { outcome: "aborted", duration_ms: 9531 } }]);
+    expect(terminals()).toEqual(["aborted"]);
+  });
+
   it.each([
     {
       agent: "claude-code",

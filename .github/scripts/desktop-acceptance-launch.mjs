@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { watch } from "node:fs";
 import { lstat, mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from "node:fs/promises";
@@ -9,6 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { createIsolatedWorkerEnvironment } from "../../apps/desktop/scripts/backend-worker-smoke-environment.cjs";
+
+import { spawnTestGroup } from "./spawn-test-group.mjs";
 
 const exec = promisify(execFile);
 const loopback = "127.0.0.1";
@@ -276,10 +278,10 @@ export async function withPackagedSharedRuntime({ executables, exercise, afterSt
       const backend = path.join(bundle, "Contents/Resources/app.asar/dist-electron/backend.cjs");
       const signal = AbortSignal.any([AbortSignal.timeout(12_000), controller.signal]);
       signal.throwIfAborted();
-      child = spawn(
+      child = spawnTestGroup(
         "/usr/bin/sandbox-exec",
         ["-f", sandbox, target, backend, "--local-runtime", runtime, dataDir],
-        { cwd: home, env, detached: true, stdio: "ignore" },
+        { cwd: home, env, stdio: "ignore" },
       );
       previousKey = await waitForSharedEndpoint(child, runtime, key, socket, previousKey, signal);
       const context = { stage, dataDir, profileDir };
@@ -420,7 +422,7 @@ export async function withDesktopAcceptanceSequence({
     for (const [stage, { target }] of apps.entries()) {
       let stopping = false;
       signal.throwIfAborted();
-      child = spawn(
+      child = spawnTestGroup(
         "/usr/bin/sandbox-exec",
         [
           "-f",
@@ -432,7 +434,7 @@ export async function withDesktopAcceptanceSequence({
           `--remote-debugging-address=${loopback}`,
           `--remote-debugging-port=${ports.cdp}`,
         ],
-        { cwd: home, env, detached: true, stdio: ["ignore", "ignore", "pipe"] },
+        { cwd: home, env, stdio: ["ignore", "ignore", "pipe"] },
       );
       let logTail = "";
       let browserEndpoint;

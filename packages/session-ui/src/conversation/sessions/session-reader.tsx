@@ -33,6 +33,14 @@ import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
+import { CompactionLiveBanner } from "../../compaction-live-banner";
+import {
+  createCompactionAttributionEpisode,
+  findAttributedCompactionBoundary,
+  resolveCompactionLiveBannerState,
+  type CompactionAttributionEpisode,
+} from "../../compaction-visibility";
+import { useSessionContextUsage } from "../../session-context-usage";
 import { refreshRefusedSend, type SessionRefresh } from "../../session-read-retry";
 import {
   BasicSessionComposer,
@@ -92,7 +100,12 @@ import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
-import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
+import {
+  CompactionComposerSubmitContext,
+  InlineQueueRecoveryContext,
+  InlineQueueSnapshotContext,
+  type CompactionComposerSubmitReport,
+} from "./inline-queue-context";
 import { QueueReadBoundary, useQueueReadAccess, useQueueReadBoundary } from "./queue-read-access";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
@@ -434,6 +447,23 @@ function SessionReaderContent({
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const [compactionSubmitReport, setCompactionSubmitReport] =
+    useState<CompactionComposerSubmitReport>();
+  const reportCompactionSubmit = useCallback((next: CompactionComposerSubmitReport | undefined) => {
+    setCompactionSubmitReport((prev) => {
+      if (prev === next) return prev;
+      if (!prev || !next) return next;
+      if (
+        prev.sessionId === next.sessionId &&
+        prev.state.mode === next.state.mode &&
+        (prev.state.mode !== "queue-alternate" ||
+          (next.state.mode === "queue-alternate" && prev.state.shortcut === next.state.shortcut))
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
   const activeQueueProbe = useRef<AbortController>(undefined);
   const probingQueue = !!queueProbe;
   useLayoutEffect(() => {
@@ -512,6 +542,94 @@ function SessionReaderContent({
   if (online) wasOnline.current = true;
   const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   const rejectedDrafts = useConfirmedSessionInputs(client, current, access);
+  const observedContextUsage = useSessionContextUsage(
+    {
+      selected: selected ?? "",
+      current,
+      client,
+      access,
+      live,
+      online,
+    },
+    { source: contextUsageSource },
+  );
+  const compactionScopeKey = JSON.stringify([
+    selected ?? "",
+    current?.workspace_id,
+    access?.bootId,
+    access?.device?.id,
+  ]);
+  const isCompacting = selectedLive?.activity === "compacting";
+  const awaitingCompactionUsage =
+    !isCompacting &&
+    (observedContextUsage.afterCompaction ||
+      (observedContextUsage.usage?.reason === "compaction-completed" &&
+        observedContextUsage.state !== "ready"));
+  const compactionAttributionRef = useRef<
+    | {
+        scopeKey: string;
+        wasCompacting: boolean;
+        episode?: CompactionAttributionEpisode;
+      }
+    | undefined
+  >(undefined);
+  if (compactionAttributionRef.current?.scopeKey !== compactionScopeKey) {
+    compactionAttributionRef.current = {
+      scopeKey: compactionScopeKey,
+      wasCompacting: false,
+      episode: undefined,
+    };
+  }
+  const compactionTracker = compactionAttributionRef.current;
+  if (isCompacting && !compactionTracker.wasCompacting) {
+    compactionTracker.episode = createCompactionAttributionEpisode(
+      compactionScopeKey,
+      page?.events,
+    );
+  } else if (!isCompacting && !awaitingCompactionUsage) {
+    compactionTracker.episode = undefined;
+  }
+  compactionTracker.wasCompacting = isCompacting;
+  const attributedBoundaryId = findAttributedCompactionBoundary(
+    page?.events,
+    compactionTracker.episode,
+  );
+  if (compactionTracker.episode && attributedBoundaryId) {
+    compactionTracker.episode.attributedBoundaryId = attributedBoundaryId;
+  }
+  const pauseFollowForJumpRef = useRef<(() => void) | null>(null);
+  const jumpToCompactionBoundary = useCallback(
+    (eventId: string) => {
+      const viewport = scroll.current;
+      if (!viewport) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(eventId)
+          : eventId.replace(/["\\]/g, "\\$&");
+      const target = viewport.querySelector<HTMLElement>(`[data-compaction-anchor="${escaped}"]`);
+      if (!target) return;
+      pauseFollowForJumpRef.current?.();
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      const top = Math.max(
+        0,
+        viewport.scrollTop +
+          target.getBoundingClientRect().top -
+          viewport.getBoundingClientRect().top -
+          24,
+      );
+      if (typeof viewport.scrollTo === "function") {
+        viewport.scrollTo({
+          top,
+          behavior: reducedMotion ? "auto" : "smooth",
+        });
+      } else {
+        viewport.scrollTop = top;
+      }
+    },
+    [scroll],
+  );
   if (!access || !selected) return null;
   const orchestration = current?.id === selected ? current.orchestration : undefined;
   const hideDelegationResume =
@@ -614,6 +732,29 @@ function SessionReaderContent({
     session.capabilities,
     !!session.forkContinuation,
   );
+  const compactionBanner = resolveCompactionLiveBannerState({
+    online,
+    suppressed:
+      writerRestart ||
+      degraded?.kind === "replacement" ||
+      degraded?.kind === "refused" ||
+      Boolean(writeLockLabel),
+    compacting: isCompacting,
+    afterCompaction: observedContextUsage.afterCompaction,
+    usageReason: observedContextUsage.usage?.reason,
+    usageState: observedContextUsage.state,
+    composerEditable: composerSurface === "managed" || composerSurface === "basic",
+    queueSubmit:
+      composerSurface === "managed" && compactionSubmitReport?.sessionId === selected
+        ? compactionSubmitReport.state
+        : undefined,
+    queueAddSupported:
+      composerSurface === "managed" &&
+      access.device?.advancedControl === true &&
+      session.capabilities?.sessionId === selected &&
+      session.capabilities.features["queue-add"]?.available === true,
+    attributedBoundaryEventId: attributedBoundaryId,
+  });
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
     sessionId: selected,
     live: selectedLive,
@@ -779,6 +920,7 @@ function SessionReaderContent({
           labels={t}
           jumpLabel={webLayoutCopy[locale].jumpToLatest}
           viewportRef={scroll}
+          jumpPauseRef={pauseFollowForJumpRef}
           readingPosition={session.readingPosition}
           sourceJumpEnabled
           agentMark={agentMark}
@@ -962,22 +1104,31 @@ function SessionReaderContent({
                   {degradationCopy?.outcomeSend}
                 </p>
               )}
+              {compactionBanner && (
+                <CompactionLiveBanner
+                  state={compactionBanner}
+                  locale={locale}
+                  onJumpToBoundary={jumpToCompactionBoundary}
+                />
+              )}
               {composerSurface === "managed" ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
                   <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
-                    <Composer
-                      connectionStatusInBanner={!!banner && !composerBanner}
-                      connectionNoticeInToolbar={connectionNoticeInToolbar}
-                      writeLockLabel={writeLockLabel}
-                      degradation={degradedComposer}
-                      renderWriteLock={
-                        writerRestart
-                          ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
-                          : undefined
-                      }
-                      retryRef={retrySendRef}
-                      key={selected}
-                    />
+                    <CompactionComposerSubmitContext value={reportCompactionSubmit}>
+                      <Composer
+                        connectionStatusInBanner={!!banner && !composerBanner}
+                        connectionNoticeInToolbar={connectionNoticeInToolbar}
+                        writeLockLabel={writeLockLabel}
+                        degradation={degradedComposer}
+                        renderWriteLock={
+                          writerRestart
+                            ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
+                            : undefined
+                        }
+                        retryRef={retrySendRef}
+                        key={selected}
+                      />
+                    </CompactionComposerSubmitContext>
                   </InlineQueueSnapshotContext>
                 </InlineQueueRecoveryContext>
               ) : degradedComposer?.state.kind === "replacement" ? (

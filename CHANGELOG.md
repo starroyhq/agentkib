@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.40.7
+
+### English
+
+- Unavailable Antigravity Workers now retry at progressively longer intervals. This reduces repeated background checks and keeps the host responsive. Desktop and paired web show when the next check can run.
+- Native import verification now checks the model on both user and assistant messages. A model mismatch prevents the import from being marked verified or resumed as verified.
+- Companion mobile client: the retry countdown keeps its original deadline when you leave and reopen the Worker overview. The mobile client ships separately.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0407).
+
+### 简体中文
+
+- Antigravity 工位暂不可用时，后台会逐步延长重验间隔，避免反复检查拖慢宿主。桌面和配对 Web 会显示下次重验时间。
+- 原生导入时同时核对用户消息和助手消息的模型。模型不匹配时，导入不会被标为「已核验」，也不会以已核验状态恢复。
+- 手机伴随修复：离开工位概览再打开，重验倒计时沿用原截止时间。手机客户端单独发布。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0407)。
+
+### 繁體中文
+
+- Antigravity 工位暫時無法使用時，背景會逐步延長重新檢查的間隔，避免反覆檢查拖慢主機。桌面與配對 Web 會顯示下次檢查時間。
+- 原生匯入時會同時核對使用者訊息和助理訊息的模型。模型不符時，匯入不會標示為「已驗證」，也無法以已驗證狀態恢復。
+- 手機伴隨修正：離開工位總覽再開啟，重新檢查的倒數仍沿用原截止時間。手機用戶端另行發佈。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0407)。
+
+### 日本語
+
+- Antigravity Worker を利用できない間は、バックグラウンドでの再確認の間隔を段階的に延ばし、ホストへの負荷を減らします。デスクトップとペアリング済み Web には、次に再確認できる時刻が表示されます。
+- ネイティブインポート時に、ユーザーとアシスタント両方のメッセージでモデルを照合します。モデルが一致しない場合は、検証済みとして記録または再開されません。
+- モバイルクライアントの関連修正です。Worker の概要画面を閉じて開き直しても、再確認のカウントダウンは元の期限を維持します。モバイルクライアントは別途公開されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0407)をご覧ください。
+
 ## 0.40.6
 
 ### English

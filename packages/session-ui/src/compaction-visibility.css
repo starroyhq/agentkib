@@ -1,0 +1,212 @@
+/* P16: Context compaction visibility — presentation layer styles. */
+
+[data-slot="compaction-live-banner"] {
+  background-color: var(--status-running-soft);
+  border-color: color-mix(in srgb, var(--status-running) 28%, transparent);
+  color: var(--status-running-text);
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="compaction-live-banner"] {
+  background-color: #16233b;
+  border-color: color-mix(in srgb, var(--status-running) 32%, transparent);
+  color: var(--status-running-text);
+}
+
+[data-slot="compaction-awaiting-usage-hint"] {
+  background-color: #f4f4f5;
+  border-color: color-mix(in srgb, #71717a 30%, transparent);
+  color: #3f3f46;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"] {
+  background-color: #1f242c;
+  border-color: color-mix(in srgb, #94a3b8 32%, transparent);
+  color: #e2e8f0;
+}
+
+[data-slot="compaction-completed-hint"] {
+  background-color: var(--status-completed-soft);
+  border-color: color-mix(in srgb, var(--status-completed) 30%, transparent);
+  color: #14532d;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="compaction-completed-hint"] {
+  background-color: #11291d;
+  border-color: color-mix(in srgb, var(--status-completed) 32%, transparent);
+  color: var(--status-completed-text);
+}
+
+[data-compaction-latest="true"] [data-compaction-pill="true"] {
+  background-color: #fffbeb;
+  border-color: color-mix(in srgb, #d97706 38%, transparent);
+  color: #92400e;
+}
+
+:where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-pill="true"] {
+  background-color: #271f11;
+  border-color: color-mix(in srgb, #fbbf24 35%, transparent);
+  color: #fcd34d;
+}
+
+[data-compaction-detail="true"] {
+  background-color: var(--surface-subtle, var(--muted));
+  border-color: color-mix(in srgb, var(--border) 85%, transparent);
+}
+
+[data-compaction-latest="true"] [data-compaction-detail="true"] {
+  background-color: #fffbeb;
+  border-color: color-mix(in srgb, #d97706 32%, transparent);
+  color: #78350f;
+}
+
+:where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-detail="true"] {
+  background-color: #211a0e;
+  border-color: color-mix(in srgb, #fbbf24 30%, transparent);
+  color: #fde68a;
+}
+
+/* Records before the latest loaded compaction marker: structural rail only, keeping full text contrast. */
+[data-compaction-position="before-latest"] {
+  position: relative;
+  padding-left: 0.75rem;
+  border-left: 2px dashed color-mix(in srgb, #d97706 42%, transparent);
+}
+
+:where(.dark, [data-theme="dark"]) [data-compaction-position="before-latest"] {
+  border-left-color: color-mix(in srgb, #fbbf24 38%, transparent);
+}
+
+[data-compaction-before-latest-banner="true"] {
+  color: #92400e;
+}
+
+:where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"] {
+  color: #fcd34d;
+}
+
+/* Context usage ring progressive severity levels. */
+[data-slot="context-usage-trigger"][data-usage-level="high"] {
+  color: var(--status-waiting, #cf6f04);
+}
+
+[data-slot="context-usage-trigger"][data-usage-level="critical"] {
+  color: var(--status-failed, #dc2626);
+}
+
+[data-slot="context-usage-trigger"][data-usage-level="compacting"] {
+  color: var(--status-running, #2563eb);
+}
+
+[data-slot="context-usage-ring"][data-compacting="true"]
+  [data-slot="context-usage-compacting-arc"] {
+  transform-origin: 10px 10px;
+  animation: compaction-ring-spin 1.1s linear infinite;
+}
+
+@keyframes compaction-ring-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-contrast: more) {
+  [data-slot="compaction-live-banner"] {
+    background-color: #eff6ff;
+    border-color: #1d4ed8;
+    border-width: 1.5px;
+    color: #1e3a8a;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="compaction-live-banner"] {
+    background-color: #0f1f3d;
+    border-color: #60a5fa;
+    border-width: 1.5px;
+    color: #dbeafe;
+  }
+
+  [data-slot="compaction-awaiting-usage-hint"] {
+    background-color: #ffffff;
+    border-color: #27272a;
+    border-width: 1.5px;
+    color: #18181b;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="compaction-awaiting-usage-hint"] {
+    background-color: #111827;
+    border-color: #e2e8f0;
+    border-width: 1.5px;
+    color: #f8fafc;
+  }
+
+  [data-slot="compaction-completed-hint"] {
+    background-color: #ecfdf5;
+    border-color: #147538;
+    border-width: 1.5px;
+    color: #064e3b;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="compaction-completed-hint"] {
+    background-color: #0b291d;
+    border-color: #4ade80;
+    border-width: 1.5px;
+    color: #dcfce7;
+  }
+
+  [data-compaction-latest="true"] [data-compaction-pill="true"],
+  [data-compaction-latest="true"] [data-compaction-detail="true"] {
+    background-color: #fef3c7;
+    border-color: #92400e;
+    border-width: 1.5px;
+    color: #78350f;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-compaction-latest="true"] [data-compaction-pill="true"],
+  :where(.dark, [data-theme="dark"])
+    [data-compaction-latest="true"]
+    [data-compaction-detail="true"] {
+    background-color: #2e210b;
+    border-color: #fbbf24;
+    border-width: 1.5px;
+    color: #fef08a;
+  }
+
+  [data-compaction-position="before-latest"] {
+    border-left-style: solid;
+    border-left-color: #92400e;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-compaction-position="before-latest"] {
+    border-left-style: solid;
+    border-left-color: #fbbf24;
+  }
+
+  [data-compaction-before-latest-banner="true"] {
+    color: #78350f;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-compaction-before-latest-banner="true"] {
+    color: #fef08a;
+  }
+
+  [data-slot="context-usage-trigger"][data-usage-level="high"] {
+    color: var(--status-waiting-text, #92400e);
+  }
+
+  [data-slot="context-usage-trigger"][data-usage-level="critical"] {
+    color: var(--status-failed-text, #b91c1c);
+  }
+
+  [data-slot="context-usage-trigger"][data-usage-level="compacting"] {
+    color: var(--status-running-text, #1d4ed8);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="context-usage-ring"][data-compacting="true"]
+    [data-slot="context-usage-compacting-arc"] {
+    animation: none;
+  }
+}

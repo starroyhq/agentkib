@@ -163,6 +163,7 @@ export function NewSessionComposer({
     store: NewSessionDraftStore;
     snapshot: typeof snapshot;
     draft: NewSessionDraft;
+    submittedAt: number;
     promptAtCreate: boolean;
     manualScope: string;
     target: NewSessionTarget;
@@ -181,7 +182,7 @@ export function NewSessionComposer({
       : offerNewSessionDraft(
           sessionId,
           submission.draft,
-          Date.now(),
+          submission.submittedAt,
           active ? undefined : submission.manualScope,
         );
     if (!active) {
@@ -344,6 +345,7 @@ export function NewSessionComposer({
     const submission: Submission = {
       store,
       snapshot,
+      submittedAt: Date.now(),
       promptAtCreate,
       manualScope: pendingScope(client.origin, access.device.id),
       target: { workspaceId: workspace.id, agent },

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { describe, expect, it } from "vitest";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { McpStdioTransport } from "../../../packages/backend/src/mcp-stdio-transport";
@@ -12,6 +13,7 @@ import {
   windowsProcessTree,
   type WindowsProcessTree,
 } from "../../../packages/backend/src/native-process";
+import { spawnWindowsJobCommand } from "./fixtures/windows-job-command";
 
 const argvFixture = `
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
@@ -126,6 +128,33 @@ const gatedLauncher = `
 `;
 
 describe.skipIf(process.platform !== "win32")("owned process tree on Windows", () => {
+  it("contains the relay-style command and its detached descendant before opening the launch gate", async () => {
+    const fixture = await spawnWindowsJobCommand(process.execPath, [
+      "-e",
+      `
+        const child = require("node:child_process").spawn(process.execPath, [
+          "-e", "setTimeout(() => {}, 20000)"
+        ], { detached: true, stdio: "ignore", windowsHide: true });
+        child.once("spawn", () => {
+          console.log(child.pid);
+          child.unref();
+        });
+      `,
+    ]);
+    const output = createInterface({ input: fixture.child.stdout! });
+    try {
+      const [line] = await once(output, "line", { signal: AbortSignal.timeout(5_000) });
+      const pid = Number(line);
+      expect(pid).toBeGreaterThan(1);
+      expect(process.kill(pid, 0)).toBe(true);
+      await fixture.close();
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    } finally {
+      output.close();
+      await fixture.close();
+    }
+  });
+
   it("confirms a detached member exited even after the gated launcher already exited", async () => {
     const deadline = AbortSignal.timeout(10000);
     const launcher = spawn(process.execPath, ["-e", gatedLauncher], {

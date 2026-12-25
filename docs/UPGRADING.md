@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0407"></a>
+
+### Updating to 0.40.7
+
+Use the normal desktop update from 0.40.6. If a Worker is temporarily unavailable, check the countdown in the Worker overview for the next automatic check. An import with a model mismatch cannot be verified. Check the model on the source messages before trying again.
+
 <a id="updating-to-0406"></a>
 
 ### Updating to 0.40.6
@@ -363,6 +369,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0407"></a>
+
+### 更新至 0.40.7
+
+从 0.40.6 走常规桌面更新。工位暂不可用时，可在工位概览查看下次自动重验的倒计时。导入模型不匹配时无法通过核验，请核对来源消息的模型后再试。
 
 <a id="更新至-0406"></a>
 

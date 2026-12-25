@@ -4,6 +4,7 @@ type Item = Record<string, unknown>;
 export interface CodexFollowerSnapshot {
   items: Item[];
   authoritativeTurnIds: string[];
+  ambiguousCodexTurnIds?: string[];
 }
 const MAX_KNOWN_IDENTITIES = 4096;
 const MAX_KNOWN_IDENTITY_BYTES = 256 * 1024;
@@ -27,11 +28,18 @@ export class CodexFollowerStream {
     return {
       items: this.#snapshot.items.map((item) => ({ ...item })),
       authoritativeTurnIds: [...this.#snapshot.authoritativeTurnIds],
+      ...(this.#snapshot.ambiguousCodexTurnIds?.length && {
+        ambiguousCodexTurnIds: [...this.#snapshot.ambiguousCodexTurnIds],
+      }),
     };
   }
 
   publish(
-    snapshot: { items: Item[]; authoritativeTurnIds?: string[] },
+    snapshot: {
+      items: Item[];
+      authoritativeTurnIds?: string[];
+      ambiguousCodexTurnIds?: string[];
+    },
     live: Item,
     publish: Publish,
   ): void {
@@ -84,7 +92,13 @@ export class CodexFollowerStream {
     }
     while (this.#observedTurns.size > MAX_OBSERVED_TURNS)
       this.#observedTurns.delete(this.#observedTurns.values().next().value!);
+    const projectedTurns =
+      snapshot.ambiguousCodexTurnIds && new Set(snapshot.items.map((item) => item.turn_id));
+    const ambiguous = snapshot.ambiguousCodexTurnIds?.filter(
+      (turn) => this.#observedTurns.has(turn) || covered.has(turn) || projectedTurns?.has(turn),
+    );
     this.#snapshot = {
+      ...(ambiguous?.length && { ambiguousCodexTurnIds: ambiguous }),
       items: snapshot.items.filter((item) => this.#observedTurns.has(String(item.turn_id))),
       authoritativeTurnIds: (snapshot.authoritativeTurnIds ?? []).filter((turn) =>
         this.#observedTurns.has(turn),
@@ -126,7 +140,7 @@ export class CodexFollowerStream {
 export function mergeCodexFollowerSnapshot(
   history: { items: Item[]; completeItems: boolean },
   snapshot: CodexFollowerSnapshot,
-): { items: Item[]; completeItems: boolean; authoritativeTurnIds: string[] } {
+): CodexFollowerSnapshot & { completeItems: boolean } {
   const covered = new Set(snapshot.authoritativeTurnIds);
   const nativeTurns = new Map<string, Item[]>();
   for (const item of snapshot.items) {
@@ -207,7 +221,20 @@ export function mergeCodexFollowerSnapshot(
     ids.add(item.id);
     items.push(item);
   }
-  return { ...history, items, authoritativeTurnIds: [...covered] };
+  const ambiguous = new Set(snapshot.ambiguousCodexTurnIds);
+  return {
+    ...history,
+    items: ambiguous.size
+      ? items.flatMap((item) => {
+          if (typeof item.turn_id !== "string" || !ambiguous.has(item.turn_id)) return [item];
+          if (isCodexTurnEndEvent(item)) return [];
+          const { turn_meta: _ignored, ...body } = item;
+          return [body];
+        })
+      : items,
+    authoritativeTurnIds: [...covered],
+    ...(ambiguous.size && { ambiguousCodexTurnIds: [...ambiguous] }),
+  };
 }
 
 function mergeTurn(history: Item[], native: Item[]): Item[] {

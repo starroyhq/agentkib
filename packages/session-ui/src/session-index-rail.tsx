@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type { SessionIndexEntry } from "./session-index-source";
+import { compactionVisibilityText } from "./compaction-visibility-copy";
 import "./session-index-rail.css";
 
 const rowHeight = 10;
@@ -327,6 +328,9 @@ function VisibleIndex({
                   <span
                     className="session-index-line"
                     data-kind={entry.kind}
+                    data-before-compaction-marker={
+                      entry.beforeLatestCompactionMarker ? "true" : undefined
+                    }
                     data-distance={
                       distance === 0 || (!reducedMotion && distance !== undefined && distance <= 3)
                         ? distance
@@ -362,6 +366,14 @@ function VisibleIndex({
           {preview.reply && (
             <span className="line-clamp-3 text-[12.5px] leading-[1.52] text-muted-foreground">
               {preview.reply}
+            </span>
+          )}
+          {preview.beforeLatestCompactionMarker && (
+            <span
+              data-session-index-before-compaction="true"
+              className="mt-1.5 inline-block text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              {compactionVisibilityText(locale).indexBeforeLatestBadge}
             </span>
           )}
         </button>

@@ -20,6 +20,7 @@ import {
   mergeOrderedPersistedHistory,
   removePersistedOverlays,
   mergeNativeCoverage,
+  mergeRemovedConversationItems,
   nativeIdOfClaudeFollowerTool,
   sessionStreamItemWireId,
   type NativeCoverage,
@@ -908,9 +909,11 @@ export function useSessionLive({
                 removedTurnIds: [
                   ...new Set([...nativeCoverage.current.removedTurnIds, ...removedTurns]),
                 ],
-                removedItemIds: [
-                  ...new Set([...(nativeCoverage.current.removedItemIds ?? []), ...removedIds]),
-                ],
+                removedItemIds: mergeRemovedConversationItems(
+                  nativeCoverage.current.removedItemIds,
+                  removedIds,
+                  event.type === "snapshot" ? next.items : undefined,
+                ),
                 preserveItemsOutsideCoverage:
                   event.type === "snapshot"
                     ? preserveOutsideCoverage

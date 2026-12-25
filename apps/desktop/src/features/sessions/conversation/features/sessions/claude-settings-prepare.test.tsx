@@ -1626,7 +1626,9 @@ it.each(["plain", "lead"] as const)(
     localStorage.setItem("agentkib.send-while-running", "queue");
     const composer = render(<SessionComposer />);
     try {
-      fireEvent.click(screen.getByRole("button", { name: /queue for automatic execution/i }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: /queue for automatic execution/i }),
+      );
     } finally {
       localStorage.removeItem("agentkib.send-while-running");
     }

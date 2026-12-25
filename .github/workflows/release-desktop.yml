@@ -736,7 +736,7 @@ jobs:
             git curl tar gzip xz file findutils which binutils \
             gcc gcc-c++ make libatomic openssl-devel pkgconf-pkg-config patchelf \
             gtk3-devel libxcrypt-compat rpm-build rpmdevtools cpio \
-            desktop-file-utils xdg-utils dbus-daemon xorg-x11-server-Xvfb util-linux
+            desktop-file-utils xdg-utils dbus-daemon xorg-x11-server-Xvfb util-linux procps-ng
 
       - name: Checkout selected revision
         uses: actions/checkout@v7

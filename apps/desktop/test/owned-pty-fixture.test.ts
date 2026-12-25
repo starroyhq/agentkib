@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ownFixturePtys } from "./fixtures/owned-pty-fixture";
+import { ownFixturePtys, signalFixtureProcessGroups } from "./fixtures/owned-pty-fixture";
 import { armProcessExit, waitForFixtureExit } from "./fixtures/process-exit-witness.mjs";
 
 const ownerScript = fileURLToPath(new URL("./fixtures/owned-pty-test-owner.cjs", import.meta.url));
@@ -252,3 +253,70 @@ it.runIf(posix)(
     }
   },
 );
+
+it("continues signaling other groups after EPERM and classifies denied groups", () => {
+  const calls: number[] = [];
+  const denied = signalFixtureProcessGroups([11, 22, 33], "SIGTERM", (pid) => {
+    calls.push(pid);
+    if (pid === -11) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    if (pid === -22) throw Object.assign(new Error("already gone"), { code: "ESRCH" });
+  });
+  expect(calls).toEqual([-11, -22, -33]);
+  expect(denied).toEqual([11]);
+});
+
+it.runIf(posix)("allows a SIGTERM handler to finish within the teardown deadline", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-slow-term-"));
+  const scope = ownFixturePtys(root);
+  const done = path.join(root, "slow-term-done");
+  const started = path.join(root, "slow-term-started");
+  const groups = path.join(root, "pty-lifetime.groups");
+  const child = spawn(
+    process.execPath,
+    scope.nativeCommand(process.execPath, [
+      "-e",
+      `const fs=require("node:fs"); fs.writeFileSync(${JSON.stringify(started)},"started"); process.on("SIGTERM",()=>{setTimeout(()=>{fs.writeFileSync(${JSON.stringify(done)},"done"); process.exit(0)},800)}); setInterval(()=>{},1000);`,
+    ]),
+    { stdio: "ignore" },
+  );
+  try {
+    const registrationDeadline = performance.now() + 2_000;
+    while (
+      (!existsSync(groups) || !existsSync(started)) &&
+      performance.now() < registrationDeadline
+    ) {
+      await delay(20);
+    }
+    expect(existsSync(groups)).toBe(true);
+    expect(existsSync(started)).toBe(true);
+    const childClosed = once(child, "close");
+    await scope.close();
+    await childClosed;
+    expect(existsSync(done)).toBe(true);
+  } finally {
+    child.kill("SIGKILL");
+    await scope.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.runIf(posix)("rejects a late registration after the closing gate is set", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-closing-gate-"));
+  const scope = ownFixturePtys(root);
+  const closing = path.join(root, "pty-lifetime.closing");
+  const groups = path.join(root, "pty-lifetime.groups");
+  writeFileSync(closing, "closing");
+  const child = spawn(
+    process.execPath,
+    scope.nativeCommand(process.execPath, ["-e", "setInterval(() => {}, 1000)"]),
+    { stdio: "ignore" },
+  );
+  try {
+    await once(child, "close");
+    expect(existsSync(groups)).toBe(false);
+  } finally {
+    child.kill("SIGKILL");
+    await scope.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

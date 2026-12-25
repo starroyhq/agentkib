@@ -16,6 +16,16 @@ function leaseOpen(lease, deadline) {
   return process.hrtime.bigint() < deadline && existsSync(lease);
 }
 
+function runtimeOpen(lease, deadline) {
+  return (
+    process.hrtime.bigint() < deadline && (existsSync(lease) || existsSync(lease + ".closing"))
+  );
+}
+
+function registrationOpen(lease, deadline) {
+  return leaseOpen(lease, deadline) && !existsSync(lease + ".closing");
+}
+
 function processGroup() {
   return Number(
     execFileSync("ps", ["-o", "pgid=", "-p", String(process.pid)], {
@@ -86,7 +96,14 @@ function runNativeCommand(args) {
     if (process.ppid !== caller) stop();
   }, CHECK_MS);
   timer.unref();
-  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) process.once(signal, stop);
+  // SIGTERM is the graceful close request sent to the whole group. Keep the
+  // launcher alive so the supervisor can forward it to the child and report
+  // the child's normal slow exit before the final group kill.
+  process.once("SIGTERM", () => {
+    if (!existsSync(args[0] + ".closing")) stop();
+  });
+  process.once("SIGHUP", stop);
+  process.once("SIGINT", stop);
   supervisor.once("error", () => {
     process.exitCode = 1;
   });
@@ -103,16 +120,23 @@ function supervise(args, raw) {
   const parent = process.ppid;
   const ownerBirth = processBirth(ownerPid);
   const parentBirth = parent === ownerPid ? ownerBirth : processBirth(parent);
-  const open = () =>
-    process.ppid === parent && leaseOpen(lease, deadline) && sameLiveProcess(ownerPid, ownerBirth);
+  const ownerAlive = () => process.ppid === parent && sameLiveProcess(ownerPid, ownerBirth);
+  const runtimeAlive = () => ownerAlive() && runtimeOpen(lease, deadline);
+  const openForRegistration = () => ownerAlive() && registrationOpen(lease, deadline);
 
-  if (!parentBirth || !open()) {
+  if (!parentBirth || !openForRegistration()) {
     if (raw && process.connected) process.send(0);
     return;
   }
   const group = processGroup();
   if (group !== process.pid) throw new Error("Test command does not own its process group");
   appendFileSync(lease + ".groups", group + "\n");
+  // Close can revoke the lease between the open check and registration. Do not
+  // leave a group behind after a late registration wins that race.
+  if (!openForRegistration()) {
+    killOwnGroup(group);
+    return;
+  }
 
   process.once("exit", () => killOwnGroup(group));
   const watcher = spawnWatcher(
@@ -133,16 +157,16 @@ function supervise(args, raw) {
     if (raw && process.connected) process.send(code, () => killOwnGroup(group));
     else killOwnGroup(group);
   };
-  const stop = () => {
+  const stop = (signal = "SIGKILL") => {
     if (!child) finish(0);
-    else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    else if (child.exitCode === null && child.signalCode === null) child.kill(signal);
   };
   const timer = setInterval(() => {
-    if (!open()) stop();
+    if (!runtimeAlive()) stop();
   }, CHECK_MS);
-  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
-    process.on(signal, stop);
-  }
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGHUP", () => stop("SIGKILL"));
+  process.on("SIGINT", () => stop("SIGKILL"));
   if (raw) process.once("disconnect", stop);
 
   watcher.once("error", () => finish(1));
@@ -150,7 +174,7 @@ function supervise(args, raw) {
   watcher.once("message", (message) => {
     if (finishing) return;
     if (message !== "ready") return finish(1);
-    if (!open() || (raw && !process.connected)) return finish(0);
+    if (!openForRegistration() || (raw && !process.connected)) return finish(0);
 
     child = raw
       ? spawn(executable, commandArgs, { stdio: "inherit" })
@@ -169,7 +193,7 @@ if (mode === "--watch-command") {
   watchGroup(
     Number(group),
     () =>
-      leaseOpen(lease, deadline) &&
+      runtimeOpen(lease, deadline) &&
       sameLiveProcess(owner, ownerBirth) &&
       (parent === owner || sameLiveProcess(parent, parentBirth)),
   );

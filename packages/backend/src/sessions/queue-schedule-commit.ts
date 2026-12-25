@@ -11,6 +11,12 @@ export type QueueScheduleIntent =
   | { action: "claim"; itemId: string; request: SerialQueuePreparation; permit: TransitionPermit }
   | { action: "handoff"; itemId: string; request: ScheduledSend; permit: TransitionPermit };
 
+/** A schedule permit is consumed at the physical queue-row write, not at staging. */
+export type QueueScheduleCommit = {
+  verify: () => boolean;
+  consume: () => boolean;
+};
+
 const writeSets = {
   prepare: ["queue:item:claim"],
   handoff: ["queue:item:dispatch"],
@@ -51,18 +57,26 @@ export function consumeQueueSchedulePermit(
   scope: string,
   state: ClaudeHostState,
   intent: QueueScheduleIntent,
-): () => boolean {
+): QueueScheduleCommit {
   const item = state.work.find(({ id }) => id === intent.itemId);
   const issued = issuedFor.get(intent.permit);
   if (!item || issued?.database !== database || !issued.live())
     throw new Error("transition-permit-mismatch");
   const action = intent.action === "claim" ? "prepare" : "handoff";
-  consumeTransitionPermit(
-    intent.permit,
-    action === "prepare" ? "queue-store-claim" : "queue-store-handoff",
-    queueScheduleSubject(scope, state, item, intent.request),
-    writeSets[action],
-  );
-  issuedFor.delete(intent.permit);
-  return () => issued.live() && issued.recheck?.(state) !== false && issued.live();
+  const subject = queueScheduleSubject(scope, state, item, intent.request);
+  const verify = () => issued.live() && issued.recheck?.(state) !== false && issued.live();
+  return {
+    verify,
+    consume: () => {
+      if (!verify()) return false;
+      consumeTransitionPermit(
+        intent.permit,
+        action === "prepare" ? "queue-store-claim" : "queue-store-handoff",
+        subject,
+        writeSets[action],
+      );
+      issuedFor.delete(intent.permit);
+      return true;
+    },
+  };
 }

@@ -141,6 +141,36 @@ it.each(
   }
 });
 
+it("consumes a schedule permit only after the protected queue row is written", async () => {
+  const { root, queue, scope, request } = await fixture();
+  const store = queue.stateStore;
+  const [item] = store.peek(scope.key)!.work;
+  if (!item) throw new Error("missing queue item");
+  const [listed] = await queue.scheduleList();
+  const fields = {
+    sessionId,
+    requestId: item.requestId,
+    deviceId: item.deviceId,
+    runtimeBootId,
+    expectedRevision: listed!.revision,
+    itemId: item.id,
+  };
+  const ticket = await queue.schedule({ operation: "schedule-prepare", ...fields });
+  const database = openManagedLedger(root)!;
+  try {
+    database.exec(`CREATE TEMP TRIGGER schedule_row_after_write
+      AFTER UPDATE OF record ON claude_host_states
+      WHEN NEW.session_id='${scope.key}' AND json_extract(NEW.record, '$.work[0].status')='claimed'
+      BEGIN SELECT RAISE(ABORT, 'schedule row write failed'); END`);
+    await expect(
+      queue.schedule({ operation: "schedule-dispatch", ...fields, permitId: ticket.permitId }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "unknown" });
+  } finally {
+    database.close();
+  }
+  expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
+});
+
 it.each([
   "actual entry",
   "exact",

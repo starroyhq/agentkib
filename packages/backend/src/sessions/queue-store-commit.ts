@@ -69,7 +69,11 @@ import {
   transitionAuthority,
   type TransitionPermit,
 } from "./transition-authority";
-import { consumeQueueSchedulePermit, type QueueScheduleIntent } from "./queue-schedule-commit";
+import {
+  consumeQueueSchedulePermit,
+  type QueueScheduleCommit,
+  type QueueScheduleIntent,
+} from "./queue-schedule-commit";
 import { registerQueuePreimageOwner } from "./queue-commit-preimage";
 import {
   abortQueueWriteAction,
@@ -1210,6 +1214,7 @@ export function beginQueueStoreCommit(
   // A stage that depends on a receipt or another row must still have valid facts
   // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
+  const scheduleCommits: QueueScheduleCommit[] = [];
   let settlement: ReturnType<typeof consumeQueueSettlementPermit> | undefined;
   let actionRequestId: string | undefined;
   let lastStage = live;
@@ -1247,9 +1252,11 @@ export function beginQueueStoreCommit(
       if (changed || needsDelta) {
         if (!intent || !validQueueEffect(database, scope, before, after, intent, currentBoot?.()))
           throw refusals();
-        if (intent.action === "claim" || intent.action === "handoff")
-          checks.push(consumeQueueSchedulePermit(database, scope, before, intent));
-        else if (intent.action === "settle") {
+        if (intent.action === "claim" || intent.action === "handoff") {
+          const schedule = consumeQueueSchedulePermit(database, scope, before, intent);
+          checks.push(schedule.verify);
+          scheduleCommits.push(schedule);
+        } else if (intent.action === "settle") {
           if (settlement) throw refusals();
           settlement = consumeQueueSettlementPermit(
             database,
@@ -1338,7 +1345,12 @@ export function beginQueueStoreCommit(
           throw refusals();
         if (withdrawal)
           return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
-        const write = () => writeQueueStoreRecord(database, scope, previous, verified);
+        const write = () => {
+          const written = writeQueueStoreRecord(database, scope, previous, verified, () => {
+            if (!scheduleCommits.every(({ consume }) => consume())) throw refusals();
+          });
+          return written;
+        };
         if (!settlement) return write();
         const operation = settlement;
         // Bind early evidence, the queue row, and final attribution to one SQL effect.
@@ -1394,6 +1406,7 @@ function writeQueueStoreRecord(
   sessionId: string,
   previous: string | undefined,
   record: string,
+  afterWrite?: () => void,
 ): boolean {
   if (record === previous) return false;
   const ticket = Object.freeze({});
@@ -1406,6 +1419,7 @@ function writeQueueStoreRecord(
         ?.record !== record
     )
       throw refusals();
+    afterWrite?.();
     database.exec("RELEASE managed_queue_row");
     return true;
   } catch (error) {

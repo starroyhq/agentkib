@@ -69,7 +69,7 @@ function withdrawLaneQueue(
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
     WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
       AND (? IS NULL OR task.request_id=?)
-      AND command.session_id=? AND command.phase IN ('dispatched','resolved')
+      AND command.session_id=? AND command.phase IN ('prepared','dispatched','resolved')
       AND CASE WHEN json_valid(command.evidence)
         THEN json_extract(command.evidence,'$.operation')='queue-add'
           AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','codex-managed','devin-print','antigravity-acp-managed')
@@ -103,7 +103,7 @@ function withdrawLaneQueue(
       json_extract(command.evidence,'$.nativeId') AS nativeId
       FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
       WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.turn_id IS NULL
-        AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('dispatched','resolved')
+        AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('prepared','dispatched','resolved')
         AND CASE WHEN json_valid(command.evidence) THEN json_extract(command.evidence,'$.operation')='queue-add' END`);
   const prefix = `${serialQueuePrefix}${session}:`;
   const states = database
@@ -255,7 +255,7 @@ function withdrawLaneQueue(
       state.settledRequests = state.settledRequests.slice(-200);
       state.revision++;
       const writeReceipt = database.prepare(
-        "UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?) WHERE request_id=? AND phase IN ('dispatched','resolved')",
+        "UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?) WHERE request_id=? AND phase IN ('prepared','dispatched','resolved')",
       );
       for (const [requestId, result] of settle) {
         if (writeReceipt.run(result, requestId).changes !== 1)

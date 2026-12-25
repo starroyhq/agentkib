@@ -544,6 +544,27 @@ it.each(["success", "caught storage error", "outer rollback"] as const)(
   },
 );
 
+it("settles a prepared delegated withdrawal without opening a dispatch frame", async () => {
+  const f = await fixture();
+  f.read((db) => {
+    db.prepare(
+      "UPDATE managed_commands SET phase='prepared' WHERE json_extract(evidence,'$.queueProofV1.itemId')=?",
+    ).run(f.target.id);
+  });
+  f.read((db) => {
+    beginManagedLedgerWrite(db);
+    try {
+      expect(withdrawWorkerQueue(db, leadId, worker)).toHaveLength(1);
+      db.exec("COMMIT");
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
+  });
+  expect(f.nativeWrites).toEqual([]);
+  const commands = f.read((db) => db.prepare("SELECT * FROM managed_commands").all());
+  expect(commands.some(({ phase }) => phase === "resolved")).toBe(true);
+});
+
 it.each(["queue-pause", "queue-resume"] as const)(
   "persists the receipt for a repeated %s with no item changes",
   async (operation) => {

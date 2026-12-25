@@ -10,13 +10,17 @@ import { serialQueuePrefix } from "./serial-queue-requests";
  */
 export function assertPersistedScheduledControlOwnership(
   database: DatabaseSync,
-  claim: Record<string, any>,
+  claim: Record<string, unknown>,
 ): void {
   // A dispatched native command may still settle after the queue item is
   // withdrawn. Its write already happened and the receipt is the remaining
   // evidence. Only the pre-dispatch transition needs a live queue owner.
   if (claim.phase !== "prepared") return;
-  const evidence = readQueueFact(claim.evidence);
+  const requestId = typeof claim.request_id === "string" ? claim.request_id : undefined;
+  const sessionId = typeof claim.session_id === "string" ? claim.session_id : undefined;
+  const deviceId = typeof claim.device_id === "string" ? claim.device_id : null;
+  const evidence = readQueueFact(typeof claim.evidence === "string" ? claim.evidence : null);
+  if (!requestId || !sessionId) return;
   if (
     !database
       .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_host_states'")
@@ -46,15 +50,14 @@ export function assertPersistedScheduledControlOwnership(
       serialQueuePrefix.length,
       separator === -1 ? row.session_id.length : separator,
     );
-    if (queueSession !== claim.session_id) continue;
+    if (queueSession !== sessionId) continue;
     roots.push(row.session_id);
     const state = readQueueFact(row.record);
     const item = Array.isArray(state?.work)
       ? state.work
           .map(queueFact)
           .find(
-            (candidate) =>
-              candidate?.requestId === claim.request_id && candidate?.deviceId === claim.device_id,
+            (candidate) => candidate?.requestId === requestId && candidate?.deviceId === deviceId,
           )
       : undefined;
     if (item) matches.push(row.session_id);

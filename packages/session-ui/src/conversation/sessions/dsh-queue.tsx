@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import {
+  Archive,
   ArrowUp,
   CornerDownRight,
   ListEnd,
@@ -40,6 +41,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueAccessGranted,
+  queueItemOutstanding,
   queueItemPending,
   queueItemPreview,
   queueResumeAccessGranted,
@@ -322,7 +324,9 @@ export function SessionSendQueue({
   ]);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
   const queueHeld =
-    !blocked && serial && (queuePaused || !!queue?.data.length || schedule?.paused === true);
+    !blocked &&
+    serial &&
+    (queuePaused || queue?.data.some((item) => !item.archived) || schedule?.paused === true);
   useLayoutEffect(() => {
     if (!queueHeld || !onQueueHeld) return;
     onQueueHeld(selected);
@@ -335,7 +339,7 @@ export function SessionSendQueue({
       capabilities.features[`queue-${action}`]?.available
     );
   const hasRows = !!rows?.length;
-  const hasPendingItems = !!queue?.data.some((item) => item.status !== "dispatched");
+  const hasPendingItems = !!queue?.data.some(queueItemOutstanding);
   const retryRead = !blocked && online && !locked && current?.retryable === true;
   const retry = () => {
     if (manualRead) requestManual();
@@ -358,7 +362,7 @@ export function SessionSendQueue({
     !stopPausesQueue &&
     !blocked &&
     !locked &&
-    hasRows &&
+    rows?.some((item) => !item.archived) &&
     !error &&
     schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed" &&
@@ -514,6 +518,7 @@ export function SessionSendQueue({
           (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
         : showResume);
   const showRowNumbers = stopPausesQueue || showBay;
+  let queuePosition = 0;
   return (
     // Opaque: the conversation scrolls behind the composer area.
     <div
@@ -555,15 +560,19 @@ export function SessionSendQueue({
         <div className="min-w-0">
           <ul aria-label={copy.queue} className="inline-queue-items divide-y empty:hidden">
             {rows?.map((item, index) => {
+              const archived = item.archived === true;
+              if (!archived) queuePosition++;
               const pending = queueItemPending(item, panel);
-              const preview = queueItemPreview(item.text);
-              const itemStatus =
-                item.status === "unknown"
+              const preview = archived ? item.text : queueItemPreview(item.text);
+              const itemStatus = archived
+                ? copy.queueArchived
+                : item.status === "unknown"
                   ? agentCopy.queueItemUnconfirmed
                   : item.reason && panel.itemStatusReasons?.includes(item.reason)
                     ? sessionReason(locale, item.reason, kind, unavailableReason).text
                     : undefined;
-              const editable = pending || (!panel.strictItemActions && !serial && !panel.automatic);
+              const editable =
+                !archived && (pending || (!panel.strictItemActions && !serial && !panel.automatic));
               const removable = panel.strictItemActions
                 ? (item.actions?.delete?.available ?? pending)
                 : editable ||
@@ -574,9 +583,12 @@ export function SessionSendQueue({
               const canEdit = editableText && enabled("update");
               const canSave = canEdit && !!text.trim() && sessionMessageFits(text, limit);
               const canRemove =
-                (locked ? item.status === "pending" : removable) &&
                 enabled("delete") &&
-                item.actions?.delete?.available !== false;
+                (archived
+                  ? item.actions?.delete?.available === true
+                  : (locked ? item.status === "pending" : removable) &&
+                    item.actions?.delete?.available !== false);
+              const removeLabel = archived ? copy.queueDiscardArchived : copy.queueDelete;
               const canSteer =
                 pending &&
                 enabled("steer") &&
@@ -590,12 +602,18 @@ export function SessionSendQueue({
                   key={item.id}
                   className={`flex min-h-10 min-w-0 items-center pr-2 pl-2.5 @min-[460px]:gap-1 @min-[460px]:pr-2.5 @min-[460px]:pl-3 ${locked && !canRemove ? "text-muted-foreground" : ""}`}
                 >
-                  {showRowNumbers ? (
+                  {archived ? (
+                    <Archive
+                      size={16}
+                      aria-hidden="true"
+                      className="mr-1 shrink-0 text-muted-foreground"
+                    />
+                  ) : showRowNumbers ? (
                     <span
                       aria-hidden="true"
                       className="inline-queue-number mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums @min-[460px]:mr-0"
                     >
-                      {index + 1}
+                      {queuePosition}
                     </span>
                   ) : (
                     <ListEnd
@@ -665,7 +683,7 @@ export function SessionSendQueue({
                         </span>
                       )}
                       <span
-                        className="mr-1 min-w-0 flex-1 truncate @min-[460px]:mr-0"
+                        className={`mr-1 min-w-0 flex-1 @min-[460px]:mr-0 ${archived ? "max-h-24 overflow-y-auto py-2 whitespace-pre-wrap wrap-anywhere" : "truncate"}`}
                         title={preview}
                       >
                         {preview || (item.hasAttachments ? "" : item.id)}
@@ -679,39 +697,45 @@ export function SessionSendQueue({
                         </span>
                       )}
 
-                      {!locked && (!panel.automatic || panel.actions.includes("steer")) && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                          aria-label={copy.queueSteerItem}
-                          title={canSteer ? copy.queueSteerItem : undefined}
-                          disabled={!canSteer}
-                          onClick={() =>
-                            canSteer && void run("steer", { queuedSubmissionId: item.id })
-                          }
-                        >
-                          <CornerDownRight size={16} aria-hidden="true" />
-                        </Button>
-                      )}
+                      {!archived &&
+                        !locked &&
+                        (!panel.automatic || panel.actions.includes("steer")) && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                            aria-label={copy.queueSteerItem}
+                            title={canSteer ? copy.queueSteerItem : undefined}
+                            disabled={!canSteer}
+                            onClick={() =>
+                              canSteer && void run("steer", { queuedSubmissionId: item.id })
+                            }
+                          >
+                            <CornerDownRight size={16} aria-hidden="true" />
+                          </Button>
+                        )}
 
                       <Button
                         type="button"
                         variant="ghost"
-                        size="icon"
-                        className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
-                        aria-label={copy.queueDelete}
-                        title={canRemove ? copy.queueDelete : undefined}
+                        size={archived ? "sm" : "icon"}
+                        className={
+                          archived
+                            ? "shrink-0 text-muted-foreground"
+                            : "size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
+                        }
+                        aria-label={removeLabel}
+                        title={canRemove ? removeLabel : undefined}
                         disabled={!canRemove}
                         onClick={() =>
                           canRemove && void run("delete", { queuedSubmissionId: item.id })
                         }
                       >
-                        <Trash2 size={16} aria-hidden="true" />
+                        {archived ? removeLabel : <Trash2 size={16} aria-hidden="true" />}
                       </Button>
 
-                      {!locked && (
+                      {!archived && !locked && (
                         <>
                           <Button
                             type="button"

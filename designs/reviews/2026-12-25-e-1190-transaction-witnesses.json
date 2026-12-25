@@ -1,0 +1,4056 @@
+{
+  "independent-red": {
+    "ak1190-q14-q18-red": [
+      {
+        "case": "IND receipt bound/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/same",
+        "status": "failed",
+        "failure": "AssertionError: expected { rejected: false, n: 2, …(2) } to deeply equal { rejected: true, n: +0, …(2) }"
+      },
+      {
+        "case": "IND receipt bound/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/same",
+        "status": "failed",
+        "failure": "AssertionError: expected { rejected: false, n: 2, …(2) } to deeply equal { rejected: true, n: +0, …(2) }"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/same",
+        "status": "failed",
+        "failure": "AssertionError: expected { rejected: false, n: 2, …(2) } to deeply equal { rejected: true, n: +0, …(2) }"
+      },
+      {
+        "case": "IND receipt direct/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/same",
+        "status": "failed",
+        "failure": "AssertionError: expected { rejected: false, n: 2, …(2) } to deeply equal { rejected: true, n: +0, …(2) }"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/clean",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/cross",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/missing",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/held",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/final",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/edited",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/error",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/clean",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/cross",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/missing",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/held",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/final",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/edited",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/error",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind batch/done",
+        "status": "failed",
+        "failure": "Error: normal binding unavailable Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "IND good bind batch/undo",
+        "status": "failed",
+        "failure": "Error: normal binding unavailable Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "IND actual store devin/before/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/before/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/during/current",
+        "status": "failed",
+        "failure": "Error: issued {\"answer\":\"rotated\",\"changed\":true,\"peer\":true,\"old\":true,\"paused\":true,\"stillBody\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND actual store devin/during/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/committed/current",
+        "status": "failed",
+        "failure": "Error: issued {\"answer\":\"rotated\",\"changed\":true,\"peer\":true,\"old\":true,\"paused\":true,\"stillBody\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND actual store devin/committed/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/before/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/before/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/during/current",
+        "status": "failed",
+        "failure": "Error: issued {\"answer\":\"rotated\",\"changed\":true,\"peer\":true,\"old\":true,\"paused\":true,\"stillBody\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND actual store deepseek-harness/during/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/committed/current",
+        "status": "failed",
+        "failure": "Error: issued {\"answer\":\"rotated\",\"changed\":true,\"peer\":true,\"old\":true,\"paused\":true,\"stillBody\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND actual store deepseek-harness/committed/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/caught",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"resolved\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"rotated\",\"sameNow\":false,\"resume\":true,\"offered\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write devin/normal",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/partial",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"resolved\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"rotated\",\"sameNow\":false,\"resume\":true,\"offered\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write devin/partial-undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/insert-failed",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"absent\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"unresolved\",\"sameNow\":false,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write devin/before-insert",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"absent\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"unresolved\",\"sameNow\":false,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/caught",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"resolved\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"rotated\",\"sameNow\":false,\"resume\":true,\"offered\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/normal",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/partial",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"resolved\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"rotated\",\"sameNow\":false,\"resume\":true,\"offered\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/partial-undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/insert-failed",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"absent\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"unresolved\",\"sameNow\":false,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"frames\":0}"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/before-insert",
+        "status": "failed",
+        "failure": "Error: partial state {\"old\":\"absent\",\"atHead\":true,\"queueUnchanged\":true,\"outcome\":\"unresolved\",\"sameNow\":false,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"frames\":0}"
+      },
+      {
+        "case": "IND original writer antigravity/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/after",
+        "status": "failed",
+        "failure": "Error: real edit held W {\"unrelatedToSubmission\":true,\"edit\":\"resolved\",\"withdraw\":\"resolved\",\"stillAccepted\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND original writer antigravity/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/after",
+        "status": "failed",
+        "failure": "Error: real edit held W {\"unrelatedToSubmission\":true,\"edit\":\"resolved\",\"withdraw\":\"resolved\",\"stillAccepted\":true,\"frames\":0}"
+      },
+      {
+        "case": "IND original writer devin/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/after",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/same",
+        "status": "failed",
+        "failure": "Error: persistent observation [\"succeeded\",true,true,\"superseded\",\"succeeded\",true,1]"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/same",
+        "status": "failed",
+        "failure": "Error: persistent observation [\"succeeded\",true,true,\"superseded\",\"succeeded\",true,1]"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/same",
+        "status": "failed",
+        "failure": "Error: persistent observation [\"succeeded\",true,true,\"superseded\",\"succeeded\",true,1]"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/same",
+        "status": "failed",
+        "failure": "Error: persistent observation [\"succeeded\",true,true,\"superseded\",\"succeeded\",true,1]"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/voted/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/voted/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/staged/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/staged/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/written/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement devin/written/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/current",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/next",
+        "status": "failed",
+        "failure": "Error: unexpected replacement {\"peerSeen\":true,\"oldSeen\":true,\"status\":\"pending\",\"paused\":true,\"inserted\":true,\"replay\":\"superseded\",\"stillNext\":true,\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"stillBody\":true,\"writes\":0}"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner minimal",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner same",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner requestId",
+        "status": "failed",
+        "failure": "Error: different identity persisted"
+      },
+      {
+        "case": "IND actual receipt owner sessionId",
+        "status": "failed",
+        "failure": "Error: different identity persisted"
+      },
+      {
+        "case": "IND actual receipt owner fingerprint",
+        "status": "failed",
+        "failure": "Error: different identity persisted"
+      },
+      {
+        "case": "IND actual receipt owner deviceId",
+        "status": "failed",
+        "failure": "Error: different identity persisted"
+      },
+      {
+        "case": "IND actual receipt owner all",
+        "status": "failed",
+        "failure": "Error: different identity persisted"
+      },
+      {
+        "case": "IND prior competition devin/none",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/voted",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition devin/staged",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition devin/written",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition devin/kept",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/none",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/voted",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/staged",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/written",
+        "status": "failed",
+        "failure": "Error: transient readback {\"vote\":\"unresolved\",\"rejected\":false,\"stored\":\"unknown\",\"replay\":\"superseded\",\"again\":\"unknown\",\"resume\":false,\"reason\":\"control-outcome-unconfirmed\",\"offered\":false,\"actual\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/kept",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/write",
+        "status": "failed",
+        "failure": "Error: retained {\"vote\":\"unresolved\",\"stillPresent\":false,\"replay\":\"superseded\",\"state\":\"unknown\",\"resume\":false,\"offered\":false,\"reopened\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND full store prior competition devin/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/resident",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/write",
+        "status": "failed",
+        "failure": "Error: retained {\"vote\":\"unresolved\",\"stillPresent\":false,\"replay\":\"superseded\",\"state\":\"unknown\",\"resume\":false,\"offered\":false,\"reopened\":\"unknown\",\"writes\":1}"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/resident",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / origin",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / attempt",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / origin",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / attempt",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / unrelated",
+        "status": "passed"
+      }
+    ]
+  },
+  "independent-green": {
+    "independent": [
+      {
+        "case": "IND receipt bound/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / prebound / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / direct / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / none",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / submission",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / tail",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / rolled-back",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig receipt / rebind / new-transaction",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / antigravity / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / devin / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / before",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / during",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / after",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / closed",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig withdraw / deepseek-harness / outer",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/clean",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/cross",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/missing",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/held",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/final",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/edited",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards settle/error",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/clean",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/cross",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/missing",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/held",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/final",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/edited",
+        "status": "passed"
+      },
+      {
+        "case": "IND cards withdraw/error",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind batch/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind batch/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/before/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/before/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/during/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/during/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/committed/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store devin/committed/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/before/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/before/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/during/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/during/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/committed/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual store deepseek-harness/committed/other",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/caught",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/normal",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/partial",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/partial-undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/insert-failed",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write devin/before-insert",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/caught",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/normal",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/partial",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/partial-undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/insert-failed",
+        "status": "passed"
+      },
+      {
+        "case": "IND transaction write deepseek-harness/before-insert",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/after",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer antigravity/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/after",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/after",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND original writer deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/initial/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/voted/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/staged/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement devin/written/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/initial/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/voted/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/staged/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/current",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/next",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND replacement deepseek-harness/written/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner minimal",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner same",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner requestId",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner sessionId",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner fingerprint",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner deviceId",
+        "status": "passed"
+      },
+      {
+        "case": "IND actual receipt owner all",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/none",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/voted",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/staged",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/written",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition devin/kept",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/none",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/voted",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/staged",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/written",
+        "status": "passed"
+      },
+      {
+        "case": "IND prior competition deepseek-harness/kept",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/write",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/resident",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition devin/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/prior",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/write",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/resident",
+        "status": "passed"
+      },
+      {
+        "case": "IND full store prior competition deepseek-harness/rollback",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / origin",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / attempt",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / devin / unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / origin",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / attempt",
+        "status": "passed"
+      },
+      {
+        "case": "IND orig full / deepseek-harness / unrelated",
+        "status": "passed"
+      }
+    ]
+  },
+  "q14": {
+    "forget-checks-on-child-savepoint": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "forget-checks-on-failed-root-boundary": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "independent-q14": [
+      {
+        "case": "IND receipt bound/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/transient",
+        "status": "passed"
+      }
+    ],
+    "skip-parent-verification": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "baseline": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "invalidate-draft-on-any-savepoint": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "truncate-unicode-identifiers": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "skip-rollback-ownership": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      }
+    ],
+    "treat-bom-as-identifier": [
+      {
+        "case": "checks surviving receipt effects at split with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at split with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at batch with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at nested with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed BEGIN with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at failed COMMIT with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with Unicode names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with conflict",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE after a byte-order mark with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with rolled back conflict",
+        "status": "passed"
+      },
+      {
+        "case": "checks surviving receipt effects at outer RELEASE with shadowed names with unrelated",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through release",
+        "status": "passed"
+      },
+      {
+        "case": "binds a draft to the real savepoint lifetime through rollback",
+        "status": "passed"
+      },
+      {
+        "case": "drops a post-write verification obligation when its effect rolls back",
+        "status": "passed"
+      }
+    ],
+    "independent-q14-all": [
+      {
+        "case": "IND receipt bound/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt bound/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND receipt direct/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind simple/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind split/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind batch/done",
+        "status": "passed"
+      },
+      {
+        "case": "IND good bind batch/undo",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement devin/batch/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/simple/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/split/undo/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/done/transient",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/free",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/same",
+        "status": "passed"
+      },
+      {
+        "case": "IND managed settlement deepseek-harness/batch/undo/transient",
+        "status": "passed"
+      }
+    ]
+  },
+  "q15-q16": {
+    "q15-final": [
+      {
+        "case": "checks attempt replacement against its final owners / devin / before permit / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / before permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / before permit / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / before permit / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after permit / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after permit / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after permit / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after stage / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after stage / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after stage / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after stage / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / before permit / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / before permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / before permit / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / before permit / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after permit / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after permit / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after permit / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after stage / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after stage / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after stage / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after stage / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / old attempt claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / before permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after stage",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after write",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / before permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after stage",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after write",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / receipt / BEFORE",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / receipt / AFTER",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / queue / BEFORE",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / queue / AFTER",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / receipt / BEFORE",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / receipt / AFTER",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / queue / BEFORE",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / queue / AFTER",
+        "status": "passed"
+      },
+      {
+        "case": "rejects injected ownership in the write set / devin / receipt",
+        "status": "passed"
+      },
+      {
+        "case": "rejects injected ownership in the write set / devin / queue",
+        "status": "passed"
+      },
+      {
+        "case": "rejects injected ownership in the write set / deepseek-harness / receipt",
+        "status": "passed"
+      },
+      {
+        "case": "rejects injected ownership in the write set / deepseek-harness / queue",
+        "status": "passed"
+      }
+    ],
+    "mut-decision_ignores_next_owner": [
+      {
+        "case": "checks attempt replacement against its final owners / devin / before permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after stage / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / successor claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / before permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after permit / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after stage / successor claimed",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / successor claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      }
+    ],
+    "mut-decision_no_final_check": [
+      {
+        "case": "rejects injected ownership in the write set / devin / receipt",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function] to throw an error"
+      },
+      {
+        "case": "rejects injected ownership in the write set / devin / queue",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function] to throw an error"
+      },
+      {
+        "case": "rejects injected ownership in the write set / deepseek-harness / receipt",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function] to throw an error"
+      },
+      {
+        "case": "rejects injected ownership in the write set / deepseek-harness / queue",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function] to throw an error"
+      }
+    ],
+    "mut-decision_no_parent_check": [
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / old attempt claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / successor claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / devin / after write / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / old attempt claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / successor claimed",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / competing claim rolled back",
+        "status": "passed"
+      },
+      {
+        "case": "checks attempt replacement against its final owners / deepseek-harness / after write / unrelated claim",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after write",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after write",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      }
+    ],
+    "mut-decision_reuses_initial_preserve": [
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / before permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after permit",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after stage",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / devin / after write",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / before permit",
+        "status": "passed"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after permit",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after stage",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "settles original acceptance after temporary ownership conflict clears / deepseek-harness / after write",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      }
+    ],
+    "mut-early_tail_and_receipt": [
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / receipt / BEFORE",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / receipt / AFTER",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / queue / BEFORE",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / devin / queue / AFTER",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / receipt / BEFORE",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / receipt / AFTER",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / queue / BEFORE",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      },
+      {
+        "case": "rolls back refusal proof and replacement as one action / deepseek-harness / queue / AFTER",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+      }
+    ]
+  },
+  "q16": {
+    "q16-c": [
+      {
+        "case": "keeps a antigravity queue-add admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity queue-add admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity queue-add admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity queue-update admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity queue-update admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity queue-update admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity personal admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity personal admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a antigravity personal admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-add admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-add admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-add admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-update admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-update admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin queue-update admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin personal admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin personal admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a devin personal admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-add admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-add admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-add admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-update admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-update admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-update admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness personal admission atomic through row abort",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness personal admission atomic through row ignored",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      },
+      {
+        "case": "keeps a deepseek-harness personal admission atomic through row changed then failed",
+        "status": "failed",
+        "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+      }
+    ],
+    "q16-b": [
+      {
+        "case": "keeps a antigravity queue-add admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a antigravity queue-update admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a antigravity personal admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a devin queue-add admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a devin queue-update admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a devin personal admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-add admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a deepseek-harness queue-update admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "keeps a deepseek-harness personal admission atomic through invalid delta",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      }
+    ],
+    "q16-e": [
+      {
+        "case": "re-adjudicates migration at before reopen with original not-dispatched and peer=false",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "binds migrated custody to the current edit (1, lose sole receipt)",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      }
+    ],
+    "q16-d": [
+      {
+        "case": "commits ordinary activation markers with queue state through caught storage error",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "commits mixed activation markers with queue state through caught storage error",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      },
+      {
+        "case": "commits delegated withdrawal receipts and queue edits together through caught storage error",
+        "status": "failed",
+        "failure": "Error: control-outcome-unconfirmed"
+      }
+    ],
+    "q16-a": [
+      {
+        "case": "fences an unpaired queue action at explicit commit",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "fences an unpaired queue action at outer release",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "fences an unpaired queue action at wrong submitter",
+        "status": "passed"
+      },
+      {
+        "case": "fences an unpaired queue action at no row written",
+        "status": "passed"
+      },
+      {
+        "case": "fences an unpaired queue action at released action",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function commit] to throw an error"
+      },
+      {
+        "case": "fences an unpaired queue action at rolled back action",
+        "status": "passed"
+      },
+      {
+        "case": "rolls back a synchronous queue action that attempts its own parent commit",
+        "status": "failed",
+        "failure": "AssertionError: expected false to be true // Object.is equality"
+      }
+    ]
+  },
+  "q17-q18": {
+    "last-writer-misses-reference": [
+      {
+        "case": "enforces withdrawal number ownership in both orders / antigravity / edit first",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / antigravity / withdrawal first",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / antigravity / different number",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / antigravity / rolled back edit",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / devin / edit first",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / devin / withdrawal first",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / devin / different number",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / devin / rolled back edit",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / deepseek-harness / edit first",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / deepseek-harness / withdrawal first",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function apply] to throw an error"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / deepseek-harness / different number",
+        "status": "passed"
+      },
+      {
+        "case": "enforces withdrawal number ownership in both orders / deepseek-harness / rolled back edit",
+        "status": "passed"
+      }
+    ],
+    "bound-writer-merges-foreign-identity": [
+      {
+        "case": "persists only the exact bound receipt identity / minimal",
+        "status": "passed"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / same",
+        "status": "passed"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / requestId",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function write] to throw an error"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / sessionId",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function write] to throw an error"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / fingerprint",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function write] to throw an error"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / deviceId",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function write] to throw an error"
+      },
+      {
+        "case": "persists only the exact bound receipt identity / all",
+        "status": "failed",
+        "failure": "AssertionError: expected [Function write] to throw an error"
+      }
+    ]
+  },
+  "verification": {
+    "independent-exact": [
+      233,
+      0,
+      0
+    ],
+    "branch-focused": [
+      1151,
+      0,
+      0
+    ],
+    "suspect-platform": [
+      2,
+      0,
+      981
+    ],
+    "final-focused": [
+      1267,
+      0,
+      0
+    ]
+  }
+}

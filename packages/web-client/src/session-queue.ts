@@ -6,6 +6,8 @@ export interface CodexQueueItem {
   /** Only present when the provider knows availability for this item. */
   actions?: SessionQueueItemActions;
   status?: "pending" | "claimed" | "dispatched" | "unknown";
+  /** Preserved in the local archive and excluded from dispatch. */
+  archived?: true;
   /** A provider reason describing the current state of this queue entry. */
   reason?: string;
   hasAttachments?: boolean;

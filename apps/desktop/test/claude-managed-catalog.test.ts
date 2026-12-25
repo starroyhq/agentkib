@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import {
   appendFileSync,
   existsSync,
@@ -373,7 +374,7 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
           text: "Park this Worker report",
           sourceLaneIds: [orchestration.registry.leadOfLane(worker)!.lane.id],
         };
-        orchestration.registry.update(lead, (current) => {
+        seedLeadFixture(orchestration.registry, lead, (current) => {
           current.reportDeliveries = [report];
         });
         await orchestration.catchUp();

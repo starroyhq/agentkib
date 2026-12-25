@@ -1,3 +1,4 @@
+import { routeLeadReports } from "../../../packages/backend/src/agents/lead-report-routing";
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -11,6 +12,17 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import {
+  type LeadReportDispatch,
+  MessageLeadReports,
+} from "../../../packages/backend/src/message-lead-reports";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/lead-report-transfer-adapter";
+import { agyReportControlFingerprint } from "../../../packages/backend/src/orchestration/report-sources";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import {
   LeadRegistry,
   defaultLeadScope,
@@ -30,7 +42,10 @@ import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lea
 import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
 import type { LeadTransferHandoff } from "../../../packages/backend/src/orchestration/lead-transfer-handoff";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import {
+  leadReportAttemptId,
   leadReportDispatchOptions,
   leadReportRequestId,
 } from "../../../packages/backend/src/orchestration/lead-report-identities";
@@ -212,11 +227,9 @@ describe("Project Agent lead transfer", () => {
           "INSERT INTO provider_activation_work VALUES ('lead', ?, ?), ('report', ?, 'report-proof'), ('queue', ?, 'queue-proof')",
         )
         .run(source, createdAt, source, source);
-      database
-        .prepare(
-          "UPDATE orchestration_leads SET record=json_set(record,'$.tier',2,'$.teamRevision',9) WHERE session_id=?",
-        )
-        .run(source);
+      seedLeadFixture(registry, source, (current) => {
+        Object.assign(current, { tier: 2, teamRevision: 9 });
+      });
 
       const original = lead(source)!;
       const receipts = database.prepare("SELECT * FROM managed_commands ORDER BY request_id").all();
@@ -325,7 +338,7 @@ describe("Project Agent lead transfer", () => {
   );
 
   it("keeps the source and receipt unchanged on write failure, then can retry", () => {
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.reportDeliveries = [
         { reportId: "report-open", text: "Waiting to send", notBefore: Date.now() + 60_000 },
       ];
@@ -356,7 +369,7 @@ describe("Project Agent lead transfer", () => {
   it("seals an open batch during transfer so the next lead can drain it before its deadline", async () => {
     const reportId = randomUUID();
     const deadline = Date.now() + 60_000;
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.paused = false;
       record.reason = null;
       record.reportDeliveries = [
@@ -438,6 +451,477 @@ describe("Project Agent lead transfer", () => {
     ).dispatch!;
     return { service, todo, dispatch, choice, workspaceId };
   }
+
+  it.each([
+    "complete",
+    "lost before first offer",
+    "lost before offer read",
+    "lost before queue commit",
+    "lost after queue commit",
+    "lost before report settlement",
+    "confirmed local refusal followed by retry",
+    "lost before retry",
+    "conflicting before retry",
+    "lost before retry commit",
+    "lost after retry commit",
+    "lost before retry settlement",
+    "projection lost before first offer",
+    "projection lost before retry",
+    "projection changed before retry",
+    "recipient markers lost before retry",
+    "receipt replaced before retry",
+    "conflicting projection added before retry",
+    "refusal retained through temporary handoff loss",
+    "independent report refused after transfer",
+    "route blocked twice",
+    "route failure then lost handoff",
+    "independent report temporarily unavailable",
+    "restart after temporary routing failure",
+    "temporary live failure",
+    "temporary routing failure",
+    "temporary live failure followed by take rollback",
+    "temporary routing failure followed by take rollback",
+  ] as const)(
+    "delivers a transferred unattempted AGY report only with its handoff: %s",
+    async (proof) => {
+      const workspaceId = "workspace-a";
+      const report = { reportId: randomUUID(), text: "Carried report" };
+      seedLeadFixture(registry, source, (current) => {
+        current.paused = false;
+        current.reason = null;
+        current.reportDeliveries = [
+          "independent report temporarily unavailable",
+          "independent report refused after transfer",
+        ].includes(proof)
+          ? []
+          : [report];
+      });
+      if (
+        proof !== "independent report temporarily unavailable" &&
+        proof !== "independent report refused after transfer"
+      )
+        rememberWorkerReport(root, source, report);
+      const transferRequest = input();
+      const receiptRow = () =>
+        database
+          .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+          .get(transferRequest.requestId);
+      const removeTransferProof = () =>
+        expect(
+          database
+            .prepare("DELETE FROM managed_commands WHERE request_id=?")
+            .run(transferRequest.requestId).changes,
+        ).toBe(1);
+      let queueReady = false;
+      const live = async (sessionId: string) => ({
+        sessionId,
+        workspaceId,
+        status: queueReady ? "idle" : "running",
+        sendEnabled: true,
+        revision: 4,
+        runtimeBootId: bootId,
+      });
+      const native = vi.fn(async () => ({ accepted: true }));
+      let service: OrchestrationService;
+      const queue = new SerialSessionQueue(
+        root,
+        bootId,
+        (id) => ({ agent: "antigravity", workspaceId, nativeId: id }),
+        live,
+        native,
+        undefined,
+        undefined,
+        undefined,
+        () => service.serialLeadReports,
+      );
+      let refused = false;
+      const failsReadingLive = proof.startsWith("temporary live failure");
+      const takeRollsBack = proof.endsWith("take rollback");
+      const temporary =
+        failsReadingLive ||
+        proof.startsWith("temporary routing failure") ||
+        proof === "route blocked twice" ||
+        proof === "route failure then lost handoff" ||
+        proof === "independent report temporarily unavailable" ||
+        proof === "restart after temporary routing failure";
+      const independentReport =
+        proof === "independent report temporarily unavailable" ||
+        proof === "independent report refused after transfer";
+      const transientReceipt = proof === "refusal retained through temporary handoff loss";
+      const independentRefusal = proof === "independent report refused after transfer";
+      let routingBlocks = 0;
+      const retry = proof === "confirmed local refusal followed by retry";
+      const lostOnRetry = proof.includes("retry") && !retry;
+      const firstProjectionLost = proof === "projection lost before first offer";
+      const dropProjection = () =>
+        expect(
+          database
+            .prepare(`DELETE FROM worker_report_messages
+          WHERE session_id=? AND proof_type='request' AND report_ids=?`)
+            .run(target, JSON.stringify([report.reportId])).changes,
+        ).toBe(1);
+      const control = vi.fn(
+        async (request: Record<string, unknown>, guard?: LeadReportDispatch) => {
+          if (request.text === report.text && proof === "lost before queue commit")
+            removeTransferProof();
+          const ordinary = request.text === report.text;
+          const refuseOnce =
+            ordinary &&
+            (retry || lostOnRetry || transientReceipt || independentRefusal) &&
+            !refused;
+          if (refuseOnce) refused = true;
+          if (ordinary && !refuseOnce && proof === "lost before retry commit")
+            removeTransferProof();
+          const result = await queue.control(request, false, guard, () => refuseOnce);
+          if (refuseOnce && transientReceipt)
+            expect(
+              database
+                .prepare(`UPDATE managed_commands SET result=json_set(result,'$.targetSessionId','unavailable')
+              WHERE request_id=?`)
+                .run(transferRequest.requestId).changes,
+            ).toBe(1);
+          if (ordinary && !refuseOnce && result.accepted === true) {
+            const key = queue.scope(target)!.key;
+            // Seed the earlier briefing's terminal state outside the runtime writer.
+            seedSerialQueueFixture(queue.stateStore, key, (state) => {
+              for (const item of state.work)
+                if (item.id !== result.queuedSubmission?.id) item.status = "succeeded";
+            });
+            // Queue admission is durable before the report pump has accepted custody.
+            // The real scheduler must not offer this row during the wait.
+            queueReady = true;
+            try {
+              const offered = (await queue.scheduleList()).find(
+                ({ sessionId }) => sessionId === target,
+              )?.next;
+              expect(offered?.requestId).not.toBe(result.queuedSubmission?.requestId);
+            } finally {
+              queueReady = false;
+            }
+          }
+          if (
+            ordinary &&
+            (proof === "lost after queue commit" ||
+              (!refuseOnce && proof === "lost after retry commit"))
+          )
+            removeTransferProof();
+          return result;
+        },
+      );
+      const reports = new MessageLeadReports({
+        dataDir: () => root,
+        live: (id) => {
+          if (failsReadingLive && offers.length && !refused) {
+            refused = true;
+            return Promise.reject("session-unavailable");
+          }
+          return live(id);
+        },
+        queue: async (id) => queue.list(id),
+        control,
+      });
+      const route = routeLeadReports({
+        dataDir: root,
+        managedClaude: { hasManagedSession: () => false } as Parameters<
+          typeof routeLeadReports
+        >[0]["managedClaude"],
+        managedClaudeExecution: () => false,
+        bridge: () => undefined,
+        usesDsh: () => false,
+        usesManagedControl: () => true,
+        usesAntigravity: () => true,
+        dshReports: reports,
+        managedReports: reports,
+        loadWebIfNeeded: () => {
+          if (
+            temporary &&
+            !failsReadingLive &&
+            offers.length &&
+            routingBlocks < (proof === "route blocked twice" ? 2 : 1)
+          ) {
+            routingBlocks++;
+            return Promise.reject("session-unavailable");
+          }
+        },
+      });
+      const offers: { requestId: string; body: string; projection: number; command: number }[] = [];
+      const count = (sql: string, requestId: string) =>
+        Number(database.prepare(sql).get(target, requestId)?.total);
+      const createService = () =>
+        new OrchestrationService(
+          root,
+          bootId,
+          {
+            control: async () => ({}),
+            live,
+            events: async () => [],
+            session: (id) => ({
+              agent: id === lane.sessionId ? "claude-code" : "antigravity",
+              workspaceId,
+              title: null,
+            }),
+            workspaces: () => [],
+            leadTransferred: () => {
+              if (proof === "lost before first offer") removeTransferProof();
+              if (firstProjectionLost) dropProjection();
+              if (independentReport)
+                seedLeadFixture(service.registry, target, (current) => {
+                  (current.reportDeliveries ??= []).push(report);
+                });
+            },
+            antigravityAcpEnabled: true,
+            projectAgentPlatform: "darwin",
+            reportTransfer: leadReportTransferAdapter(() => ({
+              kind: "message",
+              reports,
+              antigravity: true,
+            })),
+          },
+          () => true,
+          async (id, device, body, guard, reportId, _timing, options) => {
+            if (body === report.text) {
+              const requestId = options?.requestId ?? reportId!;
+              offers.push({
+                requestId,
+                body,
+                projection: count(
+                  "SELECT count(*) AS total FROM worker_report_messages WHERE session_id=? AND proof_id=?",
+                  requestId,
+                ),
+                command: count(
+                  "SELECT count(*) AS total FROM managed_commands WHERE session_id=? AND request_id=?",
+                  requestId,
+                ),
+              });
+              if (proof === "lost before offer read" && offers.length === 1) removeTransferProof();
+            }
+            const merged = await route(id, device, body, guard, reportId, _timing, options);
+            if (
+              body === report.text &&
+              (proof === "lost before report settlement" ||
+                proof === "lost before retry settlement")
+            )
+              removeTransferProof();
+            return merged;
+          },
+        );
+      service = createService();
+      const handoff = {
+        authority: {
+          deviceId,
+          allowedWorkspaces: [workspaceId],
+          hasGrant: () => true,
+          assertCurrent: () => {},
+        },
+        sourceWorkspaceId: workspaceId,
+        targetWorkspaceId: workspaceId,
+        currentWorkspace: () => workspaceId,
+        probeTarget: async () => ({ workspaceId, assertCurrent: () => {} }),
+      };
+      const finished = Promise.withResolvers<void>();
+      const finish = LeadReportPumps.prototype.finish;
+      const pump = vi
+        .spyOn(LeadReportPumps.prototype, "finish")
+        .mockImplementation(function (this: LeadReportPumps, id) {
+          finish.call(this, id);
+          if (id === target) finished.resolve();
+        });
+      try {
+        const evidence = { tasks: [], reviews: [], pendingReports: 1, unconfirmedReports: [] };
+        expect(await service.transferLeadReports(transferRequest, handoff, evidence)).toMatchObject(
+          {
+            accepted: true,
+          },
+        );
+        await finished.promise;
+        const receiver = lead(target)!;
+        const requestId = leadReportRequestId(report.reportId, receiver);
+        expect(offers).toEqual([
+          {
+            requestId,
+            body: report.text,
+            projection: independentReport || firstProjectionLost ? 0 : 1,
+            command: 0,
+          },
+        ]);
+        const healthy = proof === "complete";
+        expect(receiver.reportDeliveries).toMatchObject(healthy ? [] : [report]);
+        expect(receiver.autoTurns).toBe(healthy ? 2 : 1);
+        expect(lead(source)).toBeUndefined();
+        if (
+          proof === "lost before retry" ||
+          proof === "route failure then lost handoff" ||
+          independentRefusal
+        )
+          removeTransferProof();
+        if (transientReceipt)
+          expect(
+            database
+              .prepare(`UPDATE managed_commands SET result=json_set(result,'$.targetSessionId',?)
+              WHERE request_id=?`)
+              .run(target, transferRequest.requestId).changes,
+          ).toBe(1);
+        if (proof === "receipt replaced before retry") {
+          const row = receiptRow()!;
+          const otherId = randomUUID();
+          removeTransferProof();
+          expect(
+            database
+              .prepare(`INSERT INTO managed_commands
+             (request_id,session_id,device_id,claim_version,phase,result,evidence,fingerprint)
+             VALUES(?,?,?,?,?,json_set(?,'$.requestId',?),?,?)`)
+              .run(
+                otherId,
+                row.session_id!,
+                row.device_id!,
+                row.claim_version!,
+                row.phase!,
+                row.result!,
+                otherId,
+                row.evidence!,
+                row.fingerprint!,
+              ).changes,
+          ).toBe(1);
+        }
+        if (proof === "conflicting projection added before retry")
+          expect(
+            database
+              .prepare(`INSERT INTO worker_report_messages
+            SELECT session_id,proof_type,proof_id,?,report_ids FROM worker_report_messages
+            WHERE session_id=? AND proof_id=?`)
+              .run("0".repeat(64), target, requestId).changes,
+          ).toBe(1);
+        if (proof === "projection lost before retry") dropProjection();
+        if (proof === "projection changed before retry")
+          expect(
+            database
+              .prepare(`UPDATE worker_report_messages SET report_ids='[]'
+            WHERE session_id=? AND proof_id=?`)
+              .run(target, requestId).changes,
+          ).toBe(1);
+        if (proof === "recipient markers lost before retry")
+          service.registry.update(target, (current) => {
+            delete current.transferredAt;
+            delete current.previousLeadSessionId;
+          });
+        if (proof === "restart after temporary routing failure") {
+          await service.close();
+          service = createService();
+        }
+        if (proof === "conflicting before retry")
+          expect(
+            database
+              .prepare(`UPDATE managed_commands SET result=json_set(result,'$.targetSessionId','other')
+            WHERE request_id=?`)
+              .run(transferRequest.requestId).changes,
+          ).toBe(1);
+        const due = receiver.reportDeliveries?.[0]?.retryAt ?? Date.now();
+        if (takeRollsBack) {
+          const take = vi.spyOn(service.registry, "beginReportAttempt");
+          const currentReport = receiver.reportDeliveries?.[0];
+          expect(currentReport).toMatchObject({ reportId: report.reportId, attempted: true });
+          database.exec(`CREATE TRIGGER rollback_report_take BEFORE UPDATE OF record ON orchestration_leads
+            WHEN NEW.session_id='lead-target' AND OLD.session_id=NEW.session_id
+              AND json_extract(OLD.record,'$.revision')=${receiver.revision}
+              AND json_extract(NEW.record,'$.revision')=${receiver.revision + 1}
+              AND json_extract(OLD.record,'$.reportDeliveries[0].reportId')='${report.reportId}'
+              AND json_extract(OLD.record,'$.reportDeliveries[0].attempted')=1
+              AND json_extract(NEW.record,'$.reportDeliveries')=json_extract(OLD.record,'$.reportDeliveries')
+            BEGIN SELECT RAISE(ABORT,'fixture report take rollback'); END`);
+          try {
+            await service.catchUp(due + 1);
+            expect(take.mock.results.filter(({ type }) => type === "throw")).toEqual([
+              expect.objectContaining({
+                value: expect.objectContaining({ message: "fixture report take rollback" }),
+              }),
+            ]);
+            expect(lead(target)?.reportDeliveries).toMatchObject([report]);
+            expect(control.mock.calls.filter(([value]) => value.text === report.text)).toEqual([]);
+          } finally {
+            database.exec("DROP TRIGGER rollback_report_take");
+            take.mockRestore();
+          }
+        } else await service.catchUp(due + 1);
+        for (const offset of [300_000, 900_000, 1_800_000, 3_600_000])
+          await service.catchUp(due + offset);
+        if (
+          temporary ||
+          lostOnRetry ||
+          firstProjectionLost ||
+          transientReceipt ||
+          independentRefusal
+        ) {
+          const current = lead(target)!;
+          const requests = control.mock.calls.filter(([value]) => value.text === report.text);
+          const committedBeforeLoss =
+            proof === "lost after retry commit" || proof === "lost before retry settlement";
+          const healthyRetry =
+            (temporary || transientReceipt || independentRefusal) &&
+            proof !== "route failure then lost handoff" &&
+            proof !== "restart after temporary routing failure";
+          const retryOffered =
+            proof === "lost before retry commit" ||
+            committedBeforeLoss ||
+            transientReceipt ||
+            independentRefusal;
+          expect(requests.map(([value]) => [value.operation, value.requestId])).toEqual(
+            healthyRetry || lostOnRetry
+              ? [
+                  ["queue-add", requestId],
+                  ...(retryOffered ? [["queue-add", leadReportAttemptId(requestId, 1)]] : []),
+                ]
+              : [],
+          );
+          expect(queue.list(target).data.filter(({ text }) => text === report.text)).toHaveLength(
+            healthyRetry || committedBeforeLoss ? 1 : 0,
+          );
+          expect(current.reportDeliveries).toMatchObject(healthyRetry ? [] : [report]);
+          expect(current.autoTurns).toBe(healthyRetry ? 2 : 1);
+          if (healthyRetry || committedBeforeLoss) {
+            queueReady = true;
+            const scheduled = (await queue.scheduleList()).find(
+              ({ sessionId }) => sessionId === target,
+            )?.next;
+            const admitted = queue.list(target).data.find(({ text }) => text === report.text);
+            expect(scheduled?.requestId ?? null).toBe(healthyRetry ? admitted?.requestId : null);
+          }
+          expect(native).not.toHaveBeenCalled();
+          return;
+        }
+        if (healthy) expect(offers).toHaveLength(1);
+        const targetOffers = control.mock.calls.filter(([request]) => request.text === report.text);
+        const lostBeforeOffer =
+          proof === "lost before first offer" || proof === "lost before offer read";
+        expect(targetOffers.map(([request]) => [request.operation, request.requestId])).toEqual(
+          lostBeforeOffer
+            ? []
+            : retry
+              ? [
+                  ["queue-add", requestId],
+                  ["queue-add", leadReportAttemptId(requestId, 1)],
+                ]
+              : [["queue-add", requestId]],
+        );
+        if (retry) {
+          expect(offers).toHaveLength(2);
+          expect(lead(target)?.reportDeliveries).toEqual([]);
+          expect(lead(target)?.autoTurns).toBe(2);
+        }
+        expect(queue.list(target).data.filter(({ text }) => text === report.text)).toHaveLength(
+          healthy ||
+            retry ||
+            proof === "lost after queue commit" ||
+            proof === "lost before report settlement"
+            ? 1
+            : 0,
+        );
+        expect(native).not.toHaveBeenCalled();
+      } finally {
+        pump.mockRestore();
+        await service.close();
+      }
+    },
+  );
 
   it.each([
     ["send", true],
@@ -576,8 +1060,8 @@ describe("Project Agent lead transfer", () => {
       },
     };
     expect(() =>
-      registry.transfer(request, ctx, (_previous, next) => {
-        next.reportDeliveries = [{ reportId: request.requestId, text: "Briefing" }];
+      registry.transfer(request, ctx, (previous, next, db, todos) => {
+        prependLeadTransferBriefing(next, request.requestId, previous, briefEvidence, db, todos);
         authorized = false;
       }),
     ).toThrow("workspace-not-authorized");
@@ -731,7 +1215,7 @@ describe("Project Agent lead transfer", () => {
       }),
     );
     const deadline = Date.now() + 60_000;
-    registry.update(source, (record) => {
+    seedLeadFixture(registry, source, (record) => {
       record.paused = false;
       record.reason = null;
       record.reportDeliveries = [
@@ -801,7 +1285,7 @@ describe("Project Agent lead transfer", () => {
   });
 
   it("replays post-commit work only while the transferred lead generation is current", async () => {
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "unconfirmed", text: "Waiting for the original target", attempted: true },
       ];
@@ -920,7 +1404,7 @@ describe("Project Agent lead transfer", () => {
     );
     const adapter = { queued: async () => [group, uncertain, delivered], check: verify };
     const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "sealed", text: "Last coalesced report", notBefore: Date.now() + 60_000 },
       ];
@@ -976,7 +1460,7 @@ describe("Project Agent lead transfer", () => {
 
   it("keeps the original receipt target for an attempted report after transfer", async () => {
     const before = registry.get(source)!;
-    registry.update(source, (current) => {
+    seedLeadFixture(registry, source, (current) => {
       current.reportDeliveries = [
         { reportId: "maybe-sent", text: "In flight", attempted: true },
         { reportId: "sent", text: "Already sent", attempted: true },
@@ -1026,7 +1510,8 @@ describe("Project Agent lead transfer", () => {
       verifyTarget: { sessionId: source, requestId: "old-request" },
     };
     const ordinary = { reportId: "ordinary", text: "Ready report" };
-    registry.transfer(input(), context(), (_original, next) => {
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
       next.paused = false;
       next.reason = null;
       next.reportDeliveries = [fenced, ordinary];
@@ -1040,7 +1525,7 @@ describe("Project Agent lead transfer", () => {
         upgrading: () => false,
       });
     expect(nextReport()).toMatchObject(ordinary);
-    registry.update(target, (next) => {
+    seedLeadFixture(registry, target, (next) => {
       next.reportDeliveries = next.reportDeliveries?.filter(
         ({ reportId }) => reportId !== ordinary.reportId,
       );
@@ -1060,6 +1545,247 @@ describe("Project Agent lead transfer", () => {
     await transfers.recheck(registry.get(target)!);
     expect(nextReport()).toMatchObject({ reportId: fenced.reportId, text: fenced.text });
     expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it("keeps the original AGY lead when it still owns a queued report", async () => {
+    const queued = { id: "old-queued-report", text: "Still held by the original queue" };
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(async () => "withdrawable");
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(
+      registry,
+      { isAntigravity: () => true, queued: async () => [queued], check },
+      ready,
+    );
+    const before = lead(source);
+
+    await expect(
+      transfers.transfer(new LeadReportPumps(), input(), context(), briefEvidence, () => true),
+    ).rejects.toThrow("control-outcome-unconfirmed");
+
+    expect(lead(source)).toEqual(before);
+    expect(lead(target)).toBeUndefined();
+    expect(check.mock.calls.map((call) => call[3])).toEqual([false]);
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  it("never withdraws or wakes a fenced AGY report after reopening, while an independent one can proceed", async () => {
+    const old = {
+      reportId: "old-queued-report",
+      text: "The original report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "original-request" },
+    } satisfies ReportDelivery;
+    const independent = {
+      reportId: "ordinary-report",
+      text: "An independent report",
+      attempted: true,
+      verifyTarget: { sessionId: source, requestId: "independent-request" },
+    } satisfies ReportDelivery;
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
+      next.reportDeliveries = [old, independent];
+    });
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (_target, id, _device, withdraw, _expected, _mayWithdraw, witness) => {
+        if (id === independent.reportId || withdraw) {
+          witness?.(() => true);
+          return "clear";
+        }
+        return "withdrawable";
+      },
+    );
+    const ready = vi.fn();
+    const adapter = { isAntigravity: () => true, queued: async () => [], check };
+    await new LeadReportTransfers(registry, adapter, ready).recheck(lead(target)!);
+    await new LeadReportTransfers(new LeadRegistry(root, "after-restart"), adapter, ready).recheck(
+      lead(target)!,
+    );
+
+    expect(lead(target)?.reportDeliveries).toEqual([
+      old,
+      { reportId: independent.reportId, text: independent.text },
+    ]);
+    expect(check.mock.calls.map((call) => call[3])).toEqual([false, false, false]);
+    expect(ready).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it.each([
+    ["an already attempted report", false, "revision"],
+    ["an enumerated queued report", true, "revision"],
+    ["an attempted report with a removed receipt", false, "missing"],
+    ["an enumerated report with a removed receipt", true, "missing"],
+    ["an attempted report with unchanged evidence", false, "healthy"],
+    ["an enumerated report with unchanged evidence", true, "healthy"],
+    ["an attempted report with a newly added hard hold", false, "hold"],
+    ["an enumerated report with a newly added hard hold", true, "hold"],
+  ] as const)(
+    "revalidates the first AGY transfer commit for %s",
+    async (_name, enumerated, evidence) => {
+      const report = {
+        reportId: randomUUID(),
+        text: "Preserve this version",
+        attempted: true,
+      } as const;
+      if (!enumerated)
+        seedLeadFixture(registry, source, (entry) => {
+          entry.reportDeliveries = [report];
+        });
+      const { reportId, text } = report;
+      const workspaceId = "workspace-a";
+      const original = {
+        operation: "send",
+        sessionId: source,
+        requestId: reportId,
+        text,
+        deviceId,
+        expectedRevision: 4,
+        runtimeBootId: bootId,
+        experimentalEnabled: true,
+      };
+      rememberWorkerReport(root, source, report);
+      expect(
+        bindWorkerReportMessage(root, source, { type: "request", id: reportId }, [reportId], text),
+      ).toBe(true);
+      claimManagedCommand(
+        root,
+        reportId,
+        source,
+        agyReportControlFingerprint(original, workspaceId),
+        deviceId,
+        {
+          operation: original.operation,
+          executionMode: "antigravity-acp-managed",
+          workspaceId,
+          runtimeBootId: bootId,
+          expectedRevision: original.expectedRevision,
+          projectAgentLeadCreatedAt: createdAt,
+        },
+      );
+      finishManagedCommand(root, reportId, {
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+        sessionId: source,
+        requestId: reportId,
+        runtimeBootId: bootId,
+      });
+      const nativeControl = vi.fn(async () => ({ accepted: true }));
+      const reports = new MessageLeadReports({
+        dataDir: () => root,
+        live: async () => ({}),
+        queue: async () => ({
+          data: enumerated ? [{ id: "stale-row", clientUserMessageId: reportId, input: text }] : [],
+          total: enumerated ? 1 : 0,
+        }),
+        control: nativeControl,
+      });
+      const adapter = leadReportTransferAdapter(() => ({
+        kind: "message",
+        reports,
+        antigravity: true,
+      }));
+      const transfers = new LeadReportTransfers(registry, adapter, vi.fn());
+      const before = lead(source)!;
+      const plan = await transfers.plan(before, () => undefined);
+      expect(enumerated ? plan.batches[0]?.state : plan.attempted.get(reportId)?.state).toBe(
+        "delivered",
+      );
+      if (evidence === "revision")
+        database
+          .prepare(
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5) WHERE request_id=?",
+          )
+          .run(reportId);
+      else if (evidence === "missing")
+        database.prepare("DELETE FROM managed_commands WHERE request_id=?").run(reportId);
+      else if (evidence === "hold") {
+        registry.create({
+          sessionId: "other-lead",
+          deviceId,
+          createdAt,
+          scope: defaultLeadScope([workspaceId]),
+          paused: false,
+          reason: null,
+        });
+        seedLeadFixture(registry, "other-lead", (other) => {
+          other.providerParkedReports = [
+            {
+              ...report,
+              verifyTarget: { sessionId: source, requestId: reportId },
+              failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+            },
+          ];
+        });
+      }
+      const transfer = () =>
+        registry.transfer(input(), context(), (original, next, snapshot) =>
+          transfers.prepare(plan, original, next, snapshot),
+        );
+      if (enumerated && evidence === "hold") {
+        expect(transfer).toThrow("control-outcome-unconfirmed");
+        expect(lead(source)).toEqual(before);
+        expect(lead(target)).toBeUndefined();
+        expect(nativeControl).not.toHaveBeenCalled();
+        return;
+      }
+      expect(transfer()).toMatchObject({ accepted: true });
+      expect(lead(source)).toBeUndefined();
+
+      expect(lead(target)?.reportDeliveries).toEqual(
+        evidence === "healthy"
+          ? []
+          : [
+              expect.objectContaining({
+                reportId,
+                text,
+                verifyTarget: { sessionId: source, requestId: reportId },
+                failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+              }),
+            ],
+      );
+      expect(nativeControl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an AGY hard hold when a later read would clear the old ordinary target", async () => {
+    registry.transfer(input(), context());
+    seedLeadFixture(registry, target, (next) => {
+      next.reportDeliveries = [
+        {
+          reportId: "held",
+          text: "Kept for verification",
+          attempted: true,
+          verifyTarget: { sessionId: source, requestId: "claimed-request" },
+        },
+      ];
+    });
+    const current = lead(target)!;
+    const check = vi.fn<LeadReportTransferAdapter["check"]>(
+      async (_target, _id, _device, _withdraw, _expected, _mayWithdraw, witness) => {
+        witness?.(() => true);
+        seedLeadFixture(registry, target, (next) => {
+          next.reportDeliveries![0]!.failure = { phase: "confirmation", code: "outcome-unknown" };
+        });
+        return "clear";
+      },
+    );
+    const ready = vi.fn();
+    const transfers = new LeadReportTransfers(
+      registry,
+      { isAntigravity: () => true, queued: async () => [], check },
+      ready,
+    );
+    await transfers.recheck(current);
+    await transfers.recheck(lead(target)!);
+
+    expect(ready).not.toHaveBeenCalled();
+    expect(check).toHaveBeenCalledOnce();
+    expect(lead(target)?.reportDeliveries).toEqual([
+      {
+        ...current.reportDeliveries![0]!,
+        failure: { phase: "confirmation", code: "outcome-unknown" },
+      },
+    ]);
   });
 
   it("keeps the briefing and fenced report intact ahead of the reordered quota backlog", () => {
@@ -1260,10 +1986,10 @@ describe("Project Agent lead transfer", () => {
 
     it("checks the raw workspace of an unsupported Worker and moves its record intact", async () => {
       const unsupported = { ...lane, agent: "future-agent", workspaceId: "workspace-c" };
-      const stored = { ...lead(source)!, lanes: [unsupported] };
-      database
-        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
-        .run(JSON.stringify(stored), source);
+      seedLeadFixture(registry, source, (current) => {
+        current.lanes = [unsupported as Lane];
+      });
+      const stored = lead(source)!;
       expect(registry.get(source)?.lanes).toEqual([]);
 
       await expect(transfer(handoffFor(["workspace-a", "workspace-b"]))).rejects.toThrow(
@@ -1353,13 +2079,15 @@ describe("Project Agent lead transfer", () => {
   });
 
   it("starts with a sealed, stable briefing before ordinary and quit reports after quota sorting", () => {
-    const previous = lead(source)!;
-    const request = input();
-    const result = registry.transfer(request, context(), (original, next, db, todos) => {
-      next.reportDeliveries = [
+    seedLeadFixture(registry, source, (current) => {
+      current.reportDeliveries = [
         { reportId: "regular", text: "Waiting", occurredAt: 9 },
         { reportId: "quit", text: "Quit", quitLaneId: lane.id, occurredAt: 8 },
       ];
+    });
+    const previous = lead(source)!;
+    const request = input();
+    const result = registry.transfer(request, context(), (original, next, db, todos) => {
       const evidence = {
         cutoffAt: 10,
         tasks: [
@@ -1373,8 +2101,9 @@ describe("Project Agent lead transfer", () => {
       prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
       const briefing = next.reportDeliveries[0]!;
       prependLeadTransferBriefing(next, request.requestId, original, evidence, db, todos);
-      orderUsageBacklog(next, () => true);
-      expect(next.reportDeliveries[0]).toEqual(briefing);
+      const replay = structuredClone(next);
+      orderUsageBacklog(replay, () => true);
+      expect(replay.reportDeliveries![0]).toEqual(briefing);
       expect(next.reportDeliveries).toHaveLength(3);
       expect(briefing.kind).toBe("lead-briefing");
       expect(briefing.text).toContain("Task after fork");
@@ -1388,9 +2117,10 @@ describe("Project Agent lead transfer", () => {
         upgrading: () => false,
       };
       expect(selectLeadReportForDispatch(next, due)).toBe(briefing);
-      briefing.retryAt = 11;
-      expect(selectLeadReportForDispatch(next, { ...due, regular: true })).toBeUndefined();
-      expect(selectLeadReportForDispatch(next, { ...due, now: 11 })).toBe(briefing);
+      const replayedBriefing = replay.reportDeliveries![0]!;
+      replayedBriefing.retryAt = 11;
+      expect(selectLeadReportForDispatch(replay, { ...due, regular: true })).toBeUndefined();
+      expect(selectLeadReportForDispatch(replay, { ...due, now: 11 })).toBe(replayedBriefing);
       expect(
         nextLeadReport(next.reportDeliveries, ({ kind }) => kind !== "lead-briefing", true),
       ).toBeUndefined();

@@ -731,7 +731,8 @@ export class WebReadRequests {
       if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
       const target = this.#serialQueueTarget(value.sessionId);
       if (!target) return this.#codex.queue(value);
-      const queue = this.#serialQueue.list(value.sessionId);
+      const deviceId = typeof value.deviceId === "string" ? value.deviceId : undefined;
+      const queue = this.#serialQueue.listForDevice(value.sessionId, 100, deviceId);
       if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
       const disabled = { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
       const actions = { update: disabled, delete: disabled };

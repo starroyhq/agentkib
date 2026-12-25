@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import {
   beginManagedLedgerWrite,
   claimManagedCommand,
@@ -11,6 +12,25 @@ import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
 import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from "./prompt-terminal";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+import type { UpgradeCommandRow } from "./upgrade-command-candidates";
+
+const activeCreates = new Map<CreateClaimKey, string>();
+
+/** A creating session may coexist with an operation on an independently bound neighbor. */
+export function antigravityCreateInProgress(dataDir: string, row: UpgradeCommandRow) {
+  if (row.claim_version !== 1 || row.phase !== "prepared" || row.result !== null) return false;
+  for (const [claim, scope] of activeCreates)
+    if (
+      scope === dataDir &&
+      claim.requestId === row.request_id &&
+      claim.claimId === row.session_id &&
+      claim.fingerprint === row.fingerprint &&
+      claim.deviceId === row.device_id &&
+      claim.evidence === row.evidence
+    )
+      return true;
+  return false;
+}
 
 type CreateClaimKey = {
   requestId: string;
@@ -46,9 +66,11 @@ export function claimAntigravityCreate(
     evidence,
   );
   const key = { requestId, claimId, deviceId, fingerprint, evidence: JSON.stringify(evidence) };
+  if (!previous) activeCreates.set(key, host.dataDir);
   let dispatchedKey: CreateClaimKey | undefined;
   return {
     previous,
+    release: () => activeCreates.delete(key),
     dispatch(record: AntigravityRunnerRecord) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(
@@ -164,6 +186,13 @@ function dispatchAntigravityFirstWrite(
         cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
       });
     }
+    const current = database
+      .prepare(
+        `SELECT request_id FROM managed_commands WHERE ${claimMatch} AND phase='prepared' AND result IS NULL`,
+      )
+      .get(key);
+    if (typeof current?.request_id !== "string") throw refuse();
+    authorizeQueueEvidenceWrite("dispatch", key.requestId, current.request_id, [key, association]);
     const updated = database
       .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$association)
         WHERE ${claimMatch} AND phase='prepared' AND result IS NULL
@@ -204,20 +233,33 @@ function settleAntigravityCreate(
       )
         return;
     }
-    const { changes } = database
-      .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
+    const claim = database
+      .prepare(
+        `SELECT request_id FROM managed_commands WHERE ${claimMatch} AND phase=$phase AND result IS NULL`,
+      )
+      .get({ ...key, phase });
+    if (typeof claim?.request_id === "string") {
+      authorizeQueueEvidenceWrite("settle", key.requestId, claim.request_id, [
+        key,
+        phase,
+        outcome,
+        association,
+      ]);
+      const { changes } = database
+        .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
         ${association ? ",evidence=json_patch(evidence,$association)" : ""}
         WHERE ${claimMatch} AND phase=$phase AND result IS NULL`)
-      .run({
-        ...key,
-        phase,
-        result: JSON.stringify(outcome),
-        ...(association && { association: JSON.stringify(association) }),
-      });
-    if (database.isTransaction) database.exec("COMMIT");
-    if (changes === 1) {
-      notifyManagedCommandResolution(dataDir, key.requestId);
-      return outcome;
+        .run({
+          ...key,
+          phase,
+          result: JSON.stringify(outcome),
+          ...(association && { association: JSON.stringify(association) }),
+        });
+      if (database.isTransaction) database.exec("COMMIT");
+      if (changes === 1) {
+        notifyManagedCommandResolution(dataDir, key.requestId);
+        return outcome;
+      }
     }
     const prior = database
       .prepare(`SELECT result FROM managed_commands

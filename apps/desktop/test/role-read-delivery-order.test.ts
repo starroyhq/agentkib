@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   defaultLeadScope,
   LeadRegistry,
@@ -17,6 +16,7 @@ import {
   openReadDeliveryAuthority,
 } from "../../../packages/backend/src/sessions/read-delivery-coordination";
 import { installReadDeliveryWriteAuthority } from "../../../packages/backend/src/sessions/read-delivery-write";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 const source = "lead-source";
 const target = "lead-target";
@@ -67,16 +67,10 @@ function fixture() {
   const consume = (ticket: ReturnType<typeof issue>, deliver: () => void) =>
     consumeReadDelivery(root, authority.instance, ticket, "role", deliver);
   const assign = () => registry.registerWorkers(source, () => [lane], null);
-  const seedHiddenRole = () => {
-    const database = openManagedLedger(root)!;
-    try {
-      database
-        .prepare("UPDATE orchestration_leads SET record=json_insert(record, '$.lanes[#]', json(?))")
-        .run(JSON.stringify({ ...lane, sessionId: hidden, id: "future-lane", agent: "future" }));
-    } finally {
-      database.close();
-    }
-  };
+  const seedHiddenRole = () =>
+    seedLeadFixture(registry, source, (lead) => {
+      lead.lanes.push({ ...lane, sessionId: hidden, id: "future-lane", agent: "future" } as Lane);
+    });
   return { registry, observe, issue, consume, assign, seedHiddenRole };
 }
 

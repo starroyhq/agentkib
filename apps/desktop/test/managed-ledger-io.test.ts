@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +23,12 @@ import {
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import {
+  bindReleasedWorkerTurn,
+  isReleasedWorkerTurn,
+  retainReleasedWorkerTasks,
+} from "../../../packages/backend/src/orchestration/released-worker-tasks";
 
 const cleanups: Array<() => void> = [];
 function fixture() {
@@ -161,6 +167,212 @@ describe("managed command receipt retention", () => {
       completed: false,
     });
   });
+
+  it("skips settled-looking contradictions before the batch limit and still prunes a historical receipt", () => {
+    const { dir, file } = fixture();
+    const blocked = [
+      ["prepared", accepted],
+      ["dispatched", accepted],
+      ["resolved", { ...accepted, controlOutcome: "unknown" }],
+      ["resolved", { ...accepted, reason: "control-outcome-unconfirmed" }],
+      ["resolved", { ...accepted, outcome: "unknown" }],
+      ["resolved", { ...accepted, outcome: "unknown", controlOutcome: "accepted" }],
+      ["resolved", { ...refused, outcome: "unknown" }],
+      ["resolved", { ...accepted, controlOutcome: "accepted", status: "unknown" }],
+      ["resolved", { ...accepted, controlOutcome: "accepted", status: "not-dispatched" }],
+      ["resolved", { ...accepted, status: "not-dispatched" }],
+      ["resolved", { ...accepted, completed: "true" }],
+      ["resolved", { ...accepted, completionObserved: "true" }],
+      ["resolved", { ...refused, status: "accepted" }],
+      ["resolved", { ...refused, completed: true }],
+      ["resolved", { ...refused, completionObserved: true }],
+      ["resolved", { ...refused, completionObserved: "false" }],
+      ["resolved", { ...refused, nativeMessageId: ids[2] }],
+      ["resolved", { ...refused, nativeRequestId: ids[2] }],
+      ["resolved", { ...refused, turnId: "written-turn" }],
+      ["resolved", { ...refused, agyFirstPromptWritten: true }],
+      ["resolved", { ...refused, agyPromptTerminal: { turnId: "terminal-turn" } }],
+      ["resolved", { ...refused, queuedSubmission: { id: "local-item" } }],
+      ["resolved", { ...refused, accepted: true }],
+      ["resolved", { ...accepted, accepted: false, controlOutcome: "accepted" }],
+      ["resolved", { ...accepted, accepted: "true", controlOutcome: "accepted" }],
+      ["resolved", { ...accepted, controlOutcome: null }],
+      ["resolved", "invalid-json"],
+      ["resolved", accepted, "invalid-evidence"],
+    ] as const;
+    const controls = [
+      accepted,
+      { ...accepted, status: "waiting-for-owner" },
+      { ...accepted, controlOutcome: "accepted", status: "queued" },
+      { reconciled: true, completed: true, live: accepted.live },
+      { ...accepted, status: "cancelled", completed: true },
+      { ...refused, turnId: "target-turn", completionObserved: false },
+    ];
+    for (const [index, result] of controls.entries()) {
+      const facts = index === 5 ? { ...evidence, operation: "stop" } : evidence;
+      claimManagedCommand(dir, ids[index], "session", "historical", "dev-a", facts);
+      finishManagedCommand(dir, ids[index], result);
+    }
+    const now = 50_000;
+    const db = new DatabaseSync(file);
+    try {
+      const insert = db.prepare(`INSERT INTO managed_commands
+        (request_id,session_id,fingerprint,phase,result,device_id,evidence)
+        VALUES (?,'session','fixture',?,?,'dev-a',?)`);
+      const deadline = db.prepare("UPDATE managed_commands SET prune_after=? WHERE request_id=?");
+      for (const [index, [phase, result, facts = JSON.stringify(evidence)]] of blocked.entries()) {
+        for (let copy = 0; copy < 40; copy++) {
+          const requestId = `${index}-${copy}`;
+          insert.run(
+            requestId,
+            phase,
+            typeof result === "string" ? result : JSON.stringify(result),
+            facts,
+          );
+          deadline.run(copy < 39 ? now - 2 : null, requestId);
+        }
+      }
+      const readOthers = db.prepare(
+        "SELECT * FROM managed_commands WHERE fingerprint='fixture' ORDER BY request_id",
+      );
+      const before = readOthers.all();
+      for (const [index, result] of controls.entries()) {
+        deadline.run(now - 1, ids[index]);
+        expect(replayManagedCommand(dir, ids[index], "historical")).toEqual(result);
+      }
+      expect(pruneManagedCommandReceipts(dir, now)).toBe(controls.length);
+      expect(readOthers.all()).toEqual(before);
+      for (const [index, { live: _live, ...verdict }] of controls.entries())
+        expect(replayManagedCommand(dir, ids[index], "historical")).toEqual(verdict);
+      expect(pruneManagedCommandReceipts(dir, now)).toBe(0);
+      expect(readOthers.all()).toEqual(before);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("preserves released task evidence until independently resolved, then prunes the refusal", () => {
+    const { dir, file } = fixture();
+    const id = ids[0];
+    const unrelated = ids[1];
+    claimManagedCommand(dir, id, "session", "refusal", "dev-a", evidence);
+    finishManagedCommand(dir, id, refused);
+    claimManagedCommand(dir, unrelated, "session", "refusal", "dev-a", evidence);
+    finishManagedCommand(dir, unrelated, refused);
+    new LeadRegistry(dir, "boot").get("lead");
+    const now = 50_000;
+    const db = new DatabaseSync(file);
+    try {
+      // Install the real trigger: assigning result on an already refused command also releases this row.
+      retainReleasedWorkerTasks(db, "lead", "lane", "session");
+      const released = db.prepare(
+        "INSERT INTO orchestration_released_worker_tasks VALUES (?, ?, NULL, '[]', ?)",
+      );
+      released.run("session", id, now - 2);
+      released.run("different-session", unrelated, now - 2);
+      db.prepare("UPDATE managed_commands SET prune_after=? WHERE fingerprint='refusal'").run(
+        now - 1,
+      );
+      const read = db.prepare("SELECT * FROM managed_commands WHERE request_id=?");
+      const before = read.get(id);
+      expect(isReleasedWorkerTurn(db, "session", [id])).toBe(true);
+      const prunedWhileReleased = pruneManagedCommandReceipts(dir, now);
+      expect(isReleasedWorkerTurn(db, "session", [id])).toBe(true);
+      expect(isReleasedWorkerTurn(db, "different-session", [unrelated])).toBe(true);
+      expect(prunedWhileReleased).toBe(1);
+      expect(read.get(id)).toEqual(before);
+      const { live: _live, ...verdict } = refused;
+      expect(replayManagedCommand(dir, unrelated, "refusal")).toEqual(verdict);
+
+      expect(bindReleasedWorkerTurn(dir, "session", id, "verified-turn")).toBe(true);
+      expect(pruneManagedCommandReceipts(dir, now)).toBe(1);
+      expect(isReleasedWorkerTurn(db, "session", ["verified-turn"])).toBe(true);
+      expect(replayManagedCommand(dir, id, "refusal")).toEqual(verdict);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([4095, 4096, 4097])("prunes only changed columns for a %i-byte field", (size) => {
+    const { dir, file } = fixture();
+    const input = "é".repeat(Math.floor((size - 2) / 2)) + "x".repeat((size - 2) % 2);
+    expect(Buffer.byteLength(JSON.stringify(input), "utf8")).toBe(size);
+    const now = 50_000;
+    const deadlines = [null, 0, now + 1, now, now - 1, now - 1, now - 1] as const;
+    const source = { ...evidence, input };
+    const { live: _live, ...verdict } = accepted;
+    const withResultPayload = { ...verdict, text: input };
+    for (const [index] of deadlines.entries()) {
+      const id = ids[index];
+      const facts = index === 5 ? evidence : index === 6 ? { ...source, input: null } : source;
+      claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+      finishManagedCommand(dir, id, index >= 5 ? withResultPayload : verdict);
+    }
+    const db = new DatabaseSync(file);
+    try {
+      const deadline = db.prepare("UPDATE managed_commands SET prune_after=? WHERE request_id=?");
+      for (const [index, value] of deadlines.entries()) deadline.run(value, ids[index]);
+      db.exec("CREATE TABLE retention_updates (id TEXT NOT NULL, field TEXT NOT NULL)");
+      for (const field of ["evidence", "result", "prune_after"]) {
+        db.exec(`CREATE TRIGGER note_${field} AFTER UPDATE OF ${field} ON managed_commands
+          BEGIN INSERT INTO retention_updates VALUES(NEW.request_id,'${field}'); END`);
+      }
+      const read = db.prepare("SELECT * FROM managed_commands ORDER BY request_id");
+      const original = read.all();
+      const writes = db.prepare("SELECT id,field FROM retention_updates ORDER BY id,field");
+      expect(pruneManagedCommandReceipts(dir, now)).toBe(3);
+      const compacted = size > 4096;
+      const { input: _input, ...binding } = evidence;
+      expect(read.all()).toEqual([
+        { ...original[0], prune_after: now + week },
+        ...original.slice(1, 4),
+        {
+          ...original[4],
+          prune_after: 0,
+          evidence: compacted ? JSON.stringify(binding) : original[4].evidence,
+        },
+        {
+          ...original[5],
+          prune_after: 0,
+          evidence: JSON.stringify(binding),
+          result: compacted ? JSON.stringify(verdict) : original[5].result,
+        },
+        {
+          ...original[6],
+          prune_after: 0,
+          result: compacted ? JSON.stringify(verdict) : original[6].result,
+        },
+      ]);
+      const expected = [
+        { id: ids[0], field: "prune_after" },
+        ...(compacted ? [{ id: ids[4], field: "evidence" }] : []),
+        { id: ids[4], field: "prune_after" },
+        { id: ids[5], field: "evidence" },
+        { id: ids[5], field: "prune_after" },
+        ...(compacted ? [{ id: ids[5], field: "result" }] : []),
+        { id: ids[6], field: "prune_after" },
+        ...(compacted ? [{ id: ids[6], field: "result" }] : []),
+      ];
+      expect(writes.all()).toEqual(expected);
+      expect(pruneManagedCommandReceipts(dir, now - 1)).toBe(0);
+      expect(pruneManagedCommandReceipts(dir, now)).toBe(0);
+      expect(writes.all()).toEqual(expected);
+      expect(readControlReceipt(dir, { requestId: ids[5], deviceId: "dev-a" })).toMatchObject({
+        found: true,
+        status: "accepted",
+        sessionId: "session",
+        workspaceId: "workspace-a",
+        operation: "send",
+        ack: compacted ? verdict : withResultPayload,
+      });
+      expect(readControlReceipt(dir, { requestId: ids[5], deviceId: "dev-b" })).toEqual({
+        found: false,
+        requestId: ids[5],
+      });
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("managed ledger reader lifetime", () => {
@@ -227,6 +439,30 @@ describe("managed ledger reader lifetime", () => {
       expect(readManagedRecord(dir, "a")).toMatchObject({ title: "after" });
     } finally {
       writer.close();
+    }
+  });
+
+  it("installs the configured busy timeout before the first SQLite schema access", () => {
+    const { dir } = fixture();
+    saveManagedRecord(dir, { id: "a" });
+    const exec = DatabaseSync.prototype.exec;
+    const prepare = DatabaseSync.prototype.prepare;
+    for (const timeout of [0, 731]) {
+      const observed: number[] = [];
+      const observe = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql) {
+          if (sql.includes("CREATE TEMP TABLE IF NOT EXISTS managed_write_markers")) {
+            observed.push(Number(prepare.call(this, "PRAGMA busy_timeout").get()?.timeout));
+          }
+          return exec.call(this, sql);
+        });
+      try {
+        openManagedLedger(dir, false, timeout)!.close();
+      } finally {
+        observe.mockRestore();
+      }
+      expect(observed).toEqual([timeout]);
     }
   });
 

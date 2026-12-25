@@ -687,7 +687,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
       });
-      // Settings can wake the scheduler before the HTTP reply reaches the client.
+      // The setting changes the native permission, but the queue requires a fresh explicit resume.
       const settled = Promise.withResolvers<Record<string, unknown>>();
       const schedule = SerialSessionQueue.prototype.schedule;
       const observeDispatch = vi
@@ -709,6 +709,16 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         expect(await queue("settings", { permissionMode: "plan" })).toMatchObject({
           status: 200,
           body: { accepted: true, completed: true },
+        });
+        await host.tickClaudeQueue();
+        expect(acp.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+        expect(await host.http(queuePath)).toMatchObject({
+          status: 200,
+          body: { paused: true, data: [{ id: queuedSubmissionId, text: "Edited by the user" }] },
+        });
+        expect(await queue("queue-resume")).toMatchObject({
+          status: 200,
+          body: { accepted: true },
         });
         await host.tickClaudeQueue();
         expect(await settled.promise).toMatchObject({ accepted: true, scheduleNative: true });

@@ -1,3 +1,4 @@
+import { observeScheduledPreflightRefusal } from "../../sessions/control-claim-observation";
 import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -62,24 +63,19 @@ import {
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
-import {
-  dshRefusal,
-  queueDshPlainSend,
-  stableDshWireValue as stable,
-  type DshPersonalSendQueue,
-} from "./dsh-send-admission";
+import { dshRefusal, queueDshPlainSend, type DshPersonalSendQueue } from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { goalRefusal, preflightReason } from "./dsh-control-refusals";
 import { acquirePortableFileLease } from "../../managed-session-lock";
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
-  finishManagedCommand,
   managedSessionHasUnknownCommands,
   observeManagedCommandCompletion,
   readUnknownManagedCommands,
 } from "../../managed-ledger";
-import { admitControlReceipt } from "../../sessions/control-receipts";
+import { admitControlReceipt, stableDshWireValue as stable } from "../../sessions/control-receipts";
 import {
   documentPageSchema,
   dshSessionDocument,
@@ -652,7 +648,6 @@ class BridgeHttpError extends Error {
     super(code);
   }
 }
-
 /**
  * Converts one page of DSH history records into conversation items. Tool calls pair with their
  * results by call ID; injected context and hidden reasoning never reach this point.
@@ -3276,12 +3271,12 @@ export class DshBridge {
       reason = "dsh-create-model-not-applied";
     }
     const outcome = reason
-      ? this.#created(requestId, "not-dispatched", { reason })
+      ? this.#created(requestId, "not-dispatched", { reason, sessionId: id })
       : this.#created(requestId, "accepted", {
           sessionId: id,
           ...(policyId ? { policyId } : {}),
         });
-    finishManagedCommand(this.options.dataDir, requestId, outcome);
+    finishManagedCommandWithAuthority(this.options.dataDir, outcome, this.options.bootId);
     this.#unknownSince.delete(requestId);
     if (!listed) this.#unknownSessions.delete(String(command.evidence.nativeSessionId));
     return outcome;
@@ -3687,13 +3682,7 @@ export class DshBridge {
       { ...this.#result(id, "", "accepted"), turnId },
     );
   }
-  /**
-   * Settle commands whose result never came back. A sent message carries its request ID into
-   * DSH's record, so finding it means accepted; once DSH no longer works on it and enough time
-   * passed, its absence means it never ran. Other controls leave no record: long overdue, the
-   * state they act on tells. Every later control is checked against the current state, so
-   * ending a wait this way cannot repeat an action, and nothing is ever resent.
-   */
+  /** Reconcile timed-out requests from native history or state after DSH stops working on them. */
   async #reconcile(id: string, nativeId: string, controls: boolean) {
     const runtime = this.#controlRuntime(nativeId);
     const unknown = readUnknownManagedCommands(this.options.dataDir, id);
@@ -3704,16 +3693,21 @@ export class DshBridge {
       requestId: string,
       outcome: "accepted" | "not-dispatched" | "unknown",
       reason?: string,
+      recoveryEvidence?: Readonly<Record<string, unknown>>,
     ) => {
-      finishManagedCommand(this.options.dataDir, requestId, {
-        ...this.#result(id, requestId, outcome, reason),
-        ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
-      });
+      finishManagedCommandWithAuthority(
+        this.options.dataDir,
+        {
+          ...this.#result(id, requestId, outcome, reason),
+          ...(outcome === "unknown" ? { recovery: "orphaned-dsh-idle-prompt" } : {}),
+        },
+        this.options.bootId,
+        recoveryEvidence,
+      );
       this.#unknownSince.delete(requestId);
       updates.add(operation === "settings" ? "settings" : "history");
     };
     for (const command of unknown) {
-      // A command still waiting for its result is not unconfirmed yet.
       if (!runtime || this.#inflight.get(id)?.requestId === command.requestId) continue;
       const evidence = command.evidence ?? {};
       const operation = String(evidence.operation);
@@ -3809,12 +3803,16 @@ export class DshBridge {
           continue;
         if (reason === "aborted") {
           const turnId = turnIdOf(turn)!;
-          finishManagedCommand(this.options.dataDir, command.requestId, {
-            ...this.#result(id, command.requestId, "accepted"),
-            turnId,
-            completed: true,
-            completionObserved: true,
-          });
+          finishManagedCommandWithAuthority(
+            this.options.dataDir,
+            {
+              ...this.#result(id, command.requestId, "accepted"),
+              turnId,
+              completed: true,
+              completionObserved: true,
+            },
+            this.options.bootId,
+          );
           this.#unknownSince.delete(command.requestId);
           updates.add("history");
         } else {
@@ -3824,8 +3822,17 @@ export class DshBridge {
         continue;
       }
       if (!overdue) continue;
-      const state = this.#state(nativeId).state;
+      const { state, runtime: observedRuntime } = this.#state(nativeId);
       const row = this.#catalog.get(nativeId);
+      if (
+        operation === "queue-delete" &&
+        (!state?.queue ||
+          observedRuntime !== runtime ||
+          !row ||
+          evidence.nativeId !== nativeId ||
+          evidence.workspaceId !== this.options.workspaceFor(row.cwd)?.id)
+      )
+        continue;
       let selected: DshModels["selected"] = null;
       if (operation === "settings" && typeof evidence.provider === "string") {
         const models = await this.#command(runtime, {
@@ -3852,8 +3859,7 @@ export class DshBridge {
         plan = parsed?.success ? planSelected(parsed.data.plan) : null;
       }
       const goal = state?.goal ?? null;
-      // A fork leaves no trace on its source, so it settles as not dispatched once overdue; a
-      // copy that was made anyway still shows up in the session list.
+      // A fork leaves no trace on its source. A completed copy still appears in the session list.
       const applied = ["queue-delete", "queue-update", "queue-steer"].includes(operation)
         ? !queuedFor(state).some((item) => item.id === evidence.itemId)
         : ["approve", "answer"].includes(operation)
@@ -3884,28 +3890,25 @@ export class DshBridge {
         command.requestId,
         applied ? "accepted" : "not-dispatched",
         applied ? undefined : "control-outcome-expired",
+        operation === "queue-delete" && applied && evidence.runtimeBootId !== this.options.bootId
+          ? evidence
+          : undefined,
       );
     }
     if (!readUnknownManagedCommands(this.options.dataDir, id).length) {
       this.#unknownSessions.delete(nativeId);
       this.#reconciledAt.delete(nativeId);
     }
-    const reconciled = updates.size > 0;
-    if (reconciled) {
+    if (updates.size) {
       this.#touch(nativeId);
-      this.#publish(
-        nativeId,
-        updates.has("history"),
-        false,
-        updates.has("settings") ? ["settings"] : [],
-      );
-      // Clients fencing these requests read their receipts again.
+      const domains = updates.has("settings") ? ["settings"] : [];
+      this.#publish(nativeId, updates.has("history"), false, domains);
       this.options.publish(id, "invalidate", { domains: ["receipts"] }, this.live(id, controls));
     }
     return {
       accepted: false,
       completed: false,
-      reconciled,
+      reconciled: updates.size > 0,
       sessionId: id,
       live: this.live(id, controls),
       reason: readUnknownManagedCommands(this.options.dataDir, id).length
@@ -4076,6 +4079,7 @@ export class DshBridge {
       try {
         await this.#ensureManaged();
       } catch (error) {
+        if (beforeDispatch) observeScheduledPreflightRefusal(requestId);
         return this.#result(id, requestId, "not-dispatched", preflightReason(error));
       }
       started = true;
@@ -4423,6 +4427,7 @@ export class DshBridge {
     } catch (error) {
       // Refused before anything reached DSH. Saying so keeps the client's draft and does not
       // fence the session as if the outcome were unknown.
+      if (beforeDispatch) observeScheduledPreflightRefusal(requestId);
       return this.#result(id, requestId, "not-dispatched", preflightReason(error));
     }
     const { live, runtime, command, commandId, then } = prepared;

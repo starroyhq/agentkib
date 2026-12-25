@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { workerTurnReportId } from "../../orchestration-turn-sources";
-import { serialQueuePrefix } from "../../orchestration/worker-queue-receipt-evidence";
+import { antigravityQueueEvidenceKey } from "./upgrade-derived-work";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 
 type Binding = Pick<ManagedBinding, "sessionId" | "workspaceId">;
@@ -47,10 +46,6 @@ function readQueueOrigins(
   leadId: string,
   attempts: readonly Attempt[],
 ) {
-  // AGY queue targets use the catalog session ID, not the physical binding native ID.
-  const identity = createHash("sha256")
-    .update(JSON.stringify(["antigravity", binding.workspaceId, binding.sessionId]))
-    .digest("hex");
   const query = db.prepare(`
     WITH queue AS MATERIALIZED (
       SELECT json_extract(item.value,'$.id') AS workId,
@@ -90,7 +85,7 @@ function readQueueOrigins(
               OR related.origin=queue.origin)=1
     GROUP BY queue.execution HAVING count(*)=1
   `);
-  const queueKey = `${serialQueuePrefix}${binding.sessionId}:${identity}`;
+  const queueKey = antigravityQueueEvidenceKey(binding);
   return new Map(
     query
       .all(queueKey, binding.sessionId, leadId, binding.workspaceId, JSON.stringify(attempts))

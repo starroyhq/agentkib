@@ -116,10 +116,11 @@ export function firstClaudeQueueWork(
   database: DatabaseSync,
   sessionId: string,
   work: readonly ClaudeHostWork[],
+  eligible?: (item: ClaudeHostWork) => boolean,
 ): ClaudeHostWork | undefined {
   const candidates = work.filter(
     (item) => item.kind === "queue" && item.status === "pending" && !item.requiresUpgradeResume,
   );
   const held = pausedClaudeWorkerItems(database, sessionId, candidates);
-  return candidates.find(({ id }) => !held.has(id));
+  return candidates.find((item) => !held.has(item.id) && (!eligible || eligible(item)));
 }

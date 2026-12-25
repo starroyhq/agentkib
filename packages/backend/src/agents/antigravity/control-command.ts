@@ -1,13 +1,91 @@
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
+import { activityBlocks } from "../../session-activity";
+import { antigravityControlFailure } from "./dispatch-refusal";
 import {
   claimManagedCommand,
   notifyManagedCommandResolution,
   openManagedLedger,
+  withManagedLedgerReader,
 } from "../../managed-ledger";
 import { traceAntigravityCommandClaim } from "./admission-trace";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityRecoveryEvidence } from "./recovery-ledger";
+import {
+  observeScheduledControlSource,
+  observeScheduledPreflightRefusal,
+  scheduledControlAuthority,
+} from "../../sessions/control-claim-observation";
+import { readManagedBindingFrom } from "../../sessions/managed-bindings";
+import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
+import { isDeepStrictEqual } from "node:util";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
-import type { AntigravityRunnerRecord } from "./session-target";
+import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+
+export function observeAntigravityPromptSource(
+  requestId: string,
+  record: AntigravityRunnerRecord,
+  currentSource: () => string | null,
+) {
+  const { binding, runner, idleCliVersion } = record;
+  const { cliDatabaseIdentity: source } = idleCliVersion;
+  const lease = runner.sharedLease;
+  const expected = { ...antigravityRecoveryEvidence(record), cliDatabaseIdentity: source };
+  observeScheduledControlSource(requestId, (database, declarations) => {
+    for (const declaration of declarations) {
+      if (!isRecord(declaration)) continue;
+      if (
+        Object.entries(expected).some(
+          ([key, value]) =>
+            declaration[key] !== undefined && !isDeepStrictEqual(declaration[key], value),
+        ) ||
+        (!("agyLease" in expected) && declaration.agyLease !== undefined)
+      )
+        return "X";
+    }
+    if (!binding) return "P";
+    try {
+      const current = readManagedBindingFrom(database, binding);
+      if (current.status !== "active" || !sameManagedBinding(current.binding, binding)) return "X";
+      if (
+        binding.storageScope === "shared-slot" &&
+        (!lease || !sharedSlotLeaseMatches(database, lease))
+      )
+        return "X";
+      return source && currentSource() === source ? "P" : "M";
+    } catch {
+      return "M";
+    }
+  });
+}
+
+export function refuseAntigravityControlPreflight(
+  host: AntigravitySessionHost,
+  request: AntigravityControl,
+  error: unknown,
+  started: number,
+) {
+  observeScheduledPreflightRefusal(request.requestId);
+  return {
+    accepted: false,
+    completed: false,
+    sessionId: request.sessionId,
+    controlOutcome: "not-dispatched",
+    ...antigravityControlFailure(error, request.operation, true, started),
+    requestId: request.requestId,
+    runtimeBootId: host.runtimeBootId,
+  };
+}
+
+export function refuseAntigravityCompactingControl(
+  host: AntigravitySessionHost,
+  request: AntigravityControl,
+  live: Parameters<typeof activityBlocks>[0],
+) {
+  if (activityBlocks(live, request.operation)) {
+    observeScheduledPreflightRefusal(request.requestId);
+    return host.compactingRejection(request, host.runtimeBootId);
+  }
+}
 
 export function claimAntigravityControl(
   host: AntigravitySessionHost,
@@ -26,6 +104,9 @@ export function claimAntigravityControl(
     nativeRequestId: request.approvalId ?? null,
     executionMode: "antigravity-acp-managed",
     ...antigravityRecoveryEvidence(record),
+    ...(scheduledControlAuthority(requestId) && {
+      cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+    }),
     ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
   };
   const previous = traceAntigravityCommandClaim(() =>
@@ -34,30 +115,79 @@ export function claimAntigravityControl(
   return { previous, identity: { requestId, sessionId, fingerprint, deviceId, evidence } };
 }
 
-/** Settle a pre-write refusal only while the original command claim is still intact. */
+export type AntigravityControlClaim = {
+  requestId: string;
+  sessionId: string;
+  fingerprint: string;
+  deviceId: string | null;
+  evidence: Record<string, unknown>;
+};
+const claimKey =
+  "request_id=? AND session_id=? AND fingerprint=? AND device_id=? AND claim_version=1 AND evidence=?";
+
+function claimParameters({
+  requestId,
+  sessionId,
+  fingerprint,
+  deviceId,
+  evidence,
+}: AntigravityControlClaim) {
+  return [requestId, sessionId, fingerprint, deviceId ?? "", JSON.stringify(evidence)] as const;
+}
+
+export function canContinueAntigravityDefaultControl(
+  dataDir: string,
+  claim: AntigravityControlClaim,
+): boolean {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      // Later setters share the original claim. Every other dispatched command still blocks.
+      const row = database
+        .prepare(`SELECT
+        EXISTS(SELECT 1 FROM managed_commands WHERE ${claimKey}
+          AND phase IN ('prepared','dispatched') AND result IS NULL) AND
+        NOT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>?
+          AND phase='dispatched') AS allowed`)
+        .get(...claimParameters(claim), claim.sessionId, claim.requestId);
+      return row?.allowed === 1;
+    }) ?? false
+  );
+}
+
+/** Settle a refusal only while the original command claim is still intact. */
 export function settleAntigravityControlRefusal(
   dataDir: string,
-  claim: ReturnType<typeof claimAntigravityControl>["identity"],
+  claim: AntigravityControlClaim,
   result: Record<string, unknown>,
+  phase: "prepared" | "dispatched" = "prepared",
 ): Record<string, unknown> | undefined {
-  const { requestId, sessionId, fingerprint, deviceId, evidence } = claim;
-  const key =
-    "request_id=? AND session_id=? AND fingerprint=? AND device_id=? AND claim_version=1 AND evidence=?";
-  const encodedEvidence = JSON.stringify(evidence);
-  const identity = [requestId, sessionId, fingerprint, deviceId ?? "", encodedEvidence];
+  const identity = claimParameters(claim);
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
-    const { changes } = database
-      .prepare(`UPDATE managed_commands SET phase='resolved',result=?
-        WHERE ${key} AND phase='prepared' AND result IS NULL`)
-      .run(JSON.stringify(result), ...identity);
-    if (changes === 1) {
-      notifyManagedCommandResolution(dataDir, requestId);
-      return result;
+    const current = database
+      .prepare(
+        `SELECT request_id FROM managed_commands WHERE ${claimKey} AND phase=? AND result IS NULL`,
+      )
+      .get(...identity, phase);
+    if (typeof current?.request_id === "string") {
+      authorizeQueueEvidenceWrite("settle", claim.requestId, current.request_id, [
+        identity,
+        phase,
+        result,
+      ]);
+      const { changes } = database
+        .prepare(`UPDATE managed_commands SET phase='resolved',result=?
+        WHERE ${claimKey} AND phase=? AND result IS NULL`)
+        .run(JSON.stringify(result), ...identity, phase);
+      if (changes === 1) {
+        if (result.controlOutcome !== "unknown")
+          notifyManagedCommandResolution(dataDir, claim.requestId);
+        return result;
+      }
     }
     const prior = database
-      .prepare(`SELECT result FROM managed_commands WHERE ${key} AND phase='resolved'`)
+      .prepare(`SELECT result FROM managed_commands WHERE ${claimKey} AND phase='resolved'`)
       .get(...identity);
     if (typeof prior?.result !== "string") return;
     const recorded: unknown = JSON.parse(prior.result);

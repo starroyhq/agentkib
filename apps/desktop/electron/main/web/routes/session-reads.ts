@@ -14,6 +14,7 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_PREFIXES,
   managedAgentOf,
+  sessionProviderDeclaration,
   claudeUpdateSummariesRequested,
   withoutClaudeUpdateSummaries,
   type RemoteErrorCode,
@@ -458,7 +459,14 @@ export function matchSessionRead(
             }))
           : readFromSession(
               svc,
-              { operation: "queue-list", sessionId },
+              {
+                operation: "queue-list",
+                sessionId,
+                ...(svc.options.verifiedAntigravityManaged === true &&
+                  sessionProviderDeclaration(scope.agent)?.connection?.kind === "acp" && {
+                    deviceId: device.id,
+                  }),
+              },
               delivery,
               undefined,
               sessionRequiresReadDelivery(scope.agent),
@@ -522,6 +530,7 @@ export function matchSessionRead(
               ["pending", "claimed", "dispatched", "unknown"].includes(item.status)
                 ? { status: item.status }
                 : {}),
+              ...(!legacyCodex && item.archived === true && { archived: true }),
               ...(isOwnerWaitQueueEntry(item, workspaceId)
                 ? {
                     reason: item.reason,

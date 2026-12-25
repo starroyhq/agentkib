@@ -27,7 +27,9 @@ export function recordActivationWork(db: DatabaseSync, kind: string, owner: stri
   );
 }
 
-export function activationQueueKey(item: ClaudeHostWork) {
+export function activationQueueKey(
+  item: Pick<ClaudeHostWork, "id" | "originRequestId" | "requestId">,
+) {
   // Edits set a different origin request even if the queue item and its native ID are reused.
   return JSON.stringify([item.id, item.originRequestId ?? item.requestId]);
 }

@@ -10,6 +10,7 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 const owner = { sessionId: "lead", deviceId: "desktop-local", workspaceId: "workspace" };
 const worker = "worker";
@@ -227,7 +228,7 @@ describe("a Project Agent at its own usage limit", () => {
     await prepare(service);
     service.pause(owner.sessionId);
     const reports = ["a", "b", "c"].map((letter) => letter.repeat(9_000));
-    service.registry.update(owner.sessionId, (lead) => {
+    seedLeadFixture(service.registry, owner.sessionId, (lead) => {
       lead.pendingReports = reports;
     });
     service.resume(owner.sessionId, owner.deviceId);
@@ -438,7 +439,7 @@ describe("a Project Agent at its own usage limit", () => {
     );
     const before = runtime.open("boot");
     await prepare(before);
-    before.registry.update(owner.sessionId, (lead) => {
+    seedLeadFixture(before.registry, owner.sessionId, (lead) => {
       lead.paused = true;
       lead.reason = "usage-limit";
       lead.deliveringReports = ["in-flight batch"];

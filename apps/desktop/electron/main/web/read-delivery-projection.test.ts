@@ -65,6 +65,33 @@ it("rejects data and fields unrelated to the observed list", () => {
   ).toBe(false);
 });
 
+it("preserves the observed archive and never promotes its discard grant", () => {
+  const archived = {
+    ...row,
+    archived: true,
+    actions: { delete: { available: false } },
+  };
+  const observed = {
+    sessionId,
+    data: [
+      {
+        id: row.id,
+        archived: true,
+        input: [{ type: "text", text: row.text }],
+        actions: archived.actions,
+      },
+    ],
+  };
+  const projection = (item: object) =>
+    proveReadProjection({ sessionId, data: [item] }, observed, source("registered"), sessionId);
+  expect(projection(archived)).toMatchObject({ disclosureSafe: true, projectionConsistent: true });
+  expect(projection(row).projectionConsistent).toBe(false);
+  expect(
+    projection({ ...archived, actions: { delete: { available: true } } }).projectionConsistent,
+  ).toBe(false);
+  expect(projection({ ...archived, deviceId: "private" }).disclosureSafe).toBe(false);
+});
+
 it("allows a limited capability only when the projected queue features are unavailable", () => {
   const projected = {
     sessionId,

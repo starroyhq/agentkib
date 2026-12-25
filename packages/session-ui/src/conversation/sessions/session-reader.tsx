@@ -73,7 +73,11 @@ import {
   useConfirmedSessionInputs,
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
-import { registeredSessionQueue, sessionQueueNeedsResume } from "../../agents/session-queue";
+import {
+  queueItemOutstanding,
+  registeredSessionQueue,
+  sessionQueueNeedsResume,
+} from "../../agents/session-queue";
 import {
   claudeComposerWriteLock,
   writerCleanupRestartRequired,
@@ -501,7 +505,7 @@ function SessionReaderContent({
             abort.signal,
             queue,
           ),
-          present: queue.data.some((item) => item.status !== "dispatched"),
+          present: queue.data.some(queueItemOutstanding),
           paused: sessionQueueNeedsResume(queue),
         });
       },

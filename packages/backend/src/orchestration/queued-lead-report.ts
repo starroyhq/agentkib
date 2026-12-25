@@ -1,14 +1,18 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import { returnedLeadReportId } from "./lead-report-identities";
-import {
-  leadReportPauseAllows,
-  openReportBatch,
-  type QueuedReportRouting,
-} from "../report-delivery";
-import { hasWorkerReportRequest } from "../worker-report-ledger";
+import { leadReportPauseAllows, type QueuedReportRouting } from "../report-delivery";
+import { hasWorkerReportRequest, readWorkerReportRequestMembers } from "../worker-report-ledger";
+import { reportTransitionFacts } from "./report-transition-authority";
+import { authorizeReportDraftEffect } from "./lead-report-commit";
+import { consumeTransitionPermit, transitionAuthority } from "../sessions/transition-authority";
+import { controlReceiptFingerprint, stableJson } from "../sessions/control-fingerprint";
+import { queueFact, readQueueFact, type QueueEvidenceRow } from "../sessions/queue-evidence-row";
+import { readQueuePrivateEvidence } from "../sessions/queue-private-evidence";
+import { queueWorkLifecycle } from "../sessions/agy-legacy-queue-hold";
+import { serialQueueKey } from "../sessions/serial-queue-requests";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
@@ -37,13 +41,127 @@ export type QueuedLeadReport = {
   deviceId: string;
   generation: string;
   itemId: string;
+  attemptRequestId: string;
+  originRequestId: string;
   text: string;
   routing: QueuedReportRouting;
 };
 
+type ReportQueueScope = {
+  key: string;
+  agent: string;
+  workspaceId: string;
+  nativeId: string;
+};
+
 export interface QueuedLeadReportAuthority {
-  check(database: DatabaseSync, report: QueuedLeadReport): "send" | "return" | "drop";
-  return(report: QueuedLeadReport): (() => void) | void;
+  check(
+    database: DatabaseSync,
+    report: QueuedLeadReport,
+    scope: ReportQueueScope,
+    take: boolean,
+  ): "send" | "return" | "drop" | "hold";
+  return(report: QueuedLeadReport, database: DatabaseSync): (() => void) | void;
+}
+
+const executionMode = {
+  antigravity: "antigravity-acp-managed",
+  devin: "devin-print",
+  codex: "codex-managed",
+};
+
+function queuedReportCustody(
+  database: DatabaseSync,
+  report: QueuedLeadReport,
+  scope: ReportQueueScope,
+) {
+  const { sessionId, itemId, originRequestId, attemptRequestId } = report;
+  if (!Object.hasOwn(executionMode, scope.agent) || scope.key !== serialQueueKey(sessionId, scope))
+    return;
+  const mode = executionMode[scope.agent as keyof typeof executionMode];
+  const stored = database
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(scope.key);
+  const state = readQueueFact(typeof stored?.record === "string" ? stored.record : null);
+  if (state?.version !== 1 || !Array.isArray(state.work)) return;
+  const owners = state.work.map(queueFact).filter((item) => item?.id === itemId);
+  const item = owners[0];
+  if (
+    owners.length !== 1 ||
+    !item ||
+    item.kind !== "queue" ||
+    (item.status !== "pending" && item.status !== "claimed" && item.status !== "dispatched") ||
+    item.requestId !== attemptRequestId ||
+    item.originRequestId !== originRequestId ||
+    item.deviceId !== report.deviceId ||
+    item.input !== report.text
+  )
+    return;
+
+  const row = database
+    .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+    .get(originRequestId) as QueueEvidenceRow | undefined;
+  if (!row || row.session_id !== sessionId || row.phase !== "resolved" || row.claim_version !== 1)
+    return;
+  const evidence = readQueueFact(row.evidence);
+  const result = readQueueFact(row.result);
+  const submission = queueFact(result?.queuedSubmission);
+  const isAgy = mode === executionMode.antigravity;
+  const edited = evidence?.operation === "queue-update";
+  if (
+    !evidence ||
+    (evidence.operation !== "queue-add" && (!edited || isAgy)) ||
+    evidence.executionMode !== mode ||
+    evidence.workspaceId !== scope.workspaceId ||
+    evidence.projectAgentLeadCreatedAt !== report.generation ||
+    stableJson(evidence.projectAgentReportRouting ?? {}) !== stableJson(report.routing) ||
+    row.device_id !== (edited ? item.editedByDeviceId : item.originDeviceId) ||
+    result?.requestId !== originRequestId ||
+    result.sessionId !== sessionId ||
+    result.runtimeBootId !== evidence.runtimeBootId ||
+    result.accepted !== true ||
+    result.controlOutcome !== "accepted" ||
+    result.completed !== false ||
+    submission?.id !== itemId ||
+    submission.clientUserMessageId !== originRequestId ||
+    submission.status !== "pending" ||
+    typeof submission.requestId !== "string"
+  )
+    return;
+
+  const members = readWorkerReportRequestMembers(
+    database,
+    sessionId,
+    originRequestId,
+    report.text,
+    isAgy,
+  );
+  if (
+    isAgy &&
+    (transitionAuthority({
+      kind: "queue-lifecycle",
+      action: "advance",
+      lifecycle: queueWorkLifecycle(database, state.work, item, {
+        ...scope,
+        sessionId,
+        executionMode: mode,
+      }),
+    }).effect !== "allow" ||
+      !members?.length ||
+      !isDeepStrictEqual(item.workerReportIds, members) ||
+      readQueuePrivateEvidence(database, item, { ...scope, sessionId, executionMode: mode })
+        .status !== "verified")
+  )
+    return;
+  // Older providers also use this path for manually edited or unprojected reports.
+  // Where a current projection exists, it must agree with the currently stored edition.
+  if (members === undefined && hasWorkerReportRequest(database, sessionId, originRequestId)) return;
+  return {
+    revision: state.revision,
+    fingerprint: row.fingerprint,
+    members: members ?? [],
+    firstAttemptId: submission.requestId,
+  };
 }
 
 /** Independent briefings and quit reports keep their own queue rows. */
@@ -64,48 +182,111 @@ export function queuedLeadReportAuthority(options: {
   wake(id: string): void;
 }): QueuedLeadReportAuthority {
   return {
-    check(database, { sessionId, generation, deviceId, routing, text }) {
+    check(database, report, scope, take) {
+      const { sessionId, generation, deviceId, itemId, routing, text } = report;
+      // Unproven AGY custody stays on its original queue item even if the Lead is unavailable.
+      const agy =
+        scope &&
+        executionMode[scope.agent as keyof typeof executionMode] === executionMode.antigravity;
       const registry = options.registry(sessionId);
+      const lead = registry?.readReportLead(database, sessionId);
+      const provenCustody = agy && scope && queuedReportCustody(database, report, scope);
+      if (agy && !provenCustody) return "hold";
+      if (lead && lead.createdAt !== generation) return "drop";
       if (!registry) return "return";
-      const lead = registry.readReportLead(database, sessionId);
-      if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
-        return "drop";
-      return lead.deviceId === deviceId &&
+      if (!lead || lead.reason === "authorization-changed") return "drop";
+      if (!scope || (take && !database.isTransaction)) return "hold";
+      const ready =
+        lead.deviceId === deviceId &&
         leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
-        options.enabled(lead, { ...routing, text })
-        ? "send"
-        : "return";
+        options.enabled(lead, { ...routing, text });
+      const custody = provenCustody || queuedReportCustody(database, report, scope);
+      if (!custody) return "hold";
+      if (!ready) return "return";
+      if (!take) return "send";
+      const writes = ["report:take"];
+      const facts = reportTransitionFacts({
+        action: "take",
+        currentGeneration: lead.createdAt,
+        report: {
+          reportId: itemId,
+          text: controlReceiptFingerprint(text),
+          sourceLaneIds: routing.sourceLaneIds,
+        },
+        expectedReportId: itemId,
+        expectedReportIds: [itemId],
+        expectedGeneration: generation,
+        hasIndependentSource: true,
+        scope: [
+          sessionId,
+          generation,
+          lead.revision,
+          deviceId,
+          scope.key,
+          custody,
+          report.originRequestId,
+          report.attemptRequestId,
+          routing,
+        ],
+        writes,
+      });
+      const authority = transitionAuthority({ kind: "report", ...facts });
+      if (authority.effect !== "allow-take") return "hold";
+      consumeTransitionPermit(authority.permit, "take", facts.objectId, writes);
+      return "send";
     },
-    return(report) {
+    return(report, database) {
       const registry = options.registry(report.sessionId);
       if (!registry) throw new Error("report-pump-unavailable");
-      retainReturnedLeadReport(registry, report);
+      retainReturnedLeadReport(registry, report, database);
       return () => options.wake(report.sessionId);
     },
   };
 }
 
-export function retainReturnedLeadReport(registry: LeadRegistry, report: QueuedLeadReport): void {
+export function retainReturnedLeadReport(
+  registry: LeadRegistry,
+  report: QueuedLeadReport,
+  database: DatabaseSync,
+): void {
   const reportId = returnedLeadReportId(report.itemId);
-  try {
-    registry.updateReports(report.sessionId, (lead) => {
-      if (lead.createdAt !== report.generation || lead.reason === "authorization-changed") return;
-      const deliveries = (lead.reportDeliveries ??= []);
-      if (deliveries.some((entry) => entry.reportId === reportId)) return;
-      // Returned items are already due. Preserve their serial order without holding them
-      // behind an open batch. The pump still gives briefings and quit reports priority.
-      const open = openReportBatch(lead);
-      deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, {
-        ...report.routing,
-        reportId,
-        text: report.text,
+  const origin = queuedLeadReportOrigin(
+    database,
+    report.sessionId,
+    report.itemId,
+    report.originRequestId,
+  );
+  const returned = { ...report.routing, reportId, text: report.text };
+  const returnedToLead = registry.returnQueuedReport(
+    database,
+    report.sessionId,
+    returned,
+    report.generation,
+    (lead) => {
+      const facts = reportTransitionFacts({
+        action: "return",
+        currentGeneration: lead.createdAt,
+        expectedGeneration: report.generation,
+        report: returned,
+        expectedReportId: returnedLeadReportId(report.itemId),
+        expectedText: report.text,
+        expectedReportIds: [reportId],
+        hasIndependentSource: database.isTransaction && origin?.generation === report.generation,
+        scope: [
+          lead.sessionId,
+          lead.deviceId,
+          lead.createdAt,
+          lead.revision,
+          report.itemId,
+          report.originRequestId,
+          report.attemptRequestId,
+        ],
+        writes: ["report:delivery:insert"],
       });
-    });
-  } catch (error) {
-    // Role release can finish while the provider settles the refusal.
-    if (error instanceof Error && error.message === REMOTE_ERROR_CODES.leadUnavailable) return;
-    throw error;
-  }
+      return authorizeReportDraftEffect(database, lead, facts);
+    },
+  );
+  if (!returnedToLead) throw new Error("control-outcome-unconfirmed");
 }
 
 function parseRouting(value: unknown): QueuedReportRouting {

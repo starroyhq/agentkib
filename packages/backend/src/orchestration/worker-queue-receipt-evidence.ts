@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isObject } from "../orchestration-worker-state";
-
-export const serialQueuePrefix = "serial-session-queue:";
+import { serialQueuePrefix } from "../sessions/serial-queue-requests";
+export { serialQueuePrefix } from "../sessions/serial-queue-requests";
 
 type Slot = { id: string; origin: string; execution: string; device: string };
 export type WorkerQueueEvidence = {

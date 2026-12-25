@@ -1,5 +1,41 @@
 import { activityIdentifier, type AntigravityActivityHistory } from "./activity-evidence";
 import { textUpdate } from "./antigravity-frame-value";
+import type {
+  observeAcpWorkerTaskStart,
+  trackAcpWorkerReportPrompt,
+} from "../../acp-worker-report-prompt";
+import type { QueuedAcpDispatch } from "../../acp-prompt-attachments";
+import type { AntigravityPromptTerminal } from "./prompt-terminal";
+
+export type ReportableSend = {
+  queued?: QueuedAcpDispatch;
+  requestId: string;
+  accepted: Promise<boolean>;
+  onNativeUserMessage?: (id: string) => void;
+  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
+};
+export type ReportableTurn = ReportableSend & {
+  startedAt: number;
+  nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
+  prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
+  activity?: ReturnType<typeof watchAntigravityTurnActivity>;
+};
+export type AntigravityTurnObserver = {
+  watchActivity?(attemptId: string): (() => void) | undefined;
+  started?(requestId: string): void;
+  waiting(turnId: string): void;
+  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
+};
+
+export function fitsCompleteHistory(items: ReadonlyMap<string, Record<string, unknown>>): boolean {
+  if (items.size > 4096) return false;
+  let bytes = 0;
+  for (const item of items.values()) {
+    bytes += Buffer.byteLength(JSON.stringify(item), "utf8");
+    if (bytes > 1024 * 1024) return false;
+  }
+  return true;
+}
 
 /** This may refresh the Worker view, independent of native task or report receipts. */
 export function watchAntigravityTurnActivity(

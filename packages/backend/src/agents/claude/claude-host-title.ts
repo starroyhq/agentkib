@@ -8,3 +8,14 @@ export function claudeSessionTitle(name: unknown): string {
     throw new Error("invalid-session-name");
   return name;
 }
+
+export function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id: string } {
+  return (
+    !!row &&
+    typeof row === "object" &&
+    "id" in row &&
+    typeof row.id === "string" &&
+    "agent" in row &&
+    row.agent === "claude-code"
+  );
+}

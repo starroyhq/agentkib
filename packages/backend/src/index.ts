@@ -1,4 +1,4 @@
-import { leadReportTransferAdapter } from "./agents/lead-report-transfer-adapter";
+import { routeLeadReportTransfer } from "./agents/lead-report-transfer-adapter";
 import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
@@ -1071,6 +1071,7 @@ export class TypeScriptBackend {
             loadWebIfNeeded: () => (this.#webRead ? undefined : this.#withWebRead(() => undefined)),
             usesDsh: (id) => dshBridge.handles(id),
             usesManagedControl: (id) => codex(id) || devin(id) || antigravity(id),
+            usesAntigravity: antigravity,
             dshReports: this.#dshLeadReports,
             managedReports: this.#codexLeadReports,
           }),
@@ -2610,16 +2611,13 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
-      reportTransfer: leadReportTransferAdapter((id) => {
-        const provider = sessionProviderDeclaration(session(id)?.agent);
-        const terminal =
-          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
-        if (this.#claudeManaged && terminal)
-          return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
-        if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
-          return { kind: "message", reports: this.#dshLeadReports };
-        if (provider?.projectAgent?.lead)
-          return { kind: "message", reports: this.#codexLeadReports };
+      reportTransfer: routeLeadReportTransfer({
+        provider: (id) => sessionProviderDeclaration(session(id)?.agent),
+        bridge: () => this.#claudeBridge,
+        managed: () => this.#claudeManaged,
+        usesDsh: (id) => !!dsh(id),
+        dshReports: this.#dshLeadReports,
+        managedReports: this.#codexLeadReports,
       }),
       leadTransferred: (source, target) => {
         this.#claudeBridge?.leadChanged(source);

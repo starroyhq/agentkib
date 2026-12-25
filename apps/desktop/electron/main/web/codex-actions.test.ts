@@ -11,6 +11,7 @@ import {
 import { openReadDeliveryAuthority } from "@agentkib/backend/read-delivery-coordination";
 import { registeredReadDeliverySource } from "./read-delivery-fixture";
 import { WebClient, type SessionQueue } from "@agentkib/web-client";
+import { managedActionInputHash } from "./conversation-transport";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -312,6 +313,76 @@ it("projects queue contents without host paths", async () => {
     ...queue.data,
     paused: false,
     requiresResume: false,
+  });
+});
+
+it("preserves the Antigravity archive marker in desktop and paired queue results", async () => {
+  agent = "antigravity";
+  executionMode = "acp-managed";
+  const pairedDevice = await pair({ advancedControl: true, send: false });
+  const archive = {
+    id: "draft",
+    status: "unknown",
+    archived: true,
+    actions: { delete: { available: true } },
+  };
+  runtime.mockImplementation(async (input) => {
+    const { operation, requestId } = input as { operation: string; requestId?: string };
+    if (operation === "capabilities")
+      return {
+        sessionId: "session",
+        executionMode,
+        status,
+        features: { "queue-delete": { available: true } },
+      };
+    if (operation === "queue-delete")
+      return { accepted: true, completed: true, sessionId: "session", requestId };
+    if (operation !== "queue-list") return runtimeHandler(input);
+    return {
+      data: [
+        {
+          ...archive,
+          input: [
+            { type: "text", text: "Original draft" },
+            { type: "localImage", path: "/private/secret" },
+          ],
+        },
+        { id: "next", status: "pending", input: [{ type: "text", text: "New work" }] },
+      ],
+    };
+  });
+  const path = "/managed/queue?sessionId=session&agent=antigravity";
+  const expected = {
+    sessionId: "session",
+    paused: false,
+    requiresResume: false,
+    data: [
+      { ...archive, hasAttachments: true, text: "Original draft" },
+      { id: "next", status: "pending", hasAttachments: false, text: "New work" },
+    ],
+  };
+  expect(await service.localRequest(path)).toMatchObject({ status: 200, body: expected });
+  expect(await http(path)).toEqual({ status: 200, data: expected, cookie: undefined });
+
+  const body = {
+    sessionId: "session",
+    expectedRevision: 1,
+    queuedSubmissionId: archive.id,
+    operation: "queue-delete",
+    agent,
+    bootId,
+    requestId: randomUUID(),
+  };
+  const discarded = await http("/managed/action", body);
+  expect(discarded).toMatchObject({ status: 200, data: { accepted: true, completed: true } });
+  const writes = runtime.mock.calls.filter(
+    ([input]) => (input as { operation: string }).operation === "queue-delete",
+  );
+  expect(writes).toHaveLength(1);
+  expect(writes[0]![0]).toMatchObject({
+    deviceId: pairedDevice,
+    queuedSubmissionId: body.queuedSubmissionId,
+    publicInputHash: managedActionInputHash("queue-delete", body),
   });
 });
 

@@ -1,0 +1,731 @@
+{
+  "base": "5ea5873c16aa45b286f12d337a4019bb9d727a95",
+  "source_head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+  "method": "Isolated fixed archives, one invariant or documented redundant pair at a time, Vitest without either cache. Expected red is identified by selected individual titles and failing business assertions.",
+  "current_recipes": [
+    {
+      "name": "q11-d07-physical-roles",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 8,
+      "cases": [
+        {
+          "title": "settlement uses the complete same-queue relations / devin / origin / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / devin / origin / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / devin / attempt / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / devin / attempt / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / origin / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / origin / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / attempt / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / attempt / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+        }
+      ],
+      "effect": "caught",
+      "log": "q11-d07-physical-roles.json",
+      "sourceEdits": [
+        "sessions/serial-queue-dispatch.ts",
+        "sessions/queue-settlement-permit.ts",
+        "sessions/serial-queue-dispatch.ts"
+      ]
+    },
+    {
+      "name": "q11-d15-parent",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 1,
+      "cases": [
+        {
+          "title": "rejects a later same-transaction command claim after a settlement had cleared its item",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q11-d15-parent.json",
+      "sourceEdits": [
+        "sessions/queue-store-commit.ts"
+      ]
+    },
+    {
+      "name": "q11-d14-positive-liveness",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 4,
+      "cases": [
+        {
+          "title": "settlement uses the complete same-queue relations / devin / clean / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { version: 1, bootId: 'boot', …(8) } to deeply equal { version: 1, bootId: 'boot', …(8) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / devin / clean / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { version: 1, bootId: 'boot', …(8) } to deeply equal { version: 1, bootId: 'boot', …(8) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / clean / omitted",
+          "status": "failed",
+          "failure": "AssertionError: expected { version: 1, bootId: 'boot', …(8) } to deeply equal { version: 1, bootId: 'boot', …(8) }"
+        },
+        {
+          "title": "settlement uses the complete same-queue relations / deepseek-harness / clean / changed",
+          "status": "failed",
+          "failure": "AssertionError: expected { version: 1, bootId: 'boot', …(8) } to deeply equal { version: 1, bootId: 'boot', …(8) }"
+        }
+      ],
+      "effect": "caught",
+      "log": "q11-d14-positive-liveness.json",
+      "sourceEdits": [
+        "sessions/serial-queue-dispatch.ts"
+      ]
+    },
+    {
+      "name": "q12-d10-late-binding",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 2,
+      "cases": [
+        {
+          "title": "receipt ownership at the final write / prebound / submission",
+          "status": "failed",
+          "failure": "AssertionError: expected '{\"accepted\":true,\"completed\":true,\"co…' to be null // Object.is equality"
+        },
+        {
+          "title": "receipt ownership at the final write / prebound / tail",
+          "status": "failed",
+          "failure": "AssertionError: expected '{\"accepted\":true,\"completed\":true,\"co…' to be null // Object.is equality"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d10-late-binding.json",
+      "sourceEdits": [
+        "sessions/control-receipts.ts",
+        "sessions/control-receipts.ts"
+      ]
+    },
+    {
+      "name": "q12-d04-old-generation",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 1,
+      "cases": [
+        {
+          "title": "receipt ownership at the final write / prebound / new-transaction",
+          "status": "failed",
+          "failure": "AssertionError: expected '{\"accepted\":true,\"completed\":true,\"co…' to be null // Object.is equality"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d04-old-generation.json",
+      "sourceEdits": [
+        "sessions/control-receipts.ts"
+      ]
+    },
+    {
+      "name": "q12-d15-parent-boundaries",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 4,
+      "cases": [
+        {
+          "title": "verifies receipt ownership at the actual parent commit / batch",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / prepared",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / outer savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / shadowed savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d15-parent-boundaries.json",
+      "sourceEdits": [
+        "managed/managed-write-epoch.ts"
+      ]
+    },
+    {
+      "name": "q12-d07-later-writer",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 3,
+      "cases": [
+        {
+          "title": "withdrawal final request ownership / antigravity / blocked-later-writer",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        },
+        {
+          "title": "withdrawal final request ownership / devin / blocked-later-writer",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        },
+        {
+          "title": "withdrawal final request ownership / deepseek-harness / blocked-later-writer",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d07-later-writer.json",
+      "sourceEdits": [
+        "sessions/control-receipts.ts"
+      ]
+    },
+    {
+      "name": "q12-d07-late-trigger",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 3,
+      "cases": [
+        {
+          "title": "withdrawal final request ownership / antigravity / late-trigger",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        },
+        {
+          "title": "withdrawal final request ownership / devin / late-trigger",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        },
+        {
+          "title": "withdrawal final request ownership / deepseek-harness / late-trigger",
+          "status": "failed",
+          "failure": "AssertionError: expected false to be true // Object.is equality"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d07-late-trigger.json",
+      "sourceEdits": [
+        "sessions/control-receipts.ts"
+      ]
+    },
+    {
+      "name": "q12-d07-valid-self-tail",
+      "head": "a89d4c81c5220929ccf20ac1bd68e1ec0f063226",
+      "exit": 1,
+      "expectedFailures": 3,
+      "cases": [
+        {
+          "title": "withdrawal final request ownership / antigravity / closed",
+          "status": "failed",
+          "failure": "AssertionError: expected [ { …(12) }, { …(12) } ] to deeply equal [ { …(12) } ]"
+        },
+        {
+          "title": "withdrawal final request ownership / devin / closed",
+          "status": "failed",
+          "failure": "AssertionError: expected [ { …(12) }, { …(12) } ] to deeply equal [ { …(12) } ]"
+        },
+        {
+          "title": "withdrawal final request ownership / deepseek-harness / closed",
+          "status": "failed",
+          "failure": "AssertionError: expected [ { …(12) }, { …(12) } ] to deeply equal [ { …(12) } ]"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d07-valid-self-tail.json",
+      "sourceEdits": [
+        "sessions/queue-evidence-snapshot.ts"
+      ]
+    },
+    {
+      "name": "q12-d07-json-escape",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "exit": 1,
+      "expectedFailures": 1,
+      "cases": [
+        {
+          "title": "resolves only decoded queue references when scanning receipt numbers / escaped value",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function finish] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d07-json-escape.json",
+      "sourceEdits": [
+        "sessions/queue-evidence-snapshot.ts"
+      ]
+    }
+  ],
+  "registered_consumer_recipes": [
+    {
+      "id": "private.admit",
+      "source": "packages/backend/src/sessions/queue-personal-send.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "admit-root",
+      "title": "reconstructs the current send edition: current",
+      "failure": "Error: control-outcome-unconfirmed"
+    },
+    {
+      "id": "private.edit",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "edit-chain",
+      "title": "reconstructs the current queue-add edition: current",
+      "failure": "Error: control-outcome-unconfirmed"
+    },
+    {
+      "id": "private.reopen",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "tail",
+      "title": "reconstructs the current send edition: conflicting tail digest",
+      "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+    },
+    {
+      "id": "private.prepare",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "dispatch-edition",
+      "title": "checks send dispatch hop 0: edition reopen",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "private.dispatch-handoff",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "dispatch-commitment",
+      "title": "seals antigravity's first upgraded attempt: fingerprint after ticket",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "private.settle",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "private-settlement-edition",
+      "title": "checks queue-add dispatch hop 2: fingerprint after write",
+      "failure": "AssertionError: expected '' to be 'Final' // Object.is equality"
+    },
+    {
+      "id": "private.renumber",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "private.renumber",
+      "title": "replaces a pre-claim refusal only when the provider attests the actual attempt",
+      "failure": "AssertionError: expected { …(2) } to match object { …(2) }"
+    },
+    {
+      "id": "private.withdraw",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "withdrawal",
+      "title": "keeps a withdrawn queue-add one-way when its pre-withdrawal row reappears",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.admit",
+      "source": "packages/backend/src/sessions/queue-personal-send.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.admit",
+      "title": "validates the proposed item identifier and original receipt together",
+      "failure": "AssertionError: expected { accepted: true, …(6) } to match object { accepted: false, …(1) }"
+    },
+    {
+      "id": "queue.reserve-numbers",
+      "source": "packages/backend/src/sessions/queue-evidence-snapshot.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue-retained-numbers",
+      "title": "withholds a withdrawn command number when only its root tail still exists",
+      "failure": "AssertionError: expected false to be true // Object.is equality"
+    },
+    {
+      "id": "queue.publish",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.publish",
+      "title": "does not publish or claim a pending ID that already has a command receipt",
+      "failure": "AssertionError: expected [ { …(8) } ] to match object [ { next: null } ]"
+    },
+    {
+      "id": "queue.prepare",
+      "source": "packages/backend/src/sessions/serial-queue-reservation.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue-prepare-runtime",
+      "title": "rejects the wrong request at queue.prepare, then prepares and sends for the rightful request",
+      "failure": "Error: promise resolved \"{ accepted: true, …(4) }\" instead of rejecting"
+    },
+    {
+      "id": "queue.replay",
+      "source": "packages/backend/src/sessions/control-receipts.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "replay-remove-proof",
+      "title": "replays queue refusals from SQLite after a restart makes the operations valid",
+      "failure": "Error: promise resolved \"{ accepted: false, …(7) }\" instead of rejecting"
+    },
+    {
+      "id": "queue.edit",
+      "source": "packages/backend/src/sessions/serial-session-queue.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.edit",
+      "title": "checks three-item transitions peer uses tail attempt / claimed=false / edit",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.reorder",
+      "source": "packages/backend/src/sessions/serial-session-queue.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.reorder",
+      "title": "checks three-item transitions peer uses tail attempt / claimed=false / reorder",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.dispatch",
+      "source": "packages/backend/src/sessions/serial-session-queue.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "actual-dispatch-mark",
+      "title": "settles the positive preflight through a real permit and command transaction",
+      "failure": "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality"
+    },
+    {
+      "id": "queue.settle",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "private-settlement-edition",
+      "title": "checks send dispatch hop 2: fingerprint after write",
+      "failure": "AssertionError: expected '' to be 'Final' // Object.is equality"
+    },
+    {
+      "id": "queue.withdraw",
+      "source": "packages/backend/src/sessions/serial-session-queue.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.withdraw",
+      "title": "checks three-item transitions peer uses tail attempt / claimed=false / withdraw",
+      "failure": "Error: control-outcome-unconfirmed"
+    },
+    {
+      "id": "queue.clean-attachments",
+      "source": "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "legacy-withdrawal",
+      "title": "checks send attachment custody after withdraw with wrong reverse origin",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.legacy-withdrawal",
+      "source": "packages/backend/src/sessions/personal-queue-attempt-facts.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "legacy-withdrawal",
+      "title": "checks send attachment custody after withdraw with wrong reverse origin",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.legacy-acp-admission",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "released-acp-encoding",
+      "title": "honors released antigravity admission without restoring a withdrawn intention",
+      "failure": "AssertionError: unchanged: expected false to be true // Object.is equality"
+    },
+    {
+      "id": "queue.legacy-text-withdrawal",
+      "source": "packages/backend/src/sessions/queue-private-evidence.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "withdrawal-reverse",
+      "title": "honors released deepseek-harness admission without restoring a withdrawn intention",
+      "failure": "AssertionError: withdrawn: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.resume",
+      "source": "packages/backend/src/sessions/serial-session-queue.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.resume",
+      "title": "does not let explicit resume erase the missing origin pause evidence",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "queue.release-permit",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.release-permit",
+      "title": "releases only the claimed attempt owned by the expired permit (different attempt)",
+      "failure": "AssertionError: expected [ { …(12) } ] to deeply equal [ { …(12) } ]"
+    },
+    {
+      "id": "queue.restore-report",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "queue.restore-report",
+      "title": "delivers returned reports in their serial queue order after resume",
+      "failure": "AssertionError: expected undefined to deeply equal [ 'First report', 'Second report' ]"
+    },
+    {
+      "id": "queue.refusal-without-claim",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "refusal",
+      "title": "preflight / unwritten / erased / none",
+      "failure": "Error: control-outcome-unconfirmed"
+    },
+    {
+      "id": "migration.prepare",
+      "source": "packages/backend/src/agents/claude/claude-host-state.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "migration.prepare",
+      "title": "binds migrated custody to the current edit (2, none)",
+      "failure": "AssertionError: expected [] to deeply equal [ [ 'Second', false ] ]"
+    },
+    {
+      "id": "migration.settle",
+      "source": "packages/backend/src/sessions/serial-queue-dispatch.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "migration.settle",
+      "title": "binds migrated custody to the current edit (2, lose latest after write)",
+      "failure": "AssertionError: expected true to be false // Object.is equality"
+    },
+    {
+      "id": "runtime-row-guard",
+      "source": "packages/backend/src/managed/transition-write-sink.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "runtime-row-guard",
+      "title": "rejects an indirect SQL write through the managed callback even when an ordinary update is allowed",
+      "failure": "AssertionError: expected [Function] to throw error including 'managed-record-permit-required' but got 'control-outcome-unconfirmed'"
+    },
+    {
+      "id": "runtime-rollback-live",
+      "source": "packages/backend/src/orchestration-registry.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "runtime-rollback-live",
+      "title": "delivers a transferred unattempted AGY report only with its handoff: temporary live failure followed by take rollback",
+      "failure": "AssertionError: expected [] to deeply equal [ [ 'queue-add', …(1) ] ]"
+    },
+    {
+      "id": "runtime-take-edition",
+      "source": "packages/backend/src/orchestration/queued-lead-report.ts",
+      "head": "1d7539e9e978ce56d107fc5469a50ff81934513b",
+      "probe": "runtime-take-edition",
+      "title": "takes an AGY report only against its committed edition, original receipt and members",
+      "failure": "AssertionError: expected 'send' to be 'hold' // Object.is equality"
+    }
+  ],
+  "projection": {
+    "source_head": "2be818487; optimized collateral on 5e4e583e6",
+    "independent": [
+      {
+        "name": "partial-card-owner",
+        "exit": 1,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a foreign workspace between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits withdraw independently of a foreign lead between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a foreign workspace between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a foreign lead between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "name": "late-owner-recheck",
+        "exit": 0,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a late ownership change between queue work and dispatch cards",
+            "result": "passed",
+            "first": null
+          },
+          {
+            "title": "commits settle independently of a late ownership change between queue work and dispatch cards",
+            "result": "passed",
+            "first": null
+          }
+        ]
+      },
+      {
+        "name": "postwrite-card-check",
+        "exit": 1,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a projection side write between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a projection side write between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "name": "reject-edited-preimage",
+        "exit": 1,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a edited between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a edited between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "name": "crossed-owner",
+        "exit": 1,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a crossed mapping between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a crossed mapping between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "name": "late-owner-recheck-composite",
+        "exit": 1,
+        "cases": [
+          {
+            "title": "commits withdraw independently of a late ownership change between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "commits settle independently of a late ownership change between queue work and dispatch cards",
+            "result": "failed",
+            "first": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      }
+    ],
+    "optimized_collateral": [
+      {
+        "title": "commits withdraw independently of a projection side write between queue work and dispatch cards",
+        "status": "passed",
+        "failure": null
+      },
+      {
+        "title": "commits withdraw independently of a another card side write between queue work and dispatch cards",
+        "status": "failed",
+        "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+      },
+      {
+        "title": "commits settle independently of a projection side write between queue work and dispatch cards",
+        "status": "passed",
+        "failure": null
+      },
+      {
+        "title": "commits settle independently of a another card side write between queue work and dispatch cards",
+        "status": "failed",
+        "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+      }
+    ]
+  },
+  "savepoint_boundaries": [
+    {
+      "name": "q12-d15-parent-boundaries",
+      "head": "a912400b80a755fabe323ffd22f412aa7280460d",
+      "exit": 1,
+      "expectedFailures": 5,
+      "cases": [
+        {
+          "title": "verifies receipt ownership at the actual parent commit / batch",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / prepared",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / outer savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / shadowed savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        },
+        {
+          "title": "verifies receipt ownership at the actual parent commit / quoted savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d15-parent-boundaries.json",
+      "sourceEdits": [
+        "managed/managed-write-epoch.ts"
+      ]
+    },
+    {
+      "name": "q12-d15-quoted-name",
+      "head": "a912400b80a755fabe323ffd22f412aa7280460d",
+      "exit": 1,
+      "expectedFailures": 1,
+      "cases": [
+        {
+          "title": "verifies receipt ownership at the actual parent commit / quoted savepoint",
+          "status": "failed",
+          "failure": "AssertionError: expected [Function commit] to throw an error"
+        }
+      ],
+      "effect": "caught",
+      "log": "q12-d15-quoted-name.json",
+      "sourceEdits": [
+        "managed/managed-write-epoch.ts"
+      ]
+    }
+  ]
+}

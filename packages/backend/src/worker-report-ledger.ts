@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "./sessions/queue-evidence-commit";
 import { readWorkerReportTurnSources, workerTurnReportId } from "./orchestration-turn-sources";
 import { isDeepStrictEqual } from "node:util";
 import type { Lead } from "./orchestration-registry";
@@ -60,6 +61,7 @@ export function rememberWorkerReport(
   };
   write(dataDir, (database) => {
     database.exec(TABLES);
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [delivery.reportId, view]);
     database
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
       .run(sessionId, delivery.reportId, JSON.stringify(view));
@@ -120,6 +122,11 @@ export function bindWorkerReportMessageInTransaction(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
     );
     if (!reportIds.every((id) => count.get(sessionId, id))) return false;
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [
+      proof,
+      reportIds,
+      fingerprint(text),
+    ]);
     database
       .prepare("INSERT OR IGNORE INTO worker_report_messages VALUES(?,?,?,?,?)")
       .run(sessionId, proof.type, proof.id, fingerprint(text), JSON.stringify(reportIds));
@@ -153,6 +160,11 @@ export function copyWorkerReportRequestProofInTransaction(
   text: string,
 ): void {
   try {
+    authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [
+      sourceRequestId,
+      targetRequestId,
+      fingerprint(text),
+    ]);
     database
       .prepare(
         `INSERT OR IGNORE INTO worker_report_messages
@@ -214,15 +226,14 @@ export function anchorWorkerReportMessage(
     return false;
   }
   return Boolean(
-    write(
-      dataDir,
-      (database) =>
-        database
-          .prepare(
-            "INSERT OR IGNORE INTO worker_report_messages SELECT session_id,?,?,fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
-          )
-          .run(proof.type, proof.id, sessionId, requestId).changes,
-    ),
+    write(dataDir, (database) => {
+      authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [proof, requestId]);
+      return database
+        .prepare(
+          "INSERT OR IGNORE INTO worker_report_messages SELECT session_id,?,?,fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
+        )
+        .run(proof.type, proof.id, sessionId, requestId).changes;
+    }),
   );
 }
 
@@ -251,6 +262,87 @@ export function hasWorkerReportRequest(
        LIMIT 1`,
     )
     .get(sessionId, editedQueueItemId);
+}
+
+/** Compare an activation attempt to its original report body inside the same ledger snapshot. */
+export function hasStagedReportView(database: DatabaseSync, sessionId: string, reportId: string) {
+  return (
+    !!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_deliveries'").get() &&
+    !!database
+      .prepare("SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+      .get(sessionId, reportId)
+  );
+}
+
+export function workerReportAttemptProof(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  report: ReportDelivery,
+  requireExactMembers = false,
+): "missing" | "matches" | "conflict" {
+  if (!hasWorkerReportRequest(database, sessionId, requestId)) return "missing";
+  const exact = database.prepare(
+    "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+  );
+  const key = [sessionId, requestId] as const;
+  try {
+    if (
+      requireExactMembers &&
+      database
+        .prepare(
+          "SELECT 1 FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? LIMIT 1 OFFSET 1",
+        )
+        .get(...key)
+    )
+      return "conflict";
+    const row = exact.get(...key, fingerprint(report.text));
+    const ids: unknown = typeof row?.report_ids === "string" && JSON.parse(row.report_ids);
+    if (Array.isArray(ids)) {
+      const expected = report.verifyTarget?.reportIds ?? [report.reportId];
+      // An empty view can prove an unaliased body, but cannot identify a transferred alias.
+      const plain = !report.verifyTarget || report.verifyTarget.requestId === report.reportId;
+      if (
+        (!requireExactMembers && !ids.length && expected.length === 1 && plain) ||
+        isDeepStrictEqual(ids, expected)
+      )
+        return "matches";
+    }
+  } catch {
+    // Damaged existing proof cannot be substituted with the older missing-proof format.
+  }
+  return "conflict";
+}
+
+export function readWorkerReportRequestMembers(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  text: string,
+  exact = false,
+): readonly string[] | undefined {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_messages'").get())
+    return;
+  const rows = database
+    .prepare(
+      `SELECT fingerprint,report_ids FROM worker_report_messages
+       WHERE session_id=? AND proof_type='request' AND proof_id=?${exact ? " LIMIT 2" : " AND fingerprint=?"}`,
+    )
+    .all(...(exact ? [sessionId, requestId] : [sessionId, requestId, fingerprint(text)]));
+  const row = rows.length === 1 ? rows[0] : undefined;
+  if (row?.fingerprint !== fingerprint(text) || typeof row.report_ids !== "string") return;
+  try {
+    const ids: unknown = JSON.parse(row.report_ids);
+    if (
+      Array.isArray(ids) &&
+      ids.every((id): id is string => typeof id === "string" && id.length > 0) &&
+      new Set(ids).size === ids.length &&
+      ids.every((id) => hasStagedReportView(database, sessionId, id))
+    )
+      return ids;
+  } catch {
+    // Damaged members cannot prove custody of the report.
+  }
 }
 
 export function readWorkerReportMessageIds(
@@ -321,15 +413,14 @@ export function transferWorkerReportViews(
     "INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)",
   );
   for (const id of ids) {
+    authorizeQueueEvidenceWrite("retain", target, target, [source, id, requestId]);
     copy.run(target, source, id);
-    emptyView.run(
-      target,
-      id,
-      JSON.stringify({
-        reportId: id,
-        parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
-      }),
-    );
+    const empty = JSON.stringify({
+      reportId: id,
+      parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
+    });
+    authorizeQueueEvidenceWrite("retain", target, target, [id, requestId, empty]);
+    emptyView.run(target, id, empty);
   }
   bindWorkerReportMessageInTransaction(
     database,
@@ -400,6 +491,7 @@ export function reconcileTransferredView(
   requestId: string,
 ): void {
   if (report.attempted || report.verifyTarget) return;
+  if (!database.isTransaction) throw new Error("control-outcome-unconfirmed");
   database.exec("SAVEPOINT transferred_view");
   try {
     reconcileStagedView(database, lead, report, requestId);
@@ -473,9 +565,20 @@ function reconcileStagedView(
     });
   // Keep the batch identity and all receipts and fingerprints. An empty view
   // still identifies a report for queue authorization, but carries no card.
+  const nextView = JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] });
+  authorizeQueueEvidenceWrite("retain", lead.sessionId, lead.sessionId, [
+    lead.createdAt,
+    lead.revision,
+    requestId,
+    report.reportId,
+    staged.view,
+    nextView,
+  ]);
   database
-    .prepare("UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=?")
-    .run(JSON.stringify({ reportId: report.reportId, parts: verified ? remaining : [] }), ...key);
+    .prepare(
+      "UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=? AND view=?",
+    )
+    .run(nextView, ...key, staged.view);
 }
 
 function collectView(

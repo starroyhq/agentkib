@@ -15,6 +15,7 @@ export type QueueScheduleIntent =
 export type QueueScheduleCommit = {
   verify: () => boolean;
   consume: () => void;
+  release: () => void;
 };
 
 const writeSets = {
@@ -26,6 +27,7 @@ const issuedFor = new WeakMap<
   TransitionPermit,
   { database: DatabaseSync; live: () => boolean; recheck?: (before: ClaudeHostState) => boolean }
 >();
+const stagedFor = new WeakMap<TransitionPermit, DatabaseSync>();
 let authorityRegistered = false;
 
 /** The scheduler owns attestation of permits derived from live queue evidence. */
@@ -65,6 +67,8 @@ export function consumeQueueSchedulePermit(
   const action = intent.action === "claim" ? "prepare" : "handoff";
   const subject = queueScheduleSubject(scope, state, item, intent.request);
   const verify = () => issued.live() && issued.recheck?.(state) !== false && issued.live();
+  if (stagedFor.has(intent.permit)) throw new Error("transition-permit-mismatch");
+  stagedFor.set(intent.permit, database);
   return {
     verify,
     consume: () => {
@@ -75,7 +79,9 @@ export function consumeQueueSchedulePermit(
         writeSets[action],
       );
       issuedFor.delete(intent.permit);
+      stagedFor.delete(intent.permit);
       return true;
     },
+    release: () => stagedFor.delete(intent.permit),
   };
 }

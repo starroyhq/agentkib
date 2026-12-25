@@ -1344,32 +1344,37 @@ export function beginQueueStoreCommit(
     commit() {
       if (committed) throw refusals();
       committed = true;
-      return completeQueueWriteAction(database, scope, actionRequestId, () => {
-        if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
-          throw refusals();
-        if (withdrawal)
-          return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
-        const write = () => {
-          const written = writeQueueStoreRecord(database, scope, previous, verified);
-          if (scheduleCommits.length)
-            afterCommit = () => scheduleCommits.forEach(({ consume }) => consume());
-          return written;
-        };
-        if (!settlement) return write();
-        const operation = settlement;
-        // Bind early evidence, the queue row, and final attribution to one SQL effect.
-        return withQueueWriteAction(database, () => {
-          if (!operation.check(false)) throw refusals();
-          operation.writeReceipt();
-          const written = write();
-          const verify = () => {
-            if (!operation.check(true)) throw refusals();
+      try {
+        return completeQueueWriteAction(database, scope, actionRequestId, () => {
+          if (!live() || !lastStage() || !checks.every((check) => check()) || !lastStage())
+            throw refusals();
+          if (withdrawal)
+            return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
+          const write = () => {
+            const written = writeQueueStoreRecord(database, scope, previous, verified);
+            if (scheduleCommits.length)
+              afterCommit = () => scheduleCommits.forEach(({ consume }) => consume());
+            return written;
           };
-          verify();
-          requireManagedWriteOnCommit(database, verify);
-          return written;
+          if (!settlement) return write();
+          const operation = settlement;
+          // Bind early evidence, the queue row, and final attribution to one SQL effect.
+          return withQueueWriteAction(database, () => {
+            if (!operation.check(false)) throw refusals();
+            operation.writeReceipt();
+            const written = write();
+            const verify = () => {
+              if (!operation.check(true)) throw refusals();
+            };
+            verify();
+            requireManagedWriteOnCommit(database, verify);
+            return written;
+          });
         });
-      });
+      } catch (error) {
+        scheduleCommits.forEach(({ release }) => release());
+        throw error;
+      }
     },
     afterCommit() {
       const callback = afterCommit;

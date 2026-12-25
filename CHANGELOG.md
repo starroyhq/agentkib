@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.41.1
+
+### English
+
+- Fixed transcript ordering: live Worker reports and paginated history now merge in chronological order. Newer live entries could previously appear before older history pages in long sessions.
+- The composer no longer displays verbose status text banners (sending echoes, queue state lines, processing notices). Genuinely blocked states are expressed by the disabled input itself, with the reason kept to a short tooltip. The underlying permission and queue logic is unchanged.
+- Quote preview corrections: hovering a single-character quote no longer misattributes its source, and switching card nesting depth no longer triggers a React error.
+- Linux minimal environments: session ownership checks now degrade gracefully when the process table is unavailable, instead of surfacing raw errors.
+- Queue settlement reliability: withdrawal receipts and queue state changes now commit in the same transaction, and queue write tickets are consumed exactly once per committed transaction. Failed commits no longer lose legitimate retries.
+- Devin sessions re-verify session-library read permission on cache hits instead of trusting a stale grant.
+- Fedora RPM packaging declares its process-table dependency explicitly, fixing the release pipeline for minimal base images.
+- Companion mobile client: this release carries no mobile changes; the mobile client ships separately.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0411).
+
+### 简体中文
+
+- 修复转录时序：实时 Worker 汇报与分页历史现按时间顺序归并。此前在长会话中较新的实时条目可能出现在较旧的历史页之前。
+- 输入区不再显示大段状态文字条（发送中回声、队列状态、处理提示）。真正受阻的状态由输入框禁用本身表达，原因保留在简短 tooltip。底层许可与队列逻辑不变。
+- 引用预览修正：悬停单字符引文不再错误归因来源；切换卡片嵌套深度不再触发 React 错误。
+- Linux 精简环境：进程表不可用时，会话归属核验现在优雅降级，不再裸抛原始错误。
+- 队列结算可靠性：撤回回执与队列状态变更现在同一事务提交，队列写入票按已提交事务恰好消费一次。提交失败不再丢失合法重试。
+- Devin 会话在缓存命中时复核会话库读取权限，不再信赖过期授权。
+- Fedora RPM 打包显式声明进程表依赖，修复精简基础镜像上的发布流水线。
+- 手机伴随客户端：本版无手机端变更，手机客户端单独发布。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0411)。
+
+### 繁體中文
+
+- 修復轉錄時序：即時 Worker 回報與分頁歷史現按時間順序歸併。此前在長對話中較新的即時條目可能出現在較舊的歷史頁之前。
+- 輸入區不再顯示大段狀態文字條（傳送中回聲、佇列狀態、處理提示）。真正受阻的狀態由輸入框禁用本身表達，原因保留在簡短 tooltip。底層許可與佇列邏輯不變。
+- 引用預覽修正：懸停單字元引文不再錯誤歸因來源；切換卡片嵌套深度不再觸發 React 錯誤。
+- Linux 精簡環境：進程表不可用時，對話歸屬核驗現在優雅降級，不再裸拋原始錯誤。
+- 佇列結算可靠性：撤回回執與佇列狀態變更現在同一事務提交，佇列寫入票按已提交事務恰好消費一次。提交失敗不再遺失合法重試。
+- Devin 對話在快取命中時複核對話庫讀取權限，不再信賴過期授權。
+- Fedora RPM 打包顯式聲明進程表依賴，修復精簡基礎映像上的發佈流水線。
+- 手機伴隨用戶端：本版無手機端變更，手機用戶端單獨發佈。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0411)。
+
+### 日本語
+
+- 転写の時系列を修正：ライブ Worker レポートとページング済み履歴が時系列順にマージされるようになりました。以前は長いセッションで新しいライブ項目が古い履歴ページの前に表示されることがありました。
+- 入力欄の冗長なステータステキスト（送信中エコー、キュー状態、処理通知）を廃止しました。真にブロックされた状態は入力欄の無効化自体で表現し、理由は短いツールチップに保持します。基盤の許可およびキューロジックに変更はありません。
+- 引用プレビューの修正：1文字の引用にホバーした際の誤った帰属表示を修正し、カードのネスト深度切替時の React エラーを解消しました。
+- Linux 最小環境：プロセステーブルが利用できない場合、セッション所有権チェックが生のエラーを出さずにグレースフルに低下するようになりました。
+- キュー決済の信頼性：撤回レシートとキュー状態変更が同一トランザクションでコミットされるようになり、キュー書き込みチケットはコミット済みトランザクションごとに厳密に1回消費されます。コミット失敗時に正当なリトライが失われなくなりました。
+- Devin セッションはキャッシュヒット時にセッションライブラリの読み取り権限を再検証し、古い許可に依存しなくなりました。
+- Fedora RPM パッケージがプロセステーブル依存を明示的に宣言し、最小ベースイメージでのリリースパイプラインを修正しました。
+- モバイル Companion：本リリースにモバイルの変更はありません。モバイルクライアントは個別にリリースされます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0411)をご覧ください。
+
 ## 0.41.0
 
 ### English

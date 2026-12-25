@@ -327,6 +327,46 @@ it("requires a serial managed receipt to retain its physical queue owner", async
   ).toThrow("request-id-reused-with-different-input");
 });
 
+it("closes the ownership boundary in both directions", async () => {
+  const noRoot = mkdtempSync(join(tmpdir(), "agentkib-no-queue-root-"));
+  onTestFinished(() => rmSync(noRoot, { recursive: true, force: true }));
+  const noRootRequest = randomUUID();
+  persistScheduledClaimFixture(noRoot, noRootRequest, sessionId, "h".repeat(64), deviceId, {
+    operation: "send",
+    executionMode,
+    serialQueueBound: true,
+  });
+  expect(() => dispatchManagedCommand(noRoot, noRootRequest)).toThrow(
+    "request-id-reused-with-different-input",
+  );
+
+  const ordinary = mkdtempSync(join(tmpdir(), "agentkib-ordinary-receipt-"));
+  onTestFinished(() => rmSync(ordinary, { recursive: true, force: true }));
+  const ordinaryRequest = randomUUID();
+  persistScheduledClaimFixture(ordinary, ordinaryRequest, sessionId, "i".repeat(64), deviceId, {
+    operation: "send",
+    executionMode,
+  });
+  expect(() => dispatchManagedCommand(ordinary, ordinaryRequest)).not.toThrow();
+
+  const wrong = await fixture();
+  const wrongItem = wrong.queue.stateStore.peek(wrong.scope.key)!.work[0]!;
+  persistScheduledClaimFixture(
+    wrong.root,
+    wrongItem.requestId,
+    sessionId,
+    "j".repeat(64),
+    deviceId,
+    { operation: "send", executionMode, serialQueueBound: true },
+  );
+  seedSerialQueueFixture(wrong.queue.stateStore, wrong.scope.key, (state) => {
+    state.work[0]!.requestId = randomUUID();
+  });
+  expect(() => dispatchManagedCommand(wrong.root, wrongItem.requestId)).toThrow(
+    "request-id-reused-with-different-input",
+  );
+});
+
 it("observes permit timing through the real schedule-dispatch provider path", async () => {
   const f = await realDispatchFixture(false);
   const [listed] = await f.queue.scheduleList();

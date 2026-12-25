@@ -21,12 +21,15 @@ export function assertPersistedScheduledControlOwnership(
   const deviceId = typeof claim.device_id === "string" ? claim.device_id : null;
   const evidence = readQueueFact(typeof claim.evidence === "string" ? claim.evidence : null);
   if (!requestId || !sessionId) return;
+  // Ordinary provider receipts deliberately stay on the legacy compatibility
+  // path. Only a claim observed inside the serial scheduler carries this bit.
+  if (evidence?.serialQueueBound !== true) return;
   if (
     !database
       .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_host_states'")
       .get()
   )
-    return;
+    throw new Error("request-id-reused-with-different-input");
   if (
     evidence?.operation !== "send" ||
     !["devin-print", "acp-managed", "antigravity-acp-managed", "dsh-follower"].includes(
@@ -63,6 +66,6 @@ export function assertPersistedScheduledControlOwnership(
     if (item) matches.push(row.session_id);
   }
 
-  if (!roots.length) return;
+  if (!roots.length) throw new Error("request-id-reused-with-different-input");
   if (matches.length !== 1) throw new Error("request-id-reused-with-different-input");
 }

@@ -287,7 +287,8 @@ it("observes permit timing through the real schedule-dispatch provider path", as
     expectedRevision: listed!.revision,
     itemId: item.itemId,
   });
-  expect(readQueueSchedulePermitConsumption(item.requestId)).toBeGreaterThanOrEqual(0);
+  const beforeDispatchConsumption = readQueueSchedulePermitConsumption(item.requestId);
+  expect(beforeDispatchConsumption).toBeGreaterThanOrEqual(0);
   await expect(
     f.queue.schedule({
       operation: "schedule-dispatch",
@@ -300,7 +301,21 @@ it("observes permit timing through the real schedule-dispatch provider path", as
       permitId: prepared.permitId,
     }),
   ).resolves.toMatchObject({ accepted: true });
-  expect(readQueueSchedulePermitConsumption(item.requestId)).toBeGreaterThanOrEqual(1);
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption + 1);
+  const afterCommitConsumption = readQueueSchedulePermitConsumption(item.requestId);
+  await expect(
+    f.queue.schedule({
+      operation: "schedule-dispatch",
+      sessionId,
+      requestId: item.requestId,
+      deviceId,
+      runtimeBootId,
+      expectedRevision: listed.revision,
+      itemId: item.itemId,
+      permitId: prepared.permitId,
+    }),
+  ).rejects.toThrow("schedule-permit-unavailable");
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(afterCommitConsumption);
   f.close();
 });
 

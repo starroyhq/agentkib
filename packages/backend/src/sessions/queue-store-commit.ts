@@ -109,7 +109,11 @@ export type QueueStoreIntent =
   | { action: "pause" | "resume"; control?: ControlBinding }
   | { action: "migration"; requestId: string }
   | { action: "activate"; itemIds: ReadonlySet<string> }
-  | { action: "withdraw-worker"; origins: ReadonlyMap<string, string> }
+  | {
+      action: "withdraw-worker";
+      origins: ReadonlyMap<string, string>;
+      receipts: ReadonlyMap<string, string>;
+    }
   | { action: "normalize"; bootId: string };
 
 type NativeQueueStoreIntent = {
@@ -1072,6 +1076,7 @@ function validQueueEffect(
             !fieldsOnly(prior, item, ["status", "input", "withdrawnBy"])
           )
             return false;
+          if (!intent.receipts.has(origin)) return false;
           maySettle.add(origin);
           allowSettlement(prior);
           break;
@@ -1427,7 +1432,7 @@ export function commitQueueStoreChange(
     JSON.parse(previous) as ClaudeHostState,
   );
   commit.stage(state, intent);
-  commit.commit();
+  if (!commit.commit()) throw refusals();
 }
 
 export function deleteQueueStoreRecord(database: DatabaseSync, sessionId: string): void {

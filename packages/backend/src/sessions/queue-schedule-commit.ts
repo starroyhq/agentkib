@@ -14,7 +14,7 @@ export type QueueScheduleIntent =
 /** A schedule permit is consumed at the physical queue-row write, not at staging. */
 export type QueueScheduleCommit = {
   verify: () => boolean;
-  consume: () => boolean;
+  consume: () => void;
 };
 
 const writeSets = {
@@ -68,7 +68,6 @@ export function consumeQueueSchedulePermit(
   return {
     verify,
     consume: () => {
-      if (!verify()) return false;
       consumeTransitionPermit(
         intent.permit,
         action === "prepare" ? "queue-store-claim" : "queue-store-handoff",

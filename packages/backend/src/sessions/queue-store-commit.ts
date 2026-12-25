@@ -1215,11 +1215,13 @@ export function beginQueueStoreCommit(
   // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
   const scheduleCommits: QueueScheduleCommit[] = [];
+  const schedulePermits = new WeakSet<TransitionPermit>();
   let settlement: ReturnType<typeof consumeQueueSettlementPermit> | undefined;
   let actionRequestId: string | undefined;
   let lastStage = live;
   let stageNumber = 0;
   let committed = false;
+  let afterCommit: (() => void) | undefined;
   let withdrawal: QueueWithdrawalCommit | undefined;
   function stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
     if (committed || !live() || !lastStage()) throw refusals();
@@ -1253,6 +1255,8 @@ export function beginQueueStoreCommit(
         if (!intent || !validQueueEffect(database, scope, before, after, intent, currentBoot?.()))
           throw refusals();
         if (intent.action === "claim" || intent.action === "handoff") {
+          if (schedulePermits.has(intent.permit)) throw refusals();
+          schedulePermits.add(intent.permit);
           const schedule = consumeQueueSchedulePermit(database, scope, before, intent);
           checks.push(schedule.verify);
           scheduleCommits.push(schedule);
@@ -1346,9 +1350,9 @@ export function beginQueueStoreCommit(
         if (withdrawal)
           return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
         const write = () => {
-          const written = writeQueueStoreRecord(database, scope, previous, verified, () => {
-            if (!scheduleCommits.every(({ consume }) => consume())) throw refusals();
-          });
+          const written = writeQueueStoreRecord(database, scope, previous, verified);
+          if (scheduleCommits.length)
+            afterCommit = () => scheduleCommits.forEach(({ consume }) => consume());
           return written;
         };
         if (!settlement) return write();
@@ -1366,6 +1370,11 @@ export function beginQueueStoreCommit(
           return written;
         });
       });
+    },
+    afterCommit() {
+      const callback = afterCommit;
+      afterCommit = undefined;
+      callback?.();
     },
   };
 }

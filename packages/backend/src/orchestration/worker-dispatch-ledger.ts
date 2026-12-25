@@ -468,6 +468,10 @@ export function bindWorkerDispatchQueueItem(
   dispatchId: string,
   workId: string,
 ): boolean {
+  if (
+    !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'").get()
+  )
+    return false;
   const card = db
     .prepare(
       `SELECT request_id FROM worker_dispatches

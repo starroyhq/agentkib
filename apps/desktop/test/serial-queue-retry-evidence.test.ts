@@ -20,6 +20,7 @@ import {
   type SerialQueueTarget,
 } from "../../../packages/backend/src/sessions/serial-queue-requests";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
 const sessionId = "retry-session";
@@ -213,25 +214,32 @@ it.each(["delegated", "report"] as const)(
     const request = f.command(f.queue, "queue-add", { text: "Assigned intent" });
     if (delegated) {
       const laneId = randomUUID();
-      registry.registerWorkers(
-        leadId,
-        () => [
-          {
-            id: laneId,
-            sessionId,
-            name: "worker",
-            agent: providers.quota,
-            workspaceId,
-            policyId: null,
-            title: null,
-            createdAt,
-            reportedTurns: [],
-            lastReport: null,
-          },
-        ],
-        null,
+      const worker = {
+        id: laneId,
+        sessionId,
+        name: "worker",
+        agent: providers.quota,
+        workspaceId,
+        policyId: null,
+        title: null,
+        createdAt,
+        reportedTurns: [],
+        lastReport: null,
+      } as const;
+      registry.registerWorkers(leadId, () => [worker], null);
+      const lead = registry.get(leadId)!;
+      const ledger = new WorkerDispatchLedger(registry, vi.fn());
+      onTestFinished(() => ledger.close());
+      const remember = ledger.registerTask(
+        lead,
+        worker,
+        request as { requestId: string; operation: "queue-add"; text: string },
+        undefined,
+        String(request.text).length,
+        undefined,
       );
-      registry.rememberWorkerTask(leadId, laneId, String(request.requestId));
+      expect(remember).toBeDefined();
+      remember!();
     }
     const report = delegated ? undefined : { beforeDispatch() {}, canQueueReport: () => true };
     expect(await f.queue.control(request, delegated, report)).toMatchObject({ accepted: true });

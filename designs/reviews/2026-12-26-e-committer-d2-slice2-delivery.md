@@ -32,6 +32,17 @@
 调用方失败处理时，相应拒绝断言转红。此前代理夹具中把多个请求号拼接为一号的做法
 不作为证据。
 
+## #1238 复审研判
+
+复审的 `no such table: worker_dispatches` 不是合法生产路径。生产委派入口先经
+`OrchestrationService.#send` 的 `WorkerDispatchLedger.registerTask(...); remember()`，
+该调用在进入 `managedControl(... delegated=true)` 前创建 `worker_dispatches` 卡，随后
+`SerialSessionQueue.control` 才写入队列项。因此委派 queue-add 的绑定校验适用范围没有
+无卡例外。复审中失败的历史夹具只登记了 `orchestration_worker_tasks`，没有模拟上述物理
+派工卡。已将 `serial-session-queue.test.ts`、`serial-queue-retry-evidence.test.ts` 和
+`orchestration.test.ts` 的委派夹具改为真实 `WorkerDispatchLedger.registerTask` 入口，
+并保留本文件的无卡、错请求号、错设备拒绝测试。
+
 ## 验证
 
 - 定向回归：`serial-queue-delegation-evidence.test.ts` 与

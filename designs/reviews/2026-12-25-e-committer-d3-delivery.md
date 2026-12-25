@@ -29,7 +29,7 @@
 
 ## 验证
 
-- `pnpm --filter @agentkib/desktop exec vitest run test/serial-queue-commit-binding.test.ts --reporter=dot`：19/19
+- `pnpm --filter @agentkib/desktop exec vitest run test/serial-queue-commit-binding.test.ts --reporter=dot`：20/20
 - 相邻回归：`serial-session-queue.test.ts`、`control-receipt-transaction-shapes.test.ts`、`managed-ledger-io.test.ts`：通过
 - `pnpm typecheck`：backend、desktop、web 通过
 - `oxfmt`：改动文件通过

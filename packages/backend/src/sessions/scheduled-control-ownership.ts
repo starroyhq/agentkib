@@ -21,7 +21,7 @@ export function assertPersistedScheduledControlOwnership(
   const deviceId = typeof claim.device_id === "string" ? claim.device_id : null;
   const evidence = readQueueFact(typeof claim.evidence === "string" ? claim.evidence : null);
   if (!requestId || !sessionId) return;
-  // Ordinary provider receipts deliberately stay on the legacy compatibility
+  // Ordinary provider receipts deliberately stay on the legacy compatibility path.
   // path. Only a claim observed inside the serial scheduler carries this bit.
   if (evidence?.serialQueueBound !== true) return;
   if (

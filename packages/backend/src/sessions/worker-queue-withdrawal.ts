@@ -69,14 +69,14 @@ function withdrawLaneQueue(
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
     WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
       AND (? IS NULL OR task.request_id=?)
-      AND command.session_id=? AND command.phase IN ('dispatched','resolved')
+      AND command.session_id=? AND command.phase IN ('prepared','dispatched','resolved')
       AND CASE WHEN json_valid(command.evidence)
         THEN json_extract(command.evidence,'$.operation')='queue-add'
           AND json_extract(command.evidence,'$.executionMode') IN ('claude-managed','codex-managed','devin-print','antigravity-acp-managed')
           AND ((?=0 AND task.source='worker-send') OR
             (task.source='host-forwarded' AND json_extract(command.evidence,'$.executionMode')='claude-managed'))
       END
-      AND CASE WHEN json_valid(command.result) THEN json_type(command.result,'$.accepted')='true'
+      AND CASE WHEN command.phase='prepared' THEN 1 ELSE json_valid(command.result) AND json_type(command.result,'$.accepted')='true'
         AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END`)
     .all(
       leadId,
@@ -103,7 +103,7 @@ function withdrawLaneQueue(
       json_extract(command.evidence,'$.nativeId') AS nativeId
       FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
       WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.turn_id IS NULL
-        AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('dispatched','resolved')
+        AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('prepared','dispatched','resolved')
         AND CASE WHEN json_valid(command.evidence) THEN json_extract(command.evidence,'$.operation')='queue-add' END`);
   const prefix = `${serialQueuePrefix}${session}:`;
   const states = database
@@ -111,9 +111,7 @@ function withdrawLaneQueue(
     WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)
     ORDER BY session_id`)
     .all(session, prefix, `${prefix}\uffff`, prefix) as { session_id: string; record: string }[];
-  const settle =
-    database.prepare(`UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?)
-    WHERE request_id=?`);
+  const settle = new Map<string, string>();
   const withdrawn: WithdrawnTask[] = [];
   for (const row of states) {
     const state = readWithdrawalState(row.record);
@@ -229,9 +227,9 @@ function withdrawLaneQueue(
         controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
         reason,
       };
-      settle.run(
-        JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),
+      settle.set(
         origin.requestId,
+        JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),
       );
       if (prepared) {
         authorizeQueueEvidenceWrite("withdrawal", item.requestId, attempt!.request_id, [
@@ -240,14 +238,14 @@ function withdrawLaneQueue(
           attempt,
           refusal,
         ]);
-        settle.run(
+        settle.set(
+          item.requestId,
           JSON.stringify({
             ...refusal,
             requestId: item.requestId,
             sessionId: session,
             runtimeBootId: state.bootId,
           }),
-          item.requestId,
         );
       }
       settledOrigins.set(item.id, origin.requestId);
@@ -256,9 +254,17 @@ function withdrawLaneQueue(
     if (settledOrigins.size) {
       state.settledRequests = state.settledRequests.slice(-200);
       state.revision++;
+      const writeReceipt = database.prepare(
+        "UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?) WHERE request_id=? AND phase IN ('prepared','dispatched','resolved')",
+      );
+      for (const [requestId, result] of settle) {
+        if (writeReceipt.run(result, requestId).changes !== 1)
+          throw new Error("control-outcome-unconfirmed");
+      }
       commitQueueStoreChange(database, row.session_id, row.record, state, {
         action: "withdraw-worker",
         origins: settledOrigins,
+        receipts: settle,
       });
     }
   }

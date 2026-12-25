@@ -5778,6 +5778,12 @@ it.each(["same generation", "changed generation"] as const)(
     if (shape === "same generation") {
       expect(second).toMatchObject({ accepted: true });
       expect(prompts).toHaveLength(1);
+      const thirdStart = f.writes.length;
+      const third = await sendSharedFixture(f.web, sessionId);
+      expect(third).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(
+        f.writes.slice(thirdStart).filter(({ method }) => method === "session/prompt"),
+      ).toHaveLength(0);
     } else {
       expect(second).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
       expect(prompts).toHaveLength(0);

@@ -121,7 +121,7 @@ export async function replaceAntigravityResident<T>(
   let reserved = false;
   let attaching = false;
   let settled = false;
-  let settlementFailed = false;
+  let retryAvailable = false;
   const settle = (recheck?: () => void, verifySource?: () => unknown) => {
     if (!reserved) return;
     // The caller may consult other ledger-backed host state.
@@ -138,7 +138,7 @@ export async function replaceAntigravityResident<T>(
         if (result.changes !== 1) throw unconfirmed();
       });
     } catch (error) {
-      settlementFailed = true;
+      retryAvailable = true;
       throw error;
     }
     settled = true;
@@ -260,15 +260,15 @@ export async function replaceAntigravityResident<T>(
       retry: (recheck, verifySource) => {
         try {
           if (settled) return true;
-          if (!attaching || !settlementFailed) return false;
+          if (!attaching || !retryAvailable) return false;
+          retryAvailable = false;
           settle(recheck, verifySource);
-          settlementFailed = false;
           return settled;
         } catch {
           return false;
         }
       },
-      canRetry: () => settlementFailed,
+      canRetry: () => retryAvailable,
     });
   } catch (error) {
     // An acknowledged close counts even if reconnect was fenced before writing.

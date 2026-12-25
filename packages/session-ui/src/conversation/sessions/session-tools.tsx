@@ -840,7 +840,6 @@ export function SessionTools({
                 <OperationRow>
                   <p role="status" className="text-xs text-muted-foreground">
                     {copy.queueReleased}
-                    {!!activeQueueItems.length && <> {copy.queueLastKnown}</>}
                   </p>
                 </OperationRow>
               ) : queueBlocked ? (
@@ -858,15 +857,6 @@ export function SessionTools({
                   </OperationRow>
                 )
               )}
-              {!queueReleased &&
-                !queueFresh &&
-                !!(activeQueueItems.length || archivedQueueItems.length) && (
-                  <OperationRow>
-                    <p role="status" className="text-xs text-muted-foreground">
-                      {copy.queueLastKnown}
-                    </p>
-                  </OperationRow>
-                )}
               {(queuePaused || !stopPausesQueue) && (
                 <OperationRow className="flex-wrap gap-2">
                   {queuePaused && (

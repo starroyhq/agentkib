@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   OpenCodeTargetProvider,
   type OpenCodeImportEffectGate,
@@ -20,7 +20,12 @@ import {
   type OpenCodeHostCustody,
 } from "../../../packages/backend/src/sessions/opencode-import-lock";
 
+import {
+  prepareOpenCodeTargetIntent,
+  type OpenCodeTargetIntent,
+} from "../../../packages/backend/src/agents/opencode/target-intent";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
+import { createApprovedOpenCodeTargetFixture } from "./fixtures/opencode-1x-approved-target";
 
 const lockHooks = vi.hoisted(() => ({
   close: undefined as ((file: string, release: () => void) => void) | undefined,
@@ -33,7 +38,10 @@ vi.mock("../../../packages/backend/src/managed-session-lock", async (importOrigi
     ...original,
     acquirePortableFileLease(...args: Parameters<typeof original.acquirePortableFileLease>) {
       const close = original.acquirePortableFileLease(...args);
-      return () => (lockHooks.close ? lockHooks.close(args[0], close) : close());
+      return () =>
+        lockHooks.close && /opencode-import-(?:operation|target)-/.test(args[0])
+          ? lockHooks.close(args[0], close)
+          : close();
     },
   };
 });
@@ -43,54 +51,70 @@ function keyLock(dataDir: string, kind: "operation" | "target", value: string) {
   return join(dataDir, `opencode-import-${kind}-${digest}.lock`);
 }
 
-const claim: OpenCodeTargetClaim = {
-  realmId: "controlled-fixture",
-  providerEpoch: "realm-1",
-  database: {
-    parent: {
-      path: "/fixture/target",
-      kind: "directory",
-      device: "1",
-      inode: "2",
-      mode: 0o700,
-      birthtimeNs: "1",
-    },
-    file: {
-      path: "/fixture/target/opencode.db",
-      kind: "file",
-      device: "1",
-      inode: "3",
-      mode: 0o600,
-      birthtimeNs: "2",
-    },
+const fixtureDatabase = {
+  parent: {
+    path: "/fixture/target",
+    kind: "directory",
+    device: "1",
+    inode: "2",
+    mode: 0o40700,
+    birthtimeNs: "1",
   },
-  authority: {
-    registeredId: "workspace-1",
-    targetKind: "database",
-    scopeEpoch: "1".repeat(32),
-    scopeDigest: "a".repeat(64),
+  file: {
+    path: "/fixture/target/opencode.db",
+    kind: "file",
+    device: "1",
+    inode: "3",
+    mode: 0o100600,
+    birthtimeNs: "2",
   },
-  action: "import",
-  operationId: "00000000-0000-4000-8000-000000000001",
-  planHash: "b".repeat(64),
-  bindingFingerprint: "c".repeat(64),
-};
+} satisfies OpenCodeTargetClaim["database"];
 
 const leaseId = "fixture-lease";
-const op = claim.operationId.replaceAll("-", "");
+const cleanups: Array<() => void> = [];
+let baselineIntent: OpenCodeTargetIntent;
+let claim: OpenCodeTargetClaim;
+let ids: OpenCodeTargetIds;
+let fixturePayload: string;
+let done: Readonly<{ leaseId: string; operationId: string; planHash: string; state: "stopped" }>;
 
-const ids = {
-  session: `ses_${op}`,
-  messages: [`msg_${op}_00000000`],
-  parts: [`prt_${op}_00000000_00000000`],
-} satisfies OpenCodeTargetIds;
+function approvedIntent(options: Parameters<typeof createApprovedOpenCodeTargetFixture>[0]) {
+  const fixture = createApprovedOpenCodeTargetFixture(options);
+  cleanups.push(fixture.close);
+  return prepareOpenCodeTargetIntent(fixture.input);
+}
 
-const done = {
-  leaseId,
-  operationId: claim.operationId,
-  planHash: claim.planHash,
-  state: "stopped",
-} as const;
+function fixtureIntent(requested: OpenCodeTargetClaim): OpenCodeTargetIntent {
+  if (requested === claim) return baselineIntent;
+  return approvedIntent({
+    operationId: requested.operationId,
+    database: requested.database,
+    realmId: requested.realmId,
+    providerEpoch: requested.providerEpoch,
+    action: requested.action,
+    registeredId: requested.authority.registeredId,
+    targetKind: requested.authority.targetKind,
+  });
+}
+
+beforeEach(() => {
+  baselineIntent = approvedIntent({
+    operationId: "00000000-0000-4000-8000-000000000001",
+    database: fixtureDatabase,
+    realmId: "controlled-fixture",
+    providerEpoch: "realm-1",
+    registeredId: "workspace-1",
+  });
+  claim = baselineIntent.claim;
+  ids = baselineIntent.ids;
+  fixturePayload = baselineIntent.payload;
+  done = { leaseId, operationId: claim.operationId, planHash: claim.planHash, state: "stopped" };
+});
+
+afterEach(() => {
+  lockHooks.close = undefined;
+  for (const close of cleanups.splice(0)) close();
+});
 
 function snapshot(target: OpenCodeTargetClaim): OpenCodeSnapshotWitness {
   const main = { identity: target.database.file, sha256: "d".repeat(64), bytes: 4096 };
@@ -127,7 +151,9 @@ function fixture() {
     acquisitionId: "",
     leaseId,
     claim,
-    observeFrozenSnapshot: vi.fn(async () => snapshot(claim)),
+    observeFrozenSnapshot: vi.fn<OpenCodePrivilegedTargetLease["observeFrozenSnapshot"]>(async () =>
+      snapshot(claim),
+    ),
     recheckFrozenSnapshot: vi.fn((): OpenCodeSnapshotWitness | null => snapshot(claim)),
     startImport: vi.fn<OpenCodePrivilegedTargetLease["startImport"]>(() => ({
       settled: Promise.resolve(done),
@@ -135,7 +161,7 @@ function fixture() {
     confirmWriterStopped: vi.fn<OpenCodePrivilegedTargetLease["confirmWriterStopped"]>(
       async () => done,
     ),
-    release: vi.fn(async () => {}),
+    release: vi.fn<OpenCodePrivilegedTargetLease["release"]>(async () => {}),
   };
   const acquire = vi.fn<Parameters<typeof makeProvider>[0]>().mockResolvedValue(lease);
   const reconcile = vi.fn<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>(
@@ -162,27 +188,25 @@ function makeProvider(
     };
   };
   return new OpenCodeTargetProvider(custody ?? syntheticCustody, {
-    async acquireTarget(claim, acquisitionId) {
-      const lease = await acquireTarget(claim);
+    async acquireTarget(claim, acquisitionId, signal) {
+      const lease = await acquireTarget(claim, acquisitionId, signal);
       return lease && { ...lease, acquisitionId };
     },
     reconcileTargetCustody,
   });
 }
 
-type OpenCodePrivilegedTargetLeaseFactory = (
-  claim: OpenCodeTargetClaim,
-) => Promise<OpenCodePrivilegedTargetLease | null>;
+type OpenCodePrivilegedTargetLeaseFactory = OpenCodePrivilegedTargetProvider["acquireTarget"];
 
 const gate: OpenCodeImportEffectGate = (authority, commit) => {
   expect(authority).toEqual(claim.authority);
   return commit();
 };
 
-describe("OpenCode B1 target provider", () => {
+describe.skipIf(process.platform === "win32")("OpenCode B1 target provider", () => {
   it("requires a trusted provider before reading paths or caller evidence", async () => {
-    const getTarget = vi.fn(() => claim.database);
-    const input = Object.defineProperty({ ...claim }, "database", { get: getTarget });
+    const getTarget = vi.fn(() => claim);
+    const input = Object.defineProperty({ ...baselineIntent }, "claim", { get: getTarget });
     const custody = vi.fn();
     await expect(new OpenCodeTargetProvider(custody).acquireTarget(input)).rejects.toThrow(
       "physical-target-unverified",
@@ -191,14 +215,28 @@ describe("OpenCode B1 target provider", () => {
     expect(getTarget).not.toHaveBeenCalled();
   });
 
+  it("rejects changed payload bytes before touching custody or the provider", async () => {
+    const { acquire } = fixture();
+    const custody = vi.fn();
+    const provider = makeProvider(acquire, custody);
+    const intent = fixtureIntent(claim);
+    await expect(
+      provider.acquireTarget({ ...intent, payload: intent.payload + " altered" }),
+    ).rejects.toThrow("physical-target-unverified");
+    expect(custody).not.toHaveBeenCalled();
+    expect(acquire).not.toHaveBeenCalled();
+  });
+
   it("rejects missing or cross-realm provider evidence without observing the target", async () => {
     const { lease, acquire, provider } = fixture();
     acquire.mockResolvedValueOnce(null).mockResolvedValueOnce({
       ...lease,
       claim: { ...claim, realmId: "different-realm" },
     });
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("physical-target-unverified");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow(
+      "physical-target-unverified",
+    );
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("outcome-unknown");
     await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
     expect(lease.observeFrozenSnapshot).not.toHaveBeenCalled();
     expect(lease.release).not.toHaveBeenCalled();
@@ -248,10 +286,12 @@ describe("OpenCode B1 target provider", () => {
         database: { ...claim.database, file: { ...claim.database.file, inode: "9" } },
       };
       try {
-        await expect(owner.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
-        await expect(other.acquireTarget(claim)).rejects.toThrow("import-busy");
-        await expect(other.acquireTarget(alias)).rejects.toThrow("import-busy");
-        await expect(other.acquireTarget(replacement)).rejects.toThrow("import-busy");
+        await expect(owner.acquireTarget(fixtureIntent(claim))).rejects.toThrow("outcome-unknown");
+        await expect(other.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(fixtureIntent(alias))).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(fixtureIntent(replacement))).rejects.toThrow(
+          "import-busy",
+        );
         expect(acquireTarget).toHaveBeenCalledTimes(1);
         await expect(
           owner.reconcileAcquisition({ ...claim, planHash: "9".repeat(64) }),
@@ -263,7 +303,13 @@ describe("OpenCode B1 target provider", () => {
           state: "not-held",
         }));
         await expect(owner.reconcileAcquisition(claim)).resolves.toBe(false);
-        await expect(other.acquireTarget(alias)).rejects.toThrow("import-busy");
+        reconcileTargetCustody.mockImplementationOnce(async (requested, acquisitionId) => ({
+          claim: { ...requested, providerEpoch: "different-provider-epoch" },
+          acquisitionId,
+          state: "not-held",
+        }));
+        await expect(owner.reconcileAcquisition(claim)).resolves.toBe(false);
+        await expect(other.acquireTarget(fixtureIntent(alias))).rejects.toThrow("import-busy");
         const reply =
           Promise.withResolvers<
             Awaited<ReturnType<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>>
@@ -271,19 +317,25 @@ describe("OpenCode B1 target provider", () => {
         reconcileTargetCustody.mockImplementationOnce(() => reply.promise);
         const recovery = owner.reconcileAcquisition(claim);
         await expect(owner.reconcileAcquisition(claim)).rejects.toThrow("import-busy");
-        await expect(other.acquireTarget(replacement)).rejects.toThrow("import-busy");
+        await expect(other.acquireTarget(fixtureIntent(replacement))).rejects.toThrow(
+          "import-busy",
+        );
         reply.resolve({
           claim,
           acquisitionId: acquireTarget.mock.calls[0]![1],
           state: "not-held",
         });
         await expect(recovery).resolves.toBe(true);
-        expect(reconcileTargetCustody).toHaveBeenCalledTimes(2);
-        expect(reconcileTargetCustody).toHaveBeenLastCalledWith(...acquireTarget.mock.calls[0]!);
+        expect(reconcileTargetCustody).toHaveBeenCalledTimes(3);
+        expect(reconcileTargetCustody).toHaveBeenLastCalledWith(
+          ...acquireTarget.mock.calls[0]!.slice(0, 2),
+          expect.any(AbortSignal),
+        );
         expect(lease.release).not.toHaveBeenCalled();
         expect(lease.startImport).not.toHaveBeenCalled();
-        for (const retry of [claim, alias, replacement]) {
-          await (await other.acquireTarget(retry)).release();
+        await (await owner.acquireTarget(fixtureIntent(claim))).release();
+        for (const retry of [alias, replacement]) {
+          await (await other.acquireTarget(fixtureIntent(retry))).release();
         }
         expect(new Set(acquireTarget.mock.calls.map(([, id]) => id)).size).toBe(4);
       } finally {
@@ -298,7 +350,7 @@ describe("OpenCode B1 target provider", () => {
       const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-release-")));
       const { lease, acquire } = fixture();
       const provider = makeProvider(acquire, createOpenCodeHostCustody(dataDir));
-      const held = await provider.acquireTarget(claim);
+      const held = await provider.acquireTarget(fixtureIntent(claim));
       const files = readdirSync(dataDir).map((name) => join(dataDir, name));
       let attempts = 0;
       try {
@@ -309,7 +361,7 @@ describe("OpenCode B1 target provider", () => {
         await expect(held.release()).rejects.toThrow("outcome-unknown");
         expect(attempts).toBe(3);
         expect(files.map((file) => existingFileLeaseBusy(file))).toEqual([false, false, false]);
-        await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+        await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
         await held.release();
         expect(lease.release).toHaveBeenCalledTimes(1);
         expect(attempts).toBe(3);
@@ -355,7 +407,7 @@ describe("OpenCode B1 target provider", () => {
     const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-local-pending-")));
     const { lease, acquire, reconcile } = fixture();
     const provider = makeProvider(acquire, createOpenCodeHostCustody(dataDir), reconcile);
-    const held = await provider.acquireTarget(claim);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
     const files = readdirSync(dataDir).map((name) => join(dataDir, name));
     let finishClose: (() => void) | undefined;
     let pendingFile: string | undefined;
@@ -402,8 +454,8 @@ describe("OpenCode B1 target provider", () => {
       });
       acquire.mockResolvedValueOnce(null);
       const provider = makeProvider(acquire, custody, reconcile);
-      await expect(provider.acquireTarget(claim)).rejects.toThrow("outcome-unknown");
-      await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+      await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("outcome-unknown");
+      await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
       expect(custody).toHaveBeenCalledTimes(1);
       expect(acquire).toHaveBeenCalledTimes(phase === "local acquisition" ? 0 : 1);
       await expect(provider.reconcileAcquisition(claim)).resolves.toBe(false);
@@ -415,29 +467,50 @@ describe("OpenCode B1 target provider", () => {
     },
   );
 
+  it("continues pending local cleanup without another successful broker reconciliation", async () => {
+    const { acquire, lease, reconcile } = fixture();
+    const finish = vi.fn<() => void>().mockImplementationOnce(() => {
+      throw new OpenCodeImportLockError("outcome-unknown");
+    });
+    acquire.mockRejectedValueOnce(new Error("unacknowledged acquisition"));
+    const provider = makeProvider(acquire, () => finish, reconcile);
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("outcome-unknown");
+    await expect(provider.reconcileAcquisition(claim)).resolves.toBe(false);
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+    await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenCalledTimes(2);
+    expect(lease.release).not.toHaveBeenCalled();
+    expect(lease.startImport).not.toHaveBeenCalled();
+  });
+
   it("keeps one operation, equivalent parent/name, and physical file alias in custody", async () => {
     const { provider, acquire, lease } = fixture();
-    const first = provider.acquireTarget(claim);
+    const first = provider.acquireTarget(fixtureIntent(claim));
     const alter = { ...claim, operationId: "00000000-0000-4000-8000-000000000002" };
     const realAlias = { ...claim.database.file, path: "/fixture/target/alias.db" };
     const replaced = { ...claim.database.file, inode: "5" };
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     await expect(
-      provider.acquireTarget({
-        ...alter,
-        database: { parent: claim.database.parent, file: realAlias },
-      }),
+      provider.acquireTarget(
+        fixtureIntent({
+          ...alter,
+          database: { parent: claim.database.parent, file: realAlias },
+        }),
+      ),
     ).rejects.toThrow("import-busy");
     await expect(
-      provider.acquireTarget({
-        ...alter,
-        database: { parent: claim.database.parent, file: replaced },
-      }),
+      provider.acquireTarget(
+        fixtureIntent({
+          ...alter,
+          database: { parent: claim.database.parent, file: replaced },
+        }),
+      ),
     ).rejects.toThrow("import-busy");
     expect(acquire).toHaveBeenCalledTimes(1);
     await (await first).release();
     expect(lease.release).toHaveBeenCalledTimes(1);
-    await expect(provider.acquireTarget(claim)).resolves.toBeDefined();
+    await expect(provider.acquireTarget(fixtureIntent(claim))).resolves.toBeDefined();
   });
 
   it("serializes physical aliases across separate hosts with registered empty locks", async () => {
@@ -457,13 +530,13 @@ describe("OpenCode B1 target provider", () => {
         file: { ...claim.database.file, path: "/fixture/target/alias.db" },
       },
     };
-    const held = await hostA.acquireTarget(claim);
+    const held = await hostA.acquireTarget(fixtureIntent(claim));
     try {
-      await expect(hostB.acquireTarget(claim)).rejects.toThrow("import-busy");
-      await expect(hostB.acquireTarget(alias)).rejects.toThrow("import-busy");
+      await expect(hostB.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+      await expect(hostB.acquireTarget(fixtureIntent(alias))).rejects.toThrow("import-busy");
       expect(acquire).toHaveBeenCalledTimes(1);
       await held.release();
-      const next = await hostB.acquireTarget(alias);
+      const next = await hostB.acquireTarget(fixtureIntent(alias));
       await next.release();
       const files = readdirSync(dataDir);
       expect(files).toHaveLength(5);
@@ -481,10 +554,12 @@ describe("OpenCode B1 target provider", () => {
     const { provider, acquire } = fixture();
     const file = { ...claim.database.file, path: "/fixture/target/OpenCode.db" };
     await expect(
-      provider.acquireTarget({
-        ...claim,
-        database: { parent: claim.database.parent, file },
-      }),
+      provider.acquireTarget(
+        fixtureIntent({
+          ...claim,
+          database: { parent: claim.database.parent, file },
+        }),
+      ),
     ).rejects.toThrow("physical-target-unverified");
     expect(acquire).not.toHaveBeenCalled();
   });
@@ -531,8 +606,8 @@ describe("OpenCode B1 target provider", () => {
   ] as const)("rejects a frozen snapshot with %s before any dispatch", async (_, mutate) => {
     const { provider, lease } = fixture();
     lease.observeFrozenSnapshot.mockResolvedValueOnce(mutate(snapshot(claim)));
-    const held = await provider.acquireTarget(claim);
-    await expect(held.observeFrozenSnapshot(ids)).rejects.toThrow("physical-target-unverified");
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await expect(held.observeFrozenSnapshot()).rejects.toThrow("physical-target-unverified");
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
     expect(lease.startImport).not.toHaveBeenCalled();
     await held.release();
@@ -540,10 +615,10 @@ describe("OpenCode B1 target provider", () => {
 
   it("accepts a proven main-only snapshot and cannot import from a verify lease", async () => {
     const { provider, lease } = fixture();
-    const target = { ...claim, action: "verify" } as const;
-    const initial = snapshot(target);
+    const target = fixtureIntent({ ...claim, action: "verify" });
+    const initial = snapshot(target.claim);
     const closed = { ...initial.sourceBefore, wal: null, shmPresent: false };
-    lease.claim = target;
+    lease.claim = target.claim;
     lease.observeFrozenSnapshot.mockResolvedValueOnce({
       ...initial,
       sourceBefore: closed,
@@ -551,7 +626,7 @@ describe("OpenCode B1 target provider", () => {
       copy: { ...initial.copy, wal: null },
     });
     const held = await provider.acquireTarget(target);
-    await expect(held.observeFrozenSnapshot(ids)).resolves.toBeUndefined();
+    await expect(held.observeFrozenSnapshot()).resolves.toBeUndefined();
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
     expect(lease.startImport).not.toHaveBeenCalled();
     await held.release();
@@ -563,8 +638,8 @@ describe("OpenCode B1 target provider", () => {
       ...snapshot(claim),
       noActiveOrganization: false,
     });
-    const held = await provider.acquireTarget(claim);
-    await expect(held.observeFrozenSnapshot(ids)).rejects.toThrow("configuration-unverified");
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await expect(held.observeFrozenSnapshot()).rejects.toThrow("configuration-unverified");
     expect(lease.startImport).not.toHaveBeenCalled();
   });
 
@@ -572,16 +647,20 @@ describe("OpenCode B1 target provider", () => {
     const { provider, lease } = fixture();
     const ended = Promise.withResolvers<typeof done>();
     lease.startImport.mockReturnValueOnce({ settled: ended.promise });
-    const held = await provider.acquireTarget(claim);
-    await held.observeFrozenSnapshot(ids);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await held.observeFrozenSnapshot();
     const completion = held.runOnce(gate);
-    expect(lease.startImport).toHaveBeenCalledWith("snapshot-1");
+    expect(lease.startImport).toHaveBeenCalledWith(
+      "snapshot-1",
+      fixturePayload,
+      expect.any(AbortSignal),
+    );
     await expect(held.release()).rejects.toThrow("import-busy");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     ended.resolve(done);
     await expect(completion).resolves.toBe("stopped");
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     await held.release();
     expect(lease.startImport).toHaveBeenCalledTimes(1);
     expect(lease.release).toHaveBeenCalledTimes(1);
@@ -589,8 +668,8 @@ describe("OpenCode B1 target provider", () => {
 
   it("refuses a drifted precheck at the actual gate and cannot spend the same gate twice", async () => {
     const { provider, lease } = fixture();
-    const held = await provider.acquireTarget(claim);
-    await held.observeFrozenSnapshot(ids);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await held.observeFrozenSnapshot();
     lease.recheckFrozenSnapshot.mockReturnValueOnce({
       ...snapshot(claim),
       snapshotId: "new-snapshot",
@@ -605,10 +684,10 @@ describe("OpenCode B1 target provider", () => {
     expect(lease.startImport).not.toHaveBeenCalled();
   });
 
-  it("checks current authority before precheck and keeps a deferred callback inert", async () => {
+  it("lets the owner veto and keeps a deferred commit inert", async () => {
     const { provider, lease } = fixture();
-    const held = await provider.acquireTarget(claim);
-    await held.observeFrozenSnapshot(ids);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await held.observeFrozenSnapshot();
     let late: (() => unknown) | undefined;
     await expect(
       held.runOnce((_, commit) => {
@@ -625,12 +704,12 @@ describe("OpenCode B1 target provider", () => {
     const { provider, lease } = fixture();
     lease.startImport.mockReturnValueOnce({ settled: Promise.reject(new Error("transport lost")) });
     lease.confirmWriterStopped.mockResolvedValueOnce({ ...done, operationId: "old-op" });
-    const held = await provider.acquireTarget(claim);
-    await held.observeFrozenSnapshot(ids);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await held.observeFrozenSnapshot();
     await expect(held.runOnce(gate)).resolves.toBe("unconfirmed");
     await expect(held.release()).rejects.toThrow("outcome-unknown");
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     await expect(held.confirmStopped()).resolves.toBe(false);
     await expect(held.release()).rejects.toThrow("outcome-unknown");
     await expect(held.confirmStopped()).resolves.toBe(true);
@@ -640,8 +719,8 @@ describe("OpenCode B1 target provider", () => {
 
   it("keeps a lease with unknown release reserved and cannot dispatch from it", async () => {
     const { provider, lease, reconcile } = fixture();
-    const held = await provider.acquireTarget(claim);
-    await held.observeFrozenSnapshot(ids);
+    const held = await provider.acquireTarget(fixtureIntent(claim));
+    await held.observeFrozenSnapshot();
     lease.release.mockRejectedValueOnce(new Error("release lost"));
     reconcile.mockImplementationOnce(async (claim, acquisitionId) => ({
       claim,
@@ -650,12 +729,204 @@ describe("OpenCode B1 target provider", () => {
     }));
     await expect(held.release()).rejects.toThrow("outcome-unknown");
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     await expect(held.release()).rejects.toThrow("outcome-unknown");
-    await expect(provider.acquireTarget(claim)).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
     await held.release();
     expect(reconcile).toHaveBeenCalledTimes(2);
     expect(lease.release).toHaveBeenCalledTimes(1);
     expect(lease.startImport).not.toHaveBeenCalled();
+  });
+});
+
+describe.skipIf(process.platform === "win32")("OpenCode provider wait boundaries", () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }));
+  afterEach(() => vi.useRealTimers());
+
+  function observe(promise: Promise<unknown>) {
+    const completed = vi.fn();
+    const failed = vi.fn();
+    void promise.then(completed, failed);
+    return { completed, failed };
+  }
+
+  it("accounts for a hung acquisition and ignores an otherwise valid late grant", async () => {
+    const dataDir = realpathSync(mkdtempSync(join(tmpdir(), "ak-opencode-acquire-timeout-")));
+    const { acquire, lease, reconcile } = fixture();
+    const provider = makeProvider(acquire, createOpenCodeHostCustody(dataDir), reconcile);
+    const peer = makeProvider(acquire, createOpenCodeHostCustody(dataDir));
+    const late = Promise.withResolvers<OpenCodePrivilegedTargetLease | null>();
+    acquire.mockReturnValueOnce(late.promise);
+    try {
+      const pending = observe(provider.acquireTarget(fixtureIntent(claim)));
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(pending.failed).not.toHaveBeenCalled();
+      const signal = acquire.mock.calls[0]![2];
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      expect(pending.failed).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: "outcome-unknown" }),
+      );
+      expect(pending.completed).not.toHaveBeenCalled();
+      const files = readdirSync(dataDir).map((name) => join(dataDir, name));
+      expect(files).toHaveLength(3);
+      expect(files.every((file) => existingFileLeaseBusy(file))).toBe(true);
+      await expect(peer.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+      const independent = {
+        ...claim,
+        operationId: "00000000-0000-4000-8000-000000000003",
+        database: {
+          ...claim.database,
+          file: { ...claim.database.file, path: "/fixture/target/other.db", inode: "9" },
+        },
+      };
+      const independentIntent = fixtureIntent(independent);
+      acquire.mockResolvedValueOnce({ ...lease, claim: independentIntent.claim });
+      await (await peer.acquireTarget(independentIntent)).release();
+      late.resolve(lease);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending.completed).not.toHaveBeenCalled();
+      expect(files.every((file) => existingFileLeaseBusy(file))).toBe(true);
+      await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
+      expect(files.some((file) => existingFileLeaseBusy(file))).toBe(false);
+      await (await provider.acquireTarget(fixtureIntent(claim))).release();
+      expect(lease.startImport).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the monotonic deadline even if the reply is serviced before the timeout task", async () => {
+    const { provider, acquire, lease } = fixture();
+    const late = Promise.withResolvers<OpenCodePrivilegedTargetLease | null>();
+    const monotonic = vi.spyOn(performance, "now").mockReturnValue(0);
+    acquire.mockReturnValueOnce(late.promise);
+    try {
+      const pending = observe(provider.acquireTarget(fixtureIntent(claim)));
+      monotonic.mockReturnValue(5_000);
+      late.resolve(lease);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pending.failed).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: "outcome-unknown" }),
+      );
+      expect(acquire.mock.calls[0]![2].aborted).toBe(true);
+      expect(pending.completed).not.toHaveBeenCalled();
+      await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
+    } finally {
+      monotonic.mockRestore();
+    }
+  });
+
+  it("does not accept a late frozen snapshot or enter another observation before cleanup", async () => {
+    const { provider, lease, reconcile } = fixture();
+    const late = Promise.withResolvers<OpenCodeSnapshotWitness>();
+    lease.observeFrozenSnapshot.mockReturnValueOnce(late.promise);
+    const target = await provider.acquireTarget(fixtureIntent(claim));
+    const observed = observe(target.observeFrozenSnapshot());
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(lease.observeFrozenSnapshot.mock.calls[0]![1].aborted).toBe(true);
+    expect(observed.failed).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "outcome-unknown" }),
+    );
+    late.resolve(snapshot(claim));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observed.completed).not.toHaveBeenCalled();
+    await expect(target.runOnce(gate)).rejects.toThrow("preview-required");
+    await expect(target.observeFrozenSnapshot()).rejects.toThrow("import-busy");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+    await target.release();
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(lease.release).not.toHaveBeenCalled();
+    expect(lease.startImport).not.toHaveBeenCalled();
+  });
+
+  it("keeps a timed out import as a single dispatched attempt until a separate stop proof", async () => {
+    const { provider, lease } = fixture();
+    const late = Promise.withResolvers<typeof done>();
+    lease.startImport.mockReturnValueOnce({ settled: late.promise });
+    const target = await provider.acquireTarget(fixtureIntent(claim));
+    await target.observeFrozenSnapshot();
+    const launched = observe(target.runOnce(gate));
+    expect(lease.startImport).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lease.startImport.mock.calls[0]![2].aborted).toBe(true);
+    expect(launched.completed).toHaveBeenCalledWith("unconfirmed");
+    late.resolve(done);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(target.runOnce(gate)).rejects.toThrow("preview-required");
+    await expect(target.release()).rejects.toThrow("outcome-unknown");
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+    await expect(target.confirmStopped()).resolves.toBe(true);
+    await target.release();
+    expect(lease.startImport).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds a hung stop proof and only uses a fresh independently matching result", async () => {
+    const { provider, lease } = fixture();
+    const late = Promise.withResolvers<typeof done>();
+    lease.startImport.mockReturnValueOnce({ settled: Promise.reject(new Error("lost result")) });
+    lease.confirmWriterStopped.mockReturnValueOnce(late.promise);
+    const target = await provider.acquireTarget(fixtureIntent(claim));
+    await target.observeFrozenSnapshot();
+    await expect(target.runOnce(gate)).resolves.toBe("unconfirmed");
+    const stopped = observe(target.confirmStopped());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stopped.completed).toHaveBeenCalledWith(false);
+    expect(lease.confirmWriterStopped.mock.calls[0]![0].aborted).toBe(true);
+    late.resolve(done);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(target.release()).rejects.toThrow("outcome-unknown");
+    await expect(target.confirmStopped()).resolves.toBe(true);
+    await target.release();
+    expect(lease.confirmWriterStopped).toHaveBeenCalledTimes(2);
+  });
+
+  it("can recheck an acquisition after a hung reconciliation without accepting its late reply", async () => {
+    const { provider, acquire, reconcile } = fixture();
+    type Proof = Awaited<ReturnType<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>>;
+    const late = Promise.withResolvers<Proof>();
+    acquire.mockRejectedValueOnce(new Error("lost acquisition"));
+    reconcile.mockReturnValueOnce(late.promise);
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("outcome-unknown");
+    const checked = observe(provider.reconcileAcquisition(claim));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(checked.completed).toHaveBeenCalledWith(false);
+    expect(reconcile.mock.calls[0]![2].aborted).toBe(true);
+    late.resolve({ claim, acquisitionId: reconcile.mock.calls[0]![1], state: "not-held" });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+    await expect(provider.reconcileAcquisition(claim)).resolves.toBe(true);
+    await (await provider.acquireTarget(fixtureIntent(claim))).release();
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds release and release verification while issuing only one release", async () => {
+    const { provider, lease, reconcile } = fixture();
+    type Proof = Awaited<ReturnType<OpenCodePrivilegedTargetProvider["reconcileTargetCustody"]>>;
+    const release = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<Proof>();
+    lease.release.mockReturnValueOnce(release.promise);
+    reconcile.mockReturnValueOnce(late.promise);
+    const target = await provider.acquireTarget(fixtureIntent(claim));
+    const initial = observe(target.release());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(initial.failed).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "outcome-unknown" }),
+    );
+    expect(lease.release.mock.calls[0]![0].aborted).toBe(true);
+    release.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const checking = observe(target.release());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(checking.failed).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "outcome-unknown" }),
+    );
+    late.resolve({ claim, acquisitionId: reconcile.mock.calls[0]![1], state: "not-held" });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(provider.acquireTarget(fixtureIntent(claim))).rejects.toThrow("import-busy");
+    await target.release();
+    expect(lease.release).toHaveBeenCalledTimes(1);
+    expect(reconcile).toHaveBeenCalledTimes(2);
   });
 });

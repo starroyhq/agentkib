@@ -11,6 +11,7 @@ import {
   observeControlClaimPreparation,
   assertScheduledControlClaim,
 } from "./sessions/control-claim-observation";
+import { assertPersistedScheduledControlOwnership } from "./sessions/scheduled-control-ownership";
 import {
   managedAttributionChanged,
   managedDeleteProtectionChange,
@@ -58,7 +59,6 @@ export {
   notifyManagedCommandResolution,
   observeManagedCommandResolutions,
 } from "./sessions/managed-command-resolutions";
-
 /** Open and migrate the private durable Codex ledger using the native schema. */
 export function openManagedLedger(
   dataDir: string,
@@ -201,7 +201,6 @@ const managedLedgerReaders = new Map<string, ManagedLedgerReader>();
 const retainedReaderConnections = new Set<DatabaseSync>();
 const MAX_READER_CONNECTIONS = 4;
 let readerUseSequence = 0;
-
 /** A runtime owns its reader lifetime; standalone calls still close their files immediately. */
 export function retainManagedLedgerReaders(dataDir: string): () => void {
   const key = path.resolve(dataDir);
@@ -921,6 +920,7 @@ export function finishManagedCommand(
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
     if (!current) return;
+    assertPersistedScheduledControlOwnership(database, current);
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);

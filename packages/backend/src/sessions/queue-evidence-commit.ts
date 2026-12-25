@@ -6,6 +6,7 @@ import {
   transitionAuthority,
   type TransitionIntent,
 } from "./transition-authority";
+import { assertPersistedScheduledControlOwnership } from "./scheduled-control-ownership";
 
 type EvidenceWrite = Extract<TransitionIntent, { kind: "queue-evidence-write" }>["write"];
 
@@ -37,6 +38,10 @@ export function dispatchManagedCommandInTransaction(
     .prepare("SELECT * FROM managed_commands WHERE request_id=?")
     .get(requestId);
   if (!prepared || prepared.phase !== "prepared") throw new Error("control-ledger-not-prepared");
+  assertPersistedScheduledControlOwnership(
+    database,
+    prepared as Parameters<typeof assertPersistedScheduledControlOwnership>[1],
+  );
   authorizeQueueEvidenceWrite("dispatch", requestId, String(prepared.request_id), [prepared]);
   const changed = database
     .prepare(

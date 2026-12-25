@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import {
   beginManagedLedgerWrite,
+  dispatchManagedCommand,
+  finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
@@ -22,7 +24,10 @@ import {
 } from "../../../packages/backend/src/sessions/queue-store-commit";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
-import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
+import {
+  acceptScheduledFixture,
+  persistScheduledClaimFixture,
+} from "./fixtures/persist-scheduled-claim";
 
 const sessionId = "indexed-session";
 const workspaceId = "workspace";
@@ -274,6 +279,54 @@ it("consumes a schedule permit exactly once after a successful root commit", asy
   expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption);
 });
 
+it("requires a serial managed receipt to retain its physical queue owner", async () => {
+  const { root, queue, scope } = await fixture();
+  const item = queue.stateStore.peek(scope.key)!.work[0]!;
+  const evidence = {
+    operation: "send",
+    workspaceId,
+    executionMode,
+    runtimeBootId,
+    expectedRevision,
+    serialQueueBound: true,
+  };
+  persistScheduledClaimFixture(root, item.requestId, sessionId, "f".repeat(64), deviceId, evidence);
+  expect(() => dispatchManagedCommand(root, item.requestId)).not.toThrow();
+  finishManagedCommand(root, item.requestId, {
+    accepted: true,
+    completed: false,
+    requestId: item.requestId,
+    sessionId,
+    runtimeBootId,
+  });
+
+  const second = await fixture();
+  const missing = second.queue.stateStore.peek(second.scope.key)!.work[0]!;
+  persistScheduledClaimFixture(
+    second.root,
+    missing.requestId,
+    sessionId,
+    "g".repeat(64),
+    deviceId,
+    evidence,
+  );
+  seedSerialQueueFixture(second.queue.stateStore, second.scope.key, (state) => {
+    state.work = [];
+  });
+  expect(() => dispatchManagedCommand(second.root, missing.requestId)).toThrow(
+    "request-id-reused-with-different-input",
+  );
+  expect(() =>
+    finishManagedCommand(second.root, missing.requestId, {
+      accepted: true,
+      completed: false,
+      requestId: missing.requestId,
+      sessionId,
+      runtimeBootId,
+    }),
+  ).toThrow("request-id-reused-with-different-input");
+});
+
 it("observes permit timing through the real schedule-dispatch provider path", async () => {
   const f = await realDispatchFixture(false);
   const [listed] = await f.queue.scheduleList();
@@ -302,6 +355,18 @@ it("observes permit timing through the real schedule-dispatch provider path", as
     }),
   ).resolves.toMatchObject({ accepted: true });
   expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption + 1);
+  const ledger = openManagedLedger(f.root)!;
+  try {
+    const receipt = ledger
+      .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+      .get(item.requestId) as { evidence: string } | undefined;
+    expect(receipt && JSON.parse(receipt.evidence)).toMatchObject({
+      operation: "send",
+      executionMode,
+    });
+  } finally {
+    ledger.close();
+  }
   const afterCommitConsumption = readQueueSchedulePermitConsumption(item.requestId);
   await expect(
     f.queue.schedule({

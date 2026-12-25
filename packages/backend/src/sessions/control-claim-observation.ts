@@ -73,6 +73,11 @@ export function scheduledControlAuthority(requestId: string): (() => void) | und
   return scope?.requestId === requestId ? scope.authorize : undefined;
 }
 
+export function scheduledControlClaimObserved(requestId: string): boolean {
+  const scope = claimObservation.getStore();
+  return scope?.requestId === requestId && scope.dispatch !== undefined;
+}
+
 /** A scheduled send may claim its own reserved number, using its exact in-flight identity. */
 function ownsScheduledControlClaim(
   database: DatabaseSync,

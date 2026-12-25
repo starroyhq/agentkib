@@ -25,7 +25,14 @@ export function acceptScheduledFixture(
     sessionId,
     scheduledSendFingerprint(request, executionMode),
     deviceId,
-    { operation: "send", workspaceId, executionMode, runtimeBootId, expectedRevision },
+    {
+      operation: "send",
+      workspaceId,
+      executionMode,
+      runtimeBootId,
+      expectedRevision,
+      serialQueueBound: true,
+    },
   );
   try {
     beforeWrite();

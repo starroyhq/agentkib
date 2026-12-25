@@ -10,6 +10,7 @@ import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
 import {
   observeControlClaimPreparation,
   assertScheduledControlClaim,
+  scheduledControlClaimObserved,
 } from "./sessions/control-claim-observation";
 import { assertPersistedScheduledControlOwnership } from "./sessions/scheduled-control-ownership";
 import {
@@ -662,11 +663,14 @@ export function prepareManagedCommandInTransaction(
 ): void {
   assertScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence);
   observeControlClaimPreparation(requestId);
+  const persistedEvidence = scheduledControlClaimObserved(requestId)
+    ? { ...evidence, serialQueueBound: true }
+    : evidence;
   authorizeQueueEvidenceWrite("prepare", requestId, requestId, [
     sessionId,
     deviceId,
     fingerprint,
-    evidence,
+    persistedEvidence,
   ]);
   const leadCreatedAt =
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
@@ -680,7 +684,9 @@ export function prepareManagedCommandInTransaction(
       fingerprint,
       deviceId ?? "",
       JSON.stringify(
-        leadCreatedAt ? { ...evidence, projectAgentLeadCreatedAt: leadCreatedAt } : evidence,
+        leadCreatedAt
+          ? { ...persistedEvidence, projectAgentLeadCreatedAt: leadCreatedAt }
+          : persistedEvidence,
       ),
     );
 }

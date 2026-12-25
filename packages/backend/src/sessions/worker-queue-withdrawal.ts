@@ -76,7 +76,7 @@ function withdrawLaneQueue(
           AND ((?=0 AND task.source='worker-send') OR
             (task.source='host-forwarded' AND json_extract(command.evidence,'$.executionMode')='claude-managed'))
       END
-      AND CASE WHEN json_valid(command.result) THEN json_type(command.result,'$.accepted')='true'
+      AND CASE WHEN command.phase='prepared' THEN 1 ELSE json_valid(command.result) AND json_type(command.result,'$.accepted')='true'
         AND COALESCE(json_extract(command.result,'$.controlOutcome'),'accepted')='accepted' END`)
     .all(
       leadId,

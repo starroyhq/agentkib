@@ -551,6 +551,20 @@ it("settles a prepared delegated withdrawal without opening a dispatch frame", a
       "UPDATE managed_commands SET phase='prepared' WHERE json_extract(evidence,'$.queueProofV1.itemId')=?",
     ).run(f.target.id);
   });
+  const preparedRequestId = f.read(
+    (db) =>
+      db
+        .prepare(
+          "SELECT request_id FROM managed_commands WHERE phase='prepared' AND json_extract(evidence,'$.queueProofV1.itemId')=?",
+        )
+        .get(f.target.id)?.request_id as string | undefined,
+  );
+  expect(preparedRequestId).toBeTypeOf("string");
+  f.read((db) => {
+    db.prepare(
+      "UPDATE orchestration_worker_tasks SET request_id=?,source='worker-send' WHERE request_id=?",
+    ).run(preparedRequestId, f.targetDispatch);
+  });
   f.read((db) => {
     beginManagedLedgerWrite(db);
     try {
@@ -561,8 +575,12 @@ it("settles a prepared delegated withdrawal without opening a dispatch frame", a
     }
   });
   expect(f.nativeWrites).toEqual([]);
-  const commands = f.read((db) => db.prepare("SELECT * FROM managed_commands").all());
-  expect(commands.some(({ phase }) => phase === "resolved")).toBe(true);
+  const commandAfter = f.read((db) =>
+    db
+      .prepare("SELECT request_id,phase FROM managed_commands WHERE request_id=?")
+      .get(preparedRequestId),
+  );
+  expect(commandAfter).toEqual({ request_id: preparedRequestId, phase: "prepared" });
 });
 
 it.each(["queue-pause", "queue-resume"] as const)(

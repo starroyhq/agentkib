@@ -73,11 +73,6 @@ export function scheduledControlAuthority(requestId: string): (() => void) | und
   return scope?.requestId === requestId ? scope.authorize : undefined;
 }
 
-export function scheduledControlClaimObserved(requestId: string): boolean {
-  const scope = claimObservation.getStore();
-  return scope?.requestId === requestId && scope.dispatch !== undefined;
-}
-
 /** A scheduled send may claim its own reserved number, using its exact in-flight identity. */
 function ownsScheduledControlClaim(
   database: DatabaseSync,
@@ -121,7 +116,8 @@ export function assertScheduledControlClaim(
   )
     throw new Error("request-id-reused-with-different-input");
   const dispatch = current?.requestId === requestId ? current.dispatch : undefined;
-  if (dispatch)
+  if (dispatch) {
+    evidence.serialQueueBound = true;
     scheduledQueueProof(database, dispatch, {
       requestId,
       sessionId,
@@ -129,6 +125,7 @@ export function assertScheduledControlClaim(
       fingerprint,
       evidence,
     });
+  }
 }
 
 export function beforeScheduledControlWrite(authorize: () => void, onRefused: () => void) {

@@ -2298,3 +2298,154 @@ describe("reference preview card contrast and accessibility", () => {
     expect(reducedCss).toContain("transition: none");
   });
 });
+
+describe("archived queue & unverified caution solid palette contrast and accessibility", () => {
+  const queueCss = readFileSync(
+    new URL(
+      "../../../../packages/session-ui/src/conversation/sessions/inline-send-queue.css",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const topBlocks = parseTopLevelBlocks(queueCss);
+
+  function archiveTokens(mode: "light" | "dark", media?: string): Palette {
+    const matchesLight = (sel: string) => sel === ".inline-send-queue, .archive-queue-surface";
+    const matchesDark = (sel: string) =>
+      sel ===
+      ':where(.dark, [data-theme="dark"]) .inline-send-queue, :where(.dark, [data-theme="dark"]) .archive-queue-surface';
+    const base = collectMatching(topBlocks, (entry) => matchesLight(entry.selector));
+    const dark = collectMatching(topBlocks, (entry) => matchesDark(entry.selector));
+    const mediaLight = media
+      ? collectMatching(topBlocks, (entry) => matchesLight(entry.selector), media)
+      : {};
+    const mediaDark = media
+      ? collectMatching(topBlocks, (entry) => matchesDark(entry.selector), media)
+      : {};
+    return {
+      ...base,
+      ...(mode === "dark" ? dark : undefined),
+      ...mediaLight,
+      ...(mode === "dark" ? mediaDark : undefined),
+    };
+  }
+
+  it.each([
+    { label: "light", mode: "light" as const, media: undefined, minRatio: 4.5 },
+    { label: "dark", mode: "dark" as const, media: undefined, minRatio: 4.5 },
+    {
+      label: "high-contrast light",
+      mode: "light" as const,
+      media: "(prefers-contrast: more)",
+      minRatio: 7,
+    },
+    {
+      label: "high-contrast dark",
+      mode: "dark" as const,
+      media: "(prefers-contrast: more)",
+      minRatio: 7,
+    },
+  ])(
+    "$label keeps archived drafts, unverified caution rows, and confirm controls at AA/AAA contrast",
+    ({ label, mode, media, minRatio }) => {
+      const tokens = archiveTokens(mode, media);
+      const get = (name: string) => color(tokens[name]!, tokens);
+
+      // Archived body text on default and hover solid surfaces.
+      expect(
+        contrast(get("--archive-fg"), get("--archive-bg")),
+        `${label} archive fg on bg`,
+      ).toBeGreaterThanOrEqual(minRatio);
+      expect(
+        contrast(get("--archive-fg"), get("--archive-row-hover")),
+        `${label} archive fg on hover`,
+      ).toBeGreaterThanOrEqual(minRatio);
+
+      // Archived muted secondary text on default and hover solid surfaces.
+      expect(
+        contrast(get("--archive-muted"), get("--archive-bg")),
+        `${label} archive muted on bg`,
+      ).toBeGreaterThanOrEqual(minRatio);
+      expect(
+        contrast(get("--archive-muted"), get("--archive-row-hover")),
+        `${label} archive muted on hover`,
+      ).toBeGreaterThanOrEqual(minRatio);
+
+      // Archived neutral pill badge.
+      expect(
+        contrast(get("--archive-badge-fg"), get("--archive-badge-bg")),
+        `${label} archive badge`,
+      ).toBeGreaterThanOrEqual(minRatio);
+
+      // Unverified caution note and pill badge.
+      expect(
+        contrast(get("--unverified-note"), get("--unverified-bg")),
+        `${label} unverified note`,
+      ).toBeGreaterThanOrEqual(minRatio);
+      expect(
+        contrast(get("--unverified-badge-fg"), get("--unverified-badge-bg")),
+        `${label} unverified badge`,
+      ).toBeGreaterThanOrEqual(minRatio);
+
+      // Inline discard confirm panel and solid confirm action button.
+      expect(
+        contrast(get("--archive-confirm-fg"), get("--archive-confirm-bg")),
+        `${label} confirm panel`,
+      ).toBeGreaterThanOrEqual(minRatio);
+      expect(
+        contrast(get("--archive-confirm-action-fg"), get("--archive-confirm-action-bg")),
+        `${label} confirm action button`,
+      ).toBeGreaterThanOrEqual(minRatio);
+
+      // Solid disabled buttons (U273: opacity: 1).
+      expect(
+        contrast(get("--archive-disabled-fg"), get("--archive-disabled-bg")),
+        `${label} disabled button`,
+      ).toBeGreaterThanOrEqual(minRatio);
+    },
+  );
+
+  it("matches exact measured sRGB ratios from spec §7.1 for key high-contrast and light surfaces", () => {
+    const light = archiveTokens("light");
+    const hcLight = archiveTokens("light", "(prefers-contrast: more)");
+    const hcDark = archiveTokens("dark", "(prefers-contrast: more)");
+
+    expect(
+      contrast(color(light["--archive-fg"]!, light), color(light["--archive-bg"]!, light)),
+    ).toBeCloseTo(9.49, 1);
+    expect(
+      contrast(color(light["--archive-fg"]!, light), color(light["--archive-row-hover"]!, light)),
+    ).toBeCloseTo(8.9, 1);
+    expect(
+      contrast(
+        color(hcLight["--archive-confirm-action-fg"]!, hcLight),
+        color(hcLight["--archive-confirm-action-bg"]!, hcLight),
+      ),
+    ).toBeCloseTo(8.31, 1);
+    expect(
+      contrast(
+        color(hcDark["--archive-confirm-action-fg"]!, hcDark),
+        color(hcDark["--archive-confirm-action-bg"]!, hcDark),
+      ),
+    ).toBeCloseTo(7.12, 1);
+  });
+
+  it("enforces U273 solid disabled opacity, responsive height caps, forced-colors, and reduced-motion", () => {
+    expect(queueCss).toContain("max-height: min(32vh, 260px)");
+    expect(queueCss).toContain("max-height: 180px");
+    expect(queueCss).toMatch(/\.archive-discard-trigger:disabled\s*\{[^}]*opacity:\s*1/s);
+    expect(queueCss).toMatch(/\.inline-queue-unverified-remove:disabled\s*\{[^}]*opacity:\s*1/s);
+
+    const forcedCss = mediaBlocksContaining(queueCss, "(forced-colors: active)");
+    expect(forcedCss).toContain("Canvas");
+    expect(forcedCss).toContain("CanvasText");
+    expect(forcedCss).toContain("ButtonBorder");
+    expect(forcedCss).toContain("dashed");
+    expect(forcedCss).toContain("4px solid");
+
+    const reducedCss = mediaBlocksContaining(queueCss, "(prefers-reduced-motion: reduce)");
+    expect(reducedCss).toContain(".archive-discard-spinner");
+    expect(reducedCss).toContain("animation: none");
+    expect(reducedCss).toContain("transition: none");
+  });
+});

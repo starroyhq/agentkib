@@ -1,7 +1,7 @@
 import { ApiError, REMOTE_ERROR_CODES, type WebClient } from "@agentkib/web-client";
 import { registeredSessionQueue } from "../../agents/session-queue";
 import { isBusyRead } from "../../session-read-retry";
-import { revokeQueueReadEvidence } from "./queue-read-order";
+import { revokeQueueReadAuthority, revokeQueueReadEvidence } from "./queue-read-order";
 
 export function isReleasedQueueRead(error: unknown) {
   return (
@@ -48,8 +48,10 @@ export function revokeQueueReadAfterAuthorityFailure(
   if (
     isReleasedQueueRead(error) ||
     isQueueAuthorityFailure(error, registeredSessionQueue(agent)?.readBindingRefusals)
-  )
+  ) {
     revokeQueueReadEvidence(client, sessionId);
+    revokeQueueReadAuthority(client, sessionId);
+  }
 }
 
 // A rejected capability query cannot vouch for an existing list. Unregistered
@@ -69,6 +71,12 @@ export function revokeQueueReadAfterCapabilityFailure(
     !isBusyRead(error)
   ) {
     revokeQueueReadEvidence(client, sessionId);
+    if (
+      isReleasedQueueRead(error) ||
+      isQueueAuthorityFailure(error, registeredSessionQueue(agent)?.readBindingRefusals)
+    ) {
+      revokeQueueReadAuthority(client, sessionId);
+    }
     return;
   }
   revokeQueueReadAfterAuthorityFailure(client, sessionId, agent, error);

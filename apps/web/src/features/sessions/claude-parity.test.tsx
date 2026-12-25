@@ -1916,6 +1916,7 @@ describe("Claude Remote parity", () => {
       );
       await queue.findByText("Next work");
       const hidesDispatched = status === "dispatched" && surface === "inline";
+      const hidesLockedUnknown = status === "unknown";
       const edits = queue.getAllByRole("button", {
         name: surface === "inline" ? copy.queueEditItem : copy.queueUpdate,
       });
@@ -1923,6 +1924,12 @@ describe("Claude Remote parity", () => {
       const moveUp = queue.getAllByRole("button", { name: copy.queueUp });
       if (hidesDispatched) {
         expect(queue.queryByText("Active work")).not.toBeInTheDocument();
+        expect(edits).toHaveLength(2);
+        expect(deletes).toHaveLength(2);
+        expect(moveUp).toHaveLength(2);
+      } else if (hidesLockedUnknown) {
+        // D-3 A: structurally unremovable unknown items hide edit/delete/reorder actions.
+        expect(queue.getByText("Active work")).toBeInTheDocument();
         expect(edits).toHaveLength(2);
         expect(deletes).toHaveLength(2);
         expect(moveUp).toHaveLength(2);
@@ -1936,7 +1943,7 @@ describe("Claude Remote parity", () => {
       }
       expect(host.state.mutations).toHaveLength(0);
       expect(queue.queryByLabelText(copy.text)).not.toBeInTheDocument();
-      const firstPending = hidesDispatched ? 0 : 1;
+      const firstPending = hidesDispatched || hidesLockedUnknown ? 0 : 1;
       await waitFor(() => {
         for (const button of [...edits.slice(firstPending), ...deletes.slice(firstPending)]) {
           expect(button).toBeEnabled();

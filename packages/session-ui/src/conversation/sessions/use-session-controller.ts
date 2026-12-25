@@ -132,6 +132,17 @@ import {
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
+import {
+  classifyArchiveDiscardError,
+  resolveArchivePreflightOutcome,
+  resolveArchiveSuccessOutcome,
+  type ArchiveDiscardResult,
+} from "./archive-queue-discard";
+import {
+  createAccountSessionActions,
+  dropDeletedSessionFromCatalog,
+  useLiveReceiptObserver,
+} from "./session-account-actions";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText } from "../live-status";
@@ -177,7 +188,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type SetStateAction,
 } from "react";
 import {
@@ -216,9 +226,12 @@ import {
 } from "../../interaction-outcomes";
 import { retainedReadingPosition, type SessionPlatform } from "../../session-platform";
 import type {
+  ActiveControlReceipt,
+  ConnectionNoticeState,
   ControllerBindings,
   ControllerWords,
   SessionOptions,
+  SettingsInFlight,
   SettingsNotice,
 } from "./session-controller-types";
 export type { SessionOptions, SettingsNotice } from "./session-controller-types";
@@ -294,20 +307,8 @@ export function useSessionController<Words extends ControllerWords>(
   const catalogInvalidationRead = useRef<(() => void) | undefined>(undefined);
   const liveDelivery = useRef(0);
   const streamReady = useRef(false);
-  const activeReceipts = useRef(
-    new Map<string, { scope: string; generation: number; bootId?: string }>(),
-  );
-  const settingsInFlight = useRef<
-    | {
-        sessionId: string;
-        generation: number;
-        requestId: string;
-        runtimeBootId: string | undefined;
-        expectedRevision: number;
-        controlChanged?: boolean;
-      }
-    | undefined
-  >(undefined);
+  const activeReceipts = useRef(new Map<string, ActiveControlReceipt>());
+  const settingsInFlight = useRef<SettingsInFlight | undefined>(undefined);
   const readSettingsControls = useRef<
     ((sessionId: string, accept?: (live: Live) => boolean) => Promise<void>) | undefined
   >(undefined);
@@ -340,12 +341,9 @@ export function useSessionController<Words extends ControllerWords>(
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
     [incompatible, setIncompatible] = useState(false),
-    [connectionNotice, setConnectionNotice] = useState<{
-      online: boolean;
-      notice?: ControlNotice;
-      reason?: NotDispatchedReason;
-      source?: PendingControl["kind"];
-    }>({ online: false }),
+    [connectionNotice, setConnectionNotice] = useState<
+      ConnectionNoticeState<ControlNotice, NotDispatchedReason, PendingControl["kind"]>
+    >({ online: false }),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
@@ -2046,53 +2044,21 @@ export function useSessionController<Words extends ControllerWords>(
       setControlReady,
     ],
   );
-  async function post(path: string, body: unknown) {
-    if (mutating.current) return;
-    if (path.replace(/^\//, "") === "logout") sessionImages.invalidateSessionImages(client);
-    mutating.current = true;
-    setBusy(true);
-    setError(!!nativeCoverage.current.historyRecoveryFailed);
-    const g = generation.current;
-    try {
-      await client.request(path, body);
-      if (g !== generation.current) return;
-      await refresh();
-    } catch (e) {
-      fail(e, g);
-    } finally {
-      mutating.current = false;
-      setBusy(false);
-    }
-  }
-  async function pair(e: FormEvent) {
-    e.preventDefault();
-    if (mutating.current) return;
-    mutating.current = true;
-    setBusy(true);
-    setError(!!nativeCoverage.current.historyRecoveryFailed);
-    setPairingError(undefined);
-    const g = generation.current;
-    try {
-      await client.request("pair", { code, name: name.trim() || "Web" });
-      if (g !== generation.current) return;
-      // The host consumed the code. A later status-refresh failure must not
-      // invite resubmitting that one-time code as though pairing was rejected.
-      setCode("");
-      await refresh();
-    } catch (e) {
-      if (g !== generation.current) return;
-      if (
-        e instanceof ApiError &&
-        (e.code === "access_ended" || e.code === "incompatible_protocol")
-      )
-        fail(e, g);
-      else if (!(e instanceof DOMException && e.name === "AbortError"))
-        setPairingError(e instanceof ApiError ? e.code : "request_failed");
-    } finally {
-      mutating.current = false;
-      setBusy(false);
-    }
-  }
+  const { post, pair } = createAccountSessionActions({
+    client,
+    generation,
+    mutating,
+    hasHistoryRecoveryFailed: () => !!nativeCoverage.current.historyRecoveryFailed,
+    invalidateSessionImages: () => sessionImages.invalidateSessionImages(client),
+    codeValue: code,
+    nameValue: name,
+    setBusy,
+    setError,
+    setPairingError,
+    setCode,
+    refresh,
+    fail,
+  });
   const earlier = createEarlierSessionHistory({
     selected,
     busy: !!busyMutation,
@@ -2113,38 +2079,15 @@ export function useSessionController<Words extends ControllerWords>(
     setLoadingEarlier,
     fail,
   });
-  useEffect(() => {
-    if (!live || live.sessionId !== selected) return;
-    if (readableSessionIds.current.has(selected))
-      setPendingSessions((previous) => ({
-        ...previous,
-        [selected]: live.approvals.length > 0 || !!live.questions?.length,
-      }));
-    const pendingReceipt = receipt.current;
-    if (notice !== "accepted" || !pendingReceipt || pendingReceipt.sessionId !== selected) return;
-    if (
-      [
-        "running",
-        "awaiting-approval",
-        "waiting-approval",
-        "awaiting-input",
-        "waiting-input",
-      ].includes(live.status) &&
-      live.turnId
-    ) {
-      if (!pendingReceipt.turnId || pendingReceipt.turnId === live.turnId) {
-        pendingReceipt.turnId = live.turnId;
-        pendingReceipt.observedActive = true;
-      }
-    } else if (
-      live.status === "idle" &&
-      pendingReceipt.observedActive &&
-      (!live.turnId || live.turnId === pendingReceipt.turnId)
-    ) {
-      receipt.current = undefined;
-      setNotice(undefined);
-    }
-  }, [live, selected, notice, setNotice]);
+  useLiveReceiptObserver({
+    live,
+    selected,
+    notice,
+    readableSessionIds,
+    receipt,
+    setPendingSessions,
+    setNotice,
+  });
   const terminalBinding = useRef<
     { sessionId: string; mode?: string; generation?: string } | undefined
   >(undefined);
@@ -2173,27 +2116,25 @@ export function useSessionController<Words extends ControllerWords>(
     setHistorySearchOpen,
     setHistoryReferences,
   );
-  /**
-   * Nothing of a deleted conversation can be read again. Fence it and drop its row until the
-   * catalog, which the host invalidates, arrives without it. An open view leaves it.
-   */
-  function dropDeletedSession(id: string) {
-    catalogReadOrder.current++;
-    catalogReadUpdates.current = undefined;
-    sessionImages.forgetSessionImages(client, id);
-    excludedIds.current = new Set([...excludedIds.current, id]);
-    catalogSessions.current = catalogSessions.current.filter((session) => session.id !== id);
-    catalogRecords.current = catalogRecords.current?.filter((session) => session.id !== id);
-    setExcludedSessionIds(excludedIds.current);
-    setSessions(catalogSessions.current);
-  }
+  const dropDeletedSession = (id: string) =>
+    dropDeletedSessionFromCatalog(id, {
+      catalogReadOrder,
+      catalogReadUpdates,
+      forgetSessionImages: (sessionId) => sessionImages.forgetSessionImages(client, sessionId),
+      excludedIds,
+      catalogSessions,
+      catalogRecords,
+      setExcludedSessionIds,
+      setSessions,
+    });
   const hasWriteRefusal = (kind: PendingControl["kind"]) =>
     isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
-  async function runSessionAction(
+  async function executeSessionAction(
     action: SessionAction,
     fields: RetryableSessionActionFields = {},
     draftItems?: OutcomeDraftItems,
     draft?: DraftWrite,
+    onArchiveOutcome?: (outcome: ArchiveDiscardResult) => void,
   ) {
     const draftAtClick = sendDraftVersion.current?.draft;
     const modelDraftWrite = !!draft;
@@ -2360,15 +2301,21 @@ export function useSessionController<Words extends ControllerWords>(
         const reason = ended
           ? "steer-turn-ended"
           : (checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable");
-        if (settingsContext && (!desktop || !outcomeUnknown))
-          reportSettings("notDispatched", typeof admission === "string" ? admission : reason);
-        else if (!settingsContext)
-          setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
-        if (!settingsContext || outcomeUnknown) {
-          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, retryEntry, draftItems);
-          setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
+        if (onArchiveOutcome) {
+          const listReason = checked?.features["queue-list"]?.reason ?? checked?.reason;
+          onArchiveOutcome(resolveArchivePreflightOutcome(true, listReason, session?.agent));
+          retryAction.clear();
+        } else {
+          if (settingsContext && (!desktop || !outcomeUnknown))
+            reportSettings("notDispatched", typeof admission === "string" ? admission : reason);
+          else if (!settingsContext)
+            setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
+          if (!settingsContext || outcomeUnknown) {
+            retryAction.sync(!ended && !outcomeUnknown && !settingsContext, retryEntry, draftItems);
+            setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
+          }
         }
-      }
+      } else onArchiveOutcome?.({ outcome: "stale" });
       releaseAction();
       if (modelDraftWrite) throw settingsRejection(stillCurrent() ? admission : false);
       return;
@@ -2490,6 +2437,7 @@ export function useSessionController<Words extends ControllerWords>(
         releaseAction();
       }
     }
+    let dispatchedToHost = false;
     const attempt = async (refreshedRevision?: number) => {
       if (isQueueWrite && !currentEvidence())
         throw new ApiError(409, "session-state-unavailable", "not-dispatched");
@@ -2520,7 +2468,10 @@ export function useSessionController<Words extends ControllerWords>(
         accessRef,
         catalogSessions,
         sessionControlRefusalReason,
-        () => perform(body),
+        () => {
+          dispatchedToHost = true;
+          return perform(body);
+        },
         inputClaim,
       );
     };
@@ -2540,6 +2491,15 @@ export function useSessionController<Words extends ControllerWords>(
         },
         currentQueueScope,
       );
+      if (onArchiveOutcome) {
+        const outcome = resolveArchiveSuccessOutcome(stillCurrent(), result, {
+          requestId,
+          sessionId: id,
+          runtimeBootId,
+        });
+        onArchiveOutcome(outcome);
+        if (outcome.outcome !== "completed") return;
+      }
       finishPending();
       if (queueAppend ? !stillCurrent() : generation.current !== g) return;
       if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
@@ -2559,15 +2519,23 @@ export function useSessionController<Words extends ControllerWords>(
       else await refresh(true);
       return result;
     } catch (error) {
-      if (stillCurrent()) revokeQueueReadAfterAuthorityFailure(client, id, sessionAgent, error);
+      const currentAtCatch = stillCurrent();
+      if (currentAtCatch) revokeQueueReadAfterAuthorityFailure(client, id, sessionAgent, error);
+      const archiveOutcome = onArchiveOutcome
+        ? classifyArchiveDiscardError(error, {
+            sameVisit: currentAtCatch,
+            agent: sessionAgent,
+            dispatchedToHost,
+          })
+        : undefined;
       activeReceipts.current.delete(requestId);
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, retryEntry, draftItems);
-        setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
+        retryAction.sync(!onArchiveOutcome && !!refusal, retryEntry, draftItems);
+        if (!onArchiveOutcome) setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;
         if (
@@ -2590,12 +2558,34 @@ export function useSessionController<Words extends ControllerWords>(
           setActionUnavailable({ binding: capabilityScope, reason: "steer-turn-ended" });
         }
       }
+      if (archiveOutcome) {
+        onArchiveOutcome?.(
+          archiveOutcome.outcome === "revoked" || stillCurrent()
+            ? archiveOutcome
+            : { outcome: "stale" },
+        );
+      }
       return undefined;
     } finally {
       activeReceipts.current.delete(requestId);
       releaseAction();
     }
   }
+  const runSessionAction = (
+    action: SessionAction,
+    fields: RetryableSessionActionFields = {},
+    draftItems?: OutcomeDraftItems,
+    draft?: DraftWrite,
+  ) => executeSessionAction(action, fields, draftItems, draft);
+  const discardArchivedQueueItem = async (
+    fields: RetryableSessionActionFields = {},
+  ): Promise<ArchiveDiscardResult> => {
+    let outcome: ArchiveDiscardResult = { outcome: "unconfirmed" };
+    await executeSessionAction("queue-delete", fields, undefined, undefined, (n) => {
+      outcome = n;
+    });
+    return outcome;
+  };
   const modelRevision = () =>
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const control = createSessionControl({
@@ -2862,6 +2852,7 @@ export function useSessionController<Words extends ControllerWords>(
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),
     actionUnavailableReason,
     runSessionAction,
+    discardArchivedQueueItem,
     writeModelSettings: (fields: Partial<SessionActionBody>, mode?: DraftWrite) =>
       !mode?.detached
         ? runSessionAction("settings", fields, undefined, mode)

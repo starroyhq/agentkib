@@ -440,11 +440,15 @@ it("shows an archived Antigravity draft and explicitly discards only that row", 
   );
   const list = vi.mocked(state.client.sessionQueue);
   render(<SessionSendQueue session={state} agent="antigravity" />);
-  const row = (await screen.findByText("Archived")).closest("li")!;
-  expect(row).toHaveTextContent("Archived report body with its original second line");
+  await user.click(await screen.findByRole("button", { name: /archived draft/i }));
+  const row = screen.getByText("Archived report body with its original second line").closest("li")!;
+  expect(within(row).getByText("Archived")).toBeVisible();
   expect(within(row).queryByText("Outcome unconfirmed")).not.toBeInTheDocument();
-  const discard = within(row).getByRole("button", { name: "Discard archived message" });
-  expect(within(row).getAllByRole("button")).toEqual([discard]);
+  const discard = within(row).getByRole("button", { name: /Discard archived draft:/ });
+  expect(within(row).getAllByRole("button")).toEqual([
+    within(row).getByRole("button", { name: "Copy text" }),
+    discard,
+  ]);
   expect(discard).toBeEnabled();
   const nextRow = screen.getByText("Independent message").closest("li")!;
   expect(row.querySelector(".inline-queue-number")).toBeNull();
@@ -455,7 +459,11 @@ it("shows an archived Antigravity draft and explicitly discards only that row", 
 
   const refreshed = deferred<SessionQueue>();
   list.mockReturnValueOnce(refreshed.promise);
+  vi.mocked(state.runSessionAction).mockResolvedValueOnce({ accepted: true, completed: true });
   await user.click(discard);
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+  await user.tab();
+  await user.keyboard(" ");
   expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
     queuedSubmissionId: archived.id,
   });
@@ -485,11 +493,13 @@ it("does not let an archive-only Antigravity queue hold new input or offer queue
       onSnapshotChange={onSnapshotChange}
     />,
   );
-  expect(await screen.findByText("Archived")).toBeVisible();
+  await userEvent.click(await screen.findByRole("button", { name: /archived draft/i }));
+  expect(screen.getByText("Archived text", { selector: "li div" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Discard archived message" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /Discard archived draft:/ })).not.toBeInTheDocument();
+  expect(screen.getByText("Unavailable to discard")).toBeVisible();
   expect(onQueueHeld).not.toHaveBeenCalled();
   expect(onSnapshotChange).toHaveBeenLastCalledWith(
     expect.objectContaining({ hasPendingItems: false }),

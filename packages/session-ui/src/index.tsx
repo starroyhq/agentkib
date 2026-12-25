@@ -138,6 +138,45 @@ export {
   useBasicSendQueue,
 } from "./conversation/sessions/dsh-queue";
 export {
+  ARCHIVE_QUEUE_COPY_KEYS,
+  archiveQueueCopy,
+  formatArchiveDiscardAria,
+  formatArchiveShowMore,
+  formatArchiveTraySummary,
+  type ArchiveQueueCopyDictionary,
+  type ArchiveQueueCopyKey,
+} from "./conversation/sessions/archive-queue-copy";
+export {
+  ARCHIVE_INITIAL_VISIBLE_COUNT,
+  ARCHIVE_PAGE_INCREMENT,
+  CONFIRM_TRIGGER_SAFE_MARGIN_PX,
+  archivedDisplayPreview,
+  classifyArchivedDiscard,
+  classifyUnverifiedQueueItem,
+  confirmRectIntersectsOrigin,
+  hasMeasuredGeometry,
+  isArchivedQueueItem,
+  isWithinOriginTolerance,
+  partitionQueueItems,
+  type ArchiveDiscardAvailability,
+  type QueueItemVisualState,
+  type QueueItemWithArchive,
+  type ViewportPoint,
+  type ViewportRect,
+} from "./conversation/sessions/archive-queue-model";
+export {
+  classifyArchiveDiscardError,
+  isArchiveAuthorityLossError,
+  isArchiveAuthorityLossReason,
+  isCompletedArchiveDiscard,
+  type ArchiveDiscardResult,
+  type ArchiveQueueItemNotice,
+  type QueueReadSettlement,
+} from "./conversation/sessions/archive-queue-discard";
+export { ArchiveCopyButton, ArchiveQueueTray } from "./conversation/sessions/archive-queue-tray";
+export { revokeQueueReadAfterAuthorityFailure } from "./conversation/sessions/queue-read-authority";
+export { revokeQueueReadAuthority } from "./conversation/sessions/queue-read-order";
+export {
   isQueueResumable,
   sessionStopPausesQueue,
   STOP_PAUSES_QUEUE_FEATURE,

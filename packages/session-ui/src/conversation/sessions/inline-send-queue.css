@@ -153,3 +153,322 @@
     color: var(--queue-number-text);
   }
 }
+
+/* Archived queue & unverified caution solid palette (U273: 100% solid, opacity: 1) */
+.inline-send-queue,
+.archive-queue-surface {
+  --archive-bg: #f4f5f7;
+  --archive-row-hover: #ebeef2;
+  --archive-divider: #d5dbe5;
+  --archive-rail: #94a3b8;
+  --archive-fg: #334155;
+  --archive-muted: #475569;
+  --archive-badge-bg: #ffffff;
+  --archive-badge-border: #cbd5e1;
+  --archive-badge-fg: #475569;
+  --unverified-bg: #fffbeb;
+  --unverified-stripe: #d97706;
+  --unverified-note: #92400e;
+  --unverified-badge-bg: #fef3c7;
+  --unverified-badge-border: #f59e0b;
+  --unverified-badge-fg: #92400e;
+  --archive-confirm-bg: #fef2f2;
+  --archive-confirm-border: #f5c2c2;
+  --archive-confirm-fg: #7f1d1d;
+  --archive-confirm-action-bg: #dc2626;
+  --archive-confirm-action-fg: #ffffff;
+  --archive-disabled-bg: #e2e8f0;
+  --archive-disabled-fg: #475569;
+  --archive-disabled-border: #cbd5e1;
+}
+
+:where(.dark, [data-theme="dark"]) .inline-send-queue,
+:where(.dark, [data-theme="dark"]) .archive-queue-surface {
+  --archive-bg: #1b1e25;
+  --archive-row-hover: #222630;
+  --archive-divider: #323846;
+  --archive-rail: #64748b;
+  --archive-fg: #cbd5e1;
+  --archive-muted: #94a3b8;
+  --archive-badge-bg: #232834;
+  --archive-badge-border: #3b4252;
+  --archive-badge-fg: #cbd5e1;
+  --unverified-bg: #292013;
+  --unverified-stripe: #f59e0b;
+  --unverified-note: #fcd34d;
+  --unverified-badge-bg: #3d2e16;
+  --unverified-badge-border: #b45309;
+  --unverified-badge-fg: #fcd34d;
+  --archive-confirm-bg: #2a1517;
+  --archive-confirm-border: #7f1d1d;
+  --archive-confirm-fg: #fecaca;
+  --archive-confirm-action-bg: #dc2626;
+  --archive-confirm-action-fg: #ffffff;
+  --archive-disabled-bg: #232834;
+  --archive-disabled-fg: #94a3b8;
+  --archive-disabled-border: #323846;
+}
+
+.inline-queue-unverified-row {
+  background-color: var(--unverified-bg);
+  border-left: 3px solid var(--unverified-stripe);
+}
+
+.inline-queue-unverified-icon,
+.inline-queue-unverified-note {
+  color: var(--unverified-note);
+}
+
+.inline-queue-unverified-badge {
+  background-color: var(--unverified-badge-bg);
+  border-color: var(--unverified-badge-border);
+  color: var(--unverified-badge-fg);
+}
+
+.inline-queue-unverified-remove:disabled {
+  background-color: var(--archive-disabled-bg);
+  border: 1px solid var(--archive-disabled-border);
+  color: var(--archive-disabled-fg);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+.archive-queue-surface:not(:where(.inline-queue-unverified-row)) {
+  background-color: var(--archive-bg);
+  color: var(--archive-fg);
+}
+
+.archive-section-divider,
+.archive-tray-banner-bar,
+.archive-items-list > li,
+.archive-show-more-bar {
+  border-color: var(--archive-divider);
+}
+
+.archive-tray-header {
+  background-color: var(--archive-bg);
+  color: var(--archive-fg);
+  transition: background-color 150ms ease;
+}
+
+.archive-tray-header:hover {
+  background-color: var(--archive-row-hover);
+}
+
+.archive-scroll-list {
+  max-height: min(32vh, 260px);
+}
+
+@container (max-width: 459px) {
+  .archive-scroll-list {
+    max-height: 180px;
+  }
+}
+
+@media (max-width: 639px), (max-height: 600px) {
+  .archive-scroll-list {
+    max-height: 180px;
+  }
+}
+
+.archive-item-row {
+  background-color: var(--archive-bg);
+  border-left: 2px dashed var(--archive-rail);
+  transition: background-color 150ms ease;
+}
+
+.archive-item-row:hover {
+  background-color: var(--archive-row-hover);
+}
+
+.archive-fg-text {
+  color: var(--archive-fg);
+}
+
+.archive-muted-text,
+.archive-text-toggle,
+.archive-action-btn {
+  color: var(--archive-muted);
+}
+
+.archive-action-btn:hover:enabled {
+  background-color: var(--archive-row-hover);
+  color: var(--archive-fg);
+}
+
+.archive-badge {
+  background-color: var(--archive-badge-bg);
+  border-color: var(--archive-badge-border);
+  color: var(--archive-badge-fg);
+}
+
+.archive-discard-trigger {
+  color: var(--archive-muted);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.archive-discard-trigger:enabled:hover {
+  background-color: var(--archive-confirm-bg);
+  color: var(--archive-confirm-fg);
+}
+
+.archive-discard-trigger:disabled {
+  background-color: var(--archive-disabled-bg);
+  border: 1px solid var(--archive-disabled-border);
+  color: var(--archive-disabled-fg);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+.archive-confirm-panel,
+.archive-row-alert {
+  background-color: var(--archive-confirm-bg);
+  border-color: var(--archive-confirm-border);
+  color: var(--archive-confirm-fg);
+}
+
+.archive-copy-alert {
+  color: var(--archive-confirm-fg);
+}
+
+.archive-confirm-cancel-btn,
+.archive-refresh-btn,
+.archive-show-more-btn {
+  background-color: var(--archive-badge-bg);
+  border-color: var(--archive-badge-border);
+  color: var(--archive-fg);
+}
+
+.archive-confirm-cancel-btn:disabled,
+.archive-refresh-btn:disabled {
+  background-color: var(--archive-disabled-bg);
+  border-color: var(--archive-disabled-border);
+  color: var(--archive-disabled-fg);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+.archive-confirm-action-btn {
+  background-color: var(--archive-confirm-action-bg);
+  color: var(--archive-confirm-action-fg);
+}
+
+.archive-confirm-action-btn:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+@media (prefers-contrast: more) {
+  .inline-send-queue,
+  .archive-queue-surface {
+    --archive-bg: #f8fafc;
+    --archive-row-hover: #e2e8f0;
+    --archive-divider: #475569;
+    --archive-rail: #334155;
+    --archive-fg: #0f172a;
+    --archive-muted: #1e293b;
+    --archive-badge-bg: #ffffff;
+    --archive-badge-border: #334155;
+    --archive-badge-fg: #0f172a;
+    --unverified-bg: #fef3c7;
+    --unverified-stripe: #b45309;
+    --unverified-note: #78350f;
+    --unverified-badge-bg: #fef3c7;
+    --unverified-badge-border: #78350f;
+    --unverified-badge-fg: #78350f;
+    --archive-confirm-bg: #fef2f2;
+    --archive-confirm-border: #b91c1c;
+    --archive-confirm-fg: #7f1d1d;
+    --archive-confirm-action-bg: #991b1b;
+    --archive-confirm-action-fg: #ffffff;
+    --archive-disabled-bg: #e2e8f0;
+    --archive-disabled-fg: #1e293b;
+    --archive-disabled-border: #334155;
+  }
+
+  :where(.dark, [data-theme="dark"]) .inline-send-queue,
+  :where(.dark, [data-theme="dark"]) .archive-queue-surface {
+    --archive-bg: #14171f;
+    --archive-row-hover: #1e2430;
+    --archive-divider: #94a3b8;
+    --archive-rail: #cbd5e1;
+    --archive-fg: #ffffff;
+    --archive-muted: #e2e8f0;
+    --archive-badge-bg: #1b1e25;
+    --archive-badge-border: #cbd5e1;
+    --archive-badge-fg: #ffffff;
+    --unverified-bg: #261b0b;
+    --unverified-stripe: #fbbf24;
+    --unverified-note: #fde68a;
+    --unverified-badge-bg: #261b0b;
+    --unverified-badge-border: #fbbf24;
+    --unverified-badge-fg: #fde68a;
+    --archive-confirm-bg: #2a1517;
+    --archive-confirm-border: #f87171;
+    --archive-confirm-fg: #ffffff;
+    --archive-confirm-action-bg: #f87171;
+    --archive-confirm-action-fg: #090b0f;
+    --archive-disabled-bg: #1e2430;
+    --archive-disabled-fg: #e2e8f0;
+    --archive-disabled-border: #cbd5e1;
+  }
+
+  .archive-section-divider {
+    border-top-width: 1.5px;
+  }
+
+  .inline-queue-unverified-row {
+    border-left-width: 4px;
+  }
+}
+
+@media (forced-colors: active) {
+  .archive-queue-surface {
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px dashed CanvasText;
+  }
+
+  .archive-item-row {
+    background-color: Canvas;
+    border-left: 2px dashed CanvasText;
+  }
+
+  .inline-queue-unverified-row {
+    background-color: Canvas;
+    color: CanvasText;
+    border-left: 4px solid CanvasText;
+  }
+
+  .archive-confirm-panel,
+  .archive-row-alert {
+    background-color: Canvas;
+    color: CanvasText;
+    border: 2px solid CanvasText;
+  }
+
+  .archive-tray-header,
+  .archive-action-btn,
+  .archive-discard-trigger,
+  .archive-confirm-cancel-btn,
+  .archive-confirm-action-btn,
+  .archive-refresh-btn,
+  .archive-show-more-btn,
+  .inline-queue-unverified-remove {
+    border: 1px solid ButtonBorder;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .archive-tray-header,
+  .archive-item-row,
+  .archive-discard-trigger {
+    transition: none;
+  }
+
+  .archive-discard-spinner {
+    animation: none;
+  }
+}

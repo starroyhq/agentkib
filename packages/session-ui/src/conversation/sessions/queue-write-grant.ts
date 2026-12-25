@@ -1,4 +1,5 @@
 import type { SessionAction, SessionQueue, WebClient } from "@agentkib/web-client";
+import { isArchivedQueueItem } from "./archive-queue-model";
 
 type WriteFields = { queuedSubmissionId?: string; queuedSubmissionIds?: string[] };
 type ReadBoundary = {
@@ -123,6 +124,10 @@ export function queueWriteAllowed(
   if (row.archived) return action === "queue-delete" && row.actions?.delete?.available === true;
   if (action === "queue-update")
     return !row.hasAttachments && row.actions?.update?.available !== false;
-  if (action === "queue-delete") return row.actions?.delete?.available !== false;
+  if (action === "queue-delete") {
+    return isArchivedQueueItem(row)
+      ? row.actions?.delete?.available === true
+      : row.actions?.delete?.available !== false;
+  }
   return action === "queue-steer" && row.actions?.steer?.available !== false;
 }

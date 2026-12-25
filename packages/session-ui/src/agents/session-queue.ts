@@ -225,13 +225,13 @@ export function sessionQueueNeedsResume(queue?: SessionQueue) {
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {
   return (
-    !item.archived &&
+    item.archived !== true &&
     (item.status === "pending" || (item.status === undefined && panel.pendingWithoutStatus))
   );
 }
 
 export function queueItemOutstanding(item: SessionQueueItem) {
-  return !item.archived && item.status !== "dispatched";
+  return item.archived !== true && item.status !== "dispatched";
 }
 
 const workerTaskSeparator = "\n\nTask from your Project Agent:\n";

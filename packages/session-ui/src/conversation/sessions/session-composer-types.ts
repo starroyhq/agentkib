@@ -1,5 +1,10 @@
 import type { ComponentProps, ComponentType, ReactNode } from "react";
-import type { ConversationEventPage, Live, ResolvedHistoryReference } from "@agentkib/web-client";
+import type {
+  ConversationEventPage,
+  Live,
+  ResolvedHistoryReference,
+  SessionActionBody,
+} from "@agentkib/web-client";
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import type { ComposerDegradation } from "../../agents/session-degradation-slot";
 import type { InteractionLocale } from "../../interaction-model";
@@ -7,6 +12,7 @@ import type { SessionContextUsageGauge } from "../../session-context-usage-gauge
 import type { createSessionControl, PendingSend, PendingSendPreview } from "../../session-control";
 import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import type { useComposerAttachments } from "../../use-composer-attachments";
+import type { ArchiveDiscardResult } from "./archive-queue-discard";
 import type { SendAdmissionPhase } from "./composer-send-state";
 import type { ContinuationComposerDraft, MoveForkAttachments } from "./continuation-draft";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
@@ -25,6 +31,9 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     message: string;
     setMessage: (message: string) => void;
     control: ReturnType<typeof createSessionControl>;
+    discardArchivedQueueItem?: (
+      fields?: Partial<SessionActionBody>,
+    ) => Promise<ArchiveDiscardResult>;
     canSend: boolean;
     captureControlEvidence?: () => ControlEvidenceCheck;
     sendAdmissionPhase?: SendAdmissionPhase;

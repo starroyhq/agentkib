@@ -28,6 +28,7 @@ const issuedFor = new WeakMap<
   { database: DatabaseSync; live: () => boolean; recheck?: (before: ClaudeHostState) => boolean }
 >();
 const stagedFor = new WeakMap<TransitionPermit, DatabaseSync>();
+const consumptionCounts = new Map<string, number>();
 let authorityRegistered = false;
 
 /** The scheduler owns attestation of permits derived from live queue evidence. */
@@ -54,6 +55,11 @@ export function queueScheduleSubject(
   return stableJson([scope, queueAuthorityImage(state), item, request]);
 }
 
+/** Test/diagnostic observation of the in-memory one-shot permit consumption. */
+export function readQueueSchedulePermitConsumption(requestId: string): number {
+  return consumptionCounts.get(requestId) ?? 0;
+}
+
 export function consumeQueueSchedulePermit(
   database: DatabaseSync,
   scope: string,
@@ -77,6 +83,10 @@ export function consumeQueueSchedulePermit(
         action === "prepare" ? "queue-store-claim" : "queue-store-handoff",
         subject,
         writeSets[action],
+      );
+      consumptionCounts.set(
+        intent.request.requestId,
+        (consumptionCounts.get(intent.request.requestId) ?? 0) + 1,
       );
       issuedFor.delete(intent.permit);
       stagedFor.delete(intent.permit);

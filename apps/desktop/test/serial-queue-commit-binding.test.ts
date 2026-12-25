@@ -13,6 +13,7 @@ import {
   stableJson,
 } from "../../../packages/backend/src/sessions/control-fingerprint";
 import { readQueuePrivateEvidence } from "../../../packages/backend/src/sessions/queue-private-evidence";
+import { readQueueSchedulePermitConsumption } from "../../../packages/backend/src/sessions/queue-schedule-commit";
 import { personalSendAdmission } from "../../../packages/backend/src/sessions/queue-personal-send";
 import {
   beginQueueStoreCommit,
@@ -156,6 +157,7 @@ it("retains a prepared permit when the root commit fails at COMMIT", async () =>
     itemId: item.id,
   };
   const ticket = await queue.schedule({ operation: "schedule-prepare", ...fields });
+  const beforeDispatchConsumption = readQueueSchedulePermitConsumption(item.requestId);
   const database = openManagedLedger(root)!;
   database.exec(`CREATE TABLE IF NOT EXISTS schedule_commit_root (id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS deferred_schedule_failure (id INTEGER PRIMARY KEY REFERENCES schedule_commit_root(id) DEFERRABLE INITIALLY DEFERRED);
@@ -176,7 +178,29 @@ it("retains a prepared permit when the root commit fails at COMMIT", async () =>
     database.close();
   }
   expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption);
   expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
+});
+
+it("consumes a schedule permit exactly once after a successful root commit", async () => {
+  const { queue, scope } = await fixture();
+  const [item] = queue.stateStore.peek(scope.key)!.work;
+  const [listed] = await queue.scheduleList();
+  if (!item || !listed) throw new Error("missing schedule fixture");
+  const fields = {
+    sessionId,
+    requestId: item.requestId,
+    deviceId: item.deviceId,
+    runtimeBootId,
+    expectedRevision: listed.revision,
+    itemId: item.id,
+  };
+  const ticket = await queue.schedule({ operation: "schedule-prepare", ...fields });
+  const beforeDispatchConsumption = readQueueSchedulePermitConsumption(item.requestId);
+  await expect(
+    queue.schedule({ operation: "schedule-dispatch", ...fields, permitId: ticket.permitId }),
+  ).resolves.toMatchObject({ accepted: false });
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption);
 });
 
 it.each([

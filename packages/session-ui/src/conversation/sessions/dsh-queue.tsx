@@ -644,11 +644,15 @@ export function SessionSendQueue({
       setOperation(false);
     }
   }
-  const releaseNotice = (released || lastKnown) && (
+  const releaseNotice = (released || (lastKnown && hasRows && queuePaused)) && (
     <p role={released ? "status" : undefined} className="mx-4 py-1 text-xs text-muted-foreground">
       {released && copy.queueReleased}
-      {lastKnown && <> {copy.queueLastKnown}</>}
-      {hasRows && queuePaused && <> · {agentCopy.queuePaused}</>}
+      {hasRows && queuePaused && (
+        <>
+          {released ? " · " : ""}
+          {agentCopy.queuePaused}
+        </>
+      )}
     </p>
   );
   if (released && !hasRows) return releaseNotice;

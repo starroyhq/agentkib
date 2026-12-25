@@ -145,7 +145,6 @@ it("keeps a same-binding queue read-only after handback and clears it on a works
   state.capabilities = recovered;
   view.rerender(<SessionTools open />);
   expect(read).toHaveBeenCalledTimes(2);
-  expect(screen.getByText(/上次读取/)).toBeVisible();
   const remove = screen.getByRole("button", { name: "移除" });
   expect(remove).toBeDisabled();
   fireEvent.click(remove);

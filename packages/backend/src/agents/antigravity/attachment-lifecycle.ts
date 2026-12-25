@@ -154,10 +154,8 @@ export class AntigravityAttachmentLifecycle {
   }
 
   close() {
-    const closing = closeBoundAntigravityRunners([
-      ...this.#runners.values(),
-      ...this.#unpublished.values(),
-    ]);
+    const closing = closeBoundAntigravityRunners(this.#runners.values());
+    // Shared-process shutdown releases unpublished references without a target close frame.
     this.#runners.clear();
     this.#unpublished.clear();
     this.#retiredRevisions.clear();

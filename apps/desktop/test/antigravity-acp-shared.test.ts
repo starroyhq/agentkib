@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1329,4 +1330,23 @@ it.each(
   const written = f.frames.length;
   await expect(f.client.resumeSession("target", cwd)).rejects.toThrow("session-unavailable");
   expect(f.frames).toHaveLength(written);
+});
+
+it("settles a repair in the context of its original write", async () => {
+  const context = new AsyncLocalStorage<string>();
+  const f = peer();
+  await f.start("neighbor");
+  const settle = vi.fn(() => context.getStore() === "repair");
+  const original = await context.run("repair", () =>
+    f.client.resumeSession("target", cwd, [], undefined, settle),
+  );
+  f.refuse(original, -32002n);
+  expect(await context.run("reader", () => f.client.nextEvent())).toMatchObject({
+    type: "response",
+    id: original,
+  });
+  expect(settle).toHaveBeenCalledOnce();
+  const next = await context.run("next", () => f.client.resumeSession("target", cwd));
+  f.reply(next);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: next });
 });

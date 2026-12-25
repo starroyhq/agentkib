@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AcpSharedSessions } from "./acp-shared-sessions";
 import { isRecord, type AcpId } from "./antigravity-frame-value";
 
@@ -14,7 +15,9 @@ export class AcpResumeRefusals {
   readonly #late = new Map<AcpId, Route>();
 
   remember(id: AcpId, target: string, generation: number, settle: () => boolean) {
-    this.#pending.set(id, { target, generation, settle });
+    // The event pump can consume the reply in the context of a different session.
+    const runInContext = AsyncLocalStorage.snapshot();
+    this.#pending.set(id, { target, generation, settle: () => runInContext(settle) });
   }
 
   fenceTimeout(id: AcpId, generation: number, closingGeneration: number) {

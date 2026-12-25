@@ -12745,6 +12745,8 @@ it.each([
   const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
   const lead = "fixture-lead";
   const inner = worker.control.getMockImplementation()!;
+  const initialLease = f.readSlotLease();
+  const launches = f.launches();
   f.appendTrajectory(f.nativeId(sessionId));
   f.publish.mockClear();
   const start = f.writes.length;
@@ -12796,8 +12798,18 @@ it.each([
   const r2 = await tryWorker();
   expect(await sendSharedFixture(f.web, peer)).toMatchObject({ accepted: true });
   await f.finishTurn(peer);
+  expect(f.launches()).toBe(launches);
+  expect(f.readSlotLease()).toEqual(initialLease);
   expect(r.accepted).toBe(shape === "normal");
-  if (shape !== "normal") expect(first).not.toContain("session/prompt");
+  if (shape !== "normal") {
+    expect(first).not.toContain("session/prompt");
+    const request = worker.control.mock.calls[0]![0];
+    const mark = f.writes.length;
+    expect(await f.web.managedControl(request, false, { delegated: true })).toMatchObject({
+      accepted: false,
+    });
+    expect(f.writes).toHaveLength(mark);
+  }
   if (shape.match(/^pause-/)) {
     expect(paused).toBe(true);
     expect(pub).not.toContain("snapshot");
@@ -13017,4 +13029,44 @@ it("publishes a repaired attachment idle before finishing replacement and before
   ]);
   expect(outcome).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
   expect(frames()).toEqual(expectedFrames);
+});
+
+it("rolls back repair settlement when an unpermitted lead write fails in its trigger", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.duringResume(() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      db.exec(`CREATE TRIGGER reject_unpermitted_lead_update
+        AFTER UPDATE OF state ON managed_antigravity_repairs_v1
+        WHEN NEW.state='settled' BEGIN
+          UPDATE orchestration_leads SET record=json_set(record,'$.paused',json('true'))
+          WHERE session_id='fixture-lead';
+        END`);
+    } finally {
+      db.close();
+    }
+  });
+  f.publish.mockClear();
+  const start = f.writes.length;
+  expect(await worker.send()).toMatchObject({ accepted: false });
+  expect(worker.service.userDelegationPaused("fixture-lead")).toBe(false);
+  expect(sharedSlotRows(f).repairs).toMatchObject([{ state: "attaching" }]);
+  expect(
+    f.publish.mock.calls.filter(([id, type]) => id === sessionId && type === "snapshot"),
+  ).toEqual([]);
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_config_option",
+  ]);
+  const beforeClose = f.writes.length;
+  await f.web.closeAsync();
+  expect(
+    f.writes.slice(beforeClose).filter(({ params }) => params.sessionId === f.nativeId(sessionId)),
+  ).toEqual([]);
 });

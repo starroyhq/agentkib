@@ -119,12 +119,13 @@ export async function replaceAntigravityResident<T>(
   let reserved = false;
   let attaching = false;
   let settled = false;
-  const settle = (recheck?: () => void) => {
+  const settle = (recheck?: () => void, verifySource?: () => unknown) => {
     if (!reserved) return;
     // The caller may consult other ledger-backed host state.
     recheck?.();
     transaction(dataDir, (db) => {
       match(db);
+      verifySource?.();
       const result = db
         .prepare(
           `UPDATE managed_antigravity_repairs_v1 SET state='settled' WHERE ${byRepair} AND state=?`,
@@ -238,8 +239,7 @@ export async function replaceAntigravityResident<T>(
       refuse: (recheck, verifySource) => {
         try {
           if (!attaching || settled) return false;
-          recheck();
-          settle(() => verifySource());
+          settle(recheck, verifySource);
           return true;
         } catch {
           return false;

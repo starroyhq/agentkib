@@ -103,6 +103,7 @@ export function claimAntigravityControl(
     turnId: request.turnId ?? null,
     nativeRequestId: request.approvalId ?? null,
     executionMode: "antigravity-acp-managed",
+    ...(scheduledControlAuthority(requestId) && { serialQueueBound: true }),
     ...antigravityRecoveryEvidence(record),
     ...(scheduledControlAuthority(requestId) && {
       cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,

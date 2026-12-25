@@ -8,11 +8,18 @@ const lfTransfer = "orchestration-lead-transfer.test.ts";
 const ordinary = "lead-report-evidence.test.ts";
 const ownership = "queue-evidence-ownership.test.ts";
 
-export const queueGraphAnchor = {
-  file: queue,
-  title:
-    "executes the stored queue transition graph until every reachable state has all successors",
-};
+export const queueGraphAnchor = [
+  {
+    file: queue,
+    title: "keeps every reachable state and successor in the pure model",
+  },
+  ...["add", "prepare", "expire", "pause", "resume", "dispatch", "edit", "withdraw", "read"].map(
+    (action) => ({
+      file: queue,
+      title: `executes every ${action} edge in its own bounded shard`,
+    }),
+  ),
+];
 
 function edge(id, effect, consumer, binding, onUncertain, file, allow, withhold, exception) {
   return {
@@ -749,7 +756,7 @@ export const reportGraphAnchors = frozenReports.map((state) => ({
 export const auditAnchors = [
   ...consumerEdges.flatMap(({ anchors }) => anchors),
   ...Object.values(consumerMutations).map(({ file, title }) => ({ file, title })),
-  queueGraphAnchor,
+  ...queueGraphAnchor,
   ...reportGraphAnchors,
 ];
 export const auditFiles = [...new Set(auditAnchors.map(({ file }) => `test/${file}`))];

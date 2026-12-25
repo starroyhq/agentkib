@@ -843,6 +843,29 @@ export function mergeOrderedPersistedHistory(
   for (const item of trailing) merged.push(item);
   return historyResult(merged);
 }
+
+/**
+ * Merge a persisted history window first, then append live rows as a separate
+ * overlay. A page direction describes persisted windows only. It must not be
+ * inferred from, or overridden by, a report's occurredAt metadata because that
+ * timestamp is not a transcript-window anchor.
+ */
+export function mergePersistedHistoryWithLive(
+  previousPersisted: ConversationEvent[],
+  incoming: ConversationEvent[],
+  live: ConversationEvent[],
+  direction: "latest" | "older",
+  preserveOutsideCoverage = false,
+): ConversationEvent[] {
+  const ordered = mergeOrderedPersistedHistory(
+    previousPersisted,
+    incoming,
+    direction,
+    preserveOutsideCoverage,
+  );
+  return historyResult(mergeConversationItems(ordered, live));
+}
+
 export function isValidMessage(message: string, hasAttachments = false, limitBytes?: number) {
   return (!!message.trim() || hasAttachments) && sessionMessageFits(message, limitBytes);
 }

@@ -235,6 +235,19 @@ export function ReferencePreviewCard({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hoverOpen]);
 
+  // Keep this hook before depth-specific returns. A reused card can move between
+  // nested depths, and changing the hook count would violate React's hook order.
+  const normalizedSourceSessionId = sourceSessionId?.trim() || undefined;
+  const effectiveCurrentSessionId = currentSessionId ?? context?.currentSessionId;
+  const historyOrigin = useMemo(
+    () =>
+      resolveHistoryReferenceOrigin({
+        sourceSessionId: normalizedSourceSessionId,
+        currentSessionId: effectiveCurrentSessionId,
+      }),
+    [effectiveCurrentSessionId, normalizedSourceSessionId],
+  );
+
   // Depth 3+: clamp indentation and collapse by default so deep chains stay legible.
   if (depth >= REFERENCE_NESTED_FOLD_DEPTH) {
     return (
@@ -313,16 +326,6 @@ export function ReferencePreviewCard({
   const showMissingSourceStatus =
     kind === "quote" && !canJump && hasSourceSearchContext && quoteResolution.status === "missing";
 
-  const normalizedSourceSessionId = sourceSessionId?.trim() || undefined;
-  const effectiveCurrentSessionId = currentSessionId ?? context?.currentSessionId;
-  const historyOrigin = useMemo(
-    () =>
-      resolveHistoryReferenceOrigin({
-        sourceSessionId: normalizedSourceSessionId,
-        currentSessionId: effectiveCurrentSessionId,
-      }),
-    [effectiveCurrentSessionId, normalizedSourceSessionId],
-  );
   const canOpenSourceSession = Boolean(
     kind === "cross-session" &&
     normalizedSourceSessionId &&

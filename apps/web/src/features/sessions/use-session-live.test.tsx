@@ -10,6 +10,7 @@ import {
 } from "@agentkib/session-ui";
 import type {
   Access,
+  ConversationEvent,
   ConversationEventPage,
   Live,
   SessionStreamHandlers,
@@ -1013,6 +1014,38 @@ describe("native conversation event delivery", () => {
     view.emit(4, "snapshot", { live: initial, items: [], replaceItems: true });
     expect(view.result.current.page?.events.map((event) => event.id)).toEqual(["past"]);
   });
+  it("places a live Worker report after an older history page returned during the read", async () => {
+    const view = setup();
+    const report = (id: string, occurredAt: string): ConversationEvent => ({
+      id,
+      kind: "user-message",
+      content: id,
+      timestamp: occurredAt,
+      attachment_count: 0,
+      truncated: false,
+      worker_reports: {
+        reportId: id,
+        parts: [
+          {
+            kind: "turn-ended",
+            workerSessionId: "worker-8",
+            workerName: "worker-8",
+            agent: "codex",
+            outcome: "completed",
+            occurredAt,
+            requiresUser: false,
+          },
+        ],
+      },
+    });
+    const older = report("report-1186-r2", "2026-12-25T12:00:00.000Z");
+    const live = report("report-d2", "2026-12-25T12:10:00.000Z");
+    vi.mocked(view.client.events).mockResolvedValue({ events: [older], warnings: [] });
+    view.emit(0, "snapshot", { live: initial, items: [live] });
+    await act(async () => view.emit(1, "invalidate", { domains: ["history"] }));
+    expect(view.result.current.page?.events.map((event) => event.id)).toEqual([older.id, live.id]);
+  });
+
   it.each(["history", "preview"])(
     "keeps native tool order when %s arrives first",
     async (first) => {

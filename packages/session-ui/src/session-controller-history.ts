@@ -22,6 +22,7 @@ import {
   normalizeHistoryPage,
   mergeNativeCoverage,
   mergeOrderedPersistedHistory,
+  mergePersistedHistoryWithLive,
   oldestIncompleteHistoryTurn,
   observeNativeHistorySource,
   rebaseHistoryPagination,
@@ -36,6 +37,14 @@ import {
 } from "@agentkib/conversation-state";
 import { isBusyRead, isControlAccessRefusal } from "./session-read-retry";
 import { captureHistoryScrollAnchor } from "./history-scroll-anchor";
+
+type WorkerReportConversationEvent = ConversationEvent & { worker_reports?: unknown };
+
+function hasWorkerReport(item: ConversationEvent): item is WorkerReportConversationEvent {
+  return (
+    "worker_reports" in item && (item as WorkerReportConversationEvent).worker_reports !== undefined
+  );
+}
 
 export type EarlierHistoryFlight = {
   generation: number;
@@ -364,26 +373,44 @@ export function createEarlierSessionHistory({
               const retained = replacedSource
                 ? []
                 : retainHistoryForSource(previous?.events ?? [], pagination);
-              return {
-                ...page,
-                events: mergeNativeCoverage(
-                  mergeConversationItems(
+              const liveOverlays = removePersistedOverlays(
+                coverage.items.filter(
+                  (item) => delivered !== liveDelivery.current || item.ephemeral,
+                ),
+                page.events,
+                coverage.preserveItemsOutsideCoverage,
+              );
+              const persistedIds = coverage.historyPagination?.persisted;
+              const hasLiveReport =
+                retained.some((item) => hasWorkerReport(item)) ||
+                liveOverlays.some((item) => hasWorkerReport(item));
+              const ordered = hasLiveReport
+                ? mergePersistedHistoryWithLive(
+                    retained.filter(
+                      (item) => !hasWorkerReport(item) || persistedIds?.has(item.id) === true,
+                    ),
+                    page.events,
+                    mergeConversationItems(
+                      retained.filter(
+                        (item) => hasWorkerReport(item) && persistedIds?.has(item.id) !== true,
+                      ),
+                      liveOverlays,
+                    ),
+                    "latest",
+                    coverage.preserveItemsOutsideCoverage,
+                  )
+                : mergeConversationItems(
                     mergeOrderedPersistedHistory(
                       retained,
                       page.events,
                       "latest",
                       coverage.preserveItemsOutsideCoverage,
                     ),
-                    removePersistedOverlays(
-                      coverage.items.filter(
-                        (item) => delivered !== liveDelivery.current || item.ephemeral,
-                      ),
-                      page.events,
-                      coverage.preserveItemsOutsideCoverage,
-                    ),
-                  ),
-                  coverage,
-                ),
+                    liveOverlays,
+                  );
+              return {
+                ...page,
+                events: mergeNativeCoverage(ordered, coverage),
                 next_cursor: nextCursor,
                 warnings: mergeLatestHistoryWarnings(
                   previous?.warnings.filter((warning) => warning !== "TRANSCRIPT_SCAN_BUDGET"),

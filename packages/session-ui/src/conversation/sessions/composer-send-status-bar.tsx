@@ -15,8 +15,12 @@ export function ComposerSendStatusBar({
   );
   const delayedVisible = controlledDelayedVisible ?? internalDelayedVisible;
   const visible = presentation.showBar && (!presentation.delayed || delayedVisible);
+  const blockedNotice = presentation.state === "blocked" && presentation.label.trim().length > 0;
 
-  if (!visible || !presentation.label) return null;
+  // Queue and progress states are communicated by the primary control itself.
+  // A blocked control may keep a compact explanation; the full detail stays in
+  // the button tooltip instead of taking over the composer.
+  if (!visible || !blockedNotice) return null;
 
   return (
     <div
@@ -44,7 +48,7 @@ export function ComposerSendStatusBar({
             className="size-[6px] shrink-0 rounded-full"
           />
         ) : null}
-        <span className="min-w-0 truncate" title={presentation.label}>
+        <span className="max-w-[6ch] min-w-0 truncate" title={presentation.label}>
           {presentation.label}
         </span>
       </div>

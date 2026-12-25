@@ -18,6 +18,7 @@ import {
   beginHistoryRead,
   mergeLatestHistoryWarnings,
   mergeOrderedPersistedHistory,
+  mergePersistedHistoryWithLive,
   removePersistedOverlays,
   mergeNativeCoverage,
   mergeRemovedConversationItems,
@@ -121,6 +122,14 @@ interface LiveSyncOptions {
   setSettingsObservation?: Setter<number>;
   onControlChanged?: (sessionId: string) => void;
 }
+type WorkerReportConversationEvent = ConversationEvent & { worker_reports?: unknown };
+
+function hasWorkerReport(item: ConversationEvent): item is WorkerReportConversationEvent {
+  return (
+    "worker_reports" in item && (item as WorkerReportConversationEvent).worker_reports !== undefined
+  );
+}
+
 export function useSessionLive({
   surface,
   warmStreams,
@@ -303,15 +312,28 @@ export function useSessionLive({
               page.events,
               nativeCoverage.current.preserveItemsOutsideCoverage,
             );
-            // Deleted rows and retired overlays cannot establish a baseline.
-            // Surviving raw history keeps the existing latest-page ordering.
-            const baseline = !retained.some((item) => previousPersistedIds.has(item.id));
-            const ordered = mergeOrderedPersistedHistory(
-              previous,
-              page.events,
-              baseline ? "older" : "latest",
-              nativeCoverage.current.preserveItemsOutsideCoverage,
-            );
+            const hasLiveReport = retained.some((item) => hasWorkerReport(item));
+            const ordered = hasLiveReport
+              ? mergePersistedHistoryWithLive(
+                  retained.filter(
+                    (item) => !hasWorkerReport(item) || previousPersistedIds.has(item.id),
+                  ),
+                  page.events,
+                  retained.filter(
+                    (item) => hasWorkerReport(item) && !previousPersistedIds.has(item.id),
+                  ),
+                  // This read has no cursor, so its persisted page is a
+                  // latest window. Live rows are kept separate and appended
+                  // after that page instead of participating in the direction.
+                  "latest",
+                  nativeCoverage.current.preserveItemsOutsideCoverage,
+                )
+              : mergeOrderedPersistedHistory(
+                  previous,
+                  page.events,
+                  !retained.some((item) => previousPersistedIds.has(item.id)) ? "older" : "latest",
+                  nativeCoverage.current.preserveItemsOutsideCoverage,
+                );
             return {
               ...page,
               events: mergeNativeCoverage(

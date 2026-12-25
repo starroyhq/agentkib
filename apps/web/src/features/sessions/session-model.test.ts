@@ -7,6 +7,7 @@ import {
   mergeLatestPage,
   mergePersistedHistory,
   mergeOrderedPersistedHistory,
+  mergePersistedHistoryWithLive,
   mergeNativeCoverage,
   normalizeHistoryPage,
   rememberLiveObservations,
@@ -180,6 +181,66 @@ it.each([
 
   const captured = { ...rendered[0], content: "Fabricated display row" };
   expect(mergeNativeCoverage([captured], coverage)).toEqual(rendered);
+});
+
+describe("live report ordering during history reads", () => {
+  const row = (id: string, timestamp: string): ConversationEvent => ({
+    id,
+    kind: "user-message",
+    content: id,
+    timestamp,
+    attachment_count: 0,
+    truncated: false,
+  });
+
+  it("keeps an older history page before a newer live report with no shared ID", () => {
+    const older = {
+      ...row("report-1186-r2", "2026-12-25T12:00:00.000Z"),
+      worker_reports: { reportId: "r2", parts: [] },
+    };
+    const d2 = {
+      ...row("report-d2", "2026-12-25T12:10:00.000Z"),
+      worker_reports: { reportId: "d2", parts: [] },
+    };
+    expect(mergePersistedHistoryWithLive([], [older], [d2], "older").map(({ id }) => id)).toEqual([
+      older.id,
+      d2.id,
+    ]);
+  });
+
+  it("keeps the explicit latest window before a live overlay", () => {
+    const live = {
+      ...row("live-report", "2026-12-25T11:50:00.000Z"),
+      worker_reports: { reportId: "live", parts: [] },
+    };
+    const history = row("latest-history", "2026-12-25T12:00:00.000Z");
+    expect(
+      mergePersistedHistoryWithLive([], [history], [live], "latest").map(({ id }) => id),
+    ).toEqual([history.id, live.id]);
+  });
+
+  it("does not let a live row without a timestamp reorder the persisted page", () => {
+    const history = row("history", "2026-12-25T12:00:00.000Z");
+    const live = {
+      ...row("untimestamped-live", ""),
+      worker_reports: { reportId: "untimestamped", parts: [] },
+    };
+    delete live.timestamp;
+    expect(
+      mergePersistedHistoryWithLive([], [history], [live], "latest").map(({ id }) => id),
+    ).toEqual([history.id, live.id]);
+  });
+
+  it("uses the explicit older window even when report timestamps tie", () => {
+    const history = row("older-history", "2026-12-25T12:00:00.000Z");
+    const live = {
+      ...row("same-time-live", "2026-12-25T12:00:00.000Z"),
+      worker_reports: { reportId: "same-time", parts: [] },
+    };
+    expect(
+      mergePersistedHistoryWithLive([], [history], [live], "older").map(({ id }) => id),
+    ).toEqual([history.id, live.id]);
+  });
 });
 
 describe("ordered persisted history", () => {

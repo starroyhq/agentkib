@@ -63,7 +63,8 @@ export type RepairCheck = (phase: "attach" | "settings") => void;
 export type ResidentRepair = {
   verify: RepairCheck;
   publish<T>(verify: () => T, connected: () => boolean): T;
-  refuse(recheck: () => void): boolean;
+  refuse(recheck: () => void, verifySource: () => unknown): boolean;
+  assertSettled(): void;
 };
 
 export async function replaceAntigravityResident<T>(
@@ -117,6 +118,7 @@ export async function replaceAntigravityResident<T>(
     "AND slot_id=? AND lease_epoch=? AND host_instance_id=?";
   let reserved = false;
   let attaching = false;
+  let settled = false;
   const settle = (recheck?: () => void) => {
     if (!reserved) return;
     // The caller may consult other ledger-backed host state.
@@ -130,6 +132,7 @@ export async function replaceAntigravityResident<T>(
         .run(...original, attaching ? "attaching" : "closing");
       if (result.changes !== 1) throw unconfirmed();
     });
+    settled = true;
   };
   await runner.closeShared(
     (checkDeadline) => {
@@ -198,6 +201,24 @@ export async function replaceAntigravityResident<T>(
   };
   try {
     return await connect({
+      assertSettled: () => {
+        if (
+          !settled ||
+          !withManagedLedgerReader(
+            dataDir,
+            (db) => {
+              match(db);
+              return !!db
+                .prepare(
+                  `SELECT 1 FROM managed_antigravity_repairs_v1 WHERE ${byRepair} AND state='settled'`,
+                )
+                .get(...original);
+            },
+            "no-wait",
+          )
+        )
+          throw unconfirmed();
+      },
       verify: verifyRepair,
       publish: (verify, connected) => {
         if (!connected()) throw unconfirmed();
@@ -214,10 +235,11 @@ export async function replaceAntigravityResident<T>(
         if (!checked) throw unconfirmed();
         return checked.value;
       },
-      refuse: (recheck) => {
+      refuse: (recheck, verifySource) => {
         try {
-          if (!attaching) return false;
-          settle(recheck);
+          if (!attaching || settled) return false;
+          recheck();
+          settle(() => verifySource());
           return true;
         } catch {
           return false;

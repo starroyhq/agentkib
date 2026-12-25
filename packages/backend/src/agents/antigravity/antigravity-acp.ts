@@ -27,6 +27,7 @@ import {
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { authorizeAntigravityFrame, issueAntigravityWritePermit } from "./write-gate";
+import { AcpResumeRefusals } from "./acp-resume-refusals";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -74,10 +75,6 @@ export type AcpEvent =
   | { type: "permission-cancelled"; id: AcpId; sessionId: string }
   | { type: "unsupported-request"; id: AcpId; method: string }
   | { type: "notification"; method: string; params: unknown };
-function explicitRepairResumeRefusal(code: bigint | undefined) {
-  return code === -32000n || code === -32002n;
-}
-
 const closedError = () => new Error("ACP connection is closed or unusable");
 const timeoutError = () =>
   new Error("ACP operation timed out; completion is unknown and the client must be closed");
@@ -199,8 +196,6 @@ type AcpTransportOptions = {
   stopChild?(pid: number): void;
 };
 
-type ResumeRefusal = { session: string; generation: number; settle: () => boolean };
-
 type PendingRequest = {
   method: string;
   sessionId: string | null;
@@ -286,7 +281,7 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
-  readonly #lateResumeRefusals = new Map<AcpId, ResumeRefusal>();
+  readonly #resumeRefusals = new AcpResumeRefusals();
   readonly #lateCloseReceipts = new Map<AcpId, () => void>();
   readonly #unconfirmedCloses = new Map<string, AcpId | null>();
   #newUnconfirmed = false;
@@ -579,18 +574,11 @@ export class AntigravityAcp {
         value,
         () => {
           beforeDispatch?.();
-          const session = this.#shared?.setPhase(value, "attaching");
-          if (session && onRefused) {
-            const oldest = this.#lateResumeRefusals.keys().next();
-            if (this.#lateResumeRefusals.size >= 128 && !oldest.done)
-              this.#lateResumeRefusals.delete(oldest.value);
-            this.#lateResumeRefusals.set(this.#nextId, {
-              session: value,
-              generation: session.generation,
-              settle: onRefused,
-            });
-          }
+          this.#shared?.setPhase(value, "attaching");
         },
+        this.#shared && onRefused && method === "session/resume"
+          ? (id, generation) => this.#resumeRefusals.remember(id, value, generation, onRefused)
+          : undefined,
       );
     }, value);
   }
@@ -871,17 +859,20 @@ export class AntigravityAcp {
     if (hasResult === hasError)
       throw new Error("ACP protocol error: response must contain result or error");
     let error: Extract<AcpEvent, { type: "response" }>["error"];
+    let repairErrorData: unknown;
     if (hasError) {
       const fields = acpObject(value.error),
         code = id(fields.code);
       if (typeof code !== "bigint" || typeof fields.message !== "string")
         throw new Error("ACP protocol error: invalid RPC error");
+      repairErrorData = fields.data;
       error = {
         code,
         message: fields.message,
         ...(fields.data === null || fields.data === undefined ? {} : { data: fields.data }),
       };
     }
+    const repairError = error && { code: error.code, data: repairErrorData };
     if (!pending) {
       // IDs are dense and monotonic. The issued range is a constant-size ledger of
       // completed/retired requests, including IDs newer than any individual session.
@@ -892,16 +883,8 @@ export class AntigravityAcp {
         responseId >= this.#nextId
       )
         throw new Error("ACP protocol error: response id is not pending");
-      const refusal = this.#lateResumeRefusals.get(responseId);
-      this.#lateResumeRefusals.delete(responseId);
-      if (
-        refusal &&
-        explicitRepairResumeRefusal(error?.code) &&
-        this.#shared.phase(refusal.session) === "closing" &&
-        this.#shared.generation(refusal.session) === refusal.generation &&
-        refusal.settle()
-      )
-        this.#confirmSharedClose(refusal.session);
+      const refusal = this.#resumeRefusals.consume(responseId, this.#shared, repairError);
+      if (refusal?.confirmed) this.#confirmSharedClose(refusal.target);
       const session = this.#retiredPrompts.get(responseId);
       if (session !== undefined) {
         this.#retiredPrompts.delete(responseId);
@@ -925,16 +908,20 @@ export class AntigravityAcp {
     }
     this.#pending.delete(responseId);
     this.#lateCloseReceipts.delete(responseId);
-    const refusal = this.#lateResumeRefusals.get(responseId);
-    this.#lateResumeRefusals.delete(responseId);
-    if (
-      refusal &&
-      explicitRepairResumeRefusal(error?.code) &&
-      this.#shared?.generation(refusal.session) === refusal.generation
-    )
-      refusal.settle();
+    const refusal = this.#resumeRefusals.consume(responseId, this.#shared, repairError);
     // A valid RPC response settles transport observability even if its result is unusable.
     pending.trace?.("acknowledged");
+    if (refusal && (!refusal.matches || (error && !refusal.confirmed))) {
+      if (refusal.matches) this.#shared?.close(refusal.target);
+      return {
+        type: "request-unknown",
+        id: responseId,
+        method: pending.method,
+        sessionId: refusal.target,
+        generation: pending.generation,
+        reason: "connection",
+      };
+    }
     const session = pending.sessionId;
     let result = value.result;
     if (session !== null) {
@@ -1025,7 +1012,7 @@ export class AntigravityAcp {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
     pending.trace?.("unconfirmed");
-    if (reason !== "timeout") this.#lateResumeRefusals.delete(id);
+    if (reason !== "timeout") this.#resumeRefusals.delete(id);
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1048,9 +1035,18 @@ export class AntigravityAcp {
           this.#unconfirmedCloses.set(session, id);
           continue;
         }
-        this.#shared?.close(session);
-        const refusal = this.#lateResumeRefusals.get(id);
-        if (refusal && this.#shared) refusal.generation = this.#shared.generation(session);
+        if (this.#shared) {
+          if (this.#shared.generation(session) !== pending.generation) {
+            this.#resumeRefusals.delete(id);
+            continue;
+          }
+          this.#shared.close(session);
+          this.#resumeRefusals.fenceTimeout(
+            id,
+            pending.generation,
+            this.#shared.generation(session),
+          );
+        }
         this.#sessions.delete(session);
         await this.#cancelPermissions(session);
       } else {
@@ -1134,6 +1130,7 @@ export class AntigravityAcp {
     params: unknown,
     session: string | null,
     beforeDispatch?: () => void,
+    onWrite?: (id: AcpId, generation: number) => void,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1154,7 +1151,7 @@ export class AntigravityAcp {
         this.#pending.set(request, pending());
         this.#wakeRead?.();
       },
-      undefined,
+      onWrite && (() => onWrite(request, this.#pending.get(request)!.generation)),
       trace,
     );
     return request;
@@ -1442,7 +1439,7 @@ export class AntigravityAcp {
       this.#retiredPrompts.clear();
       this.#unconfirmedCloses.clear();
       this.#lateCloseReceipts.clear();
-      this.#lateResumeRefusals.clear();
+      this.#resumeRefusals.clear();
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }

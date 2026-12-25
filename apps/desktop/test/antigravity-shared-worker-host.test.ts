@@ -600,13 +600,21 @@ function fixture(
       cliVersion = version;
     },
     holdResume() {
-      const pending = Promise.withResolvers<(code: bigint | null, offset?: bigint) => void>();
+      const pending =
+        Promise.withResolvers<(code: bigint | null, offset?: bigint, reported?: string) => void>();
       resumeReply = (id, reply) =>
-        pending.resolve((code, offset = 0n) =>
+        pending.resolve((code, offset = 0n, reported?: string) =>
           reply(
             code === null
               ? { id: id + offset, result: {} }
-              : { id: id + offset, error: { code, message: "Synthetic repair refusal" } },
+              : {
+                  id: id + offset,
+                  error: {
+                    code,
+                    message: "Synthetic repair refusal",
+                    ...(reported !== undefined ? { data: { sessionId: reported } } : {}),
+                  },
+                },
           ),
         );
       return pending.promise;
@@ -12720,4 +12728,293 @@ it.each(
     healthy ? ["session/prompt"] : [],
   );
   expect(f.launches()).toBe(starts);
+});
+
+it.each([
+  "normal",
+  "pause-post",
+  "pause-pre",
+  "pause-late",
+  "refuse-late",
+  "refuse-on-time",
+] as const)("keeps a shared Worker repair isolated through %s", async (shape) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const peer = (await f.create()).sessionId;
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  const lead = "fixture-lead";
+  const inner = worker.control.getMockImplementation()!;
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.publish.mockClear();
+  const start = f.writes.length;
+  let paused = false;
+  worker.control.mockImplementationOnce((request, intent, interaction, guard) =>
+    inner(request, intent, interaction, () => {
+      const frames = f.writes.slice(start);
+      if (frames.find((x) => x.method === "session/resume")) {
+        const state = sharedSlotRows(f).repairs[0]?.state;
+        if (
+          !paused &&
+          ((shape === "pause-post" && state === "settled") ||
+            (shape === "pause-pre" && frames.length === 4 && state === "attaching"))
+        ) {
+          paused = true;
+          worker.service.pause(lead);
+        }
+      }
+      guard?.();
+    }),
+  );
+  const reply = ["pause-late", "refuse-late", "refuse-on-time"].includes(shape)
+    ? f.holdResume()
+    : undefined;
+  const call = worker.send();
+  const ack = reply ? await reply : null;
+  if (shape === "refuse-on-time") ack!(-32002n);
+  const r = await call;
+  if (shape === "pause-late") {
+    worker.service.pause(lead);
+    paused = true;
+  }
+  if (ack && shape !== "refuse-on-time") ack(-32002n);
+  await f.finishTurn(peer);
+  const first = f.writes.slice(start).map((x) => x.method);
+  const pub = f.publish.mock.calls.filter(([id]) => id === sessionId).map((a) => a[1]);
+  const rows = sharedSlotRows(f).repairs.map((x) => x.state);
+  if (first.includes("session/prompt")) await f.finishTurn(sessionId);
+  if (paused) worker.service.resume(lead, deviceId);
+  const restored = worker.service.userDelegationPaused(lead) === false;
+  const tryWorker = async () => {
+    const n = f.writes.length;
+    const result = await worker.send();
+    const frames = f.writes.slice(n).map((x) => x.method);
+    if (result.accepted) await f.finishTurn(sessionId);
+    return { accepted: result.accepted, frames };
+  };
+  const r1 = await tryWorker();
+  const r2 = await tryWorker();
+  expect(await sendSharedFixture(f.web, peer)).toMatchObject({ accepted: true });
+  await f.finishTurn(peer);
+  expect(r.accepted).toBe(shape === "normal");
+  if (shape !== "normal") expect(first).not.toContain("session/prompt");
+  if (shape.match(/^pause-/)) {
+    expect(paused).toBe(true);
+    expect(pub).not.toContain("snapshot");
+  }
+  expect(restored).toBe(true);
+  if (shape === "pause-pre" || shape === "pause-late") {
+    expect(rows).toEqual(["attaching"]);
+    for (const retry of [r1, r2]) expect(retry).toEqual({ accepted: false, frames: [] });
+  } else {
+    expect(rows).toEqual(["settled"]);
+    for (const retry of [r1, r2]) {
+      expect(retry.accepted).toBe(true);
+      expect(retry.frames.filter((method) => method === "session/prompt")).toHaveLength(1);
+    }
+    if (shape === "pause-post") {
+      expect(r1.frames).toEqual(["session/prompt"]);
+      expect(r2.frames).toEqual(["session/prompt"]);
+    }
+  }
+});
+
+it.each(
+  (["right", "omitted", "wrong", "unknown-id", "contradiction-then-right"] as const).flatMap(
+    (variant) => [true, false].map((late) => ({ variant, late })),
+  ),
+)("correlates shared repair refusal target $variant late=$late", async ({ variant, late }) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const peer = (await f.create()).sessionId;
+  const target = f.nativeId(sessionId),
+    other = f.nativeId(peer);
+  expect(other).not.toBe(target);
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(target);
+  const start = f.writes.length;
+  const held = f.holdResume();
+  const sending = sendSharedFixture(f.web, sessionId);
+  const ack = await held;
+  const sendError = () => {
+    const reported =
+      variant === "right"
+        ? target
+        : variant === "omitted"
+          ? undefined
+          : variant === "unknown-id"
+            ? randomUUID()
+            : other;
+    ack(-32002n, 0n, reported);
+    if (variant === "contradiction-then-right") ack(-32002n, 0n, target);
+  };
+  if (!late) sendError();
+  const sent = await sending;
+  expect(sent.accepted).toBe(false);
+  if (late) {
+    expect(sharedSlotRows(f).repairs[0].state).toBe("attaching");
+    sendError();
+  }
+  await f.finishTurn(peer);
+  const rows = sharedSlotRows(f).repairs;
+  expect(rows).toHaveLength(1);
+  expect(rows[0].native_id).toBe(target);
+  expect(f.writes.slice(start).map((x) => x.method)).toEqual(["session/close", "session/resume"]);
+  const mark = f.writes.length;
+  const next = await sendSharedFixture(f.web, sessionId);
+  const frames = f.writes.slice(mark).map((x) => x.method);
+  if (next.accepted) await f.finishTurn(sessionId);
+  const ok = variant === "right" || variant === "omitted";
+  expect(rows[0].state).toBe(ok ? "settled" : "attaching");
+  expect(next.accepted).toBe(ok);
+  if (ok) expect(frames.filter((method) => method === "session/prompt")).toHaveLength(1);
+  else expect(frames).toEqual([]);
+});
+
+it.each([
+  "healthy",
+  "F9-other-key",
+  "F9-valid-key",
+  "F9-unrelated",
+  "F9-mixed",
+  "F9-two",
+  "F10-first-conflict",
+  "F9-no-reply",
+] as const)("separates management settlement from next-send admission with %s", async (shape) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const c = (await f.create()).sessionId;
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  f.appendTrajectory(f.nativeId(sessionId));
+  const held = f.holdResume();
+  const one = worker.send();
+  const ack = await held;
+  const r = await one;
+  expect(r.accepted).toBe(false);
+  const before = sharedSlotRows(f).repairs;
+  expect(before).toHaveLength(1);
+  expect(before[0].state).toBe("attaching");
+  const db = openManagedLedger(f.data)!;
+  onTestFinished(() => db.close());
+  const find = () =>
+    db
+      .prepare(
+        "SELECT phase,result,evidence FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+      )
+      .all(sessionId);
+  const entry = find()[0]!;
+  const rc = JSON.parse(entry.result as string);
+  const ev = JSON.parse(entry.evidence as string);
+  expect(rc.accepted).toBe(true);
+  expect(ev.agyCreateSessionId).toBe(sessionId);
+  if (shape.startsWith("F10")) {
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyFirstPromptWritten',json('false')) WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+        )
+        .run(sessionId).changes,
+    ).toBe(1);
+  }
+  if (shape.startsWith("F9")) {
+    const other = randomUUID();
+    const scope =
+      shape === "F9-valid-key" ? "antigravity-create:" + other : "other-" + randomUUID();
+    const evidence = {
+      operation: "create",
+      executionMode: ev.executionMode,
+      runtimeBootId: "prior",
+      workspaceId: ev.workspaceId,
+      agyCreateSessionId: shape === "F9-unrelated" ? "other-session" : sessionId,
+    };
+    const full = shape === "F9-mixed" || shape === "F9-two";
+    if (shape === "F9-mixed")
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET session_id=? WHERE request_id=?")
+          .run(sessionId, rc.requestId).changes,
+      ).toBe(1);
+    expect(
+      claimManagedCommand(
+        f.data,
+        other,
+        full ? "antigravity-create:" + other : scope,
+        other,
+        deviceId,
+        full ? ev : evidence,
+      ),
+    ).toBeNull();
+    dispatchManagedCommand(f.data, other);
+    if (full) finishManagedCommand(f.data, other, { ...rc, requestId: other });
+    expect(find()).toHaveLength(shape === "F9-unrelated" ? 1 : 2);
+  }
+  expect(ev.agyPromptTerminal).toBeTruthy();
+  expect(rc.completed).toBe(true);
+  const original = find();
+  const mark = f.writes.length;
+  if (shape !== "F9-no-reply") ack(-32002n);
+  await f.finishTurn(c);
+  const after = sharedSlotRows(f).repairs;
+  const settle = f.writes.slice(mark).map((x) => x.method);
+  expect(find()).toEqual(original);
+  const second = f.writes.length;
+  const next = await worker.send();
+  expect(worker.control.mock.calls.length >= 1).toBe(true);
+  if (worker.control.mock.calls.length === 2)
+    expect(worker.control.mock.calls[1][0].requestId).not.toBe(
+      worker.control.mock.calls[0][0].requestId,
+    );
+  const frames = f.writes.slice(second).map((x) => x.method);
+  if (frames.includes("session/prompt")) await f.finishTurn(sessionId);
+  expect(settle).toEqual([]);
+  expect(after[0].state).toBe(shape === "F9-no-reply" ? "attaching" : "settled");
+  const allowed = shape === "healthy" || shape === "F9-unrelated";
+  expect(next.accepted).toBe(allowed);
+  if (allowed) expect(frames.filter((method) => method === "session/prompt")).toHaveLength(1);
+  else expect(frames).toEqual([]);
+});
+
+it("publishes a repaired attachment idle before finishing replacement and before a fenced prompt", async () => {
+  const { AntigravityAttachmentLifecycle } =
+    await import("../../../packages/backend/src/agents/antigravity/attachment-lifecycle");
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.publish.mockClear();
+  const start = f.writes.length;
+  const finish = AntigravityAttachmentLifecycle.prototype.finishReplacement;
+  const frames = () => f.writes.slice(start).map(({ method }) => method);
+  const snapshots = () =>
+    f.publish.mock.calls.filter(([id, type]) => id === sessionId && type === "snapshot");
+  const atFinish: { frames: string[]; snapshots: number; state: unknown; registered: boolean }[] =
+    [];
+  vi.spyOn(AntigravityAttachmentLifecycle.prototype, "finishReplacement").mockImplementation(
+    function (this: InstanceType<typeof AntigravityAttachmentLifecycle>, id, flight) {
+      if (id === sessionId) {
+        atFinish.push({
+          frames: frames(),
+          snapshots: snapshots().length,
+          state: sharedSlotRows(f).repairs[0]?.state,
+          registered: this.get(id)?.runner.snapshot().status === "idle",
+        });
+      }
+      finish.call(this, id, flight);
+      if (id === sessionId) f.replaceTrajectory(f.nativeId(sessionId));
+    },
+  );
+
+  const outcome = await sendSharedFixture(f.web, sessionId);
+  const expectedFrames = [
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_config_option",
+  ];
+  expect(atFinish).toEqual([
+    { frames: expectedFrames, snapshots: 1, state: "settled", registered: true },
+  ]);
+  expect(outcome).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  expect(frames()).toEqual(expectedFrames);
 });

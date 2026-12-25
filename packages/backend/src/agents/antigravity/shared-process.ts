@@ -299,10 +299,11 @@ export class AntigravitySharedProcess {
             target.beforeDispatch?.();
             this.#assertAttachmentLease(connection);
           },
-          // The repair refusal codes were verified for this CLI build.
-          connection.cliVersion === "1.5.27" && onResumeRefused
+          onResumeRefused
             ? () => {
                 try {
+                  // Compatibility: agy 1.5.27 provides a terminal management resume refusal.
+                  if (connection.cliVersion !== "1.5.27") return false;
                   this.#assertAttachmentLease(connection);
                   return onResumeRefused();
                 } catch {

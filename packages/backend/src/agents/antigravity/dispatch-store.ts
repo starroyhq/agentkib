@@ -17,7 +17,10 @@ export class AntigravityDispatchStore {
   constructor(
     private readonly local: AntigravityLocalStore,
     private readonly shared: (binding?: ManagedBinding) => AntigravityLocalStore | undefined,
-    private readonly checkWritable: (shared: boolean) => Promise<void>,
+    private readonly checkWritable: (
+      shared: boolean,
+      check?: AntigravityAdmissionCheck,
+    ) => Promise<void>,
   ) {}
 
   version(
@@ -83,6 +86,27 @@ export class AntigravityDispatchStore {
         }
       },
     };
+  }
+
+  rememberIdleVersion(record: AntigravityRunnerRecord) {
+    try {
+      const version = this.version(record.nativeId, false, record.binding);
+      const attachedDatabase = record.idleCliVersion.cliDatabaseIdentity;
+      if (attachedDatabase !== null && attachedDatabase !== version.cliDatabaseIdentity)
+        record.reloadBeforeNextTurn = true;
+      else record.idleCliVersion = version;
+    } catch {
+      record.reloadBeforeNextTurn = true;
+    }
+  }
+
+  async observeDispatch(record: AntigravityRunnerRecord) {
+    try {
+      await this.checkWritable(record.binding?.storageScope === "shared-slot", "post-dispatch");
+      if (this.appIdePresent(record.nativeId)) record.reloadBeforeNextTurn = true;
+    } catch {
+      record.reloadBeforeNextTurn = true;
+    }
   }
 
   observePromptSource(requestId: string, record: AntigravityRunnerRecord) {

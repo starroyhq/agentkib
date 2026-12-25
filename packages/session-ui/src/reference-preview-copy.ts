@@ -54,7 +54,7 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     jumpToSource: "定位原消息",
     jumpToSourceLabel: (author) => `定位到 ${author} 的原消息`,
     sourceAmbiguous: "无法确定原消息",
-    sourceAmbiguousHint: "当前视图存在多条相近消息或缺少时间依据，无法确认原消息",
+    sourceAmbiguousHint: "当前无法确认原消息，请手动核对引用内容",
     sourceNotInView: "原消息未在当前视图",
     sourceNotInViewHint: "原消息可能位于更早的未加载历史中，或已不在当前会话",
     openSourceSession: "打开来源会话",
@@ -88,7 +88,7 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     jumpToSource: "定位原訊息",
     jumpToSourceLabel: (author) => `定位到 ${author} 的原訊息`,
     sourceAmbiguous: "無法確定原訊息",
-    sourceAmbiguousHint: "目前檢視中存在多則相近訊息或缺少時間依據，無法確認原訊息",
+    sourceAmbiguousHint: "目前無法確認原訊息，請手動核對引用內容",
     sourceNotInView: "原訊息未在目前檢視中",
     sourceNotInViewHint: "原訊息可能位於較早的未載入歷史中，或已不在目前對話",
     openSourceSession: "開啟來源對話",
@@ -123,7 +123,7 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     jumpToSourceLabel: (author) => `Jump to original message from ${author}`,
     sourceAmbiguous: "Original message ambiguous",
     sourceAmbiguousHint:
-      "Multiple matching messages or missing timestamp metadata prevent confirming the original message",
+      "The original message could not be confirmed; check the quoted text manually",
     sourceNotInView: "Original not in view",
     sourceNotInViewHint:
       "The original message may be in earlier unloaded history or outside this session",
@@ -158,8 +158,7 @@ const copyByLocale: Record<ReferencePreviewLocale, ReferencePreviewCopy> = {
     jumpToSource: "元のメッセージへ移動",
     jumpToSourceLabel: (author) => `${author} の元のメッセージへ移動`,
     sourceAmbiguous: "元のメッセージを特定できません",
-    sourceAmbiguousHint:
-      "表示範囲内に類似するメッセージが複数あるか、時刻情報が不足しているため特定できません",
+    sourceAmbiguousHint: "元のメッセージを確認できません。引用内容を手動で確認してください",
     sourceNotInView: "元のメッセージは表示範囲外",
     sourceNotInViewHint: "元のメッセージは未読み込みの過去の履歴にあるか、この会話にありません",
     openSourceSession: "引用元の会話を開く",

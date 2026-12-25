@@ -1062,6 +1062,35 @@ describe("reference preview component matrix", () => {
     );
   });
 
+  it("keeps card hooks stable when a reused card changes nested depth", () => {
+    const view = render(
+      <ReferencePreviewCard kind="quote" depth={1} locale="zh-CN" author="助手" bodyText="好">
+        <span>好</span>
+      </ReferencePreviewCard>,
+    );
+
+    view.rerender(
+      <ReferencePreviewCard kind="quote" depth={3} locale="zh-CN" author="助手" bodyText="好">
+        <span>好</span>
+      </ReferencePreviewCard>,
+    );
+    view.rerender(
+      <ReferencePreviewCard kind="quote" depth={2} locale="zh-CN" author="助手" bodyText="好">
+        <span>好</span>
+      </ReferencePreviewCard>,
+    );
+    expect(view.container.querySelector('[data-reference-depth="2"]')).not.toBeNull();
+  });
+
+  it("uses neutral hover guidance when a short quote cannot be attributed", () => {
+    expect(referencePreviewCopy("zh-CN").sourceAmbiguousHint).toBe(
+      "当前无法确认原消息，请手动核对引用内容",
+    );
+    expect(referencePreviewCopy("en-US").sourceAmbiguousHint).toContain(
+      "check the quoted text manually",
+    );
+  });
+
   it("4. missing source: distinguishes unattributed quotes and unloaded attributed sources without fake jump buttons", () => {
     const events: ConversationEvent[] = [
       makeEvent({

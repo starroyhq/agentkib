@@ -274,10 +274,27 @@ function registerWorker(
     ],
     null,
   );
+  const lead = registry.get(leadId)!;
+  const lane = lead.lanes[0]!;
+  const ledger = new WorkerDispatchLedger(registry, vi.fn());
+  onTestFinished(() => ledger.close());
   return {
     registry,
     leadId,
-    register: (requestId: string) => registry.rememberWorkerTask(leadId, laneId, requestId),
+    register: (requestId: string) => {
+      const task = { requestId, operation: "queue-add" as const, text: "fixture" };
+      const remember = ledger.registerTask(
+        lead,
+        lane,
+        task,
+        undefined,
+        task.text.length,
+        undefined,
+      );
+      if (!remember) return false;
+      remember();
+      return true;
+    },
     hold: (paused: boolean, deviceId?: string) =>
       registry.update(leadId, (lead) => {
         lead.paused = paused;

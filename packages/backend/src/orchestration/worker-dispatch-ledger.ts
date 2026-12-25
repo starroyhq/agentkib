@@ -467,24 +467,32 @@ export function bindWorkerDispatchQueueItem(
   deviceId: string,
   dispatchId: string,
   workId: string,
-): void {
-  try {
-    if (
-      !db
-        .prepare(
-          `SELECT 1 FROM worker_dispatches
-         WHERE request_id=? AND worker_id=? AND device_id=? AND operation='queue-add'`,
-        )
-        .get(dispatchId, workerId, deviceId)
+): boolean {
+  if (
+    !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'").get()
+  )
+    return false;
+  const card = db
+    .prepare(
+      `SELECT request_id FROM worker_dispatches
+       WHERE request_id=? AND worker_id=? AND device_id=? AND operation='queue-add'`,
     )
-      return;
-    db.exec(QUEUE_ITEMS);
-    db.prepare(
-      "INSERT INTO worker_dispatch_queue_items(dispatch_id,worker_id,work_id) VALUES(?,?,?)",
-    ).run(dispatchId, workerId, workId);
-  } catch {
-    // Missing projection evidence must not block queue admission.
-  }
+    .get(dispatchId, workerId, deviceId);
+  if (!card) return false;
+  db.exec(QUEUE_ITEMS);
+
+  const existing = db
+    .prepare(
+      `SELECT worker_id, work_id FROM worker_dispatch_queue_items
+       WHERE dispatch_id=?`,
+    )
+    .get(dispatchId) as { worker_id?: unknown; work_id?: unknown } | undefined;
+  if (existing) return existing.worker_id === workerId && existing.work_id === workId;
+
+  db.prepare(
+    "INSERT INTO worker_dispatch_queue_items(dispatch_id,worker_id,work_id) VALUES(?,?,?)",
+  ).run(dispatchId, workerId, workId);
+  return true;
 }
 
 export function bindWorkerDispatchQueueSteer(

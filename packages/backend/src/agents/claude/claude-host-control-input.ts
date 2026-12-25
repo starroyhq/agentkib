@@ -218,14 +218,17 @@ export function appendClaudeQueuedInput(
     },
     "queue-storage-limit",
   );
-  if (isClaudeWorkerControl(value))
-    bindWorkerDispatchQueueItem(
+  if (
+    isClaudeWorkerControl(value) &&
+    !bindWorkerDispatchQueueItem(
       database,
       sessionId,
       deviceId,
       originRequestId,
       queuedSubmission.id,
-    );
+    )
+  )
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   return { completed: false, queuedSubmission };
 }
 

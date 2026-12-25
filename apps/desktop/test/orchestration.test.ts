@@ -16,10 +16,13 @@ import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-d
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 import { offlineState } from "../../../packages/backend/src/orchestration-worker-state";
-import { bindWorkerDispatchQueueItem } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import {
+  bindWorkerDispatchQueueItem,
+  WorkerDispatchLedger,
+} from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
@@ -11757,7 +11760,23 @@ describe("orchestration service", () => {
       });
       const workerRequestId = randomUUID();
       const lane = orchestration.registry.get(LEAD)!.lanes[0]!;
-      orchestration.registry.rememberWorkerTask(LEAD, lane.id, workerRequestId, "Queued task");
+      const dispatchLedger = new WorkerDispatchLedger(orchestration.registry, vi.fn());
+      onTestFinished(() => dispatchLedger.close());
+      const registerTask = (requestId: string, text: string) => {
+        const current = orchestration.registry.get(LEAD)!;
+        const currentLane = current.lanes.find(({ id }) => id === lane.id)!;
+        const remember = dispatchLedger.registerTask(
+          current,
+          currentLane,
+          { requestId, operation: "queue-add", text },
+          undefined,
+          text.length,
+          undefined,
+        );
+        expect(remember).toBeDefined();
+        remember!();
+      };
+      registerTask(workerRequestId, "Queued task");
       const fields = {
         sessionId,
         workspaceId: "w1",
@@ -11854,7 +11873,7 @@ describe("orchestration service", () => {
       const pending = dispatch(delegated);
       await sending.promise;
       const lateId = randomUUID();
-      orchestration.registry.rememberWorkerTask(LEAD, lane.id, lateId, "Waiting to admit");
+      registerTask(lateId, "Waiting to admit");
       holdAdmission = true;
       const late = add(lateId, "late delegated task", true);
       await lastAdmissionRead.promise;

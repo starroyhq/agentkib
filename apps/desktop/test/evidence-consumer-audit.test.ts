@@ -1,0 +1,230 @@
+// @vitest-environment node
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { expect, it } from "vitest";
+import {
+  auditAnchors,
+  auditFiles,
+  auditTitlePattern,
+  consumerEdges,
+  verifyConsumerAnchors,
+} from "./fixtures/evidence-consumer-audit.mjs";
+import { resolveConsumerLocations } from "./fixtures/evidence-consumer-locations.mjs";
+import {
+  addConsumerMutationRecords,
+  consumerMutations,
+} from "./fixtures/evidence-consumer-mutations.mjs";
+
+import {
+  auditTransitionWritePorts,
+  findTransitionWritePorts,
+} from "./fixtures/transition-write-port-inventory.mjs";
+
+it("rejects an unregistered mutation through an aliased report collection in a new module", () => {
+  expect(
+    findTransitionWritePorts(
+      "new-module.ts",
+      `
+    export function remove(lead: { reportDeliveries: unknown[] }) {
+      const reports = lead["reportDeliveries"];
+      return reports.splice(0, 1);
+    }
+  `,
+    ),
+  ).toMatchObject([{ owner: "remove", expression: "reports.splice(0, 1)" }]);
+});
+
+it("reports static inventory drift for a duplicate write or a removed anchor", () => {
+  const backend = fileURLToPath(new URL("../../../packages/backend/src", import.meta.url));
+  const read = (file: string) => readFileSync(join(backend, file), "utf8");
+  const reportWait = "orchestration/lead-report-wait.ts";
+  const scan = (modify: (source: string) => string) =>
+    auditTransitionWritePorts(
+      (file: string) => {
+        const source = read(file);
+        return file === reportWait ? modify(source) : source;
+      },
+      { diagnosticOnly: true },
+    );
+  const base = scan((source) => source);
+  expect(base.total).toBeGreaterThan(0);
+  const duplicate = scan((source) =>
+    source.replace("current.reportDeliveries!.splice(index, 1);", "$&\n$&"),
+  );
+  expect(duplicate.drift.missing).toHaveLength(base.drift.missing.length + 1);
+  const removed = scan((source) => source.replaceAll("commitLeadReportEffect", "renamedEffect"));
+  expect(removed.drift.missingPermits.length).toBeGreaterThan(base.drift.missingPermits.length);
+});
+
+it("collects every named evidence anchor across the desktop and filesystem projects", async () => {
+  const require = createRequire(import.meta.url);
+  const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));
+  const listing = join(directory, "tests.json");
+  try {
+    // Collection expands test.each and omits explicit skips without re-running the suite.
+    await promisify(execFile)(
+      process.execPath,
+      [
+        resolve(require.resolve("vitest/package.json"), "../vitest.mjs"),
+        "list",
+        "--no-staticParse",
+        "--project",
+        "desktop",
+        "--project",
+        "filesystem",
+        "--no-cache",
+        "--no-fsModuleCache",
+        `--json=${listing}`,
+        `--testNamePattern=${auditTitlePattern}`,
+        ...auditFiles,
+      ],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), timeout: 30_000 },
+    );
+    const cases = JSON.parse(readFileSync(listing, "utf-8")) as {
+      file: string;
+      name: string;
+    }[];
+    for (const { file, title } of auditAnchors) {
+      expect(
+        cases.filter(
+          (item) =>
+            item.file.replaceAll("\\", "/").endsWith(`/test/${file}`) &&
+            (item.name === title || item.name.endsWith(` > ${title}`)),
+        ),
+        `${file}: ${title}`,
+      ).toHaveLength(1);
+    }
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+}, 35_000);
+
+it("binds each adjudication consumer to explicit healthy and withholding assertions", () => {
+  expect(new Set(consumerEdges.map(({ id }) => id)).size).toBe(consumerEdges.length);
+  expect(new Set(consumerEdges.map(({ effect }) => effect))).toEqual(
+    new Set([
+      "admit",
+      "publish",
+      "prepare",
+      "replay",
+      "edit",
+      "reorder",
+      "dispatch",
+      "settle",
+      "withdraw",
+      "clear",
+      "wake",
+      "release",
+      "renumber",
+    ]),
+  );
+  expect(
+    new Set(consumerEdges.flatMap(({ exception }) => (exception ? [exception.name] : []))),
+  ).toEqual(
+    new Set([
+      "exact-original-receipt-replay",
+      "original-attempt-only-legacy-withdrawal",
+      "synchronous-pre-registration-refusal",
+      "historical-v4-with-proven-predecessor",
+      "historical-v4-read-preserving",
+      "legacy-pre-activation-request-envelope",
+      "unedited-native-migration-original",
+    ]),
+  );
+  for (const edge of consumerEdges) {
+    expect(edge.binding.trim(), edge.id).not.toBe("");
+    expect(edge.onUncertain.trim(), edge.id).not.toBe("");
+    expect(
+      edge.anchors.map(({ expected }) => expected),
+      edge.id,
+    ).toEqual(["allow", "withhold"]);
+    expect(new Set(edge.anchors.map(({ title }) => title)).size, edge.id).toBe(2);
+    if (edge.exception) expect(edge.exception.meaning.trim(), edge.id).not.toBe("");
+  }
+});
+
+it("resolves the actual implementation gates for all evidence consumers", () => {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  const readSource = (file: string) => readFileSync(join(root, file), "utf-8");
+  const located = resolveConsumerLocations(consumerEdges, readSource);
+  for (const edge of located) {
+    expect(edge.implementation.length, edge.id).toBeGreaterThan(0);
+    for (const { file, line, statement } of edge.implementation) {
+      expect(readSource(file).split(/\r?\n/)[line - 1]?.trim(), edge.id).toBe(statement);
+    }
+  }
+});
+
+it.each(["missing", "ambiguous"])(
+  "rejects a %s implementation gate when recording an action",
+  (status) => {
+    const root = fileURLToPath(new URL("../../..", import.meta.url));
+    const readSource = (file: string) => readFileSync(join(root, file), "utf-8");
+    const first = resolveConsumerLocations(consumerEdges, readSource)[0]!.implementation[0]!;
+    const edited = (file: string) => {
+      const source = readSource(file);
+      if (file !== first.file) return source;
+      return status === "missing"
+        ? source.replace(first.statement, "")
+        : `${source}\n${first.statement}\n`;
+    };
+    expect(() => resolveConsumerLocations(consumerEdges, edited)).toThrow("private.admit");
+  },
+);
+
+it("binds each mutation observation to a regular passing witness for its evidence edge", () => {
+  expect(consumerEdges.map(({ id }) => id).sort()).toEqual(Object.keys(consumerMutations).sort());
+
+  const resultByFile = new Map<string, Set<string>>();
+  for (const { file, title } of Object.values(consumerMutations)) {
+    const previous = resultByFile.get(file) ?? new Set<string>();
+    previous.add(title);
+    resultByFile.set(file, previous);
+  }
+  const report = {
+    testResults: Array.from(resultByFile, ([file, titles]) => ({
+      name: `/desktop/test/${file}`,
+      assertionResults: Array.from(titles, (title) => ({ title, status: "passed" })),
+    })),
+  };
+  for (const { mutation } of addConsumerMutationRecords(consumerEdges, report)) {
+    expect(mutation?.message).toMatch(/AssertionError|expected|Error:/i);
+    expect(mutation?.log).toMatch(/\.(log|json)$/);
+    expect(mutation?.measuredHead).toMatch(/^[a-f0-9]{40}$/);
+  }
+  expect(() => addConsumerMutationRecords(consumerEdges, { testResults: [] })).toThrow(
+    "mutation witness did not pass",
+  );
+});
+
+// A stale selector, a skipped case, an ambiguous case and a failed case must
+// all prevent publication of the action's evidence record.
+it.each(["missing", "skipped", "failed", "ambiguous"])(
+  "rejects %s evidence when recording an action",
+  (status) => {
+    const edge = consumerEdges.find(({ id }) => id === "report.ordinary-settle")!;
+    const [allow, withhold] = edge.anchors.map(({ title }) => ({
+      title,
+      fullName: title,
+      status: "passed",
+    }));
+    const results = (assertionResults: (typeof allow)[]) => ({
+      testResults: [{ name: `/desktop/test/${edge.anchors[0].file}`, assertionResults }],
+    });
+    expect(verifyConsumerAnchors(results([allow!, withhold!]), [edge])).toMatchObject([
+      { id: edge.id, anchors: [{ status: "passed" }, { status: "passed" }] },
+    ]);
+    const invalid =
+      status === "missing"
+        ? []
+        : status === "ambiguous"
+          ? [withhold!, withhold!]
+          : [{ ...withhold!, status }];
+    expect(() => verifyConsumerAnchors(results([allow!, ...invalid]), [edge])).toThrow(edge.id);
+  },
+);

@@ -1,13 +1,16 @@
 import { useState, type DragEvent } from "react";
 import { Square } from "lucide-react";
 import {
+  ProjectAgentAdmissionRetry,
   ProjectAgentWorkerRecovery,
   projectAgentCopy,
-  projectAgentWorkerUnavailableText,
+  projectAgentReasonPhrase,
+  projectWorkerAdmission,
   readStateCopy,
   SessionContinuationDot,
   sessionContinuationCopy,
   sessionProviderControlsDisabled,
+  type ProjectAgentNoticeClock,
   type ProjectAgentWorkerRecoveryAction,
   type SessionManagementRowMenuProps,
   workerModelSummary,
@@ -26,25 +29,9 @@ import { sessionAgentNames, worktreeLabel } from "./session-labels";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import type { DrawerProviderAccess } from "./worker-drawer-dnd";
 
-export type WorkerStatusDetail = ProjectAgentState["workers"][number];
-
-function resolveWorkerDisplayStatus(
-  session: ConversationSessionSummary,
-  detail?: WorkerStatusDetail,
-): "running" | "waiting" | "unavailable" | "idle" {
-  const status = detail?.status ?? session.continuation?.status;
-  if (status === "awaiting-approval" || status === "waiting-input") return "waiting";
-  if (status === "running" || status === "starting" || session.externalTurn?.status === "running") {
-    return "running";
-  }
-  if (
-    status === "unavailable" ||
-    (detail?.eligibility && !detail.eligibility.availability.available)
-  ) {
-    return "unavailable";
-  }
-  return "idle";
-}
+export type WorkerStatusDetail = ProjectAgentState["workers"][number] & {
+  retryClock?: ProjectAgentNoticeClock;
+};
 
 export function SidebarWorkerRow({
   worker,
@@ -90,24 +77,24 @@ export function SidebarWorkerRow({
   const [menuOpen, setMenuOpen] = useState(false);
 
   const title = displaySessionTitle(worker.title, tr);
-  const statusKind = resolveWorkerDisplayStatus(worker, detail);
-  const stopAction =
-    detail?.eligibility?.actions && "stop" in detail.eligibility.actions
-      ? detail.eligibility.actions.stop
-      : undefined;
-  const showStop =
-    !readOnly &&
-    statusKind === "running" &&
-    (detail?.stopEnabled === true || (detail?.stopEnabled === undefined && stopAction !== false));
   const workerProviderDisabled = sessionProviderControlsDisabled(access, worker.agent);
-  const stopDisabled =
-    busy ||
-    providerDisabled ||
-    workerProviderDisabled ||
-    (stopAction !== undefined && stopAction !== true);
+  const admission = projectWorkerAdmission({
+    surface: "drawer",
+    worker: detail,
+    catalogStatus: worker.continuation?.status,
+    externalRunning: worker.externalTurn?.status === "running",
+    mayStop: !readOnly && !exiting,
+    controlsDisabled: busy || providerDisabled || workerProviderDisabled,
+    currentRecheck: !!recovery && !readOnly && !exiting && !workerProviderDisabled,
+    clock: detail?.retryClock,
+  });
+  const waiting = admission.activity === "approval" || admission.activity === "input";
+  const statusKind = waiting ? "waiting" : admission.activity;
+  const showStop = admission.stop !== "hidden";
+  const stopDisabled = admission.stop === "disabled";
   const roleEditDisabled = busy || providerDisabled;
 
-  const unavailableReason = projectAgentWorkerUnavailableText(locale, detail);
+  const unavailableReason = admission.reason && projectAgentReasonPhrase(locale, admission.reason);
   const modelLine = detail?.settings ? workerModelSummary(locale, detail.settings) : undefined;
   const executionLine =
     detail?.eligibility?.executionSide === "terminal"
@@ -142,7 +129,7 @@ export function SidebarWorkerRow({
       ? management.status["awaiting-approval"]
       : statusKind === "running"
         ? continuationCopy.running
-        : statusKind === "unavailable"
+        : admission.refusal !== "none"
           ? (unavailableReason ?? copy.workerUnavailable)
           : undefined;
   const showIndicator = statusKind !== "idle" || isUnread;
@@ -290,16 +277,29 @@ export function SidebarWorkerRow({
       )}
     </div>
   );
-  if (!recovery || readOnly || exiting || workerProviderDisabled) return row;
+  const showRetry = admission.retryAt !== undefined;
+  const canRecheck = admission.recheck && recovery;
+  if (!showRetry && !canRecheck) return row;
   return (
     <>
       {row}
-      <div className="px-3 pb-1.5">
-        <ProjectAgentWorkerRecovery
-          locale={locale}
-          evidence={recovery.evidence}
-          action={recovery.action}
-        />
+      <div className="px-3">
+        {showRetry && (
+          <ProjectAgentAdmissionRetry
+            locale={locale}
+            retryAt={admission.retryAt}
+            clock={detail?.retryClock}
+          />
+        )}
+        {canRecheck && (
+          <div className="pb-1.5">
+            <ProjectAgentWorkerRecovery
+              locale={locale}
+              evidence={recovery.evidence}
+              action={recovery.action}
+            />
+          </div>
+        )}
       </div>
     </>
   );

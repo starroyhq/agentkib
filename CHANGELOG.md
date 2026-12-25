@@ -1,5 +1,167 @@
 # Changelog
 
+## 0.40.7
+
+### English
+
+- Unavailable Antigravity Workers now retry at progressively longer intervals. This reduces repeated background checks and keeps the host responsive. Desktop and paired web show when the next check can run.
+- Native import verification now checks the model on both user and assistant messages. A model mismatch prevents the import from being marked verified or resumed as verified.
+- Companion mobile client: the retry countdown keeps its original deadline when you leave and reopen the Worker overview. The mobile client ships separately.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0407).
+
+### 简体中文
+
+- Antigravity 工位暂不可用时，后台会逐步延长重验间隔，避免反复检查拖慢宿主。桌面和配对 Web 会显示下次重验时间。
+- 原生导入时同时核对用户消息和助手消息的模型。模型不匹配时，导入不会被标为「已核验」，也不会以已核验状态恢复。
+- 手机伴随修复：离开工位概览再打开，重验倒计时沿用原截止时间。手机客户端单独发布。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0407)。
+
+### 繁體中文
+
+- Antigravity 工位暫時無法使用時，背景會逐步延長重新檢查的間隔，避免反覆檢查拖慢主機。桌面與配對 Web 會顯示下次檢查時間。
+- 原生匯入時會同時核對使用者訊息和助理訊息的模型。模型不符時，匯入不會標示為「已驗證」，也無法以已驗證狀態恢復。
+- 手機伴隨修正：離開工位總覽再開啟，重新檢查的倒數仍沿用原截止時間。手機用戶端另行發佈。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0407)。
+
+### 日本語
+
+- Antigravity Worker を利用できない間は、バックグラウンドでの再確認の間隔を段階的に延ばし、ホストへの負荷を減らします。デスクトップとペアリング済み Web には、次に再確認できる時刻が表示されます。
+- ネイティブインポート時に、ユーザーとアシスタント両方のメッセージでモデルを照合します。モデルが一致しない場合は、検証済みとして記録または再開されません。
+- モバイルクライアントの関連修正です。Worker の概要画面を閉じて開き直しても、再確認のカウントダウンは元の期限を維持します。モバイルクライアントは別途公開されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0407)をご覧ください。
+
+## 0.40.6
+
+### English
+
+- Fixed a queue refresh issue on desktop and paired web. If the session or its read access changes during a read, AgentKib asks you to refresh the outgoing queue.
+- Adding an image while a session is running no longer turns the queue button into Stop while the upload is pending or has failed. Retry the upload or remove the failed attachment to queue the message again. Removing an attachment no longer shows a misleading session read error.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0406).
+
+### 简体中文
+
+- 修复桌面和配对 Web 的待发队列刷新。读取期间如果会话或读取权限发生变化，会提示重新读取队列。
+- 修复运行中插入图片时，上传中或上传失败会把排队按钮变为停止的问题。重试成功或移除失败的附件后可以继续排队。移除附件时不再误报会话读取失败。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0406)。
+
+### 繁體中文
+
+- 修正桌面與配對 Web 的待傳佇列重新整理。讀取期間若對話或讀取權限變更，會提示重新讀取佇列。
+- 修正對話執行期間插入圖片時，正在上傳或上傳失敗會讓排入佇列的按鈕變成停止按鈕的問題。重試成功或移除上傳失敗的附件後，可以繼續排入佇列。移除附件時不再誤報對話讀取失敗。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0406)。
+
+### 日本語
+
+- デスクトップとペアリング済み Web の送信待ちキューの更新を修正しました。読み取り中にセッションや読み取り権限が変わった場合は、キューの再読み込みを案内します。
+- セッションの実行中に画像を追加しても、アップロード中や失敗時にキューへ追加するボタンが停止ボタンに変わらなくなりました。アップロードをやり直すか、失敗した添付ファイルを削除すれば、再びキューに追加できます。添付ファイルを削除した際に、セッションを読み取れないという誤った通知も表示されなくなりました。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0406)をご覧ください。
+
+## 0.40.5
+
+### English
+
+- Fixed a delay when returning to the desktop window with a large Codex session catalog. Conversation history and the message composer recover sooner.
+- Codex now shows a consistent reason when a conversation action is unavailable, without exposing internal diagnostic details.
+- AgentKib now verifies that an Antigravity session comes from the default CLI store before reconnecting. Sessions remain read-only when their source cannot be verified.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0405).
+
+### 简体中文
+
+- 修复 Codex 会话较多时切回桌面窗口后，历史和消息输入长时间等待的问题。
+- 统一 Codex 会话操作不可用时的提示，去除其中的内部诊断细节。
+- 修复 Antigravity 接回时的来源核验。只有确认会话来自默认 CLI 会话库才会接回，无法核实来源时保留只读。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0405)。
+
+### 繁體中文
+
+- 修正 Codex 對話較多時，切回桌面視窗後歷史和訊息輸入長時間等待的問題。
+- 統一 Codex 對話操作無法使用時的提示，移除其中的內部診斷細節。
+- 修正 Antigravity 重新接管時的來源驗證。確認對話來自預設 CLI 對話資料庫後才會重新接管，無法驗證來源時維持唯讀。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0405)。
+
+### 日本語
+
+- Codex のセッションが多いとき、デスクトップウィンドウに戻ると履歴の表示やメッセージ入力が長時間待たされる問題を修正しました。
+- Codex のセッション操作を利用できない場合の案内を統一し、内部診断の詳細を取り除きました。
+- Antigravity のセッションを再取得する際に、既定の CLI セッションストアが保存元であることを確認するよう修正しました。保存元を確認できない場合は読み取り専用のままになります。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0405)をご覧ください。
+
+## 0.40.4
+
+### English
+
+- After a Codex conversation is handed back, the last readable queue items can stay visible for reference. AgentKib refreshes the queue automatically when it regains access. Queue actions become available once the current list is verified.
+- The desktop session directory and Worker drawer still show the Worker count. The count-based performance warning was removed in 0.40.3.
+- Desktop web previews opened from conversation links now stop waiting after a timeout, explain why the preview could not load, and offer **Retry** when the failure can be retried.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0404).
+
+### 简体中文
+
+- Codex 会话交还后，上次读到的待发项可只读查看。AgentKib 重新接回后会自动刷新队列，当次列表核实成功后才开放编辑、移除或恢复操作。
+- 延续 0.40.3 的改动，桌面会话目录和 Worker 抽屉继续显示人数，按人数触发的性能提醒已移除。
+- 桌面端从会话链接打开的网页预览增加加载超时、失败原因和「重试」。遇到可重试的失败，可以直接重试当前页面。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0404)。
+
+### 繁體中文
+
+- Codex 對話交還後，上次讀取的待傳項目可唯讀查看。AgentKib 重新接管後會自動重新整理佇列，本次清單核實成功後才開放編輯、移除或恢復操作。
+- 延續 0.40.3 的變更，桌面版對話目錄和 Worker 抽屜仍顯示人數，依人數顯示的效能提醒已移除。
+- 桌面版從對話連結開啟的網頁預覽新增載入逾時、失敗原因和「重試」。遇到可重試的失敗，可以直接重試目前的頁面。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0404)。
+
+### 日本語
+
+- Codex セッションを引き渡した後も、前回取得した送信待ち項目は参照できます。AgentKib がセッションを再取得するとキューが自動更新され、現在の一覧が確認できてから編集、削除、再開が可能になります。
+- デスクトップ版の会話一覧と Worker ドロワーには引き続き人数が表示されます。人数に応じたパフォーマンス警告は 0.40.3 で削除されました。
+- デスクトップ版で会話内のリンクから開くウェブプレビューに、読み込みのタイムアウト、失敗理由、再試行を追加しました。再試行できる場合は、現在のページをその場で読み込み直せます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0404)をご覧ください。
+
+## 0.40.3
+
+### English
+
+- Fixed periodic background freezes while refreshing the Project Agent sidebar. This could briefly stall conversation and Worker status updates, especially on hosts affected by the December 21 Antigravity upgrade incident.
+- Removed the desktop performance warning based on Worker count. The session directory and Worker drawer still show the count.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0403).
+
+### 简体中文
+
+- 修复刷新项目 Agent 侧栏时后台周期性卡住的问题。受 12 月 21 日 Antigravity 升级事故影响的宿主更容易遇到这种卡顿，会话和 Worker 状态会短时间停止更新。
+- 移除桌面端按 Worker 人数触发的性能提醒。会话目录和 Worker 抽屉继续显示人数。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0403)。
+
+### 繁體中文
+
+- 修正重新整理專案 Agent 側邊欄時，背景程序週期性卡住的問題。受 12 月 21 日 Antigravity 升級事件影響的主機較容易遇到這種停頓，對話和 Worker 狀態會短時間停止更新。
+- 移除桌面版依 Worker 人數顯示的效能提醒。對話目錄和 Worker 抽屜仍會顯示人數。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0403)。
+
+### 日本語
+
+- プロジェクト Agent のサイドバーを更新する際に、バックグラウンド処理が周期的に止まる問題を修正しました。12 月 21 日の Antigravity アップグレード障害の影響を受けたホストでは、会話や Worker の状態更新が一時的に止まりやすくなっていました。
+- デスクトップ版で Worker の人数に応じて表示していたパフォーマンス警告を削除しました。会話一覧と Worker ドロワーには引き続き人数が表示されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0403)をご覧ください。
+
 ## 0.40.2
 
 ### English

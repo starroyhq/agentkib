@@ -46,7 +46,7 @@ describe("Project Agent from a paired device", () => {
       maxLanes: PROJECT_AGENT_MAX_WORKERS,
       approvals: [] as string[],
     },
-    workers: [] as { sessionId: string }[],
+    workers: [] as { sessionId: string; status?: string; admissionRetryAt?: number }[],
   };
   const worktree = (id: string, kind: string) => ({
     id,
@@ -405,13 +405,17 @@ describe("Project Agent from a paired device", () => {
     await startService();
     registered.push("other");
     const device = await phone();
+    const hostNow = 1_796_000_000_002;
     const assigned = {
       ...lead,
-      workers: [{ sessionId: "codex-worker" }, { sessionId: "second-worker" }],
+      workers: [
+        { sessionId: "codex-worker" },
+        { sessionId: "second-worker", admissionRetryAt: hostNow + 60_000 },
+      ],
     };
     managed
       .mockResolvedValueOnce({ lead: null })
-      .mockResolvedValueOnce({ lead: assigned, capable: true, eligibility });
+      .mockResolvedValueOnce({ lead: assigned, capable: true, eligibility, hostNow });
     expect(
       await device.api("managed/project-agent", assignWorkers(["codex-worker", "second-worker"])),
     ).toEqual({
@@ -420,6 +424,7 @@ describe("Project Agent from a paired device", () => {
         lead: assigned,
         capable: true,
         eligibility,
+        hostNow,
         controlOutcome: assignment.assignSuccessOutcome,
       },
     });
@@ -1008,6 +1013,47 @@ describe("Project Agent from a paired device", () => {
       ]);
     },
   );
+
+  it("preserves optional Worker retry deadlines in the paired overview", async () => {
+    await startService();
+    const device = await phone();
+    const request = () => device.api("managed/project-agent?sessionId=claude-session");
+    const worker = { sessionId: "codex-worker", status: "unavailable" };
+    const hostNow = 1_796_000_000_002;
+    const retryAt = hostNow + 60_000;
+    currentLead = {
+      ...lead,
+      workers: [{ ...worker, admissionRetryAt: retryAt }, { sessionId: "second-worker" }],
+    };
+    managed.mockResolvedValueOnce({ lead: currentLead, capable: true, hostNow });
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(response.data.hostNow).toBe(hostNow);
+    expect(response.data.lead.workers).toEqual([
+      { ...worker, admissionRetryAt: retryAt },
+      { sessionId: "second-worker" },
+    ]);
+
+    const afterPause = hostNow + 3_600_000;
+    const paused = {
+      ...currentLead,
+      paused: true,
+      workers: [{ ...worker, admissionRetryAt: afterPause + 60_000 }],
+    };
+    managed.mockResolvedValueOnce({ lead: paused, capable: true, hostNow: afterPause });
+    expect(
+      await device.api("managed/project-agent", {
+        sessionId: "claude-session",
+        operation: "pause",
+      }),
+    ).toMatchObject({ status: 200, data: { lead: paused, hostNow: afterPause } });
+
+    expect((await request()).data).not.toHaveProperty("hostNow");
+    currentLead = { ...lead, workers: [worker] };
+    const old = (await request()).data;
+    expect(old.lead.workers).toEqual([worker]);
+    expect(old.hostNow).toEqual(expect.any(Number));
+  });
 
   it("forwards role eligibility and preserves the existing error with a specific reason", async () => {
     await startService();

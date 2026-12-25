@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { WebSocket } from "ws";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -130,6 +132,8 @@ export async function startHost({
   verifiedClaudeManaged = true,
   disabledSessionProviders,
   projectAgentPlatform,
+  readDelivery,
+  readOptions,
 }: {
   root: string;
   workspace: string;
@@ -137,6 +141,11 @@ export async function startHost({
   enableClaudeScheduler?: boolean;
   verifiedClaudeManaged?: boolean;
   projectAgentPlatform?: NodeJS.Platform;
+  readDelivery?: ConstructorParameters<typeof WebAccessService>[0]["readDelivery"];
+  readOptions?: Pick<
+    ConstructorParameters<typeof WebAccessService>[0],
+    "scopeRuntime" | "scopedSessionReads" | "supportsCatalogScope" | "traceRequest"
+  >;
   disabledSessionProviders?: ConstructorParameters<
     typeof WebAccessService
   >[0]["disabledSessionProviders"];
@@ -154,6 +163,8 @@ export async function startHost({
   const service = new WebAccessService({
     dataDir: join(root, "host"),
     staticDir: root,
+    readDelivery,
+    ...readOptions,
     desktopOrigin: "app://bundle",
     sessionRequest: (input) => {
       const { request: params, target } = input.host;
@@ -272,9 +283,30 @@ export async function startHost({
         return { status, body: response };
       },
       desktop: (path: string, body?: Record<string, unknown>) => service.localRequest(path, body),
+      async socket() {
+        const ws = new WebSocket(origin.replace("http:", "ws:") + "/api/web/v1/socket", {
+          headers: { Cookie: cookie, Origin: origin },
+        });
+        await once(ws, "open");
+        return {
+          async request(path: string) {
+            const id = randomUUID();
+            const received = once(ws, "message");
+            ws.send(JSON.stringify({ id, path, csrfToken: csrf, protocolVersion: 2 }));
+            const [bytes] = await received;
+            const { id: replied, status, body } = JSON.parse(String(bytes));
+            if (replied !== id) throw new Error("Queue result reached a different WebSocket frame");
+            return { status, body };
+          },
+          close: () => ws.terminate(),
+        };
+      },
       localClaude: (input: unknown) => service.localClaude(input),
       bootId,
       deviceId: device.id,
+      revoke: () => service.request({ operation: "revoke", id: device.id }),
+      setReadAccess: () =>
+        service.request({ operation: "set-access", id: device.id, access: "read" }),
       calls,
       receiptObservation: shared.receiptObservation,
       tickClaudeQueue: () => shared.claudeScheduler?.tick(),

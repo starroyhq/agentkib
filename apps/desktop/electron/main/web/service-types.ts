@@ -1,3 +1,5 @@
+import type { DesktopReadDelivery } from "./read-delivery";
+import type { SendScopeAdmission } from "./send-scope-admission";
 import { createHash, randomBytes } from "node:crypto";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -9,6 +11,7 @@ import {
   type SessionApprovalAuditContext,
   type ClaudeSendPhase,
   type SessionScopeClaim,
+  type SendScope,
 } from "@agentkib/runtime-protocol";
 import type { AccountBinding } from "./access-state";
 import type { ConversationDispatchControl } from "./managed-websocket";
@@ -178,6 +181,8 @@ export type ActionAdmission = {
   legacyCodex: boolean;
   opensPicker: boolean;
   settingsControl: boolean;
+  expectedSendScope: SendScope | undefined;
+  sendScope: SendScopeAdmission;
   prior: Record<string, unknown> | undefined;
   publicInputHash: string | undefined;
 };
@@ -265,6 +270,7 @@ export interface WebAccessOptions {
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scopeShadow?: SessionScopeShadow;
   sessionRequest?: (input: HostSessionRequest) => Promise<unknown>;
+  readDelivery?: DesktopReadDelivery;
   historyRequest?: (method: string, params: unknown) => Promise<unknown>;
   /** In-process request fakes can supply only the session targets they implement. */
   runtimeRequest?: SessionDispatch;

@@ -471,16 +471,18 @@ export function projectAgentReasonPhrase(
 
 export function projectAgentWorkerUnavailableText(
   locale: string,
-  worker?: Pick<ProjectAgentState["workers"][number], "status" | "stateReason" | "eligibility">,
+  worker?: Parameters<typeof projectAgentWorkerUnavailableReason>[0],
 ): string | undefined {
-  const availability = worker?.eligibility?.availability;
-  const reason =
-    availability?.available === false
-      ? availability.reason
-      : worker?.status === "unavailable"
-        ? worker.stateReason
-        : undefined;
+  const reason = projectAgentWorkerUnavailableReason(worker);
   return reason ? projectAgentReasonPhrase(locale, reason) : undefined;
+}
+
+export function projectAgentWorkerUnavailableReason(
+  worker?: Pick<ProjectAgentState["workers"][number], "status" | "stateReason" | "eligibility">,
+) {
+  const availability = worker?.eligibility?.availability;
+  if (availability?.available === false) return availability.reason;
+  if (worker?.status === "unavailable") return worker.stateReason;
 }
 
 export function projectAgentReasonRetry(

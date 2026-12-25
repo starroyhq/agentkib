@@ -1,4 +1,4 @@
-import { leadReportTransferAdapter } from "./agents/lead-report-transfer-adapter";
+import { routeLeadReportTransfer } from "./agents/lead-report-transfer-adapter";
 import { requestUserTodo } from "./orchestration/user-todo-request";
 import { codexWorkspaceResume, withCodexWorkspaceResume } from "./agents/codex/workspace-resume";
 import { withPersonStop } from "./sessions/person-stop";
@@ -62,6 +62,7 @@ import { planSessionMcpConnection } from "./mcp-continuation";
 import { mcpConnectionInfo, planMcpConnection, verifyMcpConnection } from "./mcp-connection";
 import { planNativeMcpMigration } from "./mcp-migration-plan";
 import { webDiff } from "./web-diff";
+import { queryWithDeleteProtection as roleQuery } from "./sessions/capability-delete-protection";
 import type { WebReadRequests } from "./web-read";
 import { dshLeadReports } from "./agents/dsh/dsh-host-queue";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
@@ -116,6 +117,7 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerCatalogSession } from "./orchestration/lane-host";
+import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -129,10 +131,7 @@ import {
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
-import {
-  projectLocalWorkerRecovery,
-  recheckLocalWorker,
-} from "./orchestration/cold-worker-recovery";
+import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
@@ -335,6 +334,7 @@ export class TypeScriptBackend {
   #dshLanes?: DshLaneWatch;
   /** A DSH Project Agent's turns, counted when nobody sent them (`DshLeadWatch`). */
   #dshLeads?: DshLeadWatch;
+  #roleSource = () => this.#orchestration;
   #catalogScope = () => this.#scope.stamp();
   #catalogIndex = () => this.#sessionIndex?.generation();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
@@ -1071,6 +1071,7 @@ export class TypeScriptBackend {
             loadWebIfNeeded: () => (this.#webRead ? undefined : this.#withWebRead(() => undefined)),
             usesDsh: (id) => dshBridge.handles(id),
             usesManagedControl: (id) => codex(id) || devin(id) || antigravity(id),
+            usesAntigravity: antigravity,
             dshReports: this.#dshLeadReports,
             managedReports: this.#codexLeadReports,
           }),
@@ -2358,7 +2359,7 @@ export class TypeScriptBackend {
     orchestration: OrchestrationService,
     scope: ProjectAgentRequestScope,
   ): Promise<unknown> {
-    const { sessionId, deviceId, assignmentWorkspaces } = scope;
+    const { sessionId, deviceId } = scope;
     const { operation } = params;
     if (codexWorkspaceResume() && deviceId === PROJECT_AGENT_LOCAL_OWNER)
       return this.#withWebRead((owner) =>
@@ -2491,15 +2492,7 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
-    const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
-    const workspaces =
-      operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces;
-    const overview = () => orchestration.overview(sessionId, workspaceId, workspaces);
-    const lead =
-      operation === "lead-status"
-        ? await projectLocalWorkerRecovery(orchestration, scope, overview)
-        : await overview();
-    return { lead, capable: eligibility.availability.available, eligibility };
+    return readProjectAgentOverview(orchestration, scope, workspaceId, params);
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {
@@ -2618,16 +2611,13 @@ export class TypeScriptBackend {
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
-      reportTransfer: leadReportTransferAdapter((id) => {
-        const provider = sessionProviderDeclaration(session(id)?.agent);
-        const terminal =
-          provider?.connection?.kind === "terminal-bridge" || this.#claudeBridge?.handles(id);
-        if (this.#claudeManaged && terminal)
-          return { kind: "claude", bridge: this.#claudeBridge, managed: this.#claudeManaged };
-        if (dsh(id) || provider?.connection?.kind === "plugin-bridge")
-          return { kind: "message", reports: this.#dshLeadReports };
-        if (provider?.projectAgent?.lead)
-          return { kind: "message", reports: this.#codexLeadReports };
+      reportTransfer: routeLeadReportTransfer({
+        provider: (id) => sessionProviderDeclaration(session(id)?.agent),
+        bridge: () => this.#claudeBridge,
+        managed: () => this.#claudeManaged,
+        usesDsh: (id) => !!dsh(id),
+        dshReports: this.#dshLeadReports,
+        managedReports: this.#codexLeadReports,
       }),
       leadTransferred: (source, target) => {
         this.#claudeBridge?.leadChanged(source);
@@ -2662,6 +2652,7 @@ export class TypeScriptBackend {
       },
       session,
       live,
+      watchNetwork: watchMacHostRouteRecovery,
       workerReads: {
         antigravity: (id, workspaceId, limit) =>
           (
@@ -2694,6 +2685,8 @@ export class TypeScriptBackend {
         this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
       coldLeadQuotaAvailable: (id) =>
         !!this.#webRead?.sessionProviders.get(session(id)?.agent)?.refreshWorkerUsageLimit,
+      workerTurnCurrent: (id, requestId) =>
+        this.#webRead?.antigravitySessionProvider().workerTurnCurrent(id, requestId) === true,
       observe: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.live(sessionId, false);
@@ -3185,7 +3178,7 @@ export class TypeScriptBackend {
     if (params.operation === "settings-state")
       return this.#withWebRead((owner) => owner.managedSettingsState(params));
     if (["capabilities", "inspect"].includes(String(params.operation)))
-      return this.#withWebRead((owner) => owner.managedQuery(params));
+      return this.#withWebRead((owner) => roleQuery(owner, params, this.#roleSource));
     if (params.operation === "create")
       return this.#withWebRead((owner) => owner.sessionProviderCreate("codex", params));
     if (params.operation === "release")
@@ -3305,7 +3298,7 @@ export class TypeScriptBackend {
     if (params.operation === "queue-list")
       return this.#withWebRead((owner) => owner.managedQueueList(params));
     if (["capabilities", "inspect"].includes(String(params.operation)))
-      return this.#withWebRead((owner) => owner.managedQuery(params));
+      return this.#withWebRead((owner) => roleQuery(owner, params, this.#roleSource));
     if (params.operation === "resume")
       return this.#withWebRead((owner) => owner.managedResume(params, restrictPolicy));
     if (params.operation === "unarchive")
@@ -3480,6 +3473,7 @@ export class TypeScriptBackend {
         ],
         {
           lanes: {
+            watchNativeTurn: this.#workerObserver.watchNativeTurn,
             taskStarted: this.#workerObserver.taskStarted,
             turnEnded: this.#workerObserver.turnEnded,
             waiting: this.#workerObserver.waiting,

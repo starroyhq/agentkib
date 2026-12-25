@@ -101,6 +101,8 @@ export type LaneHost = {
   dispatchHistoryChanged?(leadId: string): void;
   projectAgentPlatform?: NodeJS.Platform;
   antigravityAcpEnabled?: boolean;
+  /** Host route restoration is a hint to reobserve, never a write or connection grant. */
+  watchNetwork?(recovered: () => void): () => void;
   providerEnabled?(agent: string | undefined): boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
@@ -151,6 +153,8 @@ export type LaneHost = {
   coldLeadQuotaAvailable?(sessionId: string): boolean;
   /** A lightweight live sample for unattended checks when the full read has extra work. */
   observe?(sessionId: string): Promise<Record<string, unknown>>;
+  /** Immediate hint from the provider's resident, current native prompt. */
+  workerTurnCurrent?(sessionId: string, requestId: string): boolean;
   /** The provider must recheck delegation before committing a verified terminal handover. */
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
   /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */

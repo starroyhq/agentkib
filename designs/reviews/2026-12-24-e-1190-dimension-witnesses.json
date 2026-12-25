@@ -1,0 +1,1629 @@
+{
+  "description": "Observed failed assertions from isolated Vitest trees, with disk and module cache disabled. Each original case is anchored by its complete title in the committed tests. Groups may overlap; counts are per group.",
+  "sourceRecords": {
+    "archive-and-receipts": {
+      "localArtifact": "ak1190-supplemental-mutations.jsonl",
+      "sha256": "55e519609c673dd52feeb45b43e6776ac21e6d4fea3716a67f84b41010a71f3d"
+    },
+    "prior-withdrawal-and-single-use": {
+      "localArtifact": "ak1190-final-focused-mutations-v2.jsonl",
+      "sha256": "1c7048a0806d75d0789ec522c19d6c67a91c5263ea4968687ed932d8cfa9d7fe"
+    },
+    "delegation-and-projection": {
+      "localArtifact": "ak1190-m2m3-mutations-final.ndjson",
+      "sha256": "226747ac464923d1a5219d000440e3f95660139c642cc1201897b2a68bcceeb3"
+    },
+    "retry-and-handoff": {
+      "localArtifact": "ak1190-m4-mutations.json",
+      "sha256": "520c9f5c2c167d62a1a0a46fef92351965bfd47da39885eccfd21f5234a20f97"
+    },
+    "receipt-retention": {
+      "localArtifact": "ak1190-m5-mutations-final.log",
+      "sha256": "c5c2ef7731be01e04c5f400b89549234c9bd5a43d612fa1c79b5148222e7b7a4"
+    },
+    "remeasured-consumers": {
+      "localArtifact": "ak1190-q6q10-consumer-f017.jsonl",
+      "sha256": "3c3d607de35174957e9d14d818132b7cd71344ba93baa72f109f11fa82ae74f8"
+    },
+    "retained-native-counterevidence": {
+      "localArtifact": "ak1190-retained-native-mutated.jsonl",
+      "sha256": "c554e977f065c505d5fead7aa173b98dbc14bce437646b4e74cc3337ec2a1815",
+      "head": "8a4ec97e913adddf1b6de79cb53c7a457204002f"
+    }
+  },
+  "groups": {
+    "archive-and-receipts": [
+      {
+        "mutation": "m1-first-activation",
+        "sources": ["sessions/provider-policy-work.ts"],
+        "failures": [
+          {
+            "title": "requires a previously activated old draft before local discard (true)",
+            "failure": "Error: control-outcome-unconfirmed"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-cannot-classify",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "distinguishes an identical released draft by its all editions activation anchor",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          },
+          {
+            "title": "classifies an activated draft only missing the revision before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          },
+          {
+            "title": "classifies an activated draft only missing the original members before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          },
+          {
+            "title": "classifies an activated draft missing the revision and the original m… before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          },
+          {
+            "title": "reads a released discard after reopen with exactly one",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, completed: true }"
+          },
+          {
+            "title": "reads a released discard after reopen with no proof",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, completed: true }"
+          },
+          {
+            "title": "reads a released discard after reopen with duplicate proof",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, completed: true }"
+          },
+          {
+            "title": "reads a released discard after reopen with wrong device",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, completed: true }"
+          },
+          {
+            "title": "reads a released discard after reopen with wrong digest",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true, completed: true }"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-anchor-optional",
+        "sources": [
+          "sessions/agy-legacy-queue-hold.ts",
+          "sessions/agy-legacy-queue-hold.ts",
+          "sessions/agy-legacy-queue-hold.ts"
+        ],
+        "failures": [
+          {
+            "title": "distinguishes an identical released draft by its no table activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          },
+          {
+            "title": "distinguishes an identical released draft by its no row activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          },
+          {
+            "title": "distinguishes an identical released draft by its other scope activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          },
+          {
+            "title": "distinguishes an identical released draft by its historical edition only activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          },
+          {
+            "title": "distinguishes an identical released draft by its current edition only activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          },
+          {
+            "title": "requires a previously activated old draft before local discard (false)",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-current-anchor",
+        "sources": ["sessions/agy-legacy-queue-hold.ts", "sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "distinguishes an identical released draft by its historical edition only activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-prior-anchor",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "distinguishes an identical released draft by its current edition only activation anchor",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-missing-revision",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "classifies an activated draft only missing the revision before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          },
+          {
+            "title": "classifies an activated draft missing the revision and the original m… before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-missing-members",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "classifies an activated draft only missing the original members before allowing explicit discard",
+            "failure": "AssertionError: expected undefined to be 'archived' // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-member-projection",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "classifies an activated draft only missing the external projection before allowing explicit discard",
+            "failure": "AssertionError: expected 'archived' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-discard-duplicate",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "reads a released discard after reopen with duplicate proof",
+            "failure": "AssertionError: expected 'discarded' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-discard-no-proof",
+        "sources": ["sessions/agy-legacy-queue-hold.ts"],
+        "failures": [
+          {
+            "title": "reads a released discard after reopen with no proof",
+            "failure": "AssertionError: expected 'discarded' to be undefined // Object.is equality"
+          },
+          {
+            "title": "reads a released discard after reopen with duplicate proof",
+            "failure": "AssertionError: expected 'discarded' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-discard-device",
+        "sources": ["sessions/agy-legacy-queue-discard.ts"],
+        "failures": [
+          {
+            "title": "reads a released discard after reopen with wrong device",
+            "failure": "AssertionError: expected 'discarded' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-discard-digest",
+        "sources": ["sessions/agy-legacy-queue-discard.ts"],
+        "failures": [
+          {
+            "title": "reads a released discard after reopen with wrong digest",
+            "failure": "AssertionError: expected 'discarded' to be undefined // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-control-delegated",
+        "sources": ["sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "requires a personal explicit discard for the same archived draft: delegated",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+          }
+        ]
+      },
+      {
+        "mutation": "m1-control-report",
+        "sources": ["sessions/serial-session-queue.ts", "sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "requires a personal explicit discard for the same archived draft: report withdrawal",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+          }
+        ]
+      },
+      {
+        "mutation": "q6-history-no-evidence-counterproof",
+        "sources": ["sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "honors only an uncontested historical withdrawal refusal: native observation",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(1) }"
+          },
+          {
+            "title": "honors only an uncontested historical withdrawal refusal: wrong evidence owner",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(1) }"
+          }
+        ]
+      },
+      {
+        "mutation": "q6-history-no-result-counterproof",
+        "sources": ["sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "honors only an uncontested historical withdrawal refusal: legacy unknown",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(1) }"
+          },
+          {
+            "title": "honors only an uncontested historical withdrawal refusal: completed",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(1) }"
+          },
+          {
+            "title": "honors only an uncontested historical withdrawal refusal: wrong result owner",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(1) }"
+          }
+        ]
+      },
+      {
+        "mutation": "q6-history-erases-prior-item",
+        "sources": ["sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "decides withdrawal before clipping the same after-list: antigravity/true",
+            "failure": "AssertionError: expected [Function submit] to throw an error"
+          },
+          {
+            "title": "decides withdrawal before clipping the same after-list: devin/true",
+            "failure": "AssertionError: expected [Function submit] to throw an error"
+          },
+          {
+            "title": "decides withdrawal before clipping the same after-list: deepseek-harness/true",
+            "failure": "AssertionError: expected [Function submit] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q6-history-overrejects-clipping",
+        "sources": ["sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "decides withdrawal before clipping the same after-list: antigravity/false",
+            "failure": "Error: control-outcome-unconfirmed"
+          },
+          {
+            "title": "decides withdrawal before clipping the same after-list: devin/false",
+            "failure": "Error: control-outcome-unconfirmed"
+          },
+          {
+            "title": "decides withdrawal before clipping the same after-list: deepseek-harness/false",
+            "failure": "Error: control-outcome-unconfirmed"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-unknown-claim-version",
+        "sources": ["sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "requires the known native claim format when Codex completes (version 0)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "requires the known native claim format when DSH completes (version 0)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "requires the known native claim format when DSH refreshes (version 0)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "requires the known native claim format when Codex completes (version 2)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "requires the known native claim format when DSH completes (version 2)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "requires the known native claim format when DSH refreshes (version 2)",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-prior-operation",
+        "sources": ["sessions/queue-evidence-row.ts", "sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "refreshes only a bound terminal DSH result: another request",
+            "failure": "AssertionError: expected [Function refresh] to throw an error"
+          },
+          {
+            "title": "refreshes only a bound terminal DSH result: another session",
+            "failure": "AssertionError: expected [Function refresh] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-prior-boot",
+        "sources": ["sessions/queue-evidence-row.ts", "sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "refreshes only a bound terminal DSH result: another boot",
+            "failure": "AssertionError: expected [Function refresh] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-prior-outcome",
+        "sources": ["sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "refreshes only a bound terminal DSH result: mixed outcome",
+            "failure": "AssertionError: expected [Function refresh] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-proposed-counterproof",
+        "sources": ["sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "Q7 census ledger / native DSH / prepared / SQL null / ordinary / canonical replay",
+            "failure": "AssertionError: expected [Function finish] to throw an error"
+          },
+          {
+            "title": "Q7 census ledger / native DSH / prepared / malformed result / ordinary / canonical replay",
+            "failure": "AssertionError: expected [Function finish] to throw an error"
+          },
+          {
+            "title": "Q7 census ledger / native DSH / dispatched / SQL null / ordinary / canonical replay",
+            "failure": "AssertionError: expected [Function finish] to throw an error"
+          },
+          {
+            "title": "Q7 census ledger / native DSH / dispatched / malformed result / ordinary / canonical replay",
+            "failure": "AssertionError: expected [Function finish] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: legacy unknown",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: local queue acknowledgement",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: malformed completion",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: wrong mode",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: declined status",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: legacy unknown",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: local queue acknowledgement",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: malformed completion",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: wrong mode",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: declined status",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "q7-native-legitimate",
+        "sources": ["sessions/queue-evidence-row.ts"],
+        "failures": [
+          {
+            "title": "requires the known native claim format when Codex completes (version 1)",
+            "failure": "AssertionError: expected [Function write] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "requires the known native claim format when DSH completes (version 1)",
+            "failure": "AssertionError: expected [Function write] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "requires the known native claim format when DSH refreshes (version 1)",
+            "failure": "AssertionError: expected [Function write] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "rejects counterevidence in the native Codex receipt: coherent acceptance",
+            "failure": "AssertionError: expected [Function write] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "rejects counterevidence in the native DSH receipt: coherent acceptance",
+            "failure": "AssertionError: expected [Function write] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "refreshes only a bound terminal DSH result: accepted",
+            "failure": "AssertionError: expected [Function refresh] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          },
+          {
+            "title": "refreshes only a bound terminal DSH result: not-dispatched",
+            "failure": "AssertionError: expected [Function refresh] to not throw an error but 'Error: control-outcome-unconfirmed' was thrown"
+          }
+        ]
+      }
+    ],
+    "prior-withdrawal-and-single-use": [
+      {
+        "mutation": "single-use",
+        "failures": [
+          {
+            "title": "consumes a settlement permit once across two contexts with the same persisted prestate",
+            "failure": "AssertionError: expected [Function] to throw an error"
+          }
+        ]
+      },
+      {
+        "mutation": "foreign-unbound",
+        "failures": [
+          {
+            "title": "separates proven unrelated withdrawals from ambiguous receipts: unbound target",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+          }
+        ]
+      },
+      {
+        "mutation": "foreign-conflict",
+        "failures": [
+          {
+            "title": "separates proven unrelated withdrawals from ambiguous receipts: contradictory unrelated",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+          }
+        ]
+      },
+      {
+        "mutation": "foreign-legitimate",
+        "failures": [
+          {
+            "title": "separates proven unrelated withdrawals from ambiguous receipts: proven unrelated",
+            "failure": "AssertionError: expected { accepted: false, …(6) } to match object { accepted: true }"
+          }
+        ]
+      }
+    ],
+    "delegation-and-projection": [
+      {
+        "mutation": "queued-positive",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / queued mapping",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / queued mapping",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "unknown-positive",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / unknown with old refusal",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / unknown with old refusal",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "foreign-steer",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / held by another steer request",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / held by another steer request",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "absent-mapping",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / no mapping",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / no mapping",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "mapping-owner",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / mapping is for another worker",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / mapping is for another worker",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "card-owner",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / card is for another worker",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / card is for another worker",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "terminal-cards",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / sent",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for withdraw / not dispatched",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / sent",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / not dispatched",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "projection-savepoint",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / projection throws after its SQL write",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          },
+          {
+            "title": "binds original dispatch projection for settle / projection throws after its SQL write",
+            "failure": "AssertionError: expected [ { …(15) }, { …(15) } ] to deeply equal [ { …(15) }, { …(15) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "outer-rollback",
+        "sources": ["packages/backend/src/orchestration/worker-dispatch-ledger.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / projection rolls back the parent transa…",
+            "failure": "Error: expected [Function] to throw error including 'projection fixture failure' but got 'control-outcome-unconfirmed'"
+          },
+          {
+            "title": "binds original dispatch projection for settle / projection rolls back the parent transa…",
+            "failure": "Error: expected [Function] to throw error including 'projection fixture failure' but got 'control-outcome-unconfirmed'"
+          }
+        ]
+      },
+      {
+        "mutation": "notify-after-commit",
+        "sources": ["packages/backend/src/agents/claude/claude-host-state.ts"],
+        "failures": [
+          {
+            "title": "binds original dispatch projection for withdraw / queued mapping",
+            "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+          },
+          {
+            "title": "binds original dispatch projection for withdraw / primary queue write fails",
+            "failure": "AssertionError: expected \"vi.fn()\" to not be called at all, but actually been called 1 times"
+          },
+          {
+            "title": "binds original dispatch projection for settle / queued mapping",
+            "failure": "AssertionError: expected { …(3) } to deeply equal { …(3) }"
+          },
+          {
+            "title": "binds original dispatch projection for settle / primary queue write fails",
+            "failure": "AssertionError: expected \"vi.fn()\" to not be called at all, but actually been called 1 times"
+          }
+        ]
+      },
+      {
+        "mutation": "lead-pause-is-not-queue-pause",
+        "sources": ["packages/backend/src/orchestration-turn-sources.ts"],
+        "failures": [
+          {
+            "title": "separates lead and queue eligibility with current lane",
+            "failure": "AssertionError: expected '53e3abd6-3ba8-421f-8159-ba4bef6d16f7' to be '30a79f3f-edca-4a94-9a35-fc5402c720c8' // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "lead-lane-at-claim-and-write",
+        "sources": ["packages/backend/src/orchestration-turn-sources.ts"],
+        "failures": [
+          {
+            "title": "separates lead and queue eligibility with lane changed before claim",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(2) }"
+          },
+          {
+            "title": "separates lead and queue eligibility with lane changed before handoff",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false, …(2) }"
+          }
+        ]
+      },
+      {
+        "mutation": "lead-pause-candidate",
+        "sources": ["packages/backend/src/orchestration-turn-sources.ts"],
+        "failures": [
+          {
+            "title": "holds only Lead work when the Lead stops before selection",
+            "failure": "AssertionError: expected [ { …(8) } ] to match object [ { paused: false, …(2) } ]"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before claim",
+            "failure": "Error: promise resolved \"{ accepted: true, …(4) }\" instead of rejecting"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before selection",
+            "failure": "AssertionError: expected [ { …(8) } ] to match object [ { paused: false, …(2) } ]"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before claim",
+            "failure": "Error: promise resolved \"{ accepted: true, …(4) }\" instead of rejecting"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before selection",
+            "failure": "AssertionError: expected [ { …(8) } ] to match object [ { paused: false, …(2) } ]"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before claim",
+            "failure": "Error: promise resolved \"{ accepted: true, …(4) }\" instead of rejecting"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          }
+        ]
+      },
+      {
+        "mutation": "edited-origin",
+        "sources": ["packages/backend/src/orchestration-turn-sources.ts"],
+        "failures": [
+          {
+            "title": "checks the original registration of an edited Devin delegation",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { accepted: true }"
+          }
+        ]
+      },
+      {
+        "mutation": "worker-binding-at-handoff",
+        "sources": ["packages/backend/src/sessions/serial-queue-reservation.ts"],
+        "failures": [
+          {
+            "title": "settles only the removed devin delegation and card when registration is lost after prepare",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { accepted: false, …(3) }"
+          },
+          {
+            "title": "settles only the removed antigravity delegation and card when registration is lost after prepare",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { accepted: false, …(3) }"
+          },
+          {
+            "title": "settles only the removed deepseek-harness delegation and card when registration is lost after prepare",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { accepted: false, …(3) }"
+          }
+        ]
+      },
+      {
+        "mutation": "delegation-refusal-successor",
+        "sources": ["packages/backend/src/sessions/serial-queue-dispatch.ts"],
+        "failures": [
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          },
+          {
+            "title": "holds only Lead work when the Lead stops before dispatch",
+            "failure": "AssertionError: expected { accepted: false, …(4) } to match object { …(3) }"
+          }
+        ]
+      },
+      {
+        "mutation": "review-original-device",
+        "sources": ["packages/backend/src/agents/claude/claude-review-delegation.ts"],
+        "failures": [
+          {
+            "title": "requires the pinned Claude review claim, both current participants and the original device",
+            "failure": "AssertionError: expected { leadId: 'lead-a', …(2) } to be undefined"
+          }
+        ]
+      },
+      {
+        "mutation": "review-other-participant",
+        "sources": ["packages/backend/src/agents/claude/claude-review-delegation.ts"],
+        "failures": [
+          {
+            "title": "requires the pinned Claude review claim, both current participants and the original device",
+            "failure": "AssertionError: expected { leadId: 'lead-a', …(2) } to be undefined"
+          }
+        ]
+      }
+    ],
+    "retry-and-handoff": [
+      {
+        "mutation": "dsh-stale-prepare",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 rechecks DSH native count nonzero after preparation",
+            "failure": "AssertionError: expected [ 'Head waiting' ] to deeply equal []"
+          },
+          {
+            "title": "M4 rechecks DSH native count absent after preparation",
+            "failure": "AssertionError: expected [ 'Head waiting' ] to deeply equal []"
+          }
+        ]
+      },
+      {
+        "mutation": "dsh-nonzero",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 lists and prepares DSH host work for native count nonzero",
+            "failure": "AssertionError: expected { …(9) } to be null"
+          },
+          {
+            "title": "M4 rechecks DSH native count nonzero after preparation",
+            "failure": "AssertionError: expected [ 'Head waiting' ] to deeply equal []"
+          },
+          {
+            "title": "M4 leaves an already handed-off DSH permit to the native inbox gate",
+            "failure": "AssertionError: expected { …(9) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "dsh-absent",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 lists and prepares DSH host work for native count absent",
+            "failure": "AssertionError: expected { …(9) } to be null"
+          },
+          {
+            "title": "M4 rechecks DSH native count absent after preparation",
+            "failure": "AssertionError: expected [ 'Head waiting' ] to deeply equal []"
+          }
+        ]
+      },
+      {
+        "mutation": "dsh-zero",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 lists and prepares DSH host work for native count zero",
+            "failure": "AssertionError: expected null to match object { Object (itemId) }"
+          }
+        ]
+      },
+      {
+        "mutation": "dsh-held-claim",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 rechecks DSH native count nonzero after preparation",
+            "failure": "AssertionError: expected null to match object { …(2) }"
+          },
+          {
+            "title": "M4 rechecks DSH native count absent after preparation",
+            "failure": "AssertionError: expected null to match object { …(2) }"
+          }
+        ]
+      },
+      {
+        "mutation": "dsh-handed-off",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 leaves an already handed-off DSH permit to the native inbox gate",
+            "failure": "AssertionError: expected { …(8) } to match object { …(3) }"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-add-first",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 personal queue-add grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected null to match object { Object (itemId) }"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-send-first",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 personal send grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected null to match object { Object (itemId) }"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-replay-add-and-send",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 personal send grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-replay-add",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 personal queue-add grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-delegated",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 delegated admission does not create a personal quota retry",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-report",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 report admission does not create a personal quota retry",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-not-consumed",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "M4 personal queue-add grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          },
+          {
+            "title": "M4 personal send grants a same-revision retry only for new admission",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-revision",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "host-scheduled inputs for providers with a serial queue manual Devin quota retry discards all origins after a revision change",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      },
+      {
+        "mutation": "devin-withdrawn",
+        "sources": ["packages/backend/src/sessions/queue-personal-send.ts"],
+        "failures": [
+          {
+            "title": "host-scheduled inputs for providers with a serial queue manual Devin quota retry cancels a coalesced retry only when all its senders withdraw",
+            "failure": "AssertionError: expected { …(8) } to be null"
+          }
+        ]
+      }
+    ],
+    "receipt-retention": [
+      {
+        "mutation": "negative-phase",
+        "mutatedSourceSha256": "4bc0b81203b2ce032f6fd9fe9c2e02b498dffc9a419d2dbf0f4edd4f747384be",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "invalid-result",
+        "mutatedSourceSha256": "d64d08d61dc8019f1791007bf8b4ce8dea8bd8f989701e0adcd1ec609c1829f2",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "invalid-evidence",
+        "mutatedSourceSha256": "90a6e7efce8bbc81c8cb1dad215cb19c28c5c2ac00a3a1dbea404ee8a02f7d8f",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "known-unknown-outcome",
+        "mutatedSourceSha256": "b32ee41ccd4da7a9c6d71e2389733617ab65c080101d365204e74a2ca5fa4ecb",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "unconfirmed-reason",
+        "mutatedSourceSha256": "d7dc688373eaa3aeb7aa6b28fb3f96da9ef56efcf7454f4b9354ba93150d4290",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "legacy-outcome",
+        "mutatedSourceSha256": "d38481e2127b06e6e78367e093c457c16356a07ef00885d79876cb7d703cae80",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "unknown-status",
+        "mutatedSourceSha256": "78d8ce734fe748e66860063cd8648acd1684c38d2147e50fa4bc8e6ff5b8eece",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "accepted-counterevidence",
+        "mutatedSourceSha256": "874ea7f0e36daeecdb57cbac8e7ece4f524a67618ce925f35fe2fb1df677a5dd",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "modern-contradictory-status",
+        "mutatedSourceSha256": "4852699a5b2208500980a606b4e4a1ef609385a3891aa0bf57e6728893db0920",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "historical-contradictory-status",
+        "mutatedSourceSha256": "f3b42cff4a679c7e646c6dae397959f2bc0879c786afd65142b9df234e12b1e7",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-status",
+        "mutatedSourceSha256": "e0eeae6f556c403347ffb2c2db0e6b8986ddb72b72e1c35e5653b8d4da57ba9e",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "malformed-completed",
+        "mutatedSourceSha256": "d715032694edc818d73478c87085932c616016d35eb3bdf65efa752570bbd6a5",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "malformed-observed",
+        "mutatedSourceSha256": "c203490611679e85c9f57a07e7425ba4129746da4526f7881a15ea984f200226",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-completion",
+        "mutatedSourceSha256": "903a1d143dc49c654cad8121a6f9f0f72d95216253108c6006628323a227d5b5",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-observed",
+        "mutatedSourceSha256": "62190e9a625bf1ab55f29156d5913e8d65eae13143081c72d5173d3c641fb65e",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-queued",
+        "mutatedSourceSha256": "ce31826b15aebf49d4ac98e8cec1bd7f6efe0c15905f542f77da252b21a42307",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-message-id",
+        "mutatedSourceSha256": "e0a470bb2aaeda3778ed57d3930eec0fb6a5e690270cb445d56f311a7897cafd",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-native-request-id",
+        "mutatedSourceSha256": "332656a91e3c2e5ba255c19b6b899a7af66f0ee72597dfbbd4d46d73c12b3100",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-turn-id",
+        "mutatedSourceSha256": "697bde3fe3f7cf6c1bbd51a6ec94b9696a38a6586eb8ac34e2527e2844869207",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-prompt-terminal",
+        "mutatedSourceSha256": "3d85cd01f9bfe91e67c8a703731c5b61b1ba92f697b7a53ee2ec4c511935674b",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-first-prompt",
+        "mutatedSourceSha256": "8a24ca6313164232fdfbbaeba0f1ad19979f90ca34f7f3b0b58df60942abbaee",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-turn-exception",
+        "mutatedSourceSha256": "90789a14c42f04ec53105642ee06e3759ee3ec3365b063e53d8415da50bd1863",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 5 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "refusal-counterevidence",
+        "mutatedSourceSha256": "5f35a0b4ff00baa6cb65bf442426a66a4f2ed69fbfeaad212fc59bae6a3a6856",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "null-outcome",
+        "mutatedSourceSha256": "7899b8d72321fd250b9bef262d0fe46257264d4104d4572c13d219365e6d6070",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 32 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "released-refusal",
+        "mutatedSourceSha256": "f90136eddf180b0b985046c13fb5d6d2604a1663b2d5b4b7debe24b72fa9e378",
+        "failures": [
+          {
+            "title": "preserves released task evidence until independently resolved, then prunes the refusal",
+            "failure": "AssertionError: expected false to be true // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "released-from-other-session",
+        "mutatedSourceSha256": "66c03b4c5d69904b4af23ea7a9ae9be13bcfebb1fb3797f2c36b5d845acbe0b2",
+        "failures": [
+          {
+            "title": "preserves released task evidence until independently resolved, then prunes the refusal",
+            "failure": "AssertionError: expected +0 to be 1 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "released-bound-turn",
+        "mutatedSourceSha256": "71bd03e2c2672aa87e99a51851d7ca6d986306ae59bc9f5626a2f4cf6ac5c02b",
+        "failures": [
+          {
+            "title": "preserves released task evidence until independently resolved, then prunes the refusal",
+            "failure": "AssertionError: expected +0 to be 1 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "no-legacy-boolean",
+        "mutatedSourceSha256": "7a175636db1e750ee5b5af39db7430c6406cfd65995055acc3fdd1c943612f69",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 3 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "no-legacy-reconciled",
+        "mutatedSourceSha256": "7bc04ef5a6bc14115528195a4cd8e3a4e4e616d9a04e3e417f085efc765ea192",
+        "failures": [
+          {
+            "title": "skips settled-looking contradictions before the batch limit and still prunes a historical receipt",
+            "failure": "AssertionError: expected 5 to be 6 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "legacy-age",
+        "mutatedSourceSha256": "3319f3510c134a79f4fdf12ea18aacf27f97617ceca22fc06d1c41311be76b86",
+        "failures": [
+          {
+            "title": "starts a full retention period when an existing receipt has no recorded age",
+            "failure": "AssertionError: expected +0 to be 1 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "ignore-zero-sentinel",
+        "mutatedSourceSha256": "2713d4363bb784faa5ad44ab918aea7156be89ad43e7760db0567691f40fa92d",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4095-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "at-deadline",
+        "mutatedSourceSha256": "01201d88220251867c52d028c0fe92988df833c69aacc149bff5ee1f83bc9d4f",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4095-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected 4 to be 3 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "premature-future",
+        "mutatedSourceSha256": "445c04a3f535be1f6a070a8d5e0e718c9405f5f588dcd329c12f9e1b00e25523",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4095-byte field",
+            "failure": "AssertionError: expected 5 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected 5 to be 3 // Object.is equality"
+          },
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected 5 to be 3 // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "discard-4096",
+        "mutatedSourceSha256": "0326fc7548428469af81d5014b6ec453d41578604beb8892aa2bf0dc9ca4fed5",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected [ { …(9) }, { …(9) }, { …(9) }, …(4) ] to deeply equal [ { …(9) }, { …(9) }, { …(9) }, …(4) ]"
+          }
+        ]
+      },
+      {
+        "mutation": "retain-4097",
+        "mutatedSourceSha256": "4ba2368669df826bec9f8965b8f485d8847a0224ed9cb0c23cb42465baa44a75",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected [ { …(9) }, { …(9) }, { …(9) }, …(4) ] to deeply equal [ { …(9) }, { …(9) }, { …(9) }, …(4) ]"
+          }
+        ]
+      },
+      {
+        "mutation": "use-utf16",
+        "mutatedSourceSha256": "4437df6d9b3cace24cf10572377ab035bb8ca0e773b14f8c71433d59d02efb94",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected [ { …(9) }, { …(9) }, { …(9) }, …(4) ] to deeply equal [ { …(9) }, { …(9) }, { …(9) }, …(4) ]"
+          }
+        ]
+      },
+      {
+        "mutation": "assign-unchanged-evidence",
+        "mutatedSourceSha256": "f822a87760ce2ceb2068e6c302c34a00176194cd3a84644762f3e0a1e6d35cc2",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4095-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(4) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(2) ]"
+          },
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(4) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(2) ]"
+          },
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(6) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(5) ]"
+          }
+        ]
+      },
+      {
+        "mutation": "assign-unchanged-result",
+        "mutatedSourceSha256": "b52139fcdad933f915858269cc29b63869463a2f7f7c9fc9645d941db0a1c816",
+        "failures": [
+          {
+            "title": "prunes only changed columns for a 4095-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(5) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(2) ]"
+          },
+          {
+            "title": "prunes only changed columns for a 4096-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(5) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(2) ]"
+          },
+          {
+            "title": "prunes only changed columns for a 4097-byte field",
+            "failure": "AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(6) ] to deeply equal [ { …(2) }, { …(2) }, { …(2) }, …(5) ]"
+          }
+        ]
+      },
+      {
+        "mutation": "drop-private",
+        "mutatedSourceSha256": "f7becb946da0acbcc3cb44d3b6fbf5d9d8b7ef6287816bc0a1338eb59b6fb0f2",
+        "failures": [
+          {
+            "title": "keeps version and withdrawal evidence after pruning large receipt fields",
+            "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+          }
+        ]
+      }
+    ],
+    "remeasured-consumers": [
+      {
+        "mutation": "private.edit",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "reconstructs the current queue-add edition: current",
+            "failure": "Error: control-outcome-unconfirmed"
+          }
+        ]
+      },
+      {
+        "mutation": "private.reopen",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "reconstructs the current send edition: conflicting tail digest",
+            "failure": "AssertionError: expected { accepted: true, …(5) } to match object { accepted: false }"
+          }
+        ]
+      },
+      {
+        "mutation": "private.prepare",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "checks send dispatch hop 0: edition reopen",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "private.dispatch-handoff",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "seals antigravity's first upgraded attempt: fingerprint after ticket",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "private.withdraw",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "keeps a withdrawn queue-add one-way when its pre-withdrawal row reappears",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "private.retain",
+        "sources": ["packages/backend/src/sessions/managed-receipt-retention.ts"],
+        "failures": [
+          {
+            "title": "keeps version and withdrawal evidence after pruning large receipt fields",
+            "failure": "AssertionError: expected { …(2) } to deeply equal { …(2) }"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.edit",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "checks three-item transitions peer uses tail attempt / claimed=false / edit",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.reorder",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "checks three-item transitions peer uses tail attempt / claimed=false / reorder",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.dispatch",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "settles the positive preflight through a real permit and command transaction",
+            "failure": "AssertionError: expected 'Retain until confirmed' to be '' // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.withdraw",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "checks three-item transitions peer uses tail attempt / claimed=false / withdraw",
+            "failure": "Error: control-outcome-unconfirmed"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.legacy-acp-admission",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "honors released antigravity admission without restoring a withdrawn intention",
+            "failure": "AssertionError: unchanged: expected false to be true // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.legacy-text-withdrawal",
+        "sources": ["packages/backend/src/sessions/queue-private-evidence.ts"],
+        "failures": [
+          {
+            "title": "honors released deepseek-harness admission without restoring a withdrawn intention",
+            "failure": "AssertionError: withdrawn: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.resume",
+        "sources": ["packages/backend/src/sessions/serial-session-queue.ts"],
+        "failures": [
+          {
+            "title": "does not let explicit resume erase the missing origin pause evidence",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.reopen",
+        "sources": ["packages/backend/src/sessions/provider-policy-work.ts"],
+        "failures": [
+          {
+            "title": "Decision Legacy plain",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "queue.legacy-envelope",
+        "sources": ["packages/backend/src/sessions/provider-policy-work.ts"],
+        "failures": [
+          {
+            "title": "Decision Legacy plain",
+            "failure": "AssertionError: expected true to be false // Object.is equality"
+          }
+        ]
+      },
+      {
+        "mutation": "report.legacy-reopen",
+        "sources": ["packages/backend/src/sessions/provider-policy-work.ts"],
+        "failures": [
+          {
+            "title": "AGY legacy report transition preserves only unverified scope after re-initialization: legacy revision missing",
+            "failure": "AssertionError: expected [] to deeply equal [ { …(4) } ]"
+          }
+        ]
+      },
+      {
+        "mutation": "runtime-row-guard",
+        "sources": ["packages/backend/src/managed/transition-write-sink.ts"],
+        "failures": [
+          {
+            "title": "rejects an indirect SQL write through the managed callback even when an ordinary update is allowed",
+            "failure": "AssertionError: expected [Function] to throw error including 'managed-record-permit-required' but got 'control-outcome-unconfirmed'"
+          }
+        ]
+      },
+      {
+        "mutation": "runtime-rollback-live",
+        "sources": ["packages/backend/src/orchestration-registry.ts"],
+        "failures": [
+          {
+            "title": "delivers a transferred unattempted AGY report only with its handoff: temporary live failure followed by take rollback",
+            "failure": "AssertionError: expected [] to deeply equal [ [ 'queue-add', …(1) ] ]"
+          }
+        ]
+      },
+      {
+        "mutation": "runtime-take-edition",
+        "sources": ["packages/backend/src/orchestration/queued-lead-report.ts"],
+        "failures": [
+          {
+            "title": "takes an AGY report only against its committed edition, original receipt and members",
+            "failure": "AssertionError: expected 'send' to be 'hold' // Object.is equality"
+          }
+        ]
+      }
+    ],
+    "retained-native-counterevidence": [
+      {
+        "mutation": "retained-native-counterproof",
+        "failures": [
+          {
+            "title": "does not use a retained native Codex claim with legacy unknown to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "does not use a retained native Codex claim with claimed by another request to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "does not use a retained native Codex claim with explicit refusal to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "does not use a retained native DSH claim with legacy unknown to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "does not use a retained native DSH claim with claimed by another request to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          },
+          {
+            "title": "does not use a retained native DSH claim with explicit refusal to confirm withdrawal",
+            "failure": "AssertionError: expected [Function write] to throw an error"
+          }
+        ]
+      }
+    ]
+  }
+}

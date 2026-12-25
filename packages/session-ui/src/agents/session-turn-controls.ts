@@ -196,6 +196,18 @@ export function steerRefusalEndsTurn(
   );
 }
 
+// Admission also distinguishes an explicit host binding replacing the same native owner.
+export function liveControlOwnerIdentity(live: Live): string {
+  return JSON.stringify([
+    live.runtimeBootId,
+    live.executionMode,
+    live.execution?.owner,
+    live.connectionGeneration,
+    live.executionLocation,
+    live.sendScope?.bindingId,
+  ]);
+}
+
 export function sameModelSendOwner(previous: Live, current: Live) {
   return (
     previous.sessionId === current.sessionId &&

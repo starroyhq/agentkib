@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PROTOCOL_VERSION } from "../generated/runtime-protocol";
+import { SESSION_SEND_SCOPE_CAPABILITY } from "@agentkib/runtime-protocol";
+import { PROTOCOL_VERSION, RUNTIME_METHODS } from "../generated/runtime-protocol";
 import {
   DesktopRuntimeHost,
   RuntimeUnavailableError,
@@ -39,6 +40,8 @@ lines.on("line", (line) => {
       protocolVersion: mode === "previous-protocol" ? ${PROTOCOL_VERSION - 1} : ${PROTOCOL_VERSION},
       runtime: { name: "fake-runtime", version: "0.0.0" },
       pid: process.pid,
+      boot: "fake-boot",
+      ...(mode === "send-scope" && { capabilities: ["${SESSION_SEND_SCOPE_CAPABILITY}"] }),
     });
     if (mode === "delayed") setTimeout(send, 60);
     else send();
@@ -117,6 +120,47 @@ describe("DesktopRuntimeHost", () => {
     await expect(request).resolves.toEqual({ value: 7 });
     expect(host.status.state).toBe("ready");
   });
+
+  it.each(["ready", "send-scope"])(
+    "only writes pinned sends to the child proven by the router (%s)",
+    async (mode) => {
+      const host = createHost(() => mode);
+      const { boot } = await host.start();
+      const writes = vi.spyOn(children[0].stdin, "write");
+      const params = {
+        host: {
+          request: {
+            operation: "send",
+            expectedSendScope: {
+              workspaceId: "workspace",
+              runtimeBootId: "provider",
+              bindingId: "id",
+            },
+          },
+        },
+      };
+      const send = (expectedBoot?: string) =>
+        host.request(RUNTIME_METHODS.sessionRequest, params, expectedBoot);
+
+      await expect(send()).rejects.toMatchObject({
+        data: { detail: "runtime_unavailable", stage: "not-dispatched" },
+      });
+      await expect(send("old-boot")).rejects.toMatchObject({
+        data: { detail: "runtime-restarted", stage: "not-dispatched" },
+      });
+      expect(writes).not.toHaveBeenCalled();
+
+      if (mode === "send-scope") {
+        await expect(send(boot)).resolves.toEqual(params);
+        expect(writes).toHaveBeenCalledOnce();
+      } else {
+        await expect(send(boot)).rejects.toMatchObject({
+          data: { detail: "runtime_unavailable", stage: "not-dispatched" },
+        });
+        expect(writes).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("recovers when creating a transport throws before a process exists", async () => {
     const createTransport = vi.fn((options) => {

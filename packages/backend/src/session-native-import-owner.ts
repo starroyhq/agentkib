@@ -757,6 +757,15 @@ export function verifyOpenCodeExport(
   bytes: Buffer,
   exact: boolean,
 ): string {
+  const modelMismatch = "Imported OpenCode model differs from preview";
+  const expectedModel = plan.model;
+  if (
+    typeof expectedModel?.provider_id !== "string" ||
+    !expectedModel.provider_id.trim() ||
+    typeof expectedModel.model_id !== "string" ||
+    !expectedModel.model_id.trim()
+  )
+    throw new Error(modelMismatch);
   const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as Record<
     string,
     any
@@ -787,13 +796,14 @@ export function verifyOpenCodeExport(
       info.id !== `msg_${identity}_${index.toString(16).padStart(8, "0")}`
     )
       throw new Error(`Imported OpenCode identity mismatch at turn ${index + 1}`);
+    const model = role === "user" ? info.model : info;
+    if (
+      model?.providerID !== expectedModel.provider_id ||
+      model?.modelID !== expectedModel.model_id
+    )
+      throw new Error(modelMismatch);
     if (role === "user") {
       parent = info.id;
-      if (
-        info.model?.providerID !== plan.model?.provider_id ||
-        info.model?.modelID !== plan.model?.model_id
-      )
-        throw new Error("Imported OpenCode model differs from preview");
     } else if (
       info.parentID !== parent ||
       info.finish !== "stop" ||

@@ -1,4 +1,6 @@
+import type { ControlEvidenceCheck } from "./session-send-admission";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { nextQueueObservationOrder } from "./queue-read-order";
 import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
 import {
@@ -14,6 +16,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,6 +33,14 @@ import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
+import { CompactionLiveBanner } from "../../compaction-live-banner";
+import {
+  createCompactionAttributionEpisode,
+  findAttributedCompactionBoundary,
+  resolveCompactionLiveBannerState,
+  type CompactionAttributionEpisode,
+} from "../../compaction-visibility";
+import { useSessionContextUsage } from "../../session-context-usage";
 import { refreshRefusedSend, type SessionRefresh } from "../../session-read-retry";
 import {
   BasicSessionComposer,
@@ -62,8 +73,11 @@ import {
   useConfirmedSessionInputs,
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
-import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
-import { registeredSessionQueue, sessionQueueNeedsResume } from "../../agents/session-queue";
+import {
+  queueItemOutstanding,
+  registeredSessionQueue,
+  sessionQueueNeedsResume,
+} from "../../agents/session-queue";
 import {
   claudeComposerWriteLock,
   writerCleanupRestartRequired,
@@ -85,7 +99,14 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
-import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
+import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
+import {
+  CompactionComposerSubmitContext,
+  InlineQueueRecoveryContext,
+  InlineQueueSnapshotContext,
+  type CompactionComposerSubmitReport,
+} from "./inline-queue-context";
+import { QueueReadBoundary, useQueueReadAccess, useQueueReadBoundary } from "./queue-read-access";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
   isNonRetryableQueueReadError,
@@ -135,6 +156,7 @@ type ReaderSession = ReadState["session"] &
     loadingEarlier?: boolean;
     historyPaginationReady?: boolean;
     canSend: boolean;
+    captureControlEvidence?: () => ControlEvidenceCheck;
     message: string;
     setMessage: (value: string) => void;
     control: (action: "send" | "stop") => unknown;
@@ -202,7 +224,16 @@ type SessionReaderProps = {
   ContextUsage: ComponentType<ReaderContextUsageProps>;
 };
 
-export function SessionReader({
+export function SessionReader(props: SessionReaderProps) {
+  const boundary = useQueueReadBoundary(props.session);
+  return (
+    <QueueReadBoundary value={boundary}>
+      <SessionReaderContent {...props} />
+    </QueueReadBoundary>
+  );
+}
+
+function SessionReaderContent({
   session,
   projectAgentClient,
   agent,
@@ -378,69 +409,124 @@ export function SessionReader({
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
   const acceptedQueueAppend = notice === "accepted" && session.noticeSource === "queue-add";
-  const probeAcceptedQueue =
-    acceptedQueueAppend && registeredSessionQueue(queueAgent ?? undefined)?.serial;
+  const probeQueue = registeredSessionQueue(queueAgent ?? undefined);
+  const probeAcceptedQueue = acceptedQueueAppend && probeQueue?.serial;
+  const {
+    scope: queueScope,
+    generation: queueGeneration,
+    blocked: queueBlocked,
+  } = useQueueReadAccess(
+    session,
+    access?.status === "approved" && access.device?.advancedControl === true,
+    probeQueue?.readBindingRefusals,
+  );
   const [queueEpoch, setQueueEpoch] = useState(0);
   const queueProbeKey =
     online &&
+    !queueBlocked &&
+    access?.status === "approved" &&
     access?.device?.advancedControl &&
     queueAgent &&
     (probeAcceptedQueue || showsPausedSessionQueue(queueSchedule, selectedLive))
-      ? JSON.stringify([
-          access.bootId,
-          access.device.id,
-          selected,
-          selectedLive?.runtimeBootId,
-          selectedLive?.connectionGeneration,
-          queueSchedule?.revision,
-          probeAcceptedQueue,
-          queueEpoch,
-        ])
+      ? JSON.stringify([queueSchedule?.revision, probeAcceptedQueue, queueEpoch])
       : undefined;
   const queueProbe = useMemo(
-    () => (queueProbeKey ? { client, key: queueProbeKey } : undefined),
-    [client, queueProbeKey],
+    () =>
+      queueProbeKey
+        ? { scope: queueScope, key: queueProbeKey, generation: queueGeneration }
+        : undefined,
+    [queueScope, queueProbeKey, queueGeneration],
   );
   const [queueEvidence, setQueueEvidence] = useState<{
     probe: NonNullable<typeof queueProbe>;
     queue?: SessionQueue;
+    grant?: ReturnType<typeof queueWriteGrant>;
     present?: boolean;
     paused?: boolean;
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const [compactionSubmitReport, setCompactionSubmitReport] =
+    useState<CompactionComposerSubmitReport>();
+  const reportCompactionSubmit = useCallback((next: CompactionComposerSubmitReport | undefined) => {
+    setCompactionSubmitReport((prev) => {
+      if (prev === next) return prev;
+      if (!prev || !next) return next;
+      if (
+        prev.sessionId === next.sessionId &&
+        prev.state.mode === next.state.mode &&
+        (prev.state.mode !== "queue-alternate" ||
+          (next.state.mode === "queue-alternate" && prev.state.shortcut === next.state.shortcut))
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+  const activeQueueProbe = useRef<AbortController>(undefined);
   const probingQueue = !!queueProbe;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!client || !probingQueue) return;
     return subscribeSessionInvalidation(client, (id, domains) => {
-      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
+      if (
+        queueScope.readCurrent(queueGeneration) &&
+        (!id || id === selected) &&
+        (domains.includes("queue") || domains.includes("receipts"))
+      ) {
+        activeQueueProbe.current?.abort();
         setQueueEpoch((epoch) => epoch + 1);
+      }
     });
-  }, [client, selected, probingQueue]);
+  }, [client, selected, probingQueue, queueScope, queueGeneration]);
   const currentQueueEvidence =
     queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
   const p31 = sessionStopPausesQueue(session.capabilities, selected);
-  useEffect(() => {
-    if (!queueProbe || !queueAgent) return;
-    const abort = new AbortController();
+  useLayoutEffect(() => {
+    if (!queueProbe || !queueAgent || !queueScope.readCurrent(queueGeneration)) return;
+    const abort = (activeQueueProbe.current = new AbortController());
+    const started = nextQueueObservationOrder();
     void client.sessionQueue?.(selected, queueAgent, abort.signal).then(
       (queue) => {
-        if (!abort.signal.aborted && (!queue.sessionId || queue.sessionId === selected))
-          setQueueEvidence({
-            probe: queueProbe,
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration, started)) return;
+        if (!matchesQueueRead(queue, selected)) {
+          queueScope.invalidateQueue();
+          setQueueEvidence({ probe: queueProbe, error: true });
+          return;
+        }
+        setQueueEvidence({
+          probe: queueProbe,
+          queue,
+          grant: queueWriteGrant(
+            queueScope,
+            selected,
+            queueGeneration,
+            started,
+            abort.signal,
             queue,
-            present: queue.data.some((item) => item.status !== "dispatched"),
-            paused: sessionQueueNeedsResume(queue),
-          });
+          ),
+          present: queue.data.some(queueItemOutstanding),
+          paused: sessionQueueNeedsResume(queue),
+        });
       },
       (reason) => {
-        if (!abort.signal.aborted && (p31 || isNonRetryableQueueReadError(reason)))
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
+        if (queueScope.rejectQueueRead(reason, started, probeQueue?.readBindingRefusals)) return;
+        if (p31 || isNonRetryableQueueReadError(reason))
           setQueueEvidence({ probe: queueProbe, error: true });
       },
     );
     return () => abort.abort();
-  }, [client, queueAgent, selected, queueProbe, p31]);
+  }, [
+    client,
+    queueAgent,
+    selected,
+    queueProbe,
+    p31,
+    queueScope,
+    queueGeneration,
+    probeQueue?.readBindingRefusals,
+  ]);
   const queuedNotice = acceptedQueueAppend
     ? (currentQueueEvidence?.paused ?? showsPausedSessionQueue(queueSchedule, selectedLive))
       ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
@@ -456,6 +542,94 @@ export function SessionReader({
   if (online) wasOnline.current = true;
   const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   const rejectedDrafts = useConfirmedSessionInputs(client, current, access);
+  const observedContextUsage = useSessionContextUsage(
+    {
+      selected: selected ?? "",
+      current,
+      client,
+      access,
+      live,
+      online,
+    },
+    { source: contextUsageSource },
+  );
+  const compactionScopeKey = JSON.stringify([
+    selected ?? "",
+    current?.workspace_id,
+    access?.bootId,
+    access?.device?.id,
+  ]);
+  const isCompacting = selectedLive?.activity === "compacting";
+  const awaitingCompactionUsage =
+    !isCompacting &&
+    (observedContextUsage.afterCompaction ||
+      (observedContextUsage.usage?.reason === "compaction-completed" &&
+        observedContextUsage.state !== "ready"));
+  const compactionAttributionRef = useRef<
+    | {
+        scopeKey: string;
+        wasCompacting: boolean;
+        episode?: CompactionAttributionEpisode;
+      }
+    | undefined
+  >(undefined);
+  if (compactionAttributionRef.current?.scopeKey !== compactionScopeKey) {
+    compactionAttributionRef.current = {
+      scopeKey: compactionScopeKey,
+      wasCompacting: false,
+      episode: undefined,
+    };
+  }
+  const compactionTracker = compactionAttributionRef.current;
+  if (isCompacting && !compactionTracker.wasCompacting) {
+    compactionTracker.episode = createCompactionAttributionEpisode(
+      compactionScopeKey,
+      page?.events,
+    );
+  } else if (!isCompacting && !awaitingCompactionUsage) {
+    compactionTracker.episode = undefined;
+  }
+  compactionTracker.wasCompacting = isCompacting;
+  const attributedBoundaryId = findAttributedCompactionBoundary(
+    page?.events,
+    compactionTracker.episode,
+  );
+  if (compactionTracker.episode && attributedBoundaryId) {
+    compactionTracker.episode.attributedBoundaryId = attributedBoundaryId;
+  }
+  const pauseFollowForJumpRef = useRef<(() => void) | null>(null);
+  const jumpToCompactionBoundary = useCallback(
+    (eventId: string) => {
+      const viewport = scroll.current;
+      if (!viewport) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(eventId)
+          : eventId.replace(/["\\]/g, "\\$&");
+      const target = viewport.querySelector<HTMLElement>(`[data-compaction-anchor="${escaped}"]`);
+      if (!target) return;
+      pauseFollowForJumpRef.current?.();
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+      const top = Math.max(
+        0,
+        viewport.scrollTop +
+          target.getBoundingClientRect().top -
+          viewport.getBoundingClientRect().top -
+          24,
+      );
+      if (typeof viewport.scrollTo === "function") {
+        viewport.scrollTo({
+          top,
+          behavior: reducedMotion ? "auto" : "smooth",
+        });
+      } else {
+        viewport.scrollTop = top;
+      }
+    },
+    [scroll],
+  );
   if (!access || !selected) return null;
   const orchestration = current?.id === selected ? current.orchestration : undefined;
   const hideDelegationResume =
@@ -558,6 +732,29 @@ export function SessionReader({
     session.capabilities,
     !!session.forkContinuation,
   );
+  const compactionBanner = resolveCompactionLiveBannerState({
+    online,
+    suppressed:
+      writerRestart ||
+      degraded?.kind === "replacement" ||
+      degraded?.kind === "refused" ||
+      Boolean(writeLockLabel),
+    compacting: isCompacting,
+    afterCompaction: observedContextUsage.afterCompaction,
+    usageReason: observedContextUsage.usage?.reason,
+    usageState: observedContextUsage.state,
+    composerEditable: composerSurface === "managed" || composerSurface === "basic",
+    queueSubmit:
+      composerSurface === "managed" && compactionSubmitReport?.sessionId === selected
+        ? compactionSubmitReport.state
+        : undefined,
+    queueAddSupported:
+      composerSurface === "managed" &&
+      access.device?.advancedControl === true &&
+      session.capabilities?.sessionId === selected &&
+      session.capabilities.features["queue-add"]?.available === true,
+    attributedBoundaryEventId: attributedBoundaryId,
+  });
   const codexFollowUnavailable = isSessionCodexFollowUnavailable({
     sessionId: selected,
     live: selectedLive,
@@ -614,8 +811,7 @@ export function SessionReader({
             (session.noticeSource === "send" ||
               session.actionUnavailableReason === "steer-turn-ended")
           ? async () => {
-              if (!session.controlReady && !hostAdmitsManagedSend(access, selectedLive))
-                await refreshRefusedSend(session.refresh);
+              if (!session.canSend) await refreshRefusedSend(session.refresh);
               else if (composerSurface === "managed") await retrySendRef.current?.();
               else if (composerSurface === "basic") await control("send");
             }
@@ -658,9 +854,12 @@ export function SessionReader({
       controlReady={session.controlReady}
       queueSnapshot={inlineQueueSnapshot}
       queue={currentQueueEvidence?.queue}
+      queueGrant={currentQueueEvidence?.grant ?? null}
       hasPendingQueue={currentQueueEvidence?.present ?? (p31 ? false : undefined)}
-      queueReadError={currentQueueEvidence?.error}
-      queueWriteAllowed={current?.id === selected && current.availability !== "metadata-only"}
+      queueReadError={queueBlocked || currentQueueEvidence?.error}
+      queueWriteAllowed={
+        !queueBlocked && current?.id === selected && current.availability !== "metadata-only"
+      }
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}
@@ -721,6 +920,7 @@ export function SessionReader({
           labels={t}
           jumpLabel={webLayoutCopy[locale].jumpToLatest}
           viewportRef={scroll}
+          jumpPauseRef={pauseFollowForJumpRef}
           readingPosition={session.readingPosition}
           sourceJumpEnabled
           agentMark={agentMark}
@@ -904,22 +1104,31 @@ export function SessionReader({
                   {degradationCopy?.outcomeSend}
                 </p>
               )}
+              {compactionBanner && (
+                <CompactionLiveBanner
+                  state={compactionBanner}
+                  locale={locale}
+                  onJumpToBoundary={jumpToCompactionBoundary}
+                />
+              )}
               {composerSurface === "managed" ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
                   <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
-                    <Composer
-                      connectionStatusInBanner={!!banner && !composerBanner}
-                      connectionNoticeInToolbar={connectionNoticeInToolbar}
-                      writeLockLabel={writeLockLabel}
-                      degradation={degradedComposer}
-                      renderWriteLock={
-                        writerRestart
-                          ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
-                          : undefined
-                      }
-                      retryRef={retrySendRef}
-                      key={selected}
-                    />
+                    <CompactionComposerSubmitContext value={reportCompactionSubmit}>
+                      <Composer
+                        connectionStatusInBanner={!!banner && !composerBanner}
+                        connectionNoticeInToolbar={connectionNoticeInToolbar}
+                        writeLockLabel={writeLockLabel}
+                        degradation={degradedComposer}
+                        renderWriteLock={
+                          writerRestart
+                            ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
+                            : undefined
+                        }
+                        retryRef={retrySendRef}
+                        key={selected}
+                      />
+                    </CompactionComposerSubmitContext>
                   </InlineQueueSnapshotContext>
                 </InlineQueueRecoveryContext>
               ) : degradedComposer?.state.kind === "replacement" ? (

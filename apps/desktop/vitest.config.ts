@@ -13,6 +13,8 @@ const filesystemTests = [
   // Complete source parsing rebuilds large SQLite/FTS generations with real
   // commits; competing native/MCP workers can consume its unchanged deadline.
   "test/history-search-source.test.ts",
+  // The persisted queue traversal opens a real ledger for every transition.
+  "test/serial-session-queue.test.ts",
   "test/claude-context-memory.test.ts",
   "test/skill-sync-manager.test.ts",
   "test/skills-lifecycle.test.ts",
@@ -32,7 +34,11 @@ export default mergeConfig(
   defineConfig({
     test: {
       testTimeout: 15_000,
-      setupFiles: ["./src/test/test-setup.ts", "./test/fixtures/claude-config-isolation-setup.ts"],
+      setupFiles: [
+        "./test/fixtures/fork-owner-lifetime.mjs",
+        "./src/test/test-setup.ts",
+        "./test/fixtures/claude-config-isolation-setup.ts",
+      ],
       // Windows normally puts its temp directory under the signed-in user. CI
       // has a separate scratch directory for disposable agent homes.
       env:

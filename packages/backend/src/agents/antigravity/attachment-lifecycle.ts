@@ -17,6 +17,17 @@ export class AntigravityAttachmentLifecycle {
     return this.#runners.get(sessionId);
   }
 
+  ownsActivePrompt(id: string, requestId: string, launchRevision: number | undefined): boolean {
+    const record = this.get(id);
+    return (
+      record?.runner.policyActiveTurn === requestId &&
+      record.runner.connected &&
+      record.runner.client.transportOpen &&
+      record.runner.snapshot().stopEnabled === true &&
+      record.launchRevision === launchRevision
+    );
+  }
+
   register(sessionId: string, record: AntigravityRunnerRecord) {
     this.#runners.set(sessionId, record);
   }
@@ -49,12 +60,19 @@ export class AntigravityAttachmentLifecycle {
     cached: AntigravityRunnerRecord | undefined,
     connect: (initialRevision: number, repair?: ResidentRepair) => Promise<AntigravityRunnerRecord>,
     verifyClose: (record: AntigravityRunnerRecord) => void,
+    nextDatabase?: string | null,
   ) {
     const initialRevision = this.inactiveRevision(sessionId, cached);
-    const flight = replaceAntigravityResident(this.dataDir, cached, verifyClose, (repair) => {
-      if (cached) this.retire(sessionId, cached);
-      return connect(initialRevision, repair);
-    });
+    const flight = replaceAntigravityResident(
+      this.dataDir,
+      cached,
+      verifyClose,
+      (repair) => {
+        if (cached) this.retire(sessionId, cached);
+        return connect(initialRevision, repair);
+      },
+      nextDatabase,
+    );
     this.#flights.set(sessionId, flight);
     return flight;
   }

@@ -85,14 +85,30 @@ export function canReselectNativePolicy(
   return policy?.policyId === null && policy.reason === unconfirmedCodexNativePolicy.reason;
 }
 
-export function reselectedCodexPolicy(record: ManagedRecord): CodexPolicyId | false {
+type PolicySelection = { snapshot?: unknown; policy_override?: unknown; policy_id?: unknown };
+
+export function reselectedCodexPolicy(record: PolicySelection): CodexPolicyId | false {
   return (
-    record.snapshot?.policyReselected === true &&
-    record.snapshot?.settingsStaged === true &&
+    isObject(record.snapshot) &&
+    record.snapshot.policyReselected === true &&
+    record.snapshot.settingsStaged === true &&
     record.policy_override === true &&
     isCodexPolicyId(record.policy_id) &&
     record.policy_id
   );
+}
+
+/** The local policy fact consumed when native history requires an explicit choice. */
+export function hasCodexPolicyReselection(record: PolicySelection | null): boolean {
+  return record !== null && Boolean(reselectedCodexPolicy(record));
+}
+
+export function codexPolicySendRefusal(
+  policy: CodexNativePolicy | undefined,
+  policyReselected: boolean,
+) {
+  if (policy?.policyId === null && !(canReselectNativePolicy(policy) && policyReselected))
+    return policy.reason;
 }
 
 export function isCodexPolicyId(value: unknown): value is CodexPolicyId {

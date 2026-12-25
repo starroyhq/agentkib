@@ -47,6 +47,38 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0407"></a>
+
+### Updating to 0.40.7
+
+Use the normal desktop update from 0.40.6. If a Worker is temporarily unavailable, check the countdown in the Worker overview for the next automatic check. An import with a model mismatch cannot be verified. Check the model on the source messages before trying again.
+
+<a id="updating-to-0406"></a>
+
+### Updating to 0.40.6
+
+Use the normal desktop update from 0.40.5. If AgentKib asks you to refresh the outgoing queue, wait for the refreshed list before editing it. If an image upload fails while a session is running, retry the upload or remove the failed attachment before queueing the message.
+
+<a id="updating-to-0405"></a>
+
+### Updating to 0.40.5
+
+Use the normal desktop update from 0.40.4. If an Antigravity session stays read-only after updating, check whether it belongs to the default CLI session store. AgentKib reconnects after it can verify that source.
+
+<a id="updating-to-0404"></a>
+
+### Updating to 0.40.4
+
+Use the normal desktop update path from 0.40.3. After a Codex conversation is handed back, the queue shows its read status. If the last readable items are still displayed, wait for the next verified read before editing them. The queue refreshes after AgentKib verifies access again. Existing pauses and pending items are preserved.
+
+<a id="updating-to-0403"></a>
+
+### Updating to 0.40.3
+
+Use the normal desktop update path from 0.40.2. If conversation and Worker status updates repeatedly stalled after the December 21 Antigravity upgrade incident, reopen the same workspace after updating. This update fixes the background stalls that occurred while refreshing the Project Agent sidebar.
+
+If earlier Antigravity work still needs verification, open the Worker card to see why. Select **Check again** when available to refresh that status.
+
 <a id="updating-to-0402"></a>
 
 ### Updating to 0.40.2
@@ -337,6 +369,38 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0407"></a>
+
+### 更新至 0.40.7
+
+从 0.40.6 走常规桌面更新。工位暂不可用时，可在工位概览查看下次自动重验的倒计时。导入模型不匹配时无法通过核验，请核对来源消息的模型后再试。
+
+<a id="更新至-0406"></a>
+
+### 更新至 0.40.6
+
+从 0.40.5 走常规桌面更新。如果 AgentKib 提示重新读取待发队列，请等列表刷新后再编辑。会话运行中图片上传失败时，可重试上传或移除失败的附件，再把消息加入队列。
+
+<a id="更新至-0405"></a>
+
+### 更新至 0.40.5
+
+从 0.40.4 走常规桌面更新。升级后如果 Antigravity 会话仍是只读，请核对它是否来自默认 CLI 会话库。AgentKib 核实来源后才能接回。
+
+<a id="更新至-0404"></a>
+
+### 更新至 0.40.4
+
+从 0.40.3 走常规桌面更新。Codex 会话交还后，待发队列会显示读取状态。上次读到的条目若仍显示，请等本次读取成功后再编辑。AgentKib 重新核实读取权限后会刷新队列，原有暂停和待发项保留。
+
+<a id="更新至-0403"></a>
+
+### 更新至 0.40.3
+
+从 0.40.2 按常规桌面升级路径更新。若 12 月 21 日 Antigravity 升级事故后，会话和 Worker 状态反复停止更新，升级后可重新打开原工作区。本版修复的是刷新项目 Agent 侧栏时出现的后台周期性卡顿。
+
+如果旧任务仍待核实，可打开桌面工位卡片查看原因。按钮可用时，点击「重新核验」刷新核验结果。
 
 <a id="更新至-0402"></a>
 

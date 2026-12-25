@@ -1,18 +1,16 @@
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import {
   retireWorkerRestartLease,
   type WorkerRestartLease,
 } from "../../orchestration-worker-restart-recovery";
-import {
-  claimManagedCommand,
-  dispatchManagedCommand,
-  finishManagedCommand,
-} from "../../managed-ledger";
+import { claimManagedCommand, dispatchManagedCommand } from "../../managed-ledger";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import { controlReceiptFingerprint, stableJson } from "../../sessions/control-receipts";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityRunnerRecord } from "./session-target";
+import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 
 export async function reconcileSharedAntigravityRestart(
   dataDir: string,
@@ -44,19 +42,21 @@ export async function restartSharedAntigravityWorker(
     requestId,
     ...(reason && { reason }),
   });
+  const fingerprint = controlReceiptFingerprint(stableJson(request));
+  const evidence = {
+    operation: "worker-restart",
+    workspaceId,
+    runtimeBootId,
+    expectedRevision,
+    executionMode: "antigravity-acp-managed",
+  };
   const previous = claimManagedCommand(
     dataDir,
     requestId,
     sessionId,
-    controlReceiptFingerprint(stableJson(request)),
+    fingerprint,
     deviceId,
-    {
-      operation: "worker-restart",
-      workspaceId,
-      runtimeBootId,
-      expectedRevision,
-      executionMode: "antigravity-acp-managed",
-    },
+    evidence,
   );
   if (previous) {
     const outcome = previous.controlOutcome;
@@ -69,6 +69,14 @@ export async function restartSharedAntigravityWorker(
   try {
     await record.runner.restartShared(() => {
       verify();
+      if (record.binding)
+        assertAntigravityUpgradeAdmission({ dataDir, runtimeBootId }, record.binding, {
+          requestId,
+          sessionId,
+          deviceId,
+          fingerprint,
+          evidence,
+        });
       if (dispatched) return;
       const snapshot = record.runner.snapshot();
       if (snapshot.revision !== expectedRevision || snapshot.turnId !== request.turnId)
@@ -82,7 +90,7 @@ export async function restartSharedAntigravityWorker(
       ? result("unknown", "control-outcome-unconfirmed")
       : result("not-dispatched", error instanceof Error ? error.message : "worker-restart-failed");
   }
-  finishManagedCommand(dataDir, requestId, {
+  finishManagedCommandWithAuthority(dataDir, {
     ...outcome,
     sessionId,
     runtimeBootId,

@@ -25,6 +25,7 @@ export function leadReportBatchMatches(
 }
 
 export interface LeadReportTransferAdapter {
+  isAntigravity?(sessionId: string): boolean;
   queued(sessionId: string): Promise<readonly LeadReportBatch[]>;
   check(
     target: LeadReportTarget,
@@ -32,5 +33,8 @@ export interface LeadReportTransferAdapter {
     deviceId: string,
     withdraw: boolean,
     expected: LeadReportBatch,
+    mayWithdraw?: (database?: DatabaseSync) => boolean,
+    onVerification?: (verify: (database: DatabaseSync) => boolean) => void,
   ): Promise<LeadReportTransferState>;
 }
+import type { DatabaseSync } from "node:sqlite";

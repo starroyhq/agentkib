@@ -121,6 +121,7 @@ function setup(initial: ConversationEvent[]) {
     controlReconciliationPending: { current: undefined },
     nativeCoverage,
     streamEpoch: 0,
+    workspaceEpoch: { current: 0 },
     liveDelivery: { current: 0 },
     access,
     selected: "s",

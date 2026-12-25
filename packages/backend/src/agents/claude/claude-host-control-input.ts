@@ -201,6 +201,13 @@ export function appendClaudeQueuedInput(
   const originRequestId = value.requestId as string;
   const queuedSubmission = appendSessionQueueInput(
     host,
+    database,
+    {
+      sessionId,
+      runtimeBootId: String(value.runtimeBootId),
+      currentRuntimeBootId: host.bootId,
+      expectedRevision: Number(value.expectedRevision),
+    },
     {
       id: randomUUID(),
       originRequestId,

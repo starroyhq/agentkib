@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,32 +8,67 @@ import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   antigravityUpgradeBlocker,
   hasAntigravityUpgradeWork,
 } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
-import type { ManagedBinding } from "../../../packages/backend/src/sessions/managed-binding-record";
+import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import {
+  activateSharedSlotLease,
+  beginSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
 
 function fixture() {
-  const dataDir = mkdtempSync(path.join(tmpdir(), "ak-agy-upgrade-work-"));
+  const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-upgrade-work-")));
   onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
-  const binding: ManagedBinding = {
-    sessionId: "worker-session",
-    nativeId: "native-session",
-    workspaceId: "workspace",
-    slotId: "shared-slot",
-    provider: "antigravity",
-    hostId: "binding-host",
-    createdAt: 1,
-    retiredAt: null,
-    verifiedCwd: dataDir,
-    workspaceRoot: dataDir,
-    storageScope: "shared-slot",
-    ownershipMode: "agentkib-managed",
+  const slotId = "shared-slot",
+    bindingHostId = "binding-host",
+    hostInstanceId = "fixture-instance";
+  const intent = beginSharedSlotLease(
+    dataDir,
+    { authBase: dataDir, slotId, bindingHostId, hostInstanceId },
+    1,
+  );
+  if (intent.status !== "reserved") throw Error("fixture lease unavailable");
+  expect(
+    activateSharedSlotLease(
+      dataDir,
+      intent.lease,
+      { pid: 100, pgid: 100, startTime: "fixture" },
+      2,
+    ),
+  ).toBe(true);
+  const created = registerSharedManagedBinding(
+    dataDir,
+    {
+      sessionId: "worker-session",
+      nativeId: "native-session",
+      workspaceId: "workspace",
+      slotId,
+      provider: "antigravity",
+      hostId: bindingHostId,
+      verifiedCwd: dataDir,
+      workspaceRoot: dataDir,
+      storageScope: "shared-slot",
+      ownershipMode: "agentkib-managed",
+    },
+    intent.lease,
+    3,
+  );
+  if (created.status !== "created") throw Error("fixture binding unavailable");
+  const binding = created.binding;
+  const agyLease = {
+    bindingHostId,
+    slotId,
+    hostInstanceId,
+    leaseEpoch: intent.lease.leaseEpoch,
+    bindingCreatedAt: binding.createdAt,
   };
   const host = { dataDir, runtimeBootId: "current-boot" };
-  return { dataDir, binding, host };
+  return { dataDir, binding, host, agyLease };
 }
 
 function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>) {
@@ -44,13 +79,24 @@ function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>
     runtimeBootId: "old-boot",
     workspaceId: f.binding.workspaceId,
     nativeId: f.binding.nativeId,
-    agyLease: { bindingHostId: f.binding.hostId, slotId: f.binding.slotId, leaseEpoch: 1 },
+    agyLease: f.agyLease,
+    ...(result?.accepted === true &&
+      result.completed === true && {
+        cliDatabaseIdentity: "fixture-original",
+        agyPromptTerminal: { rpcId: "42", outcome: "completed", at: 100 },
+      }),
   };
   expect(
     claimManagedCommand(f.dataDir, requestId, f.binding.sessionId, requestId, "device", evidence),
   ).toBeNull();
   dispatchManagedCommand(f.dataDir, requestId);
-  if (result) finishManagedCommand(f.dataDir, requestId, result);
+  if (result)
+    finishManagedCommand(f.dataDir, requestId, {
+      requestId,
+      sessionId: f.binding.sessionId,
+      runtimeBootId: evidence.runtimeBootId,
+      ...result,
+    });
   return requestId;
 }
 
@@ -69,10 +115,9 @@ it.each([
   expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(false);
 });
 
-it("keeps an old command with a different lease identity isolated", async () => {
+it("keeps an old command with a different lease identity isolated", () => {
   const f = fixture();
   command(f, { accepted: false, completed: false, controlOutcome: "not-dispatched" });
-  const { openManagedLedger } = await import("../../../packages/backend/src/managed-ledger");
   const db = openManagedLedger(f.dataDir, true)!;
   try {
     db.prepare(
@@ -113,7 +158,7 @@ it("keeps an old create without a physical session identity isolated", () => {
   expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(true);
 });
 
-it("does not treat a current-boot command as upgrade work", () => {
+it("admits only the exact live claim and keeps an unaccounted same-boot attempt isolated", () => {
   const f = fixture();
   const requestId = randomUUID();
   const evidence = {
@@ -122,13 +167,31 @@ it("does not treat a current-boot command as upgrade work", () => {
     runtimeBootId: f.host.runtimeBootId,
     workspaceId: f.binding.workspaceId,
     nativeId: f.binding.nativeId,
-    agyLease: { bindingHostId: f.binding.hostId, slotId: f.binding.slotId, leaseEpoch: 1 },
+    agyLease: f.agyLease,
   };
   expect(
     claimManagedCommand(f.dataDir, requestId, f.binding.sessionId, requestId, "device", evidence),
   ).toBeNull();
   dispatchManagedCommand(f.dataDir, requestId);
-  expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(false);
+  expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(true);
+  expect(
+    antigravityUpgradeBlocker(f.host, f.binding, {
+      requestId,
+      sessionId: f.binding.sessionId,
+      fingerprint: requestId,
+      deviceId: "device",
+      evidence,
+    }),
+  ).toBeNull();
+  expect(
+    antigravityUpgradeBlocker(f.host, f.binding, {
+      requestId,
+      sessionId: f.binding.sessionId,
+      fingerprint: "another-claim",
+      deviceId: "device",
+      evidence,
+    }),
+  ).not.toBeNull();
 });
 
 it.each(["exact", "wrong boot", "wrong target", "wrong request", "native start"] as const)(
@@ -158,6 +221,37 @@ it.each(["exact", "wrong boot", "wrong target", "wrong request", "native start"]
   },
 );
 
+it.each([
+  { queuedSubmission: { status: "pending" } },
+  { status: "queued" },
+  { status: "unknown" },
+  { deviceId: "some-other-device" },
+  { operation: "settings" },
+  { workspaceId: "another-workspace" },
+  { expectedRevision: 99 },
+  { nativeRequestId: "claimed-native-request" },
+  { executionMode: "devin-print" },
+  { completionObserved: true },
+])("does not promote a contradicted zero-write receipt into upgrade permission (%j)", (fields) => {
+  const f = fixture();
+  const requestId = command(f, {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    ...fields,
+  });
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toEqual({
+    reason: "old-outcome-unconfirmed",
+    blockingRequestId: requestId,
+  });
+  expect(
+    readAntigravityUpgradeBlockers(f.host, f.binding, { receiptDeviceId: "device" }, { requestId }),
+  ).toMatchObject({
+    status: "readable",
+    blockers: [{ acceptance: "possibly-dispatched", receiptRequestId: requestId }],
+  });
+});
+
 it("identifies the original unresolved request and recomputes after it settles", () => {
   const f = fixture();
   const id = command(f);
@@ -170,6 +264,9 @@ it("identifies the original unresolved request and recomputes after it settles",
     blockingRequestId: id,
   });
   finishManagedCommand(f.dataDir, id, {
+    requestId: id,
+    sessionId: f.binding.sessionId,
+    runtimeBootId: "old-boot",
     accepted: false,
     completed: false,
     controlOutcome: "not-dispatched",

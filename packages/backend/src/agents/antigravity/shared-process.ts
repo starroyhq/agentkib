@@ -95,6 +95,11 @@ type Attach = {
   onResumeRefused?: () => boolean;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
+type HistoryRequest = HistoryTarget & {
+  beforeDispatch: () => void;
+  beforeStart?: () => void;
+  beforeBusyProjection?: () => void;
+};
 
 function historyKey(target: HistoryTarget) {
   return JSON.stringify([target.slotId, target.nativeId, target.workspace]);
@@ -117,7 +122,7 @@ type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
     value: unknown,
     configure: (key: string, value: string) => Promise<unknown>,
   ) => Promise<void>;
-  readHistory?: (verify: () => void) => Promise<Record<string, unknown>[]>;
+  readHistory?: (verify: () => void, verifyBusy: () => void) => Promise<Record<string, unknown>[]>;
 };
 type Connection = {
   lease: SharedSlotLeaseHandle;
@@ -340,7 +345,7 @@ export class AntigravitySharedProcess {
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(target: HistoryTarget & { beforeDispatch: () => void; beforeStart?: () => void }) {
+  history(target: HistoryRequest) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     // A coalesced reader must verify its own binding even when replay is
@@ -352,7 +357,8 @@ export class AntigravitySharedProcess {
           return updates;
         },
         (error: unknown) => {
-          if (error instanceof ActiveTurnHistoryBusy) target.beforeDispatch();
+          if (error instanceof ActiveTurnHistoryBusy)
+            (target.beforeBusyProjection ?? target.beforeDispatch)();
           throw error;
         },
       );
@@ -369,7 +375,10 @@ export class AntigravitySharedProcess {
       if (resident) {
         if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
           throw new AcpUndispatchedError("session-busy");
-        return resident.readHistory(target.beforeDispatch);
+        return resident.readHistory(
+          target.beforeDispatch,
+          target.beforeBusyProjection ?? target.beforeDispatch,
+        );
       }
       const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
       connection.refs.set(target.nativeId, reference);
@@ -494,11 +503,11 @@ export class AntigravitySharedProcess {
           changing = false;
         }
       });
-    reference.readHistory = (verify) =>
+    reference.readHistory = (verify, verifyBusy) =>
       change(async () => {
         const prompt = reference.turnUncertain ?? connection.client.activePromptId(id);
         if (prompt !== undefined) {
-          verify();
+          verifyBusy();
           throw new ActiveTurnHistoryBusy(
             String(prompt),
             reference.turnUncertain !== undefined,
@@ -568,7 +577,11 @@ export class AntigravitySharedProcess {
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.cancel(id, verify);
+          return connection.client.cancel(id, () => {
+            this.#assertAttachmentLease(connection);
+            checked();
+            verify?.();
+          });
         }),
       setConfigOption: (key: string, value: string, verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -586,7 +599,17 @@ export class AntigravitySharedProcess {
       ) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.respondPermission(request, option, verify, id, onWrite);
+          return connection.client.respondPermission(
+            request,
+            option,
+            () => {
+              this.#assertAttachmentLease(connection);
+              checked();
+              verify?.();
+            },
+            id,
+            onWrite,
+          );
         }),
       close: (verify?: Parameters<AntigravityAcp["closeSession"]>[1], onLateReceipt?: () => void) =>
         change(async () => {

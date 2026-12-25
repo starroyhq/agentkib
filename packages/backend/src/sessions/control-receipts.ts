@@ -1,5 +1,15 @@
+import {
+  assertQueueReceiptReferencesAvailable,
+  queueAttemptOwned,
+  type QueueTailReference,
+  type QueueAttachmentReference,
+  type WrittenQueueReceipt,
+} from "./queue-evidence-snapshot";
+import {
+  captureManagedWriteEpoch,
+  requireManagedWriteOnCommit,
+} from "../managed/managed-write-epoch";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { capturePersonStop } from "./person-stop";
 import {
@@ -10,22 +20,11 @@ import {
   replayManagedCommand,
 } from "../managed-ledger";
 
-export function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .sort()
-      .filter((key) => record[key] !== undefined)
-      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-export function controlReceiptFingerprint(input: string): string {
-  return createHash("sha256").update(input).digest("hex");
-}
+import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
+import { controlAttemptResult } from "./control-attempt-facts";
+import { queueFact, readQueueFact, replayQueueEffectReceipt } from "./queue-evidence-row";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
 export function bindControlReceipt(dataDir: string, requestId: string, fingerprintInput: string) {
   const fingerprint = controlReceiptFingerprint(fingerprintInput);
@@ -69,30 +68,273 @@ export function replayControlReceiptInTransaction(
   if (!resolveDispatched) throw new Error("control-outcome-unconfirmed");
 }
 
+type ReceiptOwner = {
+  requestId: string;
+  sessionId: string;
+  fingerprint: string;
+  deviceId: string;
+};
+type ReceiptFacts = { evidence: Record<string, unknown>; result: Record<string, unknown> };
+
+type LocalTailWrite = () => {
+  proof: object;
+  reference: QueueTailReference;
+  verify(): void;
+};
+
+type LocalReceiptOptions = {
+  queueKey?: string;
+  appendTail?: LocalTailWrite;
+};
+
+export type LocalControlReceiptBinding = { readonly requestId: string };
+const localBindings = new WeakMap<
+  LocalControlReceiptBinding,
+  { database: DatabaseSync; owner: Readonly<ReceiptOwner>; live: () => boolean }
+>();
+
+function validateLocalControlReceiptBinding(
+  database: DatabaseSync,
+  binding: LocalControlReceiptBinding,
+  owner: ReceiptOwner,
+): void {
+  const current = localBindings.get(binding);
+  if (
+    current?.database !== database ||
+    !current.live() ||
+    stableJson(current.owner) !== stableJson(receiptIdentity(owner))
+  )
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  assertReceiptNumberAvailable(database, owner.requestId);
+}
+
+export function consumeLocalControlReceiptBinding(
+  database: DatabaseSync,
+  binding: LocalControlReceiptBinding,
+  owner: ReceiptOwner,
+): void {
+  validateLocalControlReceiptBinding(database, binding, owner);
+  localBindings.delete(binding);
+}
+
+function receiptIdentity({ requestId, sessionId, fingerprint, deviceId }: ReceiptOwner) {
+  return { requestId, sessionId, fingerprint, deviceId };
+}
+
+export function assertReceiptNumberAvailable(
+  database: DatabaseSync,
+  requestId: string,
+  tail?: QueueTailReference,
+  written?: WrittenQueueReceipt,
+  attachment?: QueueAttachmentReference,
+): void {
+  if (queueAttemptOwned(database, requestId, tail, written, attachment))
+    throw new Error("request-id-reused-with-different-input");
+}
+
+/** Verify after SQL executes, then verify again at the actual parent transaction boundary. */
+export function retainReceiptNumber(
+  database: DatabaseSync,
+  requestId: string,
+  readback: () => void,
+  tail?: QueueTailReference,
+  written?: WrittenQueueReceipt,
+  attachment?: QueueAttachmentReference,
+): void {
+  const verify = () => {
+    readback();
+    assertReceiptNumberAvailable(database, requestId, tail, written, attachment);
+  };
+  verify();
+  requireManagedWriteOnCommit(database, verify);
+}
+export type ControlReceiptWrite = ReceiptOwner & ReceiptFacts;
+
+function writeControlReceipt(
+  database: DatabaseSync,
+  receipt: ControlReceiptWrite,
+  source: "command" | "scheduled-refusal",
+  options?: LocalReceiptOptions,
+  beforeWrite?: () => void,
+): void {
+  const { requestId, sessionId, fingerprint, deviceId } = receipt;
+  const encodedResult = JSON.stringify(receipt.result);
+  const encodedProposalEvidence = JSON.stringify(receipt.evidence);
+  const result = readQueueFact(encodedResult);
+  const evidence = readQueueFact(encodedProposalEvidence);
+  if (!result || !evidence) throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  const read = database.prepare(
+    "SELECT request_id,session_id,fingerprint,device_id,phase,result,evidence,claim_version FROM managed_commands WHERE request_id=?",
+  );
+  const current = read.get(requestId);
+  if (source === "scheduled-refusal" && current)
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  const ownerMatches =
+    !current ||
+    (current.session_id === sessionId &&
+      current.fingerprint === fingerprint &&
+      current.device_id === deviceId);
+  if (
+    replayQueueEffectReceipt(current, result, {
+      evidence,
+      ownerMatches: database.isTransaction && ownerMatches,
+    })
+  )
+    return;
+  if (!database.isTransaction || !ownerMatches)
+    throw new Error("request-id-reused-with-different-input");
+  beforeWrite?.();
+  // The caller may catch a failed readback and continue its transaction.
+  database.exec("SAVEPOINT managed_control_receipt");
+  try {
+    const tail = options?.appendTail?.();
+    const encodedEvidence = tail
+      ? JSON.stringify({ ...evidence, queueProofV1: tail.proof })
+      : encodedProposalEvidence;
+    const writtenReceipt = {
+      request_id: requestId,
+      result: encodedResult,
+      evidence: current ? (current.evidence as string | null) : encodedEvidence,
+    };
+    assertQueueReceiptReferencesAvailable(database, writtenReceipt);
+    // Tail preparation may write its own source proof. Freeze the exact row
+    // after that preparation, then apply without another caller callback.
+    if (stableJson(read.get(requestId)) !== stableJson(current))
+      throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    const subject = stableJson([receiptIdentity(receipt), current, writtenReceipt]);
+    const decision = transitionAuthority({
+      kind: "control-receipt-commit",
+      subject,
+      inTransaction: database.isTransaction,
+      ownerMatches,
+    });
+    if (decision.effect !== "allow-control-receipt-commit")
+      throw new Error("request-id-reused-with-different-input");
+    consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
+    const written = database
+      .prepare(
+        "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'resolved',?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET phase='resolved',result=excluded.result",
+      )
+      .run(requestId, sessionId, fingerprint, encodedResult, deviceId, encodedEvidence);
+    const verify = () => {
+      const stored = read.get(requestId);
+      if (
+        written.changes !== 1 ||
+        !stored ||
+        stored.session_id !== sessionId ||
+        stored.fingerprint !== fingerprint ||
+        stored.device_id !== deviceId ||
+        stored.phase !== "resolved" ||
+        stored.claim_version !== (current?.claim_version ?? 1) ||
+        stored.result !== encodedResult ||
+        stored.evidence !== (current ? current.evidence : encodedEvidence)
+      )
+        throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+      tail?.verify();
+      assertQueueReceiptReferencesAvailable(database, writtenReceipt);
+    };
+    const submission = queueFact(result.queuedSubmission);
+    const item =
+      options?.queueKey && typeof submission?.id === "string"
+        ? {
+            key: options.queueKey,
+            id: submission.id,
+            origin:
+              typeof submission.clientUserMessageId === "string"
+                ? submission.clientUserMessageId
+                : undefined,
+            attempt: typeof submission.requestId === "string" ? submission.requestId : undefined,
+          }
+        : undefined;
+    if (source === "scheduled-refusal") verify();
+    else
+      retainReceiptNumber(database, requestId, verify, tail?.reference, {
+        ...writtenReceipt,
+        item,
+      });
+    database.exec("RELEASE managed_control_receipt");
+  } catch (error) {
+    if (database.isTransaction)
+      database.exec("ROLLBACK TO managed_control_receipt; RELEASE managed_control_receipt");
+    throw error;
+  }
+}
+
 /** Commit the receipt with the caller's state writes, keeping any existing claim's evidence. */
 export function finishControlReceiptInTransaction(
   database: DatabaseSync,
-  receipt: {
-    requestId: string;
-    sessionId: string;
-    fingerprint: string;
-    deviceId: string;
-    evidence: Record<string, unknown>;
-    result: Record<string, unknown>;
-  },
+  proposed: ControlReceiptWrite,
+  source: "command" | "scheduled-refusal" = "command",
+  options?: Pick<LocalReceiptOptions, "queueKey">,
 ): void {
-  database
-    .prepare(
-      "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'resolved',?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET phase='resolved',result=excluded.result",
+  const { result, evidence } = proposed;
+  const receipt = { ...receiptIdentity(proposed), result, evidence };
+  if (source === "command") assertReceiptNumberAvailable(database, receipt.requestId);
+  if (source === "scheduled-refusal") {
+    const { requestId, sessionId, deviceId, evidence, result } = receipt;
+    const { runtimeBootId, workspaceId, operation, executionMode, expectedRevision } = evidence;
+    if (
+      operation !== "send" ||
+      deviceId !== evidence.deviceId ||
+      typeof runtimeBootId !== "string" ||
+      !runtimeBootId ||
+      requestId !== result.requestId ||
+      sessionId !== result.sessionId ||
+      runtimeBootId !== result.runtimeBootId ||
+      controlAttemptResult(result, {
+        operation,
+        executionMode,
+        workspaceId,
+        requestId,
+        deviceId,
+        sessionId,
+        runtimeBootId,
+        expectedRevision,
+      }) !== "unwritten"
     )
-    .run(
-      receipt.requestId,
-      receipt.sessionId,
-      receipt.fingerprint,
-      JSON.stringify(receipt.result),
-      receipt.deviceId,
-      JSON.stringify(receipt.evidence),
-    );
+      throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  }
+  writeControlReceipt(database, receipt, source, options);
+}
+
+/** Check the pre-state before local edit/withdrawal writes its self-reference in this transaction. */
+export function bindLocalControlReceiptInTransaction(
+  database: DatabaseSync,
+  owner: ReceiptOwner,
+  runtimeBootId: string,
+) {
+  const fixedOwner = Object.freeze(receiptIdentity(owner));
+  if (queueAttemptOwned(database, fixedOwner.requestId))
+    return {
+      refusal: {
+        accepted: false,
+        completed: false,
+        requestId: fixedOwner.requestId,
+        sessionId: fixedOwner.sessionId,
+        runtimeBootId,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+        reason: REMOTE_ERROR_CODES.invalidInput,
+      },
+    };
+  const binding = Object.freeze({ requestId: fixedOwner.requestId });
+  localBindings.set(binding, {
+    database,
+    owner: fixedOwner,
+    live: captureManagedWriteEpoch(database),
+  });
+  return {
+    binding,
+    finish(facts: ReceiptFacts & Partial<ReceiptOwner>, options?: LocalReceiptOptions) {
+      for (const key of Object.keys(fixedOwner) as (keyof ReceiptOwner)[])
+        if (key in facts && facts[key] !== fixedOwner[key])
+          throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+      const { result, evidence } = facts;
+      validateLocalControlReceiptBinding(database, binding, fixedOwner);
+      writeControlReceipt(database, { ...fixedOwner, result, evidence }, "command", options, () =>
+        localBindings.delete(binding),
+      );
+    },
+  };
 }
 
 /** A settled deletion receipt can outlive the catalog row. */

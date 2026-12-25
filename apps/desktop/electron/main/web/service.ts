@@ -1,4 +1,7 @@
+import type { LocalReadDelivery } from "./local-desktop";
+import { completeConversationJson } from "./read-delivery";
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
+import { unwrapPinnedSend } from "./send-scope-admission";
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
 import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
@@ -36,7 +39,7 @@ import {
   requestSessionWithoutHost,
   WEB_ADMISSION_RELEASED,
 } from "./claude-dispatch";
-import { ControlReceiptObservation } from "./control-receipt-observation";
+import { ControlReceiptObservation, controlReceipt } from "./control-receipt-observation";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RemoteRateDiagnostics, remoteRateCategory } from "./rate-diagnostics";
 import { HttpError, rejectAccessRead } from "./http-error";
@@ -66,7 +69,6 @@ import {
   type ConversationRequest,
   type ConversationResponse,
 } from "./conversation-transport";
-import { shadowCurrentDecision } from "./session-scope-shadow-http";
 import {
   closeStreamResponse,
   streamTerminationReason,
@@ -165,7 +167,6 @@ import {
   matchAttachmentList,
 } from "./routes/device";
 import { lanCodexScopeAllowed, historyAccessScope } from "./session-history";
-import { controlReceipt } from "./session-actions";
 import {
   shadowSessionRead,
   claimedSessionRead,
@@ -419,7 +420,7 @@ export class WebAccessService {
         true
     );
   }
-  private negotiateQueueAttachments(params: unknown) {
+  negotiateQueueAttachments(params: unknown) {
     if (snapshotField(params, "operation") === "capabilities" && this.supportsQueuedUploads)
       return { ...(params as Record<string, unknown>), queueAttachmentVersion: 1 };
     return params;
@@ -432,11 +433,15 @@ export class WebAccessService {
     approvalAudit?: SessionApprovalAuditContext,
     controls: Pick<
       HostSessionRequest["host"],
-      "claudeSendPhase" | "workspaceResume" | "standaloneDelete"
+      "claudeSendPhase" | "workspaceResume" | "standaloneDelete" | "scope"
     > = {},
   ): Promise<unknown> => {
-    if (this.options.sessionRequest)
-      return requestSessionThroughHost(
+    const pinned = snapshotField(params, "expectedSendScope") !== undefined;
+    if (pinned && (!controls.scope || !this.options.sessionRequest))
+      return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
+    if (this.options.sessionRequest) {
+      const boot = pinned ? this.options.scopeRuntime?.()?.boot : undefined;
+      const result = requestSessionThroughHost(
         this.options.sessionRequest,
         this.negotiateQueueAttachments(params),
         {
@@ -446,6 +451,18 @@ export class WebAccessService {
           ...controls,
         },
       );
+      return pinned
+        ? result.then((reply) =>
+            unwrapPinnedSend(
+              reply,
+              params,
+              controls.scope?.expect?.workspaceId,
+              boot,
+              controls.claudeSendPhase === "wait",
+            ),
+          )
+        : result;
+    }
     if (controls.workspaceResume)
       return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
     return requestSessionWithoutHost(this.options, params, target);
@@ -638,8 +655,14 @@ export class WebAccessService {
   }
 
   /** Called only after the Electron sender check; shares all command admission and receipts. */
-  localRequest(path: string, body?: unknown, upload?: Uint8Array, readSignal?: AbortSignal) {
-    return localRequest(this, path, body, upload, readSignal);
+  localRequest(
+    path: string,
+    body?: unknown,
+    upload?: Uint8Array,
+    readSignal?: AbortSignal,
+    destination?: LocalReadDelivery,
+  ) {
+    return localRequest(this, path, body, upload, readSignal, destination);
   }
 
   sendQueueVersion(executionMode?: string) {
@@ -953,11 +976,7 @@ export class WebAccessService {
     options?: { compress?: boolean; maxBytes?: number; capabilitiesOutsideScope?: boolean },
   ) {
     writeConversationJson(res, status, data, options?.compress ?? false, options?.maxBytes);
-    this.options.scopeShadow?.complete(
-      res,
-      shadowCurrentDecision(status, data, options?.capabilitiesOutsideScope),
-    );
-    this.requestTraces.get(res)?.respond(status, data);
+    completeConversationJson(this, res, status, data, options?.capabilitiesOutsideScope);
   }
   /** @internal */
   grant(
@@ -1026,8 +1045,17 @@ export class WebAccessService {
     sessionId: string,
     registeredLan?: boolean,
     codexOnly?: boolean,
+    acceptGrantChange?: (stamp: string) => boolean,
   ) {
-    return scopedSessionRead(this, res, hash, sessionId, registeredLan, codexOnly);
+    return scopedSessionRead(
+      this,
+      res,
+      hash,
+      sessionId,
+      registeredLan,
+      codexOnly,
+      acceptGrantChange,
+    );
   }
   private runtimeCall(params: unknown, shareForScope = true): Promise<unknown> {
     const catalog = snapshotField(params, "operation") === "catalog";

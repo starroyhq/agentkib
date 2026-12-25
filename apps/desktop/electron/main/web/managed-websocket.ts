@@ -1,7 +1,20 @@
+import { randomUUID } from "node:crypto";
+import {
+  currentReadRefusal,
+  deliverStagedRead,
+  discardStagedRead,
+  handoffReadOnce,
+  hasStagedRead,
+  stagedReadResponse,
+  readHandoffStarted,
+  stagedReadRefresh,
+} from "./read-delivery";
+import { HttpError } from "./http-error";
 import {
   CONVERSATION_PROTOCOL_VERSION,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
+  REMOTE_ERROR_CONTRACT,
 } from "@agentkib/runtime-protocol";
 import type { ControlDeliveryTransport } from "@agentkib/backend/control-delivery-trace";
 import type { IncomingMessage, Server } from "node:http";
@@ -15,7 +28,7 @@ import {
   LocalConversationResponse,
   type ConversationRequest,
 } from "./conversation-transport";
-import { pairedControlTransport } from "./relay/forwarding";
+import { pairedControlIngress, pairedControlTransport } from "./relay/forwarding";
 
 const SOCKET_PATH = `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.socket}`;
 const MAX_PAYLOAD = 64 * 1024;
@@ -55,7 +68,18 @@ export interface ConversationDispatchControl {
   priorUncertain: boolean;
 }
 
+const responseTooLarge = {
+  status: 502,
+  body: { error: "response_too_large", controlOutcome: "unknown" },
+};
+
 export interface ManagedWebSocketOptions {
+  rejectDelivery?(
+    res: LocalConversationResponse,
+    status: number,
+    body: unknown,
+    error: unknown,
+  ): void;
   authorize(req: IncomingMessage): Promise<boolean>;
   dispatch(
     req: ConversationRequest,
@@ -138,26 +162,30 @@ export function attachManagedWebSocket(server: Server, options: ManagedWebSocket
   wss.on("connection", (ws, handshake) => {
     // Identity and origin always come from the authenticated upgrade, not frame fields.
     const headers = { ...handshake.headers };
-    const transport = pairedControlTransport(handshake.socket);
+    const ingress = pairedControlIngress(handshake);
+    const transport = ingress?.transport ?? pairedControlTransport(handshake.socket);
+    const ingressCurrent = () => !ingress || ingress.current();
+    const connectionId = randomUUID();
     let active: LocalConversationResponse | undefined;
-    const reply = (id: string | null, status: number, body: unknown) => {
+    const send = (data: string) => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      let data = JSON.stringify({ id, status, body });
-      if (Buffer.byteLength(data) > MAX_RESPONSE)
-        data = JSON.stringify({
-          id,
-          status: 502,
-          body: { error: "response_too_large", controlOutcome: "unknown" },
-        });
+      if (!ingressCurrent()) return ws.terminate();
       if (ws.bufferedAmount + Buffer.byteLength(data) > MAX_RESPONSE * 2) {
         ws.terminate();
         return;
       }
       ws.send(data);
     };
+    const reply = (id: string | null, status: number, body: unknown) => {
+      const data = JSON.stringify({ id, status, body });
+      send(
+        Buffer.byteLength(data) > MAX_RESPONSE ? JSON.stringify({ id, ...responseTooLarge }) : data,
+      );
+    };
     ws.on("error", () => ws.terminate());
     ws.on("close", () => active?.destroy());
     ws.on("message", (bytes, binary) => {
+      if (!ingressCurrent()) return ws.terminate();
       if (binary) {
         ws.close(1003, "json_required");
         return;
@@ -201,17 +229,88 @@ export function attachManagedWebSocket(server: Server, options: ManagedWebSocket
       active = res;
       const control = { request: false, dispatched: false, priorUncertain: false };
       const id = input.id;
+      const scope = ["websocket", connectionId, id, randomUUID(), path];
+      const current = () =>
+        ingressCurrent() && ws.readyState === WebSocket.OPEN && active === res && !res.destroyed;
+      const sendRefusal = (failure: unknown) => {
+        if (readHandoffStarted(res) || !current()) {
+          res.destroy();
+          ws.terminate();
+          return;
+        }
+        const error = currentReadRefusal(res, failure);
+        const oversized =
+          error instanceof HttpError && error.code === REMOTE_ERROR_CONTRACT.responseTooLarge.code;
+        const status = oversized
+          ? responseTooLarge.status
+          : error instanceof HttpError
+            ? error.status
+            : 500;
+        const body =
+          error instanceof HttpError
+            ? oversized
+              ? responseTooLarge.body
+              : error.responseBody()
+            : {
+                error: "request_failed",
+                ...(post || control.request ? { controlOutcome: "unknown" } : {}),
+              };
+        const bytes = JSON.stringify({ id, status, body });
+        if (!current() || ws.bufferedAmount + Buffer.byteLength(bytes) > MAX_RESPONSE * 2) {
+          res.destroy();
+          ws.terminate();
+          return;
+        }
+        try {
+          handoffReadOnce(res, () => ws.send(bytes));
+        } catch {
+          ws.terminate();
+          return;
+        }
+        options.rejectDelivery?.(res, status, body, error);
+      };
       void (async () => {
         try {
           // The caller rechecks cookie, CSRF, boot, grants, capabilities and request receipts.
           await options.dispatch(req, res, control, transport);
-          if (!res.destroyed) reply(id, res.statusCode, res.body);
-        } catch {
-          reply(id, 500, {
-            error: "request_failed",
-            ...(post || control.request ? { controlOutcome: "unknown" } : {}),
-          });
+          async function sendCurrent() {
+            if (res.destroyed) return;
+            if (!hasStagedRead(res)) {
+              reply(id, res.statusCode, res.body);
+              return;
+            }
+            const data = JSON.stringify({ id, ...stagedReadResponse(res) });
+            const bytes = Buffer.from(data);
+            if (bytes.length > MAX_RESPONSE) {
+              discardStagedRead(res);
+              sendRefusal(HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge));
+              return;
+            }
+            await deliverStagedRead(
+              res,
+              {
+                scope,
+                authorize: () => {
+                  if (!current()) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+                  if (ws.bufferedAmount + bytes.length > MAX_RESPONSE * 2)
+                    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
+                },
+              },
+              bytes,
+              () => ws.send(data),
+            );
+          }
+          const refresh = stagedReadRefresh(res);
+          try {
+            await sendCurrent();
+          } catch (error) {
+            if (readHandoffStarted(res) || !(await refresh?.(error))) throw error;
+            await sendCurrent();
+          }
+        } catch (error) {
+          sendRefusal(error);
         } finally {
+          discardStagedRead(res);
           active = undefined;
         }
       })();
@@ -245,6 +344,7 @@ export function attachManagedWebSocket(server: Server, options: ManagedWebSocket
           return;
         }
         if (closed || socket.destroyed) return;
+        if (pairedControlIngress(req)?.current() === false) return socket.destroy();
         clearTimeout(timeout);
         wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
       } catch {

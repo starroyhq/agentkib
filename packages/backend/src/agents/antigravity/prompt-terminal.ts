@@ -1,3 +1,4 @@
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
@@ -38,6 +39,29 @@ export function recordAntigravityPromptTerminal(
       !sharedSlotLeaseMatches(database, lease)
     )
       return;
+    // The create receipt lives under its original control scope, independent
+    // of the session ID it allocated. Bind both identities before recording.
+    const owner = database
+      .prepare(
+        "SELECT request_id FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+      )
+      .get(
+        claim.requestId,
+        claim.sessionId,
+        claim.deviceId ?? "",
+        claim.fingerprint,
+        claim.evidence,
+      );
+    if (typeof owner?.request_id !== "string") return;
+    authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [
+      current.binding.sessionId,
+      claim,
+      binding.createdAt,
+      lease.leaseEpoch,
+      lease.hostInstanceId,
+      terminal,
+      originalDatabase,
+    ]);
     const changed = database
       .prepare(
         `UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?),'$.cliDatabaseIdentity',?)

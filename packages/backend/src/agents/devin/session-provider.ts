@@ -393,7 +393,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   resumeCommand(sessionId: string) {
     return this.management.resumeCommand(sessionId);
   }
-
   managedDelete(request: unknown) {
     return this.management.delete(request);
   }
@@ -1139,6 +1138,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           {
             ...devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
             queued,
+            requestId: request.requestId,
           },
         );
       } else if (request.operation === "settings") {

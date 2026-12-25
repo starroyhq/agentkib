@@ -1,9 +1,10 @@
 // The in-group watchdog survives a PTY hangup independently of the synthetic REPL.
 const { execFileSync, spawn } = require("node:child_process");
 const { appendFileSync, existsSync } = require("node:fs");
+const { processBirth, sameLiveProcess } = require("./process-birth.cjs");
 
 const CHECK_MS = 50;
-const MAX_LIFETIME_MS = 60_000;
+const MAX_LIFETIME_NS = 60_000_000_000n;
 
 function killOwnGroup(group) {
   // Callers verified membership and are still alive in this group. Their presence
@@ -11,14 +12,8 @@ function killOwnGroup(group) {
   process.kill(-group, "SIGKILL");
 }
 
-function scopeOpen(lease, ownerPid, deadline) {
-  if (!existsSync(lease) || Date.now() >= deadline) return false;
-  try {
-    process.kill(ownerPid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+function leaseOpen(lease, deadline) {
+  return process.hrtime.bigint() < deadline && existsSync(lease);
 }
 
 function processGroup() {
@@ -30,25 +25,53 @@ function processGroup() {
   );
 }
 
-function watchGroup(group) {
-  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
-    process.on(signal, () => {});
-  }
+function watchGroup(group, leaseIsOpen) {
   if (!Number.isSafeInteger(group) || group <= 1 || processGroup() !== group) {
     throw new Error("Test command watchdog is outside its process group");
   }
 
+  process.once("exit", () => killOwnGroup(group));
+  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
+    process.on(signal, () => {});
+  }
+  // The supervisor may be suspended or waiting for native exit or IPC. This
+  // process must be able to revoke the lease without either of those callbacks.
   const check = () => {
-    if (process.ppid !== group) killOwnGroup(group);
+    if (process.ppid !== group || !leaseIsOpen()) killOwnGroup(group);
   };
   check();
   setInterval(check, CHECK_MS);
   if (process.connected) process.send("ready", () => {});
 }
 
+function spawnWatcher(mode, ...args) {
+  return spawn(process.execPath, [__filename, mode, String(process.pid), ...args], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+}
+
+function execOwnedCommand([ownerArg, executable, ...args]) {
+  const owner = Number(ownerArg);
+  const birth = processBirth(owner);
+  if (!birth || process.ppid !== owner || processGroup() !== process.pid) {
+    throw new Error("Test launcher does not have a live owner and isolated process group");
+  }
+  const watcher = spawnWatcher("--watch-exec", ownerArg, birth);
+  watcher.once("message", (message) => {
+    if (message !== "ready" || process.ppid !== owner || !sameLiveProcess(owner, birth))
+      process.exit(1);
+    // Preserve the original app PID, process group, stdio and exit status for
+    // readiness probes. The watchdog stays in the group across exec.
+    process.execve(executable, [executable, ...args], process.env);
+  });
+  watcher.once("exit", () => process.exit(1));
+}
+
 function runNativeCommand(args) {
   // Keep the caller outside the command group so cleanup can signal the entire
   // group synchronously while still returning the native exit status.
+  const caller = process.ppid;
+  if (caller <= 1) return;
   const supervisor = spawn(process.execPath, [__filename, "--supervise-command", ...args], {
     detached: true,
     stdio: [0, 1, 2, "ipc"],
@@ -57,10 +80,18 @@ function runNativeCommand(args) {
   supervisor.on("message", (code) => {
     if (Number.isSafeInteger(code)) result = code;
   });
+  // Exiting closes the supervisor's IPC even if the test owner never ran cleanup.
+  const stop = () => process.exit(1);
+  const timer = setInterval(() => {
+    if (process.ppid !== caller) stop();
+  }, CHECK_MS);
+  timer.unref();
+  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) process.once(signal, stop);
   supervisor.once("error", () => {
     process.exitCode = 1;
   });
   supervisor.once("close", () => {
+    clearInterval(timer);
     process.exitCode = result;
   });
 }
@@ -68,10 +99,14 @@ function runNativeCommand(args) {
 function supervise(args, raw) {
   const [lease, ownerArg, executable, ...commandArgs] = args;
   const ownerPid = Number(ownerArg);
-  const deadline = Date.now() + (raw ? 2 * MAX_LIFETIME_MS : MAX_LIFETIME_MS);
-  const open = () => scopeOpen(lease, ownerPid, deadline);
+  const deadline = process.hrtime.bigint() + (raw ? 2n : 1n) * MAX_LIFETIME_NS;
+  const parent = process.ppid;
+  const ownerBirth = processBirth(ownerPid);
+  const parentBirth = parent === ownerPid ? ownerBirth : processBirth(parent);
+  const open = () =>
+    process.ppid === parent && leaseOpen(lease, deadline) && sameLiveProcess(ownerPid, ownerBirth);
 
-  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 1 || !open()) {
+  if (!parentBirth || !open()) {
     if (raw && process.connected) process.send(0);
     return;
   }
@@ -79,9 +114,16 @@ function supervise(args, raw) {
   if (group !== process.pid) throw new Error("Test command does not own its process group");
   appendFileSync(lease + ".groups", group + "\n");
 
-  const watcher = spawn(process.execPath, [__filename, "--watch-command", String(group)], {
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-  });
+  process.once("exit", () => killOwnGroup(group));
+  const watcher = spawnWatcher(
+    "--watch-command",
+    lease,
+    ownerArg,
+    ownerBirth,
+    String(parent),
+    parentBirth,
+    String(deadline),
+  );
   let child;
   let finishing = false;
   const finish = (code) => {
@@ -119,7 +161,22 @@ function supervise(args, raw) {
 }
 
 const [mode, ...args] = process.argv.slice(2);
-if (mode === "--watch-command") watchGroup(Number(args[0]));
+if (mode === "--watch-command") {
+  const [group, lease, ownerArg, ownerBirth, parentArg, parentBirth, deadlineArg] = args;
+  const owner = Number(ownerArg);
+  const parent = Number(parentArg);
+  const deadline = BigInt(deadlineArg);
+  watchGroup(
+    Number(group),
+    () =>
+      leaseOpen(lease, deadline) &&
+      sameLiveProcess(owner, ownerBirth) &&
+      (parent === owner || sameLiveProcess(parent, parentBirth)),
+  );
+} else if (mode === "--watch-exec") {
+  const [group, owner, birth] = args;
+  watchGroup(Number(group), () => sameLiveProcess(Number(owner), birth));
+} else if (mode === "--exec-command") execOwnedCommand(args);
 else if (mode === "--command") runNativeCommand(args);
 else if (mode === "--supervise-command") supervise(args, true);
 else supervise([mode, ...args], false);

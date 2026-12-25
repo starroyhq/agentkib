@@ -1,0 +1,73 @@
+import type { DatabaseSync } from "node:sqlite";
+import { stableJson } from "./control-fingerprint";
+import { replayQueueEffectReceipt } from "./queue-evidence-row";
+import {
+  consumeTransitionPermit,
+  transitionAuthority,
+  type TransitionIntent,
+} from "./transition-authority";
+
+type EvidenceWrite = Extract<TransitionIntent, { kind: "queue-evidence-write" }>["write"];
+
+/** Used at the conditional SQL write after its operation has independently identified the owner. */
+export function authorizeQueueEvidenceWrite(
+  write: EvidenceWrite,
+  expectedOwner: string,
+  visibleOwner: string,
+  conditionAndChange: readonly unknown[],
+): void {
+  const subject = stableJson([expectedOwner, conditionAndChange]);
+  const decision = transitionAuthority({
+    kind: "queue-evidence-write",
+    subject,
+    write,
+    visibleOwner,
+    expectedOwner,
+  });
+  if (decision.effect !== "allow-queue-evidence-write")
+    throw new Error("control-outcome-unconfirmed");
+  consumeTransitionPermit(decision.permit, write, subject, [`command:${write}`]);
+}
+
+export function dispatchManagedCommandInTransaction(
+  database: DatabaseSync,
+  requestId: string,
+): void {
+  const prepared = database
+    .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+    .get(requestId);
+  if (!prepared || prepared.phase !== "prepared") throw new Error("control-ledger-not-prepared");
+  authorizeQueueEvidenceWrite("dispatch", requestId, String(prepared.request_id), [prepared]);
+  const changed = database
+    .prepare(
+      "UPDATE managed_commands SET phase='dispatched' WHERE request_id=? AND phase='prepared'",
+    )
+    .run(requestId).changes;
+  if (changed !== 1) throw new Error("control-ledger-not-prepared");
+}
+
+/** Store a local settings change and its receipt together. Neither can survive alone. */
+export type PreparedSettingsReceipt = {
+  requestId: string;
+  result: Record<string, unknown>;
+};
+
+export function resolvePreparedManagedCommand(
+  database: DatabaseSync,
+  sessionId: string,
+  { requestId, result }: PreparedSettingsReceipt,
+): void {
+  const current = database
+    .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+    .get(requestId);
+  if (!current || current.session_id !== sessionId || current.phase !== "prepared")
+    throw new Error("control-ledger-not-prepared");
+  if (replayQueueEffectReceipt(current, result)) return;
+  authorizeQueueEvidenceWrite("settle", sessionId, current.session_id, [current, result]);
+  const changed = database
+    .prepare(
+      "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared'",
+    )
+    .run(JSON.stringify(result), requestId, sessionId).changes;
+  if (changed !== 1) throw new Error("control-ledger-not-prepared");
+}

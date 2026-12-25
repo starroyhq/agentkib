@@ -1263,7 +1263,8 @@ describe("DeepSeek Harness host queue dispatch", () => {
     const sessionId = "ak-session-a";
     const deviceId = "device-1";
     const native = vi.fn(async () => ({}));
-    await expect(
+    const addRequestId = randomUUID();
+    const add = (runtimeBootId: unknown) =>
       routeDshHostQueue(
         queue,
         {
@@ -1271,16 +1272,23 @@ describe("DeepSeek Harness host queue dispatch", () => {
           deviceId,
           operation: "queue-add",
           text: "queued safely",
-          requestId: randomUUID(),
-          runtimeBootId: scope().runtimeBootId,
+          requestId: addRequestId,
+          runtimeBootId,
           expectedRevision: scope().revision,
           experimentalEnabled: true,
         },
         async () => ({ data: [] }),
         native,
         false,
-      ),
-    ).resolves.toMatchObject({ accepted: true, runtimeBootId: scope().runtimeBootId });
+      );
+    const nativeBoot = scope().runtimeBootId;
+    expect(nativeBoot).not.toBe(queue.bootId);
+    await expect(add(queue.bootId)).rejects.toThrow("stale-or-disabled-control");
+    expect(queue.list(sessionId).data).toEqual([]);
+    await expect(add(nativeBoot)).resolves.toMatchObject({
+      accepted: true,
+      runtimeBootId: nativeBoot,
+    });
     expect(followup).not.toHaveBeenCalled();
     expect(native).not.toHaveBeenCalled();
     const routedQueue = new DshHostQueue(queue, f.bridge);
@@ -1294,6 +1302,12 @@ describe("DeepSeek Harness host queue dispatch", () => {
       experimentalEnabled: true,
       text: "send behind the waiting item",
     };
+    const beforeSend = queue.list(sessionId).data;
+    await expect(
+      routedQueue.request({ ...queuedSend, runtimeBootId: queue.bootId, allowQueue: true }),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(queue.list(sessionId).data).toEqual(beforeSend);
+    expect(f.dsh.prompts).toEqual([]);
     const queued = await routedQueue.request({ ...queuedSend, allowQueue: true });
     expect(queued).toMatchObject({
       accepted: true,
@@ -2864,6 +2878,57 @@ describe("DeepSeek Harness bridge", () => {
     expect(f.dsh.sessions.get("session-a")!.events).toEqual([]);
   });
 
+  it.each([
+    "matching source",
+    "other native source",
+    "other workspace",
+    "unavailable source",
+  ] as const)(
+    "reconciles an observed native withdrawal from the previous host generation: %s",
+    async (source) => {
+      const matching = source === "matching source";
+      const sendReport = dshClient.post;
+      if (source === "unavailable source")
+        vi.spyOn(dshClient, "post").mockImplementation((...args) => {
+          const [socketPath, route, body, options] = args;
+          if (route !== DSH_BRIDGE_PATHS.report) return sendReport(...args);
+          return sendReport(socketPath, route, { ...body, states: [] }, options);
+        });
+      const f = await fixture({ reconcileGiveUpMs: 0 });
+      const requestId = randomUUID();
+      const receipt = admitControlReceipt(f.bridge.options.dataDir, requestId, "prior-withdrawal");
+      const previousBoot = randomUUID();
+      expect(
+        receipt.claim("ak-session-a", "device-1", {
+          operation: "queue-delete",
+          executionMode: "dsh-follower",
+          commandId: randomUUID(),
+          runtimeId: randomUUID(),
+          nativeId: source === "other native source" ? "another-native-id" : "session-a",
+          itemId: "prior-native-item",
+          workspaceId: source === "other workspace" ? "another-workspace" : "workspace",
+          runtimeBootId: previousBoot,
+        }),
+      ).toBeNull();
+      receipt.dispatch();
+
+      await f.bridge.request({
+        operation: "reconcile",
+        sessionId: "ak-session-a",
+        experimentalEnabled: true,
+      });
+      const reread = () =>
+        readControlReceipt(f.bridge.options.dataDir, { requestId, deviceId: "device-1" });
+      const settled = matching
+        ? { status: "accepted", ack: { requestId, runtimeBootId: f.bridge.options.bootId } }
+        : { status: "unknown", runtimeBootId: previousBoot };
+      expect(reread()).toMatchObject({ operation: "queue-delete", ...settled });
+      await f.bridge.request({ operation: "reconcile", sessionId: "ak-session-a" });
+      expect(reread()).toMatchObject(settled);
+      expect(f.dsh.queueUpdates).toEqual([]);
+    },
+  );
+
   it("protects queued DSH attachments while retaining native delete and steer", async () => {
     const f = await fixture();
     await f.control("send", { text: "run the tests" });
@@ -2946,9 +3011,24 @@ describe("DeepSeek Harness bridge", () => {
     const steered = await f.control("queue-steer", { queuedSubmissionId: "q3" });
     expect(steered).toMatchObject({ accepted: true });
     await expect(f.bridge.request(f.lastBody())).resolves.toEqual(steered);
-    await expect(f.control("queue-delete", { queuedSubmissionId: "q4" })).resolves.toMatchObject({
+    const discarded = await f.control("queue-delete", { queuedSubmissionId: "q4" });
+    expect(discarded).toMatchObject({
       accepted: true,
+      live: { queuedCount: expect.any(Number) },
     });
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        requestId: discarded.requestId,
+        deviceId: "device-1",
+      }),
+    ).toMatchObject({
+      operation: "queue-delete",
+      status: "accepted",
+      ack: JSON.parse(JSON.stringify(discarded)),
+    });
+    await expect(f.bridge.request(f.lastBody())).resolves.toEqual(
+      JSON.parse(JSON.stringify(discarded)),
+    );
     expect(f.dsh.queueUpdates).toEqual([
       { sessionId: "session-a", itemId: "q3", action: { kind: "steer" } },
       { sessionId: "session-a", itemId: "q4", action: { kind: "remove" } },

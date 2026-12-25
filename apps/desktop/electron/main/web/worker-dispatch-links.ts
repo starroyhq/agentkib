@@ -1,6 +1,7 @@
 import { registeredWorkspaces } from "./server-lifecycle";
 import type { WebAccessService } from "./service";
 import { prepareSessionSourceLinks } from "./session-source-links";
+import type { ScopedSessionReadPlan } from "./routes/session-reads";
 
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -29,6 +30,7 @@ export async function prepareWorkerDispatchLinks<T>(
   svc: WebAccessService,
   hash: string,
   value: T,
+  readPlan?: ScopedSessionReadPlan,
 ): Promise<() => T> {
   if (!object(value)) return () => value;
   const items = Array.isArray(value.events)
@@ -57,6 +59,7 @@ export async function prepareWorkerDispatchLinks<T>(
     hash,
     [...ids],
     svc.options.mode === "lan" ? readLanSession : undefined,
+    readPlan,
   );
   return () => projectLinks(value, known());
 }

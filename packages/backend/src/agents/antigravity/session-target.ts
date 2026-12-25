@@ -98,6 +98,11 @@ export function readableRunner(
 }
 
 export class AntigravityTargets {
+  #passiveRefusals = new WeakMap<
+    Record<string, unknown>,
+    (sessionId: string) => string | undefined
+  >();
+
   constructor(
     private readonly host: {
       dataDir: string;
@@ -116,6 +121,7 @@ export class AntigravityTargets {
         nativeId: string,
         binding?: ManagedBinding,
         check?: AntigravityAdmissionCheck,
+        requireUniqueCli?: boolean,
       ): AntigravityTrajectoryVersion;
     },
   ) {}
@@ -162,6 +168,68 @@ export class AntigravityTargets {
       );
     } catch {
       return false;
+    }
+  }
+
+  async observeWorkerLive(sessionId: string, read: () => Promise<Record<string, unknown>>) {
+    const basis = this.#workerObservationScope(sessionId);
+    const live = await read();
+    const { reason, status, workspaceId } = live;
+    if (
+      !basis ||
+      status !== "unsupported" ||
+      live.sessionId !== sessionId ||
+      workspaceId !== basis.workspaceId ||
+      (reason !== "session-open-elsewhere" && reason !== "session-unavailable")
+    )
+      return live;
+    this.#passiveRefusals.set(live, (currentId) => {
+      if (currentId !== sessionId) return;
+      const current = this.#workerObservationScope(currentId);
+      if (current?.identity === basis.identity && current.runner === basis.runner) return reason;
+    });
+    return live;
+  }
+
+  /** A same-probe refusal is display evidence only. It cannot authorize any action. */
+  observedWorkerRefusal(sessionId: string, live?: Record<string, unknown> | null) {
+    if (!live) return;
+    const check = this.#passiveRefusals.get(live);
+    this.#passiveRefusals.delete(live);
+    return check?.(sessionId);
+  }
+
+  #workerObservationScope(sessionId: string) {
+    const launchRevision = this.host.launchRevision?.();
+    if (launchRevision === undefined || !this.checks.enabled()) return;
+    try {
+      const sessions = this.host.store.sessions;
+      const row = sessions.queueReadFacts(sessionId);
+      const binding = this.#managedBinding(sessionId);
+      if (
+        binding?.storageScope !== "shared-slot" ||
+        row?.agent !== "antigravity" ||
+        row.availability !== "readable" ||
+        row.workspaceId !== binding.workspaceId
+      )
+        return;
+      const registered = this.host.store.workspaces.scopeRegistration(row.workspaceId);
+      if (!registered) return;
+      const runner = this.checks.runner(sessionId);
+      return {
+        workspaceId: row.workspaceId,
+        runner,
+        identity: JSON.stringify([
+          row,
+          binding,
+          canonicalize(registered),
+          launchRevision,
+          runner?.runner.snapshot().revision,
+        ]),
+      };
+    } catch {
+      // An unverified scope cannot reuse any observation. Use the normal role probe.
+      return;
     }
   }
 
@@ -364,6 +432,25 @@ export class AntigravityTargets {
     throw new AcpUndispatchedError("session-unavailable");
   }
 
+  async joinAttachment(
+    sessionId: string,
+    target: LookupTarget,
+    pending: Promise<AntigravityRunnerRecord>,
+  ) {
+    const record = await pending;
+    if (target.binding || !target.attachmentVersion) return record;
+    this.verifyBinding(sessionId, target);
+    const current = this.checks.checkTrajectory(target.nativeId, target.binding, "dispatch-check");
+    const identity = target.attachmentVersion?.cliDatabaseIdentity;
+    if (
+      !identity ||
+      identity !== current.cliDatabaseIdentity ||
+      identity !== record.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-open-elsewhere");
+    return record;
+  }
+
   captureWorkerQueueBinding(sessionId: string, workspaceId: string) {
     try {
       const binding = this.#managedBinding(sessionId);
@@ -452,9 +539,17 @@ export class AntigravityTargets {
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
-    purpose: "read" | "read-refresh" | "send" | "send-reload" | "control" = "control",
+    purpose:
+      | "read"
+      | "read-refresh"
+      | "settings"
+      | "settings-refresh"
+      | "send"
+      | "send-reload"
+      | "control" = "control",
   ): Promise<LookupTarget> {
-    const read = purpose === "read" || purpose === "read-refresh";
+    const observing = purpose === "read" || purpose === "read-refresh";
+    const read = observing || purpose === "settings" || purpose === "settings-refresh";
     if (!this.checks.enabled()) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (
       process.platform !== "darwin" &&
@@ -511,18 +606,19 @@ export class AntigravityTargets {
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.checks.checkWritable(binding, check);
-    const hintedVersion =
-      hint && !bound ? this.checks.checkTrajectory(hint, undefined, check) : undefined;
+    // A verified settings-only reuse does not provide authority for a later send or control.
+    const checkedHint =
+      !bound && hint ? this.checks.checkTrajectory(hint, undefined, check) : undefined;
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident)) {
       traceAntigravityAdmission({ stage: "runner-path", result: "resident", check }, started);
       return { ...resident, residentSend: resident };
     }
     if (
-      purpose === "read" &&
+      (purpose === "read" || purpose === "settings") &&
       resident?.runner.connected &&
       resident.runner.client.transportOpen &&
       resident.runner.snapshot().status !== "failed" &&
-      hint === resident.nativeId &&
+      (hint === resident.nativeId || (purpose === "settings" && hint === undefined)) &&
       resident.workspaceId === summary.workspace_id &&
       within(resident.workspace, registeredWorkspace) &&
       (!bound || sameTarget(resident, bound)) &&
@@ -545,14 +641,19 @@ export class AntigravityTargets {
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };
     }
+    const physical = !observing && !hint ? await this.#coldTrajectories(check) : undefined;
+    if (!this.checks.enabled()) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
     // Compatibility: unbound default sessions still require the native directory.
-    const resolved = await this.host.sessions.resolve(sessionId);
+    const resolved = await this.host.sessions.resolve(
+      sessionId,
+      observing ? undefined : { requireCompleteSource: true },
+    );
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
       throw new Error("session-read-only");
     if (resolved.native.sidechain) throw new Error("auxiliary-session-not-controllable");
     const nativeId = resolved.native.native_ref;
-    const workspace = canonicalize(resolved.workspace);
+    const workspace = canonicalize(resolved.native.cwd ?? resolved.workspace);
     const workspaceId = summary.workspace_id;
     if (!within(workspace, registeredWorkspace)) throw new Error("session-workspace-mismatch");
     const target = {
@@ -563,21 +664,32 @@ export class AntigravityTargets {
       catalogWorkspace: this.catalogWorkspace(sessionId),
     };
     this.verifyBinding(sessionId, target, check);
-    if (purpose !== "send" && purpose !== "send-reload") {
-      if (nativeId !== hint) this.checks.checkTrajectory(nativeId, undefined, check);
+    if (observing) {
+      if (!checkedHint) this.checks.checkTrajectory(nativeId, undefined, check);
       return target;
     }
-    const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check);
-    if (nativeId === hint && hintedVersion)
-      traceAntigravityStoreCheck(hintedVersion, attachmentVersion, check);
+    if (resolved.native.availability !== "readable") throw new Error("session-read-only");
+    const version = checkedHint ?? physical?.get(nativeId.toLowerCase());
+    if ((hint !== undefined && hint !== nativeId) || !version?.cliDatabaseIdentity)
+      throw new AcpUndispatchedError("session-unavailable");
+    const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check, true);
+    traceAntigravityStoreCheck({ ...version, appIde: null }, attachmentVersion, check);
     if (
-      nativeId === hint &&
-      hintedVersion &&
-      (attachmentVersion.cliDatabaseIdentity !== hintedVersion.cliDatabaseIdentity ||
-        attachmentVersion.cli !== hintedVersion.cli)
+      attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
+      attachmentVersion.cli !== version.cli
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, attachmentVersion };
+  }
+
+  async #coldTrajectories(check: AntigravityAdmissionCheck) {
+    const started = performance.now();
+    try {
+      return await this.host.sessions.antigravityCliTrajectorySnapshot();
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "store-evidence", result: "unverified", check }, started);
+      throw error;
+    }
   }
 
   snapshotHistoryVersion(
@@ -636,26 +748,49 @@ export class AntigravityTargets {
     }
   }
 
+  async observeSettings(sessionId: string) {
+    const check = "initial-live";
+    const resident = this.checks.runner(sessionId);
+    if (!resident || !this.checks.enabled()) return;
+    await this.checks.checkWritable(resident.binding, check);
+    if (
+      !this.checks.enabled() ||
+      this.checks.runner(sessionId) !== resident ||
+      resident.launchRevision !== this.host.launchRevision?.()
+    )
+      return;
+    if (!this.#sameSettingsSource(sessionId, resident)) return;
+    return readableRunner(resident, resident);
+  }
+
+  #sameSettingsSource(sessionId: string, resident: AntigravityRunnerRecord) {
+    this.verifyBinding(sessionId, resident, "initial-live");
+    const { nativeId, binding } = resident;
+    const version = this.checks.checkTrajectory(nativeId, binding, "initial-live");
+    return (
+      version.cliDatabaseIdentity !== null &&
+      version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
+    );
+  }
+
   async readSettings(
     sessionId: string,
-    connect: (target?: LookupTarget) => Promise<AntigravityRunnerRecord>,
+    connect: (target: LookupTarget) => Promise<AntigravityRunnerRecord>,
   ) {
     const read = (target: LookupTarget) => {
       const resident = target.residentRead;
       if (!resident) return connect(target);
       const pending = resident.runner.pendingHistory;
       if (pending) throw new AntigravityHistoryBusy(pending);
-      if (!resident.runner.snapshot().sendEnabled) return resident;
-      const version = this.checks.checkTrajectory(target.nativeId, target.binding);
-      if (version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity)
-        return resident;
+      if (target.binding && !resident.runner.snapshot().sendEnabled) return resident;
+      if (this.#sameSettingsSource(sessionId, resident)) return resident;
       // A stale resident cannot provide fresh source authority for an independent ACP reconnect.
       if (target.binding?.storageScope === "shared-slot")
         throw new AcpUndispatchedError("session-open-elsewhere");
-      return connect();
+      return this.lookup(sessionId, false, "settings-refresh").then(connect);
     };
     try {
-      return await this.read(sessionId, false, read);
+      return await this.read(sessionId, false, read, "settings");
     } catch (error) {
       if (!(error instanceof AntigravityHistoryBusy)) throw error;
       // History borrows the native session until close or restoration. Revalidate once afterwards.
@@ -666,7 +801,7 @@ export class AntigravityTargets {
         // after the same fresh target checks as a completed history reload.
         if (!(failure instanceof ActiveTurnHistoryBusy)) throw failure;
       }
-      return this.read(sessionId, false, read);
+      return this.read(sessionId, false, read, "settings");
     }
   }
 
@@ -686,11 +821,13 @@ export class AntigravityTargets {
     sessionId: string,
     allowActiveRunner: boolean,
     use: (target: LookupTarget) => T | Promise<T>,
+    purpose: "read" | "settings" = "read",
   ): Promise<T> {
-    let target = await this.lookup(sessionId, allowActiveRunner, "read");
+    let target = await this.lookup(sessionId, allowActiveRunner, purpose);
     const resident = target.residentRead;
     if (resident) {
       const current = this.#readInitialCatalogRow(sessionId, false);
+      const hint = this.host.store.sessions.nativeRefHint(sessionId);
       if (
         this.checks.runner(sessionId) !== resident ||
         !readableRunner(resident, target) ||
@@ -700,11 +837,15 @@ export class AntigravityTargets {
         (target.activeRead
           ? !resident.runner.running
           : resident.launchRevision !== this.host.launchRevision?.() ||
-            this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
+            (hint !== target.nativeId && (purpose !== "settings" || hint !== undefined))) ||
         !this.#residentWithinRegisteredWorkspace(target)
       ) {
         // Use fresh directory evidence after invalidating a resident read.
-        target = await this.lookup(sessionId, false, "read-refresh");
+        target = await this.lookup(
+          sessionId,
+          false,
+          purpose === "settings" ? "settings-refresh" : "read-refresh",
+        );
       }
     }
     if (target.binding) this.verifyBinding(sessionId, target, "initial-live");

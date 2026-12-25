@@ -43,12 +43,18 @@ import {
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptBlock, QueuedAcpDispatch } from "../../acp-prompt-attachments";
+import type { AcpPromptBlock } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
-import type { AntigravityPromptTerminal } from "./prompt-terminal";
+import {
+  fitsCompleteHistory,
+  watchAntigravityTurnActivity,
+  type AntigravityTurnObserver,
+  type ReportableSend,
+  type ReportableTurn,
+} from "./worker-turn-activity";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -70,30 +76,20 @@ type PermissionState = AcpPermission & {
   supported: boolean;
   toolCall: JsonRecord;
   agentDescription?: string;
+  rejectOnce?: string;
   availableDecisions: string[];
   unsupportedReason: string | null;
 };
-type ReportableSend = {
-  queued?: QueuedAcpDispatch;
-  requestId: string;
-  accepted: Promise<boolean>;
-  onNativeUserMessage?: (id: string) => void;
-  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
-};
-type AntigravityTurnObserver = {
-  started?(requestId: string): void;
-  waiting(turnId: string): void;
-  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
-};
-
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
 
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
+  beforeNativeStart?(): void;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  deferAttachmentEvents?: boolean;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
@@ -139,11 +135,7 @@ export class AntigravityManagedRunner {
   #planProgress: SessionPlanProgress | null = null;
   #recordActivity?: AntigravityActivityWriter;
   #promptActivity?: AntigravityPromptActivity;
-  #reportableTurn?: ReportableSend & {
-    startedAt: number;
-    nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
-    prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
-  };
+  #reportableTurn?: ReportableTurn;
   #streamText = "";
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
@@ -208,19 +200,21 @@ export class AntigravityManagedRunner {
       );
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     let retire: (() => (() => void) | undefined) | undefined;
-    const client = AcpClient.spawn(
-      await prepareAntigravityControlLaunch(executable, options.launchRevision, env),
-      antigravityAcpArgs(executable),
-      workspace,
-      env,
-      {
-        timeout: ATTACH_TIMEOUT_MS,
-        traceRequest: traceAntigravityFrame,
-        version: "0.15.1",
-        beforeLoginRetirement: () => retire?.(),
-        afterExit: options.lease?.release,
-      },
-    );
+    const ticket = await prepareAntigravityControlLaunch(executable, options.launchRevision, env);
+    const authorize =
+      (options.beforeNativeStart || options.verifyManagedWrite) &&
+      (() => {
+        options.beforeNativeStart?.();
+        options.verifyManagedWrite?.("attach");
+      });
+    authorize?.();
+    const client = AcpClient.spawn(ticket, antigravityAcpArgs(executable), workspace, env, {
+      timeout: ATTACH_TIMEOUT_MS,
+      traceRequest: traceAntigravityFrame,
+      version: "0.15.1",
+      beforeLoginRetirement: () => retire?.(),
+      afterExit: options.lease?.release,
+    });
     options.lease?.transfer();
     const runner = new AntigravityManagedRunner(
       client,
@@ -233,7 +227,7 @@ export class AntigravityManagedRunner {
     // Replacing a retired transport must not make an old control revision current again.
     runner.#revision = initialRevision;
     try {
-      const initialize = await client.initialize();
+      const initialize = await client.initialize(authorize);
       const initialized = await runner.#waitForResponse(initialize, "initialize", deadline);
       verifyAcpControlIdentity(initialized);
       runner.#cli =
@@ -278,7 +272,7 @@ export class AntigravityManagedRunner {
           deadline,
         ),
       );
-      void runner.#consume();
+      if (!options.deferAttachmentEvents) void runner.#consume();
       retire = () =>
         options.canRetireForLogin?.(runner) &&
         runner.#idleForWrite() &&
@@ -442,7 +436,7 @@ export class AntigravityManagedRunner {
     this.#legacyMessageIndex = 0;
     this.#status = "idle";
     this.#settingsRevisionFloor = this.#revision = initialRevision;
-    this.#publishSnapshot();
+    if (!options.deferAttachmentEvents) this.#publishSnapshot();
   }
 
   publishAttachmentSnapshot() {
@@ -451,6 +445,12 @@ export class AntigravityManagedRunner {
 
   observeSharedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
+  }
+
+  /** Start publishing once the standalone provider has verified and registered the attachment. */
+  publishDeferredAttachment(): void {
+    this.#publishSnapshot();
+    void this.#consume();
   }
 
   observeActivity(record: AntigravityActivityWriter) {
@@ -609,10 +609,13 @@ export class AntigravityManagedRunner {
   }
 
   workerHistoryComplete(): boolean {
-    return this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+    return (
+      this.#hasCompleteNativeHistory &&
+      !this.#historySyncPending &&
+      fitsCompleteHistory(this.#items)
+    );
   }
 
-  /** The session's ACP options as Antigravity last reported them. */
   get configOptions(): readonly JsonRecord[] {
     return this.#configOptions;
   }
@@ -638,7 +641,8 @@ export class AntigravityManagedRunner {
 
   #verifySettings(expected: Record<string, string>): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
-    this.close();
+    // Shared close needs the operation's current write authority.
+    if (!this.#shared) this.close();
     throw new AcpUndispatchedError("session-unavailable");
   }
 
@@ -810,7 +814,7 @@ export class AntigravityManagedRunner {
         [...this.#items.values()].some(
           (item) => item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
         );
-      const reportableTurn = reporting && {
+      const reportableTurn: ReportableTurn | undefined = reporting && {
         ...reporting,
         startedAt,
         nativeStart: observeAcpWorkerTaskStart(() =>
@@ -824,6 +828,12 @@ export class AntigravityManagedRunner {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         reportableTurn?.queued?.started(acpIdText(id));
+        if (reportableTurn)
+          reportableTurn.activity = watchAntigravityTurnActivity(
+            reportableTurn.accepted,
+            () => this.#reportableTurn === reportableTurn && this.#turnId === acpIdText(id),
+            this.observeTurn?.watchActivity?.(reportableTurn.requestId),
+          );
         this.#reportableTurn = reportableTurn;
         if (this.#recordActivity && this.#shared)
           this.#promptActivity = new AntigravityPromptActivity(
@@ -875,7 +885,11 @@ export class AntigravityManagedRunner {
     }
   }
 
-  async stop(turnId: string, expectedRevision: number, beforeDispatch?: () => void): Promise<void> {
+  async stop(
+    turnId: string,
+    expectedRevision: number,
+    beforeDispatch?: (originalControl: true) => void,
+  ): Promise<void> {
     this.#checkRevision(expectedRevision);
     if (
       this.#turnId !== turnId ||
@@ -885,9 +899,13 @@ export class AntigravityManagedRunner {
       throw new Error("stale Antigravity turn");
     try {
       const verify = () => {
-        if (this.#turnId !== turnId || this.#cancellingAt !== null)
+        if (
+          this.#turnId !== turnId ||
+          this.#cancellingAt !== null ||
+          this.#revision !== expectedRevision
+        )
           throw new AcpUndispatchedError("session-not-running");
-        beforeDispatch?.();
+        beforeDispatch?.(true);
         this.#cancellingAt = Date.now();
         this.#promptActivity?.discard();
       };
@@ -909,7 +927,7 @@ export class AntigravityManagedRunner {
     turnId: string,
     optionId: string,
     expectedRevision: number,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (originalControl: boolean) => void,
   ) {
     this.#checkRevision(expectedRevision);
     if (this.#turnId !== turnId || this.#cancellingAt !== null)
@@ -925,10 +943,11 @@ export class AntigravityManagedRunner {
         if (
           this.#turnId !== turnId ||
           this.#cancellingAt !== null ||
+          this.#revision !== expectedRevision ||
           this.#approvals.get(requestId) !== permission
         )
           throw new AcpUndispatchedError("approval-not-waiting");
-        beforeDispatch?.();
+        beforeDispatch?.(permission.rejectOnce === optionId);
       };
       await (this.#shared
         ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
@@ -947,7 +966,7 @@ export class AntigravityManagedRunner {
     }
   }
 
-  close(): void {
+  close(verify?: () => void): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#discardActivity();
@@ -959,7 +978,7 @@ export class AntigravityManagedRunner {
       state: this.#updates.usage.available ? "stale" : "unavailable",
       reason: "connection-unavailable",
     };
-    if (this.#shared) void this.closeShared().catch(() => undefined);
+    if (this.#shared) void this.closeShared(verify).catch(() => undefined);
     else (this.client as AntigravityAcp).shutdown();
   }
 
@@ -1029,7 +1048,15 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
+      const activity =
+        !replay && this.#cancellingAt === null ? this.#reportableTurn?.activity : undefined;
+      const freshReply = activity?.replyEvidence(
+        update,
+        this.#items,
+        this.#shared?.activityHistory,
+      );
       this.#applyUpdate(update, replay);
+      if (freshReply) activity?.observe();
       if (!replay && this.#promptActivity && this.#cancellingAt === null)
         this.#promptActivity.observeUpdate(update, event.inputPosition);
       else if (!replay && this.#turnId === null)
@@ -1063,7 +1090,10 @@ export class AntigravityManagedRunner {
       if (event.request.sessionId !== this.sessionId)
         throw new Error("ACP permission session mismatch");
       if (!replay) {
-        if (this.#cancellingAt === null) this.#permission(event.id, event.request);
+        if (this.#cancellingAt === null) {
+          this.#permission(event.id, event.request);
+          this.#reportableTurn?.activity?.observe();
+        }
         changed = this.#cancellingAt === null;
       }
     } else if (event.type === "permission-cancelled") {
@@ -1171,7 +1201,9 @@ export class AntigravityManagedRunner {
     const turn = this.#reportableTurn;
     if (!replay && turn?.prompt) {
       turn.prompt.observe(update);
-      turn.nativeStart(turn.prompt.match());
+      const echo = turn.prompt.match();
+      turn.nativeStart(echo);
+      if (echo && this.#cancellingAt === null) turn.activity?.observe();
     }
     if (["config_option_update", "current_mode_update"].includes(String(update.sessionUpdate))) {
       if (update.sessionUpdate === "config_option_update") this.#readConfig(update);
@@ -1351,6 +1383,7 @@ export class AntigravityManagedRunner {
         )
       : [];
     const supported = usable.length > 0;
+    const rejectOnce = unambiguousAcpPermissionOption(request, "reject_once")?.optionId;
     const options = usable.map(({ optionId, name, kind }) => ({
       optionId,
       name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
@@ -1371,6 +1404,7 @@ export class AntigravityManagedRunner {
       id,
       turnId: this.#turnId,
       supported,
+      rejectOnce,
       unsupportedReason: supported
         ? null
         : !projected.supported
@@ -1453,7 +1487,7 @@ export class AntigravityManagedRunner {
   }
 
   #publishSnapshot(): void {
-    const completeItems = this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+    const completeItems = this.workerHistoryComplete();
     if (this.#hasCompleteNativeHistory && !completeItems) this.#historySyncPending = true;
     const snapshot = this.snapshot();
     const items = [...this.#items.values()];
@@ -1468,15 +1502,5 @@ export class AntigravityManagedRunner {
       },
       snapshot,
     );
-  }
-
-  #completeHistoryProjection(): boolean {
-    if (this.#historySyncPending || this.#items.size > 4096) return false;
-    let bytes = 0;
-    for (const item of this.#items.values()) {
-      bytes += Buffer.byteLength(JSON.stringify(item), "utf8");
-      if (bytes > 1024 * 1024) return false;
-    }
-    return true;
   }
 }

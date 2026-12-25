@@ -1,9 +1,9 @@
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import { z } from "zod";
 import {
   beginManagedLedgerWrite,
   claimManagedCommand,
-  finishManagedCommand,
   notifyManagedCommandResolution,
   openManagedLedger,
   readPendingManagedCommands,
@@ -249,7 +249,7 @@ export class AntigravityBindingDeletion {
         reason,
       };
       try {
-        finishManagedCommand(dataDir, requestId, answer);
+        finishManagedCommandWithAuthority(dataDir, answer, runtimeBootId);
       } catch {
         // The refusal is known before deletion. Receipt lookup still reads the unsettled claim.
         console.warn("Antigravity bound session deletion: refusal receipt settlement failed");

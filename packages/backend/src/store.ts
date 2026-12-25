@@ -13,6 +13,12 @@ import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 import { isDirectory } from "./paths";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { OpenCodeImportAuthorityRegistry } from "./sessions/opencode-import-authority";
+import {
+  observeReadDeliveryDatabase,
+  type ReadDeliveryDatabase,
+} from "./sessions/read-delivery-database";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -36,14 +42,26 @@ interface BackendStoreOptions {
   onSessionAttributionChanged?: () => void;
 }
 
+function readIndexIdentity(databasePath: string): ReadDeliveryDatabase | undefined {
+  if (!databasePath || databasePath === ":memory:") return;
+  try {
+    return observeReadDeliveryDatabase("session-index", path.resolve(databasePath));
+  } catch {
+    // The store can still offer ordinary reads. Protected delivery requires a physical witness.
+    return;
+  }
+}
+
 /** Each migrated module owns its writes to shared schema 15. */
 export class BackendStore {
   readonly #database: DatabaseSync;
   readonly workspaces: WorkspaceStore;
+  readonly openCodeImportAuthority: OpenCodeImportAuthorityRegistry;
   readonly sql: Sql;
   readonly catalog: Catalog;
   readonly insights: Insights;
   readonly sessions: SessionStore;
+  readonly readDeliveryIndex?: ReadDeliveryDatabase;
 
   constructor(
     databasePath: string,
@@ -55,8 +73,12 @@ export class BackendStore {
   ) {
     if (!readOnly && databasePath && databasePath !== ":memory:")
       preparePrivateDatabase(databasePath);
+    const indexAtOpen = readIndexIdentity(databasePath);
     this.#database = new DatabaseSync(databasePath, { readOnly });
     try {
+      this.readDeliveryIndex = indexAtOpen?.database
+        ? indexAtOpen
+        : readIndexIdentity(databasePath);
       if (!readOnly) migrateSharedSchema(this.#database);
       this.#database.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
       const row = this.#database
@@ -67,18 +89,25 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
-      this.sql = new Sql(this.#database);
+      const dataDir = databasePath === ":memory:" ? undefined : path.dirname(databasePath);
+      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged, dataDir);
+      this.openCodeImportAuthority = new OpenCodeImportAuthorityRegistry(
+        this.#database,
+        readOnly ? undefined : dataDir,
+      );
+      this.sql = new Sql(this.#database, dataDir);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
       this.sessions = new SessionStore(
         this.sql,
         (id) => this.workspacePath(id),
         onSessionAttributionChanged,
-        onSessionAttributionChanged && databasePath !== ":memory:"
+        onSessionAttributionChanged && dataDir
           ? (workspace, candidates) =>
-              newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+              newlyIndexedCodexChangesScope(dataDir, this, workspace, candidates)
           : undefined,
+        dataDir ? (ids) => queueReadFactsChanged(dataDir, "index", ids) : undefined,
+        dataDir,
       );
     } catch (error) {
       this.#database.close();

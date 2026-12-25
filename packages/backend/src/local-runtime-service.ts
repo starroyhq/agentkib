@@ -45,6 +45,12 @@ import { acquirePortableFileLease, existingFileLeaseBusy } from "./managed-sessi
 import { BACKEND_INITIALIZE } from "./migration";
 import { readPreferences } from "./preferences";
 import { AccountLoginBlocked } from "./sessions/account-blocking";
+import {
+  isReadDeliveryMethod,
+  isDirectReadDelivery,
+  openReadDeliveryService,
+  type ReadDeliveryService,
+} from "./sessions/read-delivery-service";
 import { quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
 import { restrictRemotePath } from "./remote-tls";
 import {
@@ -313,6 +319,7 @@ export async function serveLocalRuntime(
   let checkingIdleQuit = false;
   let replacementClosing = false;
   let closing = false;
+  let readDelivery: ReadDeliveryService | undefined;
   let endpointOwned = false;
   let keyOwned = false;
 
@@ -393,6 +400,7 @@ export async function serveLocalRuntime(
   }
 
   function onClientClose(client: Client) {
+    readDelivery?.disconnect(client);
     releaseQuitAdmission(client);
     clients.delete(client);
     const changed = compatibleClients.delete(client);
@@ -531,6 +539,17 @@ export async function serveLocalRuntime(
       observe("not-dispatched");
       return respond(failure(id, -32001, "Local runtime is unavailable for this client"));
     }
+    if (readDelivery && isReadDeliveryMethod(method)) {
+      const reply = await readDelivery.request(
+        client,
+        method,
+        params,
+        () => admitted(client) && !client.socket.destroyed && !client.ending,
+        (sessionParams) =>
+          backend.handleAsync(request(RUNTIME_METHODS.sessionRequest, sessionParams, id), onAbort),
+      );
+      return respond({ jsonrpc: "2.0", id, ...reply });
+    }
     if (method === LOCAL_RUNTIME_PRESENCE)
       return respond({ jsonrpc: "2.0", id, result: presence(client) });
     if (method === LOCAL_RUNTIME_AGENT_ACCOUNT)
@@ -615,6 +634,25 @@ export async function serveLocalRuntime(
         value = request(method, { provider: observedCostProvider() }, id);
       }
     }
+    if (readDelivery && isDirectReadDelivery(method, params))
+      return readDelivery.direct(
+        () => admitted(client) && !client.socket.destroyed && !client.ending,
+        () => backend.handleAsync(value, onAbort),
+        (reply) => {
+          const response = { jsonrpc: "2.0", id, ...reply };
+          const frame = Buffer.from(`${JSON.stringify(response)}\n`);
+          return {
+            bytes: frame,
+            current: () =>
+              !client.socket.writableEnded &&
+              client.socket.writableLength + frame.byteLength <= MAX_FRAME_BYTES,
+            handoff: () => {
+              client.socket.write(frame);
+              return response;
+            },
+          };
+        },
+      );
     const reply = await backend.handleAsync(value, onAbort);
     const scopedSubscription = isScopedSubscriptionRequest(value);
     if ((method === RUNTIME_METHODS.sessionsSubscribe || scopedSubscription) && !reply.error) {
@@ -727,6 +765,7 @@ export async function serveLocalRuntime(
       await backend.closeAsync(decision, upgrade);
       await stopped;
     } finally {
+      readDelivery?.close();
       await diagnostics.close();
       try {
         if (keyOwned) unlinkPrivatePath(paths.key, "file");
@@ -785,6 +824,7 @@ export async function serveLocalRuntime(
     await assertNoLegacyRuntime(dataDir, environment);
     unlinkPrivatePath(paths.key, "file");
     if (process.platform !== "win32") unlinkPrivatePath(paths.endpoint, "socket");
+    readDelivery = openReadDeliveryService(dataDir);
     const initialized = diagnostics.activity.begin(BACKEND_INITIALIZE);
     const init = await backend.handleAsync(request(BACKEND_INITIALIZE, { dataDir }));
     initialized?.(init);

@@ -343,10 +343,16 @@ export class SessionReaders {
     sessionId: string,
     nativeId: string,
     workspace: string,
+    containsDirectory?: (left: string, right: string) => boolean,
   ): SubagentParent {
     const identity = this.verifiedCodexControlDirectory(nativeId);
     const root = canonicalize(workspace);
-    if (!identity || !within(canonicalize(identity.cwd), root))
+    if (
+      !identity ||
+      !(containsDirectory
+        ? containsDirectory(workspace, identity.cwd)
+        : within(canonicalize(identity.cwd), root))
+    )
       throw new Error("session-workspace-mismatch");
     const source = this.#codex
       .list(null, { nativeRef: nativeId })
@@ -410,11 +416,25 @@ export class SessionReaders {
     matchesScope: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean,
     matches?: (nativeRef: string) => boolean,
     managedActivity?: (nativeRef: string) => boolean,
+    onTranscript?: (recorded: string, transcript: string) => void,
   ) {
-    return this.#codex.list(null, { nativeRefs, matchesScope, matches, managedActivity });
+    return this.#codex.list(null, {
+      nativeRefs,
+      matchesScope,
+      matches,
+      managedActivity,
+      onTranscript,
+    });
   }
-  verifiedCodexIndexedIdentities(nativeRefs: Iterable<string>, rolloutHome: string) {
-    return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome);
+  verifiedCodexIndexedIdentities(
+    nativeRefs: Iterable<string>,
+    rolloutHome: string,
+    onTranscript?: (recorded: string, transcript: string) => void,
+    sameDirectory?: (left: string, right: string) => boolean,
+  ) {
+    return sameDirectory
+      ? this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript, sameDirectory)
+      : this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript);
   }
   verifiedCodexResumeIdentity(nativeRef: string): { id: string; cwd: string } | undefined {
     if (!this.#codex.verifiedControlIds([nativeRef]).has(nativeRef.toLowerCase())) return;
@@ -423,8 +443,8 @@ export class SessionReaders {
   verifiedCodexControlDirectory(nativeRef: string): { id: string; cwd: string } | undefined {
     return this.#codex.verifiedControlDirectories([nativeRef]).get(nativeRef.toLowerCase());
   }
-  codexHistoricalSettings(nativeRef: string, workspace: string) {
-    return this.#codex.historicalSettings(nativeRef, workspace);
+  codexHistoricalSettings(...request: Parameters<CodexSessions["historicalSettings"]>) {
+    return this.#codex.historicalSettings(...request);
   }
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
@@ -832,7 +852,7 @@ export class SessionReaders {
     selection: {
       matches?: (nativeRef: string) => boolean;
       indexedSessionIds?: readonly string[];
-      antigravityResolve?: { hint: string | undefined };
+      antigravityResolve?: { hint: string | undefined; requireCompleteSource?: boolean };
     } = {},
   ): Promise<NativeListing> {
     const collection = sessionCollection(workspace);
@@ -895,7 +915,10 @@ export class SessionReaders {
       }
     }
   }
-  async resolve(id: string) {
+  antigravityCliTrajectorySnapshot() {
+    return this.#antigravity.cliTrajectorySnapshot();
+  }
+  async resolve(id: string, options?: { requireCompleteSource?: boolean }) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     const agent = summary.agent;
@@ -939,7 +962,13 @@ export class SessionReaders {
         agent as SessionAgent,
         workspace,
         antigravity
-          ? { matches, antigravityResolve: { hint: this.store.nativeRefHint?.(id) } }
+          ? {
+              matches,
+              antigravityResolve: {
+                hint: this.store.nativeRefHint?.(id),
+                requireCompleteSource: options?.requireCompleteSource,
+              },
+            }
           : undefined,
       );
     } catch (error) {
@@ -956,6 +985,11 @@ export class SessionReaders {
         throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
+    if (
+      options?.requireCompleteSource &&
+      (listing.sourceState ? listing.sourceState !== "complete" : listing.incomplete)
+    )
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
     return { summary, native, workspace };
   }
   /** Read a verified local transcript without retaining a client history cursor. */

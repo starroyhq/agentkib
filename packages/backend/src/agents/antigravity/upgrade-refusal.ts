@@ -1,6 +1,7 @@
+import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { claimManagedCommand, finishManagedCommand } from "../../managed-ledger";
+import { claimManagedCommand } from "../../managed-ledger";
 
 function refusalReason(error: unknown) {
   if (error instanceof AcpUndispatchedError) return error.reason;
@@ -44,7 +45,7 @@ export function settleAntigravityUpgradeRefusal(
       },
     );
     if (previous) return previous;
-    finishManagedCommand(host.dataDir, request.requestId, result);
+    finishManagedCommandWithAuthority(host.dataDir, result, runtimeBootId);
     return result;
   } catch {
     return;

@@ -1,3 +1,4 @@
+import { requireReadDeliveryObservation } from "./sessions/read-delivery-observation";
 import {
   codexCatalogActivityOwners,
   isSessionSummary,
@@ -27,7 +28,7 @@ import {
 } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
-import { readManagedRecords, type ManagedRecord } from "./agents/codex/managed-records";
+import { readManagedCatalogRecord, type ManagedRecord } from "./agents/codex/managed-records";
 import {
   hasManagedCatalogWorkspace,
   managedRecordSchema,
@@ -55,7 +56,6 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
-import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-session-queue";
@@ -72,18 +72,20 @@ import {
   admitAcpSend,
   admitManagedControl,
   antigravityManagedControlSchema,
+  managedControlEffects,
   managedControlSchema,
   type ApplyManagedControl,
+  type ManagedControlOptions,
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
-import { withPersonStopEffect } from "./sessions/person-stop";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { ProviderPolicyControl } from "./sessions/provider-policy-control";
 import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import {
   createSessionProviders,
   getSessionProviderReader,
+  unavailableClaudeProvider,
   withProviderCapabilities,
 } from "./sessions/providers";
 import {
@@ -91,7 +93,6 @@ import {
   sessionSettingsStateSchema,
 } from "./sessions/routing";
 import { scopedCatalogWorkspaces, type CatalogSelection } from "./sessions/scoped-catalog";
-import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
 export type { LaneObserver } from "./sessions/lane-observer";
 const requestSchema = z.discriminatedUnion("operation", [
@@ -153,27 +154,6 @@ function normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }):
       reason: typeof snapshot.reason === "string" ? snapshot.reason : "usage-not-reported",
     }
   );
-}
-function unavailableClaudeProvider(): SessionProviders["claude-code"] {
-  const reject = async () => {
-    throw new Error("claude-managed-unavailable");
-  };
-  return {
-    agent: "claude-code",
-    validateControl: validateClaudeControl,
-    createOperation: "create",
-    live: reject,
-    query: reject,
-    options: reject,
-    workspaceResources: reject,
-    create: reject,
-    settingsState: reject,
-    prepareSettings: reject,
-    control: reject,
-    updateSettings: reject,
-    contextUsage: reject,
-    queue: reject,
-  };
 }
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
@@ -305,6 +285,8 @@ export class WebReadRequests {
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeTurn: (sessionId) => ({
+        watchActivity: (attemptId) =>
+          this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
@@ -483,11 +465,11 @@ export class WebReadRequests {
     this.#resultObserver = observer;
   }
 
-  #observeLane(notify: (observer: LaneObserver) => void): void {
+  #observeLane<T>(notify: (observer: LaneObserver) => T): T | undefined {
     const observer = this.#laneObserver;
     if (!observer) return;
     try {
-      notify(observer);
+      return notify(observer);
     } catch {
       /* A lead's bookkeeping must not disturb its lane. */
     }
@@ -745,23 +727,17 @@ export class WebReadRequests {
   }
 
   managedQueueList(value: unknown) {
-    return this.#runOperation(() => this.#managedQueueList(value));
-  }
-
-  async #managedQueueList(value: unknown) {
-    if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
-    const target = this.#serialQueueTarget(value.sessionId);
-    if (!target) return this.#codex.queue(value);
-    const queue = this.#serialQueue.list(value.sessionId);
-    if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
-    const disabled = { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
-    return {
-      ...queue,
-      data: queue.data.map((item) => ({
-        ...item,
-        actions: { update: disabled, delete: disabled },
-      })),
-    };
+    return this.#runOperation(async () => {
+      if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
+      const target = this.#serialQueueTarget(value.sessionId);
+      if (!target) return this.#codex.queue(value);
+      const deviceId = typeof value.deviceId === "string" ? value.deviceId : undefined;
+      const queue = this.#serialQueue.listForDevice(value.sessionId, 100, deviceId);
+      if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
+      const disabled = { available: false, reason: ANTIGRAVITY_ACP_DISABLED };
+      const actions = { update: disabled, delete: disabled };
+      return { ...queue, data: queue.data.map((item) => ({ ...item, actions: { ...actions } })) };
+    });
   }
 
   managedUnarchive(value: unknown) {
@@ -807,6 +783,8 @@ export class WebReadRequests {
       const { queueAttachmentVersion, ...request } = managedQuerySchema.parse(value);
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
+      if (request.operation === "capabilities" && provider === this.#codex)
+        requireReadDeliveryObservation("capabilities");
       const result = await provider.query(request);
       if (
         request.operation !== "capabilities" ||
@@ -841,8 +819,9 @@ export class WebReadRequests {
     {
       delegated = false,
       beforeWorkerDispatch,
+      beforePersonSend,
       report,
-    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
+    }: ManagedControlOptions = {},
   ) {
     return this.#runOperation(() => {
       if (report && (delegated || beforeWorkerDispatch))
@@ -854,24 +833,37 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
-      const withQueueStop = <T>(run: () => T) =>
-        withPersonStopEffect(value, run, (id) => {
-          if (provider === this.#codex) this.#codex.stopUserQueue(id);
-          else this.#serialQueue.stopUserQueue(id);
-        });
-      const observeSettings = (reply: Promise<unknown>) =>
-        operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
+      const acp = provider === this.#devin || provider === this.#antigravity ? provider : undefined;
+      const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
+      if (
+        beforePersonSend &&
+        (!acp ||
+          report ||
+          delegated ||
+          beforeWorkerDispatch ||
+          !(operation === "send" || (operation === "queue-add" && serial)))
+      )
+        throw new Error(REMOTE_ERROR_CODES.runtimeUnavailable);
+      const { withQueueStop, observeSettings } = managedControlEffects(
+        value,
+        sessionId,
+        this.#serialQueue,
+        (id) =>
+          provider === this.#codex
+            ? this.#codex.stopUserQueue(id)
+            : this.#serialQueue.stopUserQueue(id),
+      );
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
-      if (this.#serialQueueTarget(value.sessionId) && isSerialQueueControl(operation))
+      if (serial)
         return this.#serialQueue.control(
           value,
           delegated,
           report,
           provider.blocksQueueAdd?.bind(provider),
+          beforePersonSend,
         );
-      const authority = report?.beforeDispatch ?? beforeWorkerDispatch;
-      if (operation === "send" && (provider === this.#devin || provider === this.#antigravity)) {
-        const acp = provider === this.#devin ? this.#devin : this.#antigravity;
+      const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
+      if (operation === "send" && acp) {
         const schema = acp === this.#devin ? managedControlSchema : antigravityManagedControlSchema;
         return admitAcpSend(
           value,
@@ -881,13 +873,15 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) =>
-            delegated && acp === this.#antigravity && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(
-                  (check) => acp.control(direct, check, restrictNativePolicy),
-                  guard,
-                )
-              : acp.control(direct, guard, restrictNativePolicy),
+          (direct, guard) => {
+            if (acp !== this.#antigravity)
+              return this.#devin.control(direct, guard, restrictNativePolicy);
+            const send = (check?: () => void) =>
+              this.#antigravity.control(direct, check, restrictNativePolicy);
+            return delegated && beforeWorkerDispatch && guard
+              ? antigravityWorkerDispatch(send, guard)
+              : send(guard);
+          },
         );
       }
       if (provider === this.#antigravity)
@@ -917,6 +911,7 @@ export class WebReadRequests {
         controlSessions: this.#controlSessions,
         isSessionObserved: (id) => this.isSessionObserved?.(id),
         runnerForSession: (id) => this.#codex.runnerObservation(id),
+        publishPresence: this.#codex.publishControlPresence,
       },
       value,
       schema,
@@ -996,9 +991,7 @@ export class WebReadRequests {
   async #request(value: unknown, checkoutDeadline?: number, selection?: CatalogSelection) {
     const request = requestSchema.parse(value);
     if (request.operation === "subagents" || request.operation === "subagent-events") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       const child = request.operation === "subagent-events" ? request : null;
       if (managed) return this.#codex.managedSubagents(managed, child);
       const source = await this.sessions.resolve(request.sessionId);
@@ -1036,9 +1029,7 @@ export class WebReadRequests {
     if (request.operation === "resources") return this.#resources(request.sessionId);
     if (request.operation === "session-directory") return this.#sessionDirectory(request.sessionId);
     if (request.operation === "session-image") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       if (managed) return this.#codex.managedImage(managed, request);
       const generation = this.indexGeneration();
       const summary = this.store.sessions.get(request.sessionId);
@@ -1057,9 +1048,7 @@ export class WebReadRequests {
       return result;
     }
     if (request.operation === "events") {
-      const managed = readManagedRecords(this.dataDir, this.store).find(
-        (record) => record.id === request.sessionId,
-      );
+      const managed = readManagedCatalogRecord(this.dataDir, this.store, request.sessionId);
       if (managed) return this.#codex.managedEvents(managed, request);
     }
     const generation = this.indexGeneration();
@@ -1074,10 +1063,14 @@ export class WebReadRequests {
       const catalog = includeCodex
         ? readManagedCatalog(this.dataDir)
         : { records: [], complete: true };
-      // The full managed catalog is still used below to detect conflicting aliases.
+      const workspaceChecks = new Map<
+        string,
+        { id: string; workspace: string; matches: boolean }
+      >();
       const managed = catalog.records.filter(
         (record) =>
-          visibleWorkspace(record.workspace_id) && hasManagedCatalogWorkspace(this.store, record),
+          visibleWorkspace(record.workspace_id) &&
+          hasManagedCatalogWorkspace(this.store, record, workspaceChecks),
       );
       finishCatalogReadStage("ledger", ledgerStartedAt);
       const allWorkspaces = selection
@@ -1180,7 +1173,13 @@ export class WebReadRequests {
       this.#assertCatalogCurrent(generation, enabled, registrations);
       // The registered paths must also still match the rows whose index reads ran above.
       const paths = new Map(registrations.map(({ id, path }) => [id, path]));
-      if (workspaces.some(({ id, path }) => registered.has(id) && paths.get(id) !== path))
+      if (
+        workspaces.some(({ id, path }) => registered.has(id) && paths.get(id) !== path) ||
+        [...workspaceChecks.values()].some(
+          ({ id, workspace, matches }) =>
+            hasManagedCatalogWorkspace(this.store, { workspace_id: id, workspace }) !== matches,
+        )
+      )
         throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
       const catalogProviders = {
         codex: this.#codex,
@@ -1247,9 +1246,8 @@ export class WebReadRequests {
           throw error;
         });
     } else {
-      managedRecord = readManagedRecords(this.dataDir, this.store).find(
-        (item) => item.id === request.sessionId,
-      );
+      managedRecord =
+        readManagedCatalogRecord(this.dataDir, this.store, request.sessionId) ?? undefined;
       if (!managedRecord?.native_id) throw new Error("session-unavailable");
       const workspace = this.store.workspacePath(managedRecord.workspace_id);
       result = await this.sessions.eventsForNative(
@@ -1266,18 +1264,19 @@ export class WebReadRequests {
       this.indexGeneration() !== generation ||
       !indexEnabled(this.dataDir) ||
       (!summary &&
-        (!managedRecord ||
-          !readManagedRecords(this.dataDir, this.store).some(
-            (item) =>
-              item.id === request.sessionId &&
-              item.native_id === managedRecord.native_id &&
-              item.workspace_id === managedRecord.workspace_id,
-          ))) ||
+        (!managedRecord || !this.#sameManagedHistorySource(request.sessionId, managedRecord))) ||
       (summary && !this.store.sessions.get(request.sessionId))
     )
       throw new Error("session-unavailable");
     if (result instanceof ActiveTurnHistoryBusy) throw result;
     return result;
+  }
+
+  #sameManagedHistorySource(sessionId: string, initial: ManagedRecord) {
+    const current = readManagedCatalogRecord(this.dataDir, this.store, sessionId);
+    return (
+      current?.native_id === initial.native_id && current?.workspace_id === initial.workspace_id
+    );
   }
 
   async projectAgentWorkerSendLive(sessionId: string): Promise<Record<string, unknown>> {

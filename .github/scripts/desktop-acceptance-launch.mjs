@@ -1,5 +1,6 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { watch } from "node:fs";
 import { lstat, mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, userInfo } from "node:os";
@@ -8,6 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { createIsolatedWorkerEnvironment } from "../../apps/desktop/scripts/backend-worker-smoke-environment.cjs";
+
+import { spawnTestGroup } from "./spawn-test-group.mjs";
 
 const exec = promisify(execFile);
 const loopback = "127.0.0.1";
@@ -189,6 +192,130 @@ async function inspectExecutable(executable) {
   return { target, bundle };
 }
 
+async function waitForSharedEndpoint(child, runtime, key, socket, previousKey, signal) {
+  const ready = Promise.withResolvers();
+  const readEntry = (entry) =>
+    lstat(entry, { bigint: true }).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+  const check = () => {
+    void Promise.all([readEntry(key), readEntry(socket)]).then(([keyEntry, socketEntry]) => {
+      if (
+        keyEntry?.isFile() &&
+        socketEntry?.isSocket() &&
+        (!previousKey ||
+          previousKey.ino !== keyEntry.ino ||
+          previousKey.birthtimeNs !== keyEntry.birthtimeNs)
+      )
+        ready.resolve(keyEntry);
+    }, ready.reject);
+  };
+  const failed = () => ready.reject(new Error("Packaged shared runtime exited before serving"));
+  const cancelled = () => ready.reject(signal.reason);
+  const watcher = watch(runtime, check);
+  watcher.once("error", ready.reject);
+  child.once("error", failed);
+  child.once("exit", failed);
+  signal.addEventListener("abort", cancelled, { once: true });
+  try {
+    if (signal.aborted) cancelled();
+    else if (child.exitCode !== null || child.signalCode !== null) failed();
+    else check();
+    return await ready.promise;
+  } finally {
+    watcher.close();
+    child.off("error", failed);
+    child.off("exit", failed);
+    signal.removeEventListener("abort", cancelled);
+  }
+}
+
+/** Exercise the packaged shared backend without changing how the renderer fixture starts. */
+export async function withPackagedSharedRuntime({ executables, exercise, afterStop, crashStage }) {
+  const applications = await Promise.all(executables.map(inspectExecutable));
+  const scratch = await realpath(await mkdtemp("/private/tmp/ak-shared-persistence-"));
+  const home = path.join(scratch, "home");
+  const dataDir = path.join(scratch, "data");
+  const profileDir = path.join(scratch, "profile");
+  const runtime = path.join(scratch, "runtime");
+  const env = {
+    ...createIsolatedWorkerEnvironment(home),
+    CFFIXED_USER_HOME: home,
+    AGENTKIB_DATA_DIR: dataDir,
+    ELECTRON_RUN_AS_NODE: "1",
+  };
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(new Error("Packaged shared runtime interrupted"));
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", interrupt);
+  let child;
+  try {
+    for (const directory of [home, dataDir, profileDir, runtime, env.TMPDIR]) {
+      await mkdir(directory, { mode: 0o700, recursive: true });
+    }
+    const mcp = await reservePort();
+    try {
+      await writeFile(
+        path.join(dataDir, "preferences.json"),
+        JSON.stringify({
+          mcp_network: { port: mcp.address().port, lan_enabled: false, lan_risk_accepted: false },
+          local_auto_refresh_enabled: false,
+          quota_auto_refresh_enabled: false,
+        }),
+        { mode: 0o600 },
+      );
+    } finally {
+      await releasePort(mcp);
+    }
+    const sandbox = await writeSandbox(scratch, [
+      ...new Set(applications.map(({ bundle }) => bundle)),
+    ]);
+    const key = path.join(runtime, "runtime-v1.key");
+    const socket = path.join(runtime, "runtime-v1.sock");
+    let previousKey;
+    for (const [stage, { target, bundle }] of applications.entries()) {
+      const backend = path.join(bundle, "Contents/Resources/app.asar/dist-electron/backend.cjs");
+      const signal = AbortSignal.any([AbortSignal.timeout(12_000), controller.signal]);
+      signal.throwIfAborted();
+      child = spawnTestGroup(
+        "/usr/bin/sandbox-exec",
+        ["-f", sandbox, target, backend, "--local-runtime", runtime, dataDir],
+        { cwd: home, env, stdio: "ignore" },
+      );
+      previousKey = await waitForSharedEndpoint(child, runtime, key, socket, previousKey, signal);
+      const context = { stage, dataDir, profileDir };
+      await exercise(context);
+      if (stage === crashStage) {
+        if (!signalGroup(child.pid, "SIGKILL") || !(await waitForGroupExit(child.pid)))
+          throw new Error("Cannot confirm isolated shared runtime crash");
+      } else {
+        await stopDesktop(child);
+        for (const entry of [key, socket]) {
+          try {
+            await lstat(entry);
+          } catch (error) {
+            if (error.code === "ENOENT") continue;
+            throw error;
+          }
+          throw new Error("Stopped shared runtime left its endpoint active");
+        }
+      }
+      child = undefined;
+      await afterStop?.(context);
+      controller.signal.throwIfAborted();
+    }
+  } finally {
+    try {
+      await stopDesktop(child);
+      await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+    }
+  }
+}
+
 /** Start each packaged desktop in order, preserving only the isolated fixture paths. */
 export async function withDesktopAcceptanceSequence({
   executables,
@@ -295,7 +422,7 @@ export async function withDesktopAcceptanceSequence({
     for (const [stage, { target }] of apps.entries()) {
       let stopping = false;
       signal.throwIfAborted();
-      child = spawn(
+      child = spawnTestGroup(
         "/usr/bin/sandbox-exec",
         [
           "-f",
@@ -307,7 +434,7 @@ export async function withDesktopAcceptanceSequence({
           `--remote-debugging-address=${loopback}`,
           `--remote-debugging-port=${ports.cdp}`,
         ],
-        { cwd: home, env, detached: true, stdio: ["ignore", "ignore", "pipe"] },
+        { cwd: home, env, stdio: ["ignore", "ignore", "pipe"] },
       );
       let logTail = "";
       let browserEndpoint;

@@ -175,27 +175,58 @@ export interface ConversationResponse extends EventEmitter {
  * 可控内容时，压缩后的长度会泄露秘密（BREACH），所以不对所有回复开压缩。
  * 只压缩真正的 HTTP 回复；桌面桥和 WebSocket 授权用的内存回复按 JSON 文本读取。
  */
+export type PreparedConversationJson = {
+  readonly json: string;
+  readonly headers: Record<string, string>;
+  readonly bytes: Buffer;
+};
+
+export function prepareConversationJson(
+  res: ConversationResponse,
+  data: unknown,
+  compress: boolean,
+  maxBytes = 4 * 1024 * 1024,
+): PreparedConversationJson {
+  const body = JSON.stringify(data);
+  const bytes = Buffer.from(body);
+  if (bytes.length > maxBytes) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  };
+  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES)
+    return {
+      json: body,
+      headers: { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" },
+      bytes: gzipSync(bytes),
+    };
+  return { json: body, headers, bytes };
+}
+
 export function writeConversationJson(
   res: ConversationResponse,
   status: number,
   data: unknown,
   compress: boolean,
-  maxBytes = 4 * 1024 * 1024,
+  maxBytes?: number,
 ) {
-  const body = JSON.stringify(data);
-  if (Buffer.byteLength(body) > maxBytes)
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.responseTooLarge);
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  };
-  if (compress && res instanceof ServerResponse && body.length >= COMPRESSED_REPLY_MIN_BYTES) {
-    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-    res.end(gzipSync(body));
-    return;
-  }
-  res.writeHead(status, headers);
-  res.end(body);
+  const reply = prepareConversationJson(res, data, compress, maxBytes);
+  res.writeHead(status, reply.headers);
+  res.end(reply.bytes);
+}
+
+export function isReadDeliveryPath(path: string): boolean {
+  if (path.includes("\\")) return false;
+  // Match the same URL interpretation as the conversation router.
+  const url = URL.parse(path.startsWith("/") ? path : `/${path}`, "http://local");
+  if (!url || url.origin !== "http://local") return false;
+  const name = relativeConversationPath(url.pathname);
+  return (
+    name === REMOTE_ROUTE.managedCapabilities ||
+    name === REMOTE_ROUTE.codexCapabilities ||
+    name === REMOTE_ROUTE.managedQueue ||
+    name === REMOTE_ROUTE.codexQueue
+  );
 }
 
 /** Freeze browser-visible inputs so durable replay never needs to reopen resources. */
@@ -204,6 +235,8 @@ export function managedActionInputHash(operation: string, body: Record<string, u
     "sessionId",
     "expectedRevision",
     ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
+    ...(operation === "send" || operation === "queue-add" ? ["expectedSendScope"] : []),
+    ...(operation === "send" && body.expectedSendScope !== undefined ? ["allowQueue"] : []),
     "text",
     "attachmentIds",
     "resourceIds",

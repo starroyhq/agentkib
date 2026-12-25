@@ -77,6 +77,7 @@ import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import conversationBlockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 import { requestClaudeBridge } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
 interface TranscriptReads {
   file: string;
@@ -5158,7 +5159,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         status: 200,
       });
       host.pause(sessionId, "usage-limit");
-      registry.update(sessionId, (lead) => {
+      seedLeadFixture(registry, sessionId, (lead) => {
         lead.scope.maxAutoTurns = 2;
         lead.autoTurns = 2;
         lead.paused = true;

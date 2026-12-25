@@ -1,8 +1,44 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { readManagedRecord, saveManagedRecord } from "../../managed-ledger";
-import type { CodexAppServerSession } from "./codex-app-server";
+import {
+  executableEvidenceUnavailable,
+  type ReadDeliveryExecutables,
+} from "../../sessions/read-delivery-executable";
+import {
+  captureReadDeliveryCredentials,
+  readDeliveryObservation,
+} from "../../sessions/read-delivery-observation";
+import { codexAccountUpdateChangesIdentity, type CodexAppServerSession } from "./codex-app-server";
+import { publishCodexReadFacts } from "./codex-follower-read-evidence";
 import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
-import { codexCredentialVersion } from "./codex-send-auth";
+import {
+  captureCodexSendAccountGeneration,
+  codexCredentialSampleVersion,
+  codexCredentialVersion,
+  invalidateCodexSendAccount,
+  sampleCodexCredentialFile,
+  watchCodexCredentialSamples,
+  type CodexCredentialSample,
+} from "./codex-send-auth";
+
+type ResidentCredentialEvidence = {
+  version?: string;
+  verified: boolean;
+  proof?: ReadDeliveryExecutables;
+};
+type ResidentCredentialScope = { dataDir: string; sessionId: string };
+const pendingAccountIdentity = new WeakMap<object, Promise<void>>();
+
+function residentCredentialEvidence(
+  home: string,
+  sample: CodexCredentialSample,
+): ResidentCredentialEvidence {
+  return {
+    proof: sample.proof,
+    verified: sample.absent === true || sample.stat?.isFile() === true,
+    version: codexCredentialSampleVersion(home, sample),
+  };
+}
 
 export class CodexRunnerAccountChanged extends Error {
   constructor() {
@@ -12,18 +48,115 @@ export class CodexRunnerAccountChanged extends Error {
 
 export class CodexRunnerCredentials {
   readonly #version: string | undefined;
+  readonly #startupVerified: boolean;
+  #observed?: ResidentCredentialEvidence;
+  #published?: ResidentCredentialEvidence;
   #retirement?: Promise<void>;
 
-  constructor(private readonly home: string) {
-    this.#version = codexCredentialVersion(home);
+  static resident(home: string, dataDir: string, sessionId: string): CodexRunnerCredentials {
+    return new CodexRunnerCredentials(home, { dataDir, sessionId });
+  }
+
+  constructor(
+    private readonly home: string,
+    private readonly resident?: ResidentCredentialScope,
+  ) {
+    const initial = resident && residentCredentialEvidence(home, sampleCodexCredentialFile(home));
+    this.#observed = this.#published = initial;
+    this.#version = initial ? initial.version : codexCredentialVersion(home);
+    this.#startupVerified = initial?.verified === true;
   }
 
   changed(): boolean {
-    return this.#version !== codexCredentialVersion(this.home);
+    const version = this.resident
+      ? this.#observe(this.resident).version
+      : codexCredentialVersion(this.home);
+    return this.#version !== version;
   }
 
   assertCurrent(): void {
     if (this.changed()) throw new CodexRunnerAccountChanged();
+  }
+
+  trackUntilClosed(session: Pick<CodexAppServerSession, "once">): void {
+    const scope = this.resident;
+    if (!scope) return;
+    const release = watchCodexCredentialSamples(this.home, (sample) => this.#record(scope, sample));
+    session.once("close", release);
+  }
+
+  capabilityRefusal(owner: object): string | undefined {
+    if (!this.resident) return;
+    const evidence = this.#observe(this.resident);
+    if (readDeliveryObservation.getStore()) {
+      if (this.#published !== evidence || pendingAccountIdentity.has(owner))
+        throw executableEvidenceUnavailable();
+      const currentAccount = captureCodexSendAccountGeneration(owner);
+      captureReadDeliveryCredentials({
+        proof: evidence.proof,
+        current: () => this.#published === evidence && currentAccount(),
+      });
+    }
+    return !this.#startupVerified || !evidence.verified
+      ? REMOTE_ERROR_CODES.sessionUnavailable
+      : evidence.version !== this.#version
+        ? REMOTE_ERROR_CODES.sessionRetiring
+        : undefined;
+  }
+
+  accountUpdated(owner: object, session: object, reason: unknown, publishUsage: () => void): void {
+    const invalidate = () => {
+      invalidateCodexSendAccount(session, reason);
+      invalidateCodexSendAccount(owner, reason);
+    };
+    if (!this.resident || !codexAccountUpdateChangesIdentity(reason)) {
+      invalidate();
+      publishUsage();
+      return;
+    }
+    const pending = publishCodexReadFacts(this.resident.dataDir, undefined, invalidate);
+    if (!pending) {
+      publishUsage();
+      return;
+    }
+    pendingAccountIdentity.set(owner, pending);
+    void pending.then(
+      () => {
+        if (pendingAccountIdentity.get(owner) === pending) pendingAccountIdentity.delete(owner);
+        publishUsage();
+      },
+      () => {
+        // A failed publication leaves protected reads fenced.
+      },
+    );
+  }
+
+  #observe(scope: ResidentCredentialScope): ResidentCredentialEvidence {
+    return this.#record(scope, sampleCodexCredentialFile(this.home));
+  }
+
+  #record(
+    scope: ResidentCredentialScope,
+    sample: CodexCredentialSample,
+  ): ResidentCredentialEvidence {
+    const evidence = residentCredentialEvidence(this.home, sample);
+    const previous = this.#observed;
+    if (
+      previous &&
+      previous.version === evidence.version &&
+      previous.verified === evidence.verified &&
+      previous.proof?.[0]?.[1] === evidence.proof?.[0]?.[1]
+    )
+      return previous;
+    this.#observed = evidence;
+    // Order a host-observed change against prepared handoffs, even if the file is restored.
+    const publication = publishCodexReadFacts(scope.dataDir, scope.sessionId, () => {
+      this.#published = evidence;
+    });
+    void publication?.catch(() => {
+      // Leave the comparison unpublished so protected reads continue to refuse it.
+    });
+    return evidence;
   }
 
   retireWhenIdle(

@@ -78,11 +78,23 @@ export function validateManagedModelSelection(
     throw new Error("unsupported-service-tier");
 }
 
-export function codexCanSetNextTurn(status: unknown): boolean {
+export function changesCodexModel(request: SettingsControl): boolean {
   return (
-    status === "idle" ||
-    status === "running" ||
-    status === "awaiting-approval" ||
-    status === "waiting-input"
+    request.model !== undefined ||
+    request.effort !== undefined ||
+    request.serviceTier !== undefined ||
+    request.resetDefaults === true
   );
+}
+
+export function codexPolicyOnly(request: SettingsControl): SettingsControl["policyId"] {
+  return request.operation === "settings" &&
+    request.mode === undefined &&
+    !changesCodexModel(request)
+    ? request.policyId
+    : undefined;
+}
+
+export function hasStagedCodexModelSettings(record: ManagedRecord): boolean {
+  return record.snapshot?.settingsStaged === true && record.snapshot.policyOnlyStaged !== true;
 }

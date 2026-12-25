@@ -1,3 +1,4 @@
+import { mutateLeadReport } from "../orchestration/lead-report-commit";
 import {
   REMOTE_ERROR_CODES,
   type ProjectAgentReviewSummary,
@@ -157,31 +158,33 @@ export class WorkerReviewRuntime {
             if (!keys.rememberDurable({ id: "worker-review" }, key)) return;
             const occurredAt = review.finishedAt ?? Date.now();
             const removed = review.outcome === "participant-removed";
-            const [batchId] = recordReports(
-              lead,
-              report.id,
-              [
-                {
-                  text: removed ? `Review ${review.exchange}: participant-removed` : report.text,
-                  occurredAt,
-                  urgent: report.urgent,
-                  ...(!removed &&
-                    lane && {
-                      sourceLaneIds: lanes.map(({ id }) => id),
-                      meta: workerReportPart(lane, occurredAt, {
-                        kind: "turn-ended",
-                        outcome: "completed",
-                        meta: {
-                          reviewExchange: review.exchange,
-                          reviewOutcome: review.outcome ?? "closed",
-                        },
+            const [batchId] = mutateLeadReport(lead, "collect", () =>
+              recordReports(
+                lead,
+                report.id,
+                [
+                  {
+                    text: removed ? `Review ${review.exchange}: participant-removed` : report.text,
+                    occurredAt,
+                    urgent: report.urgent,
+                    ...(!removed &&
+                      lane && {
+                        sourceLaneIds: lanes.map(({ id }) => id),
+                        meta: workerReportPart(lane, occurredAt, {
+                          kind: "turn-ended",
+                          outcome: "completed",
+                          meta: {
+                            reviewExchange: review.exchange,
+                            reviewOutcome: review.outcome ?? "closed",
+                          },
+                        }),
                       }),
-                    }),
-                },
-              ],
-              lead.paused,
-              Date.now(),
-              (batch) => appendLiveDetails(lead, keys, batch),
+                  },
+                ],
+                lead.paused,
+                Date.now(),
+                (batch) => appendLiveDetails(lead, keys, batch),
+              ),
             );
             addLeadRecord(lead, "report", lane?.id ?? null, batchId ?? null, key);
             sortAvailableUsageReports(lead);

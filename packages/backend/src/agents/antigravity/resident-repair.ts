@@ -71,10 +71,16 @@ export async function replaceAntigravityResident<T>(
   record: AntigravityRunnerRecord | undefined,
   verifyClose: (record: AntigravityRunnerRecord) => void,
   connect: (repair?: ResidentRepair) => Promise<T>,
+  nextDatabase?: string | null,
 ) {
   const binding = record?.binding;
   if (!record || binding?.storageScope !== "shared-slot") {
     record?.runner.close();
+    if (
+      record?.idleCliVersion.cliDatabaseIdentity === nextDatabase &&
+      (await record?.lease?.waitForExit()) === false
+    )
+      throw new AcpUndispatchedError("session-open-elsewhere");
     return connect();
   }
   const { runner } = record;

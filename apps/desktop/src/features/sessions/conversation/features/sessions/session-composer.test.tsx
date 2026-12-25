@@ -7,7 +7,7 @@ import {
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
-import { useState, type ReactNode } from "react";
+import { useImperativeHandle, useState, type ReactNode, type Ref } from "react";
 import {
   act,
   cleanup,
@@ -22,12 +22,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  composerSendStateCopy,
   SendWhileRunningProvider,
   type SendWhileRunning,
   createComposerAttachmentDrafts,
   sessionContinuationCopy,
   SessionUnavailableSlot,
   offerNewSessionDraft,
+  pendingScope,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
 import {
@@ -43,6 +45,7 @@ import type { SessionPanels } from "@agentkib/session-ui";
 import type { SessionController } from "../../desktop-session-controller";
 import { useSessionResourceDraft } from "../../../../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
 import { useOutcomeDrafts } from "../../../../../../../../packages/session-ui/src/conversation/sessions/outcome-drafts";
+import type { ComposerControlsHandle } from "../../../../../../../../packages/session-ui/src/conversation/sessions/session-composer-controls";
 
 const doubles = vi.hoisted(() => ({
   session: {} as Partial<SessionController>,
@@ -51,6 +54,7 @@ const doubles = vi.hoisted(() => ({
   runSessionAction: vi.fn(),
   navigate: vi.fn(),
   upload: vi.fn(),
+  flushModelDraft: vi.fn<NonNullable<ComposerControlsHandle["flushModelDraft"]>>(),
   resumeCommand: vi.fn(),
 }));
 vi.mock("../../desktop-session-navigation", () => ({ useSessionNavigate: () => doubles.navigate }));
@@ -73,23 +77,32 @@ vi.mock("@agentkib/session-ui", async (importOriginal) => ({
   SessionContextUsageGauge: () => null,
   SessionComposerControls: ({
     action,
+    controlsRef,
     setResources,
   }: {
     action: ReactNode;
+    controlsRef: Ref<ComposerControlsHandle>;
     setResources: (resources: SessionResource[]) => void;
-  }) => (
-    <>
-      <button
-        type="button"
-        onClick={() =>
-          setResources([{ id: "file", kind: "file", name: "README", available: true }])
-        }
-      >
-        Reference file
-      </button>
-      {action}
-    </>
-  ),
+  }) => {
+    useImperativeHandle(controlsRef, () => ({
+      open: () => false,
+      plan: () => false,
+      flushModelDraft: doubles.flushModelDraft,
+    }));
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            setResources([{ id: "file", kind: "file", name: "README", available: true }])
+          }
+        >
+          Reference file
+        </button>
+        {action}
+      </>
+    );
+  },
 }));
 
 function deferred<T>() {
@@ -271,6 +284,69 @@ describe("composer sending shortcuts", () => {
       expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
       expect(doubles.runSessionAction).not.toHaveBeenCalled();
       expect(input).toHaveValue(report);
+    },
+  );
+
+  it.each(
+    ["/effort", "/model", "/goal"].flatMap((draft) =>
+      [true, false].map((queueAvailable) => ({ draft, queueAvailable })),
+    ),
+  )(
+    "keeps a compacting panel command out of all follow-up inputs ($draft, queue=$queueAvailable)",
+    async ({ draft, queueAvailable }) => {
+      doubles.session.access = {
+        ...doubles.session.access!,
+        status: "approved",
+        device: { ...doubles.session.access!.device, advancedControl: true },
+      } as SessionController["access"];
+      doubles.session.canSend = false;
+      doubles.session.live = {
+        ...doubles.session.live!,
+        activity: "compacting",
+        status: "running",
+        executionMode: "codex-managed",
+        executionLocation: "agentkib",
+        turnId: "turn",
+        sendEnabled: false,
+      };
+      doubles.session.capabilities = {
+        ...doubles.session.capabilities!,
+        features: {
+          ...doubles.session.capabilities!.features,
+          "settings-state": { available: true },
+          goal: { available: true },
+          "queue-add": { available: queueAvailable },
+        },
+      };
+
+      const view = renderComposer(draft, "queue");
+      await act(async () => {});
+      const primary = () =>
+        view.form.querySelector<HTMLButtonElement>('[data-slot="composer-primary-action"]')!;
+      fireEvent.keyDown(view.input, { key: "Escape" });
+      // Test normal submit, reverse follow-up, and the rendered main action.
+      await act(async () => {
+        fireEvent.keyDown(view.input, { key: "Enter" });
+        fireEvent.keyDown(view.input, { key: "Enter", ctrlKey: true });
+        fireEvent.click(primary());
+      });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(view.input).toHaveValue(draft);
+      expect(view.form).toHaveAttribute("data-send-state", "blocked");
+      expect(primary()).toBeDisabled();
+
+      fireEvent.change(view.input, { target: { value: "Ordinary follow-up" } });
+      await act(async () => fireEvent.keyDown(view.input, { key: "Enter" }));
+      if (queueAvailable) {
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+          text: "Ordinary follow-up",
+        });
+        expect(view.input).toHaveValue("");
+      } else {
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+        expect(view.input).toHaveValue("Ordinary follow-up");
+      }
     },
   );
 
@@ -708,7 +784,10 @@ describe("composer sending shortcuts", () => {
         questions: [],
       } as SessionController["live"];
       const { input } = renderComposer("Draft message", preference);
-      const label = action === "steer" ? sessionCopy["en-US"].steer : sessionCopy["en-US"].queueAdd;
+      const label =
+        action === "steer"
+          ? sessionCopy["en-US"].steer
+          : composerSendStateCopy["en-US"].queueAddUnverified;
       const send = await screen.findByRole("button", { name: label });
       expect(send).toBeEnabled();
       expect(screen.queryByRole("button", { name: sessionCopy["en-US"].advanced })).toBeNull();
@@ -749,7 +828,13 @@ describe("composer sending shortcuts", () => {
       existingDevinQueue(paused);
       const { input } = renderComposer();
       await screen.findByText("Already waiting");
-      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      expect(
+        screen.getByRole("button", {
+          name: paused
+            ? composerSendStateCopy["en-US"].queueAddPaused
+            : sessionCopy["en-US"].queueAdd,
+        }),
+      ).toBeEnabled();
       fireEvent.keyDown(input, { key: "Enter" });
       await waitFor(() => expect(input).toHaveValue(""));
       expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
@@ -1648,6 +1733,190 @@ describe("composer sending shortcuts", () => {
     expect(doubles.control).not.toHaveBeenCalled();
   });
 
+  it("keeps a freshly handed-off manual first draft for an explicit send", async () => {
+    grantWorkspaceReferences();
+    offerNewSessionDraft(
+      "session",
+      { text: "Send only by hand", files: [] },
+      Date.now(),
+      pendingScope("", "device"),
+    );
+    render(<SessionComposer />);
+    const input = screen.getByRole("textbox", { name: "Message" });
+    expect(input).toHaveValue("Send only by hand");
+    expect(doubles.control).not.toHaveBeenCalled();
+    await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+    expect(doubles.control).toHaveBeenCalledOnce();
+    expect(input).toHaveValue("");
+  });
+
+  it("does not carry a first-send grant into a new host boot", async () => {
+    doubles.session.access = { ...doubles.session.access!, bootId: "old-boot" };
+    doubles.session.canSend = false;
+    offerNewSessionDraft("session", { text: "Draft from old boot", files: [] });
+    const { rerender } = render(<SessionComposer />);
+    const input = screen.getByRole("textbox", { name: "Message" });
+    expect(input).toHaveValue("Draft from old boot");
+
+    doubles.session.access = { ...doubles.session.access, bootId: "new-boot" };
+    doubles.session.canSend = true;
+    await act(async () => rerender(<SessionComposer />));
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(input).toHaveValue("Draft from old boot");
+  });
+
+  it.each([false, true])(
+    "revokes an automatic first send when history is added, even if removed (%s)",
+    async (removed) => {
+      grantWorkspaceReferences();
+      Object.assign(doubles.session.access!, { historySearch: true, historySearchScope: "quotes" });
+      doubles.session.canSend = false;
+      offerNewSessionDraft("session", { text: "First message with later context", files: [] });
+      const { rerender } = render(<SessionComposer />);
+      const input = screen.getByRole("textbox", { name: "Message" });
+      expect(input).toHaveValue("First message with later context");
+      expect(doubles.control).not.toHaveBeenCalled();
+
+      doubles.session.historyReferences = [
+        {
+          title: "Earlier thread",
+          agent: "codex",
+          kind: "assistant",
+          toolName: null,
+          content: "A later quote",
+          reference: {
+            sessionId: "source",
+            recordId: "message",
+            chunkId: "chunk",
+            sourceRevision: "1",
+            start: 0,
+            end: 13,
+            contentHash: "fixture-hash",
+          },
+        },
+      ];
+      await act(async () => rerender(<SessionComposer />));
+      expect(
+        screen.getByRole("button", { name: "Remove reference: Earlier thread" }),
+      ).toBeVisible();
+      if (removed) doubles.session.historyReferences = [];
+      doubles.session.canSend = true;
+      await act(async () => rerender(<SessionComposer />));
+
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(input).toHaveValue("First message with later context");
+      if (!removed)
+        expect(screen.getByLabelText("Message preview")).toHaveTextContent("A later quote");
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(doubles.control).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([59_999, 60_000, 70_000])(
+    "checks the original first-send expiry when delivery first becomes possible (%d ms)",
+    async (elapsed) => {
+      const writtenAt = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(writtenAt);
+      try {
+        doubles.session.canSend = false;
+        offerNewSessionDraft("session", { text: "First message", files: [] });
+        const { rerender } = render(<SessionComposer />);
+        const input = screen.getByRole("textbox", { name: "Message" });
+        expect(takeNewSessionDraft("session")).toBeUndefined();
+        expect(input).toHaveValue("First message");
+        expect(doubles.control).not.toHaveBeenCalled();
+
+        clock.mockReturnValue(writtenAt + elapsed);
+        doubles.session.canSend = true;
+        await act(async () => rerender(<SessionComposer />));
+        expect(doubles.control).toHaveBeenCalledTimes(elapsed < 60_000 ? 1 : 0);
+        if (elapsed >= 60_000) {
+          expect(input).toHaveValue("First message");
+          await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+        }
+        expect(doubles.control).toHaveBeenCalledTimes(1);
+        expect(input).toHaveValue("");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("preserves the first draft and its uploaded attachment after its grant expires", async () => {
+    const writtenAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(writtenAt);
+    const upload = deferred<UploadedAttachment>();
+    try {
+      const file = new File(["abc"], "first.png", { type: "image/png" });
+      doubles.upload.mockReturnValue(upload.promise);
+      offerNewSessionDraft("session", { text: "First image", files: [file] });
+      render(<SessionComposer />);
+      const input = screen.getByRole("textbox", { name: "Message" });
+      expect(input).toHaveValue("First image");
+      expect(doubles.control).not.toHaveBeenCalled();
+      clock.mockReturnValue(writtenAt + 60_000);
+      await act(async () => upload.resolve({ ...attachment, id: "written-image" }));
+      expect(doubles.control).not.toHaveBeenCalled();
+      expect(input).toHaveValue("First image");
+      expect(screen.getByRole("listitem", { name: "first.png" })).toBeVisible();
+
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith(
+        "send",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { attachmentIds: ["written-image"] },
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([59_999, 60_000])(
+    "rechecks first-send expiry after waiting for settings (%d ms)",
+    async (elapsed) => {
+      grantWorkspaceReferences();
+      const writtenAt = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(writtenAt);
+      const settings = deferred<boolean>();
+      doubles.flushModelDraft.mockReturnValueOnce(settings.promise);
+      try {
+        offerNewSessionDraft("session", { text: "First message after settings", files: [] });
+        render(<SessionComposer />);
+        const input = screen.getByRole("textbox", { name: "Message" });
+        expect(doubles.flushModelDraft).toHaveBeenCalledOnce();
+        expect(doubles.control).not.toHaveBeenCalled();
+
+        clock.mockReturnValue(writtenAt + elapsed);
+        await act(async () => settings.resolve(true));
+        if (elapsed < 60_000) {
+          expect(doubles.control).toHaveBeenCalledExactlyOnceWith(
+            "send",
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            expect.objectContaining({
+              draft: expect.objectContaining({
+                message: "First message after settings",
+                preserveText: false,
+              }),
+            }),
+          );
+        } else {
+          expect(doubles.control).not.toHaveBeenCalled();
+          expect(input).toHaveValue("First message after settings");
+          await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+          expect(doubles.control).toHaveBeenCalledOnce();
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it("shows a delayed in-place spinner on the send button when sending takes over 300ms", async () => {
     const pendingSend = deferred<boolean>();
     doubles.control.mockReturnValueOnce(pendingSend.promise);
@@ -1735,7 +2004,14 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     reason?: string;
     includeSchedule?: boolean;
     continueAt?: number | null;
-    features?: Record<string, { available: boolean; reason?: string }>;
+    features?: Record<
+      string,
+      {
+        available: boolean;
+        reason?: string;
+        attachmentKinds?: { image?: boolean; files?: boolean };
+      }
+    >;
     locale?: "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
     queueData?: QueueFixture["data"];
   } = {}) {
@@ -1822,8 +2098,9 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         },
       } as unknown as SessionController["capabilities"],
       client: {
-        ...doubles.session.client,
         sessionQueue,
+        uploadAttachment: doubles.upload,
+        request: vi.fn(),
       } as unknown as SessionController["client"],
     };
     const resolveQueue = async (override?: Partial<QueueFixture>) => {
@@ -1840,6 +2117,33 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     };
     return { sessionQueue, resolveQueue };
   }
+
+  it("keeps a first draft manual while a serial backlog owns the send action", async () => {
+    const { resolveQueue } = setupManagedQueueSession({
+      agent: "devin",
+      executionMode: "devin-print",
+      status: "idle",
+      paused: false,
+      queueData: [{ id: "existing", text: "Earlier work", status: "pending" }],
+    });
+    doubles.session.access = { ...doubles.session.access!, bootId: "boot" };
+    doubles.session.canSend = false;
+    offerNewSessionDraft("session", { text: "First message", files: [] });
+    const { rerender } = render(<SessionComposer />);
+    await resolveQueue();
+    doubles.session.canSend = true;
+    await act(async () => rerender(<SessionComposer />));
+
+    const input = screen.getByRole("textbox", { name: "Message" });
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    expect(input).toHaveValue("First message");
+
+    await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+      text: "First message",
+    });
+  });
 
   it.each([
     ["zh-CN", "恢复队列", "发送"],
@@ -1908,7 +2212,99 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         fireEvent.click(finalResume);
         await Promise.resolve();
       });
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
+    },
+  );
+
+  it.each([
+    ["codex", "codex-managed"],
+    ["claude-code", "claude-managed"],
+  ] as const)(
+    "keeps the %s submit control safe during upload failure and retry",
+    async (agent, executionMode) => {
+      const first = deferred<UploadedAttachment>();
+      const retry = deferred<UploadedAttachment>();
+      const second = deferred<UploadedAttachment>();
+      const image = new File(["image"], "image.png", { type: "image/png" });
+      const extra = new File(["extra"], "extra.png", { type: "image/png" });
+      const uploaded = {
+        ...attachment,
+        id: "image-id",
+        name: image.name,
+        mime: image.type,
+        size: image.size,
+      };
+      doubles.upload
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(retry.promise)
+        .mockReturnValueOnce(second.promise);
+      const { resolveQueue } = setupManagedQueueSession({
+        agent,
+        executionMode,
+        status: "running",
+        paused: false,
+        queueData: [],
+        features: {
+          "queue-add": { available: true, attachmentKinds: { image: true, files: false } },
+        },
+      });
+      render(<SessionComposer />);
+      await resolveQueue();
+      const editor = screen.getByRole("textbox", { name: "Message" });
+      const form = editor.closest("form")!;
+      const queueButton = () =>
+        screen.getByRole("button", { name: "Queue for automatic execution" });
+      const select = (file: File) =>
+        fireEvent.change(screen.getByLabelText("Add attachments", { selector: "input" }), {
+          target: { files: [file] },
+        });
+      const assertBlocked = () => {
+        const submit = within(form).getByRole("button", { name: "Send" });
+        expect(submit).toHaveAttribute("type", "submit");
+        expect(submit).toBeDisabled();
+        fireEvent.click(submit);
+        fireEvent.keyDown(editor, { key: "Enter" });
+        fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+        fireEvent.submit(form);
+        expect(doubles.control).not.toHaveBeenCalled();
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+      };
+
+      fireEvent.change(editor, { target: { value: "Draft" } });
+      expect(queueButton()).toBeEnabled();
+      select(image);
+      expect(doubles.upload).toHaveBeenCalledExactlyOnceWith(
+        "session",
+        image,
+        expect.any(Function),
+        expect.any(AbortSignal),
+      );
+      // The main control was submit before the upload, and remains submit before any response.
+      expect(within(form).getByRole("button", { name: "Send" })).toBeDisabled();
+      await act(async () => first.reject(new Error("upload failed")));
+      assertBlocked();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+      expect(doubles.upload.mock.calls[1]?.[1]).toBe(image);
+      assertBlocked();
+      await act(async () => retry.resolve(uploaded));
+      expect(queueButton()).toBeEnabled();
+
+      select(extra);
+      await act(async () => second.reject(new Error("upload failed")));
+      assertBlocked();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop" })));
+      expect(doubles.control).toHaveBeenCalledExactlyOnceWith("stop");
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Remove attachment: extra.png" })),
+      );
+      expect(queueButton()).toBeEnabled();
+      await act(async () => fireEvent.click(queueButton()));
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
+        text: "Draft",
+        attachmentIds: [uploaded.id],
+      });
+      expect(doubles.control).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -2047,7 +2443,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           resumeDone.resolve({ accepted: true });
           await resumeDone.promise;
         });
-        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
 
         // Switching sessions during cooling immediately clears cooldown on the next already-paused session.
         const s2 = setupManagedQueueSession({
@@ -2177,7 +2573,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     fireEvent.mouseDown(nextResume);
     await act(async () => fireEvent.click(nextResume));
-    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   });
 
   it("preserves the first press when the same paused schedule briefly disappears", async () => {
@@ -2197,7 +2593,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     expect(resume).toBeEnabled();
     fireEvent.mouseUp(resume);
     await act(async () => fireEvent.click(resume));
-    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   });
 
   it("withdraws queue resume when the live writer is explicitly read-only", async () => {
@@ -3038,7 +3434,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         resumeDone.resolve({ accepted: true });
         await resumeDone.promise;
       });
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
     } finally {
       vi.useRealTimers();
     }

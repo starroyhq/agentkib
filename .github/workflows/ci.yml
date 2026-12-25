@@ -139,6 +139,10 @@ jobs:
           trap check_startup_fixtures EXIT
           pnpm --filter @agentkib/desktop exec vitest run --project=desktop --shard=${{ matrix.shard }}/2
 
+      - name: Execute protected delivery consumer audit
+        if: matrix.shard == 1
+        run: node apps/desktop/scripts/audit-read-delivery-consumers.mjs
+
   safety:
     name: Serial filesystem and MCP tests
     needs: changes

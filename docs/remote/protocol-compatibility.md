@@ -51,6 +51,8 @@ HTTP 失败携带固定错误码。控制请求可附带 `controlOutcome`，以�
 
 失败响应可以附带登记过的 `reason`。契约里的 `http.reasonFor` 指明这个原因所配对的旧 `error`；桌面桥和 Web API 通过 `ApiError.reason` 读取。主机运行时读取到达时限时，响应为 504、`error=outcome_unknown`、`reason=runtime_read_timeout`。历史索引到达时限时，响应为 408、`error=history_request_cancelled`、`reason=history_read_timeout`。切换界面中止历史读取时，响应只有 `history_request_cancelled`。新的客户端先判断 `controlOutcome`，再按 `reason` 或 `error` 选择恢复条件。
 
+受保护的队列与能力读取有一条扩展规则。宿主可为明确拒绝附带结构化读取凭证，公开响应的 `error` 和状态仍按已有语义分类。拒因与公开码不同时，`reason` 保留宿主验证过的不透明原码。客户端以公开状态和 `error` 判断失效，对未登记的 `reason` 使用通用提示。异常文本、路径及来源标识不属于此扩展。能力仍可用正常响应表达当前功能不可用，相关 `available` 为 `false`，原因沿用同一来源拒因。
+
 审批或回答已失效时，宿主继续返回 HTTP 409 和 `interaction_expired`。只有 Provider 明确报告这项已在别处处理，或宿主已接受同会话、同轮次、同等待项的另一份决定，才附带 `interaction-handled-elsewhere`。通用失效仍沿用现有原因。客户端可刷新等待项状态，原决定不自动重发。旧客户端沿用 `interaction_expired` 的处理，旧宿主省略新原因。共享样例见 [interaction-refusals.json](../../packages/runtime-protocol/test/fixtures/interaction-refusals.json)。
 
 会话历史 `GET /events` 保留 500 `request_failed`，可在 `reason` 提供该读取的固定原因。原生会话正忙时可附 `session-busy`，让客户端保留当前历史并提示稍后重读。短暂读取争用使用已有的 409 `operation_busy`，分页游标陈旧仍使用 409 `stale_cursor`。TLS v1 仍使用 `request-failed`，可附相同的读取原因。 若同一会话的转录路径已切换，保留原来的 500 `request_failed`，附 `TRANSCRIPT_CURSOR_STALE` 供新客户端从最新页重读。普通无效游标仍用 `TRANSCRIPT_CURSOR_INVALID`，文件暂缺时可刷新后重新解析来源。历史请求上的 `antigravity-acp-disabled` 表示该记录没有可用的本地历史，目录来源健康仍按本地读取结果判断。DSH 可在成功读出的历史页中通过 `warnings` 标明插件离线或缓存内容；核实的空页不会附这类告警。
@@ -78,6 +80,10 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 桌面与共享 Runtime 通过独立的 `acp-queued-attachments-v1` 协商。桌面在内部能力查询中声明 `queueAttachmentVersion: 1`，Runtime 仅在收到声明后返回排队附件类型。旧壳没有固定原请求的能力，两种入口均不能凭 `allowQueue` 或纯文字握手排入未固定的文件。手机、配对 Web 沿用原动作字段。
 
 显式 `queue-add` 和已协商的 `send`（`allowQueue: true`）都沿用 `attachmentIds`，可只带附件。宿主核对设备权限和附件归属，派发时重新核对附件和原生能力。任一附件不可用时，整条消息不派发，不能只发正文。待发项沿用 `hasAttachments: true` 和 `actions`，未派发的附件项可用 `queue-delete` 撤回，不能用 `queue-update` 编辑。队列预览不返回附件 ID 或本机路径。见[共享样例](../../packages/runtime-protocol/test/fixtures/acp-queue-attachments.json)。
+
+### Antigravity 队列归档
+
+`GET /managed/queue` 可在 Antigravity 队列项上返回 `archived: true`。归档项保留原队项号和正文预览，使用现有的 `status: "unknown"`。归档项不参与派送、重排、编辑、重试或引导。`actions.delete.available: true` 表示当前已认证的查看设备可以通过 `queue-delete` 作废该项。宿主在提交时再次核对设备和归档原件。作废后列表移除此项，宿主保留原始记录。旧客户端可忽略归档标志，继续按现有状态与动作声明处理。预览仍省略本机路径和设备标识。
 
 ### 点击发送时的工作区和会话绑定
 
@@ -141,6 +147,10 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 宿主准备好移交时，可在项目 Agent 能力中声明 `lead-transfer`，并为当前主控投影可选的 `transferRevision`。请求在 `POST /api/web/v1/managed/project-agent` 使用 `operation: "lead-transfer"`，携带源会话、目标会话、请求号和用户确认时的主控代次。换键与成功回执在同一账本事务内写入。断线后先查同号回执。旧宿主省略能力和修订字段，协议版本沿用原值。
 
 失败响应的 `error` 和可选 `reason` 均使用已登记的代码。新指派 POST 按现有控制请求发送 `X-AgentKib-Protocol`，并可加 `?operation=lead-assign-workers` 以便早期拒绝也返回结果阶段。`controlOutcome: "not-dispatched"` 表示确认未登记。若是 `"unknown"` 或没有收到可信回执，只重新读项目 Agent 状态核对这批 Worker 的归属，勿自动重发。原来的 `GET /api/web/v1/managed/project-agent?sessionId=…` 继续返回项目 Agent 状态。 [共享样例](../../packages/runtime-protocol/test/fixtures/remote-contract.json)
+
+## Worker 入准重试时间
+
+项目 Agent 概览里的 `lead.workers[].admissionRetryAt` 可选，使用 Unix epoch 毫秒。它表示宿主下次可能自动复核该工位的最早时刻。只读请求和管理操作返回的概览若携带重试时间，同一回应里的 `hostNow` 与所有工位截止时间使用同一次宿主时钟采样。客户端以收到该概览的单调时间为起点递减。缺少任一时间字段或截止时间已过时，隐藏重试提示。此值仅供展示，不授予派工或接回资格。宿主重启后重新观测，不保留上一次重试时间。旧客户端可忽略此字段。
 
 ## 继续 Worker 的上一件任务
 

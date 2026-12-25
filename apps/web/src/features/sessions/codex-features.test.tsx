@@ -7,6 +7,7 @@ import {
   WebClient,
   type SessionCapabilities,
   type SessionSettings,
+  type SessionQueue,
   type UploadedAttachment,
 } from "@agentkib/web-client";
 import { SessionTools } from "@/features/conversation/features/sessions/web-session-operations";
@@ -17,6 +18,10 @@ import { dictionaries } from "@/features/conversation/i18n";
 import { sessionCopyForSurface, sessionReason } from "@/features/conversation/session-copy";
 import { webLayoutCopy } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
+import {
+  nextQueueObservationOrder,
+  recordCapabilityRead,
+} from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-order";
 import { useSessionResourceDraft } from "../../../../../packages/session-ui/src/conversation/sessions/session-resource-draft";
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("@/features/conversation/web-session-context", () => ({
@@ -24,6 +29,13 @@ vi.mock("@/features/conversation/web-session-context", () => ({
 }));
 const sessionMock = vi.mocked(useSession);
 let state: ReturnType<typeof useSession>;
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { resolve, promise };
+}
 const uploaded: UploadedAttachment = {
   id: "opaque-id",
   name: "image.png",
@@ -88,6 +100,160 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
+it("keeps a same-binding queue read-only after handback and clears it on a workspace change", async () => {
+  state.current = { id: "s", agent: "codex", workspace_id: "w" } as typeof state.current;
+  state.access!.experimentalEnabled = true;
+  state.capabilities = {
+    ...state.capabilities!,
+    features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+  };
+  const read = vi.mocked(state.client.codexQueue);
+  const firstRead = deferred<SessionQueue>();
+  read.mockReturnValue(firstRead.promise);
+  const view = render(<SessionTools open />);
+  await act(async () =>
+    firstRead.resolve({
+      sessionId: "s",
+      paused: true,
+      data: [{ id: "q", text: "Visible before handback" }],
+    }),
+  );
+  expect(screen.getByText("Visible before handback")).toBeVisible();
+
+  state.capabilities = {
+    ...state.capabilities!,
+    features: {
+      ...state.capabilities!.features,
+      "queue-list": { available: false, reason: "session-released" },
+    },
+  };
+  view.rerender(<SessionTools open />);
+  expect(screen.getByText(/已交还，当前无法查看完整队列/)).toBeVisible();
+  expect(screen.getByText("Visible before handback")).toBeVisible();
+  expect(screen.getByText("排队已暂停")).toBeVisible();
+  expect(screen.getByRole("button", { name: "移除" })).toBeDisabled();
+  act(() => publishSessionInvalidation(state.client, "s", ["queue", "receipts", "ownership"]));
+  expect(read).toHaveBeenCalledOnce();
+
+  const refreshed = deferred<SessionQueue>();
+  read.mockReturnValueOnce(refreshed.promise);
+  const recovered = {
+    ...state.capabilities,
+    features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+  };
+  recordCapabilityRead(recovered, nextQueueObservationOrder());
+  state.capabilities = recovered;
+  view.rerender(<SessionTools open />);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(/上次读取/)).toBeVisible();
+  const remove = screen.getByRole("button", { name: "移除" });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+
+  state.current = { ...state.current!, workspace_id: "other" };
+  state.capabilities = {
+    ...recovered,
+    features: { "queue-list": { available: false, reason: "session-released" } },
+  };
+  view.rerender(<SessionTools open />);
+  await act(async () =>
+    refreshed.resolve({
+      sessionId: "s",
+      data: [{ id: "late", text: "Late previous workspace item" }],
+    }),
+  );
+  expect(screen.queryByText("Visible before handback")).not.toBeInTheDocument();
+  expect(screen.queryByText("Late previous workspace item")).not.toBeInTheDocument();
+  expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("reads a personal waiting item once when both queue surfaces are open during recovery", async () => {
+  state.current = { id: "s", agent: "codex", workspace_id: "w" } as typeof state.current;
+  state.live = {
+    ...state.live!,
+    sessionId: "s",
+    executionMode: "codex-managed",
+    status: "idle",
+  };
+  state.access!.experimentalEnabled = true;
+  state.access!.device = {
+    ...state.access!.device!,
+    accessMode: "full",
+    advancedControl: true,
+    send: true,
+  };
+  state.capabilities = {
+    ...state.capabilities!,
+    features: { "queue-list": { available: false, reason: "session-released" } },
+  };
+  const read = vi.mocked(state.client.codexQueue);
+  const recovered = deferred<SessionQueue>();
+  read.mockReturnValue(recovered.promise);
+  const view = () => (
+    <>
+      <SessionComposer />
+      <SessionTools open />
+    </>
+  );
+  const { rerender } = render(view());
+  expect(read).not.toHaveBeenCalled();
+
+  const waiting = {
+    ...state.capabilities,
+    features: { "queue-list": { available: true } },
+  };
+  recordCapabilityRead(waiting, nextQueueObservationOrder());
+  state.capabilities = waiting;
+  rerender(view());
+  expect(read).toHaveBeenCalledOnce();
+  await act(async () =>
+    recovered.resolve({
+      sessionId: "s",
+      data: [
+        {
+          id: "q",
+          status: "pending",
+          text: "Wait for the external owner",
+          reason: "codex-waiting-for-owner",
+        },
+      ],
+    }),
+  );
+  expect(screen.getByText("Wait for the external owner")).toBeVisible();
+
+  for (let i = 0; i < 3; i += 1) {
+    act(() => publishSessionInvalidation(state.client, "s", ["capabilities", "ownership"]));
+    state.capabilities = { ...waiting };
+    recordCapabilityRead(state.capabilities, nextQueueObservationOrder());
+    rerender(view());
+  }
+  expect(read).toHaveBeenCalledOnce();
+  expect(screen.getByText("Wait for the external owner")).toBeVisible();
+});
+
+it("describes an empty partial response when the device has no composer", async () => {
+  state.current = { id: "s", agent: "codex", workspace_id: "w" } as typeof state.current;
+  state.live = { ...state.live!, sessionId: "s", executionMode: "codex-managed" };
+  state.access!.experimentalEnabled = true;
+  state.access!.device = {
+    ...state.access!.device!,
+    advancedControl: true,
+    send: false,
+  };
+  state.capabilities!.features["queue-list"] = { available: true };
+  const read = vi.mocked(state.client.codexQueue);
+  const listed = deferred<SessionQueue>();
+  read.mockReturnValue(listed.promise);
+  render(<SessionTools open />);
+  expect(read).toHaveBeenCalledOnce();
+  expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+  await act(async () => listed.resolve({ sessionId: "s", data: [] }));
+  expect(screen.getByText("暂时无法查看完整队列。")).toBeVisible();
+  expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+});
+
 describe("Codex composer", () => {
   it("keeps limited-device model changes in operations and Plan out of the panel", async () => {
     state.current = { id: "s", agent: "codex" } as typeof state.current;
@@ -1076,6 +1242,10 @@ it.each(["same-origin", "lan-http"] as const)(
   async (transport) => {
     const lan = transport === "lan-http";
     const reason = "codex-waiting-for-owner";
+    const initialRead = deferred<SessionQueue>();
+    const refreshRead = deferred<SessionQueue>();
+    const deleteAction = deferred<Awaited<ReturnType<typeof state.runSessionAction>>>();
+    vi.mocked(state.runSessionAction).mockReturnValueOnce(deleteAction.promise);
     state = {
       ...state,
       current: {
@@ -1106,34 +1276,48 @@ it.each(["same-origin", "lan-http"] as const)(
         connection: lan
           ? { type: transport, origin: "http://192.168.1.20:1422" }
           : { type: transport },
-        codexQueue: vi.fn().mockResolvedValue({
-          sessionId: "s",
-          data: [
-            {
-              id: "waiting",
-              text: "Next message",
-              status: "pending",
-              reason,
-              actions: { update: { available: false, reason }, delete: { available: true } },
-            },
-          ],
-        }),
+        codexQueue: vi
+          .fn()
+          .mockReturnValueOnce(initialRead.promise)
+          .mockReturnValueOnce(refreshRead.promise),
       }),
       refresh: vi.fn(),
     };
     render(<SessionTools open />);
-    const waiting = await screen.findByText("等待 ChatGPT 放开会话");
+    await act(async () =>
+      initialRead.resolve({
+        sessionId: "s",
+        data: [
+          {
+            id: "waiting",
+            text: "Next message",
+            status: "pending",
+            reason,
+            actions: { update: { available: false, reason }, delete: { available: true } },
+          },
+        ],
+      }),
+    );
+    const waiting = screen.getByText("等待 ChatGPT 放开会话");
     expect(waiting).toHaveAttribute("role", "status");
     expect(screen.getByText("Next message")).toBeVisible();
     expect(screen.getByRole("button", { name: "修改" })).toBeDisabled();
     const remove = screen.getByRole("button", { name: "移除" });
     expect(remove).toBeEnabled();
-    fireEvent.click(remove);
-    await waitFor(() =>
-      expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
-        queuedSubmissionId: "waiting",
-      }),
-    );
+    await act(async () => {
+      fireEvent.click(remove);
+      deleteAction.resolve({ accepted: true });
+    });
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
+      queuedSubmissionId: "waiting",
+    });
+    expect(vi.mocked(state.client.codexQueue)).toHaveBeenCalledTimes(2);
+    await act(async () => refreshRead.resolve({ sessionId: "s", data: [] }));
+    expect(screen.queryByText("Next message")).not.toBeInTheDocument();
+    expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+    const partial = screen.queryByText("暂时无法查看完整队列。");
+    if (lan) expect(partial).not.toBeInTheDocument();
+    else expect(partial).toBeVisible();
   },
 );
 

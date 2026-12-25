@@ -10,14 +10,65 @@
 }
 
 @supports (color: oklch(from red min(l, 0.58) c h)) {
-  [data-slot="composer-primary-action"]:not([data-kind="resume"]) {
+  [data-slot="composer-primary-action"]:not([data-kind="resume"]):not([data-send-mode]) {
     /* Keep the theme hue while preserving contrast with the fixed white glyph. */
     --action-background: oklch(from var(--action-color) min(l, 0.58) c h);
   }
 }
 
-[data-slot="composer-primary-action"]:not([data-kind="resume"]):enabled:hover {
+[data-slot="composer-primary-action"]:not([data-kind="resume"]):not(
+    [data-send-mode]
+  ):enabled:hover {
   background-color: color-mix(in oklab, var(--action-background) 88%, black);
+}
+
+/* Four-state send presentation: queue-add (slate-indigo) and steer (teal). */
+[data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled {
+  --action-background: #1d4ed8;
+  background-color: var(--action-background);
+  color: #ffffff;
+}
+
+[data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled:hover {
+  --action-background: #1e40af;
+  background-color: var(--action-background);
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled {
+  --action-background: #60a5fa;
+  background-color: var(--action-background);
+  color: #0f172a;
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled:hover {
+  --action-background: #93c5fd;
+  background-color: var(--action-background);
+}
+
+[data-slot="composer-primary-action"][data-send-mode="steer"]:enabled {
+  --action-background: #0f766e;
+  background-color: var(--action-background);
+  color: #ffffff;
+}
+
+[data-slot="composer-primary-action"][data-send-mode="steer"]:enabled:hover {
+  --action-background: #115e59;
+  background-color: var(--action-background);
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-send-mode="steer"]:enabled {
+  --action-background: #2dd4bf;
+  background-color: var(--action-background);
+  color: #0b1615;
+}
+
+:where(.dark, [data-theme="dark"])
+  [data-slot="composer-primary-action"][data-send-mode="steer"]:enabled:hover {
+  --action-background: #5eead4;
+  background-color: var(--action-background);
 }
 
 /* P31 / U313: amber Resume queue primary circle button (100% solid). */
@@ -112,6 +163,68 @@
   outline-offset: 2px;
 }
 
+/* Four-state inline status bar inside the composer shell. */
+[data-slot="composer-send-state"] {
+  color: var(--muted-foreground);
+  transition: color var(--motion-fast, 150ms) var(--motion-ease-standard, ease-out);
+}
+
+[data-slot="composer-send-state"][data-tone="info"] {
+  color: #1d4ed8;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="info"] {
+  color: #93c5fd;
+}
+
+[data-slot="composer-send-state"][data-tone="teal"] {
+  color: #0f766e;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="teal"] {
+  color: #5eead4;
+}
+
+[data-slot="composer-send-state"][data-tone="amber"] {
+  color: #92400e;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="amber"] {
+  color: #fcd34d;
+}
+
+[data-slot="composer-send-state"][data-tone="red"] {
+  color: #b91c1c;
+}
+
+:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="red"] {
+  color: #fca5a5;
+}
+
+[data-slot="composer-send-state-dot"] {
+  background-color: currentColor;
+}
+
+[data-slot="composer-send-state-dot"][data-pulse] {
+  animation: composer-send-state-pulse 1.8s ease-in-out infinite;
+}
+
+[data-slot="composer-send-state-hint"] {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+  color: currentColor;
+}
+
+@keyframes composer-send-state-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
 @media (prefers-contrast: more) {
   [data-slot="composer-primary-action"][data-kind="resume"] {
     --action-background: #92400e;
@@ -143,6 +256,68 @@
     border: 1.5px solid #fbbf24;
     opacity: 1;
   }
+
+  [data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled {
+    --action-background: #1e3a8a;
+    background-color: var(--action-background);
+    color: #ffffff;
+    border: 1.5px solid #1e3a8a;
+  }
+
+  :where(.dark, [data-theme="dark"])
+    [data-slot="composer-primary-action"][data-send-mode="queue-add"]:enabled {
+    --action-background: #93c5fd;
+    background-color: var(--action-background);
+    color: #0b0b0c;
+    border: 1.5px solid #60a5fa;
+  }
+
+  [data-slot="composer-primary-action"][data-send-mode="steer"]:enabled {
+    --action-background: #115e59;
+    background-color: var(--action-background);
+    color: #ffffff;
+    border: 1.5px solid #115e59;
+  }
+
+  :where(.dark, [data-theme="dark"])
+    [data-slot="composer-primary-action"][data-send-mode="steer"]:enabled {
+    --action-background: #5eead4;
+    background-color: var(--action-background);
+    color: #0b0b0c;
+    border: 1.5px solid #2dd4bf;
+  }
+
+  [data-slot="composer-send-state"][data-tone="info"] {
+    color: #1e3a8a;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="info"] {
+    color: #bfdbfe;
+  }
+
+  [data-slot="composer-send-state"][data-tone="teal"] {
+    color: #115e59;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="teal"] {
+    color: #99f6e4;
+  }
+
+  [data-slot="composer-send-state"][data-tone="amber"] {
+    color: #78350f;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="amber"] {
+    color: #fde68a;
+  }
+
+  [data-slot="composer-send-state"][data-tone="red"] {
+    color: #991b1b;
+  }
+
+  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="red"] {
+    color: #fecaca;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -150,7 +325,15 @@
     transition: none;
   }
 
+  [data-slot="composer-send-state"] {
+    transition: none;
+  }
+
   [data-slot="composer-resume-guard-ring"] {
     display: none;
+  }
+
+  [data-slot="composer-send-state-dot"][data-pulse] {
+    animation: none;
   }
 }

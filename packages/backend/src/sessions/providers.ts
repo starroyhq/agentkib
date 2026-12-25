@@ -61,6 +61,7 @@ import { SessionSubagents } from "../session-subagents";
 import type { HandoffProvider } from "./handoff-provider";
 import type { SessionHistoryContext, SessionHistoryProvider } from "./history-provider";
 import type { ReadStateProvider } from "./read-state-provider";
+import { validateClaudeControl } from "./validate/claude-code";
 
 type LegacyProviders = {
   codexSessionProvider(): SessionProviders["codex"];
@@ -68,6 +69,28 @@ type LegacyProviders = {
   devinSessionProvider(): SessionProviders["devin"];
   antigravitySessionProvider(): SessionProviders["antigravity"];
 };
+
+export function unavailableClaudeProvider(): SessionProviders["claude-code"] {
+  const reject = async () => {
+    throw new Error("claude-managed-unavailable");
+  };
+  return {
+    agent: "claude-code",
+    validateControl: validateClaudeControl,
+    createOperation: "create",
+    live: reject,
+    query: reject,
+    options: reject,
+    workspaceResources: reject,
+    create: reject,
+    settingsState: reject,
+    prepareSettings: reject,
+    control: reject,
+    updateSettings: reject,
+    contextUsage: reject,
+    queue: reject,
+  };
+}
 
 export function createSessionProviders(
   owner: LegacyProviders,

@@ -5,6 +5,11 @@ import {
   LOCAL_RUNTIME_PRESENCE,
 } from "@agentkib/backend/local-runtime-ipc";
 import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+} from "@agentkib/backend/read-delivery-ipc";
+import {
   BACKEND_INITIALIZE,
   TYPESCRIPT_READ_METHODS,
   TYPESCRIPT_PREFERENCE_METHODS,
@@ -41,6 +46,8 @@ import {
 } from "@agentkib/backend/migration";
 import { RUNTIME_METHODS, type RuntimeHandshakeResult } from "../generated/runtime-protocol";
 import {
+  hasPinnedRuntimeRequest,
+  requirePinnedRuntime,
   retryRuntimeQueueRead,
   RuntimeUnavailableError,
   type RuntimeHost,
@@ -173,6 +180,18 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
   }
 
   async request<TResult>(method: string, params: unknown): Promise<TResult> {
+    if (hasPinnedRuntimeRequest(method, params)) {
+      const boot = requirePinnedRuntime(
+        method === RUNTIME_METHODS.sessionRequest && this.#state === "ready"
+          ? this.#typescriptHandshake
+          : undefined,
+      );
+      // Recheck the selected backend after any readiness transition before handing
+      // the original condition and connection identity to its transport.
+      await this.#waitUntilReady();
+      requirePinnedRuntime(this.#typescriptHandshake, boot);
+      return this.typescript.request<TResult>(method, params, boot);
+    }
     const execute = async () => {
       await this.#waitUntilReady();
       return this.#dispatch<TResult>(method, params);
@@ -231,7 +250,10 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       method === RUNTIME_METHODS.quitWorkList ||
       method === RUNTIME_METHODS.quitWorkResume ||
       method === LOCAL_RUNTIME_PRESENCE ||
-      method === LOCAL_RUNTIME_AGENT_ACCOUNT
+      method === LOCAL_RUNTIME_AGENT_ACCOUNT ||
+      method === READ_DELIVERY_READ ||
+      method === READ_DELIVERY_PREPARE ||
+      method === READ_DELIVERY_CANCEL
     )
       return this.typescript.request<TResult>(method, params);
     if (method === NATIVE_CONTEXT) return this.typescript.request<TResult>(method, params);

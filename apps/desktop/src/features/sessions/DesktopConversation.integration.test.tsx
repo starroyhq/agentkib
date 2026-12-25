@@ -672,6 +672,7 @@ describe("desktop embedded conversation", () => {
         csrfToken: "local",
         bootId: "boot",
         experimentalEnabled: true,
+        sendAdmissionVersion: initial.sendAdmissionVersion,
         device: {
           id: "local",
           name: "Desktop",
@@ -1006,7 +1007,7 @@ describe("desktop embedded conversation", () => {
       },
     );
 
-    async function open(
+    function mountClaude(
       initial: Live,
       locale: "zh-CN" | "en-US" | "zh-Hant" | "ja-JP" = "zh-CN",
       adoptAvailable = false,
@@ -1034,9 +1035,173 @@ describe("desktop embedded conversation", () => {
           onSessionChange={vi.fn()}
         />,
       );
+      return fixture;
+    }
+
+    async function open(...args: Parameters<typeof mountClaude>) {
+      const fixture = mountClaude(...args);
       expect(await screen.findByText("Existing Claude history")).toBeVisible();
       return fixture;
     }
+
+    it.each([false, true])(
+      "keeps Claude host admission and the send button in agreement during a focus read (busy=%s)",
+      async (busy) => {
+        const locale = "en-US";
+        const words = conversationWords(locale);
+        const current: Live = { ...live(), sendAdmissionVersion: 1 };
+        const historyEntered = deferred<void>();
+        const liveEntered = deferred<void>();
+        const finishHistory = deferred<void>();
+        const finishLive = deferred<void>();
+        let foreground = false;
+        let fixture!: ReturnType<typeof mountClaude>;
+        await act(async () => {
+          fixture = mountClaude(current, locale, false, ({ bridge }) => {
+            const request = vi.mocked(bridge.request);
+            const original = request.getMockImplementation()!;
+            request.mockImplementation(async (path, body) => {
+              const operation = path.split("?")[0];
+              if (foreground && operation === "events") {
+                historyEntered.resolve();
+                await finishHistory.promise;
+              }
+              if (foreground && operation === "live") {
+                liveEntered.resolve();
+                await finishLive.promise;
+                if (busy) return { status: 409, body: { error: "operation_busy" } };
+              }
+              if (operation === "send")
+                return {
+                  status: 200,
+                  body: {
+                    accepted: true,
+                    requestId: (body as { requestId: string }).requestId,
+                    sessionId: current.sessionId,
+                    turnId: "fresh-turn",
+                  },
+                };
+              return original(path, body);
+            });
+          });
+        });
+        expect(screen.getByText("Existing Claude history")).toBeVisible();
+        const { bridge } = fixture;
+        const sent = () => vi.mocked(bridge.request).mock.calls.filter(([path]) => path === "send");
+        const draft = screen.getByRole("textbox", { name: words.message });
+        const text = "Keep the Claude draft while checking the connection";
+        act(() => fireEvent.change(draft, { target: { value: text } }));
+        const send = screen.getByRole("button", { name: words.send });
+        expect(send).toBeEnabled();
+
+        foreground = true;
+        try {
+          await act(async () => window.dispatchEvent(new Event("focus")));
+          await Promise.all([historyEntered.promise, liveEntered.promise]);
+          await act(async () => finishLive.resolve());
+          const disabled = send.hasAttribute("disabled");
+          await act(async () => fireEvent.click(send));
+          if (busy) {
+            expect(sent()).toHaveLength(0);
+            expect(draft).toHaveValue(text);
+            expect(disabled).toBe(true);
+          } else {
+            expect(disabled).toBe(false);
+            expect(sent()).toEqual([
+              ["send", expect.objectContaining({ sessionId: current.sessionId, text })],
+            ]);
+          }
+        } finally {
+          foreground = false;
+          await act(async () => {
+            finishLive.resolve();
+            finishHistory.resolve();
+          });
+        }
+      },
+    );
+
+    it("disables Claude send while a background workspace rebind awaits verification", async () => {
+      vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+      sessionStorage.clear();
+      const locale = "en-US";
+      const words = conversationWords(locale);
+      const current: Live = { ...live(), workspaceId: "workspace", sendAdmissionVersion: 1 };
+      const { bridge } = claudeBridge(current);
+      const request = vi.mocked(bridge.request);
+      const original = request.getMockImplementation()!;
+      let catalog = (await original("catalog")).body as ConversationCatalog;
+      let receiveCatalog!: (next: ConversationCatalog) => void;
+      const subscribedToMoved = deferred<void>();
+      const verificationEntered = deferred<void>();
+      const verification = deferred<void>();
+      const subscribe = vi.mocked(bridge.subscribe);
+      const originalSubscribe = subscribe.getMockImplementation()!;
+      subscribe.mockImplementation(async (...args) => {
+        const subscription = await originalSubscribe(...args);
+        if (args[0] === current.sessionId && current.workspaceId === "moved")
+          subscribedToMoved.resolve();
+        return subscription;
+      });
+      request.mockImplementation(async (path, body) => {
+        const operation = path.split("?")[0];
+        if (operation === "catalog") return { status: 200, body: catalog };
+        if (operation === "live" && current.workspaceId === "moved") {
+          verificationEntered.resolve();
+          await verification.promise;
+        }
+        return original(path, body);
+      });
+      await act(async () => {
+        render(
+          <EmbeddedConversation
+            client={
+              new WebClient(
+                undefined,
+                { type: "same-origin" },
+                createDesktopConversationAdapter(() => bridge),
+              )
+            }
+            sessionId={current.sessionId}
+            locale={locale}
+            observeCatalog={(receive) => {
+              receiveCatalog = receive;
+              return () => {};
+            }}
+            onSessionChange={vi.fn()}
+          />,
+        );
+      });
+      expect(screen.getByText("Existing Claude history")).toBeVisible();
+      const draft = screen.getByRole("textbox", { name: words.message });
+      const send = screen.getByRole("button", { name: words.send });
+      const text = "Keep the message while the session moves";
+      act(() => fireEvent.change(draft, { target: { value: text } }));
+      expect(send).toBeEnabled();
+
+      try {
+        await act(async () => {
+          current.workspaceId = "moved";
+          current.revision = 11;
+          catalog = {
+            ...catalog,
+            workspaces: [{ id: "moved", name: "Moved project", path: "/isolated/moved" }],
+            sessions: catalog.sessions.map((row) => ({ ...row, workspace_id: "moved" })),
+          };
+          receiveCatalog(catalog);
+        });
+        await Promise.all([subscribedToMoved.promise, verificationEntered.promise]);
+        expect(
+          subscribe.mock.calls.filter(([sessionId]) => sessionId === current.sessionId),
+        ).toHaveLength(2);
+        await act(async () => fireEvent.click(send));
+        expect(request.mock.calls.filter(([path]) => path === "send")).toHaveLength(0);
+        expect(draft).toHaveValue(text);
+        expect(send).toBeDisabled();
+      } finally {
+        await act(async () => verification.resolve());
+      }
+    });
 
     it("moves a locked draft and attachment out of the original desktop session", async ({
       onTestFinished,
@@ -1624,98 +1789,111 @@ describe("desktop embedded conversation", () => {
       await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
     });
 
-    it("retries only the refused queue-delete action without submitting an unrelated composer draft", async () => {
-      const initial: Live = {
-        ...live(),
-        revision: 7,
-        status: "running",
-        turnId: "turn-1",
-        sendEnabled: true,
-      };
-      const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
-      let deleteAttempts = 0;
-      await open(
-        initial,
-        "zh-CN",
-        false,
-        ({ bridge }) => {
-          const original = vi.mocked(bridge.request).getMockImplementation()!;
-          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
-            if (path.startsWith("managed/capabilities?")) {
-              return {
-                status: 200,
-                body: {
-                  sessionId: initial.sessionId,
-                  executionMode: initial.executionMode,
-                  status: initial.status,
-                  features: {
-                    send: { available: true },
-                    steer: { available: true },
-                    queue: { available: true },
-                    "queue-list": { available: true },
-                    "queue-delete": { available: true },
-                  },
-                },
-              };
-            }
-            if (path.startsWith("managed/queue?")) {
-              return {
-                status: 200,
-                body: {
-                  paused: false,
-                  requiresResume: false,
-                  data: [
-                    {
-                      id: "q-42",
-                      text: "Queued follow-up to remove",
-                      status: "pending",
-                      actions: { delete: { available: true } },
-                    },
-                  ],
-                },
-              };
-            }
-            if (path === "managed/action") {
-              const payload = body as Record<string, unknown>;
-              actions.push({ operation: String(payload.operation), body: payload });
-              if (payload.operation === "queue-delete" && deleteAttempts === 0) {
-                deleteAttempts++;
+    it.each([false, true])(
+      "keeps the refused removal tied to its queue read after the dialog closes (invalidated: %s)",
+      async (invalidated) => {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "running",
+          turnId: "turn-1",
+          sendEnabled: true,
+        };
+        const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
+        let deleteAttempts = 0;
+        const fixture = await open(
+          initial,
+          "zh-CN",
+          false,
+          ({ bridge }) => {
+            const original = vi.mocked(bridge.request).getMockImplementation()!;
+            vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+              if (path.startsWith("managed/capabilities?")) {
                 return {
-                  status: 409,
-                  body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    executionMode: initial.executionMode,
+                    status: initial.status,
+                    features: {
+                      send: { available: true },
+                      steer: { available: true },
+                      queue: { available: true },
+                      "queue-list": { available: true },
+                      "queue-delete": { available: true },
+                    },
+                  },
                 };
               }
-              return { status: 200, body: { accepted: true } };
-            }
-            return original(path, body);
-          });
-        },
-        "actions",
-      );
+              if (path.startsWith("managed/queue?")) {
+                return {
+                  status: 200,
+                  body: {
+                    paused: false,
+                    requiresResume: false,
+                    data: [
+                      {
+                        id: "q-42",
+                        text: "Queued follow-up to remove",
+                        status: "pending",
+                        actions: { delete: { available: true } },
+                      },
+                    ],
+                  },
+                };
+              }
+              if (path === "managed/action") {
+                const payload = body as Record<string, unknown>;
+                actions.push({ operation: String(payload.operation), body: payload });
+                if (payload.operation === "queue-delete" && deleteAttempts === 0) {
+                  deleteAttempts++;
+                  return {
+                    status: 409,
+                    body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                  };
+                }
+                return { status: 200, body: { accepted: true } };
+              }
+              return original(path, body);
+            });
+          },
+          "actions",
+        );
 
-      // Keep an unrelated draft in the composer while Session operations is open.
-      const input = document.querySelector("textarea") as HTMLTextAreaElement;
-      expect(input).not.toBeNull();
-      fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
+        // Keep an unrelated draft in the composer while Session operations is open.
+        const input = document.querySelector("textarea") as HTMLTextAreaElement;
+        expect(input).not.toBeNull();
+        fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
 
-      // Delete queue item q-42 from the Session operations dialog.
-      fireEvent.click(await screen.findByRole("button", { name: "移除" }));
-      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+        // Delete queue item q-42 from the Session operations dialog.
+        fireEvent.click(await screen.findByRole("button", { name: "移除" }));
+        fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
 
-      // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
-      expect(await screen.findByText("未执行")).toBeVisible();
-      expect(screen.queryByText("未发送")).not.toBeInTheDocument();
-      expect(input.value).toBe("Unrelated composer draft");
+        // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
+        expect(await screen.findByText("未执行")).toBeVisible();
+        expect(screen.queryByText("未发送")).not.toBeInTheDocument();
+        expect(input.value).toBe("Unrelated composer draft");
 
-      fireEvent.click(screen.getByRole("button", { name: "重试" }));
-      await waitFor(() => expect(actions).toHaveLength(2));
-      expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
-      expect(actions[1].body).toMatchObject({
-        operation: "queue-delete",
-        queuedSubmissionId: "q-42",
-      });
-      expect(input.value).toBe("Unrelated composer draft");
-    });
+        const retry = screen.getByRole("button", { name: "重试" });
+        await act(async () => {
+          if (invalidated) fixture.controlChanged();
+          fireEvent.click(retry);
+        });
+        if (invalidated) {
+          expect(actions.map(({ operation }) => operation)).toEqual(["queue-delete"]);
+          expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+          expect(input.value).toBe("Unrelated composer draft");
+          return;
+        }
+        expect(actions).toHaveLength(2);
+        expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
+        expect(actions[1].body).toMatchObject({
+          operation: "queue-delete",
+          queuedSubmissionId: "q-42",
+        });
+        expect(input.value).toBe("Unrelated composer draft");
+      },
+    );
 
     it("labels the submitted message only after checking for 300ms and keeps Slot B empty", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });

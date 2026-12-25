@@ -1,10 +1,56 @@
+import {
+  deleteQueueStoreRecord,
+  updateQueueStoreDraft,
+  type QueueStoreIntent,
+} from "../../sessions/queue-store-commit";
+import { type QueueCommitPreimage } from "../../sessions/queue-commit-preimage";
+import { validClaudeDeviceId } from "../../sessions/managed-control-device";
+export { validClaudeDeviceId } from "../../sessions/managed-control-device";
+import {
+  assertSerialQueueCandidate,
+  clearResolvedPause,
+  releaseSerialQueueItem,
+  sameQueuedDispatchAttempt,
+  settleRefusedQueueWork,
+  serialCandidateAvailable,
+} from "../../sessions/serial-queue-dispatch";
+import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
+import { freezeQueuedProof } from "../../sessions/queue-private-evidence";
+import {
+  serialQueuePrefix,
+  type SerialQueuePreparation,
+  type SerialQueueScope,
+} from "../../sessions/serial-queue-requests";
+import {
+  assertSerialQueueScope,
+  serialQueueBinding,
+  serialQueueWorkerTask,
+  usesNativeSerialSchedule,
+  SerialQueueReservations,
+  type SerialQueueReservation,
+} from "../../sessions/serial-queue-reservation";
+import type { ScheduledSend } from "../../sessions/scheduled-send-proof";
+import type { QueuedLeadReportAuthority } from "../../orchestration/queued-lead-report";
+import { claudeSessionTitle, isClaudeCatalogRow } from "./claude-host-title";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
+import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
+import {
+  completeNativeQueueDispatch,
+  retireNativeQueueWork,
+  settleNativeQueueObservation,
+  type NativeQueueObservation,
+  hostQueueBoot,
+  localHostQueueCommand,
+  type HostQueueCommand,
+} from "./claude-host-queue-command";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
   claudeTransferReportState,
-  peekClaudeHostState,
   readManagedClaudeReportReplay,
+  observeClaudeHostState,
 } from "./claude-lead-report-transfer";
 import {
   type LeadReportBatch,
@@ -13,10 +59,11 @@ import {
 import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
-  REMOTE_CONTROL_OUTCOMES,
-  REMOTE_ERROR_CODES,
-  type ClaudePermissionMode,
-} from "@agentkib/runtime-protocol";
+  claudeCommandFingerprintInput,
+  stableClaudeHostValue,
+} from "../../sessions/control-fingerprint";
+export { claudeCommandFingerprintInput } from "../../sessions/control-fingerprint";
+import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import {
   dispatchManagedCommandInTransaction,
@@ -26,11 +73,7 @@ import {
   prepareManagedCommandInTransaction,
   withManagedLedgerReader,
 } from "../../managed-ledger";
-import {
-  bindWorkerDispatchQueueSteer,
-  notifyWorkerDispatchHistory,
-  settleWorkerDispatchQueueItem,
-} from "../../orchestration/worker-dispatch-ledger";
+import { bindWorkerDispatchQueueSteer } from "../../orchestration/worker-dispatch-ledger";
 import {
   admitControlReceipt,
   controlReceiptFingerprint,
@@ -44,32 +87,29 @@ import {
   enqueueLeadReport,
   type PersonalSendAdmission,
   type PersonalSendQueuePolicy,
+  type QueueSelection,
 } from "../../sessions/queue-personal-send";
-import type {
-  ClaudeObservedPermissionMode,
-  ClaudeRunnerOptionsSnapshot,
-} from "./claude-managed-runner";
-import { UsageLimitResumeSpacing, type UsageLimit } from "../../usage-limit";
-import { claudeQueuedReviewAllowed, pausedClaudeWorkerItems } from "./claude-worker-delegation";
-import type { ClaudeReviewClaim } from "./claude-review-delegation";
-import { traceClaudeAdmissionRefusal } from "./claude-control-trace";
-import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import {
+  freshClaudeHostState,
+  type ClaudeGoalReport,
+  type ClaudeHostState,
+  type ClaudeHostWork,
+  type ClaudeSettings,
+} from "./claude-host-state-record";
+import { UsageLimitResumeSpacing } from "../../usage-limit";
+import { pausedClaudeWorkerItems } from "./claude-worker-delegation";
 import {
   active,
   canRecoverClaudeSchedulePause,
-  changedClaudeSchedule,
-  checkClaudeQueueUpgrade,
   claudeScheduleBlocksWork,
   claudeSchedulePauseNeedsOwnership,
   claudeScheduleQuitPaused,
-  claudeScheduleSignature,
   claudeUserScheduleStopped,
   clearClaudeSchedulePause,
   clearObservedClaudeSchedulePause,
-  normalizeClaudeScheduleStop,
   normalizeSchedulePause,
-  recoverClaudeScheduleBoot,
-  retireLegacyArchive,
+  projectClaudeScheduleRestart,
+  type ScheduleNormalization,
   retireScheduleWork,
   resumeClaudeScheduleQueue,
   stopClaudeUserSchedule,
@@ -86,25 +126,38 @@ import {
 } from "./claude-schedule-recovery";
 import {
   completeClaudeHostWork,
+  dispatchedQueueItem,
   type ClaudeHostWorkCompletion,
 } from "./claude-host-work-completion";
-import { recoverGoalUsage } from "./claude-goal-usage";
-import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
 import {
-  acceptNativeHandoverModel,
-  beginNativeHandoverModel,
-  type NativeHandoverModelState,
-} from "./claude-handover-model-state";
+  isProtectedSerialCompletion,
+  rejectProtectedSerialCompletion,
+  settleSerialDispatch,
+  type SerialSettlement,
+} from "./claude-serial-settlement";
+import {
+  commitClaudeHostTransaction,
+  type QueueDispatchSettlement,
+} from "./claude-host-transaction";
+import { continueClaudeAfterLimit } from "./claude-usage-limit-recovery";
+import { acceptNativeHandoverModel, beginNativeHandoverModel } from "./claude-handover-model-state";
 import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
 import {
   claudeReportsForTerminal,
   hostReportIds,
+  importTerminalReportBatches,
   terminalReportReplay,
 } from "./claude-terminal-handback";
 import { z } from "zod";
 import { claudeAuthPause } from "./claude-dispatch-auth";
 import { claudeLoginContinuationId, isClaudeLoginContinuation } from "./claude-login-work";
 import type { ClaudeLoginInterruptedTurn } from "./claude-login-hold";
+import {
+  canSteerClaudeQueueItem,
+  pendingLoginContinuation,
+  scheduledWorkToClaim,
+  scheduledWorkToDispatch,
+} from "./claude-schedule-claim";
 
 const localTitleRequest = z.strictObject({
   operation: z.literal("rename"),
@@ -128,284 +181,41 @@ export type ClaudeLocalTitleScope = {
   executionMode: "claude-follower" | "claude-managed";
 };
 
-export function claudeSessionTitle(name: unknown): string {
-  if (
-    typeof name !== "string" ||
-    !name.trim() ||
-    Buffer.byteLength(name) > 512 ||
-    [...name].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)
-  )
-    throw new Error("invalid-session-name");
-  return name;
-}
+export {
+  assertClaudeHostRevision,
+  canSteerClaudeQueueItem,
+  scheduleRequiresReconcile,
+} from "./claude-schedule-claim";
+export { claudeSessionTitle } from "./claude-host-title";
 
-function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id: string } {
-  return (
-    !!row &&
-    typeof row === "object" &&
-    "id" in row &&
-    typeof row.id === "string" &&
-    "agent" in row &&
-    row.agent === "claude-code"
-  );
-}
-
-export const validClaudeDeviceId = (value: unknown): value is string =>
-  typeof value === "string" && /^[A-Za-z0-9_:-]{1,256}$/.test(value);
-export type ClaudeSettings = {
-  model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
-  permissionMode?: ClaudePermissionMode;
-};
-export type ClaudeGoalReport = {
-  stepId: string;
-  reportId: string;
-  outcome: "continue" | "complete" | "blocked";
-  summary: string;
-  evidence: string[];
-  remainingWork: string[];
-};
-export type ClaudeHostGoal = {
-  id: string;
-  generation: string;
-  objective: string;
-  status: "active" | "paused" | "completed" | "blocked" | "budget-exhausted" | "cancelled";
-  deviceId: string;
-  tokenBudget: number | null;
-  tokensUsed: number;
-  reason: string | null;
-  lastReport: ClaudeGoalReport | null;
-  noProgressCount?: number;
-  elapsedMs?: number;
-  usageIncomplete?: boolean;
-  missingUsageStepIds?: string[];
-};
-export type ClaudeHostWork = {
-  id: string;
-  requestId: string;
-  deviceId: string;
-  originDeviceId: string;
-  originRequestId?: string;
-  // Compatibility: Older Claude queues have no Worker review claim.
-  /** Immutable host-forwarded origin, kept even when a queue edit changes originRequestId. */
-  workerReview?: ClaudeReviewClaim;
-  withdrawnBy?: "worker-removed" | "delegation-paused";
-  // Legacy queue readers accept this optional field on version 1 records.
-  editedByDeviceId?: string;
-  outcomeUnconfirmed?: true;
-  /**
-   * `report`: what a lead's lanes did, delivered to the lead (`orchestration-service.ts`).
-   * `continue`: AgentKib continuing the session after a usage limit reset (`usage-limit.ts`).
-   */
-  kind: "queue" | "goal" | "report" | "continue";
-  goalGeneration?: string;
-  goalId?: string;
-  usageAccounted?: boolean;
-  status: "pending" | "claimed" | "dispatched" | "succeeded" | "failed" | "cancelled" | "unknown";
-  input: unknown;
-  requiresAttachments: boolean;
-  dshQueueMigration?: { requestId: string; cursor: number | null };
-  createdAt: string;
-  requiresUpgradeResume?: true;
-  dispatchedAt?: number;
-  report: ClaudeGoalReport | null;
-  usage: Record<string, unknown> | null;
-  /** Delivery IDs in the order in which their text was appended to this report. */
-  workerReportIds?: readonly string[];
-  // Compatibility: Older managed work can merge independent reports.
-  independentReport?: true;
-};
-type TerminalReportImport = {
-  deviceId: string;
-  length: number;
-  fingerprint: string;
-  mergedIds: readonly string[];
-};
-export type ClaudeHostState = {
-  version: 1;
-  bootId: string;
-  revision: number;
-  title: string | null;
-  /** An AgentKib-only title, distinct from the title synced to Claude Code. */
-  localTitle?: string;
-  settings: ClaudeSettings;
-  nativeHandoverModel?: NativeHandoverModelState;
-  lastConfirmedOptions?: {
-    options: Omit<ClaudeRunnerOptionsSnapshot, "settingsAcknowledged">;
-    selection: ClaudeSettings;
-    permissionMode: ClaudeObservedPermissionMode | null;
-  };
-  paused: boolean;
-  reason: string | null;
-  /** Only an explicit queue resume may release an inconclusive retirement. */
-  queueResumeRequired?: true;
-  /** Stop keeps user-queued input and goals paused while reports and automatic continues can run. */
-  userScheduleStopped?: true;
-  queueUpgradeChecked?: true;
-  automaticWorkFailures?: { count: number; retryAt: number | null };
-  goal: ClaudeHostGoal | null;
-  work: ClaudeHostWork[];
-  settledRequests: string[];
-  /** Only replays the original merge result for the same report ID. Work rows determine ownership. */
-  terminalReportImports?: Record<string, TerminalReportImport>;
-  /** The usage limit the last turn met, until a turn succeeds or the person sends something. */
-  usageLimit?: UsageLimit | null;
-};
-
-function pendingLoginContinuation(state: ClaudeHostState) {
-  return state.work.find(
-    (work) =>
-      work.kind === "continue" && work.status === "pending" && isClaudeLoginContinuation(work.id),
-  );
-}
-export function canSteerClaudeQueueItem(
-  item: ClaudeHostWork,
-): item is ClaudeHostWork & { input: string } {
-  return (
-    item.kind === "queue" &&
-    item.status === "pending" &&
-    !item.workerReview &&
-    !item.requiresAttachments &&
-    !item.requiresUpgradeResume &&
-    typeof item.input === "string" &&
-    !item.input.split("\n").some((line) => line.startsWith("User attached file "))
-  );
-}
-
-const fresh = (bootId: string): ClaudeHostState => ({
-  version: 1,
-  bootId,
-  revision: 0,
-  title: null,
-  settings: {},
-  paused: false,
-  reason: null,
-  goal: null,
-  work: [],
-  settledRequests: [],
-});
-export const scheduleRequiresReconcile = (state: ClaudeHostState) =>
-  state.work.some((item) => item.status === "unknown");
+export type {
+  ClaudeGoalReport,
+  ClaudeHostGoal,
+  ClaudeHostState,
+  ClaudeHostWork,
+  ClaudeSettings,
+} from "./claude-host-state-record";
 
 type ScheduleIdentity = { itemId: string; requestId: string; deviceId: string };
-type QueueDispatchSettlement = (
-  workId: string,
-  status: "sent" | "not-dispatched" | "unknown",
-  workerId?: string,
-) => void;
 type ScheduleDispatchState = "not-dispatched" | "dispatched" | "unknown";
-function importTerminalReportBatches(
-  state: ClaudeHostState,
-  database: DatabaseSync,
-  sessionId: string,
-  reportDeviceId: string,
-  reports: readonly ReturnedTerminalReport[],
-): boolean {
-  let imported = false;
-  const imports = (state.terminalReportImports ??= Object.create(null));
-  const owned = hostReportIds(state.work);
-  for (const { id, text, mergedIds = [], independent } of reports) {
-    const reportIds = [id, ...mergedIds];
-    if (reportIds.every((reportId) => owned.has(reportId))) continue;
-    const batchIds = new Set(reportIds);
-    // An older host may have extended the terminal copy after a crash. Its batch
-    // already contains any pending managed report fully covered by these IDs.
-    state.work = state.work.filter(
-      (work) =>
-        work.kind !== "report" ||
-        work.status !== "pending" ||
-        !work.workerReportIds?.length ||
-        work.workerReportIds.some((id) => !batchIds.has(id)),
-    );
-    const workId = state.work.some((work) => work.id === id) ? randomUUID() : id;
-    enqueueLeadReport(
-      state,
-      database,
-      sessionId,
-      reportDeviceId,
-      text,
-      reportIds,
-      workId,
-      independent,
-    );
-    imported = true;
-    for (const reportId of reportIds) owned.add(reportId);
-    imports[id] = {
-      deviceId: reportDeviceId,
-      length: text.length,
-      fingerprint: controlReceiptFingerprint(text),
-      mergedIds: [...mergedIds],
-    };
-  }
-  return imported;
-}
-
-const stable = (value: unknown): string => {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stable((value as Record<string, unknown>)[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-};
-export function claudeCommandFingerprintInput(value: Record<string, unknown>): string {
-  const copy = { ...value };
-  delete copy.runtimeBootId;
-  return stable(copy);
-}
-
-export function assertClaudeHostRevision(
-  request: Record<string, unknown>,
-  workspaceId: string,
-  live: Record<string, unknown>,
-): void {
-  const scope = request.expectedQueueAppendScope;
-  const scopedAppend =
-    request.operation === "queue-add" &&
-    typeof scope === "string" &&
-    /^[0-9a-f]{64}$/.test(scope) &&
-    scope === live.queueAppendScope &&
-    live.workspaceId === workspaceId &&
-    live.executionMode === "claude-managed" &&
-    (live.executionLocation === "agentkib" || live.executionLocation === null) &&
-    live.ownershipReason === null;
-  if (scope !== undefined && !scopedAppend) {
-    traceClaudeAdmissionRefusal(request, "queue-scope-mismatch");
-    throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
-  }
-  const expected = request.expectedRevision;
-  const current = live.revision;
-  if (expected === current) return;
-  // A scoped append targets the current session's queue independently of its live turn.
-  if (
-    scopedAppend &&
-    typeof expected === "number" &&
-    typeof current === "number" &&
-    expected >= 0 &&
-    expected < current
-  )
-    return;
-  traceClaudeAdmissionRefusal(request, "exact-revision-mismatch");
-  throw new Error(REMOTE_ERROR_CODES.staleClaudeRevision);
-}
-
-/** Claude orchestration never enters managed_sessions: that catalog belongs to Codex. */
 export class ClaudeHostStateStore {
   #resumeSpacing = new UsageLimitResumeSpacing();
+  #reservations: SerialQueueReservations;
 
   constructor(
     readonly dataDir: string,
     readonly bootId: string,
-    private readonly scheduling: {
-      requireQueueConfirmation?: true;
+    private readonly scheduling: ScheduleNormalization & {
       turnMayHitLimit?: (sessionId: string) => boolean;
-      quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
       scheduleChanged?: (sessionId: string) => void;
+      currentSerialQueueBoot?: (scope: SerialQueueScope) => string | undefined;
       workerSessionId?: (queueKey: string) => string;
+      queuedReports?: () => QueuedLeadReportAuthority | undefined;
     } = {},
-  ) {}
+  ) {
+    this.#reservations = new SerialQueueReservations(bootId, scheduling.queuedReports);
+  }
 
   renameLocalTitle(value: Record<string, unknown>, scope: ClaudeLocalTitleScope) {
     const input = localTitleRequest.safeParse(value);
@@ -464,107 +274,47 @@ export class ClaudeHostStateStore {
 
   #transaction<T>(
     sessionId: string,
-    fn: (state: ClaudeHostState, database: DatabaseSync, settle: QueueDispatchSettlement) => T,
+    fn: (
+      state: ClaudeHostState,
+      database: DatabaseSync,
+      settle: QueueDispatchSettlement,
+      preimage: QueueCommitPreimage,
+    ) => T,
     writeState?: (result: T) => boolean,
     completingTurn = false,
+    intent?: QueueStoreIntent | ((result: T) => QueueStoreIntent | undefined),
+    currentBoot?: () => string | undefined,
   ): T {
-    const database = openManagedLedger(this.dataDir, true)!;
-    const changedLeads = new Set<string>();
-    let scheduleChanged = false;
-    let result: T;
-    try {
-      database.exec(
-        "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
-      );
-      beginManagedLedgerWrite(database);
-      const row = database
-        .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-        .get(sessionId) as { record: string } | undefined;
-      const state: ClaudeHostState = row ? JSON.parse(row.record) : fresh(this.bootId);
-      if (
-        state.version !== 1 ||
-        !Array.isArray(state.work) ||
-        !Number.isSafeInteger(state.revision)
-      )
-        throw new Error("invalid-Claude-host-state");
-      const before = this.scheduling.scheduleChanged && claudeScheduleSignature(state);
-      if (retireLegacyArchive(state)) state.revision++;
-      if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
-      const turnMayHitLimit = this.scheduling.turnMayHitLimit?.(sessionId) === true;
-      normalizeClaudeScheduleStop(
-        state,
-        this.scheduling.requireQueueConfirmation,
-        completingTurn || turnMayHitLimit,
-      );
-      if (!this.scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
-      recoverClaudeScheduleBoot(
-        state,
-        this.bootId,
-        () => this.scheduling.quitContinuationPending?.(sessionId) === true,
-        this.scheduling.requireQueueConfirmation,
-      );
-      state.settledRequests ??= [];
-      recoverGoalUsage(state);
-      const previousPause = state.paused ? state.reason : null;
-      const hadWork = turnMayHitLimit && state.paused && state.work.some(active);
-      result = fn(state, database, (workId, status, workerId = sessionId) => {
-        const change = settleWorkerDispatchQueueItem(database, workerId, workId, {
-          status,
-          ...(status === "unknown" && { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-        });
-        if (change) changedLeads.add(change.lead_id);
-      });
-      // A new pause can precede the turn's quota result. Removing the final scheduled
-      // item retires the queue pause, unless a quota continuation already needs it.
-      normalizeClaudeScheduleStop(
-        state,
-        this.scheduling.requireQueueConfirmation,
-        (state.paused && state.reason !== previousPause) || (turnMayHitLimit && !hadWork),
-      );
-      if (!writeState || writeState(result)) {
-        const record = JSON.stringify(state);
-        if (record !== row?.record)
-          database
-            .prepare(
-              "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-            )
-            .run(sessionId, record);
-        scheduleChanged =
-          !!before && record !== row?.record && changedClaudeSchedule(before, state);
-      }
-      database.exec("COMMIT");
-    } catch (error) {
-      try {
-        database.exec("ROLLBACK");
-      } catch {
-        /* Preserve the operation failure. */
-      }
-      throw error;
-    } finally {
-      database.close();
-    }
-    if (scheduleChanged) this.publishQueueChange(sessionId);
-    for (const leadId of changedLeads) notifyWorkerDispatchHistory(this.dataDir, leadId);
-    return result;
+    return commitClaudeHostTransaction(
+      this.dataDir,
+      this.bootId,
+      this.scheduling,
+      (key) => this.#queueReadChanged(key),
+      (key) => this.publishQueueChange(key),
+      sessionId,
+      fn,
+      writeState,
+      completingTurn,
+      intent,
+      currentBoot,
+    );
   }
 
   publishQueueChange(sessionId: string): void {
     try {
       this.scheduling.scheduleChanged?.(sessionId);
-    } catch {
-      // A notification cannot change committed work. The scheduler also scans without it.
-    }
+    } catch {}
   }
 
   read(sessionId: string, observeOnly = false): ClaudeHostState {
-    if (observeOnly) return this.peek(sessionId) ?? fresh(this.bootId);
+    if (observeOnly) return this.peek(sessionId) ?? freshClaudeHostState(this.bootId);
     return this.#transaction(sessionId, (state, database, settle) => {
-      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
+      if (!this.scheduling.workerSessionId)
+        normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       return structuredClone(state);
     });
   }
 
-  /** A deleted session's queue, goal and settings go with it. */
   forget(sessionId: string): void {
     const database = openManagedLedger(this.dataDir);
     if (!database) return;
@@ -572,27 +322,21 @@ export class ClaudeHostStateStore {
       database.exec(
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
       );
-      database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
+      beginManagedLedgerWrite(database);
+      deleteQueueStoreRecord(database, sessionId);
+      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } finally {
       database.close();
     }
   }
 
-  /** Catalog readers must not take over another process's recovery generation. */
-  peek(sessionId: string, mode?: "no-wait"): ClaudeHostState | null {
-    const read = (database: DatabaseSync) => {
-      const state = peekClaudeHostState(database, sessionId);
-      if (state) {
-        retireLegacyArchive(state);
-        normalizeClaudeScheduleStop(
-          state,
-          this.scheduling.requireQueueConfirmation,
-          this.scheduling.turnMayHitLimit?.(sessionId),
-        );
-      }
-      return state;
-    };
-    return withManagedLedgerReader(this.dataDir, read, mode);
+  #queueReadChanged = (id: string) =>
+    queueReadFactsChanged(this.dataDir, "queue", [this.scheduling.workerSessionId?.(id) ?? id]);
+
+  peek(sessionId: string, mode?: "no-wait", projectRestart = false) {
+    const state = observeClaudeHostState(this.dataDir, sessionId, this.scheduling, mode);
+    if (state && projectRestart) projectClaudeScheduleRestart(state, this.bootId);
+    return state;
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
@@ -618,12 +362,109 @@ export class ClaudeHostStateStore {
     }
   }
 
-  update<T>(sessionId: string, mutate: (state: ClaudeHostState, database: DatabaseSync) => T): T {
-    return this.#transaction(sessionId, (state, database) => {
-      const result = mutate(state, database);
-      state.revision++;
-      return result;
+  update<T>(sessionId: string, mutate: (state: ClaudeHostState) => T): T {
+    return this.#update(sessionId, (state) => updateQueueStoreDraft(sessionId, state, mutate));
+  }
+
+  /** Migration may publish only the exact copy and cursor recorded in its journal. */
+  submitSerialMigration<T>(
+    sessionId: string,
+    requestId: string,
+    mutate: (state: ClaudeHostState, database: DatabaseSync) => T,
+  ): T {
+    return this.#update(sessionId, mutate, { action: "migration", requestId });
+  }
+
+  releaseSerialAttempt(scope: SerialQueueScope, item: ClaudeHostWork, sending: boolean) {
+    assertSerialQueueScope(scope);
+    this.#update(scope.key, (state) => releaseSerialQueueItem(state, item, sending), {
+      action: "release",
+      itemId: item.id,
     });
+  }
+
+  withdrawRefusedSerialAttempt(
+    scope: SerialQueueScope,
+    item: ClaudeHostWork,
+    refusal: Parameters<typeof settleRefusedQueueWork>[4],
+  ) {
+    assertSerialQueueScope(scope);
+    if (scope.agent !== "codex" && !refusal.serial) throw new Error("control-outcome-unconfirmed");
+    return this.#transaction(
+      scope.key,
+      (state, database, settle) => {
+        const result = settleRefusedQueueWork(
+          state,
+          database,
+          item,
+          serialQueueBinding(scope),
+          refusal,
+        );
+        if (result) {
+          state.revision++;
+          if (refusal.worker)
+            settle(
+              item.id,
+              "not-dispatched",
+              scope.sessionId,
+              serialQueueBinding(scope),
+              REMOTE_ERROR_CODES.accessChanged,
+            );
+        }
+        return result;
+      },
+      undefined,
+      false,
+      (result) =>
+        result && {
+          action: "withdraw",
+          itemId: item.id,
+          proof: result.proof,
+          ...(usesNativeSerialSchedule(scope) && { codexWithdrawal: true }),
+        },
+    );
+  }
+
+  settleCodexAttempt(
+    scope: SerialQueueScope,
+    original: ClaudeHostWork,
+    observation: NativeQueueObservation,
+  ) {
+    assertSerialQueueScope(scope);
+    if (scope.agent !== "codex" || this.scheduling.fenceSerialAcp)
+      throw new Error("control-outcome-unconfirmed");
+    let permit: QueueStoreIntent | undefined;
+    return this.#transaction(
+      scope.key,
+      (state, database) => {
+        const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
+        if (!item) return false;
+        const result = settleNativeQueueObservation(database, scope, state, item, observation);
+        permit = result.intent;
+        return result.paused;
+      },
+      undefined,
+      false,
+      () => permit,
+    );
+  }
+
+  #update<T>(
+    sessionId: string,
+    mutate: (state: ClaudeHostState, database: DatabaseSync) => T,
+    intent?: QueueStoreIntent | ((result: T) => QueueStoreIntent | undefined),
+  ): T {
+    return this.#transaction(
+      sessionId,
+      (state, database) => {
+        const result = mutate(state, database);
+        state.revision++;
+        return result;
+      },
+      undefined,
+      false,
+      intent,
+    );
   }
 
   tryQueuePersonalSend(
@@ -631,115 +472,65 @@ export class ClaudeHostStateStore {
     admission: PersonalSendAdmission,
     readInput: () => { input: unknown; requiresAttachments: boolean },
     policy: PersonalSendQueuePolicy,
+    currentRuntimeBootId = this.bootId,
+    scope?: SerialQueueScope,
   ) {
+    if (scope) admission = structuredClone(admission);
     return this.#transaction(
       key,
-      (state, database) => enqueuePersonalSend(database, state, admission, readInput, policy),
+      (state, database) =>
+        enqueuePersonalSend(
+          database,
+          state,
+          admission,
+          readInput,
+          policy,
+          currentRuntimeBootId,
+          scope?.key,
+        ),
       (result) => result?.appended === true,
+      false,
+      scope && { action: "admit", requestId: admission.requestId, scope, send: admission },
     );
   }
 
-  /** Host-only mutations and their device-bound receipts commit together. */
-  command(
-    sessionId: string,
-    value: Record<string, unknown>,
-    workspaceId: string,
-    mutate: (state: ClaudeHostState, database: DatabaseSync) => Record<string, unknown>,
-    resolveDispatched = false,
-    receipt?: {
-      sessionId: string;
-      executionMode: string;
-      runtimeBootId?: string;
-      projectAgentLeadCreatedAt?: string | null;
-      projectAgentReportRouting?: QueuedReportRouting;
-    },
-  ): Record<string, unknown> {
-    const requestId = value.requestId;
-    if (typeof requestId !== "string" || !validClaudeDeviceId(value.deviceId))
-      throw new Error("invalid-managed-control");
-    const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
-    const receiptSessionId = receipt?.sessionId ?? sessionId;
-    const runtimeBootId = receipt?.runtimeBootId ?? this.bootId;
-    const apply = (
-      state: ClaudeHostState,
-      database: DatabaseSync,
-      settle: QueueDispatchSettlement,
-    ) => {
-      const previous = replayControlReceiptInTransaction(
-        database,
-        requestId,
-        fingerprint,
-        resolveDispatched,
-      );
-      if (previous !== undefined) return previous;
-      const deleting =
-        value.operation === "queue-delete"
-          ? state.work.find(
-              (item) =>
-                item.kind === "queue" &&
-                item.id === value.queuedSubmissionId &&
-                item.status === "pending",
-            )
-          : undefined;
-      const payload = mutate(state, database);
-      if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
-      const result = {
-        accepted: true,
-        completed: true,
-        controlOutcome: "accepted",
-        requestId,
-        sessionId: receiptSessionId,
-        runtimeBootId,
-        ...(typeof value.publicInputHash === "string"
-          ? { publicInputHash: value.publicInputHash }
-          : {}),
-        ...payload,
-      };
-      if (
-        result.accepted &&
-        result.controlOutcome === "accepted" &&
-        deleting &&
-        (deleting.status === "cancelled" || !state.work.includes(deleting))
-      )
-        settle(deleting.id, "not-dispatched", receiptSessionId);
-      finishControlReceiptInTransaction(database, {
-        requestId,
-        sessionId: receiptSessionId,
-        fingerprint,
-        result,
-        deviceId: value.deviceId as string,
-        evidence: {
-          operation: value.operation,
-          workspaceId,
-          executionMode: receipt?.executionMode ?? "claude-managed",
-          runtimeBootId,
-          ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
-            projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
-            projectAgentReportRouting: receipt.projectAgentReportRouting,
-          }),
-          ...(typeof value.publicInputHash === "string"
-            ? { publicInputHash: value.publicInputHash }
-            : {}),
-          ...(typeof value.historyInputHash === "string"
-            ? { historyInputHash: value.historyInputHash }
-            : {}),
-        },
-      });
-      return result;
-    };
-    // A pre-dispatch refusal commits only the device-bound receipt.
+  command(...args: [sessionId: string, ...command: HostQueueCommand]): Record<string, unknown> {
+    const [sessionId, ...command] = args;
+    if (sessionId.startsWith(serialQueuePrefix)) throw new Error("invalid-managed-control");
+    return this.#command(sessionId, command);
+  }
+
+  serialCommand(scope: SerialQueueScope, ...command: HostQueueCommand): Record<string, unknown> {
+    assertSerialQueueScope(scope);
+    return this.#command(scope.key, command, scope);
+  }
+  #command(sessionId: string, command: HostQueueCommand, scope?: SerialQueueScope) {
+    const currentBoot = hostQueueBoot(this.scheduling.currentSerialQueueBoot, scope, this.bootId);
+    const { apply, requestId, intent, replayed } = localHostQueueCommand(
+      sessionId,
+      this.bootId,
+      command,
+      scope,
+      currentBoot,
+    );
     const result = this.#transaction(
       sessionId,
       apply,
-      (result) => result.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched,
+      (reply) =>
+        !(scope && replayed()) && reply.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched,
+      false,
+      intent,
+      currentBoot,
     );
-    if (value.operation === "queue-steer") notifyManagedCommandResolution(this.dataDir, requestId);
+    if (command[0].operation === "queue-steer")
+      notifyManagedCommandResolution(this.dataDir, requestId);
     return result;
   }
 
-  next(sessionId: string): ClaudeHostWork | null {
+  next(sessionId: string, scope?: PersonalQueueScope): ClaudeHostWork | null {
     return this.#transaction(sessionId, (state, database, settle) => {
-      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
+      if (!this.scheduling.workerSessionId)
+        normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
       const recovery = pendingLoginContinuation(state);
@@ -757,9 +548,9 @@ export class ClaudeHostStateStore {
                 work.kind === kind && work.status === "pending" && !work.requiresUpgradeResume,
             );
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
-        ? this.#firstQueue(database, sessionId, state)
+        ? this.#firstQueue(database, state, { key: sessionId, scope })
         : undefined;
-      if (queued) return structuredClone(queued);
+      if (queued) return serialCandidateAvailable(database, state, queued, scope);
       let item = pending("report") ?? pending("continue");
       const goal =
         state.goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)
@@ -925,7 +716,7 @@ export class ClaudeHostStateStore {
   ): void {
     if (reports.length && !validClaudeDeviceId(reportDeviceId))
       throw new Error("claude-terminal-report-owner-unavailable");
-    return this.update(sessionId, (state, database) => {
+    return this.#update(sessionId, (state, database) => {
       state.settings = settings;
       beginNativeHandoverModel(state);
       delete state.lastConfirmedOptions;
@@ -1018,80 +809,151 @@ export class ClaudeHostStateStore {
     return pausedClaudeWorkerItems(database, workerId, [item]).has(item.id);
   }
 
-  #firstQueue(database: DatabaseSync, sessionId: string, state: ClaudeHostState) {
+  #firstQueue(database: DatabaseSync, state: ClaudeHostState, binding: QueueSelection) {
     return firstQueueBeforeAutomaticWork(
       database,
-      sessionId,
+      binding.key,
       state,
       this.scheduling.userDelegationPaused,
-      this.scheduling.workerSessionId?.(sessionId),
+      this.scheduling.workerSessionId?.(binding.key),
+      binding.scope,
     );
   }
 
-  claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
-    return this.update(sessionId, (state, database) => {
-      if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
-      const item = state.work.find((work) => work.id === itemId);
-      if (!item || item.status !== "pending" || item.deviceId !== deviceId)
-        throw new Error("stale-schedule-item");
-      if (
-        item.requiresUpgradeResume ||
-        (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
-        claudeScheduleBlocksWork(state, item.kind) ||
-        this.isWorkerItemHeld(database, sessionId, item)
-      )
-        throw new Error("schedule-paused");
-      if (
-        item.kind === "goal" &&
-        (state.goal?.status !== "active" || state.goal.generation !== item.goalGeneration)
-      )
-        throw new Error("stale-goal-generation");
-      if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
-        throw new Error("usage-unavailable");
-      const recovery = pendingLoginContinuation(state);
-      const first = recovery ?? this.#firstQueue(database, sessionId, state);
-      if (
-        (recovery && claudeUserScheduleStopped(state)) ||
-        (first && first.id !== item.id && (recovery || !claudeScheduleBlocksWork(state, "queue")))
-      )
-        throw new Error("stale-queue-order");
+  claim(sessionId: string, itemId: string, deviceId: string) {
+    if (sessionId.startsWith(serialQueuePrefix)) throw new Error("invalid-schedule-request");
+    return this.#update(sessionId, (state, database) => {
+      const item = this.#scheduledClaim(database, sessionId, state, itemId, deviceId);
       item.status = "claimed";
       return structuredClone(item);
     });
   }
 
-  dispatched(
-    sessionId: string,
+  reserveSerial(scope: SerialQueueScope, request: SerialQueuePreparation) {
+    assertSerialQueueScope(scope);
+    const target = usesNativeSerialSchedule(scope) ? undefined : serialQueueBinding(scope);
+    const { item, frozenProof, workerTaskRequestId } = this.#transaction(
+      scope.key,
+      (state, database) => {
+        const item = scheduledWorkToClaim(
+          state,
+          request.itemId,
+          request.deviceId,
+          () => this.#firstQueue(database, state, { key: scope.key, scope: target }),
+          this.#scheduleConditions(database, scope.key),
+        );
+        assertSerialQueueCandidate(database, state, item, target);
+        const frozenProof = target && freezeQueuedProof(database, item, target);
+        const permit = this.#reservations.authorizePreparation(
+          database,
+          request,
+          scope,
+          item,
+          state,
+        );
+        item.status = "claimed";
+        state.revision++;
+        return {
+          item: structuredClone(item),
+          permit,
+          frozenProof,
+          workerTaskRequestId: serialQueueWorkerTask(database, scope, item),
+        };
+      },
+      undefined,
+      false,
+      ({ permit }) => ({ action: "claim", itemId: request.itemId, request, permit }),
+    );
+    return {
+      item,
+      frozenProof,
+      workerTaskRequestId,
+      ...this.#reservations.add(scope, request, item, workerTaskRequestId),
+    };
+  }
+
+  releaseSerialReservation(reservation: SerialQueueReservation): void {
+    this.#reservations.release(reservation);
+  }
+
+  #scheduledClaim(
+    database: DatabaseSync,
+    key: string,
+    state: ClaudeHostState,
     itemId: string,
-    authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
-  ): void {
-    this.update(sessionId, (state, database) => {
-      const item = state.work.find((work) => work.id === itemId);
-      if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
-      const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
-      if (item && !claudeQueuedReviewAllowed(database, workerId, item))
-        throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
-      const held = item?.status === "claimed" && this.isWorkerItemHeld(database, sessionId, item);
-      if (held && this.scheduling.workerSessionId)
-        throw new ClaudeUndispatchedError(REMOTE_ERROR_CODES.delegationPaused);
-      if (
-        !item ||
-        item.status !== "claimed" ||
-        item.requiresUpgradeResume ||
-        (item.kind === "continue" &&
-          isClaudeLoginContinuation(item.id) &&
-          claudeUserScheduleStopped(state)) ||
-        (!item.independentReport && this.#automaticWorkPaused(sessionId, item.kind)) ||
-        claudeScheduleBlocksWork(state, item.kind) ||
-        held
-      )
-        throw new Error("schedule-paused");
-      if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
-        throw new Error("usage-unavailable");
-      authorize?.(database, item);
+    deviceId: string,
+  ) {
+    return scheduledWorkToClaim(
+      state,
+      itemId,
+      deviceId,
+      () => this.#firstQueue(database, state, { key }),
+      this.#scheduleConditions(database, key),
+    );
+  }
+
+  #scheduleConditions(database: DatabaseSync, key: string) {
+    return {
+      held: (item: ClaudeHostWork) => this.isWorkerItemHeld(database, key, item),
+      automaticWorkPaused: (kind: ClaudeHostWork["kind"]) => this.#automaticWorkPaused(key, kind),
+    };
+  }
+
+  dispatched(sessionId: string, itemId: string): number {
+    if (sessionId.startsWith(serialQueuePrefix)) throw new Error("invalid-schedule-request");
+    return this.#update(sessionId, (state, database) => {
+      const item = scheduledWorkToDispatch(
+        database,
+        state,
+        itemId,
+        sessionId,
+        false,
+        this.#scheduleConditions(database, sessionId),
+      );
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
+      return item.dispatchedAt;
     });
+  }
+
+  dispatchSerial(
+    scope: SerialQueueScope,
+    itemId: string,
+    reservation: SerialQueueReservation,
+    request: ScheduledSend,
+    registrationObserved: boolean,
+  ): number {
+    const { dispatchedAt } = this.#transaction(
+      scope.key,
+      (state, database) => {
+        const item = scheduledWorkToDispatch(
+          database,
+          state,
+          itemId,
+          scope.sessionId,
+          true,
+          this.#scheduleConditions(database, scope.key),
+        );
+        const permit = this.#reservations.authorizeHandoff(
+          database,
+          state,
+          item,
+          reservation,
+          scope,
+          request,
+          registrationObserved,
+        );
+        item.status = "dispatched";
+        item.dispatchedAt = Date.now();
+        state.revision++;
+        return { dispatchedAt: item.dispatchedAt, permit };
+      },
+      undefined,
+      false,
+      ({ permit }) => ({ action: "handoff", itemId, request, permit }),
+    );
+    this.#reservations.release(reservation);
+    return dispatchedAt;
   }
 
   dispatchQueueSteer(
@@ -1134,10 +996,14 @@ export class ClaudeHostStateStore {
   }
 
   releaseClaim(sessionId: string, itemId: string): void {
-    this.update(sessionId, (state) => {
-      const item = state.work.find((work) => work.id === itemId);
-      if (item?.status === "claimed") item.status = "pending";
-    });
+    this.#update(
+      sessionId,
+      (state) => {
+        const item = state.work.find((work) => work.id === itemId);
+        if (item?.status === "claimed") item.status = "pending";
+      },
+      { action: "release", itemId },
+    );
   }
 
   pauseScheduleForWorkspaceRefusal(sessionId: string, value: Record<string, unknown>): boolean {
@@ -1151,6 +1017,49 @@ export class ClaudeHostStateStore {
     );
   }
 
+  pauseSerialQueueHead(
+    scope: SerialQueueScope,
+    identity: { itemId?: string; requestId?: string; deviceId: string },
+    reason: string | null,
+  ): boolean {
+    return this.#update(
+      scope.key,
+      (state, database) => {
+        const next = state.work.find(
+          (item) =>
+            (item.status === "pending" || item.status === "claimed") &&
+            !isHeldAgyDraft(database, state.work, item, serialQueueBinding(scope)),
+        );
+        if (
+          state.paused ||
+          !next ||
+          next.id !== identity.itemId ||
+          next.requestId !== identity.requestId ||
+          next.deviceId !== identity.deviceId
+        )
+          return false;
+        state.paused = true;
+        state.reason = reason;
+        return true;
+      },
+      { action: "pause" },
+    );
+  }
+
+  resumeSerialQueueIf(
+    sessionId: string,
+    canResume: (state: Readonly<ClaudeHostState>) => boolean,
+  ): void {
+    this.#update(
+      sessionId,
+      (state) => {
+        if (canResume(structuredClone(state)) && !state.queueResumeRequired)
+          clearClaudeSchedulePause(state);
+      },
+      { action: "resume" },
+    );
+  }
+
   pauseAfterScheduleRefusal(
     sessionId: string,
     identity: ScheduleIdentity,
@@ -1159,7 +1068,6 @@ export class ClaudeHostStateStore {
     return this.#transaction(
       sessionId,
       (state) => {
-        // An earlier hold (authentication, quota, a receipt or the user's pause) wins.
         if (state.paused && state.reason !== "cancelled") return false;
         if (
           !state.work.some(
@@ -1176,23 +1084,29 @@ export class ClaudeHostStateStore {
         return true;
       },
       (changed) => changed,
+      false,
+      { action: "pause" },
     );
   }
 
   pause(sessionId: string, reason: string): void {
-    this.update(sessionId, (state) => {
-      const pauseReason =
-        reason === "released" && state.reason === "user-paused" ? state.reason : reason;
-      if (this.scheduling.requireQueueConfirmation) {
-        state.paused = true;
-        state.reason = pauseReason;
-      } else if (!setClaudeSchedulePause(state, pauseReason)) return;
-      for (const item of state.work) if (item.status === "claimed") item.status = "pending";
-      if (state.goal?.status === "active") {
-        state.goal.status = "paused";
-        state.goal.reason = pauseReason;
-      }
-    });
+    this.#update(
+      sessionId,
+      (state) => {
+        const pauseReason =
+          reason === "released" && state.reason === "user-paused" ? state.reason : reason;
+        if (this.scheduling.requireQueueConfirmation) {
+          state.paused = true;
+          state.reason = pauseReason;
+        } else if (!setClaudeSchedulePause(state, pauseReason)) return;
+        for (const item of state.work) if (item.status === "claimed") item.status = "pending";
+        if (state.goal?.status === "active") {
+          state.goal.status = "paused";
+          state.goal.reason = pauseReason;
+        }
+      },
+      { action: "pause" },
+    );
   }
 
   /** Lift only the login pause. The coordinator already matched this recovery generation. */
@@ -1202,7 +1116,6 @@ export class ClaudeHostStateStore {
         clearClaudeSchedulePause(state);
         resumeClaudeScheduleQueue(state, false);
       }
-      // A quota, explicit pause or unresolved write still takes priority over this continuation.
       if (interrupted) {
         const id = claudeLoginContinuationId(interrupted.turnId);
         if (!state.work.some((work) => work.id === id))
@@ -1233,7 +1146,7 @@ export class ClaudeHostStateStore {
   }
 
   stopUserSchedule(sessionId: string): void {
-    this.update(sessionId, stopClaudeUserSchedule);
+    this.#update(sessionId, stopClaudeUserSchedule, { action: "pause" });
   }
 
   needsSchedulePauseObservation(sessionId: string): boolean {
@@ -1258,9 +1171,7 @@ export class ClaudeHostStateStore {
   recoverReleasedPause(sessionId: string): void {
     try {
       if (this.peek(sessionId)?.reason === "released") this.recoverObservedPause(sessionId);
-    } catch {
-      // The scheduler rechecks independently of the accepted send.
-    }
+    } catch {}
   }
 
   /** Prevent the scheduler from using the gap between interrupting the turn and closing the host. */
@@ -1304,8 +1215,7 @@ export class ClaudeHostStateStore {
       const prepared =
         work && active(work) && matched && row.phase === "prepared" && row.result === null;
       if (refused || (pending && !row) || prepared) {
-        if (prepared)
-          settlePreparedScheduleReceipt(database, sessionId, identity.requestId, this.bootId);
+        if (prepared) settlePreparedScheduleReceipt(database, sessionId, identity, this.bootId);
         if (work && active(work) && (row || work.status !== "pending")) {
           resetQueuedDispatchAttempt(database, sessionId, work, !!row);
           state.revision++;
@@ -1363,21 +1273,32 @@ export class ClaudeHostStateStore {
     });
   }
 
-  retireUnconfirmedScheduleAttempt(sessionId: string, requestId: string): boolean {
+  retireUnconfirmedScheduleAttempt(scope: SerialQueueScope, requestId: string): boolean {
+    assertSerialQueueScope(scope);
+    if (!usesNativeSerialSchedule(scope) || this.scheduling.fenceSerialAcp)
+      throw new Error("control-outcome-unconfirmed");
+    const sessionId = scope.key;
+    let permit: QueueStoreIntent | undefined;
     return this.#transaction(
       sessionId,
-      (state, _database, settle) => {
+      (state, database, settle) => {
         const work = state.work.find(
           (item) => item.requestId === requestId && item.status === "unknown",
         );
         if (!work) return false;
-        retireScheduleWork(state, work, false);
+        permit = retireNativeQueueWork(database, scope, state, work);
         if (work.kind === "queue")
-          settle(work.id, "unknown", this.scheduling.workerSessionId?.(sessionId));
-        state.revision++;
+          settle(
+            work.id,
+            "unknown",
+            this.scheduling.workerSessionId?.(sessionId),
+            serialQueueBinding(scope),
+          );
         return true;
       },
       (retired) => retired,
+      false,
+      () => permit,
     );
   }
 
@@ -1461,10 +1382,24 @@ export class ClaudeHostStateStore {
           : !report.remainingWork.length)
       )
         throw new Error("invalid-goal-report");
-      if (item.report && stable(item.report) !== stable(report))
+      if (item.report && stableClaudeHostValue(item.report) !== stableClaudeHostValue(report))
         throw new Error("goal-report-conflict");
       item.report = structuredClone(report);
     });
+  }
+
+  completeCodexDispatch(scope: SerialQueueScope, requestId: string): boolean {
+    assertSerialQueueScope(scope);
+    if (scope.agent !== "codex" || this.scheduling.fenceSerialAcp)
+      throw new Error("control-outcome-unconfirmed");
+    return this.#complete(
+      scope.key,
+      requestId,
+      { success: true, usage: null },
+      scope.sessionId,
+      undefined,
+      scope,
+    );
   }
 
   complete(
@@ -1472,28 +1407,41 @@ export class ClaudeHostStateStore {
     requestId: string,
     result: ClaudeHostWorkCompletion,
     queueWorkerId?: string,
-  ): void {
-    this.#transaction(
+    authorize?: (state: ClaudeHostState, database: DatabaseSync) => boolean,
+  ): boolean {
+    if (sessionId.startsWith(serialQueuePrefix)) throw new Error("control-outcome-unconfirmed");
+    return this.#complete(sessionId, requestId, result, queueWorkerId, authorize);
+  }
+
+  #complete(
+    sessionId: string,
+    requestId: string,
+    result: ClaudeHostWorkCompletion,
+    queueWorkerId?: string,
+    authorize?: (state: ClaudeHostState, database: DatabaseSync) => boolean,
+    native?: SerialQueueScope,
+  ): boolean {
+    let permit: QueueStoreIntent | undefined;
+    return this.#transaction(
       sessionId,
       (state, database, settle) => {
-        if (queueWorkerId && result.success && !result.unknown) {
-          const work = state.work.find(
-            (item) =>
-              item.requestId === requestId && item.kind === "queue" && item.status === "dispatched",
-          );
-          if (work) settle(work.id, "sent", queueWorkerId);
-        }
-        completeClaudeHostWork(
-          state,
-          database,
-          sessionId,
-          requestId,
-          result,
-          this.scheduling.requireQueueConfirmation === true,
-        );
+        rejectProtectedSerialCompletion(database, state, requestId, this.scheduling.fenceSerialAcp);
+        if (authorize?.(state, database) === false) return false;
+        const work = dispatchedQueueItem(state, requestId, queueWorkerId, result);
+        const confirmation = this.scheduling.requireQueueConfirmation === true;
+        if (work && queueWorkerId)
+          settle(work.id, "sent", queueWorkerId, native && serialQueueBinding(native));
+        if (work && native)
+          permit = completeNativeQueueDispatch(database, native, state, work, confirmation);
+        else completeClaudeHostWork(state, database, sessionId, requestId, result, confirmation);
+        return true;
       },
       undefined,
       true,
+      () => permit,
     );
+  }
+  settleSerialDispatch(settlement: SerialSettlement) {
+    return settleSerialDispatch(this.#transaction.bind(this), this.scheduling, settlement);
   }
 }

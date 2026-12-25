@@ -36,11 +36,12 @@ import {
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
-import { useSessionPlatform } from "../../session-platform";
+import { projectWorkerAdmission } from "../../project-agent-worker-admission";
 import {
   ProjectAgentWorkerRecovery,
   useProjectAgentRecoveryOrder,
 } from "../../project-agent-worker-recovery";
+import { useSessionPlatform } from "../../session-platform";
 import {
   quotaDelegationResumeUnavailable,
   sessionProviderControlsDisabled,
@@ -57,7 +58,11 @@ import {
   OperationRow,
   TOUCH_TARGET,
 } from "./operation-layout";
-import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
+import {
+  ProjectAgentNoticeRow,
+  projectAgentOverviewClock,
+  type ProjectAgentNoticeClock,
+} from "./project-agent-notice";
 import { ProjectAgentReviewLoops, projectReviewLoops } from "./project-agent-review-loops";
 import {
   ProjectAgentWorkerRow,
@@ -325,7 +330,12 @@ export function ProjectAgentPanel({
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
   const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
-  const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [overview, setOverview] = useState<{
+    agent: ProjectAgent | null;
+    clock?: ProjectAgentNoticeClock;
+  }>();
+  const agent = overview?.agent;
+  const noticeClock = overview?.clock;
   const [recoveryReadRevision, setRecoveryReadRevision] = useState(0);
   const [recoveryStatus, setRecoveryStatus] = useState<{
     scope: object;
@@ -336,7 +346,6 @@ export function ProjectAgentPanel({
   const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
   const currentStatusScope = useRef<object | undefined>(undefined);
 
-  const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
   const [capable, setCapable] = useState(true);
@@ -371,7 +380,8 @@ export function ProjectAgentPanel({
 
   const applyStatus = useCallback((value: unknown) => {
     const nextLead = projectAgentOf(value);
-    if (nextLead !== undefined) setAgent(nextLead);
+    if (nextLead !== undefined)
+      setOverview({ agent: nextLead, clock: projectAgentOverviewClock(value) });
     const eligibility = leadEligibilityOf(value);
     setLeadEligibility(eligibility);
     if (eligibility) {
@@ -446,13 +456,6 @@ export function ProjectAgentPanel({
       void client.projectAgent(selected).then(
         (value) => {
           if (!deliver()) return;
-          const hostTime =
-            value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
-          setNoticeClock(
-            typeof hostTime === "number" && Number.isFinite(hostTime)
-              ? { hostTime, receivedAt: performance.now() }
-              : undefined,
-          );
           const next = projectAgentOf(value);
           setRecoveryStatus(
             revision > requests.recoveryAfter && next?.sessionId === selected
@@ -1139,33 +1142,28 @@ export function ProjectAgentPanel({
         <OperationGroup title={text.workersSectionTitle}>
           {agent.workers.map((worker) => {
             const reviewBadge = workerBadges.get(worker.sessionId);
-            const stopAction =
-              worker.eligibility?.actions && "stop" in worker.eligibility.actions
-                ? worker.eligibility.actions.stop
-                : undefined;
-            const showStop =
-              mayStop &&
-              (worker.stopEnabled === true ||
-                (worker.stopEnabled === undefined && stopAction !== undefined));
-            const stopDisabled =
-              busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
             const resolvedAgent =
               workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
-            const recheck =
-              desktop &&
-              allowWorkerRecheck &&
-              !providerDisabled &&
-              device?.manage !== false &&
-              (workerRecheckAccess?.status === undefined ||
-                workerRecheckAccess.status === "approved") &&
-              !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
-              recoveryStatus?.scope === recoveryScope &&
-              recoveryStatus.agent === agent &&
-              !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
-              agent.sessionId === selected &&
-              worker.recoveryRecheck === true
-                ? client.recheckWorker
-                : undefined;
+            const admission = projectWorkerAdmission({
+              surface: desktop ? "desktop-panel" : "paired-panel",
+              worker,
+              mayStop,
+              controlsDisabled: busy || providerDisabled,
+              currentRecheck:
+                !!client.recheckWorker &&
+                allowWorkerRecheck &&
+                !providerDisabled &&
+                device?.manage !== false &&
+                (workerRecheckAccess?.status === undefined ||
+                  workerRecheckAccess.status === "approved") &&
+                !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
+                recoveryStatus?.scope === recoveryScope &&
+                recoveryStatus.agent === agent &&
+                !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
+                agent.sessionId === selected,
+              clock: noticeClock,
+            });
+            const recheck = admission.recheck ? client.recheckWorker : undefined;
             return (
               <ProjectAgentWorkerRow
                 key={worker.sessionId}
@@ -1174,6 +1172,8 @@ export function ProjectAgentPanel({
                 locale={locale}
                 copy={text}
                 formatCatalogTime={formatCatalogTime}
+                admission={admission}
+                retryClock={noticeClock}
                 reviewBadge={reviewBadge}
                 recovery={
                   recheck &&
@@ -1196,8 +1196,6 @@ export function ProjectAgentPanel({
                     />
                   )
                 }
-                showStop={showStop}
-                stopDisabled={stopDisabled}
                 canEditRole={supportsRoleEditing && mayTakeOver}
                 roleDisabled={busy || providerDisabled}
                 canRemove={mayRelease}

@@ -197,7 +197,12 @@ export function ComposerFloatingNotices({
 }
 
 export function renderComposerPrimaryAction({
+  sendState,
+  sendMode,
+  disabledTitle,
+  sendTitle,
   stopping,
+  separateStop,
   writeLockLabel,
   showResumePrimary,
   stopAllowed,
@@ -225,7 +230,12 @@ export function renderComposerPrimaryAction({
   submitted,
   sendOutcomePending,
 }: {
+  sendState?: "ready" | "queue" | "in-progress" | "blocked";
+  sendMode?: "send" | "queue-add" | "steer";
+  disabledTitle?: string;
+  sendTitle?: string;
   stopping: boolean;
+  separateStop?: boolean;
   writeLockLabel?: string;
   showResumePrimary: boolean;
   stopAllowed: boolean;
@@ -253,24 +263,28 @@ export function renderComposerPrimaryAction({
   submitted: boolean;
   sendOutcomePending: boolean;
 }): ReactNode {
-  if (stopping) {
-    return (
+  const stop =
+    stopping || (separateStop && stopAllowed) ? (
       <ComposerPrimaryAction
         kind="stop"
+        sendState={sendState}
         label={stopLabel}
+        disabledTitle={disabledTitle}
         disabled={!stopAllowed}
         loading={cancelling}
         onStop={onStop}
       />
-    );
-  }
+    ) : null;
+  if (stopping) return stop;
   if (writeLockLabel) return <ComposerPrimaryStatus label={writeLockLabel} />;
   if (showResumePrimary) {
     return (
       <ComposerPrimaryAction
         kind="resume"
+        sendState={sendState}
         resumeGeneration={resumeGeneration}
         label={resumeLabel}
+        disabledTitle={disabledTitle}
         cooling={resumeCooling}
         loading={resumeLoading}
         disabled={resumeDisabled}
@@ -278,19 +292,29 @@ export function renderComposerPrimaryAction({
       />
     );
   }
-  return (
+  const queueAction =
+    runningReady || (!checkingFollowUp && queueHeld && !localCommandReady && !!draft.trim());
+  const submit = (
     <ComposerPrimaryAction
-      label={
-        runningReady || (!checkingFollowUp && queueHeld && !localCommandReady && !!draft.trim())
-          ? runningLabel
-          : sendLabel
-      }
-      title={runningReady ? runningTitle : undefined}
+      sendState={sendState}
+      sendMode={sendMode ?? (queueAction ? "queue-add" : "send")}
+      label={queueAction ? runningLabel : sendLabel}
+      title={runningReady ? runningTitle : sendTitle}
+      disabledTitle={disabledTitle}
       loading={sending}
       disabled={
         (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
       }
     />
+  );
+  // Keep submit at the trailing edge while the separate stop remains available.
+  return stop ? (
+    <div className="flex items-center gap-1">
+      {stop}
+      {submit}
+    </div>
+  ) : (
+    submit
   );
 }
 

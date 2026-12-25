@@ -16,6 +16,13 @@ import {
   serveLocalRuntime,
 } from "@agentkib/backend/local-runtime-service";
 import { BACKEND_INITIALIZE } from "@agentkib/backend/migration";
+import {
+  isDirectReadDelivery,
+  openReadDeliveryService,
+  readDeliveryDataDir,
+  readDeliveryFrame,
+  type ReadDeliveryService,
+} from "@agentkib/backend/read-delivery-service";
 import { NativeHistoryWork } from "@agentkib/backend/native-history-work";
 import {
   finalizeScopedSubscriptionReply,
@@ -80,6 +87,10 @@ function startAttachedBackend() {
   );
   let diagnostics: ReturnType<typeof initializeLocalRuntimeDiagnostics>;
   const pending = new Set<Promise<void>>();
+  const deliveryClient = {};
+  let delivery: ReadDeliveryService | undefined;
+  let deliveryRoot: string | undefined;
+  let deliveryReady = false;
   const scopeShadow = new LocalRuntimeScopeShadow();
   /** "Backend is closing" replies still being written. */
   const closingReplies = new Set<Promise<unknown>>();
@@ -121,7 +132,10 @@ function startAttachedBackend() {
       !quitWorkDecisionSchema.safeParse("quitWork" in params ? params.quitWork : undefined).success
     );
   }
-  function dispatch(request: unknown, send: (response: unknown) => Promise<void>): void {
+  function dispatch(
+    request: unknown,
+    send: (response: unknown, frame?: Buffer) => Promise<void>,
+  ): void {
     if (isLocalRuntimePower(request)) {
       void send(localRuntimePowerReply(request, diagnostics?.activity)).catch(() => undefined);
       return;
@@ -179,6 +193,70 @@ function startAttachedBackend() {
           await send(reply);
           return;
         }
+        const privateRead = readDeliveryFrame(request);
+        if (privateRead && delivery) {
+          const { id, method, params } = privateRead;
+          reply = {
+            jsonrpc: "2.0",
+            id,
+            ...(await delivery.request(
+              deliveryClient,
+              method,
+              params,
+              () => deliveryReady && !closing,
+              (sessionParams) =>
+                backend.handleAsync({
+                  jsonrpc: "2.0",
+                  id,
+                  method: RUNTIME_METHODS.sessionRequest,
+                  params: sessionParams,
+                }),
+            )),
+          };
+          await send(reply);
+          return;
+        }
+        const dataDir = readDeliveryDataDir(request, BACKEND_INITIALIZE);
+        if (dataDir && path.isAbsolute(dataDir)) {
+          if (deliveryRoot && deliveryRoot !== dataDir)
+            throw new Error("Attached runtime data directory does not match");
+          deliveryReady = false;
+          delivery?.disconnect(deliveryClient);
+          delivery ??= openReadDeliveryService(dataDir);
+          deliveryRoot = dataDir;
+        }
+        if (
+          delivery &&
+          typeof request === "object" &&
+          request !== null &&
+          "method" in request &&
+          typeof request.method === "string" &&
+          "params" in request &&
+          isDirectReadDelivery(request.method, request.params)
+        ) {
+          await delivery.direct(
+            () => deliveryReady && !closing,
+            () => backend.handleAsync(request),
+            (value) => {
+              const response = {
+                jsonrpc: "2.0",
+                id: "id" in request ? request.id : null,
+                ...value,
+              };
+              const json = JSON.stringify(response);
+              const frame = Buffer.from(`${json}\n`);
+              const snapshot: unknown = JSON.parse(json);
+              return {
+                bytes: frame,
+                handoff: () => {
+                  reply = snapshot;
+                  return send(snapshot, frame);
+                },
+              };
+            },
+          );
+          return;
+        }
         const upgrading = stopping && applicationUpdateShutdown(request);
         // Prepare while the providers are still live, then keep the normal RPC drain.
         const decision = upgrading ? await backend.prepareUpgradeQuitWork() : undefined;
@@ -201,6 +279,7 @@ function startAttachedBackend() {
             backend.finalizeScopedSubscription(seed),
           );
         reply = response;
+        if (dataDir) deliveryReady = !response.error;
         await send(response);
         if (
           !response.error &&
@@ -217,6 +296,7 @@ function startAttachedBackend() {
         finish?.(reply, observation);
       }
       if (!shouldExit) return;
+      delivery?.close();
       await diagnostics?.close();
       process.exit(0);
     })()
@@ -228,6 +308,7 @@ function startAttachedBackend() {
           process.exitCode = 1;
           return;
         } finally {
+          delivery?.close();
           await diagnostics?.close();
         }
         process.exit(1);
@@ -241,9 +322,9 @@ function startAttachedBackend() {
     );
   } else {
     const input = createInterface({ input: process.stdin });
-    const send = (response: unknown) =>
+    const send = (response: unknown, frame?: Buffer) =>
       new Promise<void>((resolve) =>
-        process.stdout.write(`${JSON.stringify(response)}\n`, () => resolve()),
+        process.stdout.write(frame ?? `${JSON.stringify(response)}\n`, () => resolve()),
       );
     input.on("line", (line) => {
       let request: unknown;
@@ -271,6 +352,7 @@ function startAttachedBackend() {
           process.exitCode = 1;
           return;
         } finally {
+          delivery?.close();
           await diagnostics?.close();
         }
         process.exit(0);

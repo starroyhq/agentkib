@@ -68,6 +68,13 @@ function NoticeText({ text }: { text: string }) {
 
 export type ProjectAgentNoticeClock = { hostTime: number; receivedAt: number };
 
+export function projectAgentOverviewClock(value: unknown): ProjectAgentNoticeClock | undefined {
+  const hostTime =
+    value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
+  if (typeof hostTime === "number" && Number.isSafeInteger(hostTime) && hostTime >= 0)
+    return { hostTime, receivedAt: performance.now() };
+}
+
 function noticeNow(clock: ProjectAgentNoticeClock | undefined, desktop: boolean) {
   if (clock) return clock.hostTime + (performance.now() - clock.receivedAt);
   return desktop ? Date.now() : undefined;

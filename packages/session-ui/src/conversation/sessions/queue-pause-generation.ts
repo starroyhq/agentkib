@@ -6,6 +6,7 @@ import type {
   SessionQueue,
   SessionSchedule,
 } from "@agentkib/web-client";
+import { queueItemOutstanding } from "../../agents/session-queue";
 import { latestSessionSchedule } from "./inline-queue-state";
 
 type PauseObservation = {
@@ -50,7 +51,7 @@ function pendingQueueContent(queue?: SessionQueue) {
     queue.requiresResume ?? false,
     queue.unconfirmedItemIds ?? [],
     queue.data
-      .filter((item) => item.status !== "dispatched")
+      .filter(queueItemOutstanding)
       .map((item) => [item.id, item.status, item.text, item.hasAttachments, item.attachmentIds]),
   ]);
 }
@@ -83,7 +84,7 @@ export function useQueuePauseGeneration({
     current?.turnId != null ||
     (queue !== undefined &&
       ((schedule?.paused !== true && queue.paused !== true && queue.requiresResume !== true) ||
-        (!queue.data.some((item) => item.status !== "dispatched") &&
+        (!queue.data.some(queueItemOutstanding) &&
           schedule?.reason !== "scheduled-input-unconfirmed")));
   const revision = !ended && schedule?.paused ? schedule.revision : undefined;
   const queueContent = useMemo(() => pendingQueueContent(queue), [queue]);
@@ -145,6 +146,7 @@ export function useComposerQueueResume({
   shown,
   cooling,
   disabled,
+  isQueueReadCurrent,
   runSessionAction,
 }: {
   sessionId: string;
@@ -155,6 +157,7 @@ export function useComposerQueueResume({
   shown: boolean;
   cooling: boolean;
   disabled: boolean;
+  isQueueReadCurrent?: () => boolean;
   runSessionAction: (action: "queue-resume") => Promise<unknown>;
 }) {
   const pauseGeneration = useQueuePauseGeneration({
@@ -170,7 +173,8 @@ export function useComposerQueueResume({
   const resumeActionDisabled = disabled || resumingQueue;
   const grant = useQueueResumeGrant(pauseGeneration, shown && !resumeActionDisabled && !cooling);
   async function resumeQueue() {
-    if (grant.current !== pauseGeneration || pending.current) return;
+    if (grant.current !== pauseGeneration || pending.current || isQueueReadCurrent?.() === false)
+      return;
     pending.current = true;
     setResumingQueue(true);
     try {

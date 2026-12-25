@@ -7,6 +7,8 @@ import {
 } from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
+import type { LeadReportDispatch } from "../message-lead-reports";
+import { withPersonStopEffect } from "./person-stop";
 import type { SerialSessionQueue } from "./serial-session-queue";
 import { admitControlReceipt, stableJson } from "./control-receipts";
 
@@ -122,6 +124,26 @@ export type ApplyManagedControl<Request = z.infer<typeof managedControlSchema>> 
   fingerprint: string,
 ) => Promise<unknown>;
 
+export type ManagedControlOptions = {
+  delegated?: boolean;
+  beforeWorkerDispatch?: () => void;
+  beforePersonSend?: () => void;
+  report?: LeadReportDispatch;
+};
+
+export function managedControlEffects(
+  value: Record<string, unknown>,
+  sessionId: string,
+  queue: SerialSessionQueue,
+  stop: (id: string) => void,
+) {
+  return {
+    withQueueStop: <T>(run: () => T) => withPersonStopEffect(value, run, stop),
+    observeSettings: (reply: Promise<unknown>) =>
+      value.operation === "settings" ? queue.observeSettings(sessionId, reply) : reply,
+  };
+}
+
 /** The scheduler uses its own permit. New ACP sends recheck the queue at the native write. */
 export function admitAcpSend(
   value: Record<string, unknown>,
@@ -159,7 +181,37 @@ type ControlAdmissionContext = {
   controlSessions: Map<string, { count: number; observed: boolean }>;
   isSessionObserved(sessionId: string): boolean | undefined;
   runnerForSession(sessionId: string): { observed: boolean } | undefined;
+  publishPresence?: PublishControlPresence;
 };
+
+type PublishControlPresence = (id: string, update: () => void) => Promise<void> | undefined;
+
+export function enterControlPresence(
+  sessions: ControlAdmissionContext["controlSessions"],
+  id: string,
+  observed: boolean,
+  publish?: PublishControlPresence,
+) {
+  const enter = () => {
+    const admission = sessions.get(id) ?? { count: 0, observed: false };
+    admission.count += 1;
+    admission.observed ||= observed;
+    sessions.set(id, admission);
+  };
+  return publish ? publish(id, enter) : enter();
+}
+
+export function leaveControlPresence(
+  sessions: ControlAdmissionContext["controlSessions"],
+  id: string,
+  publish?: PublishControlPresence,
+) {
+  const leave = () => {
+    const admission = sessions.get(id);
+    if (admission && --admission.count === 0) sessions.delete(id);
+  };
+  return publish ? publish(id, leave) : leave();
+}
 
 export async function admitManagedControl<Request extends ManagedControlRequest>(
   context: ControlAdmissionContext,
@@ -169,10 +221,15 @@ export async function admitManagedControl<Request extends ManagedControlRequest>
 ): Promise<unknown> {
   const request = schema.parse(value);
   const id = request.sessionId;
-  const admission = context.controlSessions.get(id) ?? { count: 0, observed: false };
-  admission.count += 1;
-  admission.observed ||= context.isSessionObserved(id) === true;
-  context.controlSessions.set(id, admission);
+  const entered = enterControlPresence(
+    context.controlSessions,
+    id,
+    context.isSessionObserved(id) === true,
+    context.publishPresence,
+  );
+  if (entered) await entered;
+  const admission = context.controlSessions.get(id);
+  if (!admission) throw new Error("session-unavailable");
   const runner = context.runnerForSession(id);
   if (runner && admission.observed) runner.observed = true;
   try {
@@ -185,7 +242,7 @@ export async function admitManagedControl<Request extends ManagedControlRequest>
   } finally {
     const current = context.runnerForSession(id);
     if (current && admission.observed) current.observed = true;
-    admission.count -= 1;
-    if (admission.count === 0) context.controlSessions.delete(id);
+    const left = leaveControlPresence(context.controlSessions, id, context.publishPresence);
+    if (left) await left;
   }
 }

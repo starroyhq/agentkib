@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { createContext, useContext, useState } from "react";
-import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionReader } from "@/features/sessions/conversation/features/sessions/desktop-session-reader";
@@ -438,11 +438,20 @@ describe("visible session continuation terminology", () => {
 
       session.current = { ...session.current!, agent: "codex" };
       Object.assign(session.live!, { executionMode: "codex-managed" });
-      redraw(view);
-      const codexActions = await screen.findByRole("dialog");
+      const queued = Promise.resolve({
+        sessionId: "session",
+        data: [{ id: "waiting", text: "Waiting for Codex" }],
+      });
+      vi.mocked(session.client.sessionQueue).mockReturnValue(queued);
+      await act(async () => {
+        redraw(view);
+        await queued;
+      });
+      const codexActions = screen.getByRole("dialog");
+      expect(screen.getByText("Waiting for Codex")).toBeInTheDocument();
       expect(
-        await within(codexActions).findByRole("heading", { name: expected.queue }),
-      ).toBeVisible();
+        within(codexActions).queryByRole("heading", { name: expected.queue }),
+      ).not.toBeInTheDocument();
       expect(within(codexActions).getByRole("button", { name: expected.actionFork })).toBeEnabled();
       expectNoExecutionHandoff(expected.locale, codexActions);
       expect(session.runSessionAction).not.toHaveBeenCalled();

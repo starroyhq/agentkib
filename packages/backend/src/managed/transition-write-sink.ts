@@ -90,6 +90,16 @@ export function registerManagedRecordGuard(database: DatabaseSync): boolean {
       installed.pending = undefined;
       return 1;
     });
+    database.function("managed_record_write_pending", (table, oldId, newId, before, after) => {
+      const pending = installed.pending;
+      const id = oldId ?? newId;
+      return pending?.table === table &&
+        pending.id === id &&
+        pending.before === (before ?? null) &&
+        pending.after === (after ?? null)
+        ? 1
+        : 0;
+    });
     guards.set(database, (guard = installed));
   }
   const exists = database.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?");
@@ -103,7 +113,7 @@ export function registerManagedRecordGuard(database: DatabaseSync): boolean {
       const protectedRow =
         table === "orchestration_leads"
           ? "1"
-          : `(coalesce(${oldId}, '') GLOB 'serial-session-queue:*' OR coalesce(${newId}, '') GLOB 'serial-session-queue:*')`;
+          : `(coalesce(${oldId}, '') GLOB 'serial-session-queue:*' OR coalesce(${newId}, '') GLOB 'serial-session-queue:*' OR managed_record_write_pending('${table}',${oldId},${newId},${before},${after})=1)`;
       database.exec(`
         CREATE TEMP TRIGGER IF NOT EXISTS managed_${table}_${operation}
         BEFORE ${operation} ON main.${table}

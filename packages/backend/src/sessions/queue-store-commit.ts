@@ -1391,17 +1391,9 @@ function writeQueueStoreRecord(
   record: string,
 ): boolean {
   if (record === previous) return false;
-  if (!sessionId.startsWith(serialQueuePrefix)) {
-    database
-      .prepare(
-        "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-      )
-      .run(sessionId, record);
-    return true;
-  }
   const ticket = Object.freeze({});
   queueCommitTickets.set(ticket, { database, sessionId, before: previous ?? null, after: record });
-  database.exec("SAVEPOINT managed_serial_queue_row");
+  database.exec("SAVEPOINT managed_queue_row");
   try {
     commitQueueRow(database, sessionId, previous ?? null, record, ticket);
     if (
@@ -1409,11 +1401,11 @@ function writeQueueStoreRecord(
         ?.record !== record
     )
       throw refusals();
-    database.exec("RELEASE managed_serial_queue_row");
+    database.exec("RELEASE managed_queue_row");
     return true;
   } catch (error) {
     if (database.isTransaction)
-      database.exec("ROLLBACK TO managed_serial_queue_row; RELEASE managed_serial_queue_row");
+      database.exec("ROLLBACK TO managed_queue_row; RELEASE managed_queue_row");
     throw error;
   } finally {
     queueCommitTickets.delete(ticket);
@@ -1440,5 +1432,23 @@ export function commitQueueStoreChange(
 
 export function deleteQueueStoreRecord(database: DatabaseSync, sessionId: string): void {
   if (sessionId.startsWith(serialQueuePrefix)) throw refusals();
-  database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
+  const current = database
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(sessionId)?.record;
+  if (typeof current !== "string") return;
+  const ticket = Object.freeze({});
+  queueCommitTickets.set(ticket, { database, sessionId, before: current, after: null });
+  database.exec("SAVEPOINT managed_queue_delete");
+  try {
+    commitQueueRow(database, sessionId, current, null, ticket);
+    if (database.prepare("SELECT 1 FROM claude_host_states WHERE session_id=?").get(sessionId))
+      throw refusals();
+    database.exec("RELEASE managed_queue_delete");
+  } catch (error) {
+    if (database.isTransaction)
+      database.exec("ROLLBACK TO managed_queue_delete; RELEASE managed_queue_delete");
+    throw error;
+  } finally {
+    queueCommitTickets.delete(ticket);
+  }
 }

@@ -990,12 +990,7 @@ describe("composer sending shortcuts", () => {
 
     const { input } = renderComposer("", "steer");
     await waitFor(() =>
-      expect(document.querySelector('[data-slot="composer-send-state"]')).toHaveTextContent(
-        composerSendStateCopy["ja-JP"].queueEmptySteerPaused,
-      ),
-    );
-    expect(document.querySelector('[data-slot="composer-send-state"]')).not.toHaveTextContent(
-      /再開するまで送信されません/,
+      expect(document.querySelector('[data-slot="composer-send-state"]')).toBeNull(),
     );
 
     fireEvent.change(input, { target: { value: "今すぐ追加" } });

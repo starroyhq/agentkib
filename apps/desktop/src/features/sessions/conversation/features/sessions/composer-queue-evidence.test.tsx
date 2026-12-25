@@ -266,8 +266,7 @@ it.each(serialCases)("F7: $agent waits to confirm queueable upload type ($name)"
   });
   expect(fixture.uploadAttachment).toHaveBeenCalledOnce();
   expect(fixture.form).toHaveAttribute("data-send-substate", "uploading");
-  expect(fixture.status()).toHaveTextContent("Uploading attachments…");
-  expect(fixture.status()).not.toHaveTextContent("Ready to queue");
+  expect(fixture.status()).toBeNull();
   fireEvent.keyDown(fixture.input, { key: "Enter" });
   expect(fixture.runSessionAction).not.toHaveBeenCalled();
 

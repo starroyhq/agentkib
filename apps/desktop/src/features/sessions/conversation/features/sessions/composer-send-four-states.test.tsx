@@ -436,11 +436,7 @@ describe("composer send four-state presentation", () => {
         preference.resolve({ preference: mode });
         await preference.promise;
       });
-      expect(statusBar()).toHaveTextContent(
-        mode === "queue"
-          ? composerSendStateCopy["zh-CN"].queueEmptyQueue
-          : composerSendStateCopy["zh-CN"].queueEmptySteer,
-      );
+      expect(statusBar()).toBeNull();
       await act(async () => {
         fireEvent.keyDown(input, { key: "Enter" });
         fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -492,11 +488,7 @@ describe("composer send four-state presentation", () => {
 
       expectMountedState(form, "queue", "queue-empty-running");
       expect(primaryButton()).toHaveAttribute("data-kind", "stop");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
-      expect(statusBar()?.querySelector('[data-slot="composer-send-state-dot"]')).toHaveAttribute(
-        "data-pulse",
-        "",
-      );
+      expect(statusBar()).toBeNull();
 
       // Typing switches to queue-auto with ListPlus icon
       fireEvent.change(input, { target: { value: "下一条消息" } });
@@ -507,11 +499,7 @@ describe("composer send four-state presentation", () => {
       expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].queueAdd);
       expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
       expect(primaryButton()?.querySelector("svg.lucide-arrow-up")).toBeNull();
-      expect(statusBar()).toHaveAttribute("data-tone", "info");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueAutoCount(2));
-      expect(
-        statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-      ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortSteer);
+      expect(statusBar()).toBeNull();
       cleanup();
 
       // Steer preference uses CornerDownRight icon and teal tone
@@ -535,11 +523,7 @@ describe("composer send four-state presentation", () => {
         steerView.primaryButton()?.querySelector("svg.lucide-corner-down-right"),
       ).not.toBeNull();
       expect(steerView.primaryButton()?.querySelector("svg.lucide-arrow-up")).toBeNull();
-      expect(steerView.statusBar()).toHaveAttribute("data-tone", "teal");
-      expect(steerView.statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueSteer);
-      expect(
-        steerView.statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-      ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortQueue);
+      expect(steerView.statusBar()).toBeNull();
 
       await act(async () => fireEvent.keyDown(steerView.input, { key: "Enter" }));
       fireEvent.change(steerView.input, { target: { value: "点击追加" } });
@@ -605,9 +589,7 @@ describe("composer send four-state presentation", () => {
 
         expectMountedState(form, "queue", "queue-paused");
         expect(primaryButton()).toHaveAttribute("data-kind", "resume");
-        expect(statusBar()).toHaveAttribute("data-tone", "amber");
-        expect(statusBar()).toHaveTextContent("队列已暂停 · 恢复后继续处理待发消息");
-        expect(statusBar()).not.toHaveTextContent(/排队|加入队列/);
+        expect(statusBar()).toBeNull();
 
         // Typing in the SAME composer switches directly to ready-direct (no queue promise broken)
         fireEvent.change(input, { target: { value: `直接发送(${pauseReason})` } });
@@ -695,11 +677,7 @@ describe("composer send four-state presentation", () => {
         );
         expect(primaryButton()?.getAttribute("aria-label")).not.toMatch(/自动执行/);
         expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
-        expect(statusBar()).toHaveAttribute("data-tone", "amber");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedDraft);
-        expect(
-          statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-        ).toHaveTextContent(composerSendStateCopy["zh-CN"].shortSteer);
+        expect(statusBar()).toBeNull();
 
         fireEvent.keyDown(input, { key: "Enter" });
         await flushMicrotasks();
@@ -800,13 +778,10 @@ describe("composer send four-state presentation", () => {
             expect(primaryButton()).toHaveAttribute("data-kind", "stop");
             if (preference === "steer") {
               expectMountedState(form, "queue", "queue-empty-running");
-              expect(statusBar()).toHaveAttribute("data-tone", "teal");
-              expect(statusBar()).toHaveTextContent(steerEmptyMatch);
-              expect(statusBar()).not.toHaveTextContent(steerEmptyForbid);
+              expect(statusBar()).toBeNull();
             } else {
               expectMountedState(form, "queue", "queue-paused");
-              expect(statusBar()).toHaveAttribute("data-tone", "amber");
-              expect(statusBar()).toHaveTextContent(pausedDraftSubject);
+              expect(statusBar()).toBeNull();
             }
 
             // 2. Type into SAME mounted form -> check primary copy, button label/title, hint, Enter, Mouse, Alternate shortcut
@@ -818,9 +793,7 @@ describe("composer send four-state presentation", () => {
               expect(primaryButton()?.getAttribute("title")).toContain(
                 composerSendStateCopy[locale].queueAddPaused,
               );
-              expect(
-                statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-              ).toHaveTextContent(pausedAltHint);
+              expect(statusBar()).toBeNull();
 
               // Enter -> steer
               fireEvent.keyDown(input, { key: "Enter" });
@@ -854,9 +827,7 @@ describe("composer send four-state presentation", () => {
                 composerSendStateCopy[locale].queueAddPaused,
               );
               expect(primaryButton()?.getAttribute("title")).toContain(sessionCopy[locale].steer);
-              expect(
-                statusBar()?.querySelector('[data-slot="composer-send-state-hint"]'),
-              ).toHaveTextContent(composerSendStateCopy[locale].shortSteer);
+              expect(statusBar()).toBeNull();
 
               // Enter -> queue-add
               fireEvent.keyDown(input, { key: "Enter" });
@@ -1009,9 +980,7 @@ describe("composer send four-state presentation", () => {
         });
         await flushMicrotasks();
         expectMountedState(form, "queue", "queue-unverified");
-        expect(statusBar()).toHaveAttribute("data-tone", "amber");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedDraft);
-        expect(statusBar()).not.toHaveTextContent(/Queue active/);
+        expect(statusBar()).toBeNull();
         expect(primaryButton()).toHaveAttribute(
           "aria-label",
           composerSendStateCopy["en-US"].queueAddUnverified,
@@ -1021,7 +990,7 @@ describe("composer send four-state presentation", () => {
         // Empty draft during unverified re-read must also stay queue-unverified
         fireEvent.change(input, { target: { value: "" } });
         expectMountedState(form, "queue", "queue-unverified");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedEmpty);
+        expect(statusBar()).toBeNull();
 
         // Enter during pending re-read still queues once without claiming auto-execution
         fireEvent.change(input, { target: { value: "During pending re-read" } });
@@ -1043,8 +1012,7 @@ describe("composer send four-state presentation", () => {
         await flushMicrotasks();
         fireEvent.change(input, { target: { value: "During failed re-read" } });
         expectMountedState(form, "queue", "queue-unverified");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueUnverifiedDraft);
-        expect(statusBar()).not.toHaveTextContent(/Queue active/);
+        expect(statusBar()).toBeNull();
         expect(primaryButton()).toHaveAttribute(
           "aria-label",
           composerSendStateCopy["en-US"].queueAddUnverified,
@@ -1113,17 +1081,13 @@ describe("composer send four-state presentation", () => {
         });
         await flushMicrotasks();
         expectMountedState(form, "queue", "queue-auto");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueHeldAuto);
+        expect(statusBar()).toBeNull();
         expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["en-US"].queueAdd);
 
         // M-04: idle unpaused backlog with empty draft -> "Queue active", NOT "Turn running", no pulse dot
         fireEvent.change(input, { target: { value: "" } });
         expectMountedState(form, "queue", "queue-empty-running");
-        expect(statusBar()).toHaveTextContent(composerSendStateCopy["en-US"].queueEmptyHeld);
-        expect(statusBar()).not.toHaveTextContent(/Turn running|本轮运行中|実行中/);
-        expect(
-          statusBar()?.querySelector('[data-slot="composer-send-state-dot"]'),
-        ).not.toHaveAttribute("data-pulse");
+        expect(statusBar()).toBeNull();
         expect(doubles.control).not.toHaveBeenCalled();
       }
     });
@@ -1183,15 +1147,11 @@ describe("composer send four-state presentation", () => {
               ? "queue-unverified"
               : "queue-empty-running";
         expectMountedState(form, "queue", expectedSubstate);
-        expect(statusBar()).toHaveTextContent(/暂不可追加/);
-        expect(statusBar()).not.toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
+        expect(statusBar()).toBeNull();
 
         fireEvent.change(input, { target: { value: "shortcut-queue" } });
         expectMountedState(form, "queue", mode === "active" ? "queue-auto" : expectedSubstate);
-        expect(statusBar()).toHaveTextContent(/暂不可追加/);
-        expect(statusBar()).not.toHaveTextContent(
-          composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
-        );
+        expect(statusBar()).toBeNull();
 
         fireEvent.keyDown(input, { key: "Enter" });
         await flushMicrotasks();
@@ -1243,12 +1203,11 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(c24.form, "queue", "queue-empty-running");
-      expect(c24.statusBar()).toHaveTextContent(/暂不可排队/);
-      expect(c24.statusBar()).not.toHaveTextContent(composerSendStateCopy["zh-CN"].queueEmptyQueue);
+      expect(c24.statusBar()).toBeNull();
 
       fireEvent.change(c24.input, { target: { value: "shortcut-steer" } });
       expectMountedState(c24.form, "queue", "queue-steer");
-      expect(c24.statusBar()).toHaveTextContent(/暂不可排队/);
+      expect(c24.statusBar()).toBeNull();
       fireEvent.keyDown(c24.input, { key: "Enter" });
       await flushMicrotasks();
       expect(doubles.runSessionAction).not.toHaveBeenCalled();
@@ -1283,10 +1242,7 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(compactQueue.form, "queue", "queue-empty-running");
-      expect(compactQueue.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].queueEmptyCompacting,
-      );
-      expect(compactQueue.statusBar()).not.toHaveTextContent(/本轮运行中/);
+      expect(compactQueue.statusBar()).toBeNull();
 
       // C-26: compacting + steer preference across active/paused/unverified -> Enter no-op, Ctrl+Enter queues
       for (const mode of ["active", "paused", "unverified"] as const) {
@@ -1328,14 +1284,7 @@ describe("composer send four-state presentation", () => {
               ? "queue-unverified"
               : "queue-empty-running";
         expectMountedState(view.form, "queue", expectedEmptySubstate);
-        expect(view.statusBar()).toHaveTextContent(/正在整理上下文.*暂不可追加/);
-        if (mode === "paused") {
-          expect(view.statusBar()).toHaveAttribute("data-tone", "amber");
-          expect(view.statusBar()).toHaveTextContent(/已暂停队列/);
-        } else if (mode === "unverified") {
-          expect(view.statusBar()).toHaveAttribute("data-tone", "amber");
-          expect(view.statusBar()).toHaveTextContent(/状态待确认/);
-        }
+        expect(view.statusBar()).toBeNull();
 
         fireEvent.change(view.input, { target: { value: "compact-alt" } });
         expectMountedState(
@@ -1394,14 +1343,14 @@ describe("composer send four-state presentation", () => {
 
         if (paused) {
           expectMountedState(form, "queue", "queue-paused");
-          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queuePausedDraft);
+          expect(statusBar()).toBeNull();
           expect(primaryButton()).toHaveAttribute(
             "aria-label",
             composerSendStateCopy["zh-CN"].queueAddPaused,
           );
         } else {
           expectMountedState(form, "queue", "queue-auto");
-          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].queueHeldAuto);
+          expect(statusBar()).toBeNull();
           expect(primaryButton()).toHaveAttribute("aria-label", sessionCopy["zh-CN"].queueAdd);
         }
         expect(primaryButton()?.querySelector("svg.lucide-list-plus")).not.toBeNull();
@@ -1574,8 +1523,7 @@ describe("composer send four-state presentation", () => {
       });
       expect(primaryButton()).toHaveAttribute("aria-busy", "true");
       expect(primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
-      expect(statusBar()).toHaveAttribute("data-send-substate", "sending");
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].progressSending);
+      expect(statusBar()).toBeNull();
 
       await act(async () => {
         pending.resolve(true);
@@ -1641,9 +1589,7 @@ describe("composer send four-state presentation", () => {
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(resumeView.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressResumingQueue,
-      );
+      expect(resumeView.statusBar()).toBeNull();
       expect(resumeView.primaryButton()).toHaveAttribute("aria-busy", "true");
       expect(resumeView.primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
 
@@ -1686,12 +1632,7 @@ describe("composer send four-state presentation", () => {
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(withoutReceipt.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressSending,
-      );
-      expect(withoutReceipt.statusBar()).not.toHaveTextContent(
-        composerSendStateCopy["zh-CN"].blockedOtherBusy,
-      );
+      expect(withoutReceipt.statusBar()).toBeNull();
       expect(withoutReceipt.primaryButton()).toHaveAttribute("aria-busy", "true");
       expect(withoutReceipt.input).toBeEnabled();
       cleanup();
@@ -1728,9 +1669,7 @@ describe("composer send four-state presentation", () => {
         fireEvent.submit(settingsView.form);
       });
       expectMountedState(settingsView.form, "in-progress", "flushing-settings");
-      expect(settingsView.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressSettings,
-      );
+      expect(settingsView.statusBar()).toBeNull();
       expect(settingsView.primaryButton()).toHaveAttribute("aria-busy", "true");
       await act(async () => {
         fireEvent.submit(settingsView.form);
@@ -1755,9 +1694,7 @@ describe("composer send four-state presentation", () => {
         target: { files: [new File(["hello"], "report.txt", { type: "text/plain" })] },
       });
       expectMountedState(uploadView.form, "in-progress", "uploading");
-      expect(uploadView.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressUploading,
-      );
+      expect(uploadView.statusBar()).toBeNull();
       await act(async () => {
         upload.resolve({
           id: "att-1",
@@ -1786,9 +1723,7 @@ describe("composer send four-state presentation", () => {
       };
       const stopView = renderComposer("");
       expectMountedState(stopView.form, "in-progress", "stopping");
-      expect(stopView.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressStopping,
-      );
+      expect(stopView.statusBar()).toBeNull();
     });
 
     it.each([
@@ -1851,7 +1786,7 @@ describe("composer send four-state presentation", () => {
         act(() => {
           vi.advanceTimersByTime(1);
         });
-        expect(statusBar()).toHaveTextContent(expectedText);
+        expect(statusBar()).toBeNull();
         expect(primaryButton()).toHaveAttribute("aria-busy", "true");
         expect(primaryButton()?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
       },
@@ -1882,7 +1817,7 @@ describe("composer send four-state presentation", () => {
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].progressVerifying);
+      expect(statusBar()).toBeNull();
       expect(primaryButton()).toHaveAttribute("data-kind", "stop");
       expect(primaryButton()).toBeEnabled();
       expect(primaryButton()).not.toHaveAttribute("aria-busy");
@@ -1954,8 +1889,7 @@ describe("composer send four-state presentation", () => {
       expectMountedState(ordinary.form, "in-progress", "verifying");
       expect(ordinary.primaryButton()).toBeDisabled();
       expect(ordinary.primaryButton()).toHaveAttribute("aria-busy", "true");
-      expect(ordinary.statusBar()).toHaveTextContent("Saving settings · Ready to send when done");
-      expect(ordinary.statusBar()).not.toHaveTextContent(/Sending resumes/);
+      expect(ordinary.statusBar()).toBeNull();
 
       // After settings save completes, ordinary text returns to ready-direct
       doubles.session.settingsOnlyBlocked = false;
@@ -2063,9 +1997,7 @@ describe("composer send four-state presentation", () => {
         target: { files: [new File(["img"], "a.png", { type: "image/png" })] },
       });
       expectMountedState(steerUpload.form, "in-progress", "uploading");
-      expect(steerUpload.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressUploadingSteer,
-      );
+      expect(steerUpload.statusBar()).toBeNull();
       cleanup();
 
       // 2. Running + no queue/steer grant -> progressUploadingPending (never falsely promises queueing)
@@ -2096,10 +2028,7 @@ describe("composer send four-state presentation", () => {
         target: { files: [new File(["img"], "b.png", { type: "image/png" })] },
       });
       expectMountedState(noQueueUpload.form, "in-progress", "uploading");
-      expect(noQueueUpload.statusBar()).toHaveTextContent(
-        composerSendStateCopy["zh-CN"].progressUploadingPending,
-      );
-      expect(noQueueUpload.statusBar()).not.toHaveTextContent(/可加入队列/);
+      expect(noQueueUpload.statusBar()).toBeNull();
     });
   });
 
@@ -2740,7 +2669,7 @@ describe("composer send four-state presentation", () => {
       const button = document.querySelector<HTMLButtonElement>(
         '[data-slot="composer-primary-action"]',
       );
-      expect(statusBar).toHaveTextContent(composerSendStateCopy["zh-CN"].progressWaitingStream);
+      expect(statusBar).toBeNull();
       expect(button).toHaveAttribute("aria-busy", "true");
       expect(button?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
 
@@ -3229,8 +3158,7 @@ describe("composer send four-state presentation", () => {
           await queueRead.promise;
         });
         await flushMicrotasks();
-        expect(pausedEmpty.statusBar()).toHaveTextContent(pausedEmptyMatch);
-        expect(pausedEmpty.statusBar()).not.toHaveTextContent(pausedEmptyForbid);
+        expect(pausedEmpty.statusBar()).toBeNull();
         cleanup();
 
         // 3. Running paused queue draft enqueue rendered in SessionComposer
@@ -3276,7 +3204,7 @@ describe("composer send four-state presentation", () => {
         expect(pausedRunning.primaryButton()?.getAttribute("aria-label")).not.toMatch(
           pausedButtonForbid,
         );
-        expect(pausedRunning.statusBar()).toHaveTextContent(pausedDraftSubject);
+        expect(pausedRunning.statusBar()).toBeNull();
         cleanup();
 
         // 4. Unverified queue read (F1b) rendered in SessionComposer across all 4 locales

@@ -23,15 +23,10 @@ export function antigravityUpgradeBlocker(
   activeControl?: ActiveControl,
 ): AntigravityRecoveryBlocker | null {
   if (binding.storageScope !== "shared-slot") return null;
-  return withAntigravityUpgradeFacts(
-    host,
-    binding,
-    ({ facts }) => firstUnresolved(facts),
-    activeControl,
-  );
+  return withAntigravityUpgradeFacts(host, binding, antigravityUpgradeBlockerFrom, activeControl);
 }
 
-function firstUnresolved(facts: AntigravityUpgradeSnapshot["facts"]) {
+export function antigravityUpgradeBlockerFrom({ facts }: AntigravityUpgradeSnapshot) {
   return (
     facts.find((fact) => fact.blocker?.reason === "first-write-unverified")?.blocker ??
     facts.find((fact) => fact.state === "unresolved")?.blocker ??
@@ -69,43 +64,54 @@ export function antigravityResumeBlocker(
   cliDatabaseIdentity: string,
   ordinary?: "read" | "send",
 ): AntigravityRecoveryBlocker | null {
-  return withAntigravityUpgradeFacts(host, binding, ({ facts }) => {
-    const blocker = firstUnresolved(facts);
-    if (blocker) return blocker;
-    const inFlight = facts.find((fact) => fact.state === "resident" && fact.operation === "send");
-    if (inFlight) return commandBlocker(inFlight.candidate, binding, "old-outcome-unconfirmed");
-    const create = facts.find((fact) => fact.candidate.linkedCreate);
-    const currentBoot = (fact: (typeof facts)[number]) =>
-      host.runtimeBootId !== undefined &&
-      fact.candidate.evidence?.runtimeBootId === host.runtimeBootId;
+  return withAntigravityUpgradeFacts(host, binding, (snapshot) =>
+    antigravityResumeBlockerFrom(host, binding, snapshot, cliDatabaseIdentity, ordinary),
+  );
+}
+
+export function antigravityResumeBlockerFrom(
+  host: Host,
+  binding: ManagedBinding,
+  snapshot: AntigravityUpgradeSnapshot,
+  cliDatabaseIdentity: string,
+  ordinary?: "read" | "send",
+): AntigravityRecoveryBlocker | null {
+  const { facts } = snapshot;
+  const blocker = antigravityUpgradeBlockerFrom(snapshot);
+  if (blocker) return blocker;
+  const inFlight = facts.find((fact) => fact.state === "resident" && fact.operation === "send");
+  if (inFlight) return commandBlocker(inFlight.candidate, binding, "old-outcome-unconfirmed");
+  const create = facts.find((fact) => fact.candidate.linkedCreate);
+  const currentBoot = (fact: (typeof facts)[number]) =>
+    host.runtimeBootId !== undefined &&
+    fact.candidate.evidence?.runtimeBootId === host.runtimeBootId;
+  if (
+    ordinary &&
+    create &&
+    currentBoot(create) &&
+    facts.every((fact) => currentBoot(fact) || fact.portable)
+  ) {
+    return create.source === cliDatabaseIdentity ? null : { reason: "native-store-unverified" };
+  }
+  if (ordinary === "read" || create?.state !== "zero-write")
+    return create
+      ? commandBlocker(create.candidate, binding, "first-write-unverified")
+      : { reason: "first-write-unverified" };
+  if (create.source !== cliDatabaseIdentity)
+    return commandBlocker(create.candidate, binding, "native-store-unverified");
+  for (const fact of facts) {
+    if (fact === create || fact.portable) continue;
     if (
-      ordinary &&
-      create &&
-      currentBoot(create) &&
-      facts.every((fact) => currentBoot(fact) || fact.portable)
-    ) {
-      return create.source === cliDatabaseIdentity ? null : { reason: "native-store-unverified" };
-    }
-    if (ordinary === "read" || create?.state !== "zero-write")
-      return create
-        ? commandBlocker(create.candidate, binding, "first-write-unverified")
-        : { reason: "first-write-unverified" };
-    if (create.source !== cliDatabaseIdentity)
-      return commandBlocker(create.candidate, binding, "native-store-unverified");
-    for (const fact of facts) {
-      if (fact === create || fact.portable) continue;
-      if (
-        fact.state === "settled" &&
-        fact.source === cliDatabaseIdentity &&
-        (fact.businessCompleted || (ordinary === "send" && currentBoot(fact)))
-      )
-        continue;
-      if (fact.state === "settled" && fact.candidate.evidence?.operation === "settings") continue;
-      if (fact.state === "zero-write" && fact.exactOrigin) continue;
-      return commandBlocker(fact.candidate, binding, "old-outcome-unconfirmed");
-    }
-    return null;
-  });
+      fact.state === "settled" &&
+      fact.source === cliDatabaseIdentity &&
+      (fact.businessCompleted || (ordinary === "send" && currentBoot(fact)))
+    )
+      continue;
+    if (fact.state === "settled" && fact.candidate.evidence?.operation === "settings") continue;
+    if (fact.state === "zero-write" && fact.exactOrigin) continue;
+    return commandBlocker(fact.candidate, binding, "old-outcome-unconfirmed");
+  }
+  return null;
 }
 
 export function assertAntigravityUpgradeAdmission(

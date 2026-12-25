@@ -1,15 +1,18 @@
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { traceAntigravityAdmission, traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
-import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import type { AntigravitySessionHost } from "./session-host";
 import type { AntigravityTargets } from "./session-target";
 import type { AntigravitySharedBindings } from "./shared-binding";
-import { antigravityResumeBlocker, antigravityUpgradeBlocker } from "./upgrade-work";
+import { antigravityResumeBlockerFrom, antigravityUpgradeBlockerFrom } from "./upgrade-work";
 import {
-  readAntigravityUpgradeBlockers,
+  projectAntigravityUpgradeBlockers,
   type AntigravityUpgradeBlockerScope,
 } from "./upgrade-blocker-evidence";
+import { assignedAntigravityBlockerTarget } from "./upgrade-blocker-host-observations";
+import { withAntigravityUpgradeFacts } from "./upgrade-facts";
+import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
+import { readAntigravityTargetRepair } from "../../sessions/worker-restart-budget";
 import type {
   AntigravityRecoveryBlocker,
   AntigravityRecoveryCheck,
@@ -26,94 +29,12 @@ type Recovery = {
 const blocked = (reason: AntigravityRecoveryBlocker["reason"]) =>
   ({ status: "blocked", blocker: { reason } }) as const;
 
-/** Inspect only the current evidence. The explicit send path independently authorizes frames. */
-function inspectRecovery(
-  { host, targets, shared, attachments, enabled }: Recovery,
-  sessionId: string,
-  workspaceId: string,
-  assigned: () => boolean,
-  summary = false,
-): AntigravityRecoveryCheck {
-  if (!enabled || !assigned()) return blocked("binding-unverified");
-  const stages = {
-    "binding-unverified": "recovery-binding",
-    "native-store-unverified": "recovery-store",
-    "repair-unconfirmed": "recovery-ledger",
-    "connection-unverified": "recovery-transport",
-  } as const;
-  type StageFailure = keyof typeof stages;
-  const check: { failure: StageFailure } = { failure: "binding-unverified" };
-  let started = performance.now();
-  function passed(next: StageFailure) {
-    if (!summary)
-      traceAntigravityAdmission({ stage: stages[check.failure], result: "verified" }, started);
-    check.failure = next;
-    started = performance.now();
-  }
-  try {
-    const target = targets.boundRecoveryTarget(sessionId, workspaceId);
-    const binding = target.binding;
-    const existing = attachments.get(sessionId);
-    passed("native-store-unverified");
-    const proof = shared.source(binding);
-    const initial = proof?.proveSharedWorkspace(target.nativeId, target.workspace);
-    if (!initial?.cliDatabaseIdentity) throw new AcpUndispatchedError("session-unavailable");
-    if (existing && existing.idleCliVersion.cliDatabaseIdentity !== initial.cliDatabaseIdentity)
-      throw new AcpUndispatchedError("session-unavailable");
-    const database = initial.cliDatabaseIdentity;
-    passed("repair-unconfirmed");
-    const blocker = existing
-      ? antigravityUpgradeBlocker(host, binding)
-      : antigravityResumeBlocker(host, binding, database);
-    if (blocker) {
-      if (!summary)
-        traceAntigravityRecoveryBlocker(
-          { stage: "recovery-ledger", result: blocker.reason },
-          blocker,
-          started,
-        );
-      return { status: "blocked", blocker };
-    }
-    assertNoPendingAntigravityRepair(host.dataDir, sessionId);
-    passed("connection-unverified");
-    if (attachments.pending(sessionId)) throw new AcpUndispatchedError("session-not-running");
-    const owner = shared.connection(
-      host.sessions.antigravityControlExecutable(),
-      binding,
-      "existing",
-    )?.owner;
-    if (!owner?.hasProcess) {
-      if (!summary)
-        traceAntigravityAdmission(
-          { stage: "recovery-transport", result: "slot-startup-unverified" },
-          started,
-        );
-      return blocked("slot-startup-unverified");
-    }
-    if (
-      !owner.hasVerifiedTransport(binding.slotId) ||
-      (existing &&
-        (!existing.runner.connected ||
-          existing.runner.snapshot().status === "outcome-unknown" ||
-          existing.launchRevision !== host.launchRevision?.()))
-    )
-      throw new AcpUndispatchedError("session-not-running");
-    if (!summary)
-      traceAntigravityAdmission({ stage: "recovery-transport", result: "verified" }, started);
-    return { status: "verified", attachment: existing ? "resident" : "eligible-for-send" };
-  } catch {
-    const { failure } = check;
-    if (summary) return blocked(failure);
-    if (failure === "repair-unconfirmed")
-      traceAntigravityAdmission({ stage: "recovery-ledger", result: failure }, started);
-    else if (failure === "native-store-unverified")
-      traceAntigravityAdmission({ stage: "recovery-store", result: failure }, started);
-    else if (failure === "connection-unverified")
-      traceAntigravityAdmission({ stage: "recovery-transport", result: failure }, started);
-    else traceAntigravityAdmission({ stage: "recovery-binding", result: failure }, started);
-    return blocked(failure);
-  }
-}
+const stages = {
+  binding: { stage: "recovery-binding", result: "binding-unverified" },
+  store: { stage: "recovery-store", result: "native-store-unverified" },
+  ledger: { stage: "recovery-ledger", result: "ledger-unavailable" },
+  transport: { stage: "recovery-transport", result: "connection-unverified" },
+} as const;
 
 export type AntigravityWorkerRecheckArguments = [
   id: string,
@@ -122,6 +43,124 @@ export type AntigravityWorkerRecheckArguments = [
   scope: AntigravityUpgradeBlockerScope,
 ];
 
+/** Inspect the current evidence. The explicit send path independently authorizes frames. */
+function inspectRecovery(
+  { host, targets, shared, attachments, enabled }: Recovery,
+  [sessionId, workspaceId, assigned, scope]: AntigravityWorkerRecheckArguments,
+): AntigravityRecoveryCheck {
+  if (!enabled || !assigned()) return blocked("binding-unverified");
+  const { summary } = scope;
+  type Stage = keyof typeof stages;
+  const check: { stage: Stage } = { stage: "binding" };
+  let started = performance.now();
+  function trace(event: AntigravityAdmissionResult) {
+    if (!summary) traceAntigravityAdmission(event, started);
+  }
+  function passed(next: Stage) {
+    trace({ stage: stages[check.stage].stage, result: "verified" });
+    check.stage = next;
+    started = performance.now();
+  }
+  try {
+    const target = targets.boundRecoveryTarget(sessionId, workspaceId);
+    const binding = target.binding;
+    const existing = attachments.get(sessionId);
+    passed("store");
+    const initial = shared.source(binding)?.proveSharedWorkspace(target.nativeId, target.workspace);
+    const identity = initial?.cliDatabaseIdentity;
+    if (!identity || (existing && existing.idleCliVersion.cliDatabaseIdentity !== identity))
+      throw new AcpUndispatchedError("session-unavailable");
+    passed("ledger");
+    // The first blocker, its scoped explanation, the repair row and the lease use the same read.
+    const result = withAntigravityUpgradeFacts(
+      host,
+      binding,
+      (snapshot): AntigravityRecoveryCheck => {
+        if (
+          scope.assignment &&
+          !assignedAntigravityBlockerTarget(snapshot.database, binding, scope.assignment)
+        )
+          return blocked("binding-unverified");
+        const blocker = existing
+          ? antigravityUpgradeBlockerFrom(snapshot)
+          : antigravityResumeBlockerFrom(host, binding, snapshot, identity);
+        if (blocker) {
+          if (!summary)
+            traceAntigravityRecoveryBlocker(
+              { stage: "recovery-ledger", result: blocker.reason },
+              blocker,
+              started,
+            );
+          const { reason, blockingRequestId, outcomeUnconfirmed } = blocker;
+          if (reason === "native-store-unverified") return blocked(reason);
+          const evidence = projectAntigravityUpgradeBlockers(
+            snapshot,
+            binding,
+            scope,
+            summary ? { requestId: blockingRequestId } : undefined,
+          );
+          return {
+            status: "blocked",
+            blocker: {
+              reason,
+              ...(outcomeUnconfirmed && { outcomeUnconfirmed }),
+              ...(blockingRequestId &&
+                evidence.blockers.some((row) => row.receiptRequestId === blockingRequestId) && {
+                  blockingRequestId,
+                }),
+            },
+            evidence,
+          };
+        }
+        const repair = readAntigravityTargetRepair(snapshot.database, binding);
+        if (repair !== "clear") {
+          const reason = repair === "pending" ? "repair-unconfirmed" : "ledger-unavailable";
+          trace({ stage: "recovery-ledger", result: reason });
+          return blocked(reason);
+        }
+        passed("transport");
+        try {
+          if (attachments.pending(sessionId)) throw new AcpUndispatchedError("session-not-running");
+          const owner = shared.connection(
+            host.sessions.antigravityControlExecutable(),
+            binding,
+            "existing",
+          )?.owner;
+          if (!owner?.hasProcess) {
+            trace({ stage: "recovery-transport", result: "slot-startup-unverified" });
+            return blocked("slot-startup-unverified");
+          }
+          if (
+            !owner.observeVerifiedTransport(binding.slotId, snapshot.database) ||
+            (existing &&
+              (!existing.runner.connected ||
+                existing.runner.snapshot().status === "outcome-unknown" ||
+                existing.launchRevision !== host.launchRevision?.()))
+          )
+            throw new AcpUndispatchedError("session-not-running");
+          trace({ stage: "recovery-transport", result: "verified" });
+          return { status: "verified", attachment: existing ? "resident" : "eligible-for-send" };
+        } catch {
+          trace(stages.transport);
+          return blocked("connection-unverified");
+        }
+      },
+    );
+    check.stage = "binding";
+    if (!assigned()) return blocked("binding-unverified");
+    targets.verifyBinding(sessionId, target);
+    if ("reason" in result) {
+      trace({ stage: "recovery-ledger", result: result.reason });
+      return blocked(result.reason);
+    }
+    return result;
+  } catch {
+    const failure = stages[check.stage];
+    trace(failure);
+    return blocked(failure.result);
+  }
+}
+
 /** An explicit evidence query; even a verified result writes no management or business frame. */
 export function recheckColdAntigravityWorker(
   host: AntigravitySessionHost,
@@ -129,58 +168,18 @@ export function recheckColdAntigravityWorker(
   shared: AntigravitySharedBindings,
   attachments: AntigravityAttachmentLifecycle,
   enabled: boolean,
-  ...[sessionId, workspaceId, assigned, scope]: AntigravityWorkerRecheckArguments
+  ...args: AntigravityWorkerRecheckArguments
 ): AntigravityRecoveryCheck {
-  const recovery: Recovery = { host, targets, shared, attachments, enabled };
   const started = performance.now();
-  const result = inspectRecovery(recovery, sessionId, workspaceId, assigned, scope.summary);
-  if (result.status === "blocked") {
-    const { reason, blockingRequestId, outcomeUnconfirmed } = result.blocker;
-    if (!scope.summary)
+  const result = inspectRecovery({ host, targets, shared, attachments, enabled }, args);
+  if (!args[3].summary) {
+    if (result.status === "blocked")
       traceAntigravityRecoveryBlocker(
-        { stage: "recovery-recheck", result: reason },
+        { stage: "recovery-recheck", result: result.blocker.reason },
         result.blocker,
         started,
       );
-    const safe = {
-      status: "blocked" as const,
-      blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
-    };
-    if (
-      ![
-        "old-binding-unverified",
-        "old-outcome-unconfirmed",
-        "derived-work-unverified",
-        "first-write-unverified",
-        "ledger-unavailable",
-      ].includes(reason)
-    )
-      return safe;
-    try {
-      if (!assigned()) return blocked("binding-unverified");
-      const target = recovery.targets.boundRecoveryTarget(sessionId, workspaceId);
-      const evidence = readAntigravityUpgradeBlockers(
-        recovery.host,
-        target.binding,
-        scope,
-        scope.summary ? { requestId: blockingRequestId } : undefined,
-      );
-      const receiptAllowed =
-        !!blockingRequestId &&
-        evidence.blockers.some((row) => row.receiptRequestId === blockingRequestId);
-      return {
-        ...safe,
-        blocker: {
-          ...safe.blocker,
-          ...(receiptAllowed && blockingRequestId && { blockingRequestId }),
-        },
-        evidence,
-      };
-    } catch {
-      return safe;
-    }
+    else traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
   }
-  if (!scope.summary)
-    traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
   return result;
 }

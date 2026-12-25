@@ -2,6 +2,7 @@ import { isRecord } from "./antigravity-frame-value";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
 import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import { canonicalize } from "../../paths";
@@ -300,18 +301,32 @@ export class AntigravitySharedProcess {
     });
   }
 
-  /** Only a completed handshake with the exact persisted lease proves a hot connection. */
-  hasVerifiedTransport(slotId: string | null): boolean {
+  #readyLease(slotId: string | null) {
     const current = this.#current;
-    return (
-      !!current?.ready &&
+    if (
+      current?.ready &&
       current.lease.slotId === slotId &&
       !current.closing &&
-      current.client.transportOpen &&
+      current.client.transportOpen
+    )
+      return current.lease;
+  }
+
+  /** Only a completed handshake with the exact persisted lease proves a hot connection. */
+  hasVerifiedTransport(slotId: string | null): boolean {
+    const lease = this.#readyLease(slotId);
+    return (
+      !!lease &&
       withSharedSlotReader(this.options.dataDir, (database) =>
-        sharedSlotLeaseMatches(database, current.lease),
+        sharedSlotLeaseMatches(database, lease),
       ) === true
     );
+  }
+
+  /** For the read-only recovery diagnostic, compare the lease in its own ledger snapshot. */
+  observeVerifiedTransport(slotId: string | null, database: DatabaseSync): boolean {
+    const lease = this.#readyLease(slotId);
+    return !!lease && database.isTransaction && sharedSlotLeaseMatches(database, lease);
   }
 
   #assertAttachmentLease(connection: Connection) {

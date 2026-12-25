@@ -10,6 +10,8 @@ import {
   antigravityResumeBlocker,
   antigravityUpgradeBlocker,
 } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import { recheckColdAntigravityWorker } from "../../../packages/backend/src/agents/antigravity/cold-worker-recovery";
+import { AGY_REPAIR_TABLE } from "../../../packages/backend/src/sessions/worker-restart-budget";
 import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
 import { antigravityQueueEvidenceKey } from "../../../packages/backend/src/agents/antigravity/upgrade-derived-work";
 import {
@@ -117,6 +119,169 @@ function fixture() {
 
   return { host, binding, agyLease, insert };
 }
+
+function residentRecheck({ host, binding }: ReturnType<typeof fixture>) {
+  const native = { cliDatabaseIdentity: "fixture-database" };
+  const target = { binding, nativeId: binding.nativeId, workspace: host.dataDir };
+  const fromParts = <Position extends 0 | 1 | 2 | 3>(
+    _position: Position,
+    parts: object,
+  ): Parameters<typeof recheckColdAntigravityWorker>[Position] =>
+    parts as Parameters<typeof recheckColdAntigravityWorker>[Position];
+  const verifyTransport = vi.fn((_slotId: string, _database: DatabaseSync) => true);
+  const assigned = vi.fn(() => true);
+  const connection = vi.fn(() => ({
+    owner: {
+      hasProcess: true,
+      hasVerifiedTransport: verifyTransport,
+      observeVerifiedTransport: verifyTransport,
+    },
+  }));
+  const recheck = (summary?: true) =>
+    recheckColdAntigravityWorker(
+      fromParts(0, { ...host, sessions: { antigravityControlExecutable: () => "fixture-agy" } }),
+      fromParts(1, { boundRecoveryTarget: () => target, verifyBinding: () => {} }),
+      fromParts(2, {
+        source: () => ({ proveSharedWorkspace: () => native }),
+        connection,
+      }),
+      fromParts(3, {
+        get: () => ({
+          idleCliVersion: native,
+          runner: { connected: true, snapshot: () => ({ status: "idle" }) },
+        }),
+        pending: () => false,
+      }),
+      true,
+      binding.sessionId,
+      binding.workspaceId,
+      assigned,
+      { summary, receiptDeviceId: device },
+    );
+  return { recheck, connection, verifyTransport, assigned };
+}
+
+it.each([undefined, true] as const)(
+  "reports the same old acceptance in the refusal and details even if another acceptance is inserted while reading (summary=%s)",
+  (summary) => {
+    const f = fixture();
+    const oldRequest = f.insert();
+    const check = residentRecheck(f);
+    const writer = new DatabaseSync(managedLedgerPath(f.host.dataDir));
+    onTestFinished(() => writer.close());
+    const exec = DatabaseSync.prototype.exec;
+    let replacement: string | undefined;
+    const rollback = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        exec.call(this, sql);
+        if (sql !== "ROLLBACK") return;
+        rollback.mockRestore();
+        writer.prepare("DELETE FROM managed_commands WHERE request_id=?").run(oldRequest);
+        replacement = f.insert();
+      });
+    onTestFinished(() => rollback.mockRestore());
+    expect(check.recheck(summary)).toMatchObject({
+      status: "blocked",
+      blocker: { reason: "old-binding-unverified", blockingRequestId: oldRequest },
+      evidence: { status: "readable", blockers: [{ receiptRequestId: oldRequest }] },
+    });
+    expect(replacement).toBeDefined();
+    expect(check.recheck(summary)).toMatchObject({
+      status: "blocked",
+      blocker: { reason: "old-binding-unverified", blockingRequestId: replacement },
+      evidence: { status: "readable", blockers: [{ receiptRequestId: replacement }] },
+    });
+    expect(check.connection).not.toHaveBeenCalled();
+    expect(writer.prepare("SELECT request_id FROM managed_commands").all()).toEqual([
+      { request_id: replacement },
+    ]);
+  },
+);
+
+it("checks the same physical target's pending repair without attributing a neighbor's repair", () => {
+  const f = fixture();
+  const { host, binding, agyLease } = f;
+  const check = residentRecheck(f);
+  const writer = new DatabaseSync(managedLedgerPath(host.dataDir));
+  onTestFinished(() => writer.close());
+  writer.exec(AGY_REPAIR_TABLE);
+  const insert = writer.prepare(
+    "INSERT INTO managed_antigravity_repairs_v1 VALUES (?,?,?,?,?,?,?,?,?,'closing')",
+  );
+  const add = (id: string, nativeId: string) =>
+    insert.run(
+      id,
+      "former-session",
+      nativeId,
+      binding.hostId,
+      binding.createdAt,
+      agyLease.slotId,
+      agyLease.leaseEpoch,
+      agyLease.hostInstanceId,
+      100,
+    );
+  add("neighbor", "neighbor-native");
+  const before = DatabaseSync.prototype.prepare;
+  let repairSnapshot: DatabaseSync | undefined;
+  const prepare = vi
+    .spyOn(DatabaseSync.prototype, "prepare")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (sql.includes("FROM managed_antigravity_repairs_v1 WHERE state IS NOT 'settled'")) {
+        repairSnapshot = this;
+        prepare.mockRestore();
+      }
+      return before.call(this, sql);
+    });
+  onTestFinished(() => prepare.mockRestore());
+  check.verifyTransport.mockImplementationOnce((_slotId, db) => {
+    expect(db).toBe(repairSnapshot);
+    expect(db.isTransaction).toBe(true);
+    return true;
+  });
+  expect(check.recheck()).toEqual({ status: "verified", attachment: "resident" });
+  expect(check.connection).toHaveBeenCalledWith("fixture-agy", binding, "existing");
+  expect(check.verifyTransport).toHaveBeenCalledOnce();
+  add("target", binding.nativeId.toUpperCase());
+  const rows = () =>
+    writer.prepare("SELECT * FROM managed_antigravity_repairs_v1 ORDER BY id").all();
+  const original = rows();
+  expect(check.recheck()).toEqual({
+    status: "blocked",
+    blocker: { reason: "repair-unconfirmed" },
+  });
+  expect(check.recheck(true)).toEqual({
+    status: "blocked",
+    blocker: { reason: "repair-unconfirmed" },
+  });
+  expect(check.verifyTransport).toHaveBeenCalledOnce();
+  expect(rows()).toEqual(original);
+});
+
+it("does not deliver receipt evidence after the assignment changes during a recheck", () => {
+  const f = fixture();
+  f.insert();
+  const check = residentRecheck(f);
+  check.assigned.mockReturnValueOnce(true).mockReturnValueOnce(false);
+  expect(check.recheck()).toEqual({
+    status: "blocked",
+    blocker: { reason: "binding-unverified" },
+  });
+  expect(check.connection).not.toHaveBeenCalled();
+});
+
+it("reports missing ledger coverage for a damaged repair table", () => {
+  const f = fixture();
+  const check = residentRecheck(f);
+  const writer = new DatabaseSync(managedLedgerPath(f.host.dataDir));
+  onTestFinished(() => writer.close());
+  writer.exec("CREATE TABLE managed_antigravity_repairs_v1(id TEXT NOT NULL)");
+  expect(check.recheck()).toEqual({
+    status: "blocked",
+    blocker: { reason: "ledger-unavailable" },
+  });
+  expect(check.connection).not.toHaveBeenCalled();
+});
 
 it("lists each old acceptance and exposes its original receipt only to that device", () => {
   const { host, binding, insert } = fixture();

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../managed-ledger";
+import type { ManagedBinding } from "./managed-binding-record";
 
 export const WORKER_RESTART_WINDOW_MS = 60 * 60_000;
 const MAX_WORKER_RESTARTS = 3;
@@ -42,6 +43,25 @@ export function hasPendingAntigravityRepair(dataDir: string, sessionId: string):
       "no-wait",
     ) === true
   );
+}
+
+/** Inspect both the current host session and the exact native target within the same ledger read. */
+export function readAntigravityTargetRepair(
+  database: DatabaseSync,
+  { sessionId, slotId, nativeId }: Pick<ManagedBinding, "sessionId" | "slotId" | "nativeId">,
+): "clear" | "pending" | "unavailable" {
+  const schema = database
+    .prepare("SELECT type FROM sqlite_master WHERE name='managed_antigravity_repairs_v1'")
+    .get();
+  if (!schema) return "clear"; // The repair table is created by the first managed repair.
+  if (schema.type !== "table") return "unavailable";
+  const pending = database
+    .prepare(
+      "SELECT 1 FROM managed_antigravity_repairs_v1 WHERE state IS NOT 'settled' " +
+        "AND (session_id=? OR (slot_id=? AND native_id=? COLLATE NOCASE)) LIMIT 1",
+    )
+    .get(sessionId, slotId, nativeId);
+  return pending ? "pending" : "clear";
 }
 
 export function antigravitySlotRepairsSettled(dataDir: string, slotId: string): boolean {

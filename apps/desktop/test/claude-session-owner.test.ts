@@ -367,6 +367,18 @@ describe.skipIf(process.platform === "win32")("Claude session ownership probe", 
     // Process 300 really ended, but 301 is still a writer for the same conversation.
     expect(await f.probe.check(nativeId)).toMatchObject({ kind: "interactive" });
   });
+  it("converts a missing process table into an unavailable foreground result", async () => {
+    const f = fixture();
+    f.failPs(ioError("ENOENT"));
+    await expect(f.probe.foregroundProcessExited({ pid: 300, start: procStart })).rejects.toThrow(
+      "claude-owner-check-unavailable",
+    );
+  });
+  it("converts a missing process table into an unavailable activity result", async () => {
+    const f = fixture();
+    f.failPs(ioError("ENOENT"));
+    await expect(f.probe.activeRegistryTurns()).rejects.toThrow("claude-owner-check-unavailable");
+  });
   it("observes working terminal activity from the native registry without launching Claude", async () => {
     const f = fixture();
     const statusUpdatedAt = Date.now() - 2000;

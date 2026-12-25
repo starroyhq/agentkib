@@ -95,8 +95,8 @@ export function registerManagedRecordGuard(database: DatabaseSync): boolean {
       const id = oldId ?? newId;
       return pending?.table === table &&
         pending.id === id &&
-        pending.before === before &&
-        pending.after === after
+        pending.before === (before ?? null) &&
+        pending.after === (after ?? null)
         ? 1
         : 0;
     });

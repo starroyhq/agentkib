@@ -1,6 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { posix as path } from "node:path";
 import { openCodePathKey, type OpenCodePathIdentity } from "./physical";
+import { waitForOpenCodeProvider } from "./target-provider-wait";
+import type { OpenCodeTargetIntent } from "./target-intent";
+import { checkedOpenCodeTargetIds, type OpenCodeTargetIds } from "./target-ids";
+
+export type { OpenCodeTargetIds } from "./target-ids";
 
 import {
   OpenCodeImportLockError,
@@ -19,13 +24,8 @@ export type OpenCodeTargetClaim = Readonly<{
   action: OpenCodeImportAction;
   operationId: string;
   planHash: string;
+  payloadHash: string;
   bindingFingerprint: string;
-}>;
-
-export type OpenCodeTargetIds = Readonly<{
-  session: string;
-  messages: readonly string[];
-  parts: readonly string[];
 }>;
 
 export type OpenCodeSnapshotMember = Readonly<{
@@ -77,12 +77,14 @@ export interface OpenCodePrivilegedTargetProvider {
   acquireTarget(
     claim: OpenCodeTargetClaim,
     acquisitionId: string,
+    signal: AbortSignal,
   ): Promise<OpenCodePrivilegedTargetLease | null>;
   // Settle the original acquisition or its attempted release. "not-held" proves no
   // owned lease or writer remains and no delayed grant can still materialize.
   reconcileTargetCustody(
     claim: OpenCodeTargetClaim,
     acquisitionId: string,
+    signal: AbortSignal,
   ): Promise<
     Readonly<{
       claim: OpenCodeTargetClaim;
@@ -97,12 +99,16 @@ export interface OpenCodePrivilegedTargetLease {
   // The provider must never reuse a lease ID for a subsequent acquisition.
   readonly leaseId: string;
   readonly claim: OpenCodeTargetClaim;
-  observeFrozenSnapshot(ids: OpenCodeTargetIds): Promise<OpenCodeSnapshotWitness>;
+  observeFrozenSnapshot(
+    ids: OpenCodeTargetIds,
+    signal: AbortSignal,
+  ): Promise<OpenCodeSnapshotWitness>;
   recheckFrozenSnapshot(snapshotId: string): OpenCodeSnapshotWitness | null;
-  // The actual writer handoff must occur inside this call. A buffered IPC request is not a handoff.
-  startImport(snapshotId: string): OpenCodeStartedImport;
-  confirmWriterStopped(): Promise<ClosedWriter>;
-  release(): Promise<void>;
+  // The actual writer handoff must occur inside this call. Verify the payload against the
+  // lease's claim before using it. A buffered IPC request is not a handoff.
+  startImport(snapshotId: string, payload: string, signal: AbortSignal): OpenCodeStartedImport;
+  confirmWriterStopped(signal: AbortSignal): Promise<ClosedWriter>;
+  release(signal: AbortSignal): Promise<void>;
 }
 
 type TargetRefusal =
@@ -124,7 +130,6 @@ const epoch = /^[a-f0-9]{32}$/;
 const numeric = /^(?:0|[1-9]\d{0,23})$/;
 const token = /^[a-zA-Z0-9_-]{1,128}$/;
 const operation = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const maxIds = 50_000;
 
 function validToken(value: unknown): value is string {
   return typeof value === "string" && token.test(value);
@@ -176,6 +181,7 @@ function copyClaim(claim: OpenCodeTargetClaim): OpenCodeTargetClaim {
     !validToken(claim.providerEpoch) ||
     !operation.test(claim.operationId) ||
     !digest.test(claim.planHash) ||
+    !digest.test(claim.payloadHash) ||
     !digest.test(claim.bindingFingerprint) ||
     !validToken(authority.registeredId) ||
     !epoch.test(authority.scopeEpoch) ||
@@ -206,6 +212,7 @@ function copyClaim(claim: OpenCodeTargetClaim): OpenCodeTargetClaim {
     action: claim.action,
     operationId: claim.operationId,
     planHash: claim.planHash,
+    payloadHash: claim.payloadHash,
     bindingFingerprint: claim.bindingFingerprint,
   });
 }
@@ -223,6 +230,7 @@ function claimKey(claim: OpenCodeTargetClaim): string {
     claim.action,
     claim.operationId,
     claim.planHash,
+    claim.payloadHash,
     claim.bindingFingerprint,
   ]);
 }
@@ -235,27 +243,6 @@ function physicalCustodyKeys(claim: OpenCodeTargetClaim): string[] {
     JSON.stringify(["name", parent.device, parent.inode, path.basename(file.path)]),
     JSON.stringify(["file", file.device, file.inode]),
   ];
-}
-
-function checkedIds(claim: OpenCodeTargetClaim, ids: OpenCodeTargetIds): OpenCodeTargetIds {
-  const op = claim.operationId.replaceAll("-", "");
-  const validList = (list: readonly string[], pattern: RegExp) =>
-    Array.isArray(list) &&
-    list.length <= maxIds &&
-    Array.from(list).every((value) => typeof value === "string" && pattern.test(value)) &&
-    new Set(list).size === list.length;
-  if (
-    ids.session !== "ses_" + op ||
-    !validList(ids.messages, new RegExp(`^msg_${op}_[a-f0-9]{8}$`)) ||
-    !validList(ids.parts, new RegExp(`^prt_${op}_[a-f0-9]{8}_[a-f0-9]{8}$`))
-  ) {
-    return unverified();
-  }
-  return Object.freeze({
-    session: ids.session,
-    messages: Object.freeze([...ids.messages]),
-    parts: Object.freeze([...ids.parts]),
-  });
 }
 
 function sameContent(left: CopyDigest, right: CopyDigest): boolean {
@@ -312,7 +299,10 @@ function verifySnapshot(
       return unverified();
     }
   }
-  const queried = checkedIds(claim, witness.queried);
+  const queried = checkedOpenCodeTargetIds(
+    witness.queried,
+    `ses_${claim.operationId.replaceAll("-", "")}`,
+  );
   if (
     JSON.stringify(queried) !== JSON.stringify(ids) ||
     !Array.isArray(witness.occupied) ||
@@ -334,6 +324,7 @@ function verifySnapshot(
 type TargetPhase =
   | "held"
   | "observing"
+  | "observation-unconfirmed"
   | "ready"
   | "running"
   | "unknown"
@@ -358,63 +349,80 @@ export class OpenCodeTargetProvider {
     private readonly provider?: OpenCodePrivilegedTargetProvider,
   ) {}
 
-  async acquireTarget(claim: OpenCodeTargetClaim): Promise<OpenCodeTargetLease> {
+  async acquireTarget(intent: OpenCodeTargetIntent): Promise<OpenCodeTargetLease> {
     const provider = this.provider;
     if (!provider) return unverified();
-    let current: OpenCodeTargetClaim;
+    let current: OpenCodeTargetIntent;
     try {
-      current = copyClaim(claim);
+      const claim = copyClaim(intent.claim);
+      const payload = intent.payload;
+      if (
+        typeof payload !== "string" ||
+        !payload ||
+        createHash("sha256").update(payload).digest("hex") !== claim.payloadHash
+      )
+        return unverified();
+      const ids = checkedOpenCodeTargetIds(
+        intent.ids,
+        `ses_${claim.operationId.replaceAll("-", "")}`,
+      );
+      current = { claim, payload, ids };
     } catch {
       return unverified();
     }
-    if (this.#operations.has(current.operationId)) throw new OpenCodeTargetError("import-busy");
+    const { claim } = current;
+    if (this.#operations.has(claim.operationId)) throw new OpenCodeTargetError("import-busy");
     const acquisitionId = randomUUID();
     let release: () => void;
     try {
-      release = this.acquireCustody(current.operationId, physicalCustodyKeys(current));
+      release = this.acquireCustody(claim.operationId, physicalCustodyKeys(claim));
     } catch (error) {
       if (error instanceof OpenCodeImportLockError) {
-        if (error.finishCleanup) return this.#remember(current, error.finishCleanup);
+        if (error.finishCleanup) return this.#remember(claim, error.finishCleanup);
         if (error.reason === "import-busy") throw new OpenCodeTargetError(error.reason);
       }
       return unverified();
     }
-    this.#operations.set(current.operationId, "held");
+    this.#operations.set(claim.operationId, "held");
     const finish = () => {
       release();
-      this.#operations.delete(current.operationId);
+      this.#operations.delete(claim.operationId);
     };
     const reconcile = async () => {
-      const result = await provider.reconcileTargetCustody(current, acquisitionId);
+      const result = await waitForOpenCodeProvider("control", (signal) =>
+        provider.reconcileTargetCustody(claim, acquisitionId, signal),
+      );
       return (
         result.state === "not-held" &&
         result.acquisitionId === acquisitionId &&
-        claimKey(result.claim) === claimKey(current)
+        claimKey(result.claim) === claimKey(claim)
       );
     };
     let lease: OpenCodePrivilegedTargetLease | null;
     let leaseId: string | undefined;
     try {
-      lease = await provider.acquireTarget(current, acquisitionId);
+      lease = await waitForOpenCodeProvider("control", (signal) =>
+        provider.acquireTarget(claim, acquisitionId, signal),
+      );
       if (lease !== null) {
         leaseId = lease.leaseId;
         if (
           lease.acquisitionId !== acquisitionId ||
           !validToken(leaseId) ||
-          claimKey(lease.claim) !== claimKey(current)
+          claimKey(lease.claim) !== claimKey(claim)
         ) {
           throw new OpenCodeTargetError("outcome-unknown");
         }
       }
     } catch {
       // A malformed reply cannot release an unrelated privileged lease.
-      return this.#remember(current, release, reconcile);
+      return this.#remember(claim, release, reconcile);
     }
     if (lease === null || leaseId === undefined) {
       try {
         finish();
       } catch {
-        return this.#remember(current, release);
+        return this.#remember(claim, release);
       }
       return unverified();
     }
@@ -461,7 +469,7 @@ export class OpenCodeTargetProvider {
 }
 
 export interface OpenCodeTargetLease {
-  observeFrozenSnapshot(ids: OpenCodeTargetIds): Promise<void>;
+  observeFrozenSnapshot(): Promise<void>;
   runOnce(gate: OpenCodeImportEffectGate): Promise<"stopped" | "unconfirmed">;
   confirmStopped(): Promise<boolean>;
   // The owner calls this only after completing the disposition of the original operation's records.
@@ -472,20 +480,29 @@ class TargetLease implements OpenCodeTargetLease {
   #phase: TargetPhase = "held";
   #snapshot?: { id: string; key: string; ids: OpenCodeTargetIds };
   constructor(
-    private readonly claim: OpenCodeTargetClaim,
+    private readonly intent: OpenCodeTargetIntent,
     private readonly leaseId: string,
     private readonly lease: OpenCodePrivilegedTargetLease,
     private readonly releaseCustody: () => void,
     private readonly reconcileCustody: () => Promise<boolean>,
   ) {}
 
-  async observeFrozenSnapshot(ids: OpenCodeTargetIds): Promise<void> {
+  async observeFrozenSnapshot(): Promise<void> {
     if (this.#phase !== "held") throw new OpenCodeTargetError("import-busy");
+    const { ids: expected, claim } = this.intent;
     this.#phase = "observing";
+    let witness: OpenCodeSnapshotWitness;
     try {
-      const expected = checkedIds(this.claim, ids);
-      const witness = await this.lease.observeFrozenSnapshot(expected);
-      const key = verifySnapshot(this.claim, this.leaseId, expected, witness);
+      witness = await waitForOpenCodeProvider("snapshot", (signal) =>
+        this.lease.observeFrozenSnapshot(expected, signal),
+      );
+    } catch {
+      // A copy or freeze may still be running. Only reconciliation can release this lease.
+      this.#phase = "observation-unconfirmed";
+      throw new OpenCodeTargetError("outcome-unknown");
+    }
+    try {
+      const key = verifySnapshot(claim, this.leaseId, expected, witness);
       this.#snapshot = { id: witness.snapshotId, key, ids: expected };
       this.#phase = "ready";
     } catch (error) {
@@ -497,7 +514,8 @@ class TargetLease implements OpenCodeTargetLease {
 
   async runOnce(gate: OpenCodeImportEffectGate): Promise<"stopped" | "unconfirmed"> {
     const snapshot = this.#snapshot;
-    if (this.claim.action !== "import" || this.#phase !== "ready" || !snapshot) {
+    const { claim, payload } = this.intent;
+    if (claim.action !== "import" || this.#phase !== "ready" || !snapshot) {
       throw new OpenCodeTargetError("preview-required");
     }
     this.#phase = "running";
@@ -507,14 +525,14 @@ class TargetLease implements OpenCodeTargetLease {
     let actual: OpenCodeStartedImport | undefined;
     let settled: Promise<ClosedWriter | null> | undefined;
     try {
-      const started = gate(this.claim.authority, () => {
+      const started = gate(claim.authority, () => {
         if (!accepting || consumed) throw new OpenCodeTargetError("preview-required");
         consumed = true;
         try {
           const current = this.lease.recheckFrozenSnapshot(snapshot.id);
           if (
             !current ||
-            verifySnapshot(this.claim, this.leaseId, snapshot.ids, current) !== snapshot.key
+            verifySnapshot(claim, this.leaseId, snapshot.ids, current) !== snapshot.key
           ) {
             return unverified();
           }
@@ -523,9 +541,11 @@ class TargetLease implements OpenCodeTargetLease {
           return unverified();
         }
         dispatched = true;
-        actual = this.lease.startImport(snapshot.id);
-        settled = Promise.resolve(actual.settled).catch(() => null);
-        return actual;
+        settled = waitForOpenCodeProvider("command", (signal) => {
+          actual = this.lease.startImport(snapshot.id, payload, signal);
+          return actual.settled;
+        }).catch(() => null);
+        return actual!;
       });
       accepting = false;
       if (!actual) throw new OpenCodeTargetError("preview-required");
@@ -554,7 +574,10 @@ class TargetLease implements OpenCodeTargetLease {
     if (this.#phase !== "unknown") throw new OpenCodeTargetError("preview-required");
     this.#phase = "running";
     try {
-      if (this.#isStopped(await this.lease.confirmWriterStopped())) {
+      const result = await waitForOpenCodeProvider("control", (signal) =>
+        this.lease.confirmWriterStopped(signal),
+      );
+      if (this.#isStopped(result)) {
         this.#phase = "settled";
         return true;
       }
@@ -569,8 +592,8 @@ class TargetLease implements OpenCodeTargetLease {
     return (
       result.state === "stopped" &&
       result.leaseId === this.leaseId &&
-      result.operationId === this.claim.operationId &&
-      result.planHash === this.claim.planHash
+      result.operationId === this.intent.claim.operationId &&
+      result.planHash === this.intent.claim.planHash
     );
   }
 
@@ -581,13 +604,14 @@ class TargetLease implements OpenCodeTargetLease {
     }
     if (this.#phase === "unknown") throw new OpenCodeTargetError("outcome-unknown");
     if (this.#phase !== "local-cleanup") {
-      const needsEvidence = this.#phase === "release-unconfirmed";
+      const needsEvidence =
+        this.#phase === "release-unconfirmed" || this.#phase === "observation-unconfirmed";
       this.#phase = "releasing";
       try {
         if (needsEvidence) {
           if (!(await this.reconcileCustody())) throw new OpenCodeTargetError("outcome-unknown");
         } else {
-          await this.lease.release();
+          await waitForOpenCodeProvider("control", (signal) => this.lease.release(signal));
         }
       } catch {
         this.#phase = "release-unconfirmed";

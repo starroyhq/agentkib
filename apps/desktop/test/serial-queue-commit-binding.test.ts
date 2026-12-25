@@ -85,10 +85,11 @@ async function realDispatchFixture(failCommit: boolean) {
     async (request, before) => {
       if (failCommit) {
         database = openManagedLedger(root)!;
+        const key = queue.scope(sessionId)!.key;
         database.exec(`CREATE TABLE IF NOT EXISTS schedule_commit_root (id INTEGER PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS deferred_schedule_failure (id INTEGER PRIMARY KEY REFERENCES schedule_commit_root(id) DEFERRABLE INITIALLY DEFERRED);
           CREATE TRIGGER schedule_commit_failure AFTER UPDATE OF record ON claude_host_states
-          WHEN NEW.session_id='serial-session-queue:${sessionId}:${workspaceId}:${nativeId}' AND json_extract(NEW.record, '$.work[0].status')='dispatched'
+          WHEN NEW.session_id='${key}' AND json_extract(NEW.record, '$.work[0].status')='dispatched'
           BEGIN INSERT INTO deferred_schedule_failure(id) VALUES(1); END;`);
       }
       return acceptScheduledFixture(
@@ -229,6 +230,27 @@ it("retains a prepared permit when the root commit fails at COMMIT", async () =>
   expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
   expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption);
   expect(store.peek(scope.key)?.work[0]).toMatchObject({ id: item.id, status: "unknown" });
+});
+
+it("uses the real provider path and retains the permit when COMMIT fails", async () => {
+  const f = await realDispatchFixture(true);
+  const [listed] = await f.queue.scheduleList();
+  const item = listed!.next!;
+  const fields = {
+    sessionId,
+    requestId: item.requestId,
+    deviceId: item.deviceId,
+    runtimeBootId,
+    expectedRevision: listed!.revision,
+    itemId: item.itemId,
+  };
+  const ticket = await f.queue.schedule({ operation: "schedule-prepare", ...fields });
+  const before = readQueueSchedulePermitConsumption(item.requestId);
+  await expect(
+    f.queue.schedule({ operation: "schedule-dispatch", ...fields, permitId: ticket.permitId }),
+  ).resolves.toMatchObject({ accepted: false });
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(before);
+  f.close();
 });
 
 it("consumes a schedule permit exactly once after a successful root commit", async () => {

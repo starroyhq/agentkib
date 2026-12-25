@@ -768,15 +768,18 @@ export class SerialSessionQueue {
           if (!authorizeQueueInsertion(database, state, insertion, item))
             return refusal(REMOTE_ERROR_CODES.invalidInput);
           state.work.push(item);
-          addedItemId = item.id;
-          if (delegated)
-            bindWorkerDispatchQueueItem(
+          addedItemId = item.id; // Compatibility: Ordinary non-delegated queue admissions do not require dispatch-card mapping.
+          if (
+            delegated &&
+            !bindWorkerDispatchQueueItem(
               database,
               scope.sessionId,
               request.deviceId,
               request.requestId,
               item.id,
-            );
+            )
+          )
+            throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           recordActivationQueueItem(database, scope, item);
           return { completed: false, queuedSubmission: submission(item) };
         }

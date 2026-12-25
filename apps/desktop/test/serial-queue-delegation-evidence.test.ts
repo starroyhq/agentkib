@@ -161,6 +161,7 @@ async function fixture(followingDelegated = true) {
     snapshot,
     notified,
     ledger,
+    lead,
     target,
     targetDispatch,
     following,
@@ -172,6 +173,48 @@ async function fixture(followingDelegated = true) {
     },
   };
 }
+
+it.each(["missing dispatch card", "wrong request", "wrong device"] as const)(
+  "rejects a delegated queue item when its dispatch mapping is %s",
+  async (failure) => {
+    const f = await fixture(false);
+    const requestId = randomUUID();
+    const task = { requestId, operation: "queue-add" as const, text: "Unbound" };
+    f.ledger.registerTask(f.lead, worker, task, undefined, task.text.length, undefined)!();
+    f.read((db) => {
+      if (failure === "missing dispatch card")
+        db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(requestId);
+      if (failure === "wrong request")
+        db.prepare("UPDATE worker_dispatches SET request_id=? WHERE request_id=?").run(
+          randomUUID(),
+          requestId,
+        );
+      if (failure === "wrong device")
+        db.prepare("UPDATE worker_dispatches SET device_id=? WHERE request_id=?").run(
+          "other-device",
+          requestId,
+        );
+    });
+    const before = f.snapshot();
+    const request = f.command("queue-add", {
+      ...task,
+    });
+    await expect(f.queue.control(request, true)).rejects.toThrow(
+      REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+    );
+    expect(f.snapshot()).toEqual(before);
+    expect(f.queue.list(workerId).data.map(({ id }) => id)).toEqual([f.target.id, f.following.id]);
+  },
+);
+
+it("keeps ordinary non-delegated queue admission on the compatibility path", async () => {
+  const f = await fixture(false);
+  const before = f.snapshot();
+  const request = f.command("queue-add", { text: "Ordinary" });
+  await expect(f.queue.control(request)).resolves.toMatchObject({ accepted: true });
+  expect(f.snapshot().mappings).toEqual(before.mappings);
+  expect(f.queue.list(workerId).data).toHaveLength(3);
+});
 
 const delegationStates = [
   "current lane",

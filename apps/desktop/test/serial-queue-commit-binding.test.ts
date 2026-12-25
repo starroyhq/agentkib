@@ -380,6 +380,20 @@ it("closes the ownership boundary in both directions", async () => {
   expect(() => dispatchManagedCommand(wrong.root, wrongItem.requestId)).toThrow(
     "request-id-reused-with-different-input",
   );
+
+  const wrongDevice = await fixture();
+  const wrongDeviceItem = wrongDevice.queue.stateStore.peek(wrongDevice.scope.key)!.work[0]!;
+  persistScheduledClaimFixture(
+    wrongDevice.root,
+    wrongDeviceItem.requestId,
+    sessionId,
+    "k".repeat(64),
+    "device-b",
+    { operation: "send", executionMode, serialQueueBound: true },
+  );
+  expect(() => dispatchManagedCommand(wrongDevice.root, wrongDeviceItem.requestId)).toThrow(
+    "request-id-reused-with-different-input",
+  );
 });
 
 it("observes permit timing through the real schedule-dispatch provider path", async () => {

@@ -17,6 +17,9 @@ import {
 import { usageLimitAccountChanged } from "../../sessions/usage-limit-account";
 import type { ClaudeHostState, ClaudeHostStateStore, ClaudeHostWork } from "./claude-host-state";
 import { claudeAuthPause } from "./claude-dispatch-auth";
+import { transitionAuthority } from "../../sessions/transition-authority";
+import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
+import { heldAgyDraftIds, type HeldAgyQueueScope } from "../../sessions/agy-legacy-queue-hold";
 
 export type TaskStartObserver = (
   sessionId: string,
@@ -175,6 +178,7 @@ export function normalizeClaudeScheduleStop(
   state: ClaudeHostState,
   requireQueueConfirmation = false,
   preservePersonPause = false,
+  archived?: ReadonlySet<string>,
 ): void {
   if (
     !requireQueueConfirmation &&
@@ -204,14 +208,14 @@ export function normalizeClaudeScheduleStop(
   if (!state.paused) {
     // Compatibility: An older host cleared the pause without knowing the new stop flags.
     delete state.userScheduleStopped;
-    for (const work of state.work) delete work.requiresUpgradeResume;
+    for (const work of state.work) if (!archived?.has(work.id)) delete work.requiresUpgradeResume;
   } else if (
     state.reason === "cancelled" &&
     !state.userScheduleStopped &&
     state.work.some((work) => work.requiresUpgradeResume) &&
     !claudeUpgradeQueuePaused(state)
   ) {
-    for (const work of state.work) delete work.requiresUpgradeResume;
+    for (const work of state.work) if (!archived?.has(work.id)) delete work.requiresUpgradeResume;
     state.paused = state.queueResumeRequired === true;
     state.reason = state.paused ? unconfirmedQueuePause : null;
   }
@@ -471,16 +475,76 @@ export function setClaudeSchedulePause(state: ClaudeHostState, reason: string): 
   return true;
 }
 
+export type ScheduleNormalization = {
+  requireQueueConfirmation?: true;
+  fenceSerialAcp?: true;
+  quitContinuationPending?: (sessionId: string) => boolean;
+  archivedQueueScope?: (queueKey: string) => HeldAgyQueueScope | undefined;
+};
+
+export function normalizeStoredSchedule(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  sessionId: string,
+  bootId: string,
+  scheduling: ScheduleNormalization,
+  preservePersonPause: boolean,
+) {
+  const archiveScope = scheduling.archivedQueueScope?.(sessionId);
+  const archived = archiveScope && heldAgyDraftIds(database, state.work, state.work, archiveScope);
+  if (retireLegacyArchive(state)) state.revision++;
+  if (state.reason === unconfirmedQueuePause) state.queueResumeRequired = true;
+  normalizeClaudeScheduleStop(
+    state,
+    scheduling.requireQueueConfirmation,
+    preservePersonPause,
+    archived,
+  );
+  if (!scheduling.requireQueueConfirmation) checkClaudeQueueUpgrade(state);
+  recoverClaudeScheduleBoot(
+    state,
+    bootId,
+    () => scheduling.quitContinuationPending?.(sessionId) === true,
+    scheduling.requireQueueConfirmation,
+    scheduling.requireQueueConfirmation && scheduling.fenceSerialAcp === true,
+    false,
+    archived,
+  );
+  return archived;
+}
+
 export function recoverClaudeScheduleBoot(
   state: ClaudeHostState,
   bootId: string,
   quitContinuationPending: () => boolean,
   requireQueueConfirmation = false,
+  preserveUnprovenClaims = false,
+  protectedSerial = false,
+  archived?: ReadonlySet<string>,
 ): void {
   if (state.bootId === bootId) return;
-  const unfinished = state.work.some(active) || state.goal?.status === "active";
+  const unfinished =
+    state.work.some((item) => active(item) && !archived?.has(item.id)) ||
+    state.goal?.status === "active";
   for (const item of state.work) {
-    if (item.status === "claimed") item.status = "pending";
+    const lifecycle = archived?.has(item.id) ? "archived" : "active";
+    const activation = transitionAuthority({
+      kind: "activation",
+      lifecycle,
+      status: item.status === "dispatched" ? "dispatched" : "claimed",
+      durable: preserveUnprovenClaims ? "unknown" : protectedSerial ? "none" : "settled",
+      requireConfirmation: requireQueueConfirmation && preserveUnprovenClaims,
+    });
+    if (activation.effect === "preserve") continue;
+    if (item.status === "claimed") {
+      // A serial ACP queue has no durable distinction between a permit and in-flight preflight.
+      item.status = activation.effect === "activation-hold" ? "unknown" : "pending";
+      if (activation.effect === "activation-hold") {
+        if (!state.paused) state.reason = unconfirmedQueuePause;
+        state.paused = true;
+        state.queueResumeRequired = true;
+      }
+    }
     if (item.status === "dispatched") item.status = "unknown";
   }
   if (requireQueueConfirmation) {
@@ -815,32 +879,39 @@ function isSchedulePaused(state: ClaudeHostState): boolean {
 export function settlePreparedScheduleReceipt(
   database: DatabaseSync,
   sessionId: string,
-  requestId: string,
+  { requestId, deviceId }: { requestId: string; deviceId: string },
   bootId: string,
 ): void {
+  const row = scheduleReceipt(database, requestId);
+  if (
+    !row ||
+    !matchesScheduleReceipt(row, sessionId, deviceId) ||
+    row.phase !== "prepared" ||
+    row.result !== null
+  )
+    return;
+  const outcome = JSON.stringify({
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+    reason: "request-interrupted",
+    requestId,
+    sessionId,
+    runtimeBootId: bootId,
+  });
+  authorizeQueueEvidenceWrite("settle", sessionId, row.session_id, [requestId, row, outcome]);
   database
     .prepare(
       "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared' AND result IS NULL",
     )
-    .run(
-      JSON.stringify({
-        accepted: false,
-        completed: false,
-        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-        reason: "request-interrupted",
-        requestId,
-        sessionId,
-        runtimeBootId: bootId,
-      }),
-      requestId,
-      sessionId,
-    );
+    .run(outcome, requestId, sessionId);
 }
 
 export function retireScheduleWork(
   state: ClaudeHostState,
   work: ClaudeHostWork,
   completed: boolean,
+  { retainUnconfirmedInput = false } = {},
 ) {
   work.status = completed ? "succeeded" : "cancelled";
   if (!completed) {
@@ -859,6 +930,8 @@ export function retireScheduleWork(
         state.goal.reason = unconfirmedQueuePause;
       }
     }
+    // An activation fence stops scheduling without settling or discarding the original input.
+    if (retainUnconfirmedInput) return;
   }
   work.input = "";
   if (work.originRequestId && !state.settledRequests.includes(work.originRequestId))

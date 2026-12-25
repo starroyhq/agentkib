@@ -150,7 +150,6 @@ import { useAppearance } from "../preferences/use-appearance";
 import { useWebPreferences } from "../preferences/web-accent";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
-import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   cacheConversationPage,
   createTranscriptPageCache,
@@ -213,6 +212,7 @@ import {
   type ConversationSessionSummary,
   type ConversationWorkspaceSummary,
   type Live,
+  type ResolvedHistoryReference,
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
@@ -425,9 +425,9 @@ export function useSessionController<Words extends ControllerWords>(
   const {
     beginRefresh,
     finishControlRefresh,
-    captureControlEvidence,
     captureScope,
     sendFenced,
+    sendAdmissionProjection,
     activeAdmission,
     noteAuthorityChanged,
     authorityEpoch,
@@ -2144,7 +2144,7 @@ export function useSessionController<Words extends ControllerWords>(
       accessRef.current?.device?.advancedControl === true &&
       isDismissibleOwnerWait(state, selected, fields.queuedSubmissionId);
     const dismissingOwnerWait = canDismissOwnerWait(live);
-    const currentEvidence = captureControlEvidence(),
+    const currentEvidence = sendAdmissionProjection.captureControlEvidence(),
       isQueueWrite = action.startsWith("queue-");
     const scope = durableScope.current;
     if (
@@ -2599,7 +2599,7 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef,
     controlReadyRef,
     isPresentationRefresh: () => refreshFlight.current?.presentationOnly === true,
-    captureControlEvidence,
+    captureControlEvidence: sendAdmissionProjection.captureControlEvidence,
     controlReconciliationPending,
     generation,
     readinessEpoch,
@@ -2930,7 +2930,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyDetailTurnId,
     loadingEarlier,
     control,
-    captureControlEvidence,
+    ...sendAdmissionProjection,
     registerSendDraft,
     keepRefusedSend: refusedSends.keep,
     current,

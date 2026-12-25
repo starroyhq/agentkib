@@ -24,7 +24,7 @@ import {
 } from "./acp-shared-sessions";
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
-import { issueAntigravityWritePermit } from "./write-gate";
+import { authorizeAntigravityFrame, issueAntigravityWritePermit } from "./write-gate";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -1272,6 +1272,7 @@ export class AntigravityAcp {
           )
         : undefined;
       permit?.consume();
+      authorizeAntigravityFrame(bytes.toString("utf8"), deadline);
     } catch (error) {
       trace?.("not-written");
       throw error;

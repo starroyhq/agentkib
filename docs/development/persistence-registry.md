@@ -6,13 +6,19 @@
 
 新增或改变落盘位置时，同一个 PR 更新表、配置的触发路径及对应回归。含不识别字段的记录应按该类数据的兼容规则处理。修改已有严格格式或枚举前，先证明上一稳定版仍能打开，或通过独立文件或新表承载新增内容。标为「可重建」的缓存失败时应重建。
 
-`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入 `Network Persistent State` 和 `Local State` 时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
+`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{archive-hash}`、`{lock-hash}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入 `Network Persistent State` 和 `Local State` 时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
 
 <!-- persistence-registry:begin -->
 
 | 根目录    | 文件或目录                                        | 主要读写模块                                               | 旧版处理未知值和失败范围                                                                       |
 | --------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。新增表和列须保留原表可读。                           |
+| `runtime` | `opencode-import-authority.lock` | `sessions/opencode-import-lock.ts` | 空的宿主协调文件。旧版忽略，使用期间不得删除、改名或替换。它不以文件年龄或内容证明授权。 |
+| `runtime` | `opencode-import-operation-{lock-hash}.lock` | `sessions/opencode-import-lock.ts` | 原操作号 SHA-256 的空锁，旧版忽略。持锁期间不得替换。 |
+| `runtime` | `opencode-import-target-{lock-hash}.lock` | `sessions/opencode-import-lock.ts` | 物理父目录与规范名称、或物理文件键的 SHA-256 空锁。旧版忽略，锁只协调新版宿主，生产目标排他需独立证明。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/plan.v2.json` | `agents/opencode/import-records.ts` | 版本 2 私有导入计划，含规范身份摘要、批准代次、待导入投影和载荷。保留原号原字节，独占发布。没有认证或整份环境。旧版以固定名称识别 v1，忽略此文件。未知或不完整的 v2 须待核。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/created.v2.json` | `agents/opencode/import-records.ts` | v2 首创见证，绑定原号、计划摘要、授权代次及物理身份。旧版忽略。未知、损坏或冲突的见证不能证明创建或导入成功。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/receipt.v2.json` | `agents/opencode/import-records.ts` | v2 私有原号核验回执，关联本次计划、物理身份及适用的首创见证。旧版忽略，不写影子 v1 回执。本片禁用终端交付。 |
 | `runtime` | `preferences.json` | `preferences.ts` | 普通重写保留未知键，坏 JSON 拒绝覆盖。`send_while_running_preference` 可选（`queue` / `steer`）；缺键默认排队，并允许首次有旧选择的客户端在宿主串行写入。降级保留宿主键和旧客户端键。 |
 | `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
 | `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |
@@ -83,6 +89,12 @@
 
 macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供使用同一登录环境的 AGY 宿主进程和系统终端互斥。ACP 进程持共享锁到退出，登录终端持独占锁到官方 CLI 退出。文件内无状态，旧版忽略。新版不在使用中替换该文件。`native-login-handoff.ts` 管路径和租约。
 
+## OpenCode 1.x 导入授权和原号记录
+
+批准单 #40 限定三类私有落盘。共享 `agentkib.db` 保持 schema 15，附加 `opencode_import_authority_v1` 表和工作区登记、排除联动触发器。每个已登记工作区及目标类型至多一行。记录键、32 位十六进制代次、64 位十六进制范围摘要和生效位，不存授权范围明文。新增或改写别名、排除或移除工作区使受影响代次失效，与工作区变更同一事务。旧宿主读 schema 15 时保留附加表，其工作区写操作仍触发失效。迁移不回填授权。连接恢复、换根或降级期间若不能证明授权连续性，旧批准只能只读核实，重新使用需要明确授予新代。
+
+三份 v2 文件沿用现有工作区哈希及原操作号目录。跨版本保留旧版识别的 v1 文件，不改原版格式。原样保留待核记录，旧宿主不列出独立 v2 文件。v2 出现后只按 v2 判定，发现 v1 计划、回执或见证混用时拒绝，文件残缺时保号待核。回退时关闭新版导入入口，保留空锁、授权行和待核记录，不因降级删除。仅在所有写者退出、待核项已逐笔处置、兼容期结束后方可另行清退。本片未启用导入或打开入口。
+
 ## 托管和编排账本
 
 AGY 共享槽在首条 `session/prompt` 提交前，将真实会话 ID（`agyCreateSessionId`）、原生 ID 和 `agyLease` 中的槽、绑定代及租约身份写入原创会请求的 `managed_commands.evidence`，与 `dispatched` 阶段同事务提交。保留合成创会键与原回执格式。旧宿主可读原回执，忽略这些可选的关联证据。重新升级时保留原账本和槽；旧请求缺目标时继续按原工作区保守核查，无需回填。该关联只证明写入归属，不证明轮次或派生工作结束。
@@ -97,7 +109,7 @@ AGY 共享槽在首条 `session/prompt` 提交前，将真实会话 ID（`agyCre
 | `runtime` | `<AGY 规范认证根>/.agentkib/shared-acp.lock`、`<AGY 规范认证根>/.agentkib/ledger-<数据目录 SHA-256>/`、同目录 `takeover-<原摘要>-<时刻>/` 和 `ledger-takeover-pending-<原摘要>-<新摘要>-<时刻>/`、`<数据目录>/antigravity/shared-slots/<slot_id>/` | `agents/antigravity/shared-process-ownership.ts` | macOS 共享槽进程的空锁文件按认证目录唯一，跨 AgentKib 数据目录也使用同一路径。持锁后验证空的归属目录，只允许原数据目录使用原租约账本。锁文件长期保留，持有至进程组退出可证且租约结清。归属目录默认保留。原属主显式释放时，在锁内核实进程组已退出并退役后删除自身标记；旧数据路径缺失时，只有锁可得、原路径摘要吻合且用户显式确认方可接管。原标记改名留证，接管中断时保留过渡标记，普通启动拒绝，已支持共享槽的旧版会把过渡标记视作其他属主，普通启动同样拒绝。进程 PID、组、内核启动时间写入已有租约表。共享槽为归属账本派生的私有目录，由 AGY 写入。旧版本继续使用自身默认库。降级保留槽和账本；升级后核验同一归属和进程再接回。 |
 | `managed_commands` | `managed-ledger.ts`、`sessions/managed-receipt-retention.ts` | 新增可空列 `prune_after` 及两个触发器，为结清回执登记期限，旧版写入同样生效。结清 7 天后裁剪大载荷，旧版仍可读取墓碑中的原请求号和结论。未知阶段可能让旧版持续认为回执未结清。Devin 和 Antigravity 的排队汇报复用回执的 `projectAgentLeadCreatedAt` 核对主控代次。可选 `projectAgentReportRouting` 只记报告类型、来源和计时，正文留在队列。暂停或同代换设备时，编排先接回现有待投账本，再删队列项。编辑沿用原代次及路由。能识别为报告但缺代次的旧项按未派发结清。 |
 | `claude_host_states` | `claude-host-state.ts` | 行版本、队列结构和修订号有约束。v1 队列项的可选 `editedByDeviceId` 记录最后编辑者，`deviceId` 与 `originDeviceId` 保留原归属。旧版照常读写 v1 并忽略多出的字段，也会保留系统暂停。未知队列种类或阶段可能永远不派发。登录暂停沿用 `paused` 和 `reason: "claude-auth-failed"`，不识别该原因的旧版按用户暂停处理，需要手动恢复。开轮未执行的项保留原队列 ID 和独立旧回执，转用新派发号。部分执行的续跑沿用 `kind: "continue"`，`id` 使用 `claude-login-continue:` 加原轮次号去重。旧版能读到续跑项，但按旧优先级取队列。Claude 队列不存全局保持、账号或配置路径。派发前需用户处理的设置或工作区拒因沿用 v1 的 `paused` 与字符串 `reason`。旧版按普通暂停读取，可手动恢复。 |
-| `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
+| `dsh_queue_migrations` | `agents/dsh/dsh-queue-migration.ts` | 每个串行队列作用域和原请求一行。保存剪除的意图、暂存正文和原生附件证据。剪除核实后和队列生效在同一事务提交，退役后保留原请求号。剪除已确认而宿主提交被阻断时，`cutting` 行保留已核 `cutCursor` 和原副本，重开及回执重放均不再剪除或发布。可选的 `unknownSince` 记首次无法核实剪除的时间，重启后继续计时；旧记录从首次无法核实计起。旧宿主忽略该表，DSH 的宿主待发在再次升级时暂停等恢复。 |
 | `worker_dispatches` | `orchestration/worker-dispatch-ledger.ts` | U308。仅存本机 `codex-managed/executions.sqlite`，首次派活时建表，沿用已有 schema 版本。每次派活一行，记录原请求号、主控和 Worker 会话 ID、工作区 ID、设备 ID、操作（发送、插话、排队）、来源（主控派活或宿主转发）、Worker 名称、角色标签、派活标题（最多 200 字）、正文的 UTF-16 起点、整段文字的 SHA-256 指纹、状态、原因和回执核对标记。不存正文。每个主控按写入顺序仅保留最近 2,000 次，写入时同一事务裁剪旧行，淘汰后对应工具行按普通工具行显示。移出 Worker 或释放主控后保留，主控会话实际删除时整批清理。手机和 Web 仅经按读取授权裁剪的派活卡投影取值。旧宿主忽略表。 |
 | `worker_dispatch_queue_items` | `orchestration/worker-dispatch-ledger.ts` | U308。仅存本机，首次绑定宿主排队派活时创建。入队时在同一事务写入 Worker 会话 ID、稳定队列项 ID 和派活号。插话认领事务为该项记录插话请求号。调度尝试号只由队列保存。对应记录随所属派活被裁剪或主控会话删除而级联清理。旧宿主忽略该表。 |
 | `orchestration_leads`                                                                  | `orchestration-registry.ts`                                    | 行版本严格，一个坏版本可能影响全部委派。未知 Agent 条目可保留。合批封口后可选的 `batchDeadline` 只记录原窗口截止时间，供汇报超时提醒计时，旧版忽略。原有 `legacyUnconfirmedReports` 仍是正文数组，追加时保留最近 32 篇且正文合计最多 512,000 UTF-8 字节，从最旧整篇淘汰。结清记录区分路由扣留与未确认送达，不从数组位置推断。 扣留的旧汇报记为 `retained`，表示宿主扣下未投。正文受留档上限约束，单篇超过 512,000 字节时不留正文。以后放宽任何来源的单篇上限，同一 PR 中复核此规则。移交写入可选的 `previousLeadSessionId` 和 `transferredAt`，旧版照常读写并保留。 |
@@ -115,6 +127,26 @@ AGY 共享槽在首条 `session/prompt` 提交前，将真实会话 ID（`agyCre
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
 
 `claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
+
+DSH 从原生迁移后编辑的 v1 队项保留可选的 `dshQueueMigration.edit`。它记录本次编辑号和绑定原命令、稳定项、实际派送号、设备、运行代、修订及完整规范化输入的指纹。同事务将对应指纹和原修订写入该编辑的私有 `managed_commands.evidence`。不复制正文，不改变表、行版本或公开回执。旧版仍按已有队项格式读写。再次升级时，受支持的旧未编辑项可用原迁移签名核对，缺本次编辑证明的已编辑项保号保稿待核。
+
+**串行队列内容与派送证据**
+
+#1190 在现有 `executions.sqlite` 的 `managed_commands.evidence` 写入以下私有证据。适用范围是由本片宿主串行队列保管的个人双入口、DSH 已确认接管项、沿同一路径派送的受托项，以及 AGY 遗产项的显式作废。厂商原生队列、Claude 独立调度和普通直发沿用原账。共享数据库和队列的 schema 版本、命令认领版本、公开回执保持原格式。
+
+| 私有段 | 写入点与读回方式 |
+| --- | --- |
+| `queueProofV1` | 以命令号标识一次事实。入队根、已受理编辑、实际派送认领、已生效撤回分别固定稳定队项、前一事件和对应摘要。原稿、编辑绑定本次完整规范化输入，派送认领绑定本次所用版次及真实编码。使用原命令封套的设备、作用域和版本，补齐有实际入参的原修订。撤回的正反关联覆盖原意图、稳定队项及当时实际派送号，已有附件保管关联继续使用。DSH 接管根使用已核实的原迁移签名和日志定位，原生回执继续按原规则结算。 |
+| `queueTailV1` | 原入队行保留最后已提交事件号及摘要。入队、编辑、撤回的队项及回执与私有段同事务提交。普通撤回成功要求当前会话启动代，只移除指定原件并追加其原入队号（保留最近 200 条），随后在同一事务写入原尾与本次回执。任何写入遗漏、附带队列变更、旧代或缺代整笔回滚。派送首次持久认领核对旧尾，固定实际输入对应的版次，再推进尾。尾只用于检查完整性。旧文本根可重算原编码且无可能的撤回反证时，首笔新操作才可与首个尾一起提交。旧根不补造根段。缺版次或正文指纹的旧拒绝可供诊断，但不能生成新号。重启沿事件及反向归属重导唯一末版、每次派送及撤回，单凭尾、结果或队项副本不能取得派送资格。 |
+| `archivedQueueDiscard` | 原设备显式作废 AGY 归档时，由队列提交器核对完整请求及独立取得的当前启动代，确认唯一目标的取消差量后，在同一事务写入该次 `queue-delete` 的 `managed_commands.evidence`。`itemId`、`originRequestId`、`attemptRequestId` 分别绑定稳定队项、原入队号和原准备派送号，`draftDigest` 核对保管原件。任一写入缺失时整笔回滚，已提交同号重放只读原回执，通用完成口也不能以迟到结果改写已决回执。原入队回执、正文、身份和时间留在原处。重读核对同一设备、会话、请求摘要和原件后，只确认本地作废。 |
+
+不复制原输入和附件，不写附件路径、凭据或最终裁决。私证只在账本内消费，不进入回执、诊断或遥测。回执 7 天后继续按原规则裁剪大字段，私证、队项身份和封套随既有命令事实保留。队项和所有证据来源同时回退到同一快照，超出库内可区分范围。单侧缺失、旧包补写和记录冲突须保留待核，不从当前正文补证，也不因迟到回执撤销原意图已生效的撤回。
+
+新版首次撤回可重算的旧稿时，先从写前队列取得原始受理链和尾部条件，再同事务更新原尾、队列和本次回执。提交前一并核对这三份结果。跨队列的身份冲突会阻止撤回。已证派送成功只改变目标的结清状态、待保留的附件引用和本次已知用量，保留原派送时刻及其它归属事实。清除已有持久额度保持时，额度和结清各推进一次修订。
+
+旧包可读既有回执，但不执行新版证明。回退前停写并核对受影响队列已排空，或由目标旧包确实执行隔离。普通暂停及旧包忽略的私有字段本身不足以防止派送。无法隔离的待核队列维持在支持该证明的宿主上。再次升级按持久证据重新判定。旧包阶段若改过内容、派送或撤回，须先核清新旧记录关系；无法还原的项保号保稿。验收分开检查真包文件与回执往返、旧写入隔离及新版继续准入。
+
+AGY 遗产项的归档从原队列和本地保管证据只读推导。汇报原件缺少成员和暂时缺少独立成员投影是不同的证据状态。修复投影不会改变已经归档的原件。统一许可入口拒绝归档及已作废对象的自动转移。显式作废沿用 v1 的取消状态，通过同一事务写入恰好一笔状态变更和原设备凭据，保留原件和原回执。旧包仍可只读同一账本，但不核新版归档或作废证据。带遗产项回退时没有旧包调度和写入保证。新版重开用同一原件和凭据重新核对，实际原生工作、失证和矛盾仍走原有保护。
 
 从 0.39.3 起，Devin 和 Antigravity 的串行队列继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 只允许开头一段可选正文及一至十个有序且唯一的 `acpQueuedAttachmentV1` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`。引用不存文件内容或路径，直发组装器不接受这种类型。
 

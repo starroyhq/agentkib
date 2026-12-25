@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { consumeTransitionPermit, transitionAuthority } from "../../sessions/transition-authority";
 
 /**
  * A native frame gets one synchronous authorization window. Consuming the
@@ -18,4 +19,15 @@ export function issueAntigravityWritePermit(
       verify();
     },
   };
+}
+
+export function authorizeAntigravityFrame(subject: string, deadline: number): void {
+  const decision = transitionAuthority({
+    kind: "native-frame",
+    subject,
+    deadline,
+    observedAt: performance.now(),
+  });
+  if (decision.effect !== "allow-native-write") throw new Error("operation-busy");
+  consumeTransitionPermit(decision.permit, "native-write", subject, ["native:frame"]);
 }

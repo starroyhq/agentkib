@@ -27,6 +27,18 @@ export type ClaudeHostWorkCompletion = {
   autoContinue?: boolean;
 };
 
+export function dispatchedQueueItem(
+  state: ClaudeHostState,
+  requestId: string,
+  owner: string | undefined,
+  result: ClaudeHostWorkCompletion,
+) {
+  if (!owner || !result.success || result.unknown) return;
+  return state.work.find(
+    (item) => item.requestId === requestId && item.kind === "queue" && item.status === "dispatched",
+  );
+}
+
 export function completeClaudeHostWork(
   state: ClaudeHostState,
   database: DatabaseSync,

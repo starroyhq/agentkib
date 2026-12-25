@@ -10,6 +10,8 @@ import {
   type AntigravityLocalStore,
   type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
+import { observeAntigravityPromptSource } from "./control-command";
+import type { AntigravityRunnerRecord } from "./session-target";
 
 export class AntigravityDispatchStore {
   constructor(
@@ -81,6 +83,16 @@ export class AntigravityDispatchStore {
         }
       },
     };
+  }
+
+  observePromptSource(requestId: string, record: AntigravityRunnerRecord) {
+    observeAntigravityPromptSource(
+      requestId,
+      record,
+      () =>
+        this.version(record.nativeId, false, record.binding, "dispatch-check", !record.binding)
+          .cliDatabaseIdentity,
+    );
   }
 
   canRememberSettings(

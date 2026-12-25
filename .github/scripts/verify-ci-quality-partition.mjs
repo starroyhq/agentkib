@@ -48,6 +48,15 @@ try {
   );
   assert.equal(files(all).size, all.length, "A test file must belong to exactly one project");
   assertHistorySourceIsolation(ctx, all);
+  const queueTraversal = all.filter(({ moduleId }) =>
+    moduleId.endsWith("/test/serial-session-queue.test.ts"),
+  );
+  assert.equal(queueTraversal.length, 1, "Stored queue coverage must remain exactly once");
+  assert.equal(
+    queueTraversal[0].project.name,
+    "filesystem",
+    "Stored queue traversal must avoid competing ledger workers",
+  );
   for (const project of ctx.projects) {
     assert.equal(project.config.testTimeout, 15_000, `${project.name} must use the shared timeout`);
     assert.equal(

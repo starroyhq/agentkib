@@ -1198,6 +1198,49 @@ describe("composer primary action resume and guard contrast (P31 / U313)", () =>
         .display,
     ).toBe("none");
   });
+
+  it("defines four-state queue-add and steer action tokens meeting light/dark AA and high-contrast AAA contrast", () => {
+    for (const mode of ["queue-add", "steer"] as const) {
+      const light = findRule(
+        `[data-slot="composer-primary-action"][data-send-mode="${mode}"]:enabled`,
+      );
+      const dark = findRule(
+        `:where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-send-mode="${mode}"]:enabled`,
+      );
+      expect(
+        contrast(color(light.color, {}), color(light["--action-background"], {})),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrast(color(dark.color, {}), color(dark["--action-background"], {})),
+      ).toBeGreaterThanOrEqual(7);
+
+      const hcMedia = "(prefers-contrast: more)";
+      const hcLight = findRule(
+        `[data-slot="composer-primary-action"][data-send-mode="${mode}"]:enabled`,
+        hcMedia,
+      );
+      const hcDark = findRule(
+        `:where(.dark, [data-theme="dark"]) [data-slot="composer-primary-action"][data-send-mode="${mode}"]:enabled`,
+        hcMedia,
+      );
+      expect(
+        contrast(color(hcLight.color, {}), color(hcLight["--action-background"], {})),
+      ).toBeGreaterThanOrEqual(7);
+      expect(
+        contrast(color(hcDark.color, {}), color(hcDark["--action-background"], {})),
+      ).toBeGreaterThanOrEqual(7);
+    }
+
+    expect(
+      findRule('[data-slot="composer-send-state"]', "(prefers-reduced-motion: reduce)").transition,
+    ).toBe("none");
+    expect(
+      findRule(
+        '[data-slot="composer-send-state-dot"][data-pulse]',
+        "(prefers-reduced-motion: reduce)",
+      ).animation,
+    ).toBe("none");
+  });
 });
 
 const codeBlockCss = readFileSync(

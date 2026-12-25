@@ -1,3 +1,30 @@
+import {
+  compactLeadReportDraft,
+  deferLeadReport,
+  pruneUnattemptedReports,
+} from "./orchestration/lead-report-drafts";
+import { LEAD_DEFAULTS, type LeadScope } from "./orchestration/lead-scope";
+export {
+  LEAD_APPROVALS,
+  LEAD_DEFAULTS,
+  defaultLeadScope,
+  effectiveLeadScope,
+  requireLeadWorkspaces,
+  leadScope,
+  type LeadApproval,
+  type LeadScope,
+} from "./orchestration/lead-scope";
+import type { LeadReportFields } from "./orchestration/lead-report-record";
+import {
+  commitLeadReportEffect,
+  mutateLeadReport,
+  openLeadReportDraft,
+  returnedReportDeliveries,
+  prepareDepartedReportRemoval,
+  saveLeadWithReportCommit,
+  type ReportDraftEvidence,
+} from "./orchestration/lead-report-commit";
+import { registerManagedRecordGuard } from "./managed/transition-write-sink";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -7,22 +34,23 @@ import {
   roleSnapshot,
 } from "./orchestration/role-changes";
 import {
+  hasStagedReportView,
+  reconcileTransferredView,
+  workerReportAttemptProof,
+} from "./worker-report-ledger";
+import { leadReportAttemptId, leadReportRequestId } from "./orchestration/lead-report-identities";
+import { LeadReportUnclaimed } from "./message-lead-reports";
+import {
   prepareRoleReadPublication,
   protectedRoleBindings,
 } from "./orchestration/role-read-observation";
-import { reconcileTransferredView } from "./worker-report-ledger";
-import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
   retainReleasedWorkerTasks,
 } from "./orchestration/released-worker-tasks";
-import type {
-  ProjectAgentAutoTurnWarning,
-  ProjectAgentLeadTransferInput,
-} from "@agentkib/runtime-protocol";
+import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { WorkerRoleDelivery } from "./orchestration/worker-role-delivery";
-import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   readWorkerRestartWindow,
@@ -75,19 +103,24 @@ import type { LaneEndedTurn } from "./orchestration-service";
 import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
 import {
   commitLeadTransfer,
+  hasReportTransferTarget,
+  ownsTransferredReport,
+  readReportTransferReceipt,
   type LeadTransferContext,
   type PrepareLeadTransfer,
 } from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import {
-  compactHeldReports,
-  removeUnattemptedReportParts,
-  reportRetryDelay,
-  takeHeldReports,
-  withheldReportNotice,
+  hasHeldReportAttempt,
+  sameReportVersion,
+  uniqueReportVersionIndex,
+} from "./orchestration/report-sources";
+import {
+  awaitsProviderResume,
+  type LeadReportCanSend,
+  migrateReportDelivery,
   type ReportDelivery,
   type ReportFailure,
-  type ReportPart,
 } from "./report-delivery";
 
 /**
@@ -102,46 +135,11 @@ import {
 export const LANE_POLICIES = ["workspace-write-on-request", "workspace-write-auto-review"] as const;
 export type LanePolicy = (typeof LANE_POLICIES)[number];
 
-/**
- * Approvals a lead may decide for its lanes, when the person allows it: a file change, or a
- * command run outside the sandbox. Only a plain approval qualifies (accept once or decline);
- * one asking for network access, more permissions or a policy change always goes to the person.
- */
-export const LEAD_APPROVALS = ["file-change", "command"] as const;
-export type LeadApproval = (typeof LEAD_APPROVALS)[number];
-
-export const LEAD_DEFAULTS = Object.freeze({
-  maxLanes: PROJECT_AGENT_MAX_WORKERS,
-  maxAutoTurns: 25,
-  stallMinutes: 10,
-});
 const MAX_RECORDS = 200;
 const MAX_REPORTED_TURNS = 64;
 const MAX_PENDING_REPORTS = 32;
-const MAX_RETAINED_REPORTS = 32;
-const MAX_RETAINED_REPORT_BYTES = 512_000;
 const MAX_REPORT_REFUSAL_PROOFS = 256;
-const departedReportFailure = {
-  phase: "route",
-  code: "report-authorization-changed",
-} as const satisfies ReportFailure;
 const MAX_PENDING_TASK_TITLES = 256;
-
-export type LeadScope = {
-  /** Workspaces new lanes may be created in; the lead's own one by default. */
-  workspaceIds: string[];
-  /** Codex permission presets a lane may be created with. */
-  policies: LanePolicy[];
-  maxLanes: number;
-  /** Turns the lead may be started in a row without the user speaking (reports and its own). */
-  maxAutoTurns: number;
-  /** Minutes a running Worker may go without progress before it is reported as stalled. */
-  stallMinutes?: number;
-  /** Approvals the lead may decide for its lanes; none when absent, as in earlier records. */
-  approvals?: LeadApproval[];
-  /** Whether the lead may answer its lanes' question cards; no when absent. */
-  answers?: boolean;
-};
 
 /** A record from before per-Worker agents has no agent field and represents Codex. */
 export const LANE_AGENTS = [
@@ -212,15 +210,7 @@ export type LeadRecord = {
   roleChange?: WorkerRoleChange;
 };
 
-export type QuitReport = {
-  laneId: string;
-  turnId: string;
-  text: string;
-  /** The provider may have accepted the report. Do not retry automatically. */
-  attempted?: true;
-};
-
-export type Lead = {
+export type Lead = LeadReportFields & {
   version: 1;
   /** The Claude Code session that directs the lanes. */
   sessionId: string;
@@ -237,26 +227,9 @@ export type Lead = {
   resumeOnMessage?: true;
   scope: LeadScope;
   notice?: WorkerNotice;
-  autoTurns: number;
-  recentAutoTurns?: number[];
-  autoTurnWarning?: ProjectAgentAutoTurnWarning;
   lanes: Lane[];
   records: LeadRecord[];
   reportKeysImported?: true;
-  /** Reports held while delegation is paused, sent together when it resumes. */
-  pendingReports: string[];
-  pendingReportParts?: Array<ReportPart[] | null>;
-  /** Legacy same-version flag used to recognize a confirmed unattempted delivery. */
-  reportRetryable?: boolean;
-  /** A recovery batch may have reached the provider if the host stopped before its reply. */
-  deliveringReports?: string[];
-  reportDeliveries?: ReportDelivery[];
-  /** Existing reports parked by a Provider switch, released by explicit delegation resume. */
-  providerParkedReports?: ReportDelivery[];
-  /** Report bodies held out of delivery because replay or selective delivery is unsafe. */
-  legacyUnconfirmedReports?: string[];
-  /** Quit status survives a restart and has its own delivery rules. */
-  pendingQuitReports?: QuitReport[];
 };
 
 export type LeadReleaseOptions = {
@@ -311,9 +284,22 @@ function retainReportedTurns(turns: string[], now: number): string[] {
   return recent;
 }
 
+type ReportRefusal = {
+  owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">;
+  transferred: boolean;
+  handoff?: ReturnType<typeof readReportTransferReceipt>;
+  unclaimed: boolean;
+};
+
+type ReportAttemptCommit = {
+  afterCommit?: () => void;
+  commitUnknown?: () => void;
+};
+
 export class LeadRegistry {
   #deletingSessions = new Map<string, number>();
   #refusedReports = new Set<string>();
+  #reportOrigins = new Map<string, ReportRefusal & { report: ReportDelivery }>();
 
   constructor(
     readonly dataDir: string,
@@ -324,6 +310,7 @@ export class LeadRegistry {
   #open() {
     const database = openManagedLedger(this.dataDir, true)!;
     database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
+    registerManagedRecordGuard(database);
     return database;
   }
 
@@ -365,7 +352,7 @@ export class LeadRegistry {
       lead: Lead | null,
       database: DatabaseSync,
       unsupportedLanes: unknown[],
-    ) => { lead: Lead | null; value: T },
+    ) => { lead: Lead | null; value: T; unchanged?: true } & ReportAttemptCommit,
     deletedSessionId?: string,
   ) {
     const database = this.#open();
@@ -374,7 +361,7 @@ export class LeadRegistry {
       const row = database
         .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
         .get(sessionId) as { record: string } | undefined;
-      const stored = row ? this.#readRecord(row.record) : null;
+      const stored = row ? this.#readRecord(row.record, false, database) : null;
       const previousRoles = roleSnapshot(stored?.lead ?? null);
       const previousRoleBindings = protectedRoleBindings(
         sessionId,
@@ -400,18 +387,22 @@ export class LeadRegistry {
         return tasks;
       };
       if (stored) importReportKeys(database, stored.lead);
-      const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
+      const { lead, value, unchanged, afterCommit, commitUnknown } = fn(
+        stored?.lead ?? null,
+        database,
+        stored?.unsupportedLanes ?? [],
+      );
+      if (unchanged) {
+        database.exec("ROLLBACK");
+        return value;
+      }
       if (lead === null) {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
-          database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+          saveLeadWithReportCommit(database, sessionId, row.record, null, stored!.lead, "release");
         }
       } else {
-        lead.pendingReports ??= [];
-        if (lead.reason !== "usage-limit" && !lead.reportRetryable && !lead.deliveringReports)
-          compactHeldReports(lead, MAX_PENDING_REPORTS);
-        if (lead.pendingQuitReports && lead.pendingQuitReports.length > MAX_PENDING_REPORTS)
-          lead.pendingQuitReports = lead.pendingQuitReports.slice(-MAX_PENDING_REPORTS);
+        compactLeadReportDraft(lead, MAX_PENDING_REPORTS);
         const now = Date.now();
         for (const lane of lead.lanes)
           lane.reportedTurns = retainReportedTurns(lane.reportedTurns, now);
@@ -425,7 +416,9 @@ export class LeadRegistry {
             }
           }
           const removedLaneIds = removedLanes.map(({ id }) => id);
-          pruneUnattemptedReports(lead, new Set(removedLaneIds));
+          mutateLeadReport(lead, "prune", () =>
+            pruneUnattemptedReports(lead, new Set(removedLaneIds), addLeadRecord),
+          );
           const removed = JSON.stringify(removedLaneIds);
           database
             .prepare(
@@ -436,17 +429,16 @@ export class LeadRegistry {
         }
         if (this.recordsActivationWork) recordActivationReports(database, lead, previousReports);
         lead.records = lead.records.slice(-MAX_RECORDS);
-        database
-          .prepare(
-            "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
-          )
-          .run(
-            sessionId,
-            JSON.stringify({
-              ...lead,
-              lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])],
-            }),
-          );
+        saveLeadWithReportCommit(
+          database,
+          sessionId,
+          row?.record ?? null,
+          {
+            ...lead,
+            lanes: [...lead.lanes, ...(stored?.unsupportedLanes ?? [])],
+          },
+          lead,
+        );
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       const publishReadRoles = prepareRoleReadPublication(
@@ -454,10 +446,15 @@ export class LeadRegistry {
         previousRoleBindings,
         protectedRoleBindings(sessionId, lead, stored?.unsupportedLanes),
       );
-      commitReadDeliveryFacts(database, this.dataDir, () => {
-        publishReadRoles();
-        if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
-      });
+      commitReadDeliveryFacts(
+        database,
+        this.dataDir,
+        () => {
+          publishReadRoles();
+          if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
+        },
+        { committed: afterCommit, unknown: commitUnknown },
+      );
       if (leadReadAuthority(lead) !== previousReadAuthority)
         invalidateLeadReadAuthority(this.dataDir, sessionId);
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
@@ -476,7 +473,11 @@ export class LeadRegistry {
     }
   }
 
-  #readRecord(record: string, observeOnly = false): { lead: Lead; unsupportedLanes: unknown[] } {
+  #readRecord(
+    record: string,
+    observeOnly = false,
+    database?: DatabaseSync,
+  ): { lead: Lead; unsupportedLanes: unknown[] } {
     const { lanes, ...stored } = JSON.parse(record) as Omit<Lead, "lanes"> & { lanes?: unknown };
     if (stored.version !== 1 || !Array.isArray(lanes)) throw new Error("invalid-lead-record");
     const lead: Lead = {
@@ -514,7 +515,12 @@ export class LeadRegistry {
       addLeadRecord(lead, "resume", null, null, "default-auto-turn-limit-removed");
       lead.revision++;
     }
-    migrateReportDelivery(lead);
+    if (database) openLeadReportDraft(database, lead);
+    mutateLeadReport(lead, "upgrade", () =>
+      migrateReportDelivery(lead, (kind, outcome, failure) =>
+        addLeadRecord(lead, kind, null, null, outcome, failure),
+      ),
+    );
     return { lead, unsupportedLanes };
   }
 
@@ -869,6 +875,93 @@ export class LeadRegistry {
     });
   }
 
+  /** An inactive or replaced report leaves the current report version untouched. */
+  updateMatchingReport<T>(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    original: ReportDelivery,
+    update: (
+      lead: Lead,
+      index: number,
+      database: DatabaseSync,
+      commit: ReportAttemptCommit,
+    ) => T | undefined,
+    requireProgress = false,
+  ): T | undefined {
+    return this.#transaction(owner.sessionId, (lead, database) => {
+      const index = uniqueReportVersionIndex(database, owner, lead, original);
+      if (
+        !lead ||
+        index < 0 ||
+        (requireProgress && !awaitsProviderResume(lead.reportDeliveries![index]!))
+      )
+        return { lead, value: undefined, unchanged: true };
+      const commit: ReportAttemptCommit = {};
+      const value = update(lead, index, database, commit);
+      if (value === undefined) return { lead, value, unchanged: true };
+      lead.revision++;
+      return { lead, value, ...commit };
+    });
+  }
+
+  /** Recheck the same identity before crossing an external write or withdrawal boundary. */
+  ownsReportVersion(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+    snapshot?: DatabaseSync,
+    requireProgress = false,
+  ): boolean {
+    const check = (database: DatabaseSync) => {
+      const current = this.observeLead(owner.sessionId, database);
+      const index = uniqueReportVersionIndex(database, owner, current, report);
+      return (
+        index >= 0 && (!requireProgress || awaitsProviderResume(current!.reportDeliveries![index]!))
+      );
+    };
+    return snapshot
+      ? check(snapshot)
+      : withManagedLedgerReader(this.dataDir, check, "no-wait") === true;
+  }
+
+  /** A local queue return must acquire the report and release the queue row atomically. */
+  returnQueuedReport(
+    database: DatabaseSync,
+    sessionId: string,
+    report: ReportDelivery,
+    expectedGeneration: string,
+    verify: (lead: Readonly<Lead>) => ReportDraftEvidence | undefined,
+  ): boolean {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
+    if (typeof row?.record !== "string") return false;
+    const { lead, unsupportedLanes } = this.#readRecord(row.record, false, database);
+    const previous = this.recordsActivationWork ? activationReportKeys(lead) : undefined;
+    if (
+      lead.createdAt !== expectedGeneration ||
+      lead.reason === "authorization-changed" ||
+      lead.reportDeliveries?.some(({ reportId }) => reportId === report.reportId)
+    )
+      return false;
+    const evidence = verify(structuredClone(lead));
+    if (!evidence) return false;
+    commitLeadReportEffect(lead, "return", evidence, () => {
+      lead.reportDeliveries = returnedReportDeliveries(lead, report);
+    });
+    if (this.recordsActivationWork) recordActivationReports(database, lead, previous);
+    lead.revision++;
+    saveLeadWithReportCommit(
+      database,
+      sessionId,
+      row.record,
+      {
+        ...lead,
+        lanes: [...lead.lanes, ...unsupportedLanes],
+      },
+      lead,
+    );
+    return true;
+  }
+
   reportedKeys(lead: Lead, lane: Lane, candidates: readonly string[]): Set<string> {
     if (!candidates.length) return new Set();
     return (
@@ -886,85 +979,182 @@ export class LeadRegistry {
     );
   }
 
-  beginReportAttempt(sessionId: string, report: ReportDelivery): boolean {
+  beginReportAttempt(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+  ):
+    | (Pick<LeadReportCanSend, "transferredReport"> & {
+        fresh: boolean;
+        refusal(error: unknown): ReportRefusal;
+      })
+    | undefined {
     // A pending attempt cannot count as a refusal. After a restart or an unknown
     // result, later explicit refusals cannot establish the outcome of earlier attempts.
-    if (report.attempted) return this.#refusedReports.delete(report.reportId);
-    this.updateReports(sessionId, (lead, _keys, database) => {
-      const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
-      if (entry) {
-        if (lead.transferredAt)
-          reconcileTransferredView(
-            database,
-            lead,
-            entry,
-            leadReportRequestId(entry.reportId, lead),
-          );
-        entry.attempted = true;
-      }
-    });
-    return true;
+    return this.updateMatchingReport(
+      owner,
+      report,
+      (lead, index, database, commit) => {
+        const entry = lead.reportDeliveries![index]!;
+        const wasAttempted = entry.attempted === true;
+        const fresh = !wasAttempted || this.#refusedReports.has(report.reportId);
+        const prior = this.#reportOrigins.get(report.reportId);
+        const sameOrigin =
+          !!prior &&
+          prior.owner.sessionId === owner.sessionId &&
+          prior.owner.createdAt === owner.createdAt &&
+          prior.owner.deviceId === owner.deviceId &&
+          sameReportVersion(prior.report, report);
+        const retryUnclaimed = sameOrigin && prior.unclaimed;
+        const requestId = leadReportRequestId(entry.reportId, lead);
+        if (!wasAttempted && lead.transferredAt)
+          reconcileTransferredView(database, lead, entry, requestId);
+        const staged = hasStagedReportView(database, lead.sessionId, entry.reportId);
+        const projected = () =>
+          workerReportAttemptProof(database, lead.sessionId, requestId, entry, true) !== "missing";
+        const hasTransfer =
+          lead.transferredAt ||
+          lead.previousLeadSessionId ||
+          (staged && hasReportTransferTarget(database, lead));
+        // A staged transfer must retain its evidence on every attempt. A missing
+        // projection on a previously attempted report cannot prove ordinary origin.
+        const requiresHandoff = sameOrigin
+          ? prior.transferred
+          : !!hasTransfer && (wasAttempted || staged || projected());
+        const unclaimedRoot =
+          fresh &&
+          (!wasAttempted || retryUnclaimed) &&
+          !database
+            .prepare("SELECT 1 FROM managed_commands WHERE request_id IN (?,?)")
+            .get(requestId, leadReportAttemptId(requestId, 1));
+        const handoff = requiresHandoff
+          ? sameOrigin && prior.transferred
+            ? (prior.handoff ?? readReportTransferReceipt(database, lead))
+            : readReportTransferReceipt(database, lead)
+          : undefined;
+        // Only the committed attempt consumes the transient no-control witness.
+        // A rollback leaves the previous handoff and its retry qualification intact.
+        const origin = { owner, transferred: requiresHandoff, handoff, unclaimed: false };
+        commit.afterCommit = () => {
+          this.#refusedReports.delete(report.reportId);
+          this.#rememberReportOrigin(report, origin);
+        };
+        commit.commitUnknown = () => {
+          this.#refusedReports.delete(report.reportId);
+          this.#reportOrigins.delete(report.reportId);
+        };
+        mutateLeadReport(lead, "attempt", () => {
+          entry.attempted = true;
+        });
+        return {
+          fresh,
+          refusal: (error) => ({
+            ...origin,
+            unclaimed: unclaimedRoot && error instanceof LeadReportUnclaimed,
+          }),
+          ...(requiresHandoff && {
+            transferredReport: {
+              retryUnclaimed: unclaimedRoot,
+              owns: (snapshot, target, device, batch) =>
+                ownsTransferredReport(
+                  snapshot,
+                  lead,
+                  report,
+                  requestId,
+                  handoff,
+                  target,
+                  device,
+                  batch,
+                ),
+            } satisfies NonNullable<LeadReportCanSend["transferredReport"]>,
+          }),
+        };
+      },
+      true,
+    );
   }
 
-  noteReportRefusal(report: ReportDelivery): void {
+  noteReportRefusal(report: ReportDelivery, origin?: ReportRefusal): void {
     if (report.quitLaneId) return;
     this.#refusedReports.add(report.reportId);
+    if (origin) this.#rememberReportOrigin(report, origin);
     if (this.#refusedReports.size > MAX_REPORT_REFUSAL_PROOFS)
       this.#refusedReports.delete(this.#refusedReports.values().next().value!);
   }
 
-  pruneDepartedReportSources(lead: Lead, report: ReportDelivery): boolean {
+  #rememberReportOrigin(report: ReportDelivery, origin: ReportRefusal) {
+    this.#reportOrigins.set(report.reportId, { ...origin, report });
+    if (this.#reportOrigins.size > MAX_REPORT_REFUSAL_PROOFS)
+      this.#reportOrigins.delete(this.#reportOrigins.keys().next().value!);
+  }
+
+  pruneDepartedReportSources(lead: Lead, report: ReportDelivery, freezeAttempt = false): boolean {
     if (report.quitLaneId) return false;
     const departed = new Set(
       report.sourceLaneIds?.filter((id) => !lead.lanes.some((lane) => lane.id === id)),
     );
     if (!departed.size) return false;
+    if (freezeAttempt) {
+      this.updateMatchingReport(
+        lead,
+        report,
+        (current, index, database) => {
+          const draft = prepareDepartedReportRemoval(
+            database,
+            current,
+            index,
+            report,
+            true,
+            false,
+            addLeadRecord,
+          );
+          if (!draft) return;
+          commitLeadReportEffect(current, "clear", draft.permit, () => {
+            Object.assign(current, draft.proposal);
+          });
+          return true;
+        },
+        true,
+      );
+      return true;
+    }
     const id = report.reportId;
     const refused = this.#refusedReports.has(id);
-    this.update(lead.sessionId, (current) => {
-      const entry = current.reportDeliveries?.find(({ reportId }) => reportId === id);
-      if (!entry) return;
-      if (!entry.attempted) return pruneUnattemptedReports(current, departed);
-      if (!refused) {
-        current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
-        retainReportTexts(current, [entry.text]);
-        addLeadRecord(current, "report-delivery", null, id, "retained", {
-          phase: "confirmation",
-          code: "control-outcome-unconfirmed",
-        });
-        return;
-      }
-      delete entry.attempted;
-      pruneUnattemptedReports(current, departed);
-      if (!current.reportDeliveries?.includes(entry)) return;
-      // The original ID may already bind the old body in the receipt or report-view ledger.
-      addLeadRecord(current, "report-delivery", null, id, "not-dispatched", departedReportFailure);
-      entry.reportId = randomUUID();
-      delete entry.failure;
-      delete entry.attempts;
-      delete entry.retryAt;
+    const changed = this.updateMatchingReport(lead, report, (current, index, database) => {
+      const draft = prepareDepartedReportRemoval(
+        database,
+        current,
+        index,
+        report,
+        false,
+        refused,
+        addLeadRecord,
+      );
+      if (!draft) return;
+      return commitLeadReportEffect(current, "clear", draft.permit, () => {
+        Object.assign(current, draft.proposal);
+        return true;
+      });
     });
-    this.#refusedReports.delete(id);
+    if (changed) {
+      this.#refusedReports.delete(id);
+      this.#reportOrigins.delete(id);
+    }
     return true;
   }
 
-  delayReportDelivery(sessionId: string, reportId: string, now: number, failure: ReportFailure) {
-    this.update(sessionId, (lead) => {
-      const waiting = lead.reportDeliveries?.find((entry) => entry.reportId === reportId);
-      if (!waiting) return;
-      waiting.attempts = (waiting.attempts ?? 0) + 1;
-      waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
-      if (waiting.failure?.phase !== failure.phase || waiting.failure.code !== failure.code)
-        addLeadRecord(
-          lead,
-          "report-delivery",
-          waiting.quitLaneId ?? null,
-          reportId,
-          "retrying",
-          failure,
-        );
-      waiting.failure = failure;
-    });
+  delayReportDelivery(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+    now: number,
+    failure: ReportFailure,
+  ): boolean {
+    return (
+      this.updateMatchingReport(owner, report, (lead, index) => {
+        const waiting = lead.reportDeliveries![index]!;
+        if (!awaitsProviderResume(waiting)) return;
+        return deferLeadReport(lead, waiting, now, failure, addLeadRecord);
+      }) ?? false
+    );
   }
 
   workerRestartWindow(sessionId: string, now = Date.now()): WorkerRestartWindow {
@@ -1057,6 +1247,7 @@ export class LeadRegistry {
       if (this.#hasWorker(database, lead.sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
       const created = this.#newLead(lead);
+      openLeadReportDraft(database, created);
       return { lead: created, value: structuredClone(created) };
     });
   }
@@ -1080,6 +1271,7 @@ export class LeadRegistry {
       if (!lead) {
         if (!create) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
         lead = this.#newLead(create());
+        openLeadReportDraft(database, lead);
       }
       const names = new Set(lead.lanes.map((lane) => lane.name));
       for (const lane of unsupportedLanes)
@@ -1208,134 +1400,4 @@ export function addLeadRecord(
     outcome,
     ...(reportFailure ? { reportFailure } : {}),
   });
-}
-
-/** Keep whole report bodies. The independent journal carries their disposition. */
-export function retainReportTexts(lead: Lead, texts: string[]): void {
-  const archive = (lead.legacyUnconfirmedReports ??= []);
-  const recent = archive.concat(texts).slice(-MAX_RETAINED_REPORTS);
-  let bytes = 0;
-  let first = recent.length;
-  while (first > 0) {
-    bytes += Buffer.byteLength(recent[first - 1]!);
-    if (bytes > MAX_RETAINED_REPORT_BYTES) break;
-    first--;
-  }
-  archive.splice(0, archive.length, ...recent.slice(first));
-}
-
-function pruneUnattemptedReports(lead: Lead, removedLaneIds: ReadonlySet<string>): void {
-  removeUnattemptedReportParts(lead, removedLaneIds, (report) => {
-    const canSplit = Boolean(report.parts?.length);
-    addLeadRecord(
-      lead,
-      "report-delivery",
-      null,
-      report.reportId,
-      canSplit ? "not-dispatched" : "retained",
-      departedReportFailure,
-    );
-    if (canSplit) return [];
-    retainReportTexts(lead, [report.text]);
-    return [withheldReportNotice(lead, report)];
-  });
-}
-
-function migrateReportDelivery(lead: Lead): void {
-  lead.pendingReports ??= [];
-  const uncertain = lead.deliveringReports ?? [];
-  delete lead.deliveringReports;
-  if (lead.reason === "report-undelivered" && !lead.reportRetryable)
-    uncertain.push(...takeHeldReports(lead).map(({ text }) => text));
-  for (const report of lead.pendingQuitReports ?? []) {
-    if (report.attempted) uncertain.push(report.text);
-    else
-      (lead.reportDeliveries ??= []).push({
-        reportId: randomUUID(),
-        text: report.text,
-        quitLaneId: report.laneId,
-      });
-  }
-  delete lead.pendingQuitReports;
-  if (uncertain.length) {
-    retainReportTexts(lead, uncertain);
-    addLeadRecord(lead, "report-delivery", null, null, "retained", {
-      phase: "confirmation",
-      code: "legacy-outcome-unknown",
-    });
-  }
-  if (lead.reason === "report-undelivered") {
-    lead.paused = false;
-    lead.reason = null;
-    addLeadRecord(lead, "resume", null, null, "report-retry-enabled");
-  }
-  if (!lead.paused && lead.pendingReports.length)
-    (lead.reportDeliveries ??= []).push(...takeHeldReports(lead));
-  delete lead.reportRetryable;
-}
-
-export function defaultLeadScope(workspaceIds: string[]): LeadScope {
-  return {
-    workspaceIds,
-    policies: [],
-    maxLanes: PROJECT_AGENT_MAX_WORKERS,
-    maxAutoTurns: LEAD_DEFAULTS.maxAutoTurns,
-    stallMinutes: LEAD_DEFAULTS.stallMinutes,
-    approvals: [],
-    answers: false,
-  };
-}
-
-export function effectiveLeadScope(
-  lead: Lead,
-  workspaceId: string | undefined,
-  assigned: readonly Lane[],
-): LeadScope {
-  // Keep these response keys for older clients. The persisted values no longer grant authority.
-  const workspaceIds = new Set(lead.lanes.concat(assigned).map((lane) => lane.workspaceId));
-  if (workspaceId) workspaceIds.delete(workspaceId);
-  return {
-    ...defaultLeadScope([...(workspaceId ? [workspaceId] : []), ...workspaceIds]),
-    maxAutoTurns: lead.scope.maxAutoTurns,
-    stallMinutes: lead.scope.stallMinutes ?? LEAD_DEFAULTS.stallMinutes,
-    approvals: lead.scope.approvals ?? [],
-    answers: lead.scope.answers === true,
-  };
-}
-
-export function requireLeadWorkspaces(
-  scope: LeadScope,
-  authorized: readonly string[] | undefined,
-): void {
-  if (authorized && scope.workspaceIds.some((id) => !authorized.includes(id)))
-    throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
-}
-
-/** Only delegation settings are writable. Older clients may still send the old scope keys. */
-export function leadScope(base: LeadScope, given: Partial<LeadScope> | undefined): LeadScope {
-  const approvals = given?.approvals === undefined ? (base.approvals ?? []) : given.approvals;
-  const answers = given?.answers === undefined ? base.answers === true : given.answers;
-  const maxAutoTurns = given?.maxAutoTurns ?? base.maxAutoTurns;
-  const stallMinutes =
-    given?.stallMinutes === undefined
-      ? (base.stallMinutes ?? LEAD_DEFAULTS.stallMinutes)
-      : given.stallMinutes;
-  if (
-    !Array.isArray(approvals) ||
-    approvals.some((kind) => !(LEAD_APPROVALS as readonly string[]).includes(kind)) ||
-    typeof answers !== "boolean" ||
-    !Number.isSafeInteger(stallMinutes) ||
-    stallMinutes < 3 ||
-    stallMinutes > 120
-  )
-    throw new Error(REMOTE_ERROR_CODES.invalidLeadDelegation);
-  if (!Number.isSafeInteger(maxAutoTurns) || maxAutoTurns < 1 || maxAutoTurns > 100)
-    throw new Error(REMOTE_ERROR_CODES.invalidLeadTurnLimit);
-  return {
-    ...base,
-    maxAutoTurns,
-    stallMinutes,
-    approvals: [...new Set<LeadApproval>(approvals)],
-    answers,
-  };
 }

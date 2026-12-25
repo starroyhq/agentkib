@@ -12,6 +12,10 @@ import {
   withDesktopAcceptanceSequence,
 } from "./desktop-acceptance-launch.mjs";
 import { verifyDesktopPersistenceInventory } from "./desktop-persistence-inventory.mjs";
+import {
+  seedOpenCodePersistence,
+  verifyOpenCodePersistence,
+} from "./desktop-persistence-opencode.mjs";
 import { readPairedPersistenceCatalog } from "./desktop-persistence-pairing.mjs";
 
 const model = "claude-haiku-5-5";
@@ -892,6 +896,8 @@ function hostState(context, id, edit) {
 
 // Pin rare states on an old, real session only after its writer has stopped.
 async function finishStage({ stage, prepared: fixture, ...context }) {
+  if (stage === 1) fixture.openCode = await seedOpenCodePersistence(context.data);
+  if (stage >= 2) await verifyOpenCodePersistence(context.data, fixture.openCode);
   if (stage === 2) {
     // The candidate has exited. The older host must read the still-open batch from disk.
     const batch = pendingReportBatch(context, fixture);

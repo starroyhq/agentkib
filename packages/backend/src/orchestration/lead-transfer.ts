@@ -1,4 +1,9 @@
 import {
+  mutateLeadReport,
+  openLeadReportDraft,
+  saveLeadWithReportCommit,
+} from "./lead-report-commit";
+import {
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
   type ProjectAgentLeadTransferInput,
@@ -7,7 +12,15 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
 import type { Lane, Lead } from "../orchestration-registry";
-import { openReportBatch, sealReportBatch } from "../report-delivery";
+import {
+  awaitsProviderResume,
+  openReportBatch,
+  sealReportBatch,
+  type ReportDelivery,
+} from "../report-delivery";
+import type { LeadReportBatch, LeadReportTarget } from "./lead-report-transfer-types";
+import { hasHeldReportAttempt, uniqueReportVersionIndex } from "./report-sources";
+import { workerReportAttemptProof } from "../worker-report-ledger";
 import {
   controlReceiptFingerprint,
   finishControlReceiptInTransaction,
@@ -154,6 +167,85 @@ function leadTransferFingerprint(request: ProjectAgentLeadTransferInput, deviceI
   );
 }
 
+/** The reverse receipt keeps a recipient recognizable if its lead markers are lost. */
+export function hasReportTransferTarget(database: DatabaseSync, lead: Lead): boolean {
+  return !!database
+    .prepare(`
+    SELECT 1 FROM managed_commands WHERE json_valid(result)
+      AND json_extract(result,'$.targetSessionId')=?
+      AND json_extract(result,'$.createdAt')=? LIMIT 1`)
+    .get(lead.sessionId, lead.createdAt);
+}
+
+/** The recipient's generation has exactly one matching committed handoff. */
+export function readReportTransferReceipt(database: DatabaseSync, lead: Lead) {
+  if (!lead.transferredAt || !lead.previousLeadSessionId) return;
+  const rows = database
+    .prepare(`
+    SELECT request_id, fingerprint FROM managed_commands WHERE session_id=? AND device_id=?
+      AND phase='resolved' AND claim_version=1 AND json_valid(evidence) AND json_valid(result)
+      AND json_extract(evidence,'$.operation')=?
+      AND json_type(result,'$.accepted')='true' AND json_type(result,'$.completed')='true'
+      AND json_extract(result,'$.controlOutcome')='accepted'
+      AND json_extract(result,'$.sessionId')=session_id
+      AND json_extract(result,'$.requestId')=request_id
+      AND json_extract(result,'$.targetSessionId')=?
+      AND json_extract(result,'$.createdAt')=?
+    LIMIT 2`)
+    .all(
+      lead.previousLeadSessionId,
+      lead.deviceId,
+      REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT.operation,
+      lead.sessionId,
+      lead.createdAt,
+    );
+  const row = rows.length === 1 ? rows[0] : undefined;
+  if (
+    typeof row?.request_id === "string" &&
+    typeof row.fingerprint === "string" &&
+    /^[a-f0-9]{64}$/.test(row.fingerprint)
+  )
+    return { requestId: row.request_id, fingerprint: row.fingerprint };
+}
+
+/** Recheck exact recipient custody at offer, queue/write boundary and settlement. */
+export function ownsTransferredReport(
+  database: DatabaseSync,
+  lead: Lead,
+  report: ReportDelivery,
+  baseId: string,
+  handoff: ReturnType<typeof readReportTransferReceipt>,
+  target: LeadReportTarget,
+  deviceId: string,
+  batch: LeadReportBatch,
+): boolean {
+  if (
+    !handoff ||
+    target.sessionId !== lead.sessionId ||
+    deviceId !== lead.deviceId ||
+    batch.id !== report.reportId ||
+    batch.text !== report.text ||
+    batch.mergedIds?.length ||
+    !!batch.independent !== (report.kind === "lead-briefing") ||
+    report.verifyTarget ||
+    hasHeldReportAttempt(database, { sessionId: lead.sessionId, requestId: baseId }, batch)
+  )
+    return false;
+  const current = readStoredLead(database, lead.sessionId) ?? null;
+  const index = uniqueReportVersionIndex(database, lead, current, report);
+  const receipt = current && readReportTransferReceipt(database, current);
+  return (
+    current !== null &&
+    index >= 0 &&
+    current.previousLeadSessionId === lead.previousLeadSessionId &&
+    current.transferredAt === lead.transferredAt &&
+    awaitsProviderResume(current.reportDeliveries![index]!) &&
+    receipt?.requestId === handoff.requestId &&
+    receipt.fingerprint === handoff.fingerprint &&
+    workerReportAttemptProof(database, lead.sessionId, baseId, report, true) === "matches"
+  );
+}
+
 /** Read the original device's success before resolving current source and target roles. */
 export function readLeadTransferReplay(
   dataDir: string,
@@ -227,14 +319,19 @@ export function commitLeadTransfer(
       database.exec("COMMIT");
       return replay as ProjectAgentLeadTransferResult;
     }
+    const sourceRow = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
     const source = readStoredLead(database, sessionId);
-    if (!source) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+    if (!source || typeof sourceRow?.record !== "string")
+      throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
     const previousRoleBindings = protectedRoleBindings(sessionId, source);
     if (source.createdAt !== expectedLeadCreatedAt || source.revision !== expectedRevision)
       throw new Error(REMOTE_ERROR_CODES.staleState);
     if (readStoredLead(database, targetSessionId))
       throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
     if (isWorker(targetSessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
+    openLeadReportDraft(database, source);
 
     const todos = activeUserTodosByLead(database, {
       leadSessionId: source.sessionId,
@@ -250,20 +347,19 @@ export function commitLeadTransfer(
     )
       throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
     const next = transferredLead(source, request, context);
+    openLeadReportDraft(database, next, sessionId);
     const open = openReportBatch(next);
-    if (open) sealReportBatch(open);
+    if (open) mutateLeadReport(next, "seal", () => sealReportBatch(open));
     prepare?.(source, next, database, todos);
     const publishReadRoles = prepareRoleReadPublication(
       dataDir,
       previousRoleBindings,
       protectedRoleBindings(targetSessionId, next),
     );
-    database
-      .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
-      .run(targetSessionId, JSON.stringify(next));
+    saveLeadWithReportCommit(database, targetSessionId, null, next, next);
     moveLeadChildren(database, source, next, todos);
     // The normal release path withdraws unstarted Worker tasks. Transfer keeps them intact.
-    database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);
+    saveLeadWithReportCommit(database, sessionId, sourceRow.record, null, source, "transfer");
     const result: ProjectAgentLeadTransferResult = {
       accepted: true,
       completed: true,

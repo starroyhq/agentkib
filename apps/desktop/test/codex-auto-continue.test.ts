@@ -123,6 +123,7 @@ import {
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
 import { createLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
+import { queueReadFactsChanged } from "../../../packages/backend/src/sessions/queue-read-world";
 import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
@@ -147,6 +148,8 @@ import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 import { cleanups, fixture, forkId, nativeId } from "./fixtures/codex-auto-continue";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 
 function commandOperations(root: string, sessionId: string) {
   const database = openManagedLedger(root)!;
@@ -3220,7 +3223,7 @@ describe("a Codex Project Agent's thread", () => {
       reason: "usage-limit",
       scope: defaultLeadScope([f.summary.workspace_id]),
     });
-    registry.update(id, (lead) => {
+    seedLeadFixture(registry, id, (lead) => {
       lead.reportDeliveries = [{ reportId, text: "Retained Worker report" }];
     });
     await f.web.closeAsync();
@@ -4247,7 +4250,7 @@ describe("Codex queued messages", () => {
       // receipt is the display origin, so settling by request ID cannot find the card.
       const store = new ClaudeHostStateStore(f.root, String((await f.live()).runtimeBootId));
       const [stateKey] = store.keysWithPrefix(`serial-session-queue:${workerId}:`);
-      store.update(stateKey!, (state) => {
+      seedSerialQueueFixture(store, stateKey!, (state) => {
         const work = state.work.find(({ id }) => id === item!.id)!;
         expect(work.originRequestId).toBe(queued.requestId);
         work.originRequestId = editRequest;
@@ -4469,10 +4472,12 @@ describe("Codex queued messages", () => {
         await entered.promise;
         if (change === "queue text") {
           const original = store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input;
-          const edit = (input: unknown) =>
-            store.update(queueKey!, (state) => {
+          const edit = (input: unknown) => {
+            seedSerialQueueFixture(store, queueKey!, (state) => {
               state.work.find(({ id }) => id === itemId)!.input = input;
             });
+            queueReadFactsChanged(f.root, "queue", [sessionId]);
+          };
           edit([{ type: "text", text: "Edited while reading" }]);
           edit(original);
           expect(store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input).toEqual(
@@ -8901,6 +8906,48 @@ describe("Codex automatic CLI continuation", () => {
       release();
     },
   );
+
+  it("settles and replays a confirmed native Codex queue withdrawal", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    expect(await f.send()).toMatchObject({ accepted: true });
+
+    const pending = { id: "native-item", clientUserMessageId: randomUUID() };
+    let queue = [pending];
+    f.intercept((method, params) => {
+      if (method === "thread/queue/list") return { data: queue, nextCursor: null };
+      if (method === "thread/queue/delete") {
+        expect(params).toEqual({ threadId: nativeId, queuedSubmissionId: pending.id });
+        queue = [];
+        return { deleted: true };
+      }
+    });
+    const live = await f.live();
+    const request = {
+      operation: "queue-delete",
+      queuedSubmissionId: pending.id,
+      sessionId: f.summary.id,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+    };
+    const reply = await f.web.managedControl(request);
+    expect(reply).toMatchObject({ accepted: true, completed: true });
+    expect(
+      readControlReceipt(f.root, {
+        requestId: request.requestId,
+        deviceId: request.deviceId,
+      }),
+    ).toMatchObject({
+      operation: "queue-delete",
+      status: "accepted",
+      ack: reply,
+    });
+    await expect(f.web.managedControl(request)).resolves.toEqual(reply);
+    expect(f.methods.filter((method) => method === "thread/queue/delete")).toHaveLength(1);
+  });
 
   it.each(["resident", "temporary reader"] as const)(
     "discards an in-flight native queue after a binding change with a %s",

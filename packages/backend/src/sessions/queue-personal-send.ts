@@ -1,8 +1,18 @@
+import { queueAttemptOwned, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { abortQueueWriteAction, beginQueueWriteAction } from "./queue-write-action";
+import {
+  privateQueueFirstAttempt,
+  queueRootEvidence,
+  usesQueuePrivateEvidence,
+} from "./queue-private-evidence";
+import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { stableJson } from "./control-fingerprint";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { bindWorkerReportMessageInTransaction } from "../worker-report-ledger";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { heldAgyDraftIds, type HeldAgyQueueScope } from "./agy-legacy-queue-hold";
 import { active, claudeScheduleBlocksWork } from "../agents/claude/claude-schedule-recovery";
 import {
   firstClaudeQueueWork,
@@ -36,6 +46,7 @@ export type PersonalSendQueuePolicy = {
   blocks?: (state: ClaudeHostState) => boolean;
   requiresQueue?: (unpaused: ClaudeHostState, sessionId: string, wasPaused: boolean) => boolean;
   storageLimitReason?: string;
+  archived?(database: DatabaseSync, state: ClaudeHostState): ReadonlySet<string>;
   afterQueue?: (state: ClaudeHostState, wasPaused: boolean, database: DatabaseSync) => void;
 };
 
@@ -64,17 +75,29 @@ export function personalSendAdmission(
   };
 }
 
+type QueueInsertionScope = {
+  sessionId: string;
+  runtimeBootId: string;
+  currentRuntimeBootId: string;
+  expectedRevision: number;
+};
+
 export function appendSessionQueueInput(
   state: ClaudeHostState,
+  database: DatabaseSync,
+  scope: QueueInsertionScope,
   item: Pick<
     ClaudeHostWork,
-    "id" | "input" | "requiresAttachments" | "deviceId" | "originRequestId" | "workerReview"
-  >,
+    "id" | "input" | "requiresAttachments" | "deviceId" | "workerReview"
+  > & {
+    originRequestId: string;
+  },
   storageLimitReason?: string,
+  attemptId = randomUUID() as string,
 ) {
   const work: ClaudeHostWork = {
     ...item,
-    requestId: randomUUID(),
+    requestId: attemptId,
     originDeviceId: item.deviceId,
     kind: "queue",
     status: "pending",
@@ -88,6 +111,8 @@ export function appendSessionQueueInput(
       64 * 1024 * 1024
   )
     throw new Error(storageLimitReason);
+  if (!authorizeQueueInsertion(database, state, scope, work, work.id === work.originRequestId))
+    throw new Error(REMOTE_ERROR_CODES.invalidInput);
   state.work.push(work);
   return {
     id: work.id,
@@ -95,6 +120,35 @@ export function appendSessionQueueInput(
     clientUserMessageId: work.originRequestId,
     status: "pending" as const,
   };
+}
+
+export function authorizeQueueInsertion(
+  database: DatabaseSync,
+  state: ClaudeHostState,
+  scope: QueueInsertionScope,
+  proposed: ClaudeHostWork,
+  itemIsOrigin = false,
+): boolean {
+  const ids = [
+    proposed.id,
+    proposed.requestId,
+    ...(itemIsOrigin ? [] : [proposed.originRequestId!]),
+  ];
+  const subject = stableJson([scope, state.bootId, state.revision, proposed]);
+  const decision = transitionAuthority({
+    kind: "queue-admission",
+    subject,
+    runtimeBootId: scope.runtimeBootId,
+    currentRuntimeBootId: scope.currentRuntimeBootId,
+    identifiersAvailable:
+      proposed.originRequestId !== undefined &&
+      (!itemIsOrigin || proposed.id === proposed.originRequestId) &&
+      !state.work.some(({ id, requestId }) => ids.includes(id) || ids.includes(requestId)) &&
+      queueIdsAvailable(database, ids),
+  });
+  if (decision.effect !== "allow-admit") return false;
+  consumeTransitionPermit(decision.permit, "admit", subject, ["queue:item:insert"]);
+  return true;
 }
 
 /** All eligible personal submissions before a FIFO attempt share one retry on the same revision. */
@@ -134,6 +188,8 @@ export function enqueuePersonalSend(
   admission: PersonalSendAdmission,
   readInput: () => { input: unknown; requiresAttachments: boolean },
   policy: PersonalSendQueuePolicy,
+  currentRuntimeBootId: string,
+  queueKey?: string,
 ):
   | { ack: Record<string, unknown>; appended: false }
   | { ack: Record<string, unknown>; appended: true; itemId: string }
@@ -150,6 +206,7 @@ export function enqueuePersonalSend(
   } = admission;
   const previous = replayControlReceiptInTransaction(database, requestId, fingerprint, false);
   if (previous) return { ack: previous, appended: false };
+  if (queueAttemptOwned(database, requestId)) throw new Error(REMOTE_ERROR_CODES.invalidInput);
 
   const wasPaused = state.paused && policy.allowsWhilePaused?.(state) === true;
   const unpaused = { ...state, paused: false };
@@ -160,9 +217,11 @@ export function enqueuePersonalSend(
   )
     return;
 
+  const archived = policy.archived?.(database, state);
   const waiting = state.work.filter(
     (item) =>
       item.kind === "queue" &&
+      !archived?.has(item.id) &&
       (item.status === "pending" || item.status === "claimed") &&
       !item.requiresUpgradeResume,
   );
@@ -173,42 +232,70 @@ export function enqueuePersonalSend(
     return;
   if (state.work.some(({ id }) => id === requestId))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
-  if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
+  if (state.work.filter((item) => active(item) && !archived?.has(item.id)).length >= 100)
+    throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
-  // Queue edits can replace originRequestId. The item ID keeps its admission binding.
-  const queuedSubmission = appendSessionQueueInput(
-    state,
-    { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
-    policy.storageLimitReason,
-  );
-  policy.afterQueue?.(state, wasPaused, database);
-  state.revision++;
+  if (queueKey) beginQueueWriteAction(database, queueKey, requestId);
+  try {
+    const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
+    const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
+    // Queue edits can replace originRequestId. The item ID keeps its admission binding.
+    const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
+    const queuedSubmission = appendSessionQueueInput(
+      state,
+      database,
+      { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
+      // Keep the admitted input independent of the mutable queue draft.
+      { ...item, input: structuredClone(item.input) },
+      policy.storageLimitReason,
+      attemptId,
+    );
+    policy.afterQueue?.(state, wasPaused, database);
+    state.revision++;
 
-  const ack = {
-    accepted: true,
-    completed: false,
-    controlOutcome: "accepted",
-    status: "queued",
-    sessionId,
-    requestId,
-    runtimeBootId,
-    queuedSubmission,
-  };
-  finishControlReceiptInTransaction(database, {
-    sessionId,
-    requestId,
-    deviceId,
-    fingerprint,
-    evidence: {
+    const ack = {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      status: "queued",
+      sessionId,
+      requestId,
+      runtimeBootId,
+      queuedSubmission,
+    };
+    const evidence = {
       ...receiptEvidence,
       workspaceId,
       expectedRevision,
       runtimeBootId,
       operation: "send",
-    },
-    result: ack,
-  });
-  return { ack, appended: true, itemId: queuedSubmission.id };
+    };
+    const envelope = {
+      sessionId,
+      requestId,
+      deviceId,
+      fingerprint,
+      workspaceId,
+      executionMode: receiptEvidence.executionMode,
+      evidence,
+    };
+    finishControlReceiptInTransaction(
+      database,
+      {
+        ...envelope,
+        evidence: prove
+          ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) }
+          : evidence,
+        result: ack,
+      },
+      "command",
+      { queueKey },
+    );
+    return { ack, appended: true, itemId: queuedSubmission.id };
+  } catch (error) {
+    if (queueKey) abortQueueWriteAction(database, queueKey);
+    throw error;
+  }
 }
 
 export const pendingQueueReport = (state: ClaudeHostState) =>
@@ -217,14 +304,19 @@ export const pendingQueueReport = (state: ClaudeHostState) =>
   );
 
 /** A queued send is a FIFO boundary for reports already in this session's schedule. */
+export type QueueSelection = { key: string; scope?: HeldAgyQueueScope };
+
 export function firstQueueBeforeAutomaticWork(
   database: DatabaseSync,
   sessionId: string,
   state: ClaudeHostState,
   reportsPaused?: (sessionId: string) => boolean,
   workerSessionId = sessionId,
+  scope?: HeldAgyQueueScope,
 ): ClaudeHostWork | undefined {
-  const queued = firstClaudeQueueWork(database, workerSessionId, state.work);
+  const held = scope && heldAgyDraftIds(database, state.work, state.work, scope);
+  const eligible = held && ((item: ClaudeHostWork) => !held.has(item.id));
+  const queued = firstClaudeQueueWork(database, workerSessionId, state.work, eligible);
   if (!queued?.originRequestId || claudeScheduleBlocksWork(state, "report")) return queued;
   const report = pendingQueueReport(state);
   if (!report || state.work.indexOf(report) > state.work.indexOf(queued)) return queued;

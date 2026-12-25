@@ -11,6 +11,8 @@ import {
   parkAntigravityActivationWork,
   parkProviderWork,
 } from "../../../packages/backend/src/sessions/provider-policy-work";
+import { DatabaseSync } from "node:sqlite";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,6 +20,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 import { offlineState } from "../../../packages/backend/src/orchestration-worker-state";
 import { bindWorkerDispatchQueueItem } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
 const sleep = vi.hoisted(() => ({
@@ -1123,7 +1127,7 @@ it("counts occupied Lead reports from their eligibility and keeps the marker out
   await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
   const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
   const ready = Date.now() - 5_000;
-  subject.registry.update(LEAD, (lead) => {
+  seedLeadFixture(subject.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       occupiedReport(visible!.id, ready),
       { ...occupiedReport(hidden!.id, ready - 300_000), reportId: "hidden" },
@@ -1148,7 +1152,7 @@ it("projects catalog totals from visible assignments and fully attributed batche
   await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
   const [visible, hidden] = subject.registry.get(LEAD)!.lanes;
   const ready = Date.now() - 5_000;
-  subject.registry.update(LEAD, (lead) => {
+  seedLeadFixture(subject.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       occupiedReport(visible!.id, ready),
       { ...occupiedReport(hidden!.id, ready - 100_000), reportId: "restricted" },
@@ -1264,7 +1268,7 @@ it("uses the occupied reports' eligibility for a reachable Lead's occupation not
   await assignWorker(subject);
   const lane = subject.registry.get(LEAD)!.lanes[0]!;
   const ready = Date.now();
-  subject.registry.update(LEAD, (lead) => {
+  seedLeadFixture(subject.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       {
         ...occupiedReport(lane.id, ready - 660_000),
@@ -1313,7 +1317,7 @@ it("reads a persisted unrecognized report failure without dropping the report or
   const subject = service(lanes, root);
   await assignWorker(subject);
   const ready = Date.now() - 700_000;
-  subject.registry.update(LEAD, (lead) => {
+  seedLeadFixture(subject.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       {
         ...occupiedReport(lead.lanes[0]!.id, ready),
@@ -1375,7 +1379,7 @@ it("counts an old terminal queue only from the observed outage and starts a new 
     since: 2000,
     sourceLaneIds: [source],
   });
-  hostService.registry.update(LEAD, (lead) => {
+  seedLeadFixture(hostService.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       {
         reportId: id,
@@ -1403,7 +1407,7 @@ it("counts an old terminal queue only from the observed outage and starts a new 
   const reopened = service(lanes, root, "terminal-timeout-restart", undefined, () => false);
   expect(reopened.notificationReportWait(LEAD)).toEqual({ count: 3, since: now });
   store.acknowledge(binding, store.queue(binding));
-  reopened.registry.update(LEAD, (lead) => {
+  seedLeadFixture(reopened.registry, LEAD, (lead) => {
     lead.reportDeliveries = [];
   });
   expect(reopened.notificationReportWait(LEAD)).toBeUndefined();
@@ -1550,7 +1554,7 @@ it("counts definitive route failures for a reachable Lead within verified worksp
     occurredAt: since,
     failure,
   });
-  owner.registry.update(LEAD, (lead) => {
+  seedLeadFixture(owner.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       report([local!.id], 1000),
       report([local!.id, away!.id], 500),
@@ -1744,7 +1748,7 @@ it.each(["removal", "delivery", "both-departed"] as const)(
     const nextPart = { text: "Separate authorized report", sourceLaneIds: [kept!.id] };
     const next = { ...nextPart, reportId: "next-report", parts: [nextPart] };
     if (pruneAt === "delivery") subject.removeWorker(LEAD, "codex-branch");
-    subject.registry.update(LEAD, (lead) => {
+    seedLeadFixture(subject.registry, LEAD, (lead) => {
       lead.reportDeliveries = [report, next];
     });
     if (pruneAt !== "delivery") subject.removeWorker(LEAD, "codex-branch");
@@ -1789,7 +1793,7 @@ it.each(["removal", "delivery", "both-departed"] as const)(
 
 async function queueWithheldNotice(subject: OrchestrationService, occurredAt = Date.now()) {
   await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
-  subject.registry.update(LEAD, (lead) => {
+  seedLeadFixture(subject.registry, LEAD, (lead) => {
     lead.reportDeliveries = [
       {
         reportId: "withheld-source",
@@ -1918,7 +1922,7 @@ it.each([
     const subject = service(lanes, directory(), "report-archive-budget");
     await subject.assignWorkers({ ...OWNER, workers: [WORKER] });
     const newest = "新".repeat(repeat);
-    subject.registry.update(LEAD, (lead) => {
+    seedLeadFixture(subject.registry, LEAD, (lead) => {
       lead.legacyUnconfirmedReports = initial;
       lead.reportDeliveries = [
         {
@@ -1965,7 +1969,7 @@ it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restar
       sourceLaneIds: [kept!.id, departed!.id],
     };
     const next: ReportDelivery = { reportId: randomUUID(), text: "Next batch" };
-    before.registry.update(LEAD, (lead) => (lead.reportDeliveries = [report]));
+    seedLeadFixture(before.registry, LEAD, (lead) => (lead.reportDeliveries = [report]));
     await before.catchUp();
     await vi.waitFor(() =>
       expect(before.registry.get(LEAD)?.reportDeliveries?.[0]?.attempts).toBe(1),
@@ -1986,7 +1990,7 @@ it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restar
     }
     active.removeWorker(LEAD, "codex-branch");
     const retryAt = active.registry.get(LEAD)!.reportDeliveries![0]!.retryAt;
-    active.registry.update(LEAD, (lead) => lead.reportDeliveries!.push(next));
+    seedLeadFixture(active.registry, LEAD, (lead) => lead.reportDeliveries!.push(next));
     await active.catchUp(retryAt);
     await vi.waitFor(() => expect(active.registry.get(LEAD)?.reportDeliveries).toEqual([]));
     await active.catchUp();
@@ -2014,6 +2018,59 @@ it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restar
       });
       expect(active.registry.get(LEAD)?.legacyUnconfirmedReports).toEqual([report.text]);
     }
+  },
+);
+
+it.each(
+  (["same", "changed body", "changed routing", "duplicate ID"] as const).flatMap((change) =>
+    (["accepted", "conflict"] as const).map((outcome) => ({ change, outcome })),
+  ),
+)(
+  "applies $outcome only to the report version whose callback completed ($change)",
+  async ({ change, outcome }) => {
+    const { lanes } = host({ managed: async () => true });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<boolean>();
+    const send = vi.fn<OrchestrationService["sendReport"]>(async (_session, _device, text) => {
+      expect(text).toBe("Original report");
+      entered.resolve();
+      return finish.promise;
+    });
+    const subject = service(lanes, directory(), "report-commit", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER] });
+    const original = { reportId: randomUUID(), text: "Original report" };
+    seedLeadFixture(subject.registry, LEAD, (lead) => {
+      lead.reportDeliveries = [original];
+    });
+    await subject.catchUp();
+    await entered.promise;
+    const before = subject.registry.observeLead(LEAD)!;
+    seedLeadFixture(subject.registry, LEAD, (lead) => {
+      if (change === "same") return;
+      lead.paused = true;
+      const item = lead.reportDeliveries![0]!;
+      if (change === "changed body") item.text = "Different current report";
+      if (change === "changed routing") item.sourceLaneIds = [lead.lanes[0]!.id];
+      if (change === "duplicate ID") lead.reportDeliveries!.push({ ...item });
+    });
+    const current = subject.registry.observeLead(LEAD)!;
+    if (outcome === "accepted") finish.resolve(false);
+    else finish.reject(new Error("control-outcome-unconfirmed"));
+    await subject.close();
+    const after = subject.registry.observeLead(LEAD)!;
+    expect(send).toHaveBeenCalledOnce();
+    if (change === "same" && outcome === "accepted") expect(after.reportDeliveries).toEqual([]);
+    else if (change === "same")
+      expect(after.reportDeliveries).toMatchObject([
+        { ...original, attempts: 1, failure: { code: "control-outcome-unconfirmed" } },
+      ]);
+    else {
+      expect(after.reportDeliveries).toEqual(current.reportDeliveries);
+      expect(after.revision).toBe(current.revision);
+    }
+    expect(after.autoTurns).toBe(
+      before.autoTurns + (change === "same" && outcome === "accepted" ? 1 : 0),
+    );
   },
 );
 
@@ -2118,7 +2175,7 @@ it("wakes a reopened Lead at the stored deadline and does not skip its open batc
   const first = service(lanes, root, "before-timer-restart", send);
   await first.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
   await first.laneTurnEnded(WORKER, "earlier", "completed", null, undefined, "Earlier output");
-  first.registry.update(LEAD, (lead) => {
+  seedLeadFixture(first.registry, LEAD, (lead) => {
     lead.reportDeliveries!.push({ reportId: randomUUID(), text: "Stored later output" });
   });
   await vi.advanceTimersByTimeAsync(25_000);
@@ -2338,7 +2395,7 @@ describe("deleted Project Agent cleanup", () => {
     await assignWorker(subject);
     const previous = subject.registry.get(LEAD)!;
     const lane = previous.lanes[0]!;
-    subject.registry.update(LEAD, (lead) => {
+    seedLeadFixture(subject.registry, LEAD, (lead) => {
       lead.createdAt = new Date(Date.parse(previous.createdAt) + 1_000).toISOString();
     });
 
@@ -2542,7 +2599,7 @@ describe("deleted Project Agent cleanup", () => {
         }
       }
       if (reason === "different lead generation")
-        orchestration.registry.update(LEAD, (lead) => {
+        seedLeadFixture(orchestration.registry, LEAD, (lead) => {
           lead.createdAt = "2026-12-02T00:00:00Z";
         });
       await orchestration.catchUp();
@@ -3792,7 +3849,7 @@ describe("Project Agent notification projection", () => {
     orchestration.designate(OWNER);
     await assignWorker(orchestration);
     orchestration.pause(LEAD);
-    orchestration.registry.update(LEAD, (lead) => {
+    seedLeadFixture(orchestration.registry, LEAD, (lead) => {
       lead.pendingReports = ["held report"];
       lead.reportDeliveries = [{ reportId: "queued", text: "queued report" }];
     });
@@ -4851,7 +4908,7 @@ describe("Project Agent workspace-scoped overview", () => {
     sessions.get("foreign")!.workspaceId = "w1";
     sessions.get("moved")!.workspaceId = "w2";
     lives.set("stale-live", { status: "running", workspaceId: "w2" });
-    orchestration.registry.update(LEAD, (lead) => {
+    seedLeadFixture(orchestration.registry, LEAD, (lead) => {
       for (const lane of lead.lanes) lane.title = sessions.get(lane.sessionId)!.title;
       const [visible, foreign, moved] = lead.lanes;
       visible!.lastReport = { at: "2026-11-27T08:00:00Z", preview: "visible report" };
@@ -8816,7 +8873,8 @@ describe("Worker completion report identities", () => {
     // Seed the released database shape directly, before starting the new registry.
     delete lead.reportKeysImported;
     const root = directory();
-    const database = openManagedLedger(root, true)!;
+    openManagedLedger(root, true)!.close();
+    const database = new DatabaseSync(managedLedgerPath(root));
     try {
       database.exec(
         "CREATE TABLE IF NOT EXISTS orchestration_leads(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
@@ -9172,12 +9230,13 @@ describe("lead registry", () => {
                 : `Part ${index}`,
       );
       for (const [index, text] of texts.entries())
-        before.registry.update(LEAD, (lead) => {
+        seedLeadFixture(before.registry, LEAD, (lead) => {
           lead.pendingReports.push(text);
           (lead.pendingReportParts ??= []).push(
             index === 0 ? null : [{ text, occurredAt: index, sourceLaneIds: [lane.id] }],
           );
         });
+      before.registry.update(LEAD, () => {});
       await before.close();
 
       const deliver = vi.fn((_id, _device, _text: string) => true);
@@ -9250,7 +9309,7 @@ describe("lead registry", () => {
       const { lanes } = host();
       const before = service(lanes, root, "old");
       before.designate(OWNER);
-      before.registry.update(LEAD, (lead) => {
+      seedLeadFixture(before.registry, LEAD, (lead) => {
         lead.paused = true;
         lead.reason = "restart-confirmation-required";
         lead.pendingReports = ["held during the old pause"];
@@ -9282,7 +9341,7 @@ describe("lead registry", () => {
       const before = service(lanes, root, "old");
       before.designate(OWNER);
       await assignWorker(before);
-      before.registry.update(LEAD, (lead) => {
+      seedLeadFixture(before.registry, LEAD, (lead) => {
         lead.paused = true;
         lead.reason = "report-undelivered";
         lead.pendingReports = ["previous pending report"];
@@ -9466,7 +9525,7 @@ describe("orchestration service", () => {
       text: "Parked Antigravity report",
       sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
     };
-    before.registry.update(LEAD, (lead) => {
+    seedLeadFixture(before.registry, LEAD, (lead) => {
       lead.providerParkedReports = [parkedReport];
     });
     await before.close();
@@ -9529,7 +9588,7 @@ describe("orchestration service", () => {
     const delegatedLane = before.registry.get(agyLead)!.lanes[0]!;
     const activeReport = workerReport(activeLane, "active report");
     const oldAgyReport = workerReport(agyLane, "old Antigravity report");
-    before.registry.update(LEAD, (lead) => {
+    seedLeadFixture(before.registry, LEAD, (lead) => {
       lead.reason = "usage-limit";
       lead.paused = true;
       lead.pendingReports = [oldAgyReport, activeReport];
@@ -9538,7 +9597,7 @@ describe("orchestration service", () => {
         { reportId: "quit-report", quitLaneId: agyLane.id, text: "dormant quit report" },
       ];
     });
-    before.registry.update(agyLead, (lead) => {
+    seedLeadFixture(before.registry, agyLead, (lead) => {
       lead.pendingReports = ["report to dormant Project Agent"];
     });
     await before.close();
@@ -9665,7 +9724,7 @@ describe("orchestration service", () => {
       sourceLaneIds: [lane.id],
       text: "Verified unsent report",
     };
-    before.registry.update(LEAD, (lead) => {
+    seedLeadFixture(before.registry, LEAD, (lead) => {
       lead.paused = true;
       lead.reason = "usage-limit";
       lead.reportDeliveries = [report];
@@ -9732,7 +9791,7 @@ describe("orchestration service", () => {
         text: "Antigravity Worker completed",
         sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
       };
-      before.registry.update(LEAD, (lead) => {
+      seedLeadFixture(before.registry, LEAD, (lead) => {
         if (alreadyParked) lead.providerParkedReports = [report];
         else lead.reportDeliveries = [report];
         if (unconfirmed) {
@@ -9798,7 +9857,7 @@ describe("orchestration service", () => {
       await assignWorker(before);
       before.pause(LEAD, "user-paused");
       const text = "Unsent report from the old Codex-only project";
-      before.registry.update(LEAD, (lead) => {
+      seedLeadFixture(before.registry, LEAD, (lead) => {
         lead.pendingReports = [text];
         lead.pendingReportParts = parts;
       });
@@ -9842,7 +9901,7 @@ describe("orchestration service", () => {
         sourceLaneIds: [before.registry.get(LEAD)!.lanes[0]!.id],
       };
       const failure = { phase: "confirmation", code: "legacy-outcome-unknown" } as const;
-      before.registry.update(LEAD, (lead) => {
+      seedLeadFixture(before.registry, LEAD, (lead) => {
         if (alreadyParked) lead.providerParkedReports = [{ ...report, failure }];
         else lead.reportDeliveries = [report];
       });
@@ -9909,9 +9968,14 @@ describe("orchestration service", () => {
         name: "worker-6",
         agent: "future-agent",
       });
-      database
-        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
-        .run(JSON.stringify(stored), LEAD);
+      const fixtureWriter = new DatabaseSync(managedLedgerPath(root));
+      try {
+        fixtureWriter
+          .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+          .run(JSON.stringify(stored), LEAD);
+      } finally {
+        fixtureWriter.close();
+      }
       expect(orchestration.status(LEAD)?.lanes.map((lane) => lane.sessionId)).toEqual([
         ...agents.keys(),
       ]);
@@ -9944,9 +10008,14 @@ describe("orchestration service", () => {
           sessionId: `future-${number}`,
           name: `worker-${number}`,
         });
-      database
-        .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
-        .run(JSON.stringify(persisted), LEAD);
+      const futureWriter = new DatabaseSync(managedLedgerPath(root));
+      try {
+        futureWriter
+          .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+          .run(JSON.stringify(persisted), LEAD);
+      } finally {
+        futureWriter.close();
+      }
       const candidate = "unassigned-codex";
       agents.set(candidate, "codex");
       expect(await orchestration.assignmentOptions(LEAD, "w1", [candidate])).toMatchObject({
@@ -11614,7 +11683,7 @@ describe("orchestration service", () => {
     const beforeRemoval = snapshot();
     // The valid queue sorts before this row, so tracking it requires a transaction rollback.
     const invalidKey = `${serialQueuePrefix}${session}:${"f".repeat(64)}`;
-    const db = openManagedLedger(root)!;
+    const db = new DatabaseSync(managedLedgerPath(root));
     try {
       const insert = db.prepare("INSERT OR REPLACE INTO claude_host_states VALUES (?,?)");
       for (const record of ["{", JSON.stringify({ ...beforeRemoval.queue, version: 2 })]) {
@@ -11720,9 +11789,15 @@ describe("orchestration service", () => {
             sending.resolve();
             await resume.promise;
           }
-          beforeDispatch();
-          inputs.push(request.text);
-          return { accepted: true };
+          if (request.text === delegatedText) beforeDispatch();
+          return acceptScheduledFixture(
+            root,
+            request,
+            fields.workspaceId,
+            { devin: "devin-print", antigravity: "antigravity-acp-managed" }[agent],
+            beforeDispatch,
+            () => inputs.push(request.text),
+          );
         },
       );
       const add = (requestId: string, text: string, delegated = false) =>
@@ -11924,9 +11999,11 @@ describe("orchestration service", () => {
       const db = openManagedLedger(root)!;
       try {
         if (kind === "empty-list")
-          db.prepare(
-            "UPDATE orchestration_leads SET record=json_set(record,'$.bootId','older-boot','$.paused',json('true'),'$.reason','restart-confirmation-required') WHERE session_id=?",
-          ).run(LEAD);
+          seedLeadFixture(orchestration.registry, LEAD, (lead) => {
+            lead.bootId = "older-boot";
+            lead.paused = true;
+            lead.reason = "restart-confirmation-required";
+          });
         const record = () =>
           db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(LEAD);
         const before = record();
@@ -13037,7 +13114,7 @@ describe("orchestration service", () => {
         .mockImplementation(async (request, _intent, _interaction, beforeDispatch) => {
           expect(request.operation).toBe(operation);
           const lane = orchestration.registry.get(LEAD)!.lanes[0]!;
-          orchestration.registry.update(LEAD, (lead) => {
+          seedLeadFixture(orchestration.registry, LEAD, (lead) => {
             lead.reportDeliveries = [occupiedReport(lane.id, Date.now())];
           });
           try {

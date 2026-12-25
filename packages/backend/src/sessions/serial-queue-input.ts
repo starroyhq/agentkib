@@ -172,6 +172,25 @@ export function codexQueueInput(input: unknown, text: string | undefined) {
   return parts;
 }
 
+/** Use the same durable input for admission and its write-boundary proof. */
+export function serialQueueAddition(
+  { input, text }: { input?: unknown; text?: string },
+  mode: "native-app" | "structured" | "acp" | "text",
+) {
+  const content =
+    mode === "native-app"
+      ? codexQueueInput(input, text)
+      : mode === "acp"
+        ? acpQueueInput(input, text)
+        : serialQueueInput(input, text, mode === "structured");
+  return {
+    input: content,
+    requiresAttachments:
+      Array.isArray(content) &&
+      (mode !== "native-app" || content.some(({ type }) => type !== "text")),
+  };
+}
+
 export function codexQueuePreview(input: unknown) {
   if (typeof input === "string") return serialQueuePreview(input);
   const parts = codexQueueParts.safeParse(input).data ?? [];

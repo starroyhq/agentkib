@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
+import { composerSendStateCopy } from "@agentkib/session-ui";
 import { SessionComposer } from "@/features/sessions/conversation/desktop-session-composer";
 import { sessionCopy } from "../../session-copy";
 import type { SessionController } from "../../desktop-session-controller";
@@ -296,7 +297,9 @@ describe("composer drafts across connection changes", () => {
       reconnected(false);
       rerender(<SessionComposer />);
       expect(input).toHaveValue("Next turn draft");
-      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: composerSendStateCopy["en-US"].queueAddUnverified }),
+      ).toBeEnabled();
       attemptSend(input, form);
       await waitFor(() =>
         expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {

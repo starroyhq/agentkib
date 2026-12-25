@@ -30,6 +30,16 @@ const externalOwners = [
   "owner-opened-elsewhere",
 ];
 
+/** Shared semantic check for session ownership reasons indicating another client holds the session. */
+export function isExternalSessionOwnershipReason(reason?: string | null): boolean {
+  return Boolean(reason && externalOwners.includes(reason));
+}
+
+/** Shared semantic check for live statuses awaiting user approval or input. */
+export function isWaitingInteractionStatus(status?: string | null): boolean {
+  return Boolean(status && waiting.includes(status));
+}
+
 /** Activity follows the selected session's executor, independently of device control grants. */
 export function sessionTurnStatus(
   sessionId: string,

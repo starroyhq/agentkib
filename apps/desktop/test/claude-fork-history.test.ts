@@ -15,15 +15,18 @@ import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
 import { readClaudeForkHistory } from "../../../packages/backend/src/agents/claude/claude-fork-history";
+import {
+  ClaudeHostStateStore,
+  claudeCommandFingerprintInput,
+} from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { prepareClaudeLeadFork } from "../../../packages/backend/src/agents/claude/claude-lead-fork-evidence";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import {
   LeadRegistry,
   defaultLeadScope,
 } from "../../../packages/backend/src/orchestration-registry";
 import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
-import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
+import { bindControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 
 import {
   openSessionLog,
@@ -182,29 +185,33 @@ it.each([
         message: { stop_reason: "end_turn" },
       }) + "\n";
     writeFileSync(transcript, original);
-    const database = openManagedLedger(root, true)!;
-    try {
-      finishControlReceiptInTransaction(database, {
-        requestId: forkId,
-        sessionId: source.id,
-        deviceId: forkDeviceId,
-        fingerprint: "test",
-        evidence: {
-          executionMode: "claude-managed",
-          operation: "fork",
-          workspaceId: source.workspaceId,
-        },
-        result: {
-          accepted: true,
-          completed: true,
-          controlOutcome: "accepted",
-          sessionId: forkId,
-          forkSourceSessionId: source.nativeId,
-        },
-      });
-    } finally {
-      database.close();
-    }
+    const host = new ClaudeHostStateStore(root, "fork-handoff-test");
+    const request = {
+      operation: "fork",
+      requestId: forkId,
+      sessionId: source.id,
+      deviceId: forkDeviceId,
+      runtimeBootId: host.bootId,
+    };
+    const receipt = bindControlReceipt(root, forkId, claudeCommandFingerprintInput(request));
+    expect(
+      receipt.claim(source.id, forkDeviceId, {
+        operation: request.operation,
+        executionMode: "claude-managed",
+        workspaceId: source.workspaceId,
+        runtimeBootId: host.bootId,
+      }),
+    ).toBeNull();
+    receipt.dispatch();
+    expect(
+      host.command(
+        source.id,
+        request,
+        source.workspaceId,
+        () => ({ sessionId: forkId, forkSourceSessionId: source.nativeId }),
+        true,
+      ),
+    ).toMatchObject({ accepted: true, completed: true, requestId: forkId });
     const lookup = (id: string) => (id === source.id ? source : id === forkId ? fork : null);
     const probe = (deviceId: string) =>
       prepareClaudeLeadFork(

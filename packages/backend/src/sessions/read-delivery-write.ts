@@ -28,11 +28,18 @@ export function commitReadDeliveryFacts(
   database: DatabaseSync,
   dataDir: string | undefined,
   publish?: () => void,
+  settlement?: { committed?(): void; unknown?(): void },
 ): void {
   const authority =
     dataDir && authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;
   if (!authority) {
-    database.exec("COMMIT");
+    try {
+      database.exec("COMMIT");
+    } catch (error) {
+      if (settlement?.unknown && rollbackOpenWrite(database) === "unknown") settlement.unknown();
+      throw error;
+    }
+    settlement?.committed?.();
     publish?.();
     return;
   }
@@ -41,8 +48,11 @@ export function commitReadDeliveryFacts(
       database.exec("COMMIT");
     } catch (error) {
       // Only a confirmed rollback can restore a candidate from this write attempt.
-      return { outcome: rollbackOpenWrite(database), value: { error } };
+      const outcome = rollbackOpenWrite(database);
+      if (outcome === "unknown") settlement?.unknown?.();
+      return { outcome, value: { error } };
     }
+    settlement?.committed?.();
     try {
       publish?.();
     } catch {

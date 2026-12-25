@@ -62,9 +62,9 @@ function inspectRecovery(
       throw new AcpUndispatchedError("session-unavailable");
     const database = initial.cliDatabaseIdentity;
     passed("repair-unconfirmed");
-    const blocker =
-      antigravityUpgradeBlocker(host, binding) ??
-      (!existing ? antigravityResumeBlocker(host, binding, database) : null);
+    const blocker = existing
+      ? antigravityUpgradeBlocker(host, binding)
+      : antigravityResumeBlocker(host, binding, database);
     if (blocker) {
       if (!summary)
         traceAntigravityRecoveryBlocker(

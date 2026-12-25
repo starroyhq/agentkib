@@ -13,6 +13,8 @@ const filesystemTests = [
   // Complete source parsing rebuilds large SQLite/FTS generations with real
   // commits; competing native/MCP workers can consume its unchanged deadline.
   "test/history-search-source.test.ts",
+  // The persisted queue traversal opens a real ledger for every transition.
+  "test/serial-session-queue.test.ts",
   "test/claude-context-memory.test.ts",
   "test/skill-sync-manager.test.ts",
   "test/skills-lifecycle.test.ts",

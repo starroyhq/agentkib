@@ -1,3 +1,4 @@
+import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 import { randomUUID } from "node:crypto";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
@@ -678,6 +679,39 @@ it("marks only a scheduled quota continuation on the Worker start observer", asy
   ]);
 });
 
+it.each(["dispatched", "resolved"] as const)(
+  "does not let generic completion clear a protected serial claim in phase %s",
+  async (phase) => {
+    const { directory, sessionId, store } = await fixture();
+    const item = queued({
+      status: "dispatched",
+      dispatchedAt: Date.now(),
+      originRequestId: randomUUID(),
+    });
+    store.update(sessionId, (state) => state.work.push(item));
+    claimManagedCommand(directory, item.requestId, sessionId, "serial-send", "device-a", {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace",
+      runtimeBootId: store.bootId,
+      expectedRevision: 0,
+    });
+    dispatchManagedCommand(directory, item.requestId);
+    if (phase === "resolved")
+      finishManagedCommand(directory, item.requestId, {
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    const before = store.peek(sessionId);
+
+    expect(() => store.complete(sessionId, item.requestId, { success: true, usage: null })).toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(store.peek(sessionId)).toEqual(before);
+  },
+);
+
 it.each([
   ["start", "sent"],
   ["restart", "sent"],
@@ -685,6 +719,7 @@ it.each([
   ["delete rollback", "queued"],
   ["delete projection failure", "queued"],
   ["steer", "sent"],
+  ["steer after ledger reopen", "sent"],
   ["steer as current queue owner", "sent"],
   ["interrupted steer", "unknown"],
   ["refused steer", "not-dispatched"],
@@ -735,7 +770,12 @@ it.each([
       const request = { requestId, operation: "queue-add" as const, text: input };
       ledger.registerTask(lead, worker, request, undefined, input.length, undefined)!();
       ledger.initial(request, { controlOutcome: "accepted" }, "queued");
-      const add = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+      const add = claudeWorkerControlInput({
+        ...request,
+        deviceId: lead.deviceId,
+        runtimeBootId: store.bootId,
+        expectedRevision: store.peek(sessionId)?.revision ?? 0,
+      });
       store.command(sessionId, add, worker.workspaceId, (state, database) =>
         appendClaudeQueuedInput(add, state, database, sessionId, [], () => input),
       );
@@ -855,6 +895,8 @@ it.each([
         }
         const nowQueued = store.peek(sessionId)!.work[0]!;
         store.dispatchQueueSteer(sessionId, nowQueued, steerId, steerId, steerEvidence);
+        const reopen = evidence === "steer after ledger reopen";
+        if (reopen) ledger.close();
         if (evidence !== "interrupted steer") {
           const accepted = evidence !== "refused steer";
           finishManagedCommand(directory, steerId, {
@@ -863,6 +905,7 @@ it.each([
           });
         }
         if (evidence === "interrupted steer") ledger.reconcile();
+        else if (reopen) new WorkerDispatchLedger(registry, changed).close();
         else ledger.readReceipt(steerId);
       }
       if (expectedStatus === "queued") expect(changed).not.toHaveBeenCalled();
@@ -883,7 +926,7 @@ it.each([
           dispatch_id: requestId,
           work_id: first.id,
           worker_id: sessionId,
-          steer_request_id: steerRequestId,
+          steer_request_id: evidence === "wrong workspace steer receipt" ? null : steerRequestId,
         });
         ledger.removeLead(leadId);
         expect(
@@ -1073,7 +1116,9 @@ describe("Claude scheduling candidates", () => {
       state.paused = true;
       state.reason = "user-paused";
     });
-    store.update("serial-session-queue:other:fixture", (state) => state.work.push(queued()));
+    seedSerialQueueFixture(store, "serial-session-queue:other:fixture", (state) =>
+      state.work.push(queued()),
+    );
     const database = openManagedLedger(directory)!;
     try {
       const insert = database.prepare("INSERT INTO claude_host_states VALUES (?, ?)");

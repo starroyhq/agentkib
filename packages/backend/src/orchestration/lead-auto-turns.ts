@@ -1,8 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { addLeadRecord, LEAD_DEFAULTS, type Lead } from "../orchestration-registry";
-
-const RUNAWAY_TURNS = 30;
-const RUNAWAY_WINDOW_MS = 10 * 60_000;
+import { planLeadAutoTurn, recentTurns, RUNAWAY_TURNS } from "./lead-auto-turn-plan";
 
 export function leadAutoTurnBlock(lead: Lead, reserved = 0): string | null {
   if (
@@ -14,26 +11,13 @@ export function leadAutoTurnBlock(lead: Lead, reserved = 0): string | null {
   return null;
 }
 
-function recentTurns(lead: Lead, now = Date.now()): number[] {
-  return (lead.recentAutoTurns ?? []).filter((at) => at <= now && at > now - RUNAWAY_WINDOW_MS);
-}
-
-export function countLeadAutoTurn(lead: Lead, now = Date.now()): boolean {
-  lead.recentAutoTurns = [...recentTurns(lead, now), now].slice(-RUNAWAY_TURNS);
-  lead.autoTurns++;
-  if (
-    lead.scope.maxAutoTurns === LEAD_DEFAULTS.maxAutoTurns &&
-    lead.autoTurns % LEAD_DEFAULTS.maxAutoTurns === 0
-  ) {
-    lead.autoTurnWarning = {
-      reason: "auto-turn-milestone",
-      turns: lead.autoTurns,
-      id: randomUUID(),
-    };
+export function countLeadAutoTurn(lead: Lead, plan = planLeadAutoTurn(lead)): boolean {
+  const milestone = plan.autoTurnWarning !== lead.autoTurnWarning;
+  Object.assign(lead, plan);
+  if (milestone) {
     addLeadRecord(lead, "warning", null, null, "auto-turn-milestone");
-    return true;
   }
-  return false;
+  return milestone;
 }
 
 export function clearLeadAutoTurns(lead: Lead): void {

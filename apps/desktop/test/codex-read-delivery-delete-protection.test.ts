@@ -10,9 +10,9 @@ import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import {
   deleteManagedSessionRecord,
-  openManagedLedger,
   saveManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import {
   defaultLeadScope,
   LeadRegistry,
@@ -139,7 +139,7 @@ it.each(["with-target", "generic"] as const)(
     expect(independent.candidate?.deleteProof?.decision).toBe("independent");
     expect((await f.prepare(independent)).error).toBeUndefined();
     f.lead("fixture-lead");
-    const db = openManagedLedger(f.root)!;
+    const db = new DatabaseSync(managedLedgerPath(f.root));
     try {
       db.prepare(
         "UPDATE orchestration_leads SET record=json_insert(record, '$.lanes[#]', json(?))",
@@ -167,7 +167,7 @@ it("keeps an unresolved alias collision local and fails closed for an unreadable
   deleteManagedSessionRecord(f.root, byAlias.id);
   expect(candidate(await f.read()).candidate?.deleteProof?.decision).toBe("independent");
 
-  const db = openManagedLedger(f.root)!;
+  const db = new DatabaseSync(managedLedgerPath(f.root));
   try {
     db.prepare(
       "UPDATE orchestration_leads SET record=json_insert(record, '$.lanes[#]', json(?))",

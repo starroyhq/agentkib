@@ -5,7 +5,12 @@ import {
   type LeadReportBatch,
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
-import { active, receiptObject } from "./claude-schedule-recovery";
+import {
+  active,
+  receiptObject,
+  retireLegacyArchive,
+  normalizeClaudeScheduleStop,
+} from "./claude-schedule-recovery";
 import type { ClaudeHostState, ClaudeHostWork } from "./claude-host-state";
 import { terminalReportReplay } from "./claude-terminal-handback";
 
@@ -99,4 +104,32 @@ export function claudeTransferReportState(
   return work.status === "pending" && batch && leadReportBatchMatches(expected, batch)
     ? work
     : "unknown";
+}
+
+/** Catalog readers must not take over another process's recovery generation. */
+export function observeClaudeHostState(
+  dataDir: string,
+  sessionId: string,
+  scheduling: {
+    requireQueueConfirmation?: true;
+    turnMayHitLimit?: (sessionId: string) => boolean;
+  },
+  mode?: "no-wait",
+): ClaudeHostState | null {
+  return withManagedLedgerReader(
+    dataDir,
+    (database) => {
+      const state = peekClaudeHostState(database, sessionId);
+      if (state) {
+        retireLegacyArchive(state);
+        normalizeClaudeScheduleStop(
+          state,
+          scheduling.requireQueueConfirmation,
+          scheduling.turnMayHitLimit?.(sessionId),
+        );
+      }
+      return state;
+    },
+    mode,
+  );
 }

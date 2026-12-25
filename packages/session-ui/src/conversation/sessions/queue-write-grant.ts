@@ -79,6 +79,15 @@ export function queueActionSubscription(fields: WriteFields) {
   return requests.get(fields)?.grant.subscribe;
 }
 
+export function isArchivedQueueDiscard(action: SessionAction, fields: WriteFields) {
+  if (action !== "queue-delete") return false;
+  return requests
+    .get(fields)
+    ?.grant.queue.data.some(
+      (item) => item.archived === true && item.id === fields.queuedSubmissionId,
+    );
+}
+
 export function queueWriteAllowed(
   action: SessionAction,
   fields: WriteFields,
@@ -105,13 +114,14 @@ export function queueWriteAllowed(
       new Set(ids).size === ids.length &&
       ids.every((id) =>
         grant.queue.data.some(
-          (item) => item.id === id && item.actions?.reorder?.available !== false,
+          (item) => item.id === id && !item.archived && item.actions?.reorder?.available !== false,
         ),
       )
     );
   }
   const row = grant.queue.data.find((item) => item.id === fields.queuedSubmissionId);
   if (!row) return false;
+  if (row.archived) return action === "queue-delete" && row.actions?.delete?.available === true;
   if (action === "queue-update")
     return !row.hasAttachments && row.actions?.update?.available !== false;
   if (action === "queue-delete") {

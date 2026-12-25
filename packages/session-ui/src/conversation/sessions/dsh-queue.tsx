@@ -41,6 +41,7 @@ import {
   moveQueuedItemUp,
   queueActionGranted,
   queueAccessGranted,
+  queueItemOutstanding,
   queueItemPending,
   queueItemPreview,
   queueResumeAccessGranted,
@@ -471,9 +472,7 @@ export function SessionSendQueue({
   const hasActiveRows = activeRows.length > 0;
   const hasArchivedRows = archivedRows.length > 0;
   const hasRows = hasActiveRows || hasArchivedRows;
-  const hasPendingItems = !!queue?.data.some(
-    (item) => !isArchivedQueueItem(item) && item.status !== "dispatched",
-  );
+  const hasPendingItems = !!queue?.data.some(queueItemOutstanding);
   const retryRead = !blocked && online && !locked && current?.retryable === true;
   const retry = () => {
     if (manualRead) requestManual();

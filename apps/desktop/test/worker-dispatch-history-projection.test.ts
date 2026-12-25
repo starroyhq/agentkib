@@ -193,7 +193,12 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
   const enqueue = (id: string) => {
     const request = { requestId: id, operation: "queue-add" as const, text: "Synthetic work" };
     ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
-    const control = claudeWorkerControlInput({ ...request, deviceId: lead.deviceId });
+    const control = claudeWorkerControlInput({
+      ...request,
+      deviceId: lead.deviceId,
+      runtimeBootId: store.bootId,
+      expectedRevision: store.peek(worker.sessionId)?.revision ?? 0,
+    });
     expect(
       store.command(worker.sessionId, control, worker.workspaceId, (state, database) =>
         appendClaudeQueuedInput(control, state, database, worker.sessionId, [], () => request.text),

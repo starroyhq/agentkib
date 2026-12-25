@@ -23,10 +23,7 @@ import { bindingWorkspace, projectAntigravityBinding } from "./binding-catalog";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { antigravitySharedProcess } from "./shared-process-host";
 import type { AntigravityDispatchStore } from "./dispatch-store";
-import {
-  assertAntigravityOrdinaryAttachment,
-  assertAntigravityUpgradeAdmission,
-} from "./upgrade-work";
+import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 export function sharedAntigravityStore(
@@ -92,9 +89,6 @@ export class AntigravitySharedBindings {
   assertSharedStartup(binding: ManagedBinding, dispatchStore: AntigravityDispatchStore) {
     const neighbors = readActiveAntigravitySlotBindings(this.host.dataDir, binding);
     for (const neighbor of neighbors) {
-      assertAntigravityUpgradeAdmission(this.host, neighbor);
-      if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))
-        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       const { cliDatabaseIdentity } = dispatchStore.version(neighbor.nativeId, false, neighbor);
       assertAntigravityOrdinaryAttachment(this.host, neighbor, cliDatabaseIdentity, true);
     }

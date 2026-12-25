@@ -1,6 +1,77 @@
 import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
 import { reportDeliverySources, reportPartsSources } from "./report-sources";
-import type { Lead } from "../orchestration-registry";
+import type { Lead, LeadRegistry } from "../orchestration-registry";
+import type { DatabaseSync } from "node:sqlite";
+import { permitReportRemoval, reportTransitionFacts } from "./report-transition-authority";
+import { leadReportRequestId } from "./report-request-id";
+import { authorizeReportSettlement, commitLeadReportEffect } from "./lead-report-commit";
+import { planLeadAutoTurn, type LeadAutoTurnPlan } from "./lead-auto-turn-plan";
+
+export function settleLeadReportDelivery(
+  registry: LeadRegistry,
+  owner: Lead,
+  report: ReportDelivery,
+  countTurn: boolean,
+  commitTurn: (current: Lead, turn: LeadAutoTurnPlan) => boolean,
+  verify?: (database: DatabaseSync) => void,
+): "changed" | "delivered" | undefined {
+  return registry.updateMatchingReport(
+    owner,
+    report,
+    (current, index, database) => {
+      verify?.(database);
+      const writes = countTurn
+        ? ["report:delivery:remove", "report:turn:count"]
+        : ["report:delivery:remove"];
+      const facts = reportTransitionFacts({
+        action: "settle",
+        currentGeneration: current.createdAt,
+        expectedGeneration: owner.createdAt,
+        report: current.reportDeliveries![index]!,
+        expectedReportId: report.reportId,
+        expectedText: report.text,
+        expectedReportIds: report.verifyTarget?.reportIds ?? [report.reportId],
+        hasIndependentSource: database.isTransaction,
+        outcome: "accepted",
+        scope: [
+          current.sessionId,
+          current.deviceId,
+          current.createdAt,
+          current.revision,
+          leadReportRequestId(report.reportId, owner),
+        ],
+        writes,
+      });
+      const turn = countTurn ? planLeadAutoTurn(current) : undefined;
+      const permit = authorizeReportSettlement(database, current, facts, turn);
+      if (!permit) return;
+      const counted = commitLeadReportEffect(current, "settle", permit, () => {
+        current.reportDeliveries!.splice(index, 1);
+        return turn ? commitTurn(current, turn) : false;
+      });
+      return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
+    },
+    true,
+  );
+}
+
+export function removeUnauthorizedQuitReport(
+  registry: LeadRegistry,
+  owner: Lead,
+  report: ReportDelivery,
+  allowed: (lead: Lead) => boolean,
+): void {
+  registry.updateMatchingReport(owner, report, (current, index, database) => {
+    const entry = current.reportDeliveries![index]!;
+    if (allowed(current)) return;
+    const permit = permitReportRemoval(database, current, entry, report, "remove");
+    if (!permit) return;
+    commitLeadReportEffect(current, "clear", permit, () =>
+      current.reportDeliveries!.splice(index, 1),
+    );
+    return true;
+  });
+}
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
 
@@ -35,11 +106,13 @@ export function leadReportDeliveryArgs(
   sessionId: string,
   deviceId: string,
   report: ReportDelivery,
-  canSend: () => boolean,
+  canSend: LeadReportCanSend,
   options?: LeadReportOptions,
+  leadCreatedAt?: string,
 ): Parameters<SendLeadReport> {
   const timing = reportDeliveryTiming(report);
   const guard = Object.assign(canSend, {
+    leadCreatedAt,
     queueRouting: {
       kind: report.kind,
       quitLaneId: report.quitLaneId,
@@ -50,6 +123,23 @@ export function leadReportDeliveryArgs(
   });
   const args = [sessionId, deviceId, report.text, guard, report.reportId] as const;
   return options ? [...args, timing, options] : timing ? [...args, timing] : [...args];
+}
+
+export function reportDeliveryBoundary(
+  registry: LeadRegistry,
+  lead: Lead,
+  report: ReportDelivery,
+  commitTurn: (current: Lead, turn: LeadAutoTurnPlan) => boolean,
+) {
+  let verify: ((database: DatabaseSync) => void) | undefined;
+  return {
+    canCommit: (database: DatabaseSync) => registry.ownsReportVersion(lead, report, database, true),
+    onSettlement: (guard: NonNullable<typeof verify>) => {
+      verify = guard;
+    },
+    settle: (countTurn: boolean) =>
+      settleLeadReportDelivery(registry, lead, report, countTurn, commitTurn, verify),
+  };
 }
 
 export type LeadReportWaitTiming = ReportDeliveryTiming & { openElsewhere?: true };

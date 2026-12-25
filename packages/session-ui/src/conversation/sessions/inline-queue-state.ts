@@ -1,5 +1,4 @@
 import type { queueWriteGrant } from "./queue-write-grant";
-import { isArchivedQueueItem } from "./archive-queue-model";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -12,6 +11,7 @@ import {
 } from "@agentkib/web-client";
 import {
   canReadSessionQueue,
+  queueItemOutstanding,
   queueResumeAccessGranted,
   type registeredSessionQueue,
 } from "../../agents/session-queue";
@@ -166,8 +166,7 @@ export function isQueueResumable({
 
   if (queue) {
     return (
-      queue.data.some((item) => !isArchivedQueueItem(item) && item.status !== "dispatched") ||
-      schedule?.reason === "scheduled-input-unconfirmed"
+      queue.data.some(queueItemOutstanding) || schedule?.reason === "scheduled-input-unconfirmed"
     );
   }
   return hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed";

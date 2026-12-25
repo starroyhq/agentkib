@@ -1,3 +1,4 @@
+import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -787,7 +788,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             deviceId: "agentkib-local-owner",
             workspaceId: "workspace",
           });
-          lead.registry.update(id, (record) => {
+          seedLeadFixture(lead.registry, id, (record) => {
             record.scope.maxAutoTurns = 2;
             record.autoTurns = 2;
             record.paused = true;

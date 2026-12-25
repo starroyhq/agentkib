@@ -23,6 +23,7 @@ const shQuote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 export function ownFixturePtys(root: string, ownerPid = process.pid) {
   const lease = path.join(root, "pty-lifetime");
   const groups = lease + ".groups";
+  const closing = lease + ".closing";
   writeFileSync(lease, "", { flag: "wx", mode: 0o600 });
   function activeGroups() {
     if (!existsSync(groups)) return [];
@@ -31,14 +32,21 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
     ].filter((group) => Number.isSafeInteger(group) && group > 1 && groupAlive(group));
   }
   const signalGroups = (groupsToSignal: readonly number[], signal: NodeJS.Signals) => {
+    const denied: number[] = [];
     for (const group of groupsToSignal) {
       try {
         process.kill(-group, signal);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ESRCH") throw error;
+        if (code === "ESRCH") continue;
+        if (code === "EPERM") {
+          denied.push(group);
+          continue;
+        }
+        throw error;
       }
     }
+    return denied;
   };
   const waitForGroups = async (deadline: number) => {
     let live = activeGroups();
@@ -54,18 +62,33 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
       return [supervisor, "--command", lease, String(ownerPid), executable, ...args];
     },
     async close() {
-      // The lease is the normal owner signal. The explicit group reap makes
-      // teardown independent of a suspended supervisor or a late IPC callback.
+      if (!existsSync(lease) && !existsSync(closing) && !existsSync(groups)) return;
+      // Close the registration gate before revoking the lease. A supervisor
+      // that races with this point must either register before the final scan
+      // or kill itself after observing the closing marker.
+      writeFileSync(closing, "", { flag: "w", mode: 0o600 });
       rmSync(lease, { force: true });
       const deadline = performance.now() + 2_000;
       let live = activeGroups();
-      signalGroups(live, "SIGTERM");
-      live = await waitForGroups(Math.min(deadline, performance.now() + 250));
-      if (live.length) signalGroups(live, "SIGKILL");
+      const deniedTerm = signalGroups(live, "SIGTERM");
+      live = await waitForGroups(Math.min(deadline, performance.now() + 1_500));
+      const deniedKill = live.length ? signalGroups(live, "SIGKILL") : [];
       live = await waitForGroups(deadline);
-      if (live.length)
-        throw new Error(`Test PTY fixture did not release its process groups: ${live.join(",")}`);
+      // Give a late registration one final scheduling turn before deleting the
+      // ledger file, while staying inside the same monotonic deadline.
+      if (!live.length && performance.now() < deadline) {
+        await delay(Math.min(100, Math.max(0, deadline - performance.now())));
+        live = activeGroups();
+      }
+      if (live.length) {
+        const denied = [...new Set([...deniedTerm, ...deniedKill])];
+        const detail = denied.length ? ` (EPERM groups: ${denied.join(",")})` : "";
+        throw new Error(
+          `Test PTY fixture did not release its process groups: ${live.join(",")}${detail}`,
+        );
+      }
       rmSync(groups, { force: true });
+      rmSync(closing, { force: true });
     },
   };
 }

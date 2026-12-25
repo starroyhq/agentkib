@@ -13,7 +13,11 @@ function killOwnGroup(group) {
 }
 
 function leaseOpen(lease, deadline) {
-  return process.hrtime.bigint() < deadline && existsSync(lease);
+  return (
+    process.hrtime.bigint() < deadline &&
+    existsSync(lease) &&
+    !existsSync(lease + ".closing")
+  );
 }
 
 function processGroup() {
@@ -113,6 +117,12 @@ function supervise(args, raw) {
   const group = processGroup();
   if (group !== process.pid) throw new Error("Test command does not own its process group");
   appendFileSync(lease + ".groups", group + "\n");
+  // Close can revoke the lease between the open check and registration. Do not
+  // leave a group behind after a late registration wins that race.
+  if (!open()) {
+    killOwnGroup(group);
+    return;
+  }
 
   process.once("exit", () => killOwnGroup(group));
   const watcher = spawnWatcher(

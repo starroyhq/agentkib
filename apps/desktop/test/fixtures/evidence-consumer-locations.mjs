@@ -117,7 +117,7 @@ const locations = {
     ],
     [
       "sessions/queue-store-commit.ts",
-      "checks.push(consumeQueueSchedulePermit(database, scope, before, intent));",
+      "const schedule = consumeQueueSchedulePermit(database, scope, before, intent);",
     ],
   ],
   "queue.replay": [
@@ -145,7 +145,7 @@ const locations = {
     ["sessions/serial-queue-reservation.ts", "const permit = authorizeSerialQueueHandoff("],
     [
       "sessions/queue-store-commit.ts",
-      "checks.push(consumeQueueSchedulePermit(database, scope, before, intent));",
+      "const schedule = consumeQueueSchedulePermit(database, scope, before, intent);",
     ],
   ],
   "queue.settle": [
@@ -286,7 +286,7 @@ const locations = {
     ],
     [
       "sessions/queue-store-commit.ts",
-      "checks.push(consumeQueueSchedulePermit(database, scope, before, intent));",
+      "const schedule = consumeQueueSchedulePermit(database, scope, before, intent);",
     ],
   ],
   "migration.settle": [

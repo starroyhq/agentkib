@@ -123,14 +123,18 @@ export function commitClaudeHostTransaction<T>(
     );
     if (write) {
       commit.stage(state, normalization);
-      if (commit.commit()) scheduleChanged = !!before && changedClaudeSchedule(before, state);
+      if (commit.commit()) {
+        scheduleChanged = !!before && changedClaudeSchedule(before, state);
+      }
     }
     if (write)
       for (const plan of projections) {
         const change = commitWorkerDispatchQueueSettlement(database, plan);
         if (change) changedLeads.add(change.lead_id);
       }
-    commitReadDeliveryFacts(database, dataDir, () => queueReadChanged(sessionId));
+    commitReadDeliveryFacts(database, dataDir, () => queueReadChanged(sessionId), {
+      committed: () => commit.afterCommit(),
+    });
   } catch (error) {
     try {
       if (database.isTransaction) database.exec("ROLLBACK");

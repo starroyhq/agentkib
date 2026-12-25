@@ -68,7 +68,7 @@ function unavailable(
   return { status: "unavailable", problem, blockers: [], waitFor: [] };
 }
 
-function inspect(
+export function projectAntigravityUpgradeBlockers(
   { database, facts }: AntigravityUpgradeSnapshot,
   binding: ManagedBinding,
   scope: AntigravityUpgradeBlockerScope,
@@ -169,7 +169,7 @@ export function readAntigravityUpgradeBlockers(
   )
     return unavailable("binding-unverified");
   const result = withAntigravityUpgradeFacts(host, parsed.data, (snapshot) =>
-    inspect(snapshot, parsed.data, scope, target),
+    projectAntigravityUpgradeBlockers(snapshot, parsed.data, scope, target),
   );
   return "reason" in result
     ? unavailable(

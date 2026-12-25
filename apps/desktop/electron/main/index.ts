@@ -2,6 +2,7 @@ import { desktopReadDelivery } from "./web/read-delivery";
 import { conversationCatalogPatch } from "@agentkib/web-client";
 import { DesktopAccountService } from "./account/service";
 import { detectComputerName } from "./account/computer-name";
+import { accountStorage } from "./account/secure-storage";
 import type { DesktopAccountRequest } from "./account/state";
 import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -38,7 +39,6 @@ import {
   powerMonitor,
   session,
   shell,
-  safeStorage,
   type IpcMainInvokeEvent,
 } from "electron";
 import type { QuotaSnapshot, RefreshJobStatus, SupportedLocale } from "../../src/core/types";
@@ -548,22 +548,7 @@ async function startApplication(): Promise<void> {
   if (usesSharedRuntime) webAccess.setSharedRuntimePrimary(false);
   accountService = new DesktopAccountService({
     directory: path.join(electronDataPath, "account"),
-    storage:
-      process.platform === "darwin"
-        ? {
-            // Keychain access may require user interaction. Keep it off the main thread.
-            available: () => safeStorage.isAsyncEncryptionAvailable(),
-            encrypt: (value) => safeStorage.encryptStringAsync(value),
-            decrypt: async (value) => (await safeStorage.decryptStringAsync(value)).result,
-          }
-        : {
-            available: () =>
-              safeStorage.isEncryptionAvailable() &&
-              (process.platform !== "linux" ||
-                safeStorage.getSelectedStorageBackend() !== "basic_text"),
-            encrypt: (value) => safeStorage.encryptString(value),
-            decrypt: (value) => safeStorage.decryptString(value),
-          },
+    storage: accountStorage,
     openExternal: (url) => shell.openExternal(url),
     pauseRemote: () => webAccess!.request({ operation: "relay-stop" }),
     identity: () => webAccess!.accountIdentity(),

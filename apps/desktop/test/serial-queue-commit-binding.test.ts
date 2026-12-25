@@ -336,6 +336,21 @@ it("closes the ownership boundary in both directions", async () => {
     executionMode,
     serialQueueBound: true,
   });
+  const noRootDatabase = openManagedLedger(noRoot)!;
+  noRootDatabase.exec(
+    "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+  );
+  const stored = noRootDatabase
+    .prepare("SELECT phase,evidence FROM managed_commands WHERE request_id=?")
+    .get(noRootRequest) as { phase: string; evidence: string };
+  expect(stored.phase).toBe("prepared");
+  expect(JSON.parse(stored.evidence)).toMatchObject({ serialQueueBound: true });
+  expect(
+    noRootDatabase
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claude_host_states'")
+      .get(),
+  ).toBeTruthy();
+  noRootDatabase.close();
   expect(() => dispatchManagedCommand(noRoot, noRootRequest)).toThrow(
     "request-id-reused-with-different-input",
   );

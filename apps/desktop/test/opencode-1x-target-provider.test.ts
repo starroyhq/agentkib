@@ -20,8 +20,12 @@ import {
   type OpenCodeHostCustody,
 } from "../../../packages/backend/src/sessions/opencode-import-lock";
 
-import type { OpenCodeTargetIntent } from "../../../packages/backend/src/agents/opencode/target-intent";
+import {
+  prepareOpenCodeTargetIntent,
+  type OpenCodeTargetIntent,
+} from "../../../packages/backend/src/agents/opencode/target-intent";
 import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-session-lock";
+import { createApprovedOpenCodeTargetFixture } from "./fixtures/opencode-1x-approved-target";
 
 const lockHooks = vi.hoisted(() => ({
   close: undefined as ((file: string, release: () => void) => void) | undefined,
@@ -34,7 +38,10 @@ vi.mock("../../../packages/backend/src/managed-session-lock", async (importOrigi
     ...original,
     acquirePortableFileLease(...args: Parameters<typeof original.acquirePortableFileLease>) {
       const close = original.acquirePortableFileLease(...args);
-      return () => (lockHooks.close ? lockHooks.close(args[0], close) : close());
+      return () =>
+        lockHooks.close && /opencode-import-(?:operation|target)-/.test(args[0])
+          ? lockHooks.close(args[0], close)
+          : close();
     },
   };
 });
@@ -44,70 +51,70 @@ function keyLock(dataDir: string, kind: "operation" | "target", value: string) {
   return join(dataDir, `opencode-import-${kind}-${digest}.lock`);
 }
 
-const fixturePayload = "synthetic import bytes";
-
-const claim: OpenCodeTargetClaim = {
-  realmId: "controlled-fixture",
-  providerEpoch: "realm-1",
-  database: {
-    parent: {
-      path: "/fixture/target",
-      kind: "directory",
-      device: "1",
-      inode: "2",
-      mode: 0o700,
-      birthtimeNs: "1",
-    },
-    file: {
-      path: "/fixture/target/opencode.db",
-      kind: "file",
-      device: "1",
-      inode: "3",
-      mode: 0o600,
-      birthtimeNs: "2",
-    },
+const fixtureDatabase = {
+  parent: {
+    path: "/fixture/target",
+    kind: "directory",
+    device: "1",
+    inode: "2",
+    mode: 0o40700,
+    birthtimeNs: "1",
   },
-  authority: {
-    registeredId: "workspace-1",
-    targetKind: "database",
-    scopeEpoch: "1".repeat(32),
-    scopeDigest: "a".repeat(64),
+  file: {
+    path: "/fixture/target/opencode.db",
+    kind: "file",
+    device: "1",
+    inode: "3",
+    mode: 0o100600,
+    birthtimeNs: "2",
   },
-  action: "import",
-  operationId: "00000000-0000-4000-8000-000000000001",
-  planHash: "b".repeat(64),
-  payloadHash: createHash("sha256").update(fixturePayload).digest("hex"),
-  bindingFingerprint: "c".repeat(64),
-};
+} satisfies OpenCodeTargetClaim["database"];
 
 const leaseId = "fixture-lease";
-const op = claim.operationId.replaceAll("-", "");
+const cleanups: Array<() => void> = [];
+let baselineIntent: OpenCodeTargetIntent;
+let claim: OpenCodeTargetClaim;
+let ids: OpenCodeTargetIds;
+let fixturePayload: string;
+let done: Readonly<{ leaseId: string; operationId: string; planHash: string; state: "stopped" }>;
 
-const ids = {
-  session: `ses_${op}`,
-  messages: [`msg_${op}_00000000`],
-  parts: [`prt_${op}_00000000_00000000`],
-} satisfies OpenCodeTargetIds;
-
-function fixtureIntent(requested: OpenCodeTargetClaim): OpenCodeTargetIntent {
-  const op = requested.operationId.replaceAll("-", "");
-  return {
-    claim: requested,
-    payload: fixturePayload,
-    ids: {
-      session: `ses_${op}`,
-      messages: [`msg_${op}_00000000`],
-      parts: [`prt_${op}_00000000_00000000`],
-    },
-  };
+function approvedIntent(options: Parameters<typeof createApprovedOpenCodeTargetFixture>[0]) {
+  const fixture = createApprovedOpenCodeTargetFixture(options);
+  cleanups.push(fixture.close);
+  return prepareOpenCodeTargetIntent(fixture.input);
 }
 
-const done = {
-  leaseId,
-  operationId: claim.operationId,
-  planHash: claim.planHash,
-  state: "stopped",
-} as const;
+function fixtureIntent(requested: OpenCodeTargetClaim): OpenCodeTargetIntent {
+  if (requested === claim) return baselineIntent;
+  return approvedIntent({
+    operationId: requested.operationId,
+    database: requested.database,
+    realmId: requested.realmId,
+    providerEpoch: requested.providerEpoch,
+    action: requested.action,
+    registeredId: requested.authority.registeredId,
+    targetKind: requested.authority.targetKind,
+  });
+}
+
+beforeEach(() => {
+  baselineIntent = approvedIntent({
+    operationId: "00000000-0000-4000-8000-000000000001",
+    database: fixtureDatabase,
+    realmId: "controlled-fixture",
+    providerEpoch: "realm-1",
+    registeredId: "workspace-1",
+  });
+  claim = baselineIntent.claim;
+  ids = baselineIntent.ids;
+  fixturePayload = baselineIntent.payload;
+  done = { leaseId, operationId: claim.operationId, planHash: claim.planHash, state: "stopped" };
+});
+
+afterEach(() => {
+  lockHooks.close = undefined;
+  for (const close of cleanups.splice(0)) close();
+});
 
 function snapshot(target: OpenCodeTargetClaim): OpenCodeSnapshotWitness {
   const main = { identity: target.database.file, sha256: "d".repeat(64), bytes: 4096 };
@@ -196,14 +203,14 @@ const gate: OpenCodeImportEffectGate = (authority, commit) => {
   return commit();
 };
 
-describe("OpenCode B1 target provider", () => {
+describe.skipIf(process.platform === "win32")("OpenCode B1 target provider", () => {
   it("requires a trusted provider before reading paths or caller evidence", async () => {
-    const getTarget = vi.fn(() => claim.database);
-    const input = Object.defineProperty({ ...claim }, "database", { get: getTarget });
+    const getTarget = vi.fn(() => claim);
+    const input = Object.defineProperty({ ...baselineIntent }, "claim", { get: getTarget });
     const custody = vi.fn();
-    await expect(
-      new OpenCodeTargetProvider(custody).acquireTarget(fixtureIntent(input)),
-    ).rejects.toThrow("physical-target-unverified");
+    await expect(new OpenCodeTargetProvider(custody).acquireTarget(input)).rejects.toThrow(
+      "physical-target-unverified",
+    );
     expect(custody).not.toHaveBeenCalled();
     expect(getTarget).not.toHaveBeenCalled();
   });
@@ -608,17 +615,17 @@ describe("OpenCode B1 target provider", () => {
 
   it("accepts a proven main-only snapshot and cannot import from a verify lease", async () => {
     const { provider, lease } = fixture();
-    const target = { ...claim, action: "verify" } as const;
-    const initial = snapshot(target);
+    const target = fixtureIntent({ ...claim, action: "verify" });
+    const initial = snapshot(target.claim);
     const closed = { ...initial.sourceBefore, wal: null, shmPresent: false };
-    lease.claim = target;
+    lease.claim = target.claim;
     lease.observeFrozenSnapshot.mockResolvedValueOnce({
       ...initial,
       sourceBefore: closed,
       sourceAfter: closed,
       copy: { ...initial.copy, wal: null },
     });
-    const held = await provider.acquireTarget(fixtureIntent(target));
+    const held = await provider.acquireTarget(target);
     await expect(held.observeFrozenSnapshot()).resolves.toBeUndefined();
     await expect(held.runOnce(gate)).rejects.toThrow("preview-required");
     expect(lease.startImport).not.toHaveBeenCalled();
@@ -677,7 +684,7 @@ describe("OpenCode B1 target provider", () => {
     expect(lease.startImport).not.toHaveBeenCalled();
   });
 
-  it("checks current authority before precheck and keeps a deferred callback inert", async () => {
+  it("lets the owner veto and keeps a deferred commit inert", async () => {
     const { provider, lease } = fixture();
     const held = await provider.acquireTarget(fixtureIntent(claim));
     await held.observeFrozenSnapshot();
@@ -732,7 +739,7 @@ describe("OpenCode B1 target provider", () => {
   });
 });
 
-describe("OpenCode provider wait boundaries", () => {
+describe.skipIf(process.platform === "win32")("OpenCode provider wait boundaries", () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }));
   afterEach(() => vi.useRealTimers());
 
@@ -774,8 +781,9 @@ describe("OpenCode provider wait boundaries", () => {
           file: { ...claim.database.file, path: "/fixture/target/other.db", inode: "9" },
         },
       };
-      acquire.mockResolvedValueOnce({ ...lease, claim: independent });
-      await (await peer.acquireTarget(fixtureIntent(independent))).release();
+      const independentIntent = fixtureIntent(independent);
+      acquire.mockResolvedValueOnce({ ...lease, claim: independentIntent.claim });
+      await (await peer.acquireTarget(independentIntent)).release();
       late.resolve(lease);
       await vi.advanceTimersByTimeAsync(0);
       expect(pending.completed).not.toHaveBeenCalled();

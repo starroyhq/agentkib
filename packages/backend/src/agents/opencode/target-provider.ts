@@ -1,8 +1,12 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { posix as path } from "node:path";
 import { openCodePathKey, type OpenCodePathIdentity } from "./physical";
 import { waitForOpenCodeProvider } from "./target-provider-wait";
-import type { OpenCodeTargetIntent } from "./target-intent";
+import {
+  readApprovedOpenCodeTarget,
+  type ApprovedOpenCodeTarget,
+  type OpenCodeTargetIntent,
+} from "./target-intent";
 import { checkedOpenCodeTargetIds, type OpenCodeTargetIds } from "./target-ids";
 
 export type { OpenCodeTargetIds } from "./target-ids";
@@ -65,6 +69,8 @@ type ClosedWriter = Readonly<{
 
 type OpenCodeStartedImport = Readonly<{ settled: Promise<ClosedWriter> }>;
 
+// An owner can veto based on the original plan or attempt. The provider owns the
+// registry transaction at commit; the caller must not open that transaction.
 export type OpenCodeImportEffectGate = (
   authority: OpenCodeImportAuthority,
   commit: () => OpenCodeStartedImport,
@@ -352,25 +358,15 @@ export class OpenCodeTargetProvider {
   async acquireTarget(intent: OpenCodeTargetIntent): Promise<OpenCodeTargetLease> {
     const provider = this.provider;
     if (!provider) return unverified();
-    let current: OpenCodeTargetIntent;
+    const approved = readApprovedOpenCodeTarget(intent);
+    if (!approved) return unverified();
+    const { claim } = approved.intent;
+    copyClaim(claim);
     try {
-      const claim = copyClaim(intent.claim);
-      const payload = intent.payload;
-      if (
-        typeof payload !== "string" ||
-        !payload ||
-        createHash("sha256").update(payload).digest("hex") !== claim.payloadHash
-      )
-        return unverified();
-      const ids = checkedOpenCodeTargetIds(
-        intent.ids,
-        `ses_${claim.operationId.replaceAll("-", "")}`,
-      );
-      current = { claim, payload, ids };
+      approved.assertCurrent();
     } catch {
-      return unverified();
+      throw new OpenCodeTargetError("preview-required");
     }
-    const { claim } = current;
     if (this.#operations.has(claim.operationId)) throw new OpenCodeTargetError("import-busy");
     const acquisitionId = randomUUID();
     let release: () => void;
@@ -426,7 +422,7 @@ export class OpenCodeTargetProvider {
       }
       return unverified();
     }
-    return new TargetLease(current, leaseId, lease, finish, reconcile);
+    return new TargetLease(approved, leaseId, lease, finish, reconcile);
   }
 
   #remember(
@@ -480,7 +476,7 @@ class TargetLease implements OpenCodeTargetLease {
   #phase: TargetPhase = "held";
   #snapshot?: { id: string; key: string; ids: OpenCodeTargetIds };
   constructor(
-    private readonly intent: OpenCodeTargetIntent,
+    private readonly approved: ApprovedOpenCodeTarget,
     private readonly leaseId: string,
     private readonly lease: OpenCodePrivilegedTargetLease,
     private readonly releaseCustody: () => void,
@@ -489,7 +485,7 @@ class TargetLease implements OpenCodeTargetLease {
 
   async observeFrozenSnapshot(): Promise<void> {
     if (this.#phase !== "held") throw new OpenCodeTargetError("import-busy");
-    const { ids: expected, claim } = this.intent;
+    const { ids: expected, claim } = this.approved.intent;
     this.#phase = "observing";
     let witness: OpenCodeSnapshotWitness;
     try {
@@ -514,7 +510,7 @@ class TargetLease implements OpenCodeTargetLease {
 
   async runOnce(gate: OpenCodeImportEffectGate): Promise<"stopped" | "unconfirmed"> {
     const snapshot = this.#snapshot;
-    const { claim, payload } = this.intent;
+    const { claim, payload } = this.approved.intent;
     if (claim.action !== "import" || this.#phase !== "ready" || !snapshot) {
       throw new OpenCodeTargetError("preview-required");
     }
@@ -528,24 +524,26 @@ class TargetLease implements OpenCodeTargetLease {
       const started = gate(claim.authority, () => {
         if (!accepting || consumed) throw new OpenCodeTargetError("preview-required");
         consumed = true;
-        try {
-          const current = this.lease.recheckFrozenSnapshot(snapshot.id);
-          if (
-            !current ||
-            verifySnapshot(claim, this.leaseId, snapshot.ids, current) !== snapshot.key
-          ) {
+        return this.approved.withCurrent(() => {
+          try {
+            const current = this.lease.recheckFrozenSnapshot(snapshot.id);
+            if (
+              !current ||
+              verifySnapshot(claim, this.leaseId, snapshot.ids, current) !== snapshot.key
+            ) {
+              return unverified();
+            }
+          } catch (error) {
+            if (error instanceof OpenCodeTargetError) throw error;
             return unverified();
           }
-        } catch (error) {
-          if (error instanceof OpenCodeTargetError) throw error;
-          return unverified();
-        }
-        dispatched = true;
-        settled = waitForOpenCodeProvider("command", (signal) => {
-          actual = this.lease.startImport(snapshot.id, payload, signal);
-          return actual.settled;
-        }).catch(() => null);
-        return actual!;
+          dispatched = true;
+          settled = waitForOpenCodeProvider("command", (signal) => {
+            actual = this.lease.startImport(snapshot.id, payload, signal);
+            return actual.settled;
+          }).catch(() => null);
+          return actual!;
+        });
       });
       accepting = false;
       if (!actual) throw new OpenCodeTargetError("preview-required");
@@ -592,8 +590,8 @@ class TargetLease implements OpenCodeTargetLease {
     return (
       result.state === "stopped" &&
       result.leaseId === this.leaseId &&
-      result.operationId === this.intent.claim.operationId &&
-      result.planHash === this.intent.claim.planHash
+      result.operationId === this.approved.intent.claim.operationId &&
+      result.planHash === this.approved.intent.claim.planHash
     );
   }
 

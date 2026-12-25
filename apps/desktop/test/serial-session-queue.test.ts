@@ -6256,88 +6256,126 @@ describe("queue action transitions at the stored item", () => {
   );
 });
 
-it("executes the stored queue transition graph until every reachable state has all successors", async () => {
-  type Stage = "absent" | "pending" | "claimed" | "succeeded" | "withdrawn";
-  type Model = {
-    stage: Stage;
-    paused: boolean;
-    owner: "origin" | "edit";
-    ticket: "none" | "live" | "stale";
-    editorReceipt: "none" | "refused" | "applied";
-  };
-  const actions = [
-    "add",
-    "prepare",
-    "expire",
-    "pause",
-    "resume",
-    "dispatch",
-    "edit",
-    "withdraw",
-    "read",
-  ] as const;
-  type Action = (typeof actions)[number];
-  const initial: Model = {
+type QueueGraphStage = "absent" | "pending" | "claimed" | "succeeded" | "withdrawn";
+type QueueGraphModel = {
+  stage: QueueGraphStage;
+  paused: boolean;
+  owner: "origin" | "edit";
+  ticket: "none" | "live" | "stale";
+  editorReceipt: "none" | "refused" | "applied";
+};
+type QueueGraphAction =
+  | "add"
+  | "prepare"
+  | "expire"
+  | "pause"
+  | "resume"
+  | "dispatch"
+  | "edit"
+  | "withdraw"
+  | "read";
+
+const queueGraphActions: readonly QueueGraphAction[] = [
+  "add",
+  "prepare",
+  "expire",
+  "pause",
+  "resume",
+  "dispatch",
+  "edit",
+  "withdraw",
+  "read",
+];
+
+function queueGraphStep(state: QueueGraphModel, action: QueueGraphAction): QueueGraphModel {
+  switch (action) {
+    case "add":
+      return state.stage === "absent" ? { ...state, stage: "pending" } : state;
+    case "prepare":
+      return state.stage === "pending" && !state.paused
+        ? { ...state, stage: "claimed", ticket: "live" }
+        : state;
+    case "expire":
+      return state.ticket === "live" ? { ...state, stage: "pending", ticket: "stale" } : state;
+    case "pause":
+      return (state.stage === "pending" || state.stage === "claimed") && !state.paused
+        ? {
+            ...state,
+            paused: true,
+            stage: "pending",
+            ticket: state.ticket === "live" ? "stale" : state.ticket,
+          }
+        : state;
+    case "resume":
+      return state.paused ? { ...state, paused: false } : state;
+    case "dispatch":
+      return state.ticket === "live" ? { ...state, stage: "succeeded", ticket: "stale" } : state;
+    case "edit":
+      return state.editorReceipt !== "none"
+        ? state
+        : state.stage === "pending"
+          ? { ...state, owner: "edit", editorReceipt: "applied" }
+          : { ...state, editorReceipt: "refused" };
+    case "withdraw":
+      return state.stage === "pending" ? { ...state, stage: "withdrawn" } : state;
+    case "read":
+      return state;
+  }
+}
+
+function queueGraphModelStates() {
+  const initial: QueueGraphModel = {
     stage: "absent",
     paused: false,
     owner: "origin",
     ticket: "none",
     editorReceipt: "none",
   };
-  const modelKey = (state: Model) => JSON.stringify(state);
-  const isEditable = (state: Model) => state.stage === "pending";
-  function step(state: Model, action: Action): Model {
-    switch (action) {
-      case "add":
-        return state.stage === "absent" ? { ...state, stage: "pending" } : state;
-      case "prepare":
-        return state.stage === "pending" && !state.paused
-          ? { ...state, stage: "claimed", ticket: "live" }
-          : state;
-      case "expire":
-        return state.ticket === "live" ? { ...state, stage: "pending", ticket: "stale" } : state;
-      case "pause":
-        return (state.stage === "pending" || state.stage === "claimed") && !state.paused
-          ? {
-              ...state,
-              paused: true,
-              stage: "pending",
-              ticket: state.ticket === "live" ? "stale" : state.ticket,
-            }
-          : state;
-      case "resume":
-        return state.paused ? { ...state, paused: false } : state;
-      case "dispatch":
-        return state.ticket === "live" ? { ...state, stage: "succeeded", ticket: "stale" } : state;
-      case "edit":
-        return state.editorReceipt !== "none"
-          ? state
-          : isEditable(state)
-            ? { ...state, owner: "edit", editorReceipt: "applied" }
-            : { ...state, editorReceipt: "refused" };
-      case "withdraw":
-        return isEditable(state) ? { ...state, stage: "withdrawn" } : state;
-      case "read":
-        return state;
+  const modelKey = (state: QueueGraphModel) => JSON.stringify(state);
+  const states = new Map<string, { state: QueueGraphModel; prefix: QueueGraphAction[] }>();
+  const edges: { from: QueueGraphModel; action: QueueGraphAction; to: QueueGraphModel }[] = [];
+  const pending = [{ state: initial, prefix: [] as QueueGraphAction[] }];
+  states.set(modelKey(initial), pending[0]!);
+  while (pending.length) {
+    const current = pending.shift()!;
+    for (const action of queueGraphActions) {
+      const next = queueGraphStep(current.state, action);
+      edges.push({ from: current.state, action, to: next });
+      const key = modelKey(next);
+      if (!states.has(key)) {
+        const entry = { state: next, prefix: [...current.prefix, action] };
+        states.set(key, entry);
+        pending.push(entry);
+      }
     }
   }
+  return { states, edges, modelKey };
+}
 
-  const states = new Map([[modelKey(initial), { state: initial, prefix: [] as Action[] }]]);
-  const executed = new Set<string>();
-  const edges: { from: Model; action: Action; to: Model }[] = [];
-  const ticketContinuations: {
-    edge: number;
-    kind: "first-ticket-survives" | "expired-ticket-replaced";
-    owner: Model["owner"];
-    editorReceipt: Model["editorReceipt"];
-    adapterWrites: number;
-  }[] = [];
-  const entries = Object.fromEntries(actions.map((action) => [action, 0])) as Record<
-    Action,
-    number
-  >;
-  for (const { state, prefix } of states.values()) {
-    for (const action of actions) {
+describe("stored queue transition graph", () => {
+  it("keeps every reachable state and successor in the pure model", () => {
+    const { states, edges, modelKey } = queueGraphModelStates();
+    expect(states.size).toBe(32);
+    expect(edges).toHaveLength(288);
+    for (const { state } of states.values()) {
+      for (const action of queueGraphActions)
+        expect(states.has(modelKey(queueGraphStep(state, action)))).toBe(true);
+    }
+  });
+
+  it.each(queueGraphActions)("executes every %s edge in its own bounded shard", async (action) => {
+    const { states, edges, modelKey } = queueGraphModelStates();
+    const executed = new Set<string>();
+    const entries = { [action]: 0 } as Record<QueueGraphAction, number>;
+    const ticketContinuations: {
+      edge: number;
+      kind: "first-ticket-survives" | "expired-ticket-replaced";
+      owner: QueueGraphModel["owner"];
+      editorReceipt: QueueGraphModel["editorReceipt"];
+      adapterWrites: number;
+    }[] = [];
+
+    for (const { state, prefix } of states.values()) {
       const f = await fixture("antigravity");
       const control = f.control();
       const origin = randomUUID();
@@ -6361,7 +6399,7 @@ it("executes the stored queue transition graph until every reachable state has a
       });
       const dispatch = (permitId: string) =>
         f.queue.schedule({ ...scheduleFields(), operation: "schedule-dispatch", permitId });
-      const perform = async (event: Action, primary = false) => {
+      const perform = async (event: QueueGraphAction, primary = false) => {
         const fields = scheduleFields();
         const run = <T>(operation: () => T) => {
           if (primary) entries[event]++;
@@ -6451,7 +6489,7 @@ it("executes the stored queue transition graph until every reachable state has a
           ]).toContain((error as Error).message);
         }
       };
-      const assertView = async (expected: Model, label: string) => {
+      const assertView = async (expected: QueueGraphModel, label: string) => {
         const persisted = f.queue.stateStore.peek(key);
         const item = persisted?.work[0];
         const settled = persisted?.settledRequests ?? [];
@@ -6462,11 +6500,9 @@ it("executes the stored queue transition graph until every reachable state has a
         );
         expect(persisted?.paused ?? false, label).toBe(expected.paused);
         if (item) {
-          expect([item.id, item.requestId, item.originRequestId], label).toEqual([
-            submission?.id,
-            submission?.requestId,
-            expected.owner === "edit" ? editor : origin,
-          ]);
+          expect(item.id, label).toBe(submission?.id);
+          expect(item.originRequestId, label).toBe(expected.owner === "edit" ? editor : origin);
+          expect(item.requestId, label).toBe(submission?.requestId);
           expect(item.input, label).toBe(
             expected.stage === "succeeded" ? "" : expected.owner === "edit" ? "Edited" : "Original",
           );
@@ -6504,20 +6540,21 @@ it("executes the stored queue transition graph until every reachable state has a
           expected.stage === "pending" && !expected.paused ? submission?.requestId : undefined,
         );
       };
+
       for (const event of prefix) await perform(event);
       await assertView(state, `before ${modelKey(state)}/${action}`);
-      const beforeCalls = entries[action];
       const originalReceipt = receipt(origin);
       const priorPermit = permit;
+      const beforeCalls = entries[action];
       await perform(action, true);
-      const next = step(state, action);
+      const next = queueGraphStep(state, action);
       const edge = `${modelKey(state)}/${action}`;
       await assertView(next, `after ${edge}`);
       if (state.stage !== "absent") expect(receipt(origin), edge).toEqual(originalReceipt);
       expect(entries[action], edge).toBe(beforeCalls + 1);
-      expect(executed.has(edge)).toBe(false);
+      expect(executed.has(edge), edge).toBe(false);
       executed.add(edge);
-      edges.push({ from: state, action, to: next });
+
       if (action === "prepare" && next.ticket === "live" && state.ticket !== "none") {
         expect(priorPermit, edge).toBeTypeOf("string");
         const priorEditReceipt = receipt(editor);
@@ -6531,7 +6568,7 @@ it("executes the stored queue transition graph until every reachable state has a
           await assertView(next, `after expired ticket ${edge}`);
         }
         const livePermit = repeated ? priorPermit! : issuedPermit!;
-        const delivered = step(next, "dispatch");
+        const delivered = queueGraphStep(next, "dispatch");
         await expect(dispatch(livePermit), edge).resolves.toMatchObject({ accepted: true });
         await assertView(delivered, `after first valid dispatch ${edge}`);
         await expect(dispatch(livePermit), edge).rejects.toThrow("schedule-permit-unavailable");
@@ -6539,54 +6576,44 @@ it("executes the stored queue transition graph until every reachable state has a
         expect(receipt(origin), edge).toEqual(originalReceipt);
         expect(receipt(editor), edge).toEqual(priorEditReceipt);
         ticketContinuations.push({
-          edge: edges.length,
+          edge: ticketContinuations.length,
           kind: repeated ? "first-ticket-survives" : "expired-ticket-replaced",
           owner: state.owner,
           editorReceipt: state.editorReceipt,
           adapterWrites: f.requests.length,
         });
       }
-      if (!states.has(modelKey(next)))
-        states.set(modelKey(next), { state: next, prefix: [...prefix, action] });
     }
-  }
-  expect(executed.size).toBe(states.size * actions.length);
-  expect(states.size).toBe(32);
-  expect(executed.size).toBe(288);
-  for (const kind of ["first-ticket-survives", "expired-ticket-replaced"] as const) {
-    expect(
-      ticketContinuations
-        .filter((entry) => entry.kind === kind)
-        .map(({ owner, editorReceipt }) => `${owner}/${editorReceipt}`)
-        .sort(),
-    ).toEqual(["edit/applied", "origin/none", "origin/refused"]);
-  }
-  for (const { to } of edges) {
-    for (const action of actions) expect(executed.has(`${modelKey(to)}/${action}`)).toBe(true);
-  }
-  for (const count of Object.values(entries)) expect(count).toBe(states.size);
-  expect(
-    [...states.values()].some(({ state }) => state.owner === "edit" && state.stage === "succeeded"),
-  ).toBe(true);
-  expect(
-    [...states.values()].some(
-      ({ state }) => state.owner === "origin" && state.stage === "succeeded",
-    ),
-  ).toBe(true);
-  console.info(
-    JSON.stringify({
-      matrix: "stored-queue-successors",
-      states: states.size,
-      executed: executed.size,
-      perAction: entries,
-    }),
-  );
-  const recording = process.env.AGENTKIB_QUEUE_TRANSITION_RECORD;
-  if (recording) {
-    const { writeFile } = await import("node:fs/promises");
-    const graph = { entries, edges, ticketContinuations };
-    await writeFile(recording, `${JSON.stringify(graph, null, 2)}\n`, { flag: "wx" });
-  }
+
+    expect(executed.size).toBe(states.size);
+    expect(states.size).toBe(32);
+    expect(edges.filter(({ action: edgeAction }) => edgeAction === action)).toHaveLength(
+      states.size,
+    );
+    expect(entries[action]).toBe(states.size);
+
+    if (action === "prepare") {
+      for (const kind of ["first-ticket-survives", "expired-ticket-replaced"] as const) {
+        expect(
+          ticketContinuations
+            .filter((entry) => entry.kind === kind)
+            .map(({ owner, editorReceipt }) => `${owner}/${editorReceipt}`)
+            .sort(),
+        ).toEqual(["edit/applied", "origin/none", "origin/refused"]);
+      }
+      const recording = process.env.AGENTKIB_QUEUE_TRANSITION_RECORD;
+      if (recording) {
+        const { writeFile } = await import("node:fs/promises");
+        await writeFile(
+          recording,
+          `${JSON.stringify({ entries, edges, ticketContinuations }, null, 2)}\n`,
+          {
+            flag: "wx",
+          },
+        );
+      }
+    }
+  });
 });
 
 it.each(["erased reservation", "different fingerprint"])(

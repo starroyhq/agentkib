@@ -18,7 +18,11 @@ type Identity = {
 };
 type Options = {
   directory: string;
-  storage: { available(): boolean; encrypt(value: string): Buffer; decrypt(value: Buffer): string };
+  storage: {
+    available(): boolean | Promise<boolean>;
+    encrypt(value: string): Buffer | Promise<Buffer>;
+    decrypt(value: Buffer): string | Promise<string>;
+  };
   openExternal(url: string): Promise<unknown>;
   pauseRemote(): Promise<unknown>;
   identity(): Promise<Identity | undefined>;
@@ -116,7 +120,8 @@ export class DesktopAccountService {
     await this.storageChange(async () => {
       if (generation !== this.credentialGeneration)
         throw new AccountError("account_identity_changed");
-      await this.atomic(this.tokenFile, this.options.storage.encrypt(JSON.stringify(session)));
+      const encrypted = await this.options.storage.encrypt(JSON.stringify(session));
+      await this.atomic(this.tokenFile, encrypted);
     });
     if (generation !== this.credentialGeneration)
       throw new AccountError("account_identity_changed");
@@ -124,9 +129,9 @@ export class DesktopAccountService {
   }
   private async loadSession() {
     if (this.sessionLoaded) return;
-    if (!this.options.storage.available())
-      throw new AccountError("account_secure_storage_unavailable");
     const generation = this.credentialGeneration;
+    if (!(await this.options.storage.available()))
+      throw new AccountError("account_secure_storage_unavailable");
     let legacyMarker = false;
     try {
       const marker = await readFile(this.rotationFile, "utf8");
@@ -143,7 +148,7 @@ export class DesktopAccountService {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const value = this.options.storage.decrypt(await readFile(this.tokenFile));
+    const value = await this.options.storage.decrypt(await readFile(this.tokenFile));
     let session: SavedSession;
     const legacy = /^[A-Za-z0-9_-]{32,256}$/.test(value);
     if (legacy) {
@@ -185,6 +190,7 @@ export class DesktopAccountService {
   }
   async status(): Promise<DesktopAccountStatus> {
     const identity = await this.options.identity();
+    const secureStorage = await this.options.storage.available();
     const profile = this.reloginRequired ? undefined : this.profile;
     const recovery =
       this.reloginRequired && this.phase === "signed-out" ? "account_login_required" : undefined;
@@ -194,7 +200,7 @@ export class DesktopAccountService {
       (identity?.accountClaimPending ? "account_claim_pending" : undefined);
     return {
       phase: this.phase,
-      secureStorage: this.options.storage.available(),
+      secureStorage,
       ...(profile && this.relayUsage ? { relayUsage: { ...this.relayUsage } } : {}),
       ...(profile && this.usageUnavailable ? { relayUsageUnavailable: true } : {}),
       ...(profile ? { account: { ...profile } } : {}),
@@ -413,7 +419,7 @@ export class DesktopAccountService {
       throw new AccountError("account_identity_changed");
     if (expectedAccountId && tokens.account.id !== expectedAccountId)
       throw new AccountError("account_response_invalid");
-    if (!this.options.storage.available())
+    if (!(await this.options.storage.available()))
       throw new AccountError("account_secure_storage_unavailable");
     const account = {
       id: tokens.account.id,
@@ -555,7 +561,7 @@ export class DesktopAccountService {
     if (this.refreshWork) await this.refreshWork.catch(() => undefined);
     if (this.profile && this.phase === "signed-in")
       throw new AccountError("account_already_signed_in");
-    if (!this.options.storage.available())
+    if (!(await this.options.storage.available()))
       throw new AccountError("account_secure_storage_unavailable");
     this.cancelLogin();
     this.credentialGeneration++;

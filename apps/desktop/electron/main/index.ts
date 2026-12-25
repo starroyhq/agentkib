@@ -548,13 +548,22 @@ async function startApplication(): Promise<void> {
   if (usesSharedRuntime) webAccess.setSharedRuntimePrimary(false);
   accountService = new DesktopAccountService({
     directory: path.join(electronDataPath, "account"),
-    storage: {
-      available: () =>
-        safeStorage.isEncryptionAvailable() &&
-        (process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text"),
-      encrypt: (value) => safeStorage.encryptString(value),
-      decrypt: (value) => safeStorage.decryptString(value),
-    },
+    storage:
+      process.platform === "darwin"
+        ? {
+            // Keychain access may require user interaction. Keep it off the main thread.
+            available: () => safeStorage.isAsyncEncryptionAvailable(),
+            encrypt: (value) => safeStorage.encryptStringAsync(value),
+            decrypt: async (value) => (await safeStorage.decryptStringAsync(value)).result,
+          }
+        : {
+            available: () =>
+              safeStorage.isEncryptionAvailable() &&
+              (process.platform !== "linux" ||
+                safeStorage.getSelectedStorageBackend() !== "basic_text"),
+            encrypt: (value) => safeStorage.encryptString(value),
+            decrypt: (value) => safeStorage.decryptString(value),
+          },
     openExternal: (url) => shell.openExternal(url),
     pauseRemote: () => webAccess!.request({ operation: "relay-stop" }),
     identity: () => webAccess!.accountIdentity(),

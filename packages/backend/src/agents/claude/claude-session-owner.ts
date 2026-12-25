@@ -190,6 +190,12 @@ function isTemporaryOwnerIo(error: unknown): boolean {
   );
 }
 
+function processTableUnavailable(error: unknown): OwnershipUnavailable {
+  return error instanceof OwnershipUnavailable
+    ? error
+    : new OwnershipUnavailable("process-table-unavailable", isTemporaryOwnerIo(error));
+}
+
 function preferFailure(previous: OwnershipUnavailable | undefined, next: OwnershipUnavailable) {
   return !previous || previous.temporary ? next : previous;
 }
@@ -464,7 +470,12 @@ export class ClaudeSessionOwnerProbe {
 
   /** PID reuse ends the old ownership, but a new owner still needs a fresh session check. */
   async foregroundProcessExited(owner: ClaudeForegroundProcess): Promise<boolean> {
-    const processes = await this.#processes();
+    let processes: Map<number, Process>;
+    try {
+      processes = await this.#processes();
+    } catch (error) {
+      throw processTableUnavailable(error);
+    }
     return processes.get(owner.pid)?.start !== owner.start;
   }
 
@@ -500,7 +511,12 @@ export class ClaudeSessionOwnerProbe {
   /** Display only. A matching live process can report activity before its bridge is online. */
   async activeRegistryTurns(): Promise<ClaudeRegistryTurn[]> {
     if (process.platform !== "darwin" && process.platform !== "linux") return [];
-    const processes = await this.#processes();
+    let processes: Map<number, Process>;
+    try {
+      processes = await this.#processes();
+    } catch (error) {
+      throw processTableUnavailable(error);
+    }
     const registry = this.#registry(processes);
     if (registry.failure) return [];
     const turns: ClaudeRegistryTurn[] = [];

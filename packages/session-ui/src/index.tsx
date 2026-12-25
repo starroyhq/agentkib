@@ -151,6 +151,23 @@ export {
   type SessionComposerProps,
 } from "./conversation/sessions/session-composer";
 export {
+  ALL_COMPOSER_SEND_SUBSTATES,
+  resolveComposerSendState,
+  type ComposerPrimarySendMode,
+  type ComposerSendPresentation,
+  type ComposerSendState,
+  type ComposerSendStateInput,
+  type ComposerSendSubstate,
+  type ComposerSendTone,
+  type QueuePauseEvidence,
+  type SendAdmissionPhase,
+} from "./conversation/sessions/composer-send-state";
+export {
+  composerSendStateCopy,
+  type ComposerSendStateCopy,
+} from "./conversation/sessions/composer-send-state-copy";
+export { ComposerSendStatusBar } from "./conversation/sessions/composer-send-status-bar";
+export {
   SessionComposerControls,
   type SessionComposerControlsProps,
   type ComposerControlsHandle,
@@ -709,7 +726,11 @@ export {
   type WorkerReportLocale,
   type WorkerReportTone,
 } from "./worker-report-copy";
-export { sessionTurnStatus } from "./session-turn-status";
+export {
+  isExternalSessionOwnershipReason,
+  isWaitingInteractionStatus,
+  sessionTurnStatus,
+} from "./session-turn-status";
 export { SessionDetail, type SessionDetailProps } from "./session-detail";
 export { useSessionDetailReadState } from "./session-detail-read-state";
 export {

@@ -1,7 +1,13 @@
-import type { ConversationEventPage, ResolvedHistoryReference } from "@agentkib/web-client";
-import type { createSessionControl } from "../../session-control";
+import type { ComponentProps, ComponentType, ReactNode } from "react";
+import type { ConversationEventPage, Live, ResolvedHistoryReference } from "@agentkib/web-client";
+import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
+import type { ComposerDegradation } from "../../agents/session-degradation-slot";
+import type { InteractionLocale } from "../../interaction-model";
+import type { SessionContextUsageGauge } from "../../session-context-usage-gauge";
+import type { createSessionControl, PendingSend, PendingSendPreview } from "../../session-control";
 import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import type { useComposerAttachments } from "../../use-composer-attachments";
+import type { SendAdmissionPhase } from "./composer-send-state";
 import type { ContinuationComposerDraft, MoveForkAttachments } from "./continuation-draft";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import type { SessionComposerControlsProps } from "./session-composer-controls";
@@ -21,6 +27,10 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     control: ReturnType<typeof createSessionControl>;
     canSend: boolean;
     captureControlEvidence?: () => ControlEvidenceCheck;
+    sendAdmissionPhase?: SendAdmissionPhase;
+    sendAdmissionWaitingForStream?: boolean;
+    pendingSend?: PendingSend & { sessionId: string };
+    pendingMessagePreviews?: readonly PendingSendPreview[];
     canStop: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
@@ -61,3 +71,24 @@ export type ComposerPanels = Pick<
   SessionPanels,
   "statusOutsideComposer" | "setFilesOpen" | "setActionsOpen"
 >;
+export type SessionComposerProps = {
+  session: ComposerSession;
+  panels?: ComposerPanels | null;
+  display: ComposerDisplay;
+  connectionStatusInBanner?: boolean;
+  connectionNoticeInToolbar?: boolean;
+  writeLockLabel?: string;
+  renderWriteLock?: (
+    draft?: WriterLockDraft,
+    fork?: () => Promise<string | undefined>,
+  ) => ReactNode;
+  retryRef?: { current: (() => Promise<unknown> | void) | null };
+  degradation?: ComposerDegradation;
+  Controls: ComponentType<SessionComposerControlsProps>;
+  TurnNotice: ComponentType<{
+    live?: Live;
+    locale: InteractionLocale;
+    surface?: "desktop" | "web";
+  }>;
+  ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
+};

@@ -6,13 +6,19 @@
 
 新增或改变落盘位置时，同一个 PR 更新表、配置的触发路径及对应回归。含不识别字段的记录应按该类数据的兼容规则处理。修改已有严格格式或枚举前，先证明上一稳定版仍能打开，或通过独立文件或新表承载新增内容。标为「可重建」的缓存失败时应重建。
 
-`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入 `Network Persistent State` 和 `Local State` 时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
+`runtime` 相对运行时数据目录，`profile` 相对 Electron `userData`。登记表的前两列由验收脚本读取。`{uuid}`、`{session-id}`、`{archive-hash}`、`{lock-hash}`、`{attachment-id}`、`{relay-key}` 和轮转、SQLite 附属文件都是有界路径模式。`/**` 只用于缓存或内部文件名由原生存储管理的目录。验收扫描目录项和文件类型，不读内容或跟随符号链接。Chromium 自带缓存及瞬时进程文件按验收脚本中的固定规则排除，包含 macOS 在 profile 根目录原子写入 `Network Persistent State` 和 `Local State` 时使用的临时文件，`Local Storage` 等浏览器持久化目录单列。未登记的文件使门禁失败。
 
 <!-- persistence-registry:begin -->
 
 | 根目录    | 文件或目录                                        | 主要读写模块                                               | 旧版处理未知值和失败范围                                                                       |
 | --------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。新增表和列须保留原表可读。                           |
+| `runtime` | `opencode-import-authority.lock` | `sessions/opencode-import-lock.ts` | 空的宿主协调文件。旧版忽略，使用期间不得删除、改名或替换。它不以文件年龄或内容证明授权。 |
+| `runtime` | `opencode-import-operation-{lock-hash}.lock` | `sessions/opencode-import-lock.ts` | 原操作号 SHA-256 的空锁，旧版忽略。持锁期间不得替换。 |
+| `runtime` | `opencode-import-target-{lock-hash}.lock` | `sessions/opencode-import-lock.ts` | 物理父目录与规范名称、或物理文件键的 SHA-256 空锁。旧版忽略，锁只协调新版宿主，生产目标排他需独立证明。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/plan.v2.json` | `agents/opencode/import-records.ts` | 版本 2 私有导入计划，含规范身份摘要、批准代次、待导入投影和载荷。保留原号原字节，独占发布。没有认证或整份环境。旧版以固定名称识别 v1，忽略此文件。未知或不完整的 v2 须待核。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/created.v2.json` | `agents/opencode/import-records.ts` | v2 首创见证，绑定原号、计划摘要、授权代次及物理身份。旧版忽略。未知、损坏或冲突的见证不能证明创建或导入成功。 |
+| `runtime` | `continuations/{archive-hash}/{uuid}/import/receipt.v2.json` | `agents/opencode/import-records.ts` | v2 私有原号核验回执，关联本次计划、物理身份及适用的首创见证。旧版忽略，不写影子 v1 回执。本片禁用终端交付。 |
 | `runtime` | `preferences.json` | `preferences.ts` | 普通重写保留未知键，坏 JSON 拒绝覆盖。`send_while_running_preference` 可选（`queue` / `steer`）；缺键默认排队，并允许首次有旧选择的客户端在宿主串行写入。降级保留宿主键和旧客户端键。 |
 | `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
 | `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |
@@ -82,6 +88,12 @@
 ## 系统用户级运行锁
 
 macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供使用同一登录环境的 AGY 宿主进程和系统终端互斥。ACP 进程持共享锁到退出，登录终端持独占锁到官方 CLI 退出。文件内无状态，旧版忽略。新版不在使用中替换该文件。`native-login-handoff.ts` 管路径和租约。
+
+## OpenCode 1.x 导入授权和原号记录
+
+批准单 #40 限定三类私有落盘。共享 `agentkib.db` 保持 schema 15，附加 `opencode_import_authority_v1` 表和工作区登记、排除联动触发器。每个已登记工作区及目标类型至多一行。记录键、32 位十六进制代次、64 位十六进制范围摘要和生效位，不存授权范围明文。新增或改写别名、排除或移除工作区使受影响代次失效，与工作区变更同一事务。旧宿主读 schema 15 时保留附加表，其工作区写操作仍触发失效。迁移不回填授权。连接恢复、换根或降级期间若不能证明授权连续性，旧批准只能只读核实，重新使用需要明确授予新代。
+
+三份 v2 文件沿用现有工作区哈希及原操作号目录。跨版本保留旧版识别的 v1 文件，不改原版格式。原样保留待核记录，旧宿主不列出独立 v2 文件。v2 出现后只按 v2 判定，发现 v1 计划、回执或见证混用时拒绝，文件残缺时保号待核。回退时关闭新版导入入口，保留空锁、授权行和待核记录，不因降级删除。仅在所有写者退出、待核项已逐笔处置、兼容期结束后方可另行清退。本片未启用导入或打开入口。
 
 ## 托管和编排账本
 

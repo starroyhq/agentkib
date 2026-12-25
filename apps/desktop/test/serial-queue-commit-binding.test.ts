@@ -22,6 +22,7 @@ import {
 } from "../../../packages/backend/src/sessions/queue-store-commit";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
+import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
 const sessionId = "indexed-session";
 const workspaceId = "workspace";
@@ -63,6 +64,54 @@ async function fixture() {
     });
   await add("First");
   return { root, queue, scope, request, add };
+}
+
+async function realDispatchFixture(failCommit: boolean) {
+  const root = mkdtempSync(join(tmpdir(), "agentkib-real-dispatch-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  let database: ReturnType<typeof openManagedLedger>;
+  const queue = new SerialSessionQueue(
+    root,
+    runtimeBootId,
+    () => ({ agent: "antigravity", workspaceId, nativeId }),
+    async () => ({
+      sessionId,
+      status: "idle",
+      workspaceId,
+      revision: expectedRevision,
+      runtimeBootId,
+      sendEnabled: true,
+    }),
+    async (request, before) => {
+      if (failCommit) {
+        database = openManagedLedger(root)!;
+        database.exec(`CREATE TABLE IF NOT EXISTS schedule_commit_root (id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS deferred_schedule_failure (id INTEGER PRIMARY KEY REFERENCES schedule_commit_root(id) DEFERRABLE INITIALLY DEFERRED);
+          CREATE TRIGGER schedule_commit_failure AFTER UPDATE OF record ON claude_host_states
+          WHEN NEW.session_id='serial-session-queue:${sessionId}:${workspaceId}:${nativeId}' AND json_extract(NEW.record, '$.work[0].status')='dispatched'
+          BEGIN INSERT INTO deferred_schedule_failure(id) VALUES(1); END;`);
+      }
+      return acceptScheduledFixture(
+        root,
+        request as any,
+        workspaceId,
+        executionMode,
+        before,
+        () => {},
+      );
+    },
+  );
+  await queue.control({
+    operation: "queue-add",
+    requestId: randomUUID(),
+    sessionId,
+    deviceId,
+    runtimeBootId,
+    expectedRevision,
+    experimentalEnabled: true,
+    text: "First",
+  });
+  return { root, queue, close: () => database?.close() };
 }
 
 it.each(
@@ -201,6 +250,36 @@ it("consumes a schedule permit exactly once after a successful root commit", asy
     queue.schedule({ operation: "schedule-dispatch", ...fields, permitId: ticket.permitId }),
   ).resolves.toMatchObject({ accepted: false });
   expect(readQueueSchedulePermitConsumption(item.requestId)).toBe(beforeDispatchConsumption);
+});
+
+it("observes permit timing through the real schedule-dispatch provider path", async () => {
+  const f = await realDispatchFixture(false);
+  const [listed] = await f.queue.scheduleList();
+  const item = listed!.next!;
+  const prepared = await f.queue.schedule({
+    operation: "schedule-prepare",
+    sessionId,
+    requestId: item.requestId,
+    deviceId,
+    runtimeBootId,
+    expectedRevision: listed!.revision,
+    itemId: item.itemId,
+  });
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBeGreaterThanOrEqual(0);
+  await expect(
+    f.queue.schedule({
+      operation: "schedule-dispatch",
+      sessionId,
+      requestId: item.requestId,
+      deviceId,
+      runtimeBootId,
+      expectedRevision: listed!.revision,
+      itemId: item.itemId,
+      permitId: prepared.permitId,
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(readQueueSchedulePermitConsumption(item.requestId)).toBeGreaterThanOrEqual(1);
+  f.close();
 });
 
 it.each([

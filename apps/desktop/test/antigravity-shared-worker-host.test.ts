@@ -2716,6 +2716,7 @@ it("runs the captured dispatch fingerprint through the production observed windo
   const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
   expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
   await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  await f.finishTurn(sessionId);
   const live = await f.live(sessionId);
   const observed = fleet.provider.observedHistory(sessionId, live);
   expect(observed).toBeDefined();
@@ -2836,6 +2837,7 @@ it("invalidates observed history when the shared source changes", async () => {
   const receipt = JSON.parse(dispatch.text) as { requestId?: string };
   expect(receipt.requestId).toEqual(expect.any(String));
   await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  await f.finishTurn(sessionId);
   const provider = fleet.provider;
   const live = await f.live(sessionId);
   const observed = provider.observedHistory(sessionId, live);

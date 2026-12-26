@@ -76,11 +76,7 @@ import {
   connectAntigravityWithLease,
   recoverUnboundAntigravityHistory,
 } from "./session-lease";
-import {
-  antigravityContinuation,
-  antigravityLiveState,
-  projectAntigravityQuery,
-} from "./control-capabilities";
+import { antigravityLiveState, projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
@@ -88,6 +84,7 @@ import { AntigravityOptions, projectAntigravitySettings } from "./session-option
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
+import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
 import {
   claimAntigravityControl,
   refuseAntigravityCompactingControl,
@@ -327,10 +324,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const runner = await this.#targets.observeSettings(sessionId).catch(() => undefined);
     return runner ? projectAntigravitySettings(runner) : { available: false };
   }
-  /**
-   * What a new Antigravity session can start with, read from a session the CLI opens and never
-   * stores (it has no message), in a private temporary directory.
-   */
   options() {
     return this.#options.options();
   }
@@ -1493,6 +1486,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
   }
   continuation<T extends { id: string }>(session: T): T {
-    return antigravityContinuation(session, this.#attachments.get(session.id)?.runner.snapshot());
+    return projectAntigravityCatalogContinuation(session, {
+      supportTier: this.supportTier,
+      dataDir: this.host.dataDir,
+      store: this.host.store,
+      record: this.#attachments.get(session.id),
+      dispatchStore: this.#dispatchStore,
+    });
   }
 }

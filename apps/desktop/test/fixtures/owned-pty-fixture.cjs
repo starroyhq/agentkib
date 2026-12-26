@@ -130,7 +130,15 @@ function supervise(args, raw) {
   }
   const group = processGroup();
   if (group !== process.pid) throw new Error("Test command does not own its process group");
-  appendFileSync(lease + ".groups", group + "\n");
+  const groupBirth = processBirth(process.pid);
+  if (!groupBirth) {
+    killOwnGroup(group);
+    return;
+  }
+  appendFileSync(
+    lease + ".groups",
+    JSON.stringify({ group, pid: process.pid, birth: groupBirth }) + "\n",
+  );
   // Close can revoke the lease between the open check and registration. Do not
   // leave a group behind after a late registration wins that race.
   if (!openForRegistration()) {

@@ -1,9 +1,22 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const supervisor = fileURLToPath(new URL("./owned-pty-fixture.cjs", import.meta.url));
+const { processBirth } = createRequire(import.meta.url)("./process-birth.cjs") as {
+  processBirth(pid: number): string | undefined;
+};
+
+export type FixtureGroupIdentity = { group: number; pid: number; birth: string };
+
+export function ownsFixtureGroup(
+  record: FixtureGroupIdentity,
+  readBirth: (pid: number) => string | undefined = processBirth,
+) {
+  return record.group === record.pid && readBirth(record.pid) === record.birth;
+}
 
 function groupAlive(group: number) {
   try {
@@ -50,12 +63,30 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
   writeFileSync(lease, "", { flag: "wx", mode: 0o600 });
   function activeGroups() {
     if (!existsSync(groups)) return [];
-    return [
-      ...new Set(readFileSync(groups, "utf8").split("\n").filter(Boolean).map(Number)),
-    ].filter((group) => Number.isSafeInteger(group) && group > 1 && groupAlive(group));
+    return readFileSync(groups, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .flatMap((line): FixtureGroupIdentity[] => {
+        try {
+          const record = JSON.parse(line) as Partial<FixtureGroupIdentity>;
+          if (
+            Number.isSafeInteger(record.group) &&
+            Number.isSafeInteger(record.pid) &&
+            typeof record.birth === "string"
+          )
+            return [{ group: record.group, pid: record.pid, birth: record.birth }];
+        } catch {
+          // Legacy numeric records have no process identity and are never signaled.
+        }
+        return [];
+      })
+      .filter((record) => ownsFixtureGroup(record) && groupAlive(record.group));
   }
-  const signalGroups = (groupsToSignal: readonly number[], signal: NodeJS.Signals) =>
-    signalFixtureProcessGroups(groupsToSignal, signal);
+  const signalGroups = (groupsToSignal: readonly FixtureGroupIdentity[], signal: NodeJS.Signals) =>
+    signalFixtureProcessGroups(
+      groupsToSignal.filter((record) => ownsFixtureGroup(record)).map((record) => record.group),
+      signal,
+    );
   const waitForGroups = async (deadline: number) => {
     let live = activeGroups();
     while (live.length && performance.now() < deadline) {

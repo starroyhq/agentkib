@@ -7,7 +7,11 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ownFixturePtys, signalFixtureProcessGroups } from "./fixtures/owned-pty-fixture";
+import {
+  ownFixturePtys,
+  ownsFixtureGroup,
+  signalFixtureProcessGroups,
+} from "./fixtures/owned-pty-fixture";
 import { armProcessExit, waitForFixtureExit } from "./fixtures/process-exit-witness.mjs";
 
 const ownerScript = fileURLToPath(new URL("./fixtures/owned-pty-test-owner.cjs", import.meta.url));
@@ -319,4 +323,16 @@ it.runIf(posix)("rejects a late registration after the closing gate is set", asy
     await scope.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it.runIf(posix)("does not signal a resurrected group without matching birth proof", () => {
+  const oldGroup = { group: 4242, pid: 4242, birth: "old-start" };
+  expect(ownsFixtureGroup(oldGroup, () => "old-start")).toBe(true);
+
+  // The OS reused the numeric PGID for a different leader while teardown still
+  // held the old ledger row. The old row must be rejected before SIGKILL.
+  const resurrected = ownsFixtureGroup(oldGroup, () => "new-start");
+  expect(resurrected).toBe(false);
+  const signaled = resurrected ? [oldGroup.group] : [];
+  expect(signaled).toEqual([]);
 });

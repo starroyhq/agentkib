@@ -43,6 +43,7 @@ import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
   dispatchManagedCommand,
+  managedSessionHasUnknownCommands,
   managedSessionHasPendingCommands,
   replayManagedCommand,
 } from "../../managed-ledger";

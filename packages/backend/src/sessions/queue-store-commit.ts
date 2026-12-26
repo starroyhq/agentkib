@@ -15,9 +15,11 @@ import {
   hasNativeWriteAnchor,
 } from "./control-attempt-facts";
 import { personalQueueClaim } from "./queue-dispatch-lineage";
+import { validWorkerWithdrawalReceipt } from "./worker-withdrawal-receipt";
 import { queueFact, readQueueFact } from "./queue-evidence-row";
 import {
   consumeLocalControlReceiptBinding,
+  finishControlReceiptInTransaction,
   retainReceiptNumber,
   type ControlReceiptWrite,
   type LocalControlReceiptBinding,
@@ -116,7 +118,7 @@ export type QueueStoreIntent =
   | {
       action: "withdraw-worker";
       origins: ReadonlyMap<string, string>;
-      receipts: ReadonlyMap<string, string>;
+      receipts: ReadonlyMap<string, ControlReceiptWrite>;
     }
   | { action: "normalize"; bootId: string };
 
@@ -1057,21 +1059,29 @@ function validQueueEffect(
           const evidence = row && readQueueFact(row.evidence);
           const result = row && readQueueFact(row.result);
           const sessionId = scope.slice(serialQueuePrefix.length, scope.lastIndexOf(":"));
+          const workerReceipt = origin ? intent.receipts.get(origin) : undefined;
+          const attempt = personalQueueClaim(database, item.requestId);
+          const attemptReceipt = intent.receipts.get(item.requestId);
           if (
             !origin ||
             !row ||
-            row.phase !== "resolved" ||
             row.session_id !== sessionId ||
             row.device_id !== prior.originDeviceId ||
             evidence?.operation !== "queue-add" ||
-            result?.requestId !== origin ||
-            result.reason !== item.withdrawnBy ||
             ![REMOTE_ERROR_CODES.workerRemoved, REMOTE_ERROR_CODES.delegationPaused].includes(
               item.withdrawnBy as
                 | typeof REMOTE_ERROR_CODES.workerRemoved
                 | typeof REMOTE_ERROR_CODES.delegationPaused,
             ) ||
-            controlAttemptResult(result, { sessionId, requestId: origin }) !== "unwritten" ||
+            !validWorkerWithdrawalReceipt(row, workerReceipt, origin, item.withdrawnBy) ||
+            (attempt?.phase === "prepared"
+              ? !validWorkerWithdrawalReceipt(
+                  attempt,
+                  attemptReceipt,
+                  item.requestId,
+                  item.withdrawnBy,
+                )
+              : attemptReceipt !== undefined) ||
             !["pending", "claimed"].includes(prior.status) ||
             prior.dispatchedAt !== undefined ||
             prior.outcomeUnconfirmed ||
@@ -1080,7 +1090,6 @@ function validQueueEffect(
             !fieldsOnly(prior, item, ["status", "input", "withdrawnBy"])
           )
             return false;
-          if (!intent.receipts.has(origin)) return false;
           maySettle.add(origin);
           allowSettlement(prior);
           break;
@@ -1211,8 +1220,6 @@ export function beginQueueStoreCommit(
   )
     throw refusals();
   const live = serial ? captureManagedWriteEpoch(database) : () => database.isTransaction;
-  // A stage that depends on a receipt or another row must still have valid facts
-  // when applying the write. Retain snapshots instead of caller-owned drafts.
   const checks: (() => boolean)[] = [];
   const scheduleCommits: QueueScheduleCommit[] = [];
   const schedulePermits = new WeakSet<TransitionPermit>();
@@ -1223,6 +1230,7 @@ export function beginQueueStoreCommit(
   let committed = false;
   let afterCommit: (() => void) | undefined;
   let withdrawal: QueueWithdrawalCommit | undefined;
+  let workerWithdrawal: Extract<QueueStoreIntent, { action: "withdraw-worker" }> | undefined;
   function stage(state: ClaudeHostState, intent?: QueueStoreIntent) {
     if (committed || !live() || !lastStage()) throw refusals();
     const record = JSON.stringify(state);
@@ -1232,7 +1240,6 @@ export function beginQueueStoreCommit(
       intent?.action === "reorder" || intent?.action === "withdraw" || intent?.action === "settle";
     if (record === verified && !needsDelta) return;
     if (persisted) {
-      // The same serialized record describes the delta and reaches the SQL row guard.
       const before = persisted;
       const after = queueRecord(record);
       const changed = !fieldsOnly(before, after, ["revision"]);
@@ -1252,8 +1259,9 @@ export function beginQueueStoreCommit(
       )
         throw refusals();
       if (changed || needsDelta) {
-        if (!intent || !validQueueEffect(database, scope, before, after, intent, currentBoot?.()))
-          throw refusals();
+        const valid =
+          intent && validQueueEffect(database, scope, before, after, intent, currentBoot?.());
+        if (!valid) throw refusals();
         if (intent.action === "claim" || intent.action === "handoff") {
           if (schedulePermits.has(intent.permit)) throw refusals();
           schedulePermits.add(intent.permit);
@@ -1306,6 +1314,7 @@ export function beginQueueStoreCommit(
             scope: control!.scope,
           };
         }
+        if (intent.action === "withdraw-worker") workerWithdrawal = intent;
       }
       if (intent && intent.action !== "normalize") {
         const requestId =
@@ -1351,6 +1360,10 @@ export function beginQueueStoreCommit(
           if (withdrawal)
             return commitQueueWithdrawal(database, scope, previous, verified, withdrawal);
           const write = () => {
+            if (workerWithdrawal) {
+              for (const receipt of workerWithdrawal.receipts.values())
+                finishControlReceiptInTransaction(database, receipt, "withdrawal");
+            }
             const written = writeQueueStoreRecord(database, scope, previous, verified);
             if (scheduleCommits.length)
               afterCommit = () => scheduleCommits.forEach(({ consume }) => consume());
@@ -1358,7 +1371,6 @@ export function beginQueueStoreCommit(
           };
           if (!settlement) return write();
           const operation = settlement;
-          // Bind early evidence, the queue row, and final attribution to one SQL effect.
           return withQueueWriteAction(database, () => {
             if (!operation.check(false)) throw refusals();
             operation.writeReceipt();

@@ -1,5 +1,6 @@
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import { commitQueueStoreChange } from "./queue-store-commit";
+import type { ControlReceiptWrite } from "./control-receipts";
 import { withQueueWriteAction } from "./queue-write-action";
 import { queueEvidenceSnapshot, readQueueFact } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,7 @@ import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidenc
 export { serialQueuePrefix };
 
 type WithdrawnTask = { origin: string; attempt: string | undefined };
+type WithdrawalReceipt = ControlReceiptWrite;
 
 function readWithdrawalState(record: string): ClaudeHostState {
   let state: ClaudeHostState;
@@ -111,7 +113,7 @@ function withdrawLaneQueue(
     WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)
     ORDER BY session_id`)
     .all(session, prefix, `${prefix}\uffff`, prefix) as { session_id: string; record: string }[];
-  const settle = new Map<string, string>();
+  const settle = new Map<string, WithdrawalReceipt>();
   const withdrawn: WithdrawnTask[] = [];
   for (const row of states) {
     const state = readWithdrawalState(row.record);
@@ -227,10 +229,22 @@ function withdrawLaneQueue(
         controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
         reason,
       };
-      settle.set(
-        origin.requestId,
-        JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }),
-      );
+      const originClaim = personalQueueClaim(database, origin.requestId);
+      if (
+        !originClaim ||
+        typeof originClaim.fingerprint !== "string" ||
+        typeof originClaim.device_id !== "string" ||
+        !readQueueFact(originClaim.evidence)
+      )
+        throw new Error("control-outcome-unconfirmed");
+      settle.set(origin.requestId, {
+        requestId: origin.requestId,
+        sessionId: originClaim.session_id,
+        deviceId: originClaim.device_id,
+        fingerprint: originClaim.fingerprint,
+        evidence: readQueueFact(originClaim.evidence)!,
+        result: { ...refusal, requestId: origin.requestId },
+      });
       if (prepared) {
         authorizeQueueEvidenceWrite("withdrawal", item.requestId, attempt!.request_id, [
           session,
@@ -238,15 +252,27 @@ function withdrawLaneQueue(
           attempt,
           refusal,
         ]);
-        settle.set(
-          item.requestId,
-          JSON.stringify({
+        const attemptClaim = personalQueueClaim(database, item.requestId);
+        if (
+          !attemptClaim ||
+          typeof attemptClaim.fingerprint !== "string" ||
+          typeof attemptClaim.device_id !== "string" ||
+          !readQueueFact(attemptClaim.evidence)
+        )
+          throw new Error("control-outcome-unconfirmed");
+        settle.set(item.requestId, {
+          requestId: item.requestId,
+          sessionId: attemptClaim.session_id,
+          deviceId: attemptClaim.device_id,
+          fingerprint: attemptClaim.fingerprint,
+          evidence: readQueueFact(attemptClaim.evidence)!,
+          result: {
             ...refusal,
             requestId: item.requestId,
             sessionId: session,
             runtimeBootId: state.bootId,
-          }),
-        );
+          },
+        });
       }
       settledOrigins.set(item.id, origin.requestId);
       withdrawn.push({ origin: origin.requestId, attempt: prepared ? item.requestId : undefined });
@@ -254,13 +280,6 @@ function withdrawLaneQueue(
     if (settledOrigins.size) {
       state.settledRequests = state.settledRequests.slice(-200);
       state.revision++;
-      const writeReceipt = database.prepare(
-        "UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?) WHERE request_id=? AND phase IN ('prepared','dispatched','resolved')",
-      );
-      for (const [requestId, result] of settle) {
-        if (writeReceipt.run(result, requestId).changes !== 1)
-          throw new Error("control-outcome-unconfirmed");
-      }
       commitQueueStoreChange(database, row.session_id, row.record, state, {
         action: "withdraw-worker",
         origins: settledOrigins,

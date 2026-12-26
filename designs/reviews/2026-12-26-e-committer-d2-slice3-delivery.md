@@ -32,3 +32,10 @@
 - 相关文件 oxfmt 通过
 - compat registry 新增旧账本缺派工表的兼容登记
 - 变异：移除 `WHERE lead_id=?` 时 foreign-lead 断言转红；移除派工表存在性保护时缺表移交断言转红。
+
+## #1239 修轮
+
+迁移夹具已改为真实 `WorkerDispatchLedger.registerTask(...).remember()` 入口，不再手工
+建 `worker_dispatches` 表或直接插入卡片。主卡和 foreign-lead 反向见证均由 Ledger 建卡，
+再在迁移前仅改变设备字段构造错配。原 75/75 移交回归与 20/20 卡片投影回归保持通过，
+绑定和 lead 过滤的双变异仍转红。

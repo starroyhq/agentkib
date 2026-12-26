@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { extractReleaseNotes } from "./extract-release-notes.mjs";
 
 const { parseDocument } = createRequire(
   new URL("../../apps/desktop/package.json", import.meta.url),
@@ -338,6 +339,23 @@ test("publishing requires successful tests, verified platform packages and an un
   assert.match(draft, /--verify-tag/);
   assert.match(named(publish, "Verify uploaded release assets").run, /diff -u/);
   assert.match(named(publish, "Publish verified release").run, /--draft=false/);
+});
+
+test("release publishing applies the exact CHANGELOG version section with a generated-notes fallback", () => {
+  const prepare = named(jobs["publish-release"], "Prepare draft release").run;
+  assert.match(prepare, /extract-release-notes\.mjs/);
+  assert.match(prepare, /--notes-file "\$notes_file"/);
+  assert.match(prepare, /retaining generated release notes/);
+
+  const notes = extractReleaseNotes(
+    "# Changelog\n\n## 1.2.3\n\n### English\n\n- Current\n\n## v1.2.2\n\n- Previous\n",
+    "1.2.3",
+  );
+  assert.equal(notes, "## 1.2.3\n\n### English\n\n- Current\n");
+  assert.throws(
+    () => extractReleaseNotes("## 1.2.30\n\n- Other\n", "1.2.3"),
+    /Missing CHANGELOG section/,
+  );
 });
 
 test("a stable release can mirror after successful publication even when collectors are reused", () => {

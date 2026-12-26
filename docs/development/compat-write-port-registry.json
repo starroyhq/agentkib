@@ -119,7 +119,11 @@
         }
       },
       "retirement": "Remove old upload evidence compatibility only after attachment start, finish and withdrawal each have production-entry zero-write mutants.",
-      "classification": "permit"
+      "classification": "permit",
+      "physicalWrite": {
+        "file": "packages/backend/src/sessions/queued-upload-write.ts",
+        "symbol": "writeQueuedUploadEvidence"
+      }
     },
     {
       "id": "worker-report-retain",

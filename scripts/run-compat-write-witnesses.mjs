@@ -55,20 +55,31 @@ function testCommand(cwd, file, titles, config) {
   const pattern = titles.map(titlePattern).join("|");
   const relativeFile = file.replace(/^apps\/desktop\//, "");
   const project = filesystemWitnesses.has(relativeFile) ? "filesystem" : "desktop";
-  const output = execFileSync(
-    process.execPath,
-    [
-      vitest,
-      "run",
-      "--project",
-      project,
-      "--no-cache",
-      ...(config ? ["--config", config] : []),
-      `--testNamePattern=${pattern}`,
-      relativeFile,
-    ],
-    { cwd, encoding: "utf8", stdio: "pipe" },
-  );
+  let output;
+  try {
+    output = execFileSync(
+      process.execPath,
+      [
+        vitest,
+        "run",
+        "--project",
+        project,
+        "--no-cache",
+        ...(config ? ["--config", config] : []),
+        `--testNamePattern=${pattern}`,
+        relativeFile,
+      ],
+      { cwd, encoding: "utf8", stdio: "pipe" },
+    );
+  } catch (error) {
+    const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
+    const invalid =
+      /(?:Transform failed|Failed to load|SyntaxError|Build failed|parse error|Unexpected token)/i.test(
+        output,
+      );
+    error.kind = invalid ? "invalid" : "red";
+    throw error;
+  }
   if (/Tests\s+0 passed/.test(output) || /No test files found/.test(output))
     throw new Error(`witness did not execute: ${file}`);
   return output;
@@ -145,14 +156,22 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
           throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
         } catch (error) {
           if (error.message.includes("stayed green")) throw error;
-          mutations.push({ id: port.id, kind: witness.kind, result: "red" });
+          mutations.push({ id: port.id, kind: witness.kind, result: error.kind ?? "red" });
         }
       }
     } finally {
       removeWorktree(directory);
     }
   }
-  return { production, mutations };
+  const red = mutations.filter(({ result }) => result === "red").length;
+  const invalid = mutations.filter(({ result }) => result === "invalid").length;
+  return {
+    production,
+    mutations,
+    red,
+    invalid,
+    detectionRate: mutations.length ? red / mutations.length : 0,
+  };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -80,7 +80,6 @@ export function isAcceptedStopAwaitingCompletion(value: unknown): value is Accep
 }
 
 /** Settle only the exact device-bound claim, without overwriting a racing acknowledgement. */
-/* write-port: native-control-receipt */
 export function acceptNativeControlReceipt(
   dataDir: string,
   deviceId: string,
@@ -154,6 +153,7 @@ export function acceptNativeControlReceipt(
 }
 
 /** Persist native completion on the exact accepted stop without replacing its acknowledgement. */
+/* write-port: native-control-receipt */
 export function completeAcceptedStopReceipt(
   dataDir: string,
   deviceId: string,

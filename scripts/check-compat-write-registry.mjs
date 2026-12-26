@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
 import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
+import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
 
 export const registryPath = "docs/development/compat-write-port-registry.json";
@@ -398,11 +399,24 @@ function main() {
   const reverse = auditTransitionWritePorts(undefined, { diagnosticOnly: true });
   const physical = scanPhysicalWritePorts(root);
   const report = physicalReport(registry, physical, reverse);
+  const executeWitnesses =
+    process.argv.includes("--execute-witnesses") || report.phase.current === "G2";
+  if (executeWitnesses) {
+    try {
+      report.witnessExecution = executeCompatWitnesses(registry);
+    } catch (error) {
+      report.witnessExecution = { status: "failed", message: error.message };
+    }
+  } else {
+    report.witnessExecution = { status: `deferred-${report.phase.current}` };
+  }
   console.log(`Compatibility write-port reconciliation ${JSON.stringify(report)}`);
   const errors = validateCompatWriteRegistry(registry, root, {
     reverse,
     physical: { ...physical, report },
   });
+  if (report.witnessExecution?.status === "failed")
+    errors.push(`witness execution: ${report.witnessExecution.message}`);
   const hardGate =
     process.argv.includes("--hard") || process.env.COMPAT_WRITE_REGISTRY_HARD_GATE === "1";
   if (errors.length) {

@@ -12,6 +12,7 @@ import {
   validateCompatWriteRegistry,
 } from "./check-compat-write-registry.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
+import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
@@ -59,6 +60,12 @@ test("keeps migrated and retired domains at G2", () => {
     drift: { missing: [], stale: [] },
   });
   assert.deepEqual(phase, { current: "G2", green: true, next: "H3" });
+});
+
+test("executes a real witness and requires its production mutation to turn red", () => {
+  const result = executeCompatWitnesses(registry, { limit: 1 });
+  assert.equal(result.mutations.length, 2);
+  assert.ok(result.mutations.every(({ result: status }) => status === "red"));
 });
 
 test("detects a source marker removed from a real temporary copy", () => {

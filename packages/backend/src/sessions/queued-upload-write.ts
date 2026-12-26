@@ -49,7 +49,6 @@ export function registerWriteGuards(database: DatabaseSync): void {
 }
 
 /** The exact receipt and single-use permission are bound at the SQL mutation. */
-/* write-port: queued-upload-evidence */
 export function writeQueuedUploadEvidence(
   database: DatabaseSync,
   evidence: UploadEvidence,

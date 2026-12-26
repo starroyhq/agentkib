@@ -298,7 +298,7 @@ export function observeControlReceipt(database: DatabaseSync, requestId: string,
     return { receipt: { found: false as const, requestId }, hasClaim: false };
   const row = database
     .prepare(
-      "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
+      "SELECT session_id,fingerprint,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
     )
     .get(requestId) as ReceiptRow | undefined;
   if (!row || row.device_id !== deviceId)

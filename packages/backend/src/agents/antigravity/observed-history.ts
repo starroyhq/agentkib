@@ -46,6 +46,7 @@ export function observedAntigravityInput(
   }
   return { content: undefined };
 }
+export const observedInput=(d:string,s:string)=>(r:string,t:string)=>observedAntigravityInput(d,s,r,t)?.content;
 export function verifiedObservedHistory(
   read: { items: Item[]; current(): boolean } | undefined,
   verify: () => void,

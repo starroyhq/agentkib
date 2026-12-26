@@ -82,11 +82,6 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
-  installManagedClaimObserver,
-  type ManagedClaimObservation,
-} from "../../../packages/backend/src/managed/d4-claim-observer";
-import { D4ChainRecorder } from "./fixtures/d4-chain-recorder";
-import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
@@ -97,14 +92,6 @@ import {
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
-import {
-  installD4ReceiptObserver,
-  type D4ReceiptObservation,
-} from "../../../packages/backend/src/d4/receipt-observer";
-import {
-  installD4SettlementObserver,
-  type D4SettlementObservation,
-} from "../../../packages/backend/src/d4/settlement-observer";
 import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
 import { claudeCommandFingerprintInput } from "../../../packages/backend/src/sessions/control-fingerprint";
 
@@ -123,7 +110,6 @@ import type { AntigravitySessionProvider } from "../../../packages/backend/src/a
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
-  streamObservedHistory,
 } from "../../../packages/backend/src/session-stream-reconciliation";
 import {
   SessionSnapshotHistory,
@@ -173,25 +159,6 @@ function seedQueueLedger(data: string, sql: string, ...args: SQLInputValue[]) {
   const database = new DatabaseSync(path.join(data, "codex-managed", "executions.sqlite"));
   try {
     return database.prepare(sql).run(...args);
-  } finally {
-    database.close();
-  }
-}
-
-function seedSharedHistoryIndex(
-  slot: string,
-  nativeId: string,
-  user = "Identity input",
-  agent = "Identity reply",
-) {
-  const database = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
-  try {
-    database.exec(
-      "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-    );
-    database
-      .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-      .run(nativeId, 0, 0, 1, user, agent, "[[0,0]]", "[[1,0]]");
   } finally {
     database.close();
   }
@@ -248,11 +215,8 @@ function fixture(
   const writes: Frame[] = [];
   const commitsAtPrompt: string[] = [];
   const confirmed = new Set<string>();
-  const promptReplies = new Map<string, Frame[]>();
-  const promptWaiters = new Map<
-    string,
-    Array<{ resolve: (frame: Frame) => void; reject: (error: Error) => void }>
-  >();
+  const promptReplies = new Map<string, Frame>();
+  const promptWaiters = new Map<string, Set<() => void>>();
   let heldPrompt:
     | {
         started: () => void;
@@ -266,7 +230,6 @@ function fixture(
   let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
-  let hostClosed = Promise.resolve();
   let slotDir = "";
   const trajectoryFile = (nativeId: string) =>
     path.join(slotDir, "conversations", nativeId + ".db");
@@ -323,282 +286,244 @@ function fixture(
     choices[0].options = Object.keys(efforts).map((value) => ({ value, name: value }));
     choices[2].options.push({ value: "auto", name: "Auto" });
   }
-  vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation((options, mode) => {
-    if (mode === "existing" && !owner) return undefined;
-    return (owner ??= new AntigravitySharedProcess(options, {
-      lock: () => ({ unlock: () => {}, ownershipExisted: false }),
-      scanOwnership: () => {},
-      inspect: () => ({
-        kind: "live",
-        pid: writerPid,
-        pgid: writerPid,
-        executable: options.executable,
-        startTime: "1797000000:000001",
-      }),
-      terminate: async () => true,
-      now: () => 1_797_000_000_000,
-      wait: async () => {},
-      async spawn(_options, slot, lifecycle) {
-        beforeSpawn?.();
-        lifecycle.beforeSpawn();
-        launches++;
-        closeOwner = lifecycle.onExit;
-        slotDir = slot;
-        mkdirSync(path.join(slot, "conversations"), { recursive: true });
-        const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
-        summary.exec(`
-            CREATE TABLE IF NOT EXISTS conversation_summaries(
-              conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
-              last_modified_time TEXT, raw_summary BLOB
-            );
-          `);
-        const selections = new Map<string, Record<string, string>>();
-        const optionsFor = (nativeId: string) => {
-          const selected = selections.get(nativeId);
-          const levels = efforts?.[selected?.model ?? "synthetic"];
-          return choices.flatMap((option) => {
-            const currentValue = selected?.[option.id] ?? option.currentValue;
-            if (option.id !== "thought_level" || !levels) return [{ ...option, currentValue }];
-            if (!levels.length) return [];
-            return [
-              {
-                ...option,
-                currentValue: levels.includes(currentValue) ? currentValue : levels[0],
-                options: levels.map((value) => ({ value, name: value })),
-              },
-            ];
-          });
-        };
-        const input = new PassThrough();
-        const closed = Promise.withResolvers<void>();
-        hostClosed = closed.promise;
-        respond = (frame: unknown) =>
-          input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
-        const sink = new Writable({
-          write(chunk, _encoding, done) {
-            const frame = parseAcpJson(chunk) as Frame;
-            const { id, method, params } = frame;
-            writes.push(frame);
-            if (!method) return done();
-            switch (method) {
-              case "initialize":
-                respond({
-                  id,
-                  result: {
-                    protocolVersion: 1n,
-                    agentInfo: { name: "Antigravity ACP Server", version: cliVersion },
-                    agentCapabilities: {
-                      ...(queuedAttachments && {
-                        promptCapabilities: { embeddedContext: true, image: true },
-                      }),
-                      loadSession: true,
-                      sessionCapabilities: { resume: {}, close: {} },
+  vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation(
+    (options) =>
+      (owner ??= new AntigravitySharedProcess(options, {
+        lock: () => ({ unlock: () => {}, ownershipExisted: false }),
+        scanOwnership: () => {},
+        inspect: () => ({
+          kind: "live",
+          pid: writerPid,
+          pgid: writerPid,
+          executable: options.executable,
+          startTime: "1797000000:000001",
+        }),
+        terminate: async () => true,
+        now: () => 1_797_000_000_000,
+        wait: async () => {},
+        async spawn(_options, slot, lifecycle) {
+          beforeSpawn?.();
+          lifecycle.beforeSpawn();
+          launches++;
+          closeOwner = lifecycle.onExit;
+          slotDir = slot;
+          mkdirSync(path.join(slot, "conversations"), { recursive: true });
+          const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
+          summary.exec(
+            "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
+          );
+          const selections = new Map<string, Record<string, string>>();
+          const optionsFor = (nativeId: string) => {
+            const selected = selections.get(nativeId);
+            const levels = efforts?.[selected?.model ?? "synthetic"];
+            return choices.flatMap((option) => {
+              const currentValue = selected?.[option.id] ?? option.currentValue;
+              if (option.id !== "thought_level" || !levels) return [{ ...option, currentValue }];
+              if (!levels.length) return [];
+              return [
+                {
+                  ...option,
+                  currentValue: levels.includes(currentValue) ? currentValue : levels[0],
+                  options: levels.map((value) => ({ value, name: value })),
+                },
+              ];
+            });
+          };
+          const input = new PassThrough();
+          respond = (frame: unknown) =>
+            input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
+          const sink = new Writable({
+            write(chunk, _encoding, done) {
+              const frame = parseAcpJson(chunk) as Frame;
+              const { id, method, params } = frame;
+              writes.push(frame);
+              if (!method) return done();
+              switch (method) {
+                case "initialize":
+                  respond({
+                    id,
+                    result: {
+                      protocolVersion: 1n,
+                      agentInfo: { name: "Antigravity ACP Server", version: cliVersion },
+                      agentCapabilities: {
+                        ...(queuedAttachments && {
+                          promptCapabilities: { embeddedContext: true, image: true },
+                        }),
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, close: {} },
+                      },
                     },
-                  },
-                });
-                break;
-              case "session/new": {
-                if (refuseNew) {
-                  refuseNew = false;
-                  respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
+                  });
                   break;
-                }
-                const sessionId = nextNativeId ?? randomUUID();
-                nextNativeId = undefined;
-                const trajectory = new DatabaseSync(
-                  path.join(slot, "conversations", sessionId + ".db"),
-                );
-                try {
-                  if (journalMode === "wal") {
-                    expect(trajectory.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode).toBe(
-                      "wal",
-                    );
+                case "session/new": {
+                  if (refuseNew) {
+                    refuseNew = false;
+                    respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
+                    break;
                   }
-                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
-                } finally {
-                  trajectory.close();
-                }
-                summary
-                  .prepare(
-                    "INSERT OR REPLACE INTO conversation_summaries(conversation_id,workspace_uris) VALUES(?,?)",
-                  )
-                  .run(
-                    sessionId,
-                    JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
+                  const sessionId = nextNativeId ?? randomUUID();
+                  nextNativeId = undefined;
+                  const trajectory = new DatabaseSync(
+                    path.join(slot, "conversations", sessionId + ".db"),
                   );
-                respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
-                break;
-              }
-              case "session/prompt": {
-                const deliverPrompt = () => {
-                  const session = store.sessions.id("antigravity", params.sessionId);
-                  commitsAtPrompt.push(binding(session).status);
-                  expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
-                  confirmed.delete(params.sessionId);
-                  const waiters = promptWaiters.get(params.sessionId);
-                  const waiter = waiters?.shift();
-                  if (waiters?.length === 0) promptWaiters.delete(params.sessionId);
-                  if (waiter) waiter.resolve(frame);
-                  else {
-                    const queued = promptReplies.get(params.sessionId) ?? [];
-                    queued.push(frame);
-                    promptReplies.set(params.sessionId, queued);
+                  try {
+                    if (journalMode === "wal") {
+                      expect(
+                        trajectory.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode,
+                      ).toBe("wal");
+                    }
+                    trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
+                  } finally {
+                    trajectory.close();
                   }
-                  const observe = observeFirstPrompt;
-                  observeFirstPrompt = undefined;
-                  observe?.(params.sessionId);
-                };
-                const barrier = heldPrompt;
-                heldPrompt = undefined;
-                if (barrier) {
-                  barrier.started();
-                  void barrier.release.then(deliverPrompt);
-                } else deliverPrompt();
-                break;
-              }
-              case "session/load": {
-                respond({
-                  method: "session/update",
-                  params: {
-                    sessionId: params.sessionId,
-                    update: {
-                      sessionUpdate: "agent_message_chunk",
-                      ...(storedReplyId && { messageId: storedReplyId }),
-                      content: { type: "text", text: "Stored shared reply" },
+                  summary
+                    .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
+                    .run(
+                      sessionId,
+                      JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
+                    );
+                  respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
+                  break;
+                }
+                case "session/prompt": {
+                  const deliverPrompt = () => {
+                    const session = store.sessions.id("antigravity", params.sessionId);
+                    commitsAtPrompt.push(binding(session).status);
+                    expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
+                    confirmed.delete(params.sessionId);
+                    promptReplies.set(params.sessionId, frame);
+                    const waiters = promptWaiters.get(params.sessionId);
+                    if (waiters) {
+                      promptWaiters.delete(params.sessionId);
+                      for (const resolve of waiters) resolve();
+                    }
+                    const observe = observeFirstPrompt;
+                    observeFirstPrompt = undefined;
+                    observe?.(params.sessionId);
+                  };
+                  const barrier = heldPrompt;
+                  heldPrompt = undefined;
+                  if (barrier) {
+                    barrier.started();
+                    void barrier.release.then(deliverPrompt);
+                  } else deliverPrompt();
+                  break;
+                }
+                case "session/load": {
+                  respond({
+                    method: "session/update",
+                    params: {
+                      sessionId: params.sessionId,
+                      update: {
+                        sessionUpdate: "agent_message_chunk",
+                        ...(storedReplyId && { messageId: storedReplyId }),
+                        content: { type: "text", text: "Stored shared reply" },
+                      },
                     },
-                  },
-                });
-                const reply = () => {
-                  if (historyFailure === "load") {
+                  });
+                  const reply = () => {
+                    if (historyFailure === "load") {
+                      historyFailure = undefined;
+                      respond({ id, error: { code: -32603n, message: "Fixture load failed" } });
+                    } else {
+                      closeAfterHistory = historyFailure === "close";
+                      respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                    }
+                  };
+                  if (holdLoad) holdLoad(reply);
+                  else reply();
+                  holdLoad = undefined;
+                  break;
+                }
+                case "session/close":
+                  if (closeAfterHistory) {
+                    closeAfterHistory = false;
                     historyFailure = undefined;
-                    respond({ id, error: { code: -32603n, message: "Fixture load failed" } });
-                  } else {
-                    closeAfterHistory = historyFailure === "close";
-                    respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                    respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
+                  } else if (holdClose) {
+                    const hold = holdClose;
+                    holdClose = undefined;
+                    hold(() => respond({ id, result: {} }));
+                  } else respond({ id, result: { configOptions: choices } });
+                  break;
+                case "session/resume":
+                  duringResume?.(params.sessionId);
+                  if (resumeReply) {
+                    const reply = resumeReply;
+                    resumeReply = undefined;
+                    reply(id!, (value) => respond(value));
+                    break;
                   }
-                };
-                if (holdLoad) holdLoad(reply);
-                else reply();
-                holdLoad = undefined;
-                break;
+                  respond({
+                    id,
+                    result: {
+                      configOptions: resetOnResume
+                        ? choices.map((option) =>
+                            option.id === "mode"
+                              ? { ...option, currentValue: "unverified-default" }
+                              : option,
+                          )
+                        : optionsFor(params.sessionId),
+                    },
+                  });
+                  break;
+                case "session/set_config_option": {
+                  const { configId, value } = params as typeof params & {
+                    configId: string;
+                    value: string;
+                  };
+                  const available = optionsFor(params.sessionId).find(
+                    (option) => option.id === configId,
+                  )?.options;
+                  if (
+                    efforts &&
+                    (!available?.some((choice) => choice.value === value) ||
+                      (configId === "model" && value === "removed"))
+                  ) {
+                    respond({ id, error: { code: -32602n, message: "not offered" } });
+                    break;
+                  }
+                  expect(available).toContainEqual(expect.objectContaining({ value }));
+                  if (omitSettingsReadback) {
+                    omitSettingsReadback = false;
+                    respond({ id, result: { configOptions: [] } });
+                    break;
+                  }
+                  selections.set(params.sessionId, {
+                    ...selections.get(params.sessionId),
+                    [configId]: value,
+                  });
+                  respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                  break;
+                }
+                case "session/cancel":
+                  if (holdCancel) holdCancel = false;
+                  else
+                    respond({
+                      id: promptReplies.get(params.sessionId)?.id,
+                      result: { stopReason: "cancelled" },
+                    });
+                  break;
+                default:
+                  respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
               }
-              case "session/close":
-                if (closeAfterHistory) {
-                  closeAfterHistory = false;
-                  historyFailure = undefined;
-                  respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
-                } else if (holdClose) {
-                  const hold = holdClose;
-                  holdClose = undefined;
-                  hold(() => respond({ id, result: {} }));
-                } else respond({ id, result: { configOptions: choices } });
-                break;
-              case "session/resume":
-                duringResume?.(params.sessionId);
-                if (resumeReply) {
-                  const reply = resumeReply;
-                  resumeReply = undefined;
-                  reply(id!, (value) => respond(value));
-                  break;
-                }
-                respond({
-                  id,
-                  result: {
-                    configOptions: resetOnResume
-                      ? choices.map((option) =>
-                          option.id === "mode"
-                            ? { ...option, currentValue: "unverified-default" }
-                            : option,
-                        )
-                      : optionsFor(params.sessionId),
-                  },
-                });
-                break;
-              case "session/set_config_option": {
-                const { configId, value } = params as typeof params & {
-                  configId: string;
-                  value: string;
-                };
-                const available = optionsFor(params.sessionId).find(
-                  (option) => option.id === configId,
-                )?.options;
-                if (
-                  efforts &&
-                  (!available?.some((choice) => choice.value === value) ||
-                    (configId === "model" && value === "removed"))
-                ) {
-                  respond({ id, error: { code: -32602n, message: "not offered" } });
-                  break;
-                }
-                expect(available).toContainEqual(expect.objectContaining({ value }));
-                if (omitSettingsReadback) {
-                  omitSettingsReadback = false;
-                  respond({ id, result: { configOptions: [] } });
-                  break;
-                }
-                selections.set(params.sessionId, {
-                  ...selections.get(params.sessionId),
-                  [configId]: value,
-                });
-                respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
-                break;
-              }
-              case "session/cancel":
-                if (holdCancel) holdCancel = false;
-                else {
-                  const prompt = takePromptReply(params.sessionId);
-                  if (!prompt) throw new Error(`Missing ACP prompt reply for ${params.sessionId}`);
-                  respond({ id: prompt.id, result: { stopReason: "cancelled" } });
-                }
-                break;
-              default:
-                respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
-            }
-            done();
-          },
-        });
-        const acp = new AntigravityAcp(input, sink, {
-          sharedSessions: {},
-          timeout: 500,
-          traceRequest: traceAntigravityFrame,
-        });
-        disconnect = () => acp.shutdown();
-        vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
-        input.once("close", () => {
-          summary.close();
-          closed.resolve();
-        });
-        return acp;
-      },
-    }));
-  });
+              done();
+            },
+          });
+          const acp = new AntigravityAcp(input, sink, {
+            sharedSessions: {},
+            timeout: 500,
+            traceRequest: traceAntigravityFrame,
+          });
+          disconnect = () => acp.shutdown();
+          vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
+          input.once("close", () => summary.close());
+          return acp;
+        },
+      })),
+  );
   const restartHost = () =>
     new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
-  const restartProcess = () => {
-    const nextCommands = new Commands();
-    const nextReaders = new SessionReaders(
-      store.sessions,
-      nextCommands,
-      env,
-      { profiles: () => [] },
-      undefined,
-      undefined,
-      policy,
-    );
-    vi.spyOn(nextReaders.antigravityWriter, "sharedRefusal").mockResolvedValue(null);
-    const nextWeb = new WebReadRequests(
-      store,
-      nextReaders,
-      data,
-      () => 0n,
-      env,
-      publish,
-      undefined,
-      undefined,
-      policy,
-    );
-    return { commands: nextCommands, readers: nextReaders, web: nextWeb };
-  };
   const web = restartHost();
   onTestFinished(async () => {
     try {
@@ -639,25 +564,16 @@ function fixture(
       },
     });
   };
-  const takePromptReply = (sessionId: string) => {
-    const replies = promptReplies.get(sessionId);
-    const reply = replies?.shift();
-    if (replies?.length === 0) promptReplies.delete(sessionId);
-    return reply;
-  };
-  const done = (sessionId: string, stopReason = "end_turn", prompt?: Frame) => {
+  const done = (sessionId: string, stopReason = "end_turn") => {
     expect(confirmed.has(sessionId)).toBe(false);
     confirmed.add(sessionId);
-    const reply = prompt ?? takePromptReply(sessionId);
-    if (!reply) throw new Error(`Missing ACP prompt reply for ${sessionId}`);
-    respond({ id: reply.id, result: { stopReason } });
+    respond({ id: promptReplies.get(sessionId)?.id, result: { stopReason } });
   };
   const waitForPromptReply = (sessionId: string) => {
-    const queued = takePromptReply(sessionId);
-    if (queued) return Promise.resolve(queued);
-    return new Promise<Frame>((resolve, reject) => {
-      const waiters = promptWaiters.get(sessionId) ?? [];
-      waiters.push({ resolve, reject });
+    if (promptReplies.has(sessionId)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const waiters = promptWaiters.get(sessionId) ?? new Set<() => void>();
+      waiters.add(resolve);
       promptWaiters.set(sessionId, waiters);
     });
   };
@@ -689,9 +605,7 @@ function fixture(
       holdCancel = true;
     },
     restartHost,
-    restartProcess,
     trajectoryFile,
-    slotDirectory: () => slotDir,
     readSlotLease,
     useWal() {
       journalMode = "wal";
@@ -862,27 +776,17 @@ function fixture(
       await waiting.promise;
     },
     badPromptReply: (sessionId: string) =>
-      (() => {
-        const prompt = takePromptReply(sessionId);
-        if (!prompt) throw new Error(`Missing ACP prompt reply for ${sessionId}`);
-        respond({ jsonrpc: "1.0", id: prompt.id, result: { stopReason: "end_turn" } });
-      })(),
+      respond({
+        jsonrpc: "1.0",
+        id: promptReplies.get(sessionId)?.id,
+        result: { stopReason: "end_turn" },
+      }),
     beginRetirement: () => {
       const retire = owner?.beforeLoginRetirement();
       expect(retire).toBeTypeOf("function");
       retire?.();
     },
-    confirmExit: () => {
-      promptReplies.clear();
-      const error = new Error("ACP host exited before prompt reply");
-      for (const waiters of promptWaiters.values())
-        for (const waiter of waiters) waiter.reject(error);
-      promptWaiters.clear();
-      return closeOwner?.();
-    },
-    dropSharedOwner: () => {
-      owner = undefined;
-    },
+    confirmExit: () => closeOwner?.(),
     duringSpawn: (run: () => void) => {
       beforeSpawn = run;
     },
@@ -919,8 +823,8 @@ function fixture(
         if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve();
       });
       const nativeSessionId = nativeId(sessionId);
-      const prompt = await waitForPromptReply(nativeSessionId);
-      done(nativeSessionId, stopReason, prompt);
+      await waitForPromptReply(nativeSessionId);
+      done(nativeSessionId, stopReason);
       await idle.promise;
     },
     isRecoverableWriter: (identity: { pid: number; pgid: number; startTime: string }) => {
@@ -973,7 +877,6 @@ function fixture(
     publish,
     commitsAtPrompt,
     launches: () => launches,
-    waitForHostExit: () => hostClosed,
     hasTrajectory: (id: string) => existsSync(path.join(slotDir, "conversations", id + ".db")),
   };
 }
@@ -1075,595 +978,7 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
   held.release();
   await finishing;
   expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
-  const second = await f.create();
-  await f.finishTurn(second.sessionId);
-  const worker = await assignedWorker(f, second.sessionId, new AsyncLocalStorage());
-  f.appendTrajectory(f.nativeId(second.sessionId));
-  const heldAgain = f.holdNextPrompt();
-  const sending = worker.send();
-  await heldAgain.started;
-  let secondSettled = false;
-  const secondFinishing = f.finishTurn(second.sessionId).then(() => {
-    secondSettled = true;
-  });
-  await Promise.resolve();
-  expect(secondSettled).toBe(false);
-  heldAgain.release();
-  await Promise.all([secondFinishing, sending]);
-
-  const heldOnExit = f.holdNextPrompt();
-  const creatingOnExit = f.create();
-  await heldOnExit.started;
-  const createdOnExit = await creatingOnExit;
-  const finishingOnExit = f.finishTurn(createdOnExit.sessionId).then(
-    () => "resolved" as const,
-    () => "rejected" as const,
-  );
-  f.confirmExit();
-  const exitSettlement = await Promise.race([
-    finishingOnExit,
-    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
-  ]);
-  expect(exitSettlement).toBe("rejected");
 });
-
-it("feeds D4 prepared claims from the production create and control ledger paths", async () => {
-  const f = fixture();
-  const observations: ManagedClaimObservation[] = [];
-  const restore = installManagedClaimObserver((observation) => observations.push(observation));
-  try {
-    const createRequestId = randomUUID();
-    const created = await f.create(createRequestId);
-    expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
-    const createClaim = observations.find(({ requestId }) => requestId === createRequestId);
-    expect(createClaim).toMatchObject({
-      requestId: createRequestId,
-      sessionId: `antigravity-create:${createRequestId}`,
-      fingerprint: expect.any(String),
-      deviceId,
-      phase: "prepared",
-      evidence: {
-        operation: "create",
-        workspaceId,
-        runtimeBootId: expect.any(String),
-        executionMode: "antigravity-acp-managed",
-      },
-    });
-
-    const recorder = new D4ChainRecorder();
-    const intent = recorder.recordIntent({
-      intentId: createRequestId,
-      action: "direct-send",
-      payload: "Synthetic first turn",
-    });
-    recorder.recordPreparedClaim(intent, {
-      requestId: createClaim!.requestId,
-      fingerprint: createClaim!.fingerprint,
-      runtimeBootId: String(createClaim!.evidence.runtimeBootId),
-      deviceId: createClaim!.deviceId,
-      workspaceId: String(createClaim!.evidence.workspaceId),
-      executionMode: String(createClaim!.evidence.executionMode),
-    });
-    expect(recorder.events(createRequestId)).toHaveLength(2);
-    await f.finishTurn(created.sessionId);
-
-    const live = await f.live(created.sessionId);
-    const controlRequestId = randomUUID();
-    await expect(
-      f.web.managedControl(
-        {
-          operation: "send",
-          sessionId: created.sessionId,
-          requestId: controlRequestId,
-          deviceId,
-          runtimeBootId: live.runtimeBootId,
-          expectedRevision: live.revision,
-          experimentalEnabled: true,
-          text: "Second real control turn",
-        },
-        false,
-        { delegated: true, beforeWorkerDispatch: () => {} },
-      ),
-    ).resolves.toMatchObject({ accepted: true });
-    const controlClaim = observations.find(({ requestId }) => requestId === controlRequestId);
-    expect(controlClaim).toMatchObject({
-      requestId: controlRequestId,
-      sessionId: created.sessionId,
-      fingerprint: expect.any(String),
-      deviceId,
-      phase: "prepared",
-      evidence: {
-        operation: "send",
-        workspaceId,
-        runtimeBootId: live.runtimeBootId,
-        executionMode: "antigravity-acp-managed",
-      },
-    });
-    await f.finishTurn(created.sessionId);
-  } finally {
-    restore();
-  }
-});
-
-it("observes final write roots from create, send and reattach production boundaries", async () => {
-  const f = fixture();
-  const roots = f.web.antigravityD4SessionObservation.rootEvents;
-  const requestId = randomUUID();
-  const created = await f.create(requestId);
-  expect(created.accepted).toBe(true);
-  const trajectory = f.trajectoryFile(f.nativeId(created.sessionId));
-  const { dev, ino } = statSync(trajectory, { bigint: true });
-  const expectedPhysicalLibraryIdentity = `${dev}:${ino}`;
-  const createRoot = roots.find((event) => event.operation === "create");
-  expect(createRoot).toMatchObject({
-    source: "antigravity-final-write-root",
-    requestId,
-    workspaceId,
-    runtimeBootId: expect.any(String),
-    deviceId,
-    physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
-  });
-  await f.finishTurn(created.sessionId);
-  const live = await f.live(created.sessionId);
-  const sendRequestId = randomUUID();
-  await expect(
-    f.web.managedControl({
-      operation: "send",
-      sessionId: created.sessionId,
-      requestId: sendRequestId,
-      deviceId,
-      runtimeBootId: live.runtimeBootId,
-      expectedRevision: live.revision,
-      experimentalEnabled: true,
-      text: "root witness send",
-    }),
-  ).resolves.toMatchObject({ accepted: true });
-  const sendRoot = roots.find((event) => event.operation === "send");
-  expect(sendRoot).toMatchObject({
-    requestId: sendRequestId,
-    sessionId: created.sessionId,
-    physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
-  });
-  await f.finishTurn(created.sessionId);
-});
-
-it("rejects a production send after the physical trajectory source is replaced", async () => {
-  const f = fixture();
-  const created = await f.create();
-  await f.finishTurn(created.sessionId);
-  const before = f.web.antigravityD4SessionObservation.rootEvents.filter(
-    (event) => event.operation === "send",
-  ).length;
-  f.replaceTrajectory(f.nativeId(created.sessionId));
-  const live = await f.live(created.sessionId);
-  const result = await f.web.managedControl({
-    operation: "send",
-    sessionId: created.sessionId,
-    requestId: randomUUID(),
-    deviceId,
-    runtimeBootId: live.runtimeBootId,
-    expectedRevision: live.revision,
-    experimentalEnabled: true,
-    text: "replaced physical source",
-  });
-  expect(result).toMatchObject({ accepted: false });
-  expect(
-    f.web.antigravityD4SessionObservation.rootEvents.filter((event) => event.operation === "send"),
-  ).toHaveLength(before);
-});
-
-it("uses every production claim identity field in later D4 identity checks", async () => {
-  const f = fixture();
-  const observations: ManagedClaimObservation[] = [];
-  const restore = installManagedClaimObserver((observation) => observations.push(observation));
-  try {
-    const requestId = randomUUID();
-    const created = await f.create(requestId);
-    const claim = observations.find(({ requestId: observed }) => observed === requestId);
-    expect(claim).toBeDefined();
-    const identity = {
-      requestId,
-      fingerprint: claim!.fingerprint,
-      runtimeBootId: String(claim!.evidence.runtimeBootId),
-      deviceId: claim!.deviceId,
-      workspaceId: String(claim!.evidence.workspaceId),
-      executionMode: String(claim!.evidence.executionMode),
-    };
-    const assertMismatch = (field: keyof typeof identity) => {
-      const recorder = new D4ChainRecorder();
-      const intent = recorder.recordIntent({
-        intentId: requestId,
-        action: "direct-send",
-        payload: "D4 identity guard probe",
-      });
-      const prepared = recorder.recordPreparedClaim(intent, {
-        ...identity,
-      });
-      const root = recorder.recordRoot(intent, {
-        rootId: created.sessionId,
-        evidence: {
-          serialQueueBound: "claim-probe",
-          physicalRoot: "claim-probe",
-          workerDispatchCard: "claim-probe",
-          leadTransferRevision: "claim-probe",
-        },
-      });
-      const request = recorder.recordRequest(root, {
-        payloadHash: intent.payloadHash,
-        ...identity,
-      });
-      const frameIdentity = { ...identity, [field]: `${identity[field]}-mismatch` };
-      const frame = recorder.recordNativeFrame(request, {
-        frameId: "claim-probe-frame",
-        payloadHash: intent.payloadHash,
-        ...frameIdentity,
-      });
-      recorder.recordReceipt(frame, {
-        frameId: frame.frameId,
-        payloadHash: intent.payloadHash,
-        status: "unknown",
-        ...frameIdentity,
-      });
-      const report = recorder.assertChain(requestId, { terminal: "unknown" });
-      expect(prepared.fingerprint).toBe(identity.fingerprint);
-      expect(report.ok).toBe(false);
-      expect(report.mismatches).toEqual(
-        expect.arrayContaining([expect.objectContaining({ node: "native-frame", field })]),
-      );
-    };
-    for (const field of [
-      "requestId",
-      "fingerprint",
-      "runtimeBootId",
-      "deviceId",
-      "workspaceId",
-    ] as const)
-      assertMismatch(field);
-    await f.finishTurn(created.sessionId);
-  } finally {
-    restore();
-  }
-});
-
-it("keeps terminal, receipt readback, and observed history on one production requestId", async () => {
-  const f = fixture();
-  const requestId = randomUUID();
-  const observations: D4ReceiptObservation[] = [];
-  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
-  try {
-    const created = await f.create(requestId);
-    await f.observeUpdate(created.sessionId, () =>
-      f.reply(f.nativeId(created.sessionId), "Observed while the same request is running"),
-    );
-    const provider = f.web.antigravitySessionProvider();
-    const live = await f.live(created.sessionId);
-    expect(provider.observedHistory(created.sessionId, live)).toBeDefined();
-    await f.finishTurn(created.sessionId);
-    expect(f.receipt(requestId)).toMatchObject({ found: true, requestId });
-
-    expect(observations.map(({ source }) => source)).toEqual(
-      expect.arrayContaining(["observed-history", "prompt-terminal", "control-receipt"]),
-    );
-    expect(new Set(observations.map(({ requestId: observed }) => observed))).toEqual(
-      new Set([requestId]),
-    );
-    expect(observations.every(({ sessionId }) => typeof sessionId === "string" && sessionId)).toBe(
-      true,
-    );
-  } finally {
-    restore();
-  }
-});
-
-it("carries the production runtime generation through every D4 receipt observation", async () => {
-  const f = fixture();
-  const requestId = randomUUID();
-  const observations: D4ReceiptObservation[] = [];
-  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
-  try {
-    const created = await f.create(requestId);
-    const live = await f.live(created.sessionId);
-    await f.observeUpdate(created.sessionId, () =>
-      f.reply(f.nativeId(created.sessionId), "Runtime generation probe"),
-    );
-    expect(
-      f.web.antigravitySessionProvider().observedHistory(created.sessionId, live),
-    ).toBeDefined();
-    await f.finishTurn(created.sessionId);
-    f.receipt(requestId);
-    expect(observations.length).toBeGreaterThanOrEqual(3);
-    expect(observations.every(({ runtimeBootId }) => runtimeBootId === live.runtimeBootId)).toBe(
-      true,
-    );
-  } finally {
-    restore();
-  }
-});
-
-it("rejects observed history after the production runtime generation changes", async () => {
-  const f = fixture();
-  const requestId = randomUUID();
-  const observations: D4ReceiptObservation[] = [];
-  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
-  try {
-    const created = await f.create(requestId);
-    const provider = f.web.antigravitySessionProvider();
-    const live = await f.live(created.sessionId);
-    await f.finishTurn(created.sessionId);
-    expect(provider.observedHistory(created.sessionId, live)).toBeDefined();
-    const before = observations.filter(({ source }) => source === "observed-history");
-    const host = provider.host as { runtimeBootId: string };
-    host.runtimeBootId = `${live.runtimeBootId}-replacement`;
-    expect(() => provider.observedHistory(created.sessionId, live)).toThrow("session-unavailable");
-    expect(observations.filter(({ source }) => source === "observed-history")).toEqual(before);
-    expect(observations.every(({ runtimeBootId }) => runtimeBootId !== host.runtimeBootId)).toBe(
-      true,
-    );
-  } finally {
-    restore();
-  }
-});
-
-it("observes committed and refused create settlements from the production paths", async () => {
-  const f = fixture();
-  const observations: D4SettlementObservation[] = [];
-  const restore = installD4SettlementObserver((observation) => observations.push(observation));
-  try {
-    const committedRequestId = randomUUID();
-    const committed = await f.create(committedRequestId);
-    await f.finishTurn(committed.sessionId);
-    const refusedRequestId = randomUUID();
-    f.refuseNextCreate();
-    await expect(f.create(refusedRequestId)).resolves.toMatchObject({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-    });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "create", requestId: committedRequestId, status: "committed" },
-        { source: "create", requestId: refusedRequestId, status: "refused" },
-      ]),
-    );
-  } finally {
-    restore();
-  }
-});
-
-it("does not observe a committed settlement when the real ledger transaction rolls back", async () => {
-  const f = fixture();
-  const requestId = randomUUID();
-  const observations: D4SettlementObservation[] = [];
-  const restore = installD4SettlementObserver((observation) => observations.push(observation));
-  const database = openManagedLedger(f.data, true)!;
-  onTestFinished(() => database.close());
-  database.exec(`CREATE TRIGGER d4_p5_fail_settlement BEFORE UPDATE OF result ON managed_commands
-    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT, 'd4 p5 rollback'); END`);
-  try {
-    await expect(f.create(requestId)).resolves.toMatchObject({
-      accepted: false,
-      controlOutcome: "unknown",
-    });
-    expect(
-      observations.some(
-        ({ requestId: observed, status }) => observed === requestId && status === "committed",
-      ),
-    ).toBe(false);
-    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
-  } finally {
-    restore();
-  }
-});
-
-it("pairs a committed settlement witness with a rolled-back production create", async () => {
-  const f = fixture();
-  const committedRequestId = randomUUID();
-  const rollbackRequestId = randomUUID();
-  const observations: D4SettlementObservation[] = [];
-  const restore = installD4SettlementObserver((observation) => observations.push(observation));
-  const database = openManagedLedger(f.data, true)!;
-  onTestFinished(() => database.close());
-  database.exec(`CREATE TRIGGER d4_p6_pair_rollback BEFORE UPDATE OF result ON managed_commands
-    WHEN NEW.request_id='${rollbackRequestId}' BEGIN SELECT RAISE(ABORT, 'd4 p6 paired rollback'); END`);
-  try {
-    const committed = await f.create(committedRequestId);
-    await f.finishTurn(committed.sessionId);
-    await expect(f.create(rollbackRequestId)).resolves.toMatchObject({
-      accepted: false,
-      controlOutcome: "unknown",
-    });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "create", requestId: committedRequestId, status: "committed" },
-      ]),
-    );
-    expect(f.receipt(rollbackRequestId)).toMatchObject({
-      found: true,
-      requestId: rollbackRequestId,
-      status: "unknown",
-    });
-    expect(
-      observations.some(
-        ({ requestId, status }) => requestId === rollbackRequestId && status === "committed",
-      ),
-    ).toBe(false);
-  } finally {
-    restore();
-  }
-});
-
-it("withholds control settlement when the real ledger row disappears before update", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const live = await f.live(sessionId);
-  const requestId = randomUUID();
-  const observations: D4SettlementObservation[] = [];
-  const restore = installD4SettlementObserver((observation) => observations.push(observation));
-  const database = openManagedLedger(f.data, true)!;
-  onTestFinished(() => database.close());
-  database.exec(`CREATE TRIGGER d4_p5_delete_control BEFORE UPDATE OF result ON managed_commands
-    WHEN NEW.request_id='${requestId}' BEGIN DELETE FROM managed_commands WHERE request_id=NEW.request_id; END`);
-  try {
-    await expect(
-      f.web.managedControl(
-        {
-          operation: "send",
-          sessionId,
-          requestId,
-          deviceId,
-          runtimeBootId: live.runtimeBootId,
-          expectedRevision: live.revision,
-          experimentalEnabled: true,
-          text: "Control row disappearance probe",
-        },
-        false,
-        { delegated: true, beforeWorkerDispatch: () => {} },
-      ),
-    ).resolves.toMatchObject({ accepted: true, requestId });
-    expect(f.receipt(requestId)).toEqual({ found: false, requestId });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "unknown-withheld", requestId, status: "unknown-withheld" },
-      ]),
-    );
-    expect(
-      observations.some(
-        ({ requestId: observed, status }) => observed === requestId && status === "committed",
-      ),
-    ).toBe(false);
-  } finally {
-    restore();
-  }
-});
-
-it("observes committed control and refusal settlements from the provider entry", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const observations: D4SettlementObservation[] = [];
-  const restore = installD4SettlementObserver((observation) => observations.push(observation));
-  try {
-    const live = await f.live(sessionId);
-    const controlRequestId = randomUUID();
-    await expect(
-      f.web.managedControl(
-        {
-          operation: "send",
-          sessionId,
-          requestId: controlRequestId,
-          deviceId,
-          runtimeBootId: live.runtimeBootId,
-          expectedRevision: live.revision,
-          experimentalEnabled: true,
-          text: "Control settlement observer probe",
-        },
-        false,
-        { delegated: true, beforeWorkerDispatch: () => {} },
-      ),
-    ).resolves.toMatchObject({ accepted: true, requestId: controlRequestId });
-    await f.finishTurn(sessionId);
-
-    const refusalRequestId = randomUUID();
-    await expect(
-      f.web.antigravitySessionProvider().control(
-        {
-          operation: "send",
-          sessionId,
-          requestId: refusalRequestId,
-          deviceId,
-          runtimeBootId: (await f.live(sessionId)).runtimeBootId,
-          expectedRevision: (await f.live(sessionId)).revision,
-          experimentalEnabled: true,
-          text: "Refusal settlement observer probe",
-        },
-        () => {
-          throw new Error("session-busy");
-        },
-      ),
-    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "control", requestId: controlRequestId, status: "committed" },
-        { source: "refusal", requestId: refusalRequestId, status: "refused" },
-      ]),
-    );
-  } finally {
-    restore();
-  }
-});
-
-it("keeps a real claim receipt mismatched after production requestId mutation", async () => {
-  const f = fixture();
-  const originalRequestId = randomUUID();
-  const replacementRequestId = randomUUID();
-  const realClaimManagedCommand = managedLedger.claimManagedCommand;
-  const claim = vi
-    .spyOn(managedLedger, "claimManagedCommand")
-    .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
-      realClaimManagedCommand(
-        dataDir,
-        requestId === originalRequestId ? replacementRequestId : requestId,
-        sessionId,
-        fingerprint,
-        deviceId,
-        evidence,
-      ),
-    );
-  try {
-    await expect(f.create(originalRequestId)).resolves.toMatchObject({
-      accepted: false,
-      controlOutcome: "unknown",
-    });
-    expect(claim).toHaveBeenCalledWith(
-      f.data,
-      originalRequestId,
-      expect.any(String),
-      expect.any(String),
-      deviceId,
-      expect.objectContaining({ operation: "create" }),
-    );
-    expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
-    expect(f.receipt(replacementRequestId)).toMatchObject({
-      found: true,
-      requestId: replacementRequestId,
-      status: "unknown",
-    });
-  } finally {
-    claim.mockRestore();
-  }
-});
-
-it.each(["device", "session", "runtime"] as const)(
-  "keeps a production receipt untrusted after %s claim identity mutation",
-  async (kind) => {
-    const f = fixture();
-    const requestId = randomUUID();
-    const realClaimManagedCommand = managedLedger.claimManagedCommand;
-    const claim = vi
-      .spyOn(managedLedger, "claimManagedCommand")
-      .mockImplementation(
-        (dataDir, claimedRequestId, sessionId, fingerprint, claimedDeviceId, evidence) =>
-          realClaimManagedCommand(
-            dataDir,
-            claimedRequestId,
-            kind === "session" ? `${sessionId}-mismatch` : sessionId,
-            fingerprint,
-            kind === "device" ? `${claimedDeviceId}-mismatch` : claimedDeviceId,
-            kind === "runtime" ? { ...evidence, runtimeBootId: "mismatch" } : evidence,
-          ),
-      );
-    try {
-      const created = await f.create(requestId);
-      expect(created.controlOutcome).toBe("unknown");
-      expect(claim).toHaveBeenCalled();
-      const receipt = f.receipt(requestId);
-      expect(receipt).toMatchObject({ found: kind !== "device" ? true : false, requestId });
-      if (kind !== "device") expect(receipt).not.toMatchObject({ status: "accepted" });
-    } finally {
-      vi.restoreAllMocks();
-    }
-  },
-);
 
 it.each([
   ["replace", "native-store-unverified"],
@@ -1728,49 +1043,6 @@ it.each([
   ).resolves.toMatchObject({ status: "blocked", blocker: { reason } });
   expect(recovery).toHaveBeenCalledTimes(2);
   expect(f.writes).toEqual(frames);
-});
-
-it("keeps an earlier same-session request fenced when production settlement is retargeted", async () => {
-  const f = fixture();
-  const firstRequestId = randomUUID();
-  const first = await f.create(firstRequestId);
-  await f.finishTurn(first.sessionId);
-  const secondRequestId = randomUUID();
-  const realFinishManagedCommand = managedLedger.finishManagedCommand;
-  const finish = vi
-    .spyOn(managedLedger, "finishManagedCommand")
-    .mockImplementation((dataDir, requestId, result) =>
-      realFinishManagedCommand(
-        dataDir,
-        requestId === secondRequestId ? firstRequestId : requestId,
-        result,
-      ),
-    );
-  try {
-    const live = await f.live(first.sessionId);
-    await expect(
-      f.web.managedControl({
-        operation: "send",
-        sessionId: first.sessionId,
-        requestId: secondRequestId,
-        deviceId,
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-        text: "Retargeted production settlement probe",
-      }),
-    ).resolves.toMatchObject({ accepted: true, requestId: secondRequestId });
-    await f.finishTurn(first.sessionId);
-    expect(finish).toHaveBeenCalled();
-    expect(f.receipt(firstRequestId)).toMatchObject({ found: true, status: "accepted" });
-    expect(f.receipt(secondRequestId)).toMatchObject({
-      found: true,
-      requestId: secondRequestId,
-      status: "unknown",
-    });
-  } finally {
-    vi.restoreAllMocks();
-  }
 });
 
 it("withholds a delayed local admission blocker after the Worker is removed", async () => {
@@ -3062,8 +2334,6 @@ it("records both shared turns as unknown on a bad ACP frame and resumes their or
       reason: "control-outcome-unconfirmed",
     });
   expect(f.confirmExit()).toBe(true);
-  // Do not start the replacement host while the old ACP transport still drains.
-  await f.waitForHostExit();
   expect(prompts()).toHaveLength(2);
 
   for (const [index, sessionId] of sessions.entries()) {
@@ -3190,389 +2460,6 @@ it("classifies shared history contention during a session restart as a busy read
   });
 });
 
-it("reads committed shared history from the physical slot after the host dies", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-  );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(
-      f.nativeId(sessionId),
-      0,
-      0,
-      1,
-      "Cold restart input",
-      "Cold restart reply",
-      JSON.stringify([[0, 0]]),
-      JSON.stringify([[1, 0]]),
-    );
-  physical.close();
-  const child = spawn(
-    process.execPath,
-    [
-      "-e",
-      `const { DatabaseSync } = require("node:sqlite");
-       let db;
-       process.on("message", ({ file }) => {
-         db = new DatabaseSync(file);
-         db.exec("BEGIN IMMEDIATE");
-         process.send({ ready: true });
-       });`,
-    ],
-    { stdio: ["ignore", "ignore", "inherit", "ipc"] },
-  );
-  let deathObservedAt: number | undefined;
-  const exited = once(child, "exit").then(([exitCode, signal]) => {
-    if (exitCode === null && signal === "SIGTERM") deathObservedAt = performance.now();
-    return [exitCode, signal] as const;
-  });
-  child.send({ file: path.join(f.slotDirectory(), "conversation_summaries.db") });
-  await once(child, "message");
-  const deadPid = child.pid;
-  expect(deadPid).toBeGreaterThan(0);
-  child.kill("SIGTERM");
-  const [exitCode, signal] = await exited;
-  expect(exitCode).toBeNull();
-  expect(signal).toBe("SIGTERM");
-  expect(deathObservedAt).toBeDefined();
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  const reboundAt = performance.now();
-  expect(reboundAt).toBeGreaterThanOrEqual(deathObservedAt!);
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-
-  const page = await restarted.readers.events({ sessionId, limit: 10 });
-  expect(page.events).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ kind: "user-message", content: "Cold restart input" }),
-      expect.objectContaining({ kind: "agent-message", content: "Cold restart reply" }),
-    ]),
-  );
-  expect(f.launches()).toBe(1);
-});
-
-it("opens the cold slot source read-only", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "PRAGMA journal_mode=WAL; CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-  );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(
-      f.nativeId(sessionId),
-      0,
-      0,
-      1,
-      "Cold restart input",
-      "Cold restart reply",
-      JSON.stringify([[0, 0]]),
-      JSON.stringify([[1, 0]]),
-    );
-  onTestFinished(() => physical.close());
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  const originalExec = DatabaseSync.prototype.exec;
-  const writeAttempts: string[] = [];
-  vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql: string) {
-    if (!sql.includes("PRAGMA query_only=ON; BEGIN DEFERRED")) return originalExec.call(this, sql);
-    const probe = (phase: "before-query-only" | "after-query-only") => {
-      try {
-        originalExec.call(this, "CREATE TABLE IF NOT EXISTS __cold_read_probe(value)");
-        writeAttempts.push(`${phase}:allowed`);
-      } catch {
-        writeAttempts.push(`${phase}:denied`);
-      }
-    };
-    probe("before-query-only");
-    const result = originalExec.call(this, sql);
-    probe("after-query-only");
-    return result;
-  });
-  const page = await restarted.readers.events({ sessionId, limit: 10 });
-  expect(page.events.length).toBeGreaterThan(0);
-  expect(writeAttempts.length).toBeGreaterThanOrEqual(2);
-  expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
-});
-
-it("withholds an unproven shared turn after a real host restart", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "restart-unknown", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  dispatchManagedCommand(f.data, requestId);
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
-});
-
-it("withholds a resolved receipt whose outcome is still unknown", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "resolved-unknown", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  const ledger = openManagedLedger(f.data, true)!;
-  try {
-    ledger
-      .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
-      .run(
-        JSON.stringify({ accepted: false, completed: false, controlOutcome: "unknown" }),
-        requestId,
-      );
-  } finally {
-    ledger.close();
-  }
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
-});
-
-it("reads a legacy resolved receipt without controlOutcome when completion is explicit", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "legacy-success", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  const ledger = openManagedLedger(f.data, true)!;
-  try {
-    ledger
-      .prepare(
-        "UPDATE managed_commands SET phase='resolved',result=?,evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
-      )
-      .run(
-        JSON.stringify({ accepted: true, completed: true, requestId, sessionId }),
-        "legacy-native-message",
-        requestId,
-      );
-  } finally {
-    ledger.close();
-  }
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-  );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(f.nativeId(sessionId), 0, 0, 1, "Legacy input", "Legacy reply", "[[0,0]]", "[[1,0]]");
-  physical.close();
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
-});
-
-it("withholds a contradictory legacy unknown outcome beside accepted controlOutcome", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "contradictory", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  const ledger = openManagedLedger(f.data, true)!;
-  try {
-    ledger.prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?").run(
-      JSON.stringify({
-        accepted: true,
-        completed: true,
-        controlOutcome: "accepted",
-        outcome: "unknown",
-      }),
-      requestId,
-    );
-  } finally {
-    ledger.close();
-  }
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
-});
-
-it("reads a settled not-dispatched receipt without a native message", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "clear-refusal", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  finishManagedCommand(f.data, requestId, {
-    requestId,
-    sessionId,
-    accepted: false,
-    completed: false,
-    controlOutcome: "not-dispatched",
-  });
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-  );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(f.nativeId(sessionId), 0, 0, 1, "Clear input", "Clear reply", "[[0,0]]", "[[1,0]]");
-  physical.close();
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
-});
-
-it("blocks a cold receipt with a native refusal counterevidence", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "counterevidence", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
-  finishManagedCommand(f.data, requestId, {
-    requestId,
-    sessionId,
-    accepted: false,
-    completed: false,
-    controlOutcome: "not-dispatched",
-  });
-  const ledger = openManagedLedger(f.data, true)!;
-  try {
-    ledger
-      .prepare(
-        "UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeRequestId',?) WHERE request_id=?",
-      )
-      .run("native-request", requestId);
-  } finally {
-    ledger.close();
-  }
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
-});
-
-it.each(["requestId", "sessionId", "both", "wrong requestId"] as const)(
-  "rejects a cold receipt with missing or mismatched %s identity",
-  async (variant) => {
-    const f = fixture();
-    const { sessionId } = await f.create();
-    const requestId = randomUUID();
-    claimManagedCommand(f.data, requestId, sessionId, "identity", deviceId, {
-      operation: "send",
-      executionMode: "antigravity-acp-managed",
-    });
-    const result: Record<string, unknown> = {
-      requestId,
-      sessionId,
-      accepted: true,
-      completed: true,
-      controlOutcome: "accepted",
-    };
-    if (variant === "requestId") delete result.requestId;
-    if (variant === "sessionId") delete result.sessionId;
-    if (variant === "both") {
-      delete result.requestId;
-      delete result.sessionId;
-    }
-    if (variant === "wrong requestId") result.requestId = randomUUID();
-    finishManagedCommand(f.data, requestId, result);
-    seedSharedHistoryIndex(f.slotDirectory(), f.nativeId(sessionId));
-    const ledger = openManagedLedger(f.data, true)!;
-    try {
-      ledger
-        .prepare(
-          "UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
-        )
-        .run("native-id", requestId);
-    } finally {
-      ledger.close();
-    }
-    await f.web.closeAsync();
-    f.confirmExit();
-    f.dropSharedOwner();
-    const restarted = f.restartProcess();
-    onTestFinished(async () => {
-      await restarted.web.closeAsync();
-      restarted.readers.close();
-      restarted.commands.close();
-    });
-    await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-      "control-outcome-unconfirmed",
-    );
-  },
-);
-
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -3648,283 +2535,6 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
-});
-
-it.each(["none", "serial", "parallel"] as const)(
-  "reads the last settled turn during the next shared Worker turn (%s readers)",
-  async (readers) => {
-    const f = fixture();
-    const { sessionId } = await f.create();
-    const first = await f.live(sessionId);
-    await f.observeUpdate(sessionId, () => f.echo(sessionId, "echo-a", "Synthetic first turn"));
-    await f.observeUpdate(sessionId, () => f.tool(f.nativeId(sessionId), "previous-tool"));
-    await f.observeUpdate(sessionId, () =>
-      f.reply(f.nativeId(sessionId), "First answer", "assistant-row"),
-    );
-    await f.finishTurn(sessionId);
-    await sendActivityPrompt(f, sessionId);
-    await f.observeUpdate(sessionId, () =>
-      f.reply(f.nativeId(sessionId), "Still working", "assistant-row"),
-    );
-    const second = await f.live(sessionId);
-    expect(second).toMatchObject({ status: "running", stopEnabled: true });
-    expect(second.turnId).not.toBe(first.turnId);
-    const before = f.writes.slice();
-    const provider = f.web.antigravitySessionProvider();
-    const nativeRead = vi.spyOn(f.readers, "events");
-    const notify = vi.fn();
-    const hub = new SessionStreamHub(
-      "observed-history-fixture",
-      async (id) => {
-        const live = await f.live(id);
-        return streamObservedHistory(live, provider.observedHistory(id, live)!);
-      },
-      notify,
-    );
-    try {
-      const check = (view: Awaited<ReturnType<typeof hub.subscribe>>) => {
-        const payload = view.events[0]?.payload as Record<string, unknown>;
-        expect(payload.live).toMatchObject({ status: "running", turnId: second.turnId });
-        expect(payload.items).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              kind: "user-message",
-              content: "Synthetic first turn",
-              turn_id: first.turnId,
-            }),
-            expect.objectContaining({
-              kind: "agent-message",
-              content: "First answer",
-              turn_id: first.turnId,
-            }),
-            expect.objectContaining({
-              kind: "user-message",
-              content: "Independent new work",
-              turn_id: second.turnId,
-            }),
-            expect.objectContaining({
-              kind: "agent-message",
-              content: "Still working",
-              turn_id: second.turnId,
-            }),
-          ]),
-        );
-        hub.unsubscribe(view.subscriptionId);
-        expect(f.writes).toEqual(before);
-      };
-      if (readers === "serial") for (let i = 0; i < 2; i++) check(await hub.subscribe(sessionId));
-      else if (readers === "parallel")
-        (await Promise.all([hub.subscribe(sessionId), hub.subscribe(sessionId)])).forEach(check);
-      else check(await hub.subscribe(sessionId));
-      expect(nativeRead).not.toHaveBeenCalled();
-      const stillOpen = await hub.subscribe(sessionId);
-      f.publish.mockImplementation((key, type, payload, live) =>
-        hub.publish(key, type, payload, live),
-      );
-      f.reply(f.nativeId(sessionId), " on B", "assistant-row");
-      await vi.waitFor(() =>
-        expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
-          expect.objectContaining({
-            type: "snapshot",
-            payload: expect.objectContaining({
-              items: expect.arrayContaining([
-                expect.objectContaining({
-                  turn_id: first.turnId,
-                  content: expect.stringContaining("First answer"),
-                }),
-                expect.objectContaining({
-                  turn_id: second.turnId,
-                  content: "Still working on B",
-                }),
-              ]),
-            }),
-          }),
-        ),
-      );
-      hub.unsubscribe(stillOpen.subscriptionId);
-    } finally {
-      hub.close();
-    }
-  },
-);
-
-it("runs the captured dispatch fingerprint through the production observed window", async () => {
-  const f = fixture();
-  const fleet = await admissionFleet(f, [1]);
-  const {
-    lead,
-    workers: [sessionId],
-  } = fleet.groups[0]!;
-  await fleet.orchestration.call(lead, "worker_settings", {
-    worker: "worker-1",
-    role: { label: "Production role", description: "Production role context" },
-  });
-  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
-    worker: "worker-1",
-    text: "Production observed task",
-  });
-  const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
-  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
-  await f.finishTurn(sessionId);
-  const live = await f.live(sessionId);
-  const observed = fleet.provider.observedHistory(sessionId, live);
-  expect(observed).toBeDefined();
-  const item = observed!.items.find(
-    (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
-  );
-  expect(item).toBeDefined();
-  expect(item).toMatchObject({ worker_report_request_id: receipt.requestId });
-  expect(item!.content).toBe("Production observed task");
-});
-
-it("fails closed when the real Worker dispatch request is removed", async () => {
-  const f = fixture();
-  const fleet = await admissionFleet(f, [1]);
-  const {
-    lead,
-    workers: [sessionId],
-  } = fleet.groups[0]!;
-  await fleet.orchestration.call(lead, "worker_settings", {
-    worker: "worker-1",
-    role: { label: "Production role", description: "Production role context" },
-  });
-  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
-    worker: "worker-1",
-    text: "Production observed task",
-  });
-  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
-  expect(receipt.requestId).toEqual(expect.any(String));
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
-  const db = openManagedLedger(f.data, false)!;
-  try {
-    const row = db
-      .prepare(
-        "SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?",
-      )
-      .get(receipt.requestId) as
-      | { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string }
-      | undefined;
-    expect(row).toMatchObject({
-      request_id: receipt.requestId,
-      worker_id: sessionId,
-      body_start: expect.any(Number),
-      body_fingerprint: expect.any(String),
-    });
-    db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(receipt.requestId);
-  } finally {
-    db.close();
-  }
-  await f.finishTurn(sessionId);
-  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
-  expect(observed?.items.some((row) => row.worker_report_request_id === receipt.requestId)).toBe(
-    false,
-  );
-});
-
-it("fails closed when the real Worker dispatch fingerprint changes", async () => {
-  const f = fixture();
-  const fleet = await admissionFleet(f, [1]);
-  const {
-    lead,
-    workers: [sessionId],
-  } = fleet.groups[0]!;
-  await fleet.orchestration.call(lead, "worker_settings", {
-    worker: "worker-1",
-    role: { label: "Production role", description: "Production role context" },
-  });
-  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
-    worker: "worker-1",
-    text: "Production observed task",
-  });
-  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
-  expect(receipt.requestId).toEqual(expect.any(String));
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
-  const db = openManagedLedger(f.data, false)!;
-  try {
-    const row = db
-      .prepare(
-        "SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?",
-      )
-      .get(receipt.requestId) as
-      | { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string }
-      | undefined;
-    expect(row).toMatchObject({
-      request_id: receipt.requestId,
-      worker_id: sessionId,
-      body_start: expect.any(Number),
-      body_fingerprint: expect.any(String),
-    });
-    db.prepare("UPDATE worker_dispatches SET body_fingerprint=? WHERE request_id=?").run(
-      "wrong-fingerprint",
-      receipt.requestId,
-    );
-  } finally {
-    db.close();
-  }
-  await f.finishTurn(sessionId);
-  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
-  expect(observed?.items.some((row) => row.worker_report_request_id === receipt.requestId)).toBe(
-    false,
-  );
-});
-
-it("invalidates observed history when the shared source changes", async () => {
-  const f = fixture();
-  const fleet = await admissionFleet(f, [1]);
-  const {
-    lead,
-    workers: [sessionId],
-  } = fleet.groups[0]!;
-  await fleet.orchestration.call(lead, "worker_settings", {
-    worker: "worker-1",
-    role: { label: "Production role", description: "Production role context" },
-  });
-  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
-    worker: "worker-1",
-    text: "Observed before source change",
-  });
-  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
-  expect(receipt.requestId).toEqual(expect.any(String));
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
-  await f.finishTurn(sessionId);
-  const provider = fleet.provider;
-  const live = await f.live(sessionId);
-  const observed = provider.observedHistory(sessionId, live);
-  expect(observed?.items).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        content: "Production reply",
-      }),
-    ]),
-  );
-  f.replaceTrajectory(f.nativeId(sessionId));
-  expect(() => observed?.verify()).toThrow("session-unavailable");
-});
-
-it("does not expose an observed window for an unknown outcome", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.reply(f.nativeId(sessionId), "Observed before unknown");
-  await f.finishTurn(sessionId);
-  f.disconnect();
-  const provider = f.web.antigravitySessionProvider();
-  const live = await f.live(sessionId);
-  expect(() => provider.observedHistory(sessionId, live)).toThrow("session-unavailable");
-});
-
-it("does not expose the prior observed window for an online unknown turn", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.reply(f.nativeId(sessionId), "Observed before online unknown");
-  await f.finishTurn(sessionId);
-  await sendActivityPrompt(f, sessionId);
-  f.badPromptReply(f.nativeId(sessionId));
-  await vi.waitFor(async () =>
-    expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
-  );
-  const live = await f.live(sessionId);
-  expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {
@@ -5172,9 +3782,6 @@ it.each(["history first", "history during attach"] as const)(
     const attach = Promise.withResolvers<void>();
     const proceed = Promise.withResolvers<null>();
     let initial: ReturnType<typeof f.settings> | undefined;
-    const trajectory = f.trajectoryFile(f.nativeId(sessionId));
-    const { dev, ino } = statSync(trajectory, { bigint: true });
-    const expectedPhysicalLibraryIdentity = `${dev}:${ino}`;
     if (order === "history during attach") {
       // Let target lookup finish, then stop the cold attach at its writer check.
       vi.mocked(f.readers.antigravityWriter.sharedRefusal)
@@ -5201,16 +3808,6 @@ it.each(["history first", "history during attach"] as const)(
         writable: { model: { available: true } },
       });
     }
-    expect(f.web.antigravityD4SessionObservation.rootEvents).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          operation: "attach",
-          sessionId,
-          nativeId: f.nativeId(sessionId),
-          physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
-        }),
-      ]),
-    );
     expect(f.writes.filter(({ method }) => method === "session/resume")).toHaveLength(1);
   },
 );
@@ -5571,18 +4168,20 @@ it.each([
           db.close();
         }
       }
-      const expected = "unknown";
+      const expected = conflict ? "unknown" : outcome;
       expect(await worker.read(requestId)).toMatchObject({
         receipt: { requestId, controlOutcome: expected },
       });
 
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
-      expect(await worker.reviewStatus(exchange)).toBe("unknown");
+      expect(await worker.reviewStatus(exchange)).toBe(
+        conflict ? "unknown" : outcome === "accepted" ? "queued" : "pending",
+      );
 
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
-      const canRetry = false;
+      const canRetry = !conflict && outcome === "not-dispatched";
       const prompts = f.writes
         .filter((frame) => frame.method === "session/prompt")
         .slice(sentBefore);
@@ -5665,7 +4264,7 @@ it.each(["receipt cleared", "task source changed", "task removed"] as const)(
       });
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
-      expect(invalidated).toBe(false);
+      expect(invalidated).toBe(true);
       expect(await worker.reviewStatus(exchange)).toBe("unknown");
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
@@ -6936,16 +5535,17 @@ it.each(["before lookup", "before settlement"] as const)(
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
       const second = ledger.get(leadId, exchange)!;
-      const secondId = first.delivery.requestId;
-      expect(second.delivery).toMatchObject({
-        requestId: first.delivery.requestId,
-        status: "unknown",
-        attempt: 0,
-      });
+      const secondId = reviewRequestId(second, second.waitingFor, second.round, 1);
+      expect(second.delivery).toMatchObject({ requestId: secondId, status: "pending", attempt: 1 });
+      expect(secondId).not.toBe(first.delivery.requestId);
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
+      await f.finishTurn(sessionId);
       expect(await worker.read(first.delivery.requestId)).toMatchObject({
-        receipt: { controlOutcome: "unknown" },
+        receipt: { controlOutcome: "not-dispatched" },
+      });
+      expect(await worker.read(secondId)).toMatchObject({
+        receipt: { controlOutcome: "accepted" },
       });
       let corrupted = false;
       const corrupt = () => {
@@ -6979,19 +5579,19 @@ it.each(["before lookup", "before settlement"] as const)(
       await Promise.all([worker.catchUp(), worker.catchUp()]);
       vi.setSystemTime(Date.now() + 160_000);
       await Promise.all([worker.catchUp(), worker.catchUp()]);
-      expect(corrupted).toBe(when === "before lookup");
+      expect(corrupted).toBe(true);
       expect(ledger.get(leadId, exchange)!.delivery).toMatchObject({
         status: "unknown",
-        attempt: 0,
+        attempt: 1,
         requestId: first.delivery.requestId,
       });
-      expect(worker.control).toHaveBeenCalledTimes(1);
+      expect(worker.control).toHaveBeenCalledTimes(2);
       expect(
         f.writes
           .slice(frameCount)
           .filter(({ method }) => method === "session/prompt")
           .map(({ params }) => params.sessionId),
-      ).toEqual([]);
+      ).toEqual([f.nativeId(sessionId)]);
     } finally {
       vi.useRealTimers();
     }

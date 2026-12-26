@@ -6,9 +6,35 @@ import {
 } from "../../composer-attachments";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { SessionOutcomeAction } from "./session-outcome-action";
+import {
+  WriterLockDraftChip,
+  type WriterLockDraft,
+} from "../../agents/claude-code/writer-lock-draft";
 
 const floatingNotice =
   "pointer-events-auto rounded-lg border px-3 py-2 text-xs leading-5 shadow-sm";
+
+export function ComposerBeforeEditor(
+  props: ComponentProps<typeof ComposerUploadStrip> & {
+    draftCopyVisible: boolean;
+    draftCopyText: string;
+    draftCopyItems: readonly string[];
+    draftCopyLocale: Parameters<typeof WriterLockDraftChip>[0]["locale"];
+  },
+) {
+  const { draftCopyVisible, draftCopyText, draftCopyItems, draftCopyLocale, ...strip } = props;
+  return (
+    <>
+      {draftCopyVisible && (
+        <WriterLockDraftChip
+          draft={{ text: draftCopyText, items: draftCopyItems }}
+          locale={draftCopyLocale}
+        />
+      )}
+      <ComposerUploadStrip {...strip} />
+    </>
+  );
+}
 
 export function ComposerToolbarContents({
   spaced,

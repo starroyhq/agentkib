@@ -129,7 +129,7 @@ it("keeps a fenced Antigravity draft available without reopening the editor", ()
   render(<SessionReader />);
   expect(screen.getByRole("textbox")).toHaveValue("Saved draft");
   expect(screen.getByRole("textbox")).toBeDisabled();
-  expect(screen.getByText("草稿已保留")).toBeVisible();
+  expect(screen.getAllByText("草稿已保留").length).toBeGreaterThan(0);
 });
 
 it("keeps shallow direct send while fencing unsupported composer controls", () => {

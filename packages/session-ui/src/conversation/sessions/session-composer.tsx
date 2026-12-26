@@ -80,10 +80,10 @@ import {
 } from "./inline-composer-state";
 import {
   ComposerAfterEditor,
+  ComposerBeforeEditor,
   ComposerFloatingNotices,
   composerOutcomeActions,
   ComposerToolbarContents,
-  ComposerUploadStrip,
   handleComposerEditorKeyDown,
   renderComposerPrimaryAction,
 } from "./inline-composer-parts";
@@ -173,9 +173,8 @@ export function SessionComposer({
     }).canSend;
   const degradedReadOnly = degradation?.state.kind === "replacement";
   const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
-  const shallowCapabilitiesPending =
-    current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
-  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !shallowCapabilitiesPending;
+  const capsPending = current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
+  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !capsPending;
   const operationAvailable = shallowOperationAvailable(writeAvailable, capabilities, selected);
   const canSend = (sessionCanSend || workspaceResume) && writeAvailable;
   const canStop = sessionCanStop && operationAvailable;
@@ -1288,7 +1287,14 @@ export function SessionComposer({
         }}
         readClipboardFiles={desktop?.readClipboardFiles}
         beforeEditor={
-          <ComposerUploadStrip
+          <ComposerBeforeEditor
+            draftCopyVisible={!writeAvailable && !draftEmpty}
+            draftCopyText={draft}
+            draftCopyItems={[
+              ...uploads.map(({ name }) => name),
+              ...historyReferences.map(({ content }) => content),
+            ]}
+            draftCopyLocale={locale}
             uploads={uploads}
             copy={{
               listLabel: composerAttachmentCopy(locale).listLabel,
@@ -1488,7 +1494,7 @@ export function SessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || !shallowCapabilitiesPending || !draftEmpty) && composer}
+      {(!degradedReadOnly || !capsPending || !draftEmpty) && composer}
     </div>
   );
 }

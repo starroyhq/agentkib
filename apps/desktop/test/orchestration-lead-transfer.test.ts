@@ -341,15 +341,28 @@ describe("Project Agent lead transfer", () => {
   it("moves a dispatch card with its lead during transfer", () => {
     registry.registerWorkers(
       source,
-      () => [{ ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" }],
+      () => [
+        { ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" },
+      ],
       null,
     );
     const current = registry.get(source)!;
     database.close();
     const ledger = new WorkerDispatchLedger(registry, vi.fn());
     onTestFinished(() => ledger.close());
-    const cardRequest = { requestId: "transfer-card", operation: "queue-add" as const, text: "Card" };
-    const remember = ledger.registerTask(current, current.lanes[0]!, cardRequest, undefined, 4, undefined);
+    const cardRequest = {
+      requestId: "transfer-card",
+      operation: "queue-add" as const,
+      text: "Card",
+    };
+    const remember = ledger.registerTask(
+      current,
+      current.lanes[0]!,
+      cardRequest,
+      undefined,
+      4,
+      undefined,
+    );
     if (!remember) throw new Error(`register failed ${JSON.stringify(registry.get(source))}`);
     remember!();
     database = openManagedLedger(root)!;
@@ -365,15 +378,28 @@ describe("Project Agent lead transfer", () => {
   it("uses lead ownership as the card migration boundary", () => {
     registry.registerWorkers(
       source,
-      () => [{ ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" }],
+      () => [
+        { ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" },
+      ],
       null,
     );
     const current = registry.get(source)!;
     database.close();
     const ledger = new WorkerDispatchLedger(registry, vi.fn());
     onTestFinished(() => ledger.close());
-    const cardRequest = { requestId: "wrong-request-device", operation: "send" as const, text: "Card" };
-    const remember = ledger.registerTask(current, current.lanes[0]!, cardRequest, undefined, 4, undefined);
+    const cardRequest = {
+      requestId: "wrong-request-device",
+      operation: "send" as const,
+      text: "Card",
+    };
+    const remember = ledger.registerTask(
+      current,
+      current.lanes[0]!,
+      cardRequest,
+      undefined,
+      4,
+      undefined,
+    );
     if (!remember) throw new Error(`register failed ${JSON.stringify(registry.get(source))}`);
     remember!();
     const foreign = registry.create({
@@ -384,15 +410,31 @@ describe("Project Agent lead transfer", () => {
       paused: false,
       reason: null,
     });
-    const foreignLane = { ...lane, id: "foreign-lane", sessionId: "foreign-worker", agent: "devin" as const, name: "foreign-worker" };
+    const foreignLane = {
+      ...lane,
+      id: "foreign-lane",
+      sessionId: "foreign-worker",
+      agent: "devin" as const,
+      name: "foreign-worker",
+    };
     registry.registerWorkers(foreign.sessionId, () => [foreignLane], null);
     const foreignCurrent = registry.get(foreign.sessionId)!;
     const foreignRequest = { requestId: "foreign-lead", operation: "send" as const, text: "Card" };
-    const rememberForeign = ledger.registerTask(foreignCurrent, foreignCurrent.lanes[0]!, foreignRequest, undefined, 4, undefined);
-    if (!rememberForeign) throw new Error(`foreign register failed ${JSON.stringify(registry.get(foreign.sessionId))}`);
+    const rememberForeign = ledger.registerTask(
+      foreignCurrent,
+      foreignCurrent.lanes[0]!,
+      foreignRequest,
+      undefined,
+      4,
+      undefined,
+    );
+    if (!rememberForeign)
+      throw new Error(`foreign register failed ${JSON.stringify(registry.get(foreign.sessionId))}`);
     rememberForeign!();
     database = openManagedLedger(root)!;
-    database.prepare("UPDATE worker_dispatches SET device_id=? WHERE request_id=?").run("other-device", cardRequest.requestId);
+    database
+      .prepare("UPDATE worker_dispatches SET device_id=? WHERE request_id=?")
+      .run("other-device", cardRequest.requestId);
     expect(registry.transfer(input(), context())).toMatchObject({ accepted: true });
     expect(
       database

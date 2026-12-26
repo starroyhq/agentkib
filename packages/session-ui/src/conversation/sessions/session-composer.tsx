@@ -1227,7 +1227,13 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
-        hideEditor={degradedReadOnly}
+        hideEditor={
+          degradation?.state.kind === "usage" ||
+          (degradedReadOnly &&
+            (degradation?.state.label === "viewOnly" ||
+              degradation?.state.label === "stopped" ||
+              (degradation?.state.label === "unverifiedStatus" && shallowCapabilitiesPending)))
+        }
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={

@@ -202,6 +202,9 @@ export function antigravityWritePresentation({
   const observed = live?.sessionId === selected ? live : undefined;
   const projection = observed ?? (retainedLive?.sessionId === selected ? retainedLive : undefined);
   const capability = capabilities?.sessionId === selected ? capabilities : undefined;
+  const sendAvailable =
+    capability?.features.send?.available === true ||
+    (capability?.features.send as { enabled?: boolean } | undefined)?.enabled === true;
   const reasons = [projection?.reason, capability?.features.send?.reason, capability?.reason];
   if (current?.availability === "metadata-only" || reasons.includes("session-read-only"))
     return "viewOnly";
@@ -211,7 +214,7 @@ export function antigravityWritePresentation({
   }
   if (
     observed &&
-    capability?.features.send?.available === true &&
+    sendAvailable &&
     (!observed.runtimeBootId ||
       !capability.runtimeBootId ||
       observed.runtimeBootId === capability.runtimeBootId)
@@ -234,7 +237,8 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
   // A structured draft refusal is a send-queue compatibility result. Keep the normal
   // composer and let Slot B explain the refusal even when the follow-up live snapshot
   // temporarily reports a non-writable send capability.
-  if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
+  if (refused && (noticeReason === "queue-text-only" || noticeReason === "paused-queue-text-only"))
+    return undefined;
   const refusalReason =
     writeRefusal?.reason ?? (presentation === "writable" && refused ? noticeReason : undefined);
   if (!outcome && isWriteRefusal(refusalReason)) {

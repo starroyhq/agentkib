@@ -18,10 +18,7 @@ export function assertAntigravityShallowAttachment(
   connected: boolean,
   operation?: string,
 ): void {
-  if (
-    tier === ANTIGRAVITY_SHALLOW_SUPPORT &&
-    (storageScope === "shared-slot" || (operation === "send" && !connected))
-  )
+  if (tier === ANTIGRAVITY_SHALLOW_SUPPORT && storageScope === "shared-slot")
     throw new AcpUndispatchedError("shallow-support-operation-disabled");
 }
 

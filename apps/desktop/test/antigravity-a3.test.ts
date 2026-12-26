@@ -2978,6 +2978,100 @@ describe("Antigravity A3 over isolated ACP", () => {
       }),
     ).rejects.toThrow("shallow-support-operation-disabled");
   });
+  it("rejects shallow ACP attachments before the native prompt frame", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("shallow-attachments");
+    f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
+    const sent = await run.direct(f.workerId, "send", { text: "plain text" });
+    expect(sent).toMatchObject({ accepted: true });
+    const peer = f.peer("test-worker");
+    const first = await peer.prompt();
+    peer.finish(first.id);
+    const before = peer.prompts().length;
+    const refused = await run.direct(f.workerId, "send", {
+      text: "with attachment",
+      input: [
+        { type: "text", text: "with attachment" },
+        {
+          type: "acpAttachment",
+          id: randomUUID(),
+          name: "note.txt",
+          mime: "text/plain",
+          size: 3,
+          version: "0".repeat(64),
+        },
+      ],
+    });
+    expect(refused).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "shallow-support-operation-disabled",
+    });
+    expect(peer.prompts()).toHaveLength(before);
+  });
+  it("keeps shallow capability projection and recovery paths closed", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("shallow-recovery");
+    f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
+    const send = await run.direct(f.workerId, "send", { text: "running" });
+    expect(send).toMatchObject({ accepted: true });
+    const peer = f.peer("test-worker");
+    const frame = await peer.prompt();
+    const capabilities = await run.web.managedQuery({
+      operation: "capabilities",
+      sessionId: f.workerId,
+      experimentalEnabled: true,
+    });
+    expect(capabilities).toMatchObject({
+      supportTier: "shallow",
+      features: {
+        stop: { available: false, reason: "shallow-support-operation-disabled" },
+        approve: { available: false, reason: "shallow-support-operation-disabled" },
+        attachments: { available: false, reason: "shallow-support-operation-disabled" },
+        settings: { available: false, reason: "shallow-support-operation-disabled" },
+        resume: { available: false, reason: "shallow-support-operation-disabled" },
+      },
+    });
+    const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    expect(await provider.recheckAssignedWorker(f.workerId, workspaceId, () => true, {})).toEqual({
+      status: "blocked",
+      blocker: { reason: "shallow-support-operation-disabled" },
+    });
+    const live = await run.live(f.workerId);
+    await expect(
+      provider.restartWorker(
+        {
+          sessionId: f.workerId,
+          workspaceId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          turnId: live.turnId,
+          experimentalEnabled: true,
+        },
+        vi.fn(),
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "shallow-support-operation-disabled",
+    });
+    expect(
+      await provider.reconcileWorkerRestart({
+        requestId: randomUUID(),
+        sessionId: f.workerId,
+        deviceId,
+        workspaceId,
+        runtimeBootId: live.runtimeBootId,
+        executionMode: "antigravity-acp-managed",
+        phase: "prepared",
+        evidence: "{}",
+        result: null,
+      }),
+    ).toBe(false);
+    peer.finish(frame.id);
+  });
   it("reads idle live, capabilities and settings from the resident when the native list is unavailable", async () => {
     const f = await fixture();
     const { list } = f.useNativeResolution();

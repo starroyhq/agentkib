@@ -1,4 +1,8 @@
 const disabled = "shallow-support-operation-disabled";
+export const shallowRecoveryRefusal = () => ({
+  status: "blocked" as const,
+  blocker: { reason: "shallow-support-operation-disabled" as const },
+});
 export const shallowTier = (environment: NodeJS.ProcessEnv) =>
   environment.AGENTKIB_ANTIGRAVITY_SUPPORT === "shallow" ? "shallow" : undefined;
 
@@ -20,12 +24,23 @@ export function assertAntigravityShallowAttachment(
   connected: boolean,
   operation?: string,
 ) {
-  if (
-    tier === "shallow" &&
-    (storageScope === "shared-slot" || (operation === "send" && !connected))
-  )
-    throw new Error(disabled);
+  if (tier === "shallow" && storageScope === "shared-slot") throw new Error(disabled);
 }
 export function assertAntigravityShallowControl(tier: string | undefined, operation: unknown) {
   if (tier === "shallow" && operation !== "send") throw new Error(disabled);
+}
+
+export function assertAntigravityShallowInput(
+  tier: string | undefined,
+  operation: string,
+  input: unknown[] | undefined,
+) {
+  if (
+    tier === "shallow" &&
+    operation === "send" &&
+    input?.some(
+      (part) => !part || typeof part !== "object" || (part as { type?: unknown }).type !== "text",
+    )
+  )
+    throw new Error(disabled);
 }

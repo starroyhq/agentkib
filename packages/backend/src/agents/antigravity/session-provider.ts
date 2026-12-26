@@ -115,6 +115,7 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
+const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -152,7 +153,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       (!this.host.launchRevision || this.host.launchRevision() !== undefined)
     );
   }
-  get supportTier(): string | undefined {
+  get supportTier() {
     return shallowSupport.shallowTier(this.host.environment);
   }
   #unobserveRoles: () => void;
@@ -424,7 +425,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                   canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
                 )
                   throw new AcpUndispatchedError("stale-or-disabled-control");
-                // Creation holds the same host admission needed to answer approvals.
                 if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
                   throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
               }
@@ -579,7 +579,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         return this.host.readSession(legacySessionFields(request));
       case "inspect":
       case "capabilities":
-        // Common capability reads include the PA-2 queue affordances and operation fencing.
         return this.host.querySession(request);
       case "queue-list": {
         const { operation, sessionId, limit, deviceId } = request;
@@ -613,6 +612,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.acpEnabled,
       this.host.runtimeBootId,
       features,
+      this.supportTier === "shallow",
     );
   }
   snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
@@ -698,6 +698,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (refusal) throw new Error(refusal);
   }
   reconcileWorkerRestart(lease: WorkerRestartLease) {
+    if (this.supportTier === "shallow") return Promise.resolve(false);
     const resident = this.#attachments.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
   }
@@ -708,6 +709,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       controlOutcome: "not-dispatched" as const,
       reason,
     });
+    if (this.supportTier === "shallow") return reject("shallow-support-operation-disabled");
     if (
       request.runtimeBootId !== this.host.runtimeBootId ||
       !request.experimentalEnabled ||
@@ -766,6 +768,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
   recheckAssignedWorker(...[id, workspace, assigned, scope]: AntigravityWorkerRecheckArguments) {
+    if (this.supportTier === "shallow") return shallowSupport.shallowRecoveryRefusal();
     return recheckColdAntigravityWorker(
       this.host,
       this.#targets,
@@ -789,7 +792,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         return replies?.length ? replies : null;
       });
     } catch {
-      // An unavailable native projection can still have readable history.
       return null;
     }
   }
@@ -1046,7 +1048,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        // Replay and repair candidates become visible only after registration.
         deferAttachmentEvents: unbound || !!repair,
         stageSharedRepair:
           repair && ((runner) => this.#attachments.stageRepair(sessionId, runner, repair)),
@@ -1127,6 +1128,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("unsupported-setting-clear");
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
       throw new Error("stale-or-disabled-control");
+    assertShallowInput(this.supportTier, request.operation, request.input);
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
     const writesIdleSession = request.operation === "send" || request.operation === "settings";
     const target =
@@ -1448,7 +1450,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       const result = {
         accepted: true,
-        // Antigravity confirms a setting when it is set; the next turn runs with it.
         completed: request.operation === "settings",
         ...(request.operation === "settings" ? { appliesTo: "next-turn" } : {}),
         sessionId: request.sessionId,
@@ -1486,8 +1487,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           }
         );
       }
-      // A failed readback can follow native writes. Keep that receipt unknown, but the
-      // next operation must reconnect and restore the last verified settings before it writes.
       if (settingsReadbackFailed)
         settleAntigravityControlRefusal(this.host.dataDir, identity, result, "dispatched");
       return result;

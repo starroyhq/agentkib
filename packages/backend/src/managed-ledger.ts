@@ -919,7 +919,7 @@ export function finishManagedCommand(
   try {
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
-    if (!current) return;
+    if (!current || current.phase === "resolved") return;
     assertPersistedScheduledControlOwnership(database, current);
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return;

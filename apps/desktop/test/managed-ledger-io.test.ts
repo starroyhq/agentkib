@@ -168,6 +168,32 @@ describe("managed command receipt retention", () => {
     });
   });
 
+  it("does not let a late finish overwrite a resolved receipt", () => {
+    const { dir, file } = fixture();
+    const id = ids[0]!;
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
+    const accepted = { accepted: true, completed: false, requestId: id };
+    const late = {
+      accepted: false,
+      completed: false,
+      requestId: id,
+      controlOutcome: "not-dispatched",
+    };
+    finishManagedCommand(dir, id, accepted);
+    finishManagedCommand(dir, id, late);
+    const database = new DatabaseSync(file);
+    try {
+      expect(
+        database.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(id),
+      ).toEqual({
+        phase: "resolved",
+        result: JSON.stringify(accepted),
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("skips settled-looking contradictions before the batch limit and still prunes a historical receipt", () => {
     const { dir, file } = fixture();
     const blocked = [

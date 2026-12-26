@@ -158,6 +158,22 @@ export const providerObservedRecord = (
   verify: () => void,
 ) => record && observeProviderHistory(record, live, runtimeBootId, false, verify);
 
+export type ObservedHistoryReader = (
+  id: string,
+  live: Item,
+) => ReturnType<typeof providerObservedRecord>;
+
+export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(
+  attachments: { get(id: string): TRecord | undefined },
+  runtimeBootId: string,
+  verify: (id: string, record: TRecord) => void,
+): ObservedHistoryReader {
+  return (id, live) => {
+    const record = attachments.get(id);
+    return record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
+  };
+}
+
 export const observedProvider = providerObservedRecord;
 export const observedP = providerObservedRecord;
 

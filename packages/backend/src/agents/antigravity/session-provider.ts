@@ -76,7 +76,11 @@ import {
   connectAntigravityWithLease,
   recoverUnboundAntigravityHistory,
 } from "./session-lease";
-import { antigravityLiveState, projectAntigravityQuery } from "./control-capabilities";
+import {
+  antigravityContinuation,
+  antigravityLiveState,
+  projectAntigravityQuery,
+} from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
@@ -84,7 +88,6 @@ import { AntigravityOptions, projectAntigravitySettings } from "./session-option
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
-import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
 import {
   claimAntigravityControl,
   refuseAntigravityCompactingControl,
@@ -115,8 +118,8 @@ import {
 import * as observedHistory from "./observed-history";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
@@ -157,6 +160,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #unobserveRoles: () => void;
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
+  #observedHistory!: observedHistory.ObservedHistoryReader;
   #leadEndpoint: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined;
   leadEndpoints(
     source: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined,
@@ -214,6 +218,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       checkTrajectory: (nativeId, binding, check, unique) =>
         this.#dispatchStore.version(nativeId, false, binding, check, unique),
     });
+    this.#observedHistory = observedHistory.observedHistoryReader(
+      this.#attachments,
+      host.runtimeBootId,
+      (id, record) => this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
+    );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
       host.sessions,
@@ -609,18 +618,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.supportTier === "shallow",
     );
   }
-  snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
-    return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
-  }
-  observedHistory(id: string, live: Record<string, unknown>) {
-    const r = this.#attachments.get(id);
-    return (
-      r &&
-      observedHistory.providerObservedRecord(r, live, this.host.runtimeBootId, () =>
-        this.#targets.verifyObservedSharedHistory(id, r!, this.#shared),
-      )
-    );
-  }
+  snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
+    this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
+  observedHistory = (id: string, live: Record<string, unknown>) => this.#observedHistory(id, live);
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
@@ -1495,13 +1495,4 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     }
   }
-  continuation<T extends { id: string }>(session: T): T {
-    return projectAntigravityCatalogContinuation(session, {
-      supportTier: this.supportTier,
-      dataDir: this.host.dataDir,
-      store: this.host.store,
-      record: this.#attachments.get(session.id),
-      dispatchStore: this.#dispatchStore,
-    });
-  }
-}
+  continuation<T extends { id: string }>(session: T): T{return antigravityContinuation(session,this.#attachments.get(session.id)?.runner.snapshot())}}

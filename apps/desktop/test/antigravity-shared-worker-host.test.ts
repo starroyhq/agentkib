@@ -2747,6 +2747,15 @@ it("fails closed when the real Worker dispatch request is removed", async () => 
   await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const db = openManagedLedger(f.data, false)!;
   try {
+    const row = db
+      .prepare("SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?")
+      .get(receipt.requestId) as { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string } | undefined;
+    expect(row).toMatchObject({
+      request_id: receipt.requestId,
+      worker_id: sessionId,
+      body_start: expect.any(Number),
+      body_fingerprint: expect.any(String),
+    });
     db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(receipt.requestId);
   } finally {
     db.close();
@@ -2778,6 +2787,15 @@ it("fails closed when the real Worker dispatch fingerprint changes", async () =>
   await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const db = openManagedLedger(f.data, false)!;
   try {
+    const row = db
+      .prepare("SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?")
+      .get(receipt.requestId) as { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string } | undefined;
+    expect(row).toMatchObject({
+      request_id: receipt.requestId,
+      worker_id: sessionId,
+      body_start: expect.any(Number),
+      body_fingerprint: expect.any(String),
+    });
     db.prepare("UPDATE worker_dispatches SET body_fingerprint=? WHERE request_id=?").run(
       "wrong-fingerprint",
       receipt.requestId,

@@ -245,7 +245,6 @@ export function SessionComposer({
     capabilities?.sessionId === selected &&
     capabilities.features.attachments?.available
   );
-  // DeepSeek Harness commands needing full device access are omitted unless the host supports them.
   const fullAccess = access?.device?.accessMode === "full";
   const addActionsScope = JSON.stringify([
     selected,
@@ -521,7 +520,6 @@ export function SessionComposer({
     session.takeContinuationDraft,
     setResources,
   ]);
-  // A new-session draft goes out once when ready; failed uploads and blocked sends stay drafted.
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;

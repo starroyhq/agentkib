@@ -113,7 +113,7 @@
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/serial-queue-withdrawal-evidence.test.ts",
+          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
           "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
           "entry": "f.queue.schedule"
         }

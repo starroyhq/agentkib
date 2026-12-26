@@ -46,7 +46,6 @@ export function observedAntigravityInput(
   }
   return { content: undefined };
 }
-
 export function verifiedObservedHistory(
   read: { items: Item[]; current(): boolean } | undefined,
   verify: () => void,

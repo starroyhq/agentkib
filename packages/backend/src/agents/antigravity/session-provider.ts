@@ -1102,7 +1102,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         settingsScope: randomUUID(),
         launchRevision,
       };
-      record.runner.setObservedInput((requestId,text)=>observedHistory.observedAntigravityInput(this.host.dataDir,sessionId,requestId,text)?.content);
+      record.runner.setObservedInput((id,text)=>observedHistory.observedAntigravityInput(this.host.dataDir,sessionId,id,text)?.content);
       if (repair) {
         this.#attachments.confirmRepairSettings(sessionId, record);
         record.idleCliVersion = repair.publish(

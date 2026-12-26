@@ -38,7 +38,6 @@ import { AntigravityTargets } from "../../../packages/backend/src/agents/antigra
 import { AntigravityDispatchStore } from "../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
-import { observedAntigravityInput } from "../../../packages/backend/src/agents/antigravity/observed-history";
 import { claimAntigravityCreate } from "../../../packages/backend/src/agents/antigravity/create-first-write";
 import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
@@ -2699,73 +2698,120 @@ it.each(["none", "serial", "parallel"] as const)(
   },
 );
 
-it("projects only the verified body from a captured Worker prompt", () => {
-  const f = fixture();
-  const body = "Synthetic task";
-  const text = `Worker role: "synthetic-private-role"\nTask from your Project Agent:\n${body}`;
-  const request = randomUUID();
-  const db = openManagedLedger(f.data, true)!;
-  try {
-    db.exec(
-      "CREATE TABLE worker_dispatches (request_id TEXT, worker_id TEXT, body_start INTEGER, body_fingerprint TEXT)",
-    );
-    db.prepare("INSERT INTO worker_dispatches VALUES (?, ?, ?, ?)").run(
-      request,
-      "fixture-session",
-      text.length - body.length,
-      createHash("sha256").update(text).digest("hex"),
-    );
-    expect(observedAntigravityInput(f.data, "fixture-session", request, text)).toEqual({
-      content: body,
-    });
-    expect(observedAntigravityInput(f.data, "other-session", request, text)).toEqual({
-      content: undefined,
-    });
-  } finally {
-    db.close();
-  }
-});
-
 it("runs the captured dispatch fingerprint through the production observed window", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
+  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  await f.finishTurn(sessionId);
   const live = await f.live(sessionId);
-  const provider = f.web.antigravitySessionProvider();
-  const requestId = randomUUID();
-  const body = "Production observed task";
-  const text = `Worker role: \"synthetic-private-role\"\nTask from your Project Agent:\n${body}`;
-  const db = openManagedLedger(f.data, true)!;
+  const observed = fleet.provider.observedHistory(sessionId, live);
+  expect(observed).toBeDefined();
+  const item = observed!.items.find((row) => row.kind === "user-message");
+  expect(item).toBeDefined();
+  expect(item).toMatchObject({ worker_report_request_id: receipt.requestId });
+  expect(item!.content).toBe("Production observed task");
+});
+
+it("fails closed when the real Worker dispatch request is removed", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.finishTurn(sessionId);
+  const db = openManagedLedger(f.data, false)!;
   try {
-    db.exec(
-      "CREATE TABLE worker_dispatches (request_id TEXT, worker_id TEXT, body_start INTEGER, body_fingerprint TEXT)",
-    );
-    db.prepare("INSERT INTO worker_dispatches VALUES (?, ?, ?, ?)").run(
-      requestId,
-      sessionId,
-      text.length - body.length,
-      createHash("sha256").update(text).digest("hex"),
+    db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(receipt.requestId);
+  } finally {
+    db.close();
+  }
+  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(observed?.items.some((row) => row.kind === "user-message")).toBe(false);
+});
+
+it("fails closed when the real Worker dispatch fingerprint changes", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.finishTurn(sessionId);
+  const db = openManagedLedger(f.data, false)!;
+  try {
+    db.prepare("UPDATE worker_dispatches SET body_fingerprint=? WHERE request_id=?").run(
+      "wrong-fingerprint",
+      receipt.requestId,
     );
   } finally {
     db.close();
   }
-  const observed = provider.observedHistory(sessionId, live);
-  expect(observed).toBeDefined();
-  const item = observed!.items.find((row) => row.kind === "user-message");
-  expect(item?.content).not.toContain("Worker role:");
+  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(observed?.items.some((row) => row.kind === "user-message")).toBe(false);
 });
 
 it("invalidates observed history when the shared source changes", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
-  await f.reply(f.nativeId(sessionId), "Observed before source change");
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Observed before source change",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
   await f.finishTurn(sessionId);
-  await sendActivityPrompt(f, sessionId);
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Current turn"));
-  const provider = f.web.antigravitySessionProvider();
+  const provider = fleet.provider;
   const live = await f.live(sessionId);
   const observed = provider.observedHistory(sessionId, live);
   expect(observed?.items).toEqual(
-    expect.arrayContaining([expect.objectContaining({ content: "Observed before source change" })]),
+    expect.arrayContaining([
+      expect.objectContaining({
+        content: "Observed before source change",
+        worker_report_request_id: receipt.requestId,
+      }),
+    ]),
   );
   f.replaceTrajectory(f.nativeId(sessionId));
   expect(() => observed?.verify()).toThrow("session-unavailable");

@@ -80,11 +80,12 @@ import {
 import {
   ComposerAfterEditor,
   ComposerFloatingNotices,
-  ComposerOutcomeActions,
+  composerOutcomeActions,
   ComposerToolbarContents,
   ComposerUploadStrip,
   handleComposerEditorKeyDown,
   renderComposerPrimaryAction,
+  shouldHideEditor,
 } from "./inline-composer-parts";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
@@ -172,13 +173,11 @@ export function SessionComposer({
     }).canSend;
   const degradedReadOnly = degradation?.state.kind === "replacement";
   const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
-  const shallowCapabilitiesPending =
-    current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
-  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !shallowCapabilitiesPending;
+  const capsPending = current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
+  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !capsPending;
   const canSend = (sessionCanSend || workspaceResume) && writeAvailable;
   const canStop = sessionCanStop && writeAvailable;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
-  const sendOutcomePending = false; // U118 keeps the composer available after unknown outcomes.
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
   const resume = sessionContinuationRegistration(
@@ -319,7 +318,7 @@ export function SessionComposer({
     sessionId: selected,
     legacyReads: current?.agent === "codex" && typeof client.sessionCapabilities !== "function",
   });
-  const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const canUploadDraft = uploadPermission && !busy && !submitted;
   const draftKey = (id: string, workspace: string | undefined) =>
     composerAttachmentDraftKey(id, workspace, access);
   const attachmentDraftKey =
@@ -1117,7 +1116,7 @@ export function SessionComposer({
     canSubmit,
     directReady,
     valid,
-    sendOutcomePending,
+    sendOutcomePending: false,
     submitted,
     showSending,
     waitingForSettings,
@@ -1203,12 +1202,10 @@ export function SessionComposer({
     valid,
     busy,
     submitted,
-    sendOutcomePending,
+    sendOutcomePending: false,
   });
-  const primaryAction = (
-    <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
-  );
-  if (isReadOnlyReplacement && !degradedReadOnly) {
+  const primaryAction = composerOutcomeActions(session, standardPrimaryAction);
+  if (isReadOnlyReplacement && !degradedReadOnly)
     return (
       <SessionReadOnly
         session={session}
@@ -1218,7 +1215,6 @@ export function SessionComposer({
         draft={retainedComposerDraft(message, uploads, historyReferences)}
       />
     );
-  }
   const composer = (
     <div
       ref={composerRoot}
@@ -1227,14 +1223,12 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
-        hideEditor={
-          degradation?.state.kind === "usage" ||
-          (!!session.writeRefusal && degradation?.state.kind === "replacement") ||
-          (degradedReadOnly &&
-            (degradation?.state.label === "viewOnly" ||
-              degradation?.state.label === "stopped" ||
-              (degradation?.state.label === "unverifiedStatus" && shallowCapabilitiesPending)))
-        }
+        hideEditor={shouldHideEditor(
+          degradation?.state,
+          !!session.writeRefusal,
+          degradedReadOnly,
+          capsPending,
+        )}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={
@@ -1268,7 +1262,7 @@ export function SessionComposer({
           onFocus: () => {
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
-          readOnly: sendOutcomePending,
+          readOnly: false,
           disabled: !writeAvailable || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
@@ -1290,7 +1284,7 @@ export function SessionComposer({
         attachments={{
           inputRef: fileInput,
           label: copy.attachment,
-          disabled: !writeAvailable || !uploadPermission || busy || sendOutcomePending,
+          disabled: !writeAvailable || !uploadPermission || busy,
           scope: addActionsScope,
           onFiles: (files) => {
             if (files.length) disarmStopGuard();
@@ -1310,7 +1304,7 @@ export function SessionComposer({
               retry: layout.retry,
               remove: (name) => `${copy.remove}: ${name}`,
             }}
-            removeDisabled={!writeAvailable || busy || sendOutcomePending}
+            removeDisabled={!writeAvailable || busy}
             retryDisabled={!canChooseAttachments}
             onPreview={(item) => setPreviewKey(item.key)}
             onPreviewError={(item) => unavailablePreview(item.key)}
@@ -1500,7 +1494,7 @@ export function SessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || !shallowCapabilitiesPending) && composer}
+      {(!degradedReadOnly || !capsPending) && composer}
     </div>
   );
 }

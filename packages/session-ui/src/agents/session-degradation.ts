@@ -8,6 +8,7 @@ import {
   antigravitySettingsRefusal,
   antigravityWriteRefusal,
   antigravityWritePresentation,
+  writeEvidenceIsCurrent,
 } from "./antigravity/session-degradation";
 
 export type {
@@ -17,6 +18,8 @@ export type {
   DegradedWriteRefusal,
   SessionWritePresentation,
 } from "./antigravity/session-degradation";
+
+export { writeEvidenceIsCurrent };
 
 const entries = {
   antigravity: {

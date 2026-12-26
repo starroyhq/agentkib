@@ -62,6 +62,7 @@ import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   sessionDegradationEntry,
+  writeEvidenceIsCurrent,
   type SessionWritePresentation,
 } from "../../agents/session-degradation";
 import {
@@ -692,14 +693,14 @@ function SessionReaderContent({
       : [{ requestId: rejectedRequestId, draft: rejectedDraftFallback }];
   const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
-  const antigravityWritableEvidence =
-    current?.agent === "antigravity" &&
-    selectedLive?.status === "idle" &&
-    selectedLive.sendEnabled === true &&
-    session.capabilities?.sessionId === selected &&
-    session.capabilities.status === "supported" &&
-    !session.writeRefusal &&
-    notice !== "notDispatched";
+  const writableEvidenceCurrent = writeEvidenceIsCurrent({
+    current,
+    selected,
+    live: selectedLive,
+    capabilities: session.capabilities,
+    writeRefusal: session.writeRefusal,
+    notice,
+  });
   const canContinue =
     online && !sendOutcome && (degraded?.kind !== "replacement" || !degraded.awaitingEvidence);
   const openNewSession = canContinue && !session.writeRefusal ? onContinueInNewSession : undefined;
@@ -935,7 +936,7 @@ function SessionReaderContent({
             !writerRestart &&
             !writeLockLabel &&
             ((degraded?.kind !== "replacement" && degraded?.kind !== "refused") ||
-              antigravityWritableEvidence)
+              writableEvidenceCurrent)
               ? {
                   agentLabel: agent,
                   message,

@@ -168,6 +168,18 @@ type Source = {
   writeRefusal?: SessionWriteRefusal;
 };
 
+export function writeEvidenceIsCurrent(source: Source) {
+  return (
+    source.current?.agent === "antigravity" &&
+    source.live?.status === "idle" &&
+    source.live.sendEnabled === true &&
+    source.capabilities?.sessionId === source.selected &&
+    source.capabilities?.status === "supported" &&
+    !source.writeRefusal &&
+    source.notice !== "notDispatched"
+  );
+}
+
 export function antigravitySettingsRefusal(locale: InteractionLocale, reason?: string) {
   return isWriteRefusal(reason) || reason === ANTIGRAVITY_SHALLOW_DISABLED_REASON
     ? antigravityDegradationCopy[locale].settingsUnverified
@@ -216,8 +228,8 @@ export function antigravityWritePresentation({
     observed &&
     sendAvailable &&
     (!observed.runtimeBootId ||
-      !capability.runtimeBootId ||
-      observed.runtimeBootId === capability.runtimeBootId)
+      !capability?.runtimeBootId ||
+      observed.runtimeBootId === capability?.runtimeBootId)
   )
     return "writable";
 }

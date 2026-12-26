@@ -1684,7 +1684,6 @@ export class TypeScriptBackend {
         return this.#sessionIndex!.refresh(params).then((rows) => this.#withIndexedPins(rows));
       case RUNTIME_METHODS.clearSessionIndex:
         this.#snapshotHistory?.invalidate();
-        this.#webRead?.antigravitySessionProvider().clearObservedHistory();
         this.#sessionIndex!.clear(params);
         this.#scope.registryChanged();
         this.#catalogChanged("source");

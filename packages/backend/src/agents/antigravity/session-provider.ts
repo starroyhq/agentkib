@@ -112,7 +112,7 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
-import { observedAntigravityInput, observeProviderHistory } from "./observed-history";
+import * as observedHistory from "./observed-history";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -613,17 +613,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
   }
   observedHistory(id: string, live: Record<string, unknown>) {
-    const record = this.#attachments.get(id);
-    if (!record) return;
-    const verify = () => {
-      if (this.#deletion.active(id) || live.workspaceId !== record.workspaceId)
-        throw new Error("session-unavailable");
-      this.#targets.verifyObservedSharedHistory(id, record, this.#shared);
-    };
-    return observeProviderHistory(record, live, this.host.runtimeBootId, false, verify);
-  }
-  clearObservedHistory() {
-    for (const [, record] of this.#attachments.entries()) record.runner.clearObservedHistory();
+    const r = this.#attachments.get(id);
+    return (
+      r &&
+      observedHistory.providerObservedRecord(r, live, this.host.runtimeBootId, () =>
+        this.#targets.verifyObservedSharedHistory(id, r!, this.#shared),
+      )
+    );
   }
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
@@ -1332,15 +1328,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             requestId: request.requestId,
             accepted: sendAccepted,
             queued,
-            observedInput:
-              record.binding?.storageScope === "shared-slot"
-                ? observedAntigravityInput(
-                    this.host.dataDir,
-                    request.sessionId,
-                    request.requestId,
-                    request.text,
-                  )
-                : undefined,
             onNativeTerminal: (terminal) =>
               recordAntigravityPromptTerminal(
                 this.host.dataDir,

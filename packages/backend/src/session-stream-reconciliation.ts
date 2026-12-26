@@ -31,6 +31,10 @@ export function observePublication(
   return true;
 }
 
+export function retainObservedSnapshot(source: { snapshot: SessionStreamSnapshot }) {
+  return observedHistoryCurrent(source.snapshot);
+}
+
 export function streamObservedHistory(
   live: Live,
   observation: { items: Live[]; verify: () => void },

@@ -13,7 +13,6 @@ export type ReportableSend = {
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
   onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
-  observedInput?: { content: string | undefined };
 };
 export type ReportableTurn = ReportableSend & {
   startedAt: number;

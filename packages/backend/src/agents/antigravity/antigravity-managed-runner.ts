@@ -56,8 +56,7 @@ import {
   type ReportableSend,
   type ReportableTurn,
 } from "./worker-turn-activity";
-import { AntigravityObservedHistory } from "./observed-history";
-
+import { AntigravityObservedHistory, runnerObservedHistory } from "./observed-history";
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
@@ -70,7 +69,6 @@ const PROMPT_STOP_REASONS = new Set([
   "refusal",
   "cancelled",
 ]);
-
 type JsonRecord = Record<string, unknown>;
 type PermissionState = AcpPermission & {
   id: AcpId;
@@ -85,7 +83,6 @@ type PermissionState = AcpPermission & {
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
-
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeNativeStart?(): void;
@@ -109,9 +106,7 @@ export type AntigravityAttachOptions = {
   onNativeMode?(mode: string): void;
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
 };
-
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
-
 export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
@@ -159,7 +154,6 @@ export class AntigravityManagedRunner {
   #closed = false;
   readonly #updates = new AntigravityRunnerUpdates();
   readonly #usageGeneration = createContextUsageGeneration();
-
   private constructor(
     readonly client: Pick<AntigravityAcp, "transportOpen" | "compatibility">,
     /** Empty until a session AgentKib starts gets its ID from `session/new`. */
@@ -173,7 +167,6 @@ export class AntigravityManagedRunner {
     private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
     private observeTurn?: AntigravityTurnObserver,
   ) {}
-
   static async connect(
     executable: string,
     workspace: string,
@@ -294,7 +287,6 @@ export class AntigravityManagedRunner {
       throw error;
     }
   }
-
   static async #connectShared(
     workspace: string,
     nativeId: string,
@@ -390,7 +382,6 @@ export class AntigravityManagedRunner {
       throw error;
     }
   }
-
   async #initializeSession(
     attached: unknown,
     initialRevision: number,
@@ -447,15 +438,12 @@ export class AntigravityManagedRunner {
     this.#settingsRevisionFloor = this.#revision = initialRevision;
     if (!options.deferAttachmentEvents) this.#publishSnapshot();
   }
-
   publishAttachmentSnapshot() {
     this.#publishSnapshot();
   }
-
   observeSharedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
   }
-
   /** Start publishing once the standalone provider has verified and registered the attachment. */
   publishDeferredAttachment(): void {
     this.#publishSnapshot();
@@ -628,9 +616,8 @@ export class AntigravityManagedRunner {
   }
 
   observedHistory(_live: JsonRecord) {
-    return this.#observedHistory?.read(this.#turnId!, this.#items.values());
+    return runnerObservedHistory(this.#observedHistory, this.#turnId, this.#items.values());
   }
-
   clearObservedHistory() {
     this.#observedHistory?.clear(this.#turnId);
   }
@@ -888,7 +875,7 @@ export class AntigravityManagedRunner {
         ephemeral: true,
         ...(reporting ? { worker_report_request_id: reporting.requestId } : {}),
       };
-      if (this.#observedHistory) this.#items.set(String(item.id), item);
+      this.#items.set(String(item.id), item);
       this.#reason = null;
       this.invalidateSettingsScope();
     } catch (error) {

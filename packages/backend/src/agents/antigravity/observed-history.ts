@@ -139,6 +139,44 @@ export function observeProviderHistory(
   return providerObservedWindow(record, live, runtimeBootId, invalid, verify);
 }
 
+export function observedInputFor(
+  storageScope: string | undefined,
+  dataDir: string,
+  sessionId: string,
+  requestId: string,
+  text?: string,
+) {
+  return storageScope === "shared-slot"
+    ? observedAntigravityInput(dataDir, sessionId, requestId, text)
+    : undefined;
+}
+
+export const providerObservedRecord = (
+  record: Parameters<typeof observeProviderHistory>[0] | undefined,
+  live: Item,
+  runtimeBootId: string,
+  verify: () => void,
+) => record && observeProviderHistory(record, live, runtimeBootId, false, verify);
+
+export const observedProvider = providerObservedRecord;
+export const observedP = providerObservedRecord;
+
+export function clearProviderObservedHistory(
+  records: Iterable<{ runner: { clearObservedHistory(): void } }>,
+) {
+  for (const record of records) record.runner.clearObservedHistory();
+}
+
+export const clearObserved = clearProviderObservedHistory;
+
+export const clearProvider = clearProviderObservedHistory;
+
+export const runnerObservedHistory = (
+  history: AntigravityObservedHistory | undefined,
+  turnId: string | null,
+  items: Iterable<Item>,
+) => history?.read(turnId!, items);
+
 function publicText(content: string): string | undefined {
   if (
     dispatchContext.test(content) ||

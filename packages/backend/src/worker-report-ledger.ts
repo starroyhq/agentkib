@@ -117,6 +117,8 @@ export function bindWorkerReportMessageInTransaction(
   // Empty means a report with no reliable card. Its request still needs
   // queue authorization, but must never resolve to another delivery's view.
   if (!reportIds.length && proof.type !== "request") return false;
+  if (!proof.id || reportIds.some((id) => !id) || new Set(reportIds).size !== reportIds.length)
+    return false;
   try {
     const count = database.prepare(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",

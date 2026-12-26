@@ -1,0 +1,342 @@
+import { createHash } from "node:crypto";
+
+export type D4Action = "direct-send" | "queue-add" | "queue-dispatch" | "retry";
+export type D4Node =
+  | "intent"
+  | "d-root"
+  | "queue-admission"
+  | "queue-item"
+  | "request"
+  | "dispatch-attempt"
+  | "native-frame"
+  | "receipt"
+  | "settlement"
+  | "manual-hold";
+export type D4ObservationWindow =
+  | "read-to-bind"
+  | "bind-to-first-write"
+  | "first-write-to-commit"
+  | "commit-to-receipt";
+export type D4Terminal = "success" | "queued" | "rollback" | "unknown" | "manual-hold";
+
+export type D4RootEvidence = Readonly<{
+  serialQueueBound: string;
+  physicalRoot: string;
+  workerDispatchCard: string;
+  leadTransferRevision: string;
+}>;
+
+export type D4ChainEvent = Readonly<{
+  seq: number;
+  node: D4Node;
+  intentId: string;
+  action?: D4Action;
+  rootId?: string;
+  requestId?: string;
+  originRequestId?: string;
+  queueItemId?: string;
+  attemptId?: string;
+  frameId?: string;
+  payloadHash?: string;
+  status?: string;
+  reason?: string;
+  window?: D4ObservationWindow;
+  mutation?: string;
+  rootEvidence?: Partial<D4RootEvidence>;
+}>;
+
+export type D4ChainReport = Readonly<{
+  ok: boolean;
+  firstBrokenNode?: D4Node;
+  reason?: string;
+  events: readonly D4ChainEvent[];
+  missing: readonly D4Node[];
+  mismatches: readonly {
+    node: D4Node;
+    field: string;
+    expected: unknown;
+    actual: unknown;
+  }[];
+}>;
+
+type D4Intent = D4ChainEvent & {
+  node: "intent";
+  action: D4Action;
+  payloadHash: string;
+};
+
+const rootFields: (keyof D4RootEvidence)[] = [
+  "serialQueueBound",
+  "physicalRoot",
+  "workerDispatchCard",
+  "leadTransferRevision",
+];
+
+function hash(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function mismatch(
+  node: D4Node,
+  field: string,
+  expected: unknown,
+  actual: unknown,
+): D4ChainReport["mismatches"][number] {
+  return { node, field, expected, actual };
+}
+
+export class D4ChainRecorder {
+  #events: D4ChainEvent[] = [];
+  #seq = 0;
+
+  recordIntent(input: {
+    intentId: string;
+    action: D4Action;
+    payload?: string;
+    payloadHash?: string;
+  }): D4Intent {
+    const event = this.#append({
+      node: "intent",
+      intentId: input.intentId,
+      action: input.action,
+      payloadHash: input.payloadHash ?? hash(input.payload ?? "synthetic payload"),
+    }) as D4Intent;
+    return event;
+  }
+
+  recordRoot(intent: D4Intent, input: { rootId: string; evidence: Partial<D4RootEvidence> }) {
+    return this.#append({
+      node: "d-root",
+      intentId: intent.intentId,
+      rootId: input.rootId,
+      payloadHash: intent.payloadHash,
+      rootEvidence: input.evidence,
+    });
+  }
+
+  recordQueueAdmission(
+    root: D4ChainEvent,
+    input: { queueItemId: string; originRequestId: string; edition: string },
+  ) {
+    return this.#append({
+      node: "queue-admission",
+      intentId: root.intentId,
+      rootId: root.rootId,
+      queueItemId: input.queueItemId,
+      originRequestId: input.originRequestId,
+      status: "accepted",
+      mutation: input.edition,
+    });
+  }
+
+  recordQueueItem(admission: D4ChainEvent, input: { queueItemId: string; edition: string }) {
+    return this.#append({
+      node: "queue-item",
+      intentId: admission.intentId,
+      rootId: admission.rootId,
+      queueItemId: input.queueItemId,
+      originRequestId: admission.originRequestId,
+      mutation: input.edition,
+    });
+  }
+
+  recordRequest(root: D4ChainEvent, input: { requestId: string; payloadHash: string }) {
+    return this.#append({
+      node: "request",
+      intentId: root.intentId,
+      rootId: root.rootId,
+      requestId: input.requestId,
+      payloadHash: input.payloadHash,
+    });
+  }
+
+  recordDispatchAttempt(
+    parent: D4ChainEvent,
+    input: { attemptId: string; requestId: string; payloadHash: string },
+  ) {
+    return this.#append({
+      node: "dispatch-attempt",
+      intentId: parent.intentId,
+      action: "queue-dispatch",
+      rootId: parent.rootId,
+      queueItemId: parent.queueItemId,
+      originRequestId: parent.originRequestId,
+      requestId: input.requestId,
+      attemptId: input.attemptId,
+      payloadHash: input.payloadHash,
+    });
+  }
+
+  recordNativeFrame(
+    parent: D4ChainEvent,
+    input: { requestId: string; frameId: string; payloadHash: string },
+  ) {
+    return this.#append({
+      node: "native-frame",
+      intentId: parent.intentId,
+      rootId: parent.rootId,
+      requestId: input.requestId,
+      attemptId: parent.attemptId,
+      frameId: input.frameId,
+      payloadHash: input.payloadHash,
+    });
+  }
+
+  recordReceipt(
+    parent: D4ChainEvent,
+    input: { requestId: string; frameId?: string; payloadHash?: string; status: string },
+  ) {
+    return this.#append({
+      node: "receipt",
+      intentId: parent.intentId,
+      rootId: parent.rootId,
+      requestId: input.requestId,
+      attemptId: parent.attemptId,
+      frameId: input.frameId,
+      payloadHash: input.payloadHash,
+      status: input.status,
+    });
+  }
+
+  recordSettlement(
+    parent: D4ChainEvent,
+    input: {
+      requestId: string;
+      status: "committed" | "rolled-back" | "unknown";
+      queueItemId?: string;
+    },
+  ) {
+    return this.#append({
+      node: "settlement",
+      intentId: parent.intentId,
+      rootId: parent.rootId,
+      requestId: input.requestId,
+      attemptId: parent.attemptId,
+      queueItemId: input.queueItemId,
+      status: input.status,
+    });
+  }
+
+  recordObservationWindow(intent: D4Intent, window: D4ObservationWindow, mutation: string) {
+    return this.#append({
+      node: "manual-hold",
+      intentId: intent.intentId,
+      window,
+      mutation,
+      status: "observation-window",
+    });
+  }
+
+  recordManualHold(intent: D4Intent, reason: string) {
+    return this.#append({
+      node: "manual-hold",
+      intentId: intent.intentId,
+      reason,
+      status: "manual-hold",
+    });
+  }
+
+  events(intentId?: string) {
+    return this.#events.filter((event) => !intentId || event.intentId === intentId);
+  }
+
+  assertChain(
+    intentId: string,
+    expected: { terminal: D4Terminal; action?: D4Action } = { terminal: "success" },
+  ): D4ChainReport {
+    const events = this.events(intentId);
+    const mismatches: D4ChainReport["mismatches"] = [];
+    const missing: D4Node[] = [];
+    const first = events.find((event) => event.node === "intent") as D4Intent | undefined;
+    if (!first) return this.#failure(events, "intent", "missing intent");
+    if (expected.action && first.action !== expected.action)
+      mismatches.push(mismatch("intent", "action", expected.action, first.action));
+    if (expected.terminal === "manual-hold") {
+      const writes = events.filter((event) =>
+        [
+          "d-root",
+          "queue-admission",
+          "queue-item",
+          "request",
+          "dispatch-attempt",
+          "native-frame",
+          "settlement",
+        ].includes(event.node),
+      );
+      if (writes.length) mismatches.push(mismatch("manual-hold", "writes", 0, writes.length));
+      return this.#finish(events, missing, mismatches, "manual-hold");
+    }
+    const hasQueue = events.some((event) => event.node === "queue-admission");
+    const required: D4Node[] = ["intent", "d-root"];
+    if (hasQueue) required.push("queue-admission", "queue-item");
+    if (hasQueue) {
+      if (expected.terminal !== "queued")
+        required.push("dispatch-attempt", "native-frame", "receipt");
+    } else required.push("request", "native-frame", "receipt");
+    if (expected.terminal === "success" || expected.terminal === "rollback")
+      required.push("settlement");
+    for (const node of required)
+      if (!events.some((event) => event.node === node)) missing.push(node);
+
+    const root = events.find((event) => event.node === "d-root");
+    if (root) {
+      for (const field of rootFields) {
+        if (!root.rootEvidence?.[field])
+          mismatches.push(mismatch("d-root", `evidence.${field}`, "present", undefined));
+      }
+    }
+    const payloadHash = first.payloadHash;
+    for (const event of events) {
+      if (event.node !== "intent" && event.payloadHash && event.payloadHash !== payloadHash)
+        mismatches.push(mismatch(event.node, "payloadHash", payloadHash, event.payloadHash));
+    }
+    const request = events.find(
+      (event) => event.node === "request" || event.node === "dispatch-attempt",
+    );
+    for (const event of events.filter((item) => item.requestId && request)) {
+      if (event.requestId !== request!.requestId)
+        mismatches.push(mismatch(event.node, "requestId", request!.requestId, event.requestId));
+    }
+    const frames = events.filter((event) => event.node === "native-frame");
+    if (frames.length > 1) mismatches.push(mismatch("native-frame", "count", 1, frames.length));
+    const receipt = events.find((event) => event.node === "receipt");
+    const settlement = events.find((event) => event.node === "settlement");
+    if (expected.terminal === "unknown") {
+      if (!receipt || !["unknown", "outcome-unknown"].includes(receipt.status ?? ""))
+        mismatches.push(mismatch("receipt", "status", "unknown", receipt?.status));
+      if (settlement) mismatches.push(mismatch("settlement", "count", 0, 1));
+    }
+    if (expected.terminal === "rollback" && settlement?.status !== "rolled-back")
+      mismatches.push(mismatch("settlement", "status", "rolled-back", settlement?.status));
+    if (expected.terminal === "success" && settlement?.status !== "committed")
+      mismatches.push(mismatch("settlement", "status", "committed", settlement?.status));
+    return this.#finish(events, missing, mismatches);
+  }
+
+  #append(event: Omit<D4ChainEvent, "seq">) {
+    const recorded = Object.freeze({ seq: ++this.#seq, ...event });
+    this.#events.push(recorded);
+    return recorded;
+  }
+
+  #failure(events: readonly D4ChainEvent[], node: D4Node, reason: string): D4ChainReport {
+    return { ok: false, firstBrokenNode: node, reason, events, missing: [node], mismatches: [] };
+  }
+
+  #finish(
+    events: readonly D4ChainEvent[],
+    missing: D4Node[],
+    mismatches: D4ChainReport["mismatches"],
+    reason?: string,
+  ): D4ChainReport {
+    const firstBrokenNode = missing[0] ?? mismatches[0]?.node;
+    return {
+      ok: !missing.length && !mismatches.length,
+      ...(firstBrokenNode ? { firstBrokenNode } : {}),
+      ...(reason ? { reason } : firstBrokenNode ? { reason: "chain evidence mismatch" } : {}),
+      events,
+      missing,
+      mismatches,
+    };
+  }
+}

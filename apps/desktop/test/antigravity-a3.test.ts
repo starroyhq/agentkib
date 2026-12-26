@@ -25,6 +25,7 @@ import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/a
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
+import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
 import { watchAntigravityTurnActivity } from "../../../packages/backend/src/agents/antigravity/worker-turn-activity";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -42,6 +43,7 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import {
   managedBindingHostId,
@@ -122,7 +124,11 @@ function acpPeer(
     cursor: unknown,
   ) => View[] | { result: View } | { error: NonNullable<Frame["error"]> },
   resumeError?: () => Frame["error"],
-  capabilities?: { loadSession: boolean; resume: boolean },
+  capabilities?: {
+    loadSession: boolean;
+    resume: boolean;
+    promptCapabilities?: Record<string, unknown>;
+  },
   onFrame?: (frame: Frame) => void,
   reply?: (request: Frame, sendResponse: () => void) => void,
 ) {
@@ -171,6 +177,9 @@ function acpPeer(
                 ...(capabilities?.resume !== false && { resume: {} }),
                 ...(listSessions && { list: {} }),
               },
+              ...(capabilities?.promptCapabilities && {
+                promptCapabilities: capabilities.promptCapabilities,
+              }),
               loadSession: capabilities?.loadSession ?? (loadHistory || !!listSessions),
             },
           },
@@ -438,6 +447,7 @@ async function fixture(
             beforeWorkerDispatch: check,
           });
         },
+        reconcileWorkerRestart: (lease) => web.reconcileWorkerRestart(lease),
         projectAgentRole: roles,
         workspaces: () => [{ id: workspaceId, name: "Fixture" }],
         endedTurns: async () => [], // ACP v1 history has no durable terminal outcome.
@@ -1016,7 +1026,7 @@ it("restores the model, thought level and mode after a cold attachment", async (
 it.each(["current_mode_update", "config_option_update"])(
   "follows a native permission change through %s, then restores it after restart",
   async (sessionUpdate) => {
-    const f = await fixture();
+    const f = await fixture({ offlineLead: true });
     f.setNativeConfig({ model: "original", mode: "plan" });
     const run = f.makeRuntime("native-mode");
     expect(await run.direct(f.workerId, "send", { text: "Plan" })).toMatchObject({
@@ -2982,11 +2992,27 @@ describe("Antigravity A3 over isolated ACP", () => {
     const f = await fixture();
     const run = f.makeRuntime("shallow-attachments");
     f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
+    const attachmentRoot = join(f.root, "attachments");
+    await mkdir(attachmentRoot);
+    const attachmentId = randomUUID();
+    const attachmentBytes = Buffer.from("abc");
+    const attachmentVersion = await import("node:crypto").then(({ createHash }) =>
+      createHash("sha256").update(attachmentBytes).digest("hex"),
+    );
+    await writeFile(join(attachmentRoot, attachmentId), attachmentBytes);
+    const directory = await f.useDirectoryPeer();
+    directory.setCapabilities(
+      { loadSession: true, resume: true },
+      { loadSession: true, resume: true, promptCapabilities: { resourceLink: true } },
+    );
     const sent = await run.direct(f.workerId, "send", { text: "plain text" });
     expect(sent).toMatchObject({ accepted: true });
     const peer = f.peer("test-worker");
     const first = await peer.prompt();
     peer.finish(first.id);
+    await vi.waitFor(async () => {
+      await expect(run.live(f.workerId)).resolves.toMatchObject({ status: "idle" });
+    });
     const before = peer.prompts().length;
     const refused = await run.direct(f.workerId, "send", {
       text: "with attachment",
@@ -2994,11 +3020,11 @@ describe("Antigravity A3 over isolated ACP", () => {
         { type: "text", text: "with attachment" },
         {
           type: "acpAttachment",
-          id: randomUUID(),
+          id: attachmentId,
           name: "note.txt",
           mime: "text/plain",
-          size: 3,
-          version: "0".repeat(64),
+          size: attachmentBytes.length,
+          version: attachmentVersion,
         },
       ],
     });
@@ -3071,6 +3097,38 @@ describe("Antigravity A3 over isolated ACP", () => {
       }),
     ).toBe(false);
     peer.finish(frame.id);
+  });
+  it("keeps a persisted shallow restart lease fenced through the real worker scan", async () => {
+    const f = await fixture({ offlineLead: true });
+    const run = f.makeRuntime("shallow-recovery-scan");
+    await run.assign();
+    f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
+    const requestId = randomUUID();
+    const oldBoot = "shallow-recovery-old-boot";
+    claimManagedCommand(f.root, requestId, f.workerId, "recovery-probe", deviceId, {
+      operation: "worker-restart",
+      workspaceId,
+      runtimeBootId: oldBoot,
+      executionMode: "antigravity-acp-managed",
+    });
+    const lane = run.orchestration
+      .status(f.leadId)
+      ?.lanes.find((candidate) => candidate.sessionId === f.workerId);
+    expect(lane).toBeDefined();
+    run.orchestration.registry.reserveWorkerRestart(f.leadId, lane!, deviceId, requestId);
+    const custody = vi
+      .spyOn(AntigravitySharedBindings.prototype, "withBindingCustody")
+      .mockImplementation(() => true);
+    const beforeWire = f.wire.length;
+    await run.orchestration.catchUp();
+    expect(custody).not.toHaveBeenCalled();
+    expect(f.wire.slice(beforeWire)).toEqual([]);
+    expect(run.orchestration.registry.workerRestartWindow(f.workerId).pending).toMatchObject({
+      requestId,
+    });
+    expect(pendingWorkerRestartLeases(f.root, "shallow-recovery-scan")).toEqual(
+      expect.arrayContaining([expect.objectContaining({ requestId, phase: "prepared" })]),
+    );
   });
   it("reads idle live, capabilities and settings from the resident when the native list is unavailable", async () => {
     const f = await fixture();

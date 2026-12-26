@@ -6,7 +6,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
-import { registryPath, validateCompatWriteRegistry } from "./check-compat-write-registry.mjs";
+import {
+  phaseForReport,
+  registryPath,
+  validateCompatWriteRegistry,
+} from "./check-compat-write-registry.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,6 +46,19 @@ test("reports G0/G1 debt without blocking the advisory CI invocation", () => {
   );
   const hard = spawnSync(process.execPath, [script, "--hard"], { cwd: root, encoding: "utf8" });
   assert.notEqual(hard.status, 0);
+});
+
+test("keeps migrated and retired domains at G2", () => {
+  const phase = phaseForReport({
+    classification: {
+      violation: 0,
+      legacyRegistered: 0,
+      migrated: 8,
+      retired: 3,
+    },
+    drift: { missing: [], stale: [] },
+  });
+  assert.deepEqual(phase, { current: "G2", green: true, next: "H3" });
 });
 
 test("detects a source marker removed from a real temporary copy", () => {
@@ -187,6 +204,26 @@ test("rejects a witness that names a const instead of a production entry", () =>
   bad.writePorts[0].allow.witness.entry = "const";
   const errors = validateCompatWriteRegistry(bad, root).join("\n");
   assert.match(errors, /anchor drift/);
+});
+
+test("rejects a same-name local function used as the witness entry", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const bad = structuredClone(registry);
+    const witness = bad.writePorts[0].allow.witness;
+    const file = join(fixtureRoot, witness.file);
+    const source = readFileSync(file, "utf8");
+    const anchorOffset = source.indexOf(witness.anchor);
+    const callback = source.indexOf("=> {", anchorOffset);
+    writeFileSync(
+      file,
+      `${source.slice(0, callback + 4)}\nfunction readControlReceipt() {}${source.slice(callback + 4)}`,
+    );
+    const errors = validateCompatWriteRegistry(bad, fixtureRoot).join("\n");
+    assert.match(errors, /anchor drift/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
 test("rejects a test-only call point", () => {

@@ -312,6 +312,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier hosts can return unprojected search chunks.` | 旧宿主检索块未预投影时，在公开出口按来源重建并脱敏。 | 仍有未投影检索缓存的受支持宿主。 | 检索缓存全部完成 v4 重建后移除。 |
 | `packages/session-ui/src/conversation/sessions/session-reader.tsx` | `rejectedDraftFallback` | 旧拒写回执仍需从当前会话核实草稿后展示，避免内部拒因直接进入输入区。 | 仍读取旧拒写回执的桌面和 Web。 | 所有受支持回执均带可核验稿件绑定后移除回退。 |
 
+| `apps/desktop/test/fixtures/owned-pty-fixture.ts` | `Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.` | 旧版 PTY ledger 只有裸组号，无法证明当前组的 PID 出生身份。升级路径不可安全补证时保留原 ledger，并写入 `.groups.legacy` 降级标记，不静默删除或向其发送信号。 | 含旧版 owned-pty fixture ledger 的受支持测试进程树。 | 所有受支持 ledger 都写入 group、PID 和 birth 证据，并完成旧 ledger 处置后，才可移除保留与降级分支。 |
+
 ## 远程发送范围契约
 
 | 契约位置                                         | 标识符      | 兼容行为                                                                                                                                                                            | 支持版本                                                                                        | 复核条件                                                                                                                                     |

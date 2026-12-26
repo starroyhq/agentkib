@@ -336,3 +336,18 @@ it.runIf(posix)("does not signal a resurrected group without matching birth proo
   const signaled = resurrected ? [oldGroup.group] : [];
   expect(signaled).toEqual([]);
 });
+
+it.runIf(posix)("retains a legacy group ledger with an explicit downgrade marker", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-legacy-groups-"));
+  const scope = ownFixturePtys(root);
+  const groups = path.join(root, "pty-lifetime.groups");
+  const marker = path.join(root, "pty-lifetime.groups.legacy");
+  writeFileSync(groups, "4242\n");
+  try {
+    await expect(scope.close()).rejects.toThrow("legacy group records");
+    expect(existsSync(groups)).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -60,27 +60,46 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
   const lease = path.join(root, "pty-lifetime");
   const groups = lease + ".groups";
   const closing = lease + ".closing";
+  const downgradeMarkerPath = lease + ".groups.legacy";
   writeFileSync(lease, "", { flag: "wx", mode: 0o600 });
-  function activeGroups() {
-    if (!existsSync(groups)) return [];
-    return readFileSync(groups, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .flatMap((line): FixtureGroupIdentity[] => {
-        try {
-          const record = JSON.parse(line) as Partial<FixtureGroupIdentity>;
-          if (
-            Number.isSafeInteger(record.group) &&
-            Number.isSafeInteger(record.pid) &&
-            typeof record.birth === "string"
-          )
-            return [{ group: record.group, pid: record.pid, birth: record.birth }];
-        } catch {
-          // Legacy numeric records have no process identity and are never signaled.
+  function readGroupLedger() {
+    const records: FixtureGroupIdentity[] = [];
+    const unverifiedLines: string[] = [];
+    if (!existsSync(groups)) return { records, unverifiedLines };
+    for (const line of readFileSync(groups, "utf8").split("\n").filter(Boolean)) {
+      try {
+        const record = JSON.parse(line) as Partial<FixtureGroupIdentity>;
+        if (
+          Number.isSafeInteger(record.group) &&
+          Number.isSafeInteger(record.pid) &&
+          typeof record.birth === "string"
+        ) {
+          records.push({ group: record.group, pid: record.pid, birth: record.birth });
+          continue;
         }
-        return [];
-      })
-      .filter((record) => ownsFixtureGroup(record) && groupAlive(record.group));
+      } catch {
+        // Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.
+      }
+      unverifiedLines.push(line);
+    }
+    return { records, unverifiedLines };
+  }
+  function activeGroups() {
+    return readGroupLedger().records.filter(
+      (record) => ownsFixtureGroup(record) && groupAlive(record.group),
+    );
+  }
+  /*
+   * Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.
+   * They have no birth proof, so silently deleting them would leave their process
+   * groups unmanaged while pretending teardown completed.
+   */
+  function writeDowngradeMarker(unverifiedLines: readonly string[]) {
+    writeFileSync(
+      downgradeMarkerPath,
+      JSON.stringify({ reason: "legacy-group-ledger-unverified", groups: unverifiedLines }) + "\n",
+      { flag: "w", mode: 0o600 },
+    );
   }
   const signalGroups = (groupsToSignal: readonly FixtureGroupIdentity[], signal: NodeJS.Signals) =>
     signalFixtureProcessGroups(
@@ -124,6 +143,13 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
         const detail = denied.length ? ` (EPERM groups: ${denied.join(",")})` : "";
         throw new Error(
           `Test PTY fixture did not release its process groups: ${live.join(",")}${detail}`,
+        );
+      }
+      const unverifiedLines = readGroupLedger().unverifiedLines;
+      if (unverifiedLines.length) {
+        writeDowngradeMarker(unverifiedLines);
+        throw new Error(
+          `Test PTY fixture retained legacy group records without birth proof: ${unverifiedLines.join(",")}`,
         );
       }
       rmSync(groups, { force: true });

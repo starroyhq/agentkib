@@ -2723,6 +2723,7 @@ it("runs the captured dispatch fingerprint through the production observed windo
     (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
   );
   expect(item).toBeDefined();
+  expect(item).toMatchObject({ worker_report_request_id: receipt.requestId });
   expect(item!.content).toBe("Production observed task");
 });
 

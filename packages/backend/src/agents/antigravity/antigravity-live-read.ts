@@ -7,7 +7,7 @@ import { AntigravityOptions } from "./session-options";
 import { AntigravityTargets, readableRunner, type AntigravityTarget } from "./session-target";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 
-export function antigravityLiveRead(
+export async function antigravityLiveRead(
   host: AntigravitySessionHost,
   targets: AntigravityTargets,
   attachments: AntigravityAttachmentLifecycle,
@@ -20,7 +20,7 @@ export function antigravityLiveRead(
   onTarget?: (target: AntigravityTarget) => void,
 ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
   try {
-    return targets.read(sessionId, true, async (target) => {
+    return await targets.read(sessionId, true, async (target) => {
       onTarget?.(target);
       const executable = host.sessions.antigravityControlExecutable();
       const cached = target.residentRead ?? attachments.get(sessionId);

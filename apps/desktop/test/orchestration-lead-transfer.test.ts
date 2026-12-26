@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
@@ -37,6 +37,7 @@ import {
 } from "../../../packages/backend/src/orchestration/user-todo-actions";
 import { UserTodoService } from "../../../packages/backend/src/orchestration/user-todo-service";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { activationWorkTable } from "../../../packages/backend/src/sessions/provider-activation-work";
 import { LeadReportPumps } from "../../../packages/backend/src/orchestration/lead-report-pumps";
 import { prependLeadTransferBriefing } from "../../../packages/backend/src/orchestration/lead-transfer-briefing";
@@ -338,32 +339,22 @@ describe("Project Agent lead transfer", () => {
   );
 
   it("moves a dispatch card with its lead during transfer", () => {
-    database.exec(`CREATE TABLE worker_dispatches (
-      request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
-      workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
-      source TEXT NOT NULL, label TEXT NOT NULL, body_start INTEGER NOT NULL,
-      body_fingerprint TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
-      observed_receipt INTEGER NOT NULL DEFAULT 0
-    )`);
-    database
-      .prepare(`INSERT INTO worker_dispatches
-        (request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,body_start,body_fingerprint,status)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(
-        "transfer-card",
-        source,
-        lane.sessionId,
-        lane.workspaceId,
-        deviceId,
-        "queue-add",
-        "worker-send",
-        lane.name,
-        0,
-        "fingerprint",
-        "queued",
-      );
-    const request = input();
-    expect(registry.transfer(request, context())).toMatchObject({ accepted: true });
+    registry.registerWorkers(
+      source,
+      () => [{ ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" }],
+      null,
+    );
+    const current = registry.get(source)!;
+    database.close();
+    const ledger = new WorkerDispatchLedger(registry, vi.fn());
+    onTestFinished(() => ledger.close());
+    const cardRequest = { requestId: "transfer-card", operation: "queue-add" as const, text: "Card" };
+    const remember = ledger.registerTask(current, current.lanes[0]!, cardRequest, undefined, 4, undefined);
+    if (!remember) throw new Error(`register failed ${JSON.stringify(registry.get(source))}`);
+    remember!();
+    database = openManagedLedger(root)!;
+    const transferRequest = input();
+    expect(registry.transfer(transferRequest, context())).toMatchObject({ accepted: true });
     expect(
       database
         .prepare("SELECT lead_id FROM worker_dispatches WHERE request_id=?")
@@ -372,42 +363,36 @@ describe("Project Agent lead transfer", () => {
   });
 
   it("uses lead ownership as the card migration boundary", () => {
-    database.exec(`CREATE TABLE worker_dispatches (
-      request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
-      workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
-      source TEXT NOT NULL, label TEXT NOT NULL, body_start INTEGER NOT NULL,
-      body_fingerprint TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
-      observed_receipt INTEGER NOT NULL DEFAULT 0
-    )`);
-    const insert = database.prepare(`INSERT INTO worker_dispatches
-      (request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,body_start,body_fingerprint,status)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
-    insert.run(
-      "wrong-request-device",
+    registry.registerWorkers(
       source,
-      lane.sessionId,
-      lane.workspaceId,
-      "other-device",
-      "send",
-      "worker-send",
-      lane.name,
-      0,
-      "fingerprint",
-      "sent",
+      () => [{ ...lane, id: "lane-two", sessionId: "worker-two", agent: "devin", name: "worker-2" }],
+      null,
     );
-    insert.run(
-      "foreign-lead",
-      "another-lead",
-      lane.sessionId,
-      lane.workspaceId,
+    const current = registry.get(source)!;
+    database.close();
+    const ledger = new WorkerDispatchLedger(registry, vi.fn());
+    onTestFinished(() => ledger.close());
+    const cardRequest = { requestId: "wrong-request-device", operation: "send" as const, text: "Card" };
+    const remember = ledger.registerTask(current, current.lanes[0]!, cardRequest, undefined, 4, undefined);
+    if (!remember) throw new Error(`register failed ${JSON.stringify(registry.get(source))}`);
+    remember!();
+    const foreign = registry.create({
+      sessionId: "another-lead",
       deviceId,
-      "send",
-      "worker-send",
-      lane.name,
-      0,
-      "fingerprint",
-      "sent",
-    );
+      createdAt,
+      scope: defaultLeadScope(["workspace-a"]),
+      paused: false,
+      reason: null,
+    });
+    const foreignLane = { ...lane, id: "foreign-lane", sessionId: "foreign-worker", agent: "devin" as const, name: "foreign-worker" };
+    registry.registerWorkers(foreign.sessionId, () => [foreignLane], null);
+    const foreignCurrent = registry.get(foreign.sessionId)!;
+    const foreignRequest = { requestId: "foreign-lead", operation: "send" as const, text: "Card" };
+    const rememberForeign = ledger.registerTask(foreignCurrent, foreignCurrent.lanes[0]!, foreignRequest, undefined, 4, undefined);
+    if (!rememberForeign) throw new Error(`foreign register failed ${JSON.stringify(registry.get(foreign.sessionId))}`);
+    rememberForeign!();
+    database = openManagedLedger(root)!;
+    database.prepare("UPDATE worker_dispatches SET device_id=? WHERE request_id=?").run("other-device", cardRequest.requestId);
     expect(registry.transfer(input(), context())).toMatchObject({ accepted: true });
     expect(
       database

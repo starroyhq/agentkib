@@ -1188,6 +1188,7 @@ export class AntigravityAcp {
       },
     );
   }
+/* write-port: antigravity-native-frame */
   async #write(
     value: unknown,
     beforeDispatch?: () => void,

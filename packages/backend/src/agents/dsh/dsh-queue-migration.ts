@@ -172,6 +172,7 @@ async function reconcileCopies(
 }
 
 /** The caller serializes this operation per native session and retries on a fresh report. */
+/* write-port: dsh-queue-migration */
 export async function migrateDshQueue(
   journal: DshQueueMigration,
   target: DshQueueMigrationScope,

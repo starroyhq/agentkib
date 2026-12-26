@@ -4,6 +4,10 @@
 
 在手机 App 发布到 TestFlight 前，手机端以 0.35.0 及以上主机为兼容范围。只为更早主机服务的分支标为可删，并在删除前核对 0.35.0 的契约。远程 Web 有外部用户，Web 与主机之间的现有兼容照常保留。桌面旧数据格式的迁移保留至 0.38.0（含），移除前核对从受支持版本升级的数据。
 
+## Mechanical write-port registry
+
+受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。每条记录必须绑定生产源码调用点、版本范围、allow/withhold 真实入口见证和清退条件。`node scripts/check-compat-write-registry.mjs` 会在架构 CI 中检查调用点与见证锚点漂移，登记缺失或指向测试合成入口时直接失败。
+
 ## Tracked branches
 
 CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库相对路径和源码中对应的标识符或注释片段。注释片段须包含用于识别分支的文字，例如 `legacy`、`compat` 或 `fallback`。单元格内避免使用竖线。

@@ -1,0 +1,327 @@
+{
+  "schemaVersion": 1,
+  "writePorts": [
+    {
+      "id": "managed-command-dispatch",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/queue-evidence-commit.ts",
+        "symbol": "dispatchManagedCommandInTransaction"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/native-control-evidence.test.ts",
+          "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
+          "entry": "readControlReceipt"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/native-control-evidence.test.ts",
+          "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
+          "entry": "not-dispatched"
+        }
+      },
+      "retirement": "Remove only after every supported managed dispatch route consumes the same transition permit and the old route has a real zero-write mutation witness."
+    },
+    {
+      "id": "managed-command-settlement",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/queue-evidence-commit.ts",
+        "symbol": "resolvePreparedManagedCommand"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
+          "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
+          "entry": "settlement"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/native-control-evidence.test.ts",
+          "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
+          "entry": "receipt"
+        }
+      },
+      "retirement": "Retire only after unknown, rollback and committed settlement shapes are all owned by the transition permit path."
+    },
+    {
+      "id": "native-control-receipt",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/control-receipt.ts",
+        "symbol": "acceptNativeControlReceipt"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/native-control-evidence.test.ts",
+          "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
+          "entry": "acceptNativeControlReceipt"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/native-control-evidence.test.ts",
+          "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
+          "entry": "not-dispatched"
+        }
+      },
+      "retirement": "Remove compatibility readers only after old receipts with missing boot or device fields are read-only and no longer enter a write path."
+    },
+    {
+      "id": "queue-store-commit",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/queue-store-commit.ts",
+        "symbol": "queueCommandIntent"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/serial-session-queue.test.ts",
+          "anchor": "queue action transitions at the stored item",
+          "entry": "queue.control"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
+          "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
+          "entry": "permit"
+        }
+      },
+      "retirement": "Retire old queue writers only after every supported queue entry consumes the registered root and preserves the original item on unknown."
+    },
+    {
+      "id": "queued-upload-evidence",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/queued-upload-write.ts",
+        "symbol": "writeQueuedUploadEvidence"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
+          "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
+          "entry": "upload"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/serial-queue-withdrawal-evidence.test.ts",
+          "anchor": "enumerates each historical-withdrawal and ownership crossing once",
+          "entry": "withdraw"
+        }
+      },
+      "retirement": "Remove old upload evidence compatibility only after attachment start, finish and withdrawal each have production-entry zero-write mutants."
+    },
+    {
+      "id": "worker-report-retain",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/worker-report-ledger.ts",
+        "symbol": "bindWorkerReportMessageInTransaction"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/worker-report-ledger.test.ts",
+          "anchor": "Worker report delivery projection",
+          "entry": "controller.send"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
+          "anchor": "hides an archived machine result in ordinary details and preserves a same-text archive note",
+          "entry": "archive"
+        }
+      },
+      "retirement": "Retire legacy report projections only after old ledgers are retained read-only and the submit/settle effect remains single-owner."
+    },
+    {
+      "id": "worker-dispatch-projection",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",
+        "symbol": "writeDispatchProjection"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
+          "anchor": "reads the durable status from the sending lead and strips unverified cards",
+          "entry": "worker_send"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
+          "anchor": "evicts a dispatch card and its mapping without removing the queued work",
+          "entry": "evicts"
+        }
+      },
+      "retirement": "Remove projection compatibility only after the durable dispatch card and queued item are independently verified in real worker_send paths."
+    },
+    {
+      "id": "lead-transfer-commit",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/orchestration/lead-transfer.ts",
+        "symbol": "commitLeadTransfer"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
+          "anchor": "fences whole batches before old-side withdrawal and rechecks the original target after restart",
+          "entry": "control"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
+          "anchor": "never withdraws or wakes a fenced AGY report after reopening",
+          "entry": "withdraw"
+        }
+      },
+      "retirement": "Retire legacy transfer readers only after cross-device, cross-boot and unknown-result transfer mutants fail at the production transfer entry."
+    },
+    {
+      "id": "worker-review-ledger",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/worker-review/ledger.ts",
+        "symbol": "reviewDispatchUnsettled"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
+          "anchor": "lets the current report attempt settle while fencing both sessions from new attempts",
+          "entry": "review"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
+          "anchor": "releases the transfer fence at the deadline while a report is still sending",
+          "entry": "fence"
+        }
+      },
+      "retirement": "Remove old review compatibility only after an unsettled review cannot obtain a second production dispatch permit."
+    },
+    {
+      "id": "antigravity-native-frame",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/antigravity/antigravity-acp.ts",
+        "symbol": "async #write"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/antigravity-a3.test.ts",
+          "anchor": "rechecks delegated approval at the native write and never answers one approval twice",
+          "entry": "worker_send"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/antigravity-a3.test.ts",
+          "anchor": "does not extend the original stop to another turn, an unknown outcome or a disabled policy",
+          "entry": "stop"
+        }
+      },
+      "retirement": "Retire native frame compatibility only after the real ACP write path records the same request, attempt and frame witness."
+    },
+    {
+      "id": "antigravity-prompt-terminal",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/antigravity/prompt-terminal.ts",
+        "symbol": "recordAntigravityPromptTerminal"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
+          "anchor": "records both shared turns as unknown on a bad ACP frame and resumes their original sessions without replay",
+          "entry": "outcome-unknown"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
+          "anchor": "refuses the first prompt when the slot identifies a different workspace",
+          "entry": "session-unavailable"
+        }
+      },
+      "retirement": "Retire terminal compatibility only after late, duplicate and unknown ACP terminal frames are all bound to their original request."
+    },
+    {
+      "id": "dsh-queue-migration",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/dsh/dsh-queue-migration.ts",
+        "symbol": "migrateDshQueue"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/dsh-queue-migration.test.ts",
+          "anchor": "withdraws a migrated Worker item only with current custody and original authority",
+          "entry": "migrateDshQueue"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/dsh-queue-migration.test.ts",
+          "anchor": "keeps a migrated task outside the withdrawal scope",
+          "entry": "withdrawWorkerQueue"
+        }
+      },
+      "retirement": "Retire DSH migration compatibility only after journal replay and withdrawal mutants remain bound to current custody."
+    },
+    {
+      "id": "codex-owner-wait",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/codex/owner-wait.ts",
+        "symbol": "class CodexOwnerWait"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
+          "entry": "CodexOwnerWait"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
+          "entry": "stop"
+        }
+      },
+      "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait."
+    },
+    {
+      "id": "devin-management-receipts",
+      "version": "0.41.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/devin/devin-management-receipts.ts",
+        "symbol": "settleDevinManagement"
+      },
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/devin-managed.test.ts",
+          "anchor": "Devin",
+          "entry": "DevinManagedRunner"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/devin-managed.test.ts",
+          "anchor": "Devin",
+          "entry": "unknown"
+        }
+      },
+      "retirement": "Retire Devin receipt compatibility only after old and new runtime boots preserve the original management request and unknown outcome."
+    }
+  ]
+}

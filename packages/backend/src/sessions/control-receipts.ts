@@ -174,7 +174,12 @@ function writeControlReceipt(
     (current.session_id === sessionId &&
       current.fingerprint === fingerprint &&
       current.device_id === deviceId);
+  const withdrawalRefusal =
+    source === "withdrawal" &&
+    result.accepted === false &&
+    result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched;
   if (
+    !withdrawalRefusal &&
     replayQueueEffectReceipt(current, result, {
       evidence,
       ownerMatches: database.isTransaction && ownerMatches,

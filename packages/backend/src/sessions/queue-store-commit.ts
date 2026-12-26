@@ -1235,6 +1235,7 @@ export function beginQueueStoreCommit(
     if (committed || !live() || !lastStage()) throw refusals();
     const record = JSON.stringify(state);
     const receipt = intent?.action === "withdraw" ? intent.withdrawalReceipt : undefined;
+    if (intent?.action === "withdraw-worker") workerWithdrawal = intent;
     if (receipt && (!persisted || withdrawal)) throw refusals();
     const needsDelta =
       intent?.action === "reorder" || intent?.action === "withdraw" || intent?.action === "settle";
@@ -1314,7 +1315,6 @@ export function beginQueueStoreCommit(
             scope: control!.scope,
           };
         }
-        if (intent.action === "withdraw-worker") workerWithdrawal = intent;
       }
       if (intent && intent.action !== "normalize") {
         const requestId =

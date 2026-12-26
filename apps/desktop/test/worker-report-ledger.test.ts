@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { CodexLeadTurns } from "../../../packages/backend/src/lead-turn-origin";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
 import {
@@ -92,6 +93,29 @@ describe("Worker report delivery projection", () => {
     ]);
     expect(projectWorkerReports(dataDir, "another-lead", verified)).toEqual(verified);
     expect(projectWorkerReports(dataDir, lead, verified)).toMatchObject({ content: text });
+  });
+
+  it.each([
+    ["empty proof id", { type: "request" as const, id: "" }, ["report-a"]],
+    ["empty report id", { type: "request" as const, id: "request-a" }, [""]],
+    [
+      "duplicate report id",
+      { type: "request" as const, id: "request-a" },
+      ["report-a", "report-a"],
+    ],
+  ] as const)("rejects an unbound report identity: %s", (_, proof, reportIds) => {
+    remember("report-a", first, complete);
+    expect(bindWorkerReportMessage(dataDir, lead, proof, reportIds, first)).toBe(false);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      expect(
+        database
+          .prepare("SELECT 1 FROM worker_report_messages WHERE session_id=? AND proof_id=?")
+          .get(lead, proof.id),
+      ).toBeUndefined();
+    } finally {
+      database.close();
+    }
   });
 
   it("retains ordinary and unstructured report events and strips native provenance from output", () => {

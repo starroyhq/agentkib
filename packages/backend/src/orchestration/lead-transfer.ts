@@ -74,6 +74,10 @@ function moveLeadChildren(
   next: Lead & { transferredAt: string },
   todos: readonly StoredUserTodo[],
 ): void {
+  if (tableExists(database, "worker_dispatches"))
+    database
+      .prepare("UPDATE worker_dispatches SET lead_id=? WHERE lead_id=?")
+      .run(next.sessionId, previous.sessionId);
   for (const statement of [
     "UPDATE orchestration_worker_tasks SET lead_id=? WHERE lead_id=?",
     "UPDATE orchestration_worker_turn_aliases SET lead_id=? WHERE lead_id=?",

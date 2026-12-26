@@ -337,6 +337,88 @@ describe("Project Agent lead transfer", () => {
     },
   );
 
+  it("moves a dispatch card with its lead during transfer", () => {
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
+      source TEXT NOT NULL, label TEXT NOT NULL, body_start INTEGER NOT NULL,
+      body_fingerprint TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+      observed_receipt INTEGER NOT NULL DEFAULT 0
+    )`);
+    database
+      .prepare(`INSERT INTO worker_dispatches
+        (request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,body_start,body_fingerprint,status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(
+        "transfer-card",
+        source,
+        lane.sessionId,
+        lane.workspaceId,
+        deviceId,
+        "queue-add",
+        "worker-send",
+        lane.name,
+        0,
+        "fingerprint",
+        "queued",
+      );
+    const request = input();
+    expect(registry.transfer(request, context())).toMatchObject({ accepted: true });
+    expect(
+      database
+        .prepare("SELECT lead_id FROM worker_dispatches WHERE request_id=?")
+        .get("transfer-card"),
+    ).toEqual({ lead_id: target });
+  });
+
+  it("uses lead ownership as the card migration boundary", () => {
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
+      source TEXT NOT NULL, label TEXT NOT NULL, body_start INTEGER NOT NULL,
+      body_fingerprint TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+      observed_receipt INTEGER NOT NULL DEFAULT 0
+    )`);
+    const insert = database.prepare(`INSERT INTO worker_dispatches
+      (request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,body_start,body_fingerprint,status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+    insert.run(
+      "wrong-request-device",
+      source,
+      lane.sessionId,
+      lane.workspaceId,
+      "other-device",
+      "send",
+      "worker-send",
+      lane.name,
+      0,
+      "fingerprint",
+      "sent",
+    );
+    insert.run(
+      "foreign-lead",
+      "another-lead",
+      lane.sessionId,
+      lane.workspaceId,
+      deviceId,
+      "send",
+      "worker-send",
+      lane.name,
+      0,
+      "fingerprint",
+      "sent",
+    );
+    expect(registry.transfer(input(), context())).toMatchObject({ accepted: true });
+    expect(
+      database
+        .prepare("SELECT request_id,lead_id FROM worker_dispatches ORDER BY request_id")
+        .all(),
+    ).toEqual([
+      { request_id: "foreign-lead", lead_id: "another-lead" },
+      { request_id: "wrong-request-device", lead_id: target },
+    ]);
+  });
+
   it("keeps the source and receipt unchanged on write failure, then can retry", () => {
     seedLeadFixture(registry, source, (record) => {
       record.reportDeliveries = [

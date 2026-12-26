@@ -620,8 +620,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new Error("session-unavailable");
       this.#targets.verifyObservedSharedHistory(id, record, this.#shared);
     };
-    verify();
-    if (live.runtimeBootId !== this.host.runtimeBootId) throw new Error("session-unavailable");
     return observeProviderHistory(record, live, this.host.runtimeBootId, false, verify);
   }
   clearObservedHistory() {

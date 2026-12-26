@@ -6,7 +6,7 @@
 
 ## Mechanical write-port registry
 
-受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。每条记录必须绑定生产源码调用点、版本范围、allow/withhold 真实入口见证和清退条件。`node scripts/check-compat-write-registry.mjs` 会在架构 CI 中检查调用点与见证锚点漂移，登记缺失或指向测试合成入口时直接失败。
+受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)，并以独立的 [compat-write-port-baseline.json](compat-write-port-baseline.json) 作为应有写口清单。每条记录必须绑定生产源码调用点、版本范围、allow/withhold 真实入口见证和清退条件。`node scripts/check-compat-write-registry.mjs` 会在架构 CI 中双向比较登记表与基准集，检查精确调用点和见证锚点漂移，登记缺失、幽灵写口或指向测试合成入口时直接失败。变异测试复制真实仓文件到临时目录后修改调用点和见证，验证这些门禁确实能拒绝漂移。
 
 ## Tracked branches
 

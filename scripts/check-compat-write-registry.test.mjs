@@ -1,68 +1,92 @@
 import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { validateCompatWriteRegistry } from "./check-compat-write-registry.mjs";
+import {
+  baselinePath,
+  registryPath,
+  validateCompatWriteRegistry,
+} from "./check-compat-write-registry.mjs";
 
-const witness = {
-  file: "apps/desktop/test/fixture.test.ts",
-  anchor: "allow witness",
-  entry: "managedControl",
-};
-const base = {
-  schemaVersion: 1,
-  writePorts: [
-    {
-      id: "port",
-      version: "0.41.x+",
-      callPoint: { file: "packages/backend/src/write.ts", symbol: "writeProduction" },
-      allow: { witness },
-      withhold: { witness: { ...witness, anchor: "withhold witness" } },
-      retirement: "Remove after all supported readers migrate.",
-    },
-  ],
-};
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
+const baseline = JSON.parse(readFileSync(join(root, baselinePath), "utf8"));
 
-function rootFiles() {
-  return {
-    "packages/backend/src/write.ts": "export function writeProduction() {}",
-    "apps/desktop/test/fixture.test.ts":
-      "it('allow witness', () => managedControl()); it('withhold witness', () => {});",
-  };
+function realFixtureRoot() {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-real-"));
+  const files = new Set();
+  for (const port of registry.writePorts) {
+    files.add(port.callPoint.file);
+    files.add(port.allow.witness.file);
+    files.add(port.withhold.witness.file);
+  }
+  for (const file of files) {
+    const target = join(fixtureRoot, file);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+  return fixtureRoot;
 }
 
-test("accepts a production call point with allow and withhold witnesses", () => {
-  const files = rootFiles();
-  assert.deepEqual(
-    validateCompatWriteRegistry(base, { readFile: (file) => files[file] ?? null }),
-    [],
-  );
+test("accepts the registry against the real production and witness files", () => {
+  assert.deepEqual(validateCompatWriteRegistry(registry, root, baseline), []);
 });
 
-test("rejects a missing or drifted production call point", () => {
-  const files = rootFiles();
-  const bad = structuredClone(base);
-  bad.writePorts[0].callPoint.symbol = "missingProductionWrite";
-  assert.match(
-    validateCompatWriteRegistry(bad, { readFile: (file) => files[file] ?? null }).join("\n"),
-    /callPoint drift/,
-  );
+test("rejects a registry entry missing from the authoritative baseline", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts.pop();
+  const errors = validateCompatWriteRegistry(bad, root, baseline).join("\n");
+  assert.match(errors, /missing baseline write port devin-management-receipts/);
 });
 
-test("rejects a missing withhold witness", () => {
-  const files = rootFiles();
-  const bad = structuredClone(base);
-  bad.writePorts[0].withhold.witness.anchor = "not present";
-  assert.match(
-    validateCompatWriteRegistry(bad, { readFile: (file) => files[file] ?? null }).join("\n"),
-    /anchor drift/,
-  );
+test("rejects an unlisted registry entry", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts.push(structuredClone(bad.writePorts[0]));
+  bad.writePorts.at(-1).id = "ghost-write-port";
+  const errors = validateCompatWriteRegistry(bad, root, baseline).join("\n");
+  assert.match(errors, /unexpected write port ghost-write-port/);
 });
 
-test("rejects a test-only call point", () => {
-  const files = rootFiles();
-  const bad = structuredClone(base);
-  bad.writePorts[0].callPoint.file = "apps/desktop/test/fixture.test.ts";
-  assert.match(
-    validateCompatWriteRegistry(bad, { readFile: (file) => files[file] ?? null }).join("\n"),
-    /production code/,
-  );
+test("rejects a production symbol mutation in a real temporary copy", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(file, source.replace(call.symbol, `${call.symbol}__mutated`));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
+    assert.match(errors, /callPoint drift/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("rejects a witness anchor mutation in a real temporary copy", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const witness = registry.writePorts[0].allow.witness;
+    const file = join(fixtureRoot, witness.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(file, source.replace(witness.anchor, `${witness.anchor}__mutated`));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
+    assert.match(errors, /anchor drift/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("rejects a witness entry mutation in a real temporary copy", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const witness = registry.writePorts[0].withhold.witness;
+    const file = join(fixtureRoot, witness.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(file, source.replaceAll(witness.entry, `${witness.entry}__mutated`));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
+    assert.match(errors, /production entry witness drift/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
 });

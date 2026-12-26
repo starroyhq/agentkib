@@ -216,7 +216,10 @@ function fixture(
   const commitsAtPrompt: string[] = [];
   const confirmed = new Set<string>();
   const promptReplies = new Map<string, Frame[]>();
-  const promptWaiters = new Map<string, Array<(frame: Frame) => void>>();
+  const promptWaiters = new Map<
+    string,
+    Array<{ resolve: (frame: Frame) => void; reject: (error: Error) => void }>
+  >();
   let heldPrompt:
     | {
         started: () => void;
@@ -392,9 +395,9 @@ function fixture(
                     expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
                     confirmed.delete(params.sessionId);
                     const waiters = promptWaiters.get(params.sessionId);
-                    const resolve = waiters?.shift();
+                    const waiter = waiters?.shift();
                     if (waiters?.length === 0) promptWaiters.delete(params.sessionId);
-                    if (resolve) resolve(frame);
+                    if (waiter) waiter.resolve(frame);
                     else {
                       const queued = promptReplies.get(params.sessionId) ?? [];
                       queued.push(frame);
@@ -584,9 +587,9 @@ function fixture(
   const waitForPromptReply = (sessionId: string) => {
     const queued = takePromptReply(sessionId);
     if (queued) return Promise.resolve(queued);
-    return new Promise<Frame>((resolve) => {
+    return new Promise<Frame>((resolve, reject) => {
       const waiters = promptWaiters.get(sessionId) ?? [];
-      waiters.push(resolve);
+      waiters.push({ resolve, reject });
       promptWaiters.set(sessionId, waiters);
     });
   };
@@ -801,6 +804,10 @@ function fixture(
     },
     confirmExit: () => {
       promptReplies.clear();
+      const error = new Error("ACP host exited before prompt reply");
+      for (const waiters of promptWaiters.values())
+        for (const waiter of waiters) waiter.reject(error);
+      promptWaiters.clear();
       return closeOwner?.();
     },
     duringSpawn: (run: () => void) => {
@@ -1009,6 +1016,21 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
   expect(secondSettled).toBe(false);
   heldAgain.release();
   await Promise.all([secondFinishing, sending]);
+
+  const heldOnExit = f.holdNextPrompt();
+  const creatingOnExit = f.create();
+  await heldOnExit.started;
+  const createdOnExit = await creatingOnExit;
+  const finishingOnExit = f.finishTurn(createdOnExit.sessionId).then(
+    () => "resolved" as const,
+    () => "rejected" as const,
+  );
+  f.confirmExit();
+  const exitSettlement = await Promise.race([
+    finishingOnExit,
+    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
+  ]);
+  expect(exitSettlement).toBe("rejected");
 });
 
 it.each([

@@ -39,6 +39,7 @@ import {
   unavailableSessionSnapshot,
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
+import { observedHistoryCurrent, observePublication } from "./session-stream-reconciliation";
 import { reconcileCodexCompletion, type CodexEndState } from "./session-stream/terminal-evidence";
 
 const MAX_SUBSCRIPTIONS = 128;
@@ -282,6 +283,7 @@ export class SessionStreamHub {
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
+    if (!observedHistoryCurrent(snapshot)) throw new Error("session-unavailable");
     if (!sessionId) this.#snapshotReads.requireCurrentCatalog(snapshot);
     let source = this.#sources.get(key);
     if (!source) {
@@ -431,7 +433,12 @@ export class SessionStreamHub {
   finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
     if (scopeTerminated(result.events[0])) return result;
     const source = this.#subscriptions.get(result.subscriptionId)?.source;
-    if (source?.scope && this.#currentScope(source.scope.guard)) return result;
+    if (
+      source?.scope &&
+      this.#currentScope(source.scope.guard) &&
+      observedHistoryCurrent(source.snapshot)
+    )
+      return result;
     this.unsubscribe(result.subscriptionId);
     const seed = result.events[0]!;
     const event = this.#terminalEvent(seed);
@@ -652,6 +659,8 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
+    if (!observedHistoryCurrent(source.snapshot)) return this.#terminateSource(source);
+    if (observePublication(source, type, live)) return;
     if (type === "text-delta") {
       this.#queueText(sessionId, source, payload, live, textItem);
       return;

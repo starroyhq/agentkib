@@ -56,6 +56,7 @@ import {
   type ReportableSend,
   type ReportableTurn,
 } from "./worker-turn-activity";
+import { AntigravityObservedHistory } from "./observed-history";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -141,6 +142,7 @@ export class AntigravityManagedRunner {
   #streamText = "";
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
+  #observedHistory?: AntigravityObservedHistory;
   #lastWorkerReply?: { kind: "agent-message"; turn_id: string; content: string };
   #toolCalls = new Map<string, JsonRecord>();
   #toolStartedAt = new Map<string, number>();
@@ -346,6 +348,7 @@ export class AntigravityManagedRunner {
     });
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
+    runner.#observedHistory = new AntigravityObservedHistory();
     runner.#cli = true;
     attached.onTurnItems((turnId) => {
       if (!runner?.connected || runner.#turnId !== turnId) return [];
@@ -482,6 +485,7 @@ export class AntigravityManagedRunner {
 
   async restartShared(verify: () => void) {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
+    this.clearObservedHistory();
     const previousTurn = this.#reportableTurn;
     const partialReply = this.#streamText || null;
     let configuration;
@@ -556,6 +560,7 @@ export class AntigravityManagedRunner {
     if (!this.#shared) return;
     const closed = () => {
       this.#closed = true;
+      this.clearObservedHistory();
       this.#releaseSharedLease?.();
     };
     if (!this.#shared.transportOpen) return closed();
@@ -620,6 +625,14 @@ export class AntigravityManagedRunner {
       !this.#historySyncPending &&
       fitsCompleteHistory(this.#items)
     );
+  }
+
+  observedHistory(_live: JsonRecord) {
+    return this.#observedHistory?.read(this.#turnId!, this.#items.values());
+  }
+
+  clearObservedHistory() {
+    this.#observedHistory?.clear(this.#turnId);
   }
 
   get configOptions(): readonly JsonRecord[] {
@@ -875,7 +888,7 @@ export class AntigravityManagedRunner {
         ephemeral: true,
         ...(reporting ? { worker_report_request_id: reporting.requestId } : {}),
       };
-      this.#items.set(String(item.id), item);
+      if (this.#observedHistory) this.#items.set(String(item.id), item);
       this.#reason = null;
       this.invalidateSettingsScope();
     } catch (error) {
@@ -975,6 +988,7 @@ export class AntigravityManagedRunner {
   close(verify?: () => void): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearObservedHistory();
     this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
@@ -1110,6 +1124,8 @@ export class AntigravityManagedRunner {
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       if (!replay) {
+        if (!event.error && this.#turnId)
+          this.#observedHistory?.settle(this.#turnId, this.#items.values());
         this.#promptActivity?.terminal(
           outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
           !event.error &&

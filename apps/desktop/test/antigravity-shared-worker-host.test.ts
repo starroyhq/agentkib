@@ -38,6 +38,7 @@ import { AntigravityTargets } from "../../../packages/backend/src/agents/antigra
 import { AntigravityDispatchStore } from "../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { observedAntigravityInput } from "../../../packages/backend/src/agents/antigravity/observed-history";
 import { claimAntigravityCreate } from "../../../packages/backend/src/agents/antigravity/create-first-write";
 import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
@@ -110,6 +111,7 @@ import type { AntigravitySessionProvider } from "../../../packages/backend/src/a
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
+  streamObservedHistory,
 } from "../../../packages/backend/src/session-stream-reconciliation";
 import {
   SessionSnapshotHistory,
@@ -2597,6 +2599,159 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
+});
+
+it.each(["none", "serial", "parallel"] as const)(
+  "reads the last settled turn during the next shared Worker turn (%s readers)",
+  async (readers) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const first = await f.live(sessionId);
+    await f.observeUpdate(sessionId, () => f.echo(sessionId, "echo-a", "Synthetic first turn"));
+    await f.observeUpdate(sessionId, () => f.tool(f.nativeId(sessionId), "previous-tool"));
+    await f.observeUpdate(sessionId, () =>
+      f.reply(f.nativeId(sessionId), "First answer", "assistant-row"),
+    );
+    await f.finishTurn(sessionId);
+    await sendActivityPrompt(f, sessionId);
+    await f.observeUpdate(sessionId, () =>
+      f.reply(f.nativeId(sessionId), "Still working", "assistant-row"),
+    );
+    const second = await f.live(sessionId);
+    expect(second).toMatchObject({ status: "running", stopEnabled: true });
+    expect(second.turnId).not.toBe(first.turnId);
+    const before = f.writes.slice();
+    const provider = f.web.antigravitySessionProvider();
+    const nativeRead = vi.spyOn(f.readers, "events");
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "observed-history-fixture",
+      async (id) => {
+        const live = await f.live(id);
+        return streamObservedHistory(live, provider.observedHistory(id, live)!);
+      },
+      notify,
+    );
+    try {
+      const check = (view: Awaited<ReturnType<typeof hub.subscribe>>) => {
+        const payload = view.events[0]?.payload as Record<string, unknown>;
+        expect(payload.live).toMatchObject({ status: "running", turnId: second.turnId });
+        expect(payload.items).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              kind: "user-message",
+              content: "Synthetic first turn",
+              turn_id: first.turnId,
+            }),
+            expect.objectContaining({
+              kind: "agent-message",
+              content: "First answer",
+              turn_id: first.turnId,
+            }),
+            expect.objectContaining({
+              kind: "user-message",
+              content: "Independent new work",
+              turn_id: second.turnId,
+            }),
+            expect.objectContaining({
+              kind: "agent-message",
+              content: "Still working",
+              turn_id: second.turnId,
+            }),
+          ]),
+        );
+        hub.unsubscribe(view.subscriptionId);
+        expect(f.writes).toEqual(before);
+      };
+      if (readers === "serial") for (let i = 0; i < 2; i++) check(await hub.subscribe(sessionId));
+      else if (readers === "parallel")
+        (await Promise.all([hub.subscribe(sessionId), hub.subscribe(sessionId)])).forEach(check);
+      else check(await hub.subscribe(sessionId));
+      expect(nativeRead).not.toHaveBeenCalled();
+      const stillOpen = await hub.subscribe(sessionId);
+      f.publish.mockImplementation((key, type, payload, live) =>
+        hub.publish(key, type, payload, live),
+      );
+      f.reply(f.nativeId(sessionId), " on B", "assistant-row");
+      await vi.waitFor(() =>
+        expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
+          expect.objectContaining({
+            type: "snapshot",
+            payload: expect.objectContaining({
+              items: expect.arrayContaining([
+                expect.objectContaining({
+                  turn_id: first.turnId,
+                  content: expect.stringContaining("First answer"),
+                }),
+                expect.objectContaining({
+                  turn_id: second.turnId,
+                  content: "Still working on B",
+                }),
+              ]),
+            }),
+          }),
+        ),
+      );
+      hub.unsubscribe(stillOpen.subscriptionId);
+    } finally {
+      hub.close();
+    }
+  },
+);
+
+it("projects only the verified body from a captured Worker prompt", () => {
+  const f = fixture();
+  const body = "Synthetic task";
+  const text = `Worker role: "synthetic-private-role"\nTask from your Project Agent:\n${body}`;
+  const request = randomUUID();
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    db.exec(
+      "CREATE TABLE worker_dispatches (request_id TEXT, worker_id TEXT, body_start INTEGER, body_fingerprint TEXT)",
+    );
+    db.prepare("INSERT INTO worker_dispatches VALUES (?, ?, ?, ?)").run(
+      request,
+      "fixture-session",
+      text.length - body.length,
+      createHash("sha256").update(text).digest("hex"),
+    );
+    expect(observedAntigravityInput(f.data, "fixture-session", request, text)).toEqual({
+      content: body,
+    });
+    expect(observedAntigravityInput(f.data, "other-session", request, text)).toEqual({
+      content: undefined,
+    });
+  } finally {
+    db.close();
+  }
+});
+
+it("invalidates observed history when the shared source changes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.reply(f.nativeId(sessionId), "Observed before source change");
+  await f.finishTurn(sessionId);
+  await sendActivityPrompt(f, sessionId);
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Current turn"));
+  const provider = f.web.antigravitySessionProvider();
+  const live = await f.live(sessionId);
+  const observed = provider.observedHistory(sessionId, live);
+  expect(observed?.items).toEqual(
+    expect.arrayContaining([expect.objectContaining({ content: "Observed before source change" })]),
+  );
+  f.replaceTrajectory(f.nativeId(sessionId));
+  expect(() => observed?.verify()).toThrow("session-unavailable");
+});
+
+it("does not expose an observed window for an unknown outcome", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.reply(f.nativeId(sessionId), "Observed before unknown");
+  await f.finishTurn(sessionId);
+  f.disconnect();
+  const provider = f.web.antigravitySessionProvider();
+  const live = await f.live(sessionId);
+  expect(() => provider.observedHistory(sessionId, live)).toThrow("session-unavailable");
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {

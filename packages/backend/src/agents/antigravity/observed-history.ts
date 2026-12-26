@@ -1,0 +1,239 @@
+import { createHash, randomUUID } from "node:crypto";
+import { projectPublicToolOutput } from "@agentkib/runtime-protocol";
+import { withManagedLedgerReader } from "../../managed-ledger";
+import { OBSERVED_HISTORY_ITEM_PREFIX } from "../../sessions/stream-coverage";
+
+type Item = Record<string, unknown>;
+const MAX_BYTES = 256 * 1024;
+const MAX_ITEMS = 50;
+const dispatchContext = /(?:Project Agent notice:|Worker role: |Task from your Project Agent:)/;
+const privateEnvelope = /\[AgentKib report\]/;
+
+/** The dispatch ledger's exact input proof isolates the task from the host-added context. */
+export function observedAntigravityInput(
+  dataDir: string,
+  sessionId: string,
+  requestId: string,
+  text?: string,
+) {
+  if (text === undefined) return;
+  if (!dispatchContext.test(text)) return { content: text };
+  try {
+    const fingerprint = createHash("sha256")
+      .update(text.replaceAll("\r\n", "\n").trim())
+      .digest("hex");
+    const row = withManagedLedgerReader(
+      dataDir,
+      (db) =>
+        db
+          .prepare(
+            "SELECT body_start,body_fingerprint FROM worker_dispatches WHERE request_id=? AND worker_id=?",
+          )
+          .get(requestId, sessionId),
+      "no-wait",
+    );
+    const start = row?.body_start;
+    if (
+      row?.body_fingerprint === fingerprint &&
+      typeof start === "number" &&
+      Number.isSafeInteger(start) &&
+      start >= 0 &&
+      start <= text.length
+    )
+      return { content: text.slice(start) };
+  } catch {
+    // A private input without an exact dispatch match is omitted from the window.
+  }
+  return { content: undefined };
+}
+
+export function verifiedObservedHistory(
+  read: { items: Item[]; current(): boolean } | undefined,
+  verify: () => void,
+) {
+  if (!read) throw new Error("session-unavailable");
+  return {
+    items: read.items,
+    verify: () => {
+      verify();
+      if (!read.current()) throw new Error("session-unavailable");
+    },
+  };
+}
+
+export function readObservedHistory(
+  history: AntigravityObservedHistory | undefined,
+  live: Item,
+  revision: number,
+  connected: boolean,
+  turnId: string | null,
+  items: Iterable<Item>,
+  input?: Item,
+) {
+  if (
+    !history ||
+    !connected ||
+    live.revision !== revision ||
+    !turnId ||
+    turnId === "agentkib-prompt-dispatch-in-progress"
+  )
+    return;
+  if (live.turnId !== turnId) return;
+  return history.read(turnId, items, input);
+}
+
+export function verifiedProviderObservedHistory(
+  record: {
+    runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined };
+    workspaceId: string;
+  },
+  live: Item,
+  runtimeBootId: string,
+  invalid: boolean,
+  verify: () => void,
+) {
+  if (invalid || live.workspaceId !== record.workspaceId || live.runtimeBootId !== runtimeBootId)
+    throw new Error("session-unavailable");
+  verify();
+  return verifiedObservedHistory(record.runner.observedHistory(live), verify);
+}
+
+export function providerObservedHistory(
+  record: {
+    runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined };
+    workspaceId: string;
+  },
+  live: Item,
+  runtimeBootId: string,
+  invalid: boolean,
+  verify: () => void,
+) {
+  return verifiedProviderObservedHistory(record, live, runtimeBootId, invalid, verify);
+}
+
+export function providerObservedWindow(
+  record: { runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined }; workspaceId: string },
+  live: Item,
+  runtimeBootId: string,
+  invalid: boolean,
+  verify: () => void,
+) {
+  return verifiedProviderObservedHistory(record, live, runtimeBootId, invalid, verify);
+}
+
+function publicText(content: string): string | undefined {
+  if (
+    dispatchContext.test(content) ||
+    privateEnvelope.test(content) ||
+    Buffer.byteLength(content) > MAX_BYTES
+  )
+    return;
+  const projected = projectPublicToolOutput(content, { kind: "ordinary" });
+  if (projected.kind !== "omitted") return projected.text;
+}
+
+function itemsForTurn(items: Iterable<Item>, turnId: string, scope: string): Item[] {
+  const rows: Item[] = [];
+  const opening = `live:${turnId}:user`;
+  let input: Item | undefined;
+  for (const item of items) {
+    if (item.turn_id !== turnId || typeof item.id !== "string") continue;
+    const { id, kind } = item;
+    if (kind === "user-message" && id !== opening) continue;
+    if (kind !== "user-message" && kind !== "agent-message" && kind !== "tool-summary") continue;
+    if (kind === "user-message") input = item;
+    else rows.push(item);
+  }
+  const project = (item: Item) => {
+    const { id, kind } = item;
+    const content = typeof item.content === "string" ? publicText(item.content) : undefined;
+    if (content === undefined) return;
+    const status = item.tool_status;
+    return {
+      id: `${OBSERVED_HISTORY_ITEM_PREFIX}${scope}:${createHash("sha256")
+        .update(JSON.stringify([turnId, kind, id]))
+        .digest("hex")}`,
+      kind,
+      turn_id: turnId,
+      content,
+      attachment_count: 0,
+      truncated: item.truncated === true,
+      ephemeral: true,
+      ...(kind === "tool-summary" && { tool_name: "tool" }),
+      ...(typeof status === "string" &&
+        ["pending", "in_progress", "completed", "failed"].includes(status) && {
+          tool_status: status,
+        }),
+    };
+  };
+  const projectedInput = input && project(input);
+  const inputBytes = projectedInput ? Buffer.byteLength(JSON.stringify(projectedInput)) : 0;
+  const first = inputBytes <= MAX_BYTES ? projectedInput : undefined;
+  const kept: Item[] = first ? [first] : [];
+  let bytes = first ? inputBytes : 0;
+  const tail: Item[] = [];
+  for (const item of rows.slice(-(MAX_ITEMS - kept.length)).reverse()) {
+    const row = project(item);
+    if (!row) continue;
+    const size = Buffer.byteLength(JSON.stringify(row));
+    if (bytes + size > MAX_BYTES) continue;
+    bytes += size;
+    tail.push(row);
+  }
+  return kept.concat(tail.reverse());
+}
+
+const MAX_OBSERVED_BYTES = 8 * 1024 * 1024;
+type StoredTurn = { items: Item[]; bytes: number; retained: boolean };
+const previousTurns = new Map<string, StoredTurn>();
+let previousBytes = 0;
+
+function removePrevious(scope: string, evicted = false) {
+  const previous = previousTurns.get(scope);
+  if (previous) {
+    previousBytes -= previous.bytes;
+    if (evicted) previous.retained = false;
+  }
+  previousTurns.delete(scope);
+}
+
+/** One acknowledged turn per attachment under a shared process-local byte budget. */
+export class AntigravityObservedHistory {
+  readonly #scope = randomUUID();
+  #generation = 0;
+  #invalidThrough?: string;
+
+  settle(turnId: string, items: Iterable<Item>) {
+    if (turnId === this.#invalidThrough) return;
+    const projected = itemsForTurn(items, turnId, this.#scope);
+    if (!projected.length) return removePrevious(this.#scope);
+    const bytes = Buffer.byteLength(JSON.stringify(projected));
+    removePrevious(this.#scope);
+    while (previousBytes + bytes > MAX_OBSERVED_BYTES) {
+      const oldest = previousTurns.keys().next().value;
+      if (oldest === undefined) break;
+      removePrevious(oldest, true);
+    }
+    previousTurns.set(this.#scope, { items: projected, bytes, retained: true });
+    previousBytes += bytes;
+  }
+
+  clear(turnId?: string | null) {
+    removePrevious(this.#scope);
+    this.#invalidThrough = turnId ?? undefined;
+    this.#generation++;
+  }
+
+  read(turnId: string | null, items: Iterable<Item>, input?: Item) {
+    const previous = previousTurns.get(this.#scope);
+    const generation = this.#generation;
+    const active =
+      turnId && turnId !== this.#invalidThrough
+        ? itemsForTurn(input ? [...items, input] : items, turnId, this.#scope)
+        : [];
+    return {
+      items: [...(previous?.items ?? []), ...active],
+      current: () => this.#generation === generation && (!previous || previous.retained),
+    };
+  }
+}

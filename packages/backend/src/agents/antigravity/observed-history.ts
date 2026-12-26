@@ -53,6 +53,11 @@ export const configureObservedInput = (
   dataDir: string,
   sessionId: string,
 ) => runner.setObservedInput(observedInput(dataDir, sessionId));
+export const configureInput = (
+  r: { setObservedInput(i: (id: string, text: string) => string | undefined): void },
+  d: string,
+  s: string,
+) => r.setObservedInput(observedInput(d, s));
 export function verifiedObservedHistory(
   read: { items: Item[]; current(): boolean } | undefined,
   verify: () => void,

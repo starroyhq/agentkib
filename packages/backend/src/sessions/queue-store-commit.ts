@@ -227,6 +227,7 @@ type ControlBinding = {
   request: Readonly<Record<string, unknown>>;
 };
 
+/* write-port: queue-store-commit */
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,

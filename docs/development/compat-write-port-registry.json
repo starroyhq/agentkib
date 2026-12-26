@@ -42,7 +42,7 @@
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
           "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
-          "entry": "receipt"
+          "entry": "readControlReceipt"
         }
       },
       "retirement": "Retire only after unknown, rollback and committed settlement shapes are all owned by the transition permit path."
@@ -58,7 +58,7 @@
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
           "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
-          "entry": "acceptNativeControlReceipt"
+          "entry": "readControlReceipt"
         }
       },
       "withhold": {
@@ -81,7 +81,7 @@
         "witness": {
           "file": "apps/desktop/test/serial-session-queue.test.ts",
           "anchor": "queue action transitions at the stored item",
-          "entry": "queue.control"
+          "entry": "db.prepare"
         }
       },
       "withhold": {
@@ -104,7 +104,7 @@
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
           "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
-          "entry": "upload"
+          "entry": "database.exec"
         }
       },
       "withhold": {
@@ -127,7 +127,7 @@
         "witness": {
           "file": "apps/desktop/test/worker-report-ledger.test.ts",
           "anchor": "Worker report delivery projection",
-          "entry": "controller.send"
+          "entry": "rememberWorkerReport"
         }
       },
       "withhold": {
@@ -150,7 +150,7 @@
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
           "anchor": "reads the durable status from the sending lead and strips unverified cards",
-          "entry": "worker_send"
+          "entry": "ledger.registerTask"
         }
       },
       "withhold": {
@@ -173,14 +173,14 @@
         "witness": {
           "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
           "anchor": "fences whole batches before old-side withdrawal and rechecks the original target after restart",
-          "entry": "control"
+          "entry": "transfers.transfer"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
-          "anchor": "never withdraws or wakes a fenced AGY report after reopening",
-          "entry": "withdraw"
+          "anchor": "never withdraws or wakes a fenced AGY report after reopening, while an independent one can proceed",
+          "entry": "registry.transfer"
         }
       },
       "retirement": "Retire legacy transfer readers only after cross-device, cross-boot and unknown-result transfer mutants fail at the production transfer entry."
@@ -196,14 +196,14 @@
         "witness": {
           "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
           "anchor": "lets the current report attempt settle while fencing both sessions from new attempts",
-          "entry": "review"
+          "entry": "pumps.start"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
           "anchor": "releases the transfer fence at the deadline while a report is still sending",
-          "entry": "fence"
+          "entry": "pumps.finish"
         }
       },
       "retirement": "Remove old review compatibility only after an unsettled review cannot obtain a second production dispatch permit."
@@ -249,7 +249,7 @@
         "witness": {
           "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
           "anchor": "refuses the first prompt when the slot identifies a different workspace",
-          "entry": "session-unavailable"
+          "entry": "f.create"
         }
       },
       "retirement": "Retire terminal compatibility only after late, duplicate and unknown ACP terminal frames are all bound to their original request."
@@ -264,15 +264,15 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/dsh-queue-migration.test.ts",
-          "anchor": "withdraws a migrated Worker item only with current custody and original authority",
-          "entry": "migrateDshQueue"
+          "anchor": "withdraws a migrated Worker item only with current custody and original authority (%s)",
+          "entry": "finishCut"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/dsh-queue-migration.test.ts",
-          "anchor": "keeps a migrated task outside the withdrawal scope",
-          "entry": "withdrawWorkerQueue"
+          "anchor": "keeps a migrated task outside the withdrawal scope (%s)",
+          "entry": "registry.remove"
         }
       },
       "retirement": "Retire DSH migration compatibility only after journal replay and withdrawal mutants remain bound to current custody."
@@ -288,14 +288,14 @@
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
           "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "CodexOwnerWait"
+          "entry": "f.ownerWait"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
           "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "stop"
+          "entry": "f.ownerWait"
         }
       },
       "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait."
@@ -310,15 +310,15 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/devin-managed.test.ts",
-          "anchor": "Devin",
-          "entry": "DevinManagedRunner"
+          "anchor": "arms a continue once the reset is known, as for Codex, and none without it",
+          "entry": "holdUsageLimit"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/devin-managed.test.ts",
-          "anchor": "Devin",
-          "entry": "unknown"
+          "anchor": "leaves %j alone",
+          "entry": "devinUsageLimitHit"
         }
       },
       "retirement": "Retire Devin receipt compatibility only after old and new runtime boots preserve the original management request and unknown outcome."

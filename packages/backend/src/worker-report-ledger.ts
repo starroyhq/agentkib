@@ -107,6 +107,7 @@ export function workerReportProjectionVersion(dataDir: string, sessionId: string
   }
 }
 
+/* write-port: worker-report-retain */
 export function bindWorkerReportMessageInTransaction(
   database: DatabaseSync,
   sessionId: string,

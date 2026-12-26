@@ -109,7 +109,13 @@ it("keeps a fenced Antigravity draft available without reopening the editor", ()
       bootId: "boot",
       device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
     },
-    capabilities: undefined,
+    capabilities: {
+      sessionId: "first",
+      supportTier: "shallow",
+      executionMode: "acp-managed",
+      status: "unsupported",
+      features: { send: { available: false, reason: "session-read-only" } },
+    },
     live: {
       sessionId: state.selected,
       status: "unsupported",

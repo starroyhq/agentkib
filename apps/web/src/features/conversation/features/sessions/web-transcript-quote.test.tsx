@@ -646,7 +646,7 @@ it("blocks quoting and dismisses active toolbar in Antigravity degraded refused 
         sessionId: "session-agy",
         status: mode === "replacement" ? "unsupported" : "supported",
         reason: mode === "replacement" ? "control-outcome-unconfirmed" : undefined,
-        features: { send: { enabled: mode !== "replacement" } },
+        features: { send: { available: mode !== "replacement" } },
       },
       live: {
         sessionId: "session-agy",

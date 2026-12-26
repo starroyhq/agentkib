@@ -85,6 +85,23 @@ describe("Antigravity composer shortcuts", () => {
     expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
   });
 
+  it("does not expose Stop to a confirmed shallow session", () => {
+    state.session = {
+      ...state.session,
+      canStop: true,
+      live: { ...state.session.live!, status: "running", stopEnabled: true },
+      capabilities: {
+        sessionId: "s",
+        supportTier: "shallow",
+        status: "running",
+        executionMode: "acp-managed",
+        features: { send: { available: true }, stop: { available: false } },
+      },
+    };
+    render(<SessionReader />);
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+  });
+
   it("keeps direct send disabled while shallow capabilities are still being read", () => {
     state.session = {
       ...state.session,

@@ -23,6 +23,17 @@ export function antigravityCapabilitiesPending(
 export const isShallowSupportCapabilities = isAntigravityShallowCapabilities;
 export const shallowCapabilitiesPending = antigravityCapabilitiesPending;
 
+export function shallowOperationAvailable(
+  writeAvailable: boolean,
+  capabilities: SessionCapabilities | undefined,
+  sessionId: string,
+) {
+  return (
+    writeAvailable &&
+    !isShallowSupportCapabilities(capabilities?.sessionId === sessionId ? capabilities : undefined)
+  );
+}
+
 /** Home and menu-bar cards have no selected-session controller, so they read a scoped grant here. */
 export function useShallowSupportGate(
   client: WebClient | undefined,

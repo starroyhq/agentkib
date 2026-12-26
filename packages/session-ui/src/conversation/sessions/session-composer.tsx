@@ -26,6 +26,7 @@ import {
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import { sessionDegradationEntry } from "../../agents/session-degradation";
+import { shallowOperationAvailable } from "../../agents/antigravity/shallow-support";
 import { SessionDegradationSlot } from "../../agents/session-degradation-slot";
 import {
   isWorkspaceResumeSend,
@@ -173,10 +174,12 @@ export function SessionComposer({
     }).canSend;
   const degradedReadOnly = degradation?.state.kind === "replacement";
   const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
-  const capsPending = current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
-  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !capsPending;
+  const shallowCapabilitiesPending =
+    current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
+  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !shallowCapabilitiesPending;
+  const operationAvailable = shallowOperationAvailable(writeAvailable, capabilities, selected);
   const canSend = (sessionCanSend || workspaceResume) && writeAvailable;
-  const canStop = sessionCanStop && writeAvailable;
+  const canStop = sessionCanStop && operationAvailable;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
@@ -263,7 +266,6 @@ export function SessionComposer({
     (!live.settings?.sessionId || live.settings.sessionId === selected)
       ? live.settings
       : undefined;
-  // Older restricted hosts do not expose a mode directory. The settings action verifies this on write.
   const offeredModes =
     observedSettings?.options?.collaborationModes?.map((item) => item.id) ??
     (["default", "plan"] as const);
@@ -395,12 +397,9 @@ export function SessionComposer({
           feature(action)?.available === true)),
     actionDisabledReason: (action) => reason(feature(action)?.reason),
   });
-  // A refused command keeps its draft; the explanation goes once the draft changes.
   const [commandNotice, setCommandNotice] = useState<{ draft: string; reason: string }>();
-  // A command typed without an argument opens AgentKib's control for it, as a button would.
   const controls = useRef<ComposerControlsHandle>(null);
   const limitedUsage = useRef<ContextUsageHandle>(null);
-  // Plan shortcuts use the same readiness as the visible plan control.
   const [reportedPlan, setPlanState] = useState<ComposerPlanState>({
     on: false,
     available: false,
@@ -999,7 +998,10 @@ export function SessionComposer({
       sessionProviderDeclaration(current?.agent),
     );
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
-  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
+  const stopping =
+    !localCommandReady &&
+    !runningReady &&
+    (stopAllowed || (serialStopTarget && operationAvailable));
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useAutoSubmitFirstMessage(
     firstMessage,
@@ -1227,7 +1229,7 @@ export function SessionComposer({
           degradation?.state,
           !!session.writeRefusal,
           degradedReadOnly,
-          capsPending,
+          shallowCapabilitiesPending,
         )}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
@@ -1284,7 +1286,7 @@ export function SessionComposer({
         attachments={{
           inputRef: fileInput,
           label: copy.attachment,
-          disabled: !writeAvailable || !uploadPermission || busy,
+          disabled: !operationAvailable || !uploadPermission || busy,
           scope: addActionsScope,
           onFiles: (files) => {
             if (files.length) disarmStopGuard();
@@ -1304,7 +1306,7 @@ export function SessionComposer({
               retry: layout.retry,
               remove: (name) => `${copy.remove}: ${name}`,
             }}
-            removeDisabled={!writeAvailable || busy}
+            removeDisabled={!operationAvailable || busy}
             retryDisabled={!canChooseAttachments}
             onPreview={(item) => setPreviewKey(item.key)}
             onPreviewError={(item) => unavailablePreview(item.key)}
@@ -1326,7 +1328,7 @@ export function SessionComposer({
             locale={locale}
             references={historyReferences}
             message={message}
-            disabled={!writeAvailable || busy}
+            disabled={!operationAvailable || busy}
             onRemove={(item) =>
               setHistoryReferences?.(historyReferences.filter((entry) => entry !== item))
             }
@@ -1494,7 +1496,7 @@ export function SessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || !capsPending) && composer}
+      {(!degradedReadOnly || !shallowCapabilitiesPending) && composer}
     </div>
   );
 }

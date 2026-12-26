@@ -1073,7 +1073,7 @@ function SessionReaderContent({
                 }
                 live={selectedLive}
                 notice={
-                  writerRestart || degraded
+                  writerRestart || (degraded && !draftKept)
                     ? undefined
                     : turnStartError
                       ? "notDispatched"

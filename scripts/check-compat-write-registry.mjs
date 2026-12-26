@@ -176,14 +176,21 @@ function physicalReport(registry, physical, reverse) {
       .replace(/^async /, "")
       .replace(/^class /, "")
       .replace(/^#/, "")}`;
-  const registryKeys = new Set(
-    registry.writePorts.map((port) =>
-      key(
-        port.callPoint?.file?.replace(/^packages\/backend\/src\//, ""),
-        port.callPoint?.symbol ?? "",
-      ),
+  const portKeys = (port) => [
+    key(
+      port.callPoint?.file?.replace(/^packages\/backend\/src\//, ""),
+      port.callPoint?.symbol ?? "",
     ),
-  );
+    ...(port.physicalWrite
+      ? [
+          key(
+            port.physicalWrite.file?.replace(/^packages\/backend\/src\//, ""),
+            port.physicalWrite.symbol ?? "",
+          ),
+        ]
+      : []),
+  ];
+  const registryKeys = new Set(registry.writePorts.flatMap((port) => portKeys(port)));
   const reverseByKey = new Map();
   for (const port of reverse.ports) {
     const reverseKey = key(port.file, port.owner);
@@ -221,13 +228,11 @@ function physicalReport(registry, physical, reverse) {
   };
   const registryByKey = new Map();
   for (const port of registry.writePorts) {
-    const registryKey = key(
-      port.callPoint?.file?.replace(/^packages\/backend\/src\//, ""),
-      port.callPoint?.symbol ?? "",
-    );
-    const ports = registryByKey.get(registryKey) ?? [];
-    ports.push(port);
-    registryByKey.set(registryKey, ports);
+    for (const registryKey of portKeys(port)) {
+      const ports = registryByKey.get(registryKey) ?? [];
+      ports.push(port);
+      registryByKey.set(registryKey, ports);
+    }
   }
   for (const item of canonical) {
     const matchedRegistry = registryByKey.get(key(item.row.file, item.row.owner)) ?? [];
@@ -368,6 +373,23 @@ export function validateCompatWriteRegistry(
       else if (!hasExactToken(source, call.symbol))
         errors.push(`${prefix}: callPoint drift ${call.file} ${call.symbol}`);
     }
+    if (port.physicalWrite) {
+      const physical = port.physicalWrite;
+      if (
+        typeof physical.file !== "string" ||
+        !physical.file ||
+        typeof physical.symbol !== "string" ||
+        !physical.symbol ||
+        !productionPath.test(physical.file)
+      ) {
+        errors.push(`${prefix}: physicalWrite requires a production file and symbol`);
+      } else {
+        const source = text(root, physical.file);
+        if (source === null) errors.push(`${prefix}: physicalWrite file missing ${physical.file}`);
+        else if (!hasExactToken(source, physical.symbol))
+          errors.push(`${prefix}: physicalWrite drift ${physical.file} ${physical.symbol}`);
+      }
+    }
     for (const kind of requiredWitnesses) {
       const witness = port[kind]?.witness;
       if (
@@ -417,6 +439,8 @@ function main() {
   });
   if (report.witnessExecution?.status === "failed")
     errors.push(`witness execution: ${report.witnessExecution.message}`);
+  if (report.witnessExecution?.invalid > 0)
+    errors.push(`witness execution invalid mutations: ${report.witnessExecution.invalid}`);
   const hardGate =
     process.argv.includes("--hard") || process.env.COMPAT_WRITE_REGISTRY_HARD_GATE === "1";
   if (errors.length) {

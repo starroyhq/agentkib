@@ -776,6 +776,70 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  it("consumes the attachment association permit on the real dispatch path", async () => {
+    const f = await fixture();
+    const { requestId, input } = await pinnedUpload(f, "Bound association");
+    await f.control()("queue-add", { requestId, input });
+    const ready = await f.prepare();
+    let consumed:
+      | {
+          permit: transitionAuthority.TransitionPermit;
+          action: string;
+          objectId: string;
+          writeSet: readonly string[];
+        }
+      | undefined;
+    const original = transitionAuthority.consumeTransitionPermit;
+    const consume = vi.spyOn(transitionAuthority, "consumeTransitionPermit");
+    consume.mockImplementation((permit, action, objectId, writeSet) => {
+      if (action === "attachment-started") consumed = { permit, action, objectId, writeSet };
+      return original(permit, action, objectId, writeSet);
+    });
+    onTestFinished(() => consume.mockRestore());
+    f.send.mockImplementationOnce(async (request, dispatch, _policy, _item, _check, attachment) => {
+      recordScheduledSendClaim(f, request, f.mode);
+      dispatch();
+      dispatchManagedCommand(f.directory, request.requestId);
+      attachment!.started("bound-native-turn");
+      const accepted = {
+        accepted: true,
+        completed: false,
+        requestId: request.requestId,
+        runtimeBootId: request.runtimeBootId,
+        sessionId: request.sessionId,
+        controlOutcome: "accepted",
+      };
+      finishManagedCommand(f.directory, request.requestId, accepted);
+      return accepted;
+    });
+
+    await expect(f.queue.schedule(ready)).resolves.toMatchObject({ accepted: true });
+    expect(
+      consumed,
+      JSON.stringify(
+        consume.mock.calls.map(([, action, objectId, writeSet]) => ({
+          action,
+          objectId,
+          writeSet,
+        })),
+      ),
+    ).toBeDefined();
+    const spent = consumed!;
+    expect(spent.action).toBe("attachment-started");
+    expect(spent.writeSet).toEqual(["command:attachment-started"]);
+    expect(() => original(spent.permit, spent.action, spent.objectId, spent.writeSet)).toThrow(
+      "transition-permit-mismatch",
+    );
+    const upload = withManagedLedgerReader(f.directory, (database) =>
+      database
+        .prepare(
+          "SELECT json_extract(evidence,'$.queuedSubmission.status') AS status FROM managed_commands WHERE request_id=?",
+        )
+        .get(requestId),
+    );
+    expect(upload?.status).toBe("dispatched");
+  });
+
   it.each(["devin", "antigravity"] as const)(
     "keeps %s upload references over pause and restart without exposing them or accepting edits",
     async (agent) => {

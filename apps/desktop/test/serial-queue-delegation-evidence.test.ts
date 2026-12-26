@@ -20,6 +20,7 @@ import {
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
+import * as transitionAuthority from "../../../packages/backend/src/sessions/transition-authority";
 
 const workerId = "delegated-session";
 const leadId = "project-lead";
@@ -624,6 +625,26 @@ it("settles a prepared delegated withdrawal without opening a dispatch frame", a
       .get(preparedRequestId),
   );
   expect(commandAfter).toEqual({ request_id: preparedRequestId, phase: "prepared" });
+});
+
+it("consumes one receipt permit for each real withdrawal receipt", async () => {
+  const f = await fixture();
+  const consume = vi.spyOn(transitionAuthority, "consumeTransitionPermit");
+  onTestFinished(() => consume.mockRestore());
+  f.read((db) => {
+    beginManagedLedgerWrite(db);
+    try {
+      expect(withdrawWorkerQueue(db, leadId, worker)).toHaveLength(2);
+      db.exec("COMMIT");
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
+  });
+  const receipts = consume.mock.calls.filter(
+    ([, action, , writes]) =>
+      action === "settle" && writes.length === 1 && writes[0] === "command:receipt",
+  );
+  expect(receipts).toHaveLength(2);
 });
 
 it.each(["queue-pause", "queue-resume"] as const)(

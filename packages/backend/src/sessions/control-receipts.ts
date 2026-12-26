@@ -153,7 +153,7 @@ export type ControlReceiptWrite = ReceiptOwner & ReceiptFacts;
 function writeControlReceipt(
   database: DatabaseSync,
   receipt: ControlReceiptWrite,
-  source: "command" | "scheduled-refusal",
+  source: "command" | "scheduled-refusal" | "withdrawal",
   options?: LocalReceiptOptions,
   beforeWrite?: () => void,
 ): void {
@@ -174,7 +174,12 @@ function writeControlReceipt(
     (current.session_id === sessionId &&
       current.fingerprint === fingerprint &&
       current.device_id === deviceId);
+  const withdrawalRefusal =
+    source === "withdrawal" &&
+    result.accepted === false &&
+    result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched;
   if (
+    !withdrawalRefusal &&
     replayQueueEffectReceipt(current, result, {
       evidence,
       ownerMatches: database.isTransaction && ownerMatches,
@@ -246,7 +251,7 @@ function writeControlReceipt(
             attempt: typeof submission.requestId === "string" ? submission.requestId : undefined,
           }
         : undefined;
-    if (source === "scheduled-refusal") verify();
+    if (source === "scheduled-refusal" || source === "withdrawal") verify();
     else
       retainReceiptNumber(database, requestId, verify, tail?.reference, {
         ...writtenReceipt,
@@ -264,7 +269,7 @@ function writeControlReceipt(
 export function finishControlReceiptInTransaction(
   database: DatabaseSync,
   proposed: ControlReceiptWrite,
-  source: "command" | "scheduled-refusal" = "command",
+  source: "command" | "scheduled-refusal" | "withdrawal" = "command",
   options?: Pick<LocalReceiptOptions, "queueKey">,
 ): void {
   const { result, evidence } = proposed;

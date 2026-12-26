@@ -883,9 +883,16 @@ const groups = [
   ],
   [
     "sessions/queue-store-commit.ts",
+    "beginQueueStoreCommit",
+    "permit",
+    permit("commitQueueRow(", "sessions/queue-store-commit.ts"),
+    ['finishControlReceiptInTransaction(database, receipt, "withdrawal")'],
+  ],
+  [
+    "sessions/queue-store-commit.ts",
     "writeQueueStoreRecord",
-    "pure",
-    "Standalone Claude only. The serial namespace uses commitQueueRow.",
+    "removed",
+    "The SQL is an internal callback of the registered commitQueueRow sink, not an independent write port.",
     [
       'database .prepare( "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record", )',
     ],
@@ -893,8 +900,8 @@ const groups = [
   [
     "sessions/queue-store-commit.ts",
     "deleteQueueStoreRecord",
-    "permit",
-    permit("if (sessionId.startsWith(serialQueuePrefix))"),
+    "removed",
+    "The SQL is an internal callback of the registered commitQueueRow sink, not an independent write port.",
     ['database.prepare("DELETE FROM claude_host_states WHERE session_id=?")'],
   ],
   [
@@ -970,8 +977,6 @@ const groups = [
       'item.input = ""',
       "state.settledRequests ??= []",
       "state.settledRequests.push(id)",
-      "settle.run( JSON.stringify({ ...refusal, requestId: origin.requestId, queuedSubmission: null }), origin.requestId, )",
-      "settle.run( JSON.stringify({ ...refusal, requestId: item.requestId, sessionId: session, runtimeBootId: state.bootId, }), item.requestId, )",
       "state.settledRequests = state.settledRequests.slice(-200)",
     ],
   ],

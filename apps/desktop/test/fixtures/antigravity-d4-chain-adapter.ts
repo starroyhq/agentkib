@@ -15,23 +15,43 @@ export type AntigravityD4Gate =
   | "receipt"
   | "settlement";
 
-type AgyGateEvent = Readonly<{
-  gate: AntigravityD4Gate;
-  seq: number;
-  intentId: string;
-  requestId?: string;
-  nativeId?: string;
-  frameId?: string;
-  physicalRoot?: string;
-  workspaceId?: string;
-  runtimeBootId?: string;
-  deviceId?: string;
-  serialQueueBound?: string;
-  workerDispatchCard?: string;
-  leadTransferRevision?: string;
-  rootId?: string;
-  status?: string;
+export type AntigravityD4Root = D4RootEvidence &
+  Readonly<{
+    rootId: string;
+    workspaceId: string;
+    runtimeBootId: string;
+    deviceId: string;
+  }>;
+
+export type AntigravityD4GateIdentity = Readonly<{
+  requestId: string;
+  physicalRoot: string;
+  workspaceId: string;
+  runtimeBootId: string;
+  deviceId: string;
+  serialQueueBound: string;
+  workerDispatchCard: string;
+  leadTransferRevision: string;
+  rootId: string;
 }>;
+
+export type AntigravityFirstWriteObservation = Readonly<
+  AntigravityD4GateIdentity & {
+    source: "antigravity-first-write";
+    nativeId: string;
+  }
+>;
+
+type AgyGateEvent = Readonly<
+  Partial<AntigravityD4GateIdentity> & {
+    gate: AntigravityD4Gate;
+    seq: number;
+    intentId: string;
+    nativeId?: string;
+    frameId?: string;
+    status?: string;
+  }
+>;
 
 export type AntigravityD4Report = D4ChainReport &
   Readonly<{
@@ -44,28 +64,6 @@ export type AntigravityD4Report = D4ChainReport &
     }[];
   }>;
 
-export type AntigravityD4Root = D4RootEvidence &
-  Readonly<{
-    rootId: string;
-    workspaceId: string;
-    runtimeBootId: string;
-    deviceId: string;
-  }>;
-
-export type AntigravityFirstWriteObservation = Readonly<{
-  source: "antigravity-first-write";
-  requestId: string;
-  nativeId: string;
-  rootId: string;
-  workspaceId: string;
-  runtimeBootId: string;
-  deviceId: string;
-  physicalRoot: string;
-  serialQueueBound: string;
-  workerDispatchCard: string;
-  leadTransferRevision: string;
-}>;
-
 const gateOrder: readonly AntigravityD4Gate[] = [
   "launch",
   "handshake",
@@ -74,7 +72,17 @@ const gateOrder: readonly AntigravityD4Gate[] = [
   "receipt",
   "settlement",
 ];
-
+const identityFields = [
+  "requestId",
+  "physicalRoot",
+  "workspaceId",
+  "runtimeBootId",
+  "deviceId",
+  "serialQueueBound",
+  "workerDispatchCard",
+  "leadTransferRevision",
+  "rootId",
+] as const;
 const firstBrokenNode: Record<AntigravityD4Gate, D4ChainEvent["node"]> = {
   launch: "d-root",
   handshake: "request",
@@ -85,11 +93,9 @@ const firstBrokenNode: Record<AntigravityD4Gate, D4ChainEvent["node"]> = {
 };
 
 /**
- * Test-only translation from the AGY lifecycle to the D4 recorder.
- *
- * `session` is an AGY target-enrichment observation on the same D4 request node.
- * It is intentionally not a second D4 node. `session/new` establishes the native
- * target, while `session/prompt` is the business frame represented by `native-frame`.
+ * Test-only translation from AGY lifecycle callbacks to the D4 recorder.
+ * `session/new` is a target observation on the request node. `session/prompt`
+ * is the only business native frame. Missing facts enter an irreversible hold.
  */
 export class AntigravityD4ChainAdapter {
   readonly recorder = new D4ChainRecorder();
@@ -102,6 +108,7 @@ export class AntigravityD4ChainAdapter {
   #gates: AgyGateEvent[] = [];
   #gateSeq = 0;
   #manualHoldReason?: string;
+  #manualHoldNode?: D4ChainEvent["node"];
 
   beginIntent(input: {
     intentId: string;
@@ -128,33 +135,14 @@ export class AntigravityD4ChainAdapter {
         leadTransferRevision: input.leadTransferRevision,
       },
     });
-    this.#appendGate({
-      gate: "launch",
-      physicalRoot: input.physicalRoot,
-      workspaceId: input.workspaceId,
-      runtimeBootId: input.runtimeBootId,
-      deviceId: input.deviceId,
-      serialQueueBound: input.serialQueueBound,
-      workerDispatchCard: input.workerDispatchCard,
-      leadTransferRevision: input.leadTransferRevision,
-      rootId: input.rootId,
-    });
+    this.#appendGate({ gate: "launch", ...input });
     return this.#root;
   }
 
-  observeHandshake(input: {
-    requestId: string;
-    payloadHash?: string;
-    physicalRoot?: string;
-    executionMode?: string;
-    runtimeBootId?: string;
-    workspaceId?: string;
-    deviceId?: string;
-    serialQueueBound?: string;
-    workerDispatchCard?: string;
-    leadTransferRevision?: string;
-    rootId?: string;
-  }) {
+  observeHandshake(
+    input: AntigravityD4GateIdentity & { payloadHash?: string; executionMode?: string },
+  ) {
+    if (!this.#requireGateIdentity("handshake", input)) return;
     const intent = this.#requireIntent("handshake");
     const root = this.#requireRoot();
     const request = this.recorder.recordRequest(root, {
@@ -164,194 +152,82 @@ export class AntigravityD4ChainAdapter {
     this.#request = request;
     this.#appendGate({
       gate: "handshake",
-      requestId: input.requestId,
-      physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-      workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-      runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-      deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-      serialQueueBound: input.serialQueueBound ?? this.#rootEvidence?.serialQueueBound,
-      workerDispatchCard: input.workerDispatchCard ?? this.#rootEvidence?.workerDispatchCard,
-      leadTransferRevision: input.leadTransferRevision ?? this.#rootEvidence?.leadTransferRevision,
-      rootId: input.rootId ?? this.#rootEvidence?.rootId,
+      ...input,
       status: input.executionMode ?? "handshaken",
     });
     return request;
   }
 
-  observeSession(input: {
-    nativeId: string;
-    requestId?: string;
-    physicalRoot?: string;
-    workspaceId?: string;
-    runtimeBootId?: string;
-    deviceId?: string;
-    rootId?: string;
-  }) {
+  observeSession(input: AntigravityD4GateIdentity & { nativeId: string }) {
+    if (!this.#requireGateIdentity("session", input)) return;
     const request = this.#requireRequest("session");
-    this.#appendGate({
-      gate: "session",
-      requestId: input.requestId ?? request.requestId,
-      nativeId: input.nativeId,
-      physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-      workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-      runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-      deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-      serialQueueBound: this.#rootEvidence?.serialQueueBound,
-      workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-      leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-      rootId: input.rootId ?? this.#rootEvidence?.rootId,
-      status: "session-ready",
-    });
+    this.#appendGate({ gate: "session", ...input, status: "session-ready" });
     return request;
   }
 
-  observePrompt(input: {
-    requestId?: string;
-    frameId: string;
-    payloadHash?: string;
-    physicalRoot?: string;
-    workspaceId?: string;
-    runtimeBootId?: string;
-    deviceId?: string;
-    rootId?: string;
-  }) {
+  observePrompt(input: AntigravityD4GateIdentity & { frameId: string; payloadHash?: string }) {
+    if (!this.#requireGateIdentity("prompt", input)) return;
     const intent = this.#requireIntent("prompt");
     const request = this.#requireRequest("prompt");
     const frame = this.recorder.recordNativeFrame(request, {
-      requestId: input.requestId ?? request.requestId!,
+      requestId: input.requestId,
       frameId: input.frameId,
       payloadHash: input.payloadHash ?? intent.payloadHash!,
     });
     this.#frame = frame;
-    this.#appendGate({
-      gate: "prompt",
-      requestId: input.requestId ?? request.requestId,
-      frameId: input.frameId,
-      physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-      workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-      runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-      deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-      serialQueueBound: this.#rootEvidence?.serialQueueBound,
-      workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-      leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-      rootId: input.rootId ?? this.#rootEvidence?.rootId,
-      status: "native-frame",
-    });
+    this.#appendGate({ gate: "prompt", ...input, status: "native-frame" });
     return frame;
   }
 
-  observeReceipt(input: {
-    requestId?: string;
-    frameId?: string;
-    payloadHash?: string;
-    status?: string;
-    physicalRoot?: string;
-    workspaceId?: string;
-    runtimeBootId?: string;
-    deviceId?: string;
-    rootId?: string;
-  }) {
+  observeReceipt(
+    input: AntigravityD4GateIdentity & {
+      frameId?: string;
+      payloadHash?: string;
+      status?: string;
+    },
+  ) {
+    if (!this.#requireGateIdentity("receipt", input)) return;
     this.#requireIntent("receipt");
     const request = this.#requireRequest("receipt");
     if (!input.status) {
-      this.#appendGate({
-        gate: "receipt",
-        requestId: input.requestId ?? request.requestId,
-        frameId: input.frameId,
-        physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-        workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-        runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-        deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-        serialQueueBound: this.#rootEvidence?.serialQueueBound,
-        workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-        leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-        rootId: input.rootId ?? this.#rootEvidence?.rootId,
-        status: "manual-hold",
-      });
-      this.#manualHoldReason = "receipt-not-observed";
+      this.#hold("receipt", "receipt-not-observed", input);
       return;
     }
-    const intent = this.#requireIntent("receipt");
     const receipt = this.recorder.recordReceipt(this.#frame ?? request, {
-      requestId: input.requestId ?? request.requestId!,
+      requestId: input.requestId,
       frameId: input.frameId,
-      payloadHash: input.payloadHash ?? intent.payloadHash,
+      payloadHash: input.payloadHash ?? this.#intent!.payloadHash,
       status: input.status,
     });
     this.#receipt = receipt;
-    this.#appendGate({
-      gate: "receipt",
-      requestId: input.requestId ?? request.requestId,
-      frameId: input.frameId,
-      physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-      workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-      runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-      deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-      serialQueueBound: this.#rootEvidence?.serialQueueBound,
-      workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-      leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-      rootId: input.rootId ?? this.#rootEvidence?.rootId,
-      status: input.status,
-    });
+    this.#appendGate({ gate: "receipt", ...input });
     return receipt;
   }
 
-  observeSettlement(input: {
-    requestId?: string;
-    status: "committed" | "rolled-back" | "unknown";
-    queueItemId?: string;
-    physicalRoot?: string;
-    workspaceId?: string;
-    runtimeBootId?: string;
-    deviceId?: string;
-    rootId?: string;
-  }) {
+  observeSettlement(
+    input: AntigravityD4GateIdentity & {
+      status: "committed" | "rolled-back" | "unknown";
+      queueItemId?: string;
+    },
+  ) {
+    if (this.#manualHoldReason) return;
+    if (!this.#requireGateIdentity("settlement", input)) return;
     const request = this.#requireRequest("settlement");
     if (input.status === "unknown") {
-      // The AGY lifecycle still has a settlement observation, but D4 must not
-      // create a settlement node for an unknown result.
-      this.#appendGate({
-        gate: "settlement",
-        requestId: input.requestId ?? request.requestId,
-        physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-        workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-        runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-        deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-        serialQueueBound: this.#rootEvidence?.serialQueueBound,
-        workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-        leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-        rootId: input.rootId ?? this.#rootEvidence?.rootId,
-        status: "withheld",
-      });
+      this.#appendGate({ gate: "settlement", ...input, status: "withheld" });
       return;
     }
     const parent = this.#receipt ?? request;
     const settlement = this.recorder.recordSettlement(parent, {
-      requestId: input.requestId ?? request.requestId!,
+      requestId: input.requestId,
       status: input.status,
       ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
     });
-    this.#appendGate({
-      gate: "settlement",
-      requestId: input.requestId ?? request.requestId,
-      physicalRoot: input.physicalRoot ?? this.#rootEvidence?.physicalRoot,
-      workspaceId: input.workspaceId ?? this.#rootEvidence?.workspaceId,
-      runtimeBootId: input.runtimeBootId ?? this.#rootEvidence?.runtimeBootId,
-      deviceId: input.deviceId ?? this.#rootEvidence?.deviceId,
-      serialQueueBound: this.#rootEvidence?.serialQueueBound,
-      workerDispatchCard: this.#rootEvidence?.workerDispatchCard,
-      leadTransferRevision: this.#rootEvidence?.leadTransferRevision,
-      rootId: this.#rootEvidence?.rootId,
-      status: input.status,
-    });
+    this.#appendGate({ gate: "settlement", ...input });
     return settlement;
   }
 
-  /**
-   * Adapts the first-write evidence already persisted by #1256. This method
-   * only accepts the production-shaped evidence envelope; it does not create
-   * a claim, frame or receipt when a caller cannot provide the envelope.
-   */
+  /** Consumes the #1256 first-write evidence envelope without creating IDs. */
   observeFirstWrite(input: AntigravityFirstWriteObservation) {
     if (input.source !== "antigravity-first-write")
       throw new Error("AGY D4 first-write source is not production evidence");
@@ -360,32 +236,17 @@ export class AntigravityD4ChainAdapter {
     if (!root || root.rootId !== input.rootId)
       throw new Error("AGY D4 first-write root does not match launch");
     const request = this.observeHandshake({
-      requestId: input.requestId,
-      physicalRoot: input.physicalRoot,
-      workspaceId: input.workspaceId,
-      runtimeBootId: input.runtimeBootId,
-      deviceId: input.deviceId,
-      serialQueueBound: input.serialQueueBound,
-      workerDispatchCard: input.workerDispatchCard,
-      leadTransferRevision: input.leadTransferRevision,
-      rootId: input.rootId,
+      ...input,
       payloadHash: intent.payloadHash,
     });
-    this.observeSession({
-      nativeId: input.nativeId,
-      requestId: request.requestId,
-      physicalRoot: input.physicalRoot,
-      workspaceId: input.workspaceId,
-      runtimeBootId: input.runtimeBootId,
-      deviceId: input.deviceId,
-      rootId: input.rootId,
-    });
+    if (!request) return;
+    this.observeSession({ ...input });
     return request;
   }
 
   recordManualHold(reason: string) {
     const intent = this.#requireIntent("launch");
-    this.#manualHoldReason = reason;
+    this.#hold("launch", reason);
     this.recorder.recordManualHold(intent, reason);
   }
 
@@ -407,45 +268,27 @@ export class AntigravityD4ChainAdapter {
           expected: expectedGate,
           actual: undefined,
         });
-        continue;
-      }
-      if (actual.gate !== expectedGate)
+      } else if (actual.gate !== expectedGate) {
         gateMismatches.push({
           gate: expectedGate,
           field: "order",
           expected: expectedGate,
           actual: actual.gate,
         });
+      }
     }
-    const root = this.#rootEvidence?.physicalRoot;
-    const identity = this.#rootEvidence;
-    for (const event of gates) {
-      if (root && event.physicalRoot !== root)
-        gateMismatches.push({
-          gate: event.gate,
-          field: "physicalRoot",
-          expected: root,
-          actual: event.physicalRoot,
-        });
-      for (const field of [
-        "workspaceId",
-        "runtimeBootId",
-        "deviceId",
-        "serialQueueBound",
-        "workerDispatchCard",
-        "leadTransferRevision",
-        "rootId",
-      ] as const) {
-        const expected = identity?.[field];
-        if (expected !== undefined && event[field] !== expected)
+    const root = this.#rootEvidence;
+    for (const event of gates)
+      for (const field of ["physicalRoot", ...identityFields.slice(1)] as const) {
+        const expectedValue = root?.[field];
+        if (expectedValue !== undefined && event[field] !== expectedValue)
           gateMismatches.push({
             gate: event.gate,
             field,
-            expected,
+            expected: expectedValue,
             actual: event[field],
           });
       }
-    }
     const requestId = this.#request?.requestId;
     for (const event of gates)
       if (requestId && event.requestId && event.requestId !== requestId)
@@ -459,16 +302,14 @@ export class AntigravityD4ChainAdapter {
       return {
         ...report,
         ok: false,
-        firstBrokenNode: "receipt",
+        firstBrokenNode: this.#manualHoldNode ?? "receipt",
         reason: `manual-hold: ${this.#manualHoldReason}`,
         agyGates: gates,
         gateMismatches,
       };
     const firstGate = gateMismatches[0];
-    if (!firstGate) {
-      return { ...report, agyGates: gates, gateMismatches };
-    }
-    const gateReport: D4ChainReport = {
+    if (!firstGate) return { ...report, agyGates: gates, gateMismatches };
+    return {
       ...report,
       ok: false,
       firstBrokenNode: firstBrokenNode[firstGate.gate],
@@ -482,22 +323,39 @@ export class AntigravityD4ChainAdapter {
           actual: firstGate.actual,
         },
       ],
+      agyGates: gates,
+      gateMismatches,
     };
-    return { ...gateReport, agyGates: gates, gateMismatches };
   }
 
   gateEvents() {
     return [...this.#gates];
   }
 
+  #requireGateIdentity(gate: AntigravityD4Gate, input: Partial<AntigravityD4GateIdentity>) {
+    if (this.#manualHoldReason) return false;
+    const missing = identityFields.filter((field) => {
+      const value = input[field];
+      return typeof value !== "string" || value.length === 0;
+    });
+    if (missing.length) {
+      this.#hold(gate, `missing-identity:${missing.join(",")}`, input);
+      return false;
+    }
+    return true;
+  }
+
+  #hold(gate: AntigravityD4Gate, reason: string, input: Partial<AntigravityD4GateIdentity> = {}) {
+    if (this.#manualHoldReason) return;
+    this.#manualHoldReason = reason;
+    this.#manualHoldNode = firstBrokenNode[gate];
+    if (this.#intent) this.#appendGate({ gate, ...input, status: "manual-hold" });
+  }
+
   #appendGate(input: Omit<AgyGateEvent, "seq" | "intentId">) {
     if (!this.#intent) throw new Error("AGY D4 intent is missing");
     this.#gates.push(
-      Object.freeze({
-        seq: ++this.#gateSeq,
-        intentId: this.#intent.intentId,
-        ...input,
-      }),
+      Object.freeze({ seq: ++this.#gateSeq, intentId: this.#intent.intentId, ...input }),
     );
   }
 

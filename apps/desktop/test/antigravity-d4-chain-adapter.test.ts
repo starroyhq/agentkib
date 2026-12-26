@@ -15,21 +15,21 @@ const root: AntigravityD4Root = {
   deviceId: "device-1",
 };
 
+function identity(requestId: string, overrides: Partial<typeof root> = {}) {
+  return { requestId, ...root, ...overrides };
+}
+
 function healthy(status: "accepted" | "unknown" = "accepted") {
   const adapter = new AntigravityD4ChainAdapter();
   adapter.beginIntent({ intentId: "agy-intent-1", prompt: "hello" });
   adapter.observeLaunch(root);
-  adapter.observeHandshake({ requestId: "agy-request-1", physicalRoot: root.physicalRoot });
-  adapter.observeSession({ nativeId: "agy-native-1", physicalRoot: root.physicalRoot });
-  adapter.observePrompt({ frameId: "agy-frame-1", physicalRoot: root.physicalRoot });
-  adapter.observeReceipt({
-    frameId: "agy-frame-1",
-    status,
-    physicalRoot: root.physicalRoot,
-  });
+  adapter.observeHandshake(identity("agy-request-1"));
+  adapter.observeSession({ ...identity("agy-request-1"), nativeId: "agy-native-1" });
+  adapter.observePrompt({ ...identity("agy-request-1"), frameId: "agy-frame-1" });
+  adapter.observeReceipt({ ...identity("agy-request-1"), frameId: "agy-frame-1", status });
   adapter.observeSettlement({
+    ...identity("agy-request-1"),
     status: status === "accepted" ? "committed" : "unknown",
-    physicalRoot: root.physicalRoot,
   });
   return adapter;
 }
@@ -65,22 +65,15 @@ describe("Antigravity D4 chain adapter", () => {
       source: "antigravity-first-write",
       requestId: "first-write-request",
       nativeId: "first-write-native",
-      rootId: root.rootId,
-      workspaceId: root.workspaceId,
-      runtimeBootId: root.runtimeBootId,
-      deviceId: root.deviceId,
-      physicalRoot: root.physicalRoot,
-      serialQueueBound: root.serialQueueBound,
-      workerDispatchCard: root.workerDispatchCard,
-      leadTransferRevision: root.leadTransferRevision,
+      ...identity("first-write-request"),
     });
-    adapter.observePrompt({ frameId: "first-write-frame", physicalRoot: root.physicalRoot });
+    adapter.observePrompt({ ...identity("first-write-request"), frameId: "first-write-frame" });
     adapter.observeReceipt({
+      ...identity("first-write-request"),
       frameId: "first-write-frame",
       status: "accepted",
-      physicalRoot: root.physicalRoot,
     });
-    adapter.observeSettlement({ status: "committed", physicalRoot: root.physicalRoot });
+    adapter.observeSettlement({ ...identity("first-write-request"), status: "committed" });
     expect(adapter.assertSixGateChain({ terminal: "success" }).ok).toBe(true);
   });
 
@@ -88,15 +81,15 @@ describe("Antigravity D4 chain adapter", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "late-receipt", prompt: "hello" });
     adapter.observeLaunch(root);
-    adapter.observeHandshake({ requestId: "late-request", physicalRoot: root.physicalRoot });
-    adapter.observeSession({ nativeId: "late-native", physicalRoot: root.physicalRoot });
+    adapter.observeHandshake(identity("late-request"));
+    adapter.observeSession({ ...identity("late-request"), nativeId: "late-native" });
     adapter.observeReceipt({
+      ...identity("late-request"),
       frameId: "late-frame",
       status: "accepted",
-      physicalRoot: root.physicalRoot,
     });
-    adapter.observePrompt({ frameId: "late-frame", physicalRoot: root.physicalRoot });
-    adapter.observeSettlement({ status: "committed", physicalRoot: root.physicalRoot });
+    adapter.observePrompt({ ...identity("late-request"), frameId: "late-frame" });
+    adapter.observeSettlement({ ...identity("late-request"), status: "committed" });
     const report = adapter.assertSixGateChain({ terminal: "success" });
     expect(report.ok).toBe(false);
     expect(report.firstBrokenNode).toBe("native-frame");
@@ -113,16 +106,16 @@ describe("Antigravity D4 chain adapter", () => {
     const adapter = healthy();
     if ("physicalRoot" in mutation) {
       adapter.observeReceipt({
+        ...identity("agy-request-1", { physicalRoot: mutation.physicalRoot }),
         frameId: "agy-frame-2",
         status: "accepted",
-        physicalRoot: mutation.physicalRoot,
       });
     } else if ("frameId" in mutation) {
       const broken = healthy();
       broken.observeReceipt({
+        ...identity("agy-request-1"),
         frameId: mutation.frameId,
         status: "accepted",
-        physicalRoot: root.physicalRoot,
       });
       const report = broken.assertSixGateChain({ terminal: "success" });
       expect(report.ok).toBe(false);
@@ -130,7 +123,7 @@ describe("Antigravity D4 chain adapter", () => {
       return;
     } else {
       const unknown = healthy("unknown");
-      unknown.observeSettlement({ status: "committed", physicalRoot: root.physicalRoot });
+      unknown.observeSettlement({ ...identity("agy-request-1"), status: "committed" });
       const report = unknown.assertSixGateChain({ terminal: "unknown" });
       expect(report.ok).toBe(false);
       expect(report.firstBrokenNode).toBe("settlement");
@@ -143,7 +136,7 @@ describe("Antigravity D4 chain adapter", () => {
 
   it("rejects a second settlement, which is the permit double-consumption witness", () => {
     const adapter = healthy();
-    adapter.observeSettlement({ status: "committed", physicalRoot: root.physicalRoot });
+    adapter.observeSettlement({ ...identity("agy-request-1"), status: "committed" });
     const report = adapter.assertSixGateChain({ terminal: "success" });
     expect(report.ok).toBe(false);
     expect(report.firstBrokenNode).toBe("settlement");
@@ -163,28 +156,11 @@ describe("Antigravity D4 chain adapter", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "identity-mismatch", prompt: "hello" });
     adapter.observeLaunch(root);
-    adapter.observeHandshake({
-      requestId: "request-a",
-      runtimeBootId: "boot-other",
-      physicalRoot: root.physicalRoot,
-    });
-    adapter.observeSession({
-      nativeId: "native-1",
-      requestId: "request-b",
-      physicalRoot: root.physicalRoot,
-    });
-    adapter.observePrompt({
-      requestId: "request-b",
-      frameId: "frame-1",
-      physicalRoot: root.physicalRoot,
-    });
-    adapter.observeReceipt({
-      requestId: "request-b",
-      frameId: "frame-1",
-      status: "accepted",
-      physicalRoot: root.physicalRoot,
-    });
-    adapter.observeSettlement({ status: "committed", physicalRoot: root.physicalRoot });
+    adapter.observeHandshake(identity("request-a", { runtimeBootId: "boot-other" }));
+    adapter.observeSession({ ...identity("request-b"), nativeId: "native-1" });
+    adapter.observePrompt({ ...identity("request-b"), frameId: "frame-1" });
+    adapter.observeReceipt({ ...identity("request-b"), frameId: "frame-1", status: "accepted" });
+    adapter.observeSettlement({ ...identity("request-b"), status: "committed" });
     const report = adapter.assertSixGateChain({ terminal: "success" });
     expect(report.ok).toBe(false);
     expect(report.firstBrokenNode).toBe("request");
@@ -200,13 +176,16 @@ describe("Antigravity D4 chain adapter", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "missing-receipt", prompt: "hello" });
     adapter.observeLaunch(root);
-    adapter.observeHandshake({
-      requestId: "missing-receipt-request",
-      physicalRoot: root.physicalRoot,
+    adapter.observeHandshake(identity("missing-receipt-request"));
+    adapter.observeSession({
+      ...identity("missing-receipt-request"),
+      nativeId: "missing-receipt-native",
     });
-    adapter.observeSession({ nativeId: "missing-receipt-native", physicalRoot: root.physicalRoot });
-    adapter.observePrompt({ frameId: "missing-receipt-frame", physicalRoot: root.physicalRoot });
-    adapter.observeReceipt({ physicalRoot: root.physicalRoot });
+    adapter.observePrompt({
+      ...identity("missing-receipt-request"),
+      frameId: "missing-receipt-frame",
+    });
+    adapter.observeReceipt({ ...identity("missing-receipt-request") });
     const report = adapter.assertSixGateChain({ terminal: "unknown" });
     expect(report.ok).toBe(false);
     expect(report.firstBrokenNode).toBe("receipt");

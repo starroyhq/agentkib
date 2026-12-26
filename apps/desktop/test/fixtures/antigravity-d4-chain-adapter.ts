@@ -124,6 +124,7 @@ export class AntigravityD4ChainAdapter {
   }
 
   observeLaunch(input: AntigravityD4Root) {
+    if (this.#manualHoldReason) return;
     const intent = this.#requireIntent("launch");
     this.#rootEvidence = input;
     this.#root = this.recorder.recordRoot(intent, {

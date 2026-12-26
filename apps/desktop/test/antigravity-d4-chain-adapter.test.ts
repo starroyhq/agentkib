@@ -245,4 +245,15 @@ describe("Antigravity D4 chain adapter", () => {
       /manual-hold/,
     );
   });
+
+  it("does not replace the first root evidence after manual-hold", () => {
+    const adapter = new AntigravityD4ChainAdapter();
+    adapter.beginIntent({ intentId: "held-root", prompt: "hello" });
+    adapter.observeLaunch(root);
+    adapter.recordManualHold("root-fact-unlinked");
+    adapter.observeLaunch({ ...root, rootId: "replacement-root", physicalRoot: "other-db" });
+    expect(adapter.gateEvents().map((event) => event.rootId)).toEqual([root.rootId, undefined]);
+    expect(adapter.gateEvents()[0]?.physicalRoot).toBe(root.physicalRoot);
+    expect(adapter.assertSixGateChain({ terminal: "manual-hold" }).reason).toContain("manual-hold");
+  });
 });

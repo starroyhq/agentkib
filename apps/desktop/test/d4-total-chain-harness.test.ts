@@ -146,6 +146,76 @@ describe("D4 total chain recorder", () => {
     );
   });
 
+  it("rejects a queue admission without an origin request identifier", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "empty-origin", action: "queue-add" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-empty-origin",
+      evidence: rootEvidence,
+    });
+    const admission = recorder.recordQueueAdmission(root, {
+      queueItemId: "item-empty-origin",
+      originRequestId: "",
+      edition: "edition-1",
+    });
+    recorder.recordQueueItem(admission, { queueItemId: "item-empty-origin", edition: "edition-1" });
+    const report = recorder.assertChain(intent.intentId, { terminal: "queued" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("queue-admission");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "queue-admission", field: "originRequestId" }),
+      ]),
+    );
+  });
+
+  it("rejects a dispatch attempt without an attempt identifier", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "empty-attempt", action: "queue-add" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-empty-attempt",
+      evidence: rootEvidence,
+    });
+    const admission = recorder.recordQueueAdmission(root, {
+      queueItemId: "item-empty-attempt",
+      originRequestId: "origin-empty-attempt",
+      edition: "edition-1",
+    });
+    recorder.recordQueueItem(admission, {
+      queueItemId: "item-empty-attempt",
+      edition: "edition-1",
+    });
+    const attempt = recorder.recordDispatchAttempt(admission, {
+      attemptId: "",
+      requestId: "request-empty-attempt",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(attempt, {
+      requestId: "request-empty-attempt",
+      frameId: "frame-empty-attempt",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: "request-empty-attempt",
+      frameId: "frame-empty-attempt",
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, {
+      requestId: "request-empty-attempt",
+      queueItemId: "item-empty-attempt",
+      status: "committed",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("dispatch-attempt");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "dispatch-attempt", field: "attemptId" }),
+      ]),
+    );
+  });
+
   it("rejects a receipt tied to a different native frame", () => {
     const recorder = new D4ChainRecorder();
     const intent = recorder.recordIntent({ intentId: "frame-mismatch", action: "direct-send" });

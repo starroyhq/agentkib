@@ -332,11 +332,34 @@ export class D4ChainRecorder {
         (event.node === "settlement" && event.queueItemId !== undefined),
     );
     const queueItem = queueEvents.find((event) => event.queueItemId)?.queueItemId;
+    const originRequest = events.find((event) => event.originRequestId)?.originRequestId;
     for (const event of queueEvents) {
       if (!event.queueItemId)
         mismatches.push(mismatch(event.node, "queueItemId", "present", event.queueItemId));
       else if (queueItem && event.queueItemId !== queueItem)
         mismatches.push(mismatch(event.node, "queueItemId", queueItem, event.queueItemId));
+      if (["queue-admission", "queue-item", "dispatch-attempt"].includes(event.node)) {
+        if (!event.originRequestId)
+          mismatches.push(
+            mismatch(event.node, "originRequestId", "present", event.originRequestId),
+          );
+        else if (originRequest && event.originRequestId !== originRequest)
+          mismatches.push(
+            mismatch(event.node, "originRequestId", originRequest, event.originRequestId),
+          );
+      }
+    }
+    const attempts = events.filter((event) =>
+      ["dispatch-attempt", "native-frame", "receipt", "settlement"].includes(event.node),
+    );
+    const attempt = attempts.find((event) => event.attemptId)?.attemptId;
+    if (events.some((event) => event.node === "dispatch-attempt")) {
+      for (const event of attempts) {
+        if (!event.attemptId)
+          mismatches.push(mismatch(event.node, "attemptId", "present", event.attemptId));
+        else if (attempt && event.attemptId !== attempt)
+          mismatches.push(mismatch(event.node, "attemptId", attempt, event.attemptId));
+      }
     }
     const settlement = events.find((event) => event.node === "settlement");
     if (expected.terminal === "unknown") {

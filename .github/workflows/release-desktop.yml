@@ -1043,6 +1043,20 @@ jobs:
           fi
           echo "RELEASE_ID=$release_id" >> "$GITHUB_ENV"
 
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if node "$RELEASE_WORKFLOW_SCRIPTS_DIR/extract-release-notes.mjs" \
+            "$APP_VERSION" CHANGELOG.md > "$notes_file" && [[ -s "$notes_file" ]]; then
+            if gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes-file "$notes_file"; then
+              echo "Applied CHANGELOG notes for $APP_VERSION"
+            else
+              echo "Unable to apply CHANGELOG notes; retaining generated release notes" >&2
+            fi
+          else
+            echo "No usable CHANGELOG notes for $APP_VERSION; retaining generated release notes" >&2
+          fi
+
       - name: Upload release assets
         shell: bash
         run: |

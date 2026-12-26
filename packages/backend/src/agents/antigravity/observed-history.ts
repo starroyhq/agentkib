@@ -48,6 +48,11 @@ export function observedAntigravityInput(
 }
 export const observedInput = (d: string, s: string) => (r: string, t: string) =>
   observedAntigravityInput(d, s, r, t)?.content;
+export const configureObservedInput = (
+  runner: { setObservedInput(input: (id: string, text: string) => string | undefined): void },
+  dataDir: string,
+  sessionId: string,
+) => runner.setObservedInput(observedInput(dataDir, sessionId));
 export function verifiedObservedHistory(
   read: { items: Item[]; current(): boolean } | undefined,
   verify: () => void,
@@ -165,7 +170,9 @@ export type ObservedHistoryReader = (
   live: Item,
 ) => ReturnType<typeof providerObservedRecord>;
 
-export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(attachments: { get(id: string): TRecord | undefined },runtimeBootId:string,
+export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(
+  attachments: { get(id: string): TRecord | undefined },
+  runtimeBootId: string,
   verify: (id: string, record: TRecord) => void,
 ): ObservedHistoryReader {
   return (id, live) => {

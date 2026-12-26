@@ -616,7 +616,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.supportTier === "shallow",
     );
   }
-  snapshotHistoryVersion=(id:string,live:Record<string,unknown>,generation: bigint)=>this.#targets.snapshotHistoryVersion(id,live,generation,this.#shared);
+  snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
+    this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
   observedHistory = (id: string, live: Record<string, unknown>) => this.#observedHistory(id, live);
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
@@ -1101,7 +1102,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         settingsScope: randomUUID(),
         launchRevision,
       };
-      record.runner.setObservedInput((id,text)=>observedHistory.observedAntigravityInput(this.host.dataDir,sessionId,id,text)?.content);
       if (repair) {
         this.#attachments.confirmRepairSettings(sessionId, record);
         record.idleCliVersion = repair.publish(
@@ -1314,7 +1314,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? await prepare(record.runner.client.compatibility?.promptAttachments)
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
-        record.runner.setObservedInput(observedHistory.observedInput(this.host.dataDir,request.sessionId));
+        observedHistory.configureObservedInput(record.runner, this.host.dataDir, request.sessionId);
         await record.runner.send(
           prompt,
           writeRevision(),

@@ -218,6 +218,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
     this.#observedHistory = observedHistory.observedHistoryReader(
       this.#attachments,
+      host.dataDir,
       host.runtimeBootId,
       (id, record) => this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
     );

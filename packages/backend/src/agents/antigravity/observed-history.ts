@@ -135,6 +135,7 @@ export function observeProviderHistory(
   invalid: boolean,
   verify: () => void,
 ) {
+  if (live.status === "outcome-unknown" || live.reason === "control-outcome-unconfirmed") return;
   if (record.binding?.storageScope !== "shared-slot") return;
   return providerObservedWindow(record, live, runtimeBootId, invalid, verify);
 }
@@ -165,12 +166,34 @@ export type ObservedHistoryReader = (
 
 export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(
   attachments: { get(id: string): TRecord | undefined },
+  dataDir: string,
   runtimeBootId: string,
   verify: (id: string, record: TRecord) => void,
 ): ObservedHistoryReader {
   return (id, live) => {
     const record = attachments.get(id);
-    return record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
+    const projectInput = (requestId: string, text: string) =>
+      observedAntigravityInput(dataDir, id, requestId, text)?.content;
+    (
+      record?.runner as {
+        setObservedInput?(input: (requestId: string, text: string) => string | undefined): void;
+      }
+    ).setObservedInput?.(projectInput);
+    const observed =
+      record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
+    if (!observed) return observed;
+    return {
+      ...observed,
+      items: observed.items.map((item) => {
+        const requestId = item.worker_report_request_id;
+        return typeof requestId === "string" && typeof item.content === "string"
+          ? {
+              ...item,
+              content: observedAntigravityInput(dataDir, id, requestId, item.content)?.content,
+            }
+          : item;
+      }),
+    };
   };
 }
 
@@ -192,7 +215,8 @@ export const runnerObservedHistory = (
   history: AntigravityObservedHistory | undefined,
   turnId: string | null,
   items: Iterable<Item>,
-) => history?.read(turnId!, items);
+  inputFor?: (requestId: string, text: string) => string | undefined,
+) => history?.read(turnId!, items, undefined, inputFor);
 
 function publicText(content: string): string | undefined {
   if (
@@ -205,7 +229,12 @@ function publicText(content: string): string | undefined {
   if (projected.kind !== "omitted") return projected.text;
 }
 
-function itemsForTurn(items: Iterable<Item>, turnId: string, scope: string): Item[] {
+function itemsForTurn(
+  items: Iterable<Item>,
+  turnId: string,
+  scope: string,
+  inputFor?: (requestId: string, text: string) => string | undefined,
+): Item[] {
   const rows: Item[] = [];
   const opening = `live:${turnId}:user`;
   let input: Item | undefined;
@@ -214,8 +243,14 @@ function itemsForTurn(items: Iterable<Item>, turnId: string, scope: string): Ite
     const { id, kind } = item;
     if (kind === "user-message" && id !== opening) continue;
     if (kind !== "user-message" && kind !== "agent-message" && kind !== "tool-summary") continue;
-    if (kind === "user-message") input = item;
-    else rows.push(item);
+    if (kind === "user-message") {
+      const requestId = item.worker_report_request_id;
+      const text = item.content;
+      input =
+        typeof requestId === "string" && typeof text === "string" && inputFor
+          ? { ...item, content: inputFor(requestId, text) ?? undefined }
+          : item;
+    } else rows.push(item);
   }
   const project = (item: Item) => {
     const { id, kind } = item;
@@ -232,6 +267,9 @@ function itemsForTurn(items: Iterable<Item>, turnId: string, scope: string): Ite
       attachment_count: 0,
       truncated: item.truncated === true,
       ephemeral: true,
+      ...(typeof item.worker_report_request_id === "string" && {
+        worker_report_request_id: item.worker_report_request_id,
+      }),
       ...(kind === "tool-summary" && { tool_name: "tool" }),
       ...(typeof status === "string" &&
         ["pending", "in_progress", "completed", "failed"].includes(status) && {
@@ -276,9 +314,13 @@ export class AntigravityObservedHistory {
   #generation = 0;
   #invalidThrough?: string;
 
-  settle(turnId: string, items: Iterable<Item>) {
+  settle(
+    turnId: string,
+    items: Iterable<Item>,
+    inputFor?: (requestId: string, text: string) => string | undefined,
+  ) {
     if (turnId === this.#invalidThrough) return;
-    const projected = itemsForTurn(items, turnId, this.#scope);
+    const projected = itemsForTurn(items, turnId, this.#scope, inputFor);
     if (!projected.length) return removePrevious(this.#scope);
     const bytes = Buffer.byteLength(JSON.stringify(projected));
     removePrevious(this.#scope);
@@ -297,12 +339,17 @@ export class AntigravityObservedHistory {
     this.#generation++;
   }
 
-  read(turnId: string | null, items: Iterable<Item>, input?: Item) {
+  read(
+    turnId: string | null,
+    items: Iterable<Item>,
+    input?: Item,
+    inputFor?: (requestId: string, text: string) => string | undefined,
+  ) {
     const previous = previousTurns.get(this.#scope);
     const generation = this.#generation;
     const active =
       turnId && turnId !== this.#invalidThrough
-        ? itemsForTurn(input ? [...items, input] : items, turnId, this.#scope)
+        ? itemsForTurn(input ? [...items, input] : items, turnId, this.#scope, inputFor)
         : [];
     return {
       items: [...(previous?.items ?? []), ...active],

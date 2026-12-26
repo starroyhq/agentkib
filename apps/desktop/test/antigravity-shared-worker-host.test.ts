@@ -2726,6 +2726,34 @@ it("projects only the verified body from a captured Worker prompt", () => {
   }
 });
 
+it("runs the captured dispatch fingerprint through the production observed window", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const live = await f.live(sessionId);
+  const provider = f.web.antigravitySessionProvider();
+  const requestId = randomUUID();
+  const body = "Production observed task";
+  const text = `Worker role: \"synthetic-private-role\"\nTask from your Project Agent:\n${body}`;
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    db.exec(
+      "CREATE TABLE worker_dispatches (request_id TEXT, worker_id TEXT, body_start INTEGER, body_fingerprint TEXT)",
+    );
+    db.prepare("INSERT INTO worker_dispatches VALUES (?, ?, ?, ?)").run(
+      requestId,
+      sessionId,
+      text.length - body.length,
+      createHash("sha256").update(text).digest("hex"),
+    );
+  } finally {
+    db.close();
+  }
+  const observed = provider.observedHistory(sessionId, live);
+  expect(observed).toBeDefined();
+  const item = observed!.items.find((row) => row.kind === "user-message");
+  expect(item?.content).not.toContain("Worker role:");
+});
+
 it("invalidates observed history when the shared source changes", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -2752,6 +2780,20 @@ it("does not expose an observed window for an unknown outcome", async () => {
   const provider = f.web.antigravitySessionProvider();
   const live = await f.live(sessionId);
   expect(() => provider.observedHistory(sessionId, live)).toThrow("session-unavailable");
+});
+
+it("does not expose the prior observed window for an online unknown turn", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.reply(f.nativeId(sessionId), "Observed before online unknown");
+  await f.finishTurn(sessionId);
+  await sendActivityPrompt(f, sessionId);
+  f.badPromptReply(f.nativeId(sessionId));
+  await vi.waitFor(async () =>
+    expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+  );
+  const live = await f.live(sessionId);
+  expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {

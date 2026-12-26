@@ -138,6 +138,7 @@ export class AntigravityManagedRunner {
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
   #observedHistory?: AntigravityObservedHistory;
+  #observedInput?: (requestId: string, text: string) => string | undefined;
   #lastWorkerReply?: { kind: "agent-message"; turn_id: string; content: string };
   #toolCalls = new Map<string, JsonRecord>();
   #toolStartedAt = new Map<string, number>();
@@ -449,19 +450,15 @@ export class AntigravityManagedRunner {
     this.#publishSnapshot();
     void this.#consume();
   }
-
   observeActivity(record: AntigravityActivityWriter) {
     this.#recordActivity = record;
   }
-
   get pendingHistory(): Promise<unknown> | undefined {
     return this.#shared?.pendingHistory();
   }
-
   get sharedLease() {
     return this.#shared?.lease;
   }
-
   ownSharedLease(release: () => void) {
     if (!this.#shared || this.#releaseSharedLease) throw new Error("session-unavailable");
     const forget = this.#shared.onTransportClosed(release);
@@ -616,7 +613,15 @@ export class AntigravityManagedRunner {
   }
 
   observedHistory(_live: JsonRecord) {
-    return runnerObservedHistory(this.#observedHistory, this.#turnId, this.#items.values());
+    return runnerObservedHistory(
+      this.#observedHistory,
+      this.#turnId,
+      this.#items.values(),
+      this.#observedInput,
+    );
+  }
+  setObservedInput(input: (requestId: string, text: string) => string | undefined) {
+    this.#observedInput = input;
   }
   clearObservedHistory() {
     this.#observedHistory?.clear(this.#turnId);

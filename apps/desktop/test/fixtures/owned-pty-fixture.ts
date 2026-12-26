@@ -56,7 +56,11 @@ export function signalFixtureProcessGroups(
 }
 
 /** Owns only the synthetic REPLs that confirmed an isolated group in this fixture. */
-export function ownFixturePtys(root: string, ownerPid = process.pid) {
+export function ownFixturePtys(
+  root: string,
+  ownerPid = process.pid,
+  readBirth: (pid: number) => string | undefined = processBirth,
+) {
   const lease = path.join(root, "pty-lifetime");
   const groups = lease + ".groups";
   const closing = lease + ".closing";
@@ -86,7 +90,7 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
   }
   function activeGroups() {
     return readGroupLedger().records.filter(
-      (record) => ownsFixtureGroup(record) && groupAlive(record.group),
+      (record) => ownsFixtureGroup(record, readBirth) && groupAlive(record.group),
     );
   }
   /*
@@ -103,7 +107,9 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
   }
   const signalGroups = (groupsToSignal: readonly FixtureGroupIdentity[], signal: NodeJS.Signals) =>
     signalFixtureProcessGroups(
-      groupsToSignal.filter((record) => ownsFixtureGroup(record)).map((record) => record.group),
+      groupsToSignal
+        .filter((record) => ownsFixtureGroup(record, readBirth))
+        .map((record) => record.group),
       signal,
     );
   const waitForGroups = async (deadline: number) => {

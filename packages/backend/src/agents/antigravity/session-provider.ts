@@ -638,7 +638,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     supervision: boolean,
     attachments = false,
     onTarget?: (target: AntigravityTarget) => void,
-  ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
+  ) {
+    return this.#liveRead(sessionId, supervision, attachments, onTarget);
+  }
+  #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
+    const writer = this.host.sessions.antigravityWriter;
+    return shared
+      ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
+      : writer.refusal(fresh, check);
+  }
+  #liveRead(
+    sessionId: string,
+    supervision: boolean,
+    attachments = false,
+    onTarget?: (target: AntigravityTarget) => void,
+  ) {
     return antigravityLiveRead(
       this.host,
       this.#targets,
@@ -651,12 +665,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       attachments,
       onTarget,
     );
-  }
-  #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
-    const writer = this.host.sessions.antigravityWriter;
-    return shared
-      ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
-      : writer.refusal(fresh, check);
   }
   async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);

@@ -6,7 +6,7 @@
 
 ## Mechanical write-port registry
 
-受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。生产源码中的 `compat-write-port` 标记由 `scan-compat-write-ports.mjs` 扫描并导出应有写口，登记表与扫描结果双向比较。每条记录必须绑定生产源码调用点、版本范围、allow/withhold 真实入口见证和清退条件。`node scripts/check-compat-write-registry.mjs` 会检查精确调用点、声明语法角色和见证锚点漂移，登记缺失、幽灵写口、空字段或指向测试合成入口时直接失败。变异测试复制真实仓文件到临时目录后新增或移除生产标记并修改声明、调用点和见证，验证扫描器和门禁确实能拒绝漂移。
+受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。物理 SQL 写入和持久化委托是扫描地基，`write-port` 只作辅助定位。校验器读取 `transition-write-port-inventory` 的 208 行反向清单，生成 canonical `physicalId`、分类计数、`missing/stale/missingPermits` 和 G0/G1/G2 阶段，并报告物理扫描、registry、反向清单三方差异。登记支持 `permit`、`legacy-registered`、`exempt-read`、`migrated` 和 `retired`。`legacy-registered` 逐组绑定物理写点、H 动作/写集/回滚/未知语义、owner/物理库/影响范围/兼容版本、迁移与退休条件、compat 期限与清退状态，禁止消费 D 许可。G0/G1 输出 advisory 债务报告，G2 起硬闸。见证终审由 `run-compat-write-witnesses.mjs` 在临时 worktree 执行真实正例和生产调用点变异，区分 `red` 检出与 `invalid` 编译/转换失败，只有真实测试断言失败计入检出率。
 
 ## Tracked branches
 

@@ -792,7 +792,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     const original = transitionAuthority.consumeTransitionPermit;
     const consume = vi.spyOn(transitionAuthority, "consumeTransitionPermit");
     consume.mockImplementation((permit, action, objectId, writeSet) => {
-      if (!consumed) consumed = { permit, action, objectId, writeSet };
+      if (action === "attachment-started") consumed = { permit, action, objectId, writeSet };
       return original(permit, action, objectId, writeSet);
     });
     onTestFinished(() => consume.mockRestore());
@@ -814,8 +814,19 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     });
 
     await expect(f.queue.schedule(ready)).resolves.toMatchObject({ accepted: true });
-    expect(consumed).toBeDefined();
+    expect(
+      consumed,
+      JSON.stringify(
+        consume.mock.calls.map(([, action, objectId, writeSet]) => ({
+          action,
+          objectId,
+          writeSet,
+        })),
+      ),
+    ).toBeDefined();
     const spent = consumed!;
+    expect(spent.action).toBe("attachment-started");
+    expect(spent.writeSet).toEqual(["command:attachment-started"]);
     expect(() => original(spent.permit, spent.action, spent.objectId, spent.writeSet)).toThrow(
       "transition-permit-mismatch",
     );

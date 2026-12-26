@@ -23,6 +23,8 @@ function hasExactToken(source, token) {
 }
 
 function testWitness(source, witness) {
+  if (new Set(["const", "let", "var", "function", "class", "return"]).has(witness.entry))
+    return false;
   const escaped = witness.anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const title = new RegExp(
     "(?:it|test|describe)(?:\\.each)?[\\s\\S]{0,500}?[\"']" + escaped + "[\"']",
@@ -141,14 +143,18 @@ export function validateCompatWriteRegistry(
   if (!registry || registry.schemaVersion !== 1 || !Array.isArray(registry.writePorts))
     return ["compat write-port registry must have schemaVersion 1 and writePorts[]"];
   compareScannedPorts(registry, scanCompatWritePorts(root), errors);
+  const report =
+    physical && reverse && !physical.report
+      ? physicalReport(registry, physical, reverse)
+      : physical?.report;
   if (physical?.errors.length)
     errors.push(...physical.errors.map((error) => `physical scanner: ${error}`));
-  if (physical?.report?.physicalOnly) {
-    const { permit, unclassified } = physical.report.physicalOnly;
+  if (report?.physicalOnly) {
+    const { permit, unclassified } = report.physicalOnly;
     if (permit || unclassified)
       errors.push(`physical registry drift: permit=${permit}, unclassified=${unclassified}`);
-    if (physical.report.registryOnly.length)
-      errors.push(`physical registry drift: registryOnly=${physical.report.registryOnly.length}`);
+    if (report.registryOnly.length)
+      errors.push(`physical registry drift: registryOnly=${report.registryOnly.length}`);
   }
   if (reverse) {
     const drift = reverse.drift;

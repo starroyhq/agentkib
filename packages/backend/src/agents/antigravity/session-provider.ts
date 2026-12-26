@@ -116,11 +116,9 @@ import {
   type LookupTarget,
 } from "./session-target";
 import * as observedHistory from "./observed-history";
+import { isRecord as isObject } from "./antigravity-frame-value";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
     throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);
@@ -1495,4 +1493,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     }
   }
-  continuation<T extends { id: string }>(session: T): T{return antigravityContinuation(session,this.#attachments.get(session.id)?.runner.snapshot())}}
+  continuation<T extends { id: string }>(session: T): T {
+    return antigravityContinuation(session, this.#attachments.get(session.id)?.runner.snapshot());
+  }
+}

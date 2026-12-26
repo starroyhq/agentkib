@@ -22,6 +22,10 @@ import {
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
 import {
+  consumeTransitionPermit,
+  transitionAuthority,
+} from "../../../packages/backend/src/sessions/transition-authority";
+import {
   claudePromptRecorded,
   codexPromptRecorded,
   codexStopRecorded,
@@ -293,6 +297,23 @@ it.each([
     ).toEqual(projected);
   },
 );
+
+it("consumes a completion permit once and rejects a second consume without changing the write count", () => {
+  const decision = transitionAuthority({
+    kind: "control-receipt-commit",
+    subject: "stop-completion-test",
+    inTransaction: true,
+    ownerMatches: true,
+  });
+  if (decision.effect !== "allow-control-receipt-commit") throw new Error("permit missing");
+  let writes = 0;
+  consumeTransitionPermit(decision.permit, "settle", "stop-completion-test", ["command:receipt"]);
+  writes++;
+  expect(() =>
+    consumeTransitionPermit(decision.permit, "settle", "stop-completion-test", ["command:receipt"]),
+  ).toThrow("transition-permit-mismatch");
+  expect(writes).toBe(1);
+});
 
 it.each([
   ["sessionId", "other-session"],

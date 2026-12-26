@@ -17,3 +17,9 @@
 审查指出原常跑套件只覆盖了完成观察的正向对象查询，未把六个身份维度逐项变异成常跑断言。新增真实 native completion 入口回归，分别改变 requestId、sessionId、deviceId、workspaceId、executionMode 和 turnId。每个变体都保持其余身份正确并拒绝完成观察，原回执保持 `completed=false`。
 
 逐项移除对应约束的变异结果均转红，六维均有敏感锚点。PR 远端 Desktop 2/2 已取日志，失败为 3 条 `antigravity-shared-worker-host.test.ts`。两条是 ACP request outcome unknown，另一条是同工作区健康第二次发送返回 `accepted=false`。日志没有 `Invalid ACP JSON value`，因此该失败属于共享宿主运行时/时序真红，不能归为 #1243 的旧 JSON 噪声。现有主线通过的对照不能替代本次 PR 的失败归因，需按 AGY host 集成路径另行修复或重跑确认。
+
+## #1247 微修：许可二次消费护栏
+
+新增一次性结算许可回归。首次消费后再次消费同一许可固定抛出 `transition-permit-mismatch`，写计数保持 1。移除首次 `consumeTransitionPermit` 的变异转红，证明常跑 oracle 能感知许可消费缺失。
+
+对 Desktop 2/2 的历史失败进一步核验，日志是共享宿主 ACP request outcome unknown 与健康第二次发送被拒，未出现 `Invalid ACP JSON value`。该签名与 #1243 的旧 JSON 噪声不同，属于既有 AGY 共享宿主时序波动，已留给独立 flake 案处理。

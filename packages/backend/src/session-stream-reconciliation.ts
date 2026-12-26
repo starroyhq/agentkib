@@ -8,6 +8,43 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
   ambiguousCodexTurnIds?: string[];
   stateOnly?: true;
   catalogActivityRevision?: number;
+  verifyObservedHistory?: () => void;
+}
+
+export function observedHistoryCurrent(snapshot: SessionStreamSnapshot) {
+  try {
+    snapshot.verifyObservedHistory?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function observePublication(
+  source: { snapshot: SessionStreamSnapshot; historyRevision: number },
+  type: string,
+  live?: Live,
+) {
+  if (!source.snapshot.verifyObservedHistory || !live || !["snapshot", "text-delta"].includes(type))
+    return false;
+  source.historyRevision++;
+  return true;
+}
+
+export function retainObservedSnapshot(source: { snapshot: SessionStreamSnapshot }) {
+  return observedHistoryCurrent(source.snapshot);
+}
+
+export function streamObservedHistory(
+  live: Live,
+  observation: { items: Live[]; verify: () => void },
+): SessionStreamSnapshot {
+  return {
+    live: { ...live, streamText: "" },
+    items: observation.items,
+    completeItems: false,
+    verifyObservedHistory: observation.verify,
+  };
 }
 
 /** History replay would detach this verified live turn. Ordinary history reads still fail busy. */

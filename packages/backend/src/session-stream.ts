@@ -39,8 +39,8 @@ import {
   unavailableSessionSnapshot,
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
+import { observePublication, retainObservedSnapshot } from "./session-stream-reconciliation";
 import { reconcileCodexCompletion, type CodexEndState } from "./session-stream/terminal-evidence";
-
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
 const MAX_REPLAY_BYTES = 2 * 1024 * 1024;
@@ -53,19 +53,15 @@ const TEXT_BATCH_DELAY_MS = 20;
 const SNAPSHOT_INTERVAL_MS = 250;
 const SCOPE_RECHECK_INTERVAL_MS = 5_000;
 const MAX_SNAPSHOT_RETRY_MS = 8_000;
-
 interface HistoryPrefix {
   length: number;
   fingerprint: string;
 }
-
 interface CompleteHistoryCoverage {
   omitted?: HistoryPrefix;
   retained: Map<string | Record<string, unknown>, HistoryPrefix>;
 }
-
 type SourceKey = string | symbol;
-
 export interface SessionSubscriptionScope {
   workspaceId: string;
   check(): Promise<boolean>;
@@ -73,13 +69,11 @@ export interface SessionSubscriptionScope {
   current(): boolean;
   release?(): void;
 }
-
 interface PendingScope {
   guard: SessionSubscriptionScope;
   key: symbol;
   moved?: boolean;
 }
-
 interface ScopedSource {
   readonly guard: SessionSubscriptionScope;
   revision: number;
@@ -87,7 +81,6 @@ interface ScopedSource {
   checking?: boolean;
   needsSnapshot?: boolean;
 }
-
 interface Source {
   key: SourceKey;
   sessionId: string;
@@ -282,6 +275,7 @@ export class SessionStreamHub {
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
+    if (!retainObservedSnapshot({ snapshot })) throw new Error("session-unavailable");
     if (!sessionId) this.#snapshotReads.requireCurrentCatalog(snapshot);
     let source = this.#sources.get(key);
     if (!source) {
@@ -440,7 +434,8 @@ export class SessionStreamHub {
 
   #available(source: Source): boolean {
     return (
-      !source.scope || (!source.scope.checking && source.scope.revision === this.#scopeRevision)
+      retainObservedSnapshot(source) &&
+      (!source.scope || (!source.scope.checking && source.scope.revision === this.#scopeRevision))
     );
   }
 
@@ -652,6 +647,7 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
+    if (observePublication(source, type, live)) return;
     if (type === "text-delta") {
       this.#queueText(sessionId, source, payload, live, textItem);
       return;

@@ -110,6 +110,7 @@ import type { AntigravitySessionProvider } from "../../../packages/backend/src/a
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
+  streamObservedHistory,
 } from "../../../packages/backend/src/session-stream-reconciliation";
 import {
   SessionSnapshotHistory,
@@ -2597,6 +2598,283 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
+});
+
+it.each(["none", "serial", "parallel"] as const)(
+  "reads the last settled turn during the next shared Worker turn (%s readers)",
+  async (readers) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const first = await f.live(sessionId);
+    await f.observeUpdate(sessionId, () => f.echo(sessionId, "echo-a", "Synthetic first turn"));
+    await f.observeUpdate(sessionId, () => f.tool(f.nativeId(sessionId), "previous-tool"));
+    await f.observeUpdate(sessionId, () =>
+      f.reply(f.nativeId(sessionId), "First answer", "assistant-row"),
+    );
+    await f.finishTurn(sessionId);
+    await sendActivityPrompt(f, sessionId);
+    await f.observeUpdate(sessionId, () =>
+      f.reply(f.nativeId(sessionId), "Still working", "assistant-row"),
+    );
+    const second = await f.live(sessionId);
+    expect(second).toMatchObject({ status: "running", stopEnabled: true });
+    expect(second.turnId).not.toBe(first.turnId);
+    const before = f.writes.slice();
+    const provider = f.web.antigravitySessionProvider();
+    const nativeRead = vi.spyOn(f.readers, "events");
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "observed-history-fixture",
+      async (id) => {
+        const live = await f.live(id);
+        return streamObservedHistory(live, provider.observedHistory(id, live)!);
+      },
+      notify,
+    );
+    try {
+      const check = (view: Awaited<ReturnType<typeof hub.subscribe>>) => {
+        const payload = view.events[0]?.payload as Record<string, unknown>;
+        expect(payload.live).toMatchObject({ status: "running", turnId: second.turnId });
+        expect(payload.items).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              kind: "user-message",
+              content: "Synthetic first turn",
+              turn_id: first.turnId,
+            }),
+            expect.objectContaining({
+              kind: "agent-message",
+              content: "First answer",
+              turn_id: first.turnId,
+            }),
+            expect.objectContaining({
+              kind: "user-message",
+              content: "Independent new work",
+              turn_id: second.turnId,
+            }),
+            expect.objectContaining({
+              kind: "agent-message",
+              content: "Still working",
+              turn_id: second.turnId,
+            }),
+          ]),
+        );
+        hub.unsubscribe(view.subscriptionId);
+        expect(f.writes).toEqual(before);
+      };
+      if (readers === "serial") for (let i = 0; i < 2; i++) check(await hub.subscribe(sessionId));
+      else if (readers === "parallel")
+        (await Promise.all([hub.subscribe(sessionId), hub.subscribe(sessionId)])).forEach(check);
+      else check(await hub.subscribe(sessionId));
+      expect(nativeRead).not.toHaveBeenCalled();
+      const stillOpen = await hub.subscribe(sessionId);
+      f.publish.mockImplementation((key, type, payload, live) =>
+        hub.publish(key, type, payload, live),
+      );
+      f.reply(f.nativeId(sessionId), " on B", "assistant-row");
+      await vi.waitFor(() =>
+        expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
+          expect.objectContaining({
+            type: "snapshot",
+            payload: expect.objectContaining({
+              items: expect.arrayContaining([
+                expect.objectContaining({
+                  turn_id: first.turnId,
+                  content: expect.stringContaining("First answer"),
+                }),
+                expect.objectContaining({
+                  turn_id: second.turnId,
+                  content: "Still working on B",
+                }),
+              ]),
+            }),
+          }),
+        ),
+      );
+      hub.unsubscribe(stillOpen.subscriptionId);
+    } finally {
+      hub.close();
+    }
+  },
+);
+
+it("runs the captured dispatch fingerprint through the production observed window", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
+  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const observed = fleet.provider.observedHistory(sessionId, live);
+  expect(observed).toBeDefined();
+  const item = observed!.items.find(
+    (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
+  );
+  expect(item).toBeDefined();
+  expect(item).toMatchObject({ worker_report_request_id: receipt.requestId });
+  expect(item!.content).toBe("Production observed task");
+});
+
+it("fails closed when the real Worker dispatch request is removed", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  const db = openManagedLedger(f.data, false)!;
+  try {
+    const row = db
+      .prepare(
+        "SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?",
+      )
+      .get(receipt.requestId) as
+      | { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string }
+      | undefined;
+    expect(row).toMatchObject({
+      request_id: receipt.requestId,
+      worker_id: sessionId,
+      body_start: expect.any(Number),
+      body_fingerprint: expect.any(String),
+    });
+    db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(receipt.requestId);
+  } finally {
+    db.close();
+  }
+  await f.finishTurn(sessionId);
+  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(observed?.items.some((row) => row.worker_report_request_id === receipt.requestId)).toBe(
+    false,
+  );
+});
+
+it("fails closed when the real Worker dispatch fingerprint changes", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Production observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  const db = openManagedLedger(f.data, false)!;
+  try {
+    const row = db
+      .prepare(
+        "SELECT request_id,worker_id,body_start,body_fingerprint FROM worker_dispatches WHERE request_id=?",
+      )
+      .get(receipt.requestId) as
+      | { request_id?: string; worker_id?: string; body_start?: number; body_fingerprint?: string }
+      | undefined;
+    expect(row).toMatchObject({
+      request_id: receipt.requestId,
+      worker_id: sessionId,
+      body_start: expect.any(Number),
+      body_fingerprint: expect.any(String),
+    });
+    db.prepare("UPDATE worker_dispatches SET body_fingerprint=? WHERE request_id=?").run(
+      "wrong-fingerprint",
+      receipt.requestId,
+    );
+  } finally {
+    db.close();
+  }
+  await f.finishTurn(sessionId);
+  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(observed?.items.some((row) => row.worker_report_request_id === receipt.requestId)).toBe(
+    false,
+  );
+});
+
+it("invalidates observed history when the shared source changes", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  await fleet.orchestration.call(lead, "worker_settings", {
+    worker: "worker-1",
+    role: { label: "Production role", description: "Production role context" },
+  });
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Observed before source change",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  await f.finishTurn(sessionId);
+  const provider = fleet.provider;
+  const live = await f.live(sessionId);
+  const observed = provider.observedHistory(sessionId, live);
+  expect(observed?.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        content: "Production reply",
+      }),
+    ]),
+  );
+  f.replaceTrajectory(f.nativeId(sessionId));
+  expect(() => observed?.verify()).toThrow("session-unavailable");
+});
+
+it("does not expose an observed window for an unknown outcome", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.reply(f.nativeId(sessionId), "Observed before unknown");
+  await f.finishTurn(sessionId);
+  f.disconnect();
+  const provider = f.web.antigravitySessionProvider();
+  const live = await f.live(sessionId);
+  expect(() => provider.observedHistory(sessionId, live)).toThrow("session-unavailable");
+});
+
+it("does not expose the prior observed window for an online unknown turn", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.reply(f.nativeId(sessionId), "Observed before online unknown");
+  await f.finishTurn(sessionId);
+  await sendActivityPrompt(f, sessionId);
+  f.badPromptReply(f.nativeId(sessionId));
+  await vi.waitFor(async () =>
+    expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+  );
+  const live = await f.live(sessionId);
+  expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {

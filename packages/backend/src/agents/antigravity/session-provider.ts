@@ -83,8 +83,8 @@ import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
-import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
+import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import {
   claimAntigravityControl,
   refuseAntigravityCompactingControl,
@@ -112,11 +112,11 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
+import * as observedHistory from "./observed-history";
+import { antigravityLiveRead } from "./antigravity-live-read";
+import { isRecord as isObject } from "./antigravity-frame-value";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
     throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);
@@ -608,9 +608,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.supportTier === "shallow",
     );
   }
-  snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
-    return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
-  }
+  snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
+    this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
+  observedHistory = (id: string, live: Record<string, unknown>) => {
+    const record = this.#attachments.get(id);
+    return (
+      record &&
+      observedHistory.providerObservedRecord(record, live, this.host.runtimeBootId, () =>
+        this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
+      )
+    );
+  };
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
@@ -627,62 +635,33 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     supervision: boolean,
     attachments = false,
     onTarget?: (target: AntigravityTarget) => void,
-  ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
-    try {
-      return await this.#targets.read(sessionId, true, async (target) => {
-        onTarget?.(target);
-        const executable = this.host.sessions.antigravityControlExecutable();
-        const cached = target.residentRead ?? this.#attachments.get(sessionId);
-        const unknown =
-          cached?.runner.snapshot().status === "outcome-unknown" ||
-          managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
-        const current = readableRunner(cached, target);
-        const { snapshot, canAttach } = antigravityLiveState(current, {
-          inactiveRevision: () => this.#attachments.inactiveRevision(sessionId, cached),
-          supervision,
-          unknown,
-          currentLaunch: cached?.launchRevision === this.host.launchRevision?.(),
-        });
-        let promptAttachments: AcpPromptAttachmentSupport | undefined;
-        if (attachments && canAttach) {
-          if (current) promptAttachments = current.client.compatibility?.promptAttachments;
-          else if (!cached?.runner.policyActiveTurn)
-            promptAttachments = await this.#options.probeAttachments(
-              executable,
-              Boolean(target.binding?.slotId),
-            );
-        }
-        return {
-          ...snapshot,
-          ...(promptAttachments && { promptAttachments }),
-          sessionId,
-          runtimeBootId: this.host.runtimeBootId,
-          workspaceId: target.workspaceId,
-        };
-      });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "open-in-original-client";
-      this.#listRecovery.observe(sessionId, reason);
-      return {
-        sessionId,
-        executionMode: "acp-managed",
-        runtimeBootId: this.host.runtimeBootId,
-        workspaceId: this.host.store.sessions.get(sessionId)?.workspace_id ?? null,
-        status: "unsupported",
-        revision: 0,
-        turnId: null,
-        sendEnabled: false,
-        stopEnabled: false,
-        approvals: [],
-        reason,
-      };
-    }
+  ) {
+    return this.#liveRead(sessionId, supervision, attachments, onTarget);
   }
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
     return shared
       ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
       : writer.refusal(fresh, check);
+  }
+  #liveRead(
+    sessionId: string,
+    supervision: boolean,
+    attachments = false,
+    onTarget?: (target: AntigravityTarget) => void,
+  ) {
+    return antigravityLiveRead(
+      this.host,
+      this.#targets,
+      this.#attachments,
+      this.#options,
+      this.#listRecovery,
+      this.acpEnabled,
+      sessionId,
+      supervision,
+      attachments,
+      onTarget,
+    );
   }
   async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
@@ -1306,6 +1285,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? await prepare(record.runner.client.compatibility?.promptAttachments)
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
+        observedHistory.configureInput(record.runner, this.host.dataDir, request.sessionId);
         await record.runner.send(
           prompt,
           writeRevision(),

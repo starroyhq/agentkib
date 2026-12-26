@@ -56,7 +56,7 @@ import {
   type ReportableSend,
   type ReportableTurn,
 } from "./worker-turn-activity";
-
+import { AntigravityObservedHistory, runnerObservedHistory } from "./observed-history";
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
@@ -69,7 +69,6 @@ const PROMPT_STOP_REASONS = new Set([
   "refusal",
   "cancelled",
 ]);
-
 type JsonRecord = Record<string, unknown>;
 type PermissionState = AcpPermission & {
   id: AcpId;
@@ -84,7 +83,6 @@ type PermissionState = AcpPermission & {
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
-
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeNativeStart?(): void;
@@ -108,9 +106,7 @@ export type AntigravityAttachOptions = {
   onNativeMode?(mode: string): void;
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
 };
-
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
-
 export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
@@ -141,6 +137,8 @@ export class AntigravityManagedRunner {
   #streamText = "";
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
+  #observedHistory?: AntigravityObservedHistory;
+  #observedInput?: (requestId: string, text: string) => string | undefined;
   #lastWorkerReply?: { kind: "agent-message"; turn_id: string; content: string };
   #toolCalls = new Map<string, JsonRecord>();
   #toolStartedAt = new Map<string, number>();
@@ -157,7 +155,6 @@ export class AntigravityManagedRunner {
   #closed = false;
   readonly #updates = new AntigravityRunnerUpdates();
   readonly #usageGeneration = createContextUsageGeneration();
-
   private constructor(
     readonly client: Pick<AntigravityAcp, "transportOpen" | "compatibility">,
     /** Empty until a session AgentKib starts gets its ID from `session/new`. */
@@ -171,7 +168,6 @@ export class AntigravityManagedRunner {
     private readonly recoverHistory?: () => Promise<JsonRecord[] | undefined>,
     private observeTurn?: AntigravityTurnObserver,
   ) {}
-
   static async connect(
     executable: string,
     workspace: string,
@@ -292,7 +288,6 @@ export class AntigravityManagedRunner {
       throw error;
     }
   }
-
   static async #connectShared(
     workspace: string,
     nativeId: string,
@@ -346,6 +341,7 @@ export class AntigravityManagedRunner {
     });
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
+    runner.#observedHistory = new AntigravityObservedHistory();
     runner.#cli = true;
     attached.onTurnItems((turnId) => {
       if (!runner?.connected || runner.#turnId !== turnId) return [];
@@ -387,7 +383,6 @@ export class AntigravityManagedRunner {
       throw error;
     }
   }
-
   async #initializeSession(
     attached: unknown,
     initialRevision: number,
@@ -444,33 +439,26 @@ export class AntigravityManagedRunner {
     this.#settingsRevisionFloor = this.#revision = initialRevision;
     if (!options.deferAttachmentEvents) this.#publishSnapshot();
   }
-
   publishAttachmentSnapshot() {
     this.#publishSnapshot();
   }
-
   observeSharedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
   }
-
   /** Start publishing once the standalone provider has verified and registered the attachment. */
   publishDeferredAttachment(): void {
     this.#publishSnapshot();
     void this.#consume();
   }
-
   observeActivity(record: AntigravityActivityWriter) {
     this.#recordActivity = record;
   }
-
   get pendingHistory(): Promise<unknown> | undefined {
     return this.#shared?.pendingHistory();
   }
-
   get sharedLease() {
     return this.#shared?.lease;
   }
-
   ownSharedLease(release: () => void) {
     if (!this.#shared || this.#releaseSharedLease) throw new Error("session-unavailable");
     const forget = this.#shared.onTransportClosed(release);
@@ -482,6 +470,7 @@ export class AntigravityManagedRunner {
 
   async restartShared(verify: () => void) {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
+    this.clearObservedHistory();
     const previousTurn = this.#reportableTurn;
     const partialReply = this.#streamText || null;
     let configuration;
@@ -556,6 +545,7 @@ export class AntigravityManagedRunner {
     if (!this.#shared) return;
     const closed = () => {
       this.#closed = true;
+      this.clearObservedHistory();
       this.#releaseSharedLease?.();
     };
     if (!this.#shared.transportOpen) return closed();
@@ -620,6 +610,21 @@ export class AntigravityManagedRunner {
       !this.#historySyncPending &&
       fitsCompleteHistory(this.#items)
     );
+  }
+
+  observedHistory(_live: JsonRecord) {
+    return runnerObservedHistory(
+      this.#observedHistory,
+      this.#turnId,
+      this.#items.values(),
+      this.#observedInput,
+    );
+  }
+  setObservedInput(input: (requestId: string, text: string) => string | undefined) {
+    this.#observedInput = input;
+  }
+  clearObservedHistory() {
+    this.#observedHistory?.clear(this.#turnId);
   }
 
   get configOptions(): readonly JsonRecord[] {
@@ -975,6 +980,7 @@ export class AntigravityManagedRunner {
   close(verify?: () => void): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearObservedHistory();
     this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
@@ -1110,6 +1116,8 @@ export class AntigravityManagedRunner {
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       if (!replay) {
+        if (!event.error && this.#turnId)
+          this.#observedHistory?.settle(this.#turnId, this.#items.values(), this.#observedInput);
         this.#promptActivity?.terminal(
           outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
           !event.error &&

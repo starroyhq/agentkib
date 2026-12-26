@@ -1117,7 +1117,7 @@ export class AntigravityManagedRunner {
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       if (!replay) {
         if (!event.error && this.#turnId)
-          this.#observedHistory?.settle(this.#turnId, this.#items.values());
+          this.#observedHistory?.settle(this.#turnId, this.#items.values(), this.#observedInput);
         this.#promptActivity?.terminal(
           outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
           !event.error &&

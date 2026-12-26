@@ -617,7 +617,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.supportTier === "shallow",
     );
   }
-  snapshotHistoryVersion=(id: string,live: Record<string,unknown>,generation: bigint)=>this.#targets.snapshotHistoryVersion(id,live,generation,this.#shared);
+  snapshotHistoryVersion=(id:string,live:Record<string,unknown>,generation: bigint)=>this.#targets.snapshotHistoryVersion(id,live,generation,this.#shared);
   observedHistory = (id: string, live: Record<string, unknown>) => this.#observedHistory(id, live);
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
@@ -1102,6 +1102,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         settingsScope: randomUUID(),
         launchRevision,
       };
+      record.runner.setObservedInput((requestId,text)=>observedHistory.observedAntigravityInput(this.host.dataDir,sessionId,requestId,text)?.content);
       if (repair) {
         this.#attachments.confirmRepairSettings(sessionId, record);
         record.idleCliVersion = repair.publish(

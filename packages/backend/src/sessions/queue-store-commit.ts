@@ -227,7 +227,6 @@ type ControlBinding = {
   request: Readonly<Record<string, unknown>>;
 };
 
-/* write-port: queue-store-commit */
 export function queueCommandIntent(
   scope: SerialQueueScope,
   request: Readonly<Record<string, unknown>>,
@@ -1196,6 +1195,7 @@ function validQueueEffect(
 }
 
 /** Re-read the stored row and own the only path from a verified draft to SQLite. */
+/* write-port: queue-store-commit */
 export function beginQueueStoreCommit(
   database: DatabaseSync,
   scope: string,

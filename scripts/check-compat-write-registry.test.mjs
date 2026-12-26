@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { registryPath, validateCompatWriteRegistry } from "./check-compat-write-registry.mjs";
-import { scanCompatWritePorts } from "./scan-compat-write-ports.mjs";
+import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
@@ -58,6 +58,23 @@ test("detects a new source write marker in a real temporary copy", () => {
     assert.ok(scanned.ports.some((port) => port.id === "scanner-injected"));
     const errors = validateCompatWriteRegistry(registry, fixtureRoot).join("\n");
     assert.match(errors, /missing source write port scanner-injected/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("detects an unmarked managed-table UPDATE in a real temporary copy", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(
+      file,
+      `${source}\nexport function unmarkedPhysicalWrite(database) { database.prepare("UPDATE managed_commands SET phase='prepared'").run(); }\n`,
+    );
+    const physical = scanPhysicalWritePorts(fixtureRoot);
+    assert.ok(physical.rows.some((row) => row.table === "managed_commands"));
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }

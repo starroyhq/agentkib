@@ -20,6 +20,7 @@ const requestSchema = z
 
 type ReceiptRow = {
   session_id: string;
+  fingerprint: string;
   phase: string;
   result: string | null;
   evidence: string | null;
@@ -320,7 +321,7 @@ export function readControlReceipt(dataDir: string, value: unknown) {
 
     const row = database
       .prepare(
-        "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
+        "SELECT session_id,fingerprint,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
       )
       .get(requestId, deviceId) as ReceiptRow | undefined;
     if (!row) {

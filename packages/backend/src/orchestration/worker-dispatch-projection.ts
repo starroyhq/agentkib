@@ -12,13 +12,7 @@ import { workerDispatchProof, type WorkerDispatchAdapter } from "./worker-dispat
 function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | undefined {
   if (!isObject(row) || typeof row.label !== "string" || !row.label) return;
   const { worker_id: workerId, role, title, status } = row;
-  if (
-    status !== "sent" &&
-    status !== "queued" &&
-    status !== "not-dispatched" &&
-    status !== "unknown"
-  )
-    return;
+  if (status !== "sent" && status !== "queued" && status !== "not-dispatched") return;
   const reason = parseRemoteErrorCode(row.reason);
   return {
     dispatchId,

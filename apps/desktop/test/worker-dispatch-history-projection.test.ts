@@ -185,6 +185,32 @@ it("keeps the original send card off subsequent refusals in history and live upd
   }
 });
 
+it("does not project an unconfirmed dispatch card", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-unknown-card-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  try {
+    const request = { requestId, operation: "send" as const, text: "Unconfirmed" };
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(
+      request,
+      { controlOutcome: "unknown", reason: "control-outcome-unconfirmed" },
+      undefined,
+    );
+    const event = result(requestId, {
+      accepted: false,
+      controlOutcome: "unknown",
+      requestId,
+      operation: "send",
+    });
+    const projected = projectWorkerDispatches(dataDir, leadId, { events: [event] }).events[0];
+    expect(projected).not.toHaveProperty("worker_dispatch");
+    expect(JSON.stringify(projected)).toContain("Outcome unconfirmed");
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it("evicts a dispatch card and its mapping without removing the queued work", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-retention-"));
   const worker = { ...lane, agent: "claude-code" as const };

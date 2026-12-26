@@ -113,16 +113,31 @@ export function acceptNativeControlReceipt(
         `SELECT request_id,session_id,phase,evidence,result FROM managed_commands WHERE ${target}`,
       )
       .get(...args);
-    const changes =
-      current && !replayQueueEffectReceipt(current, result)
-        ? database
-            .prepare(`UPDATE managed_commands SET phase='resolved',result=? WHERE ${target}`)
-            .run(JSON.stringify(result), ...args).changes
-        : 0;
-    commitReadDeliveryFacts(database, dataDir, () => {
-      if (changes) queueReadFactsChanged(dataDir, "ledger", [sessionId]);
-    });
-    if (changes) notifyManagedCommandResolution(dataDir, requestId);
+    if (current && !replayQueueEffectReceipt(current, result)) {
+      const subject = JSON.stringify([requestId, sessionId, deviceId, runtimeBootId]);
+      const decision = transitionAuthority({
+        kind: "control-receipt-commit",
+        subject,
+        inTransaction: true,
+        ownerMatches: true,
+      });
+      if (decision.effect !== "allow-control-receipt-commit")
+        throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
+      const changes = database
+        .prepare(`UPDATE managed_commands SET phase='resolved',result=? WHERE ${target}`)
+        .run(JSON.stringify(result), ...args).changes;
+      if (changes !== 1) throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
+      consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
+      commitReadDeliveryFacts(database, dataDir, () =>
+        queueReadFactsChanged(dataDir, "ledger", [sessionId]),
+      );
+      notifyManagedCommandResolution(dataDir, requestId);
+    } else {
+      database.exec("COMMIT");
+    }
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }

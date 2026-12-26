@@ -1,9 +1,22 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const supervisor = fileURLToPath(new URL("./owned-pty-fixture.cjs", import.meta.url));
+const { processBirth } = createRequire(import.meta.url)("./process-birth.cjs") as {
+  processBirth(pid: number): string | undefined;
+};
+
+export type FixtureGroupIdentity = { group: number; pid: number; birth: string };
+
+export function ownsFixtureGroup(
+  record: FixtureGroupIdentity,
+  readBirth: (pid: number) => string | undefined = processBirth,
+) {
+  return record.group === record.pid && readBirth(record.pid) === record.birth;
+}
 
 function groupAlive(group: number) {
   try {
@@ -43,19 +56,62 @@ export function signalFixtureProcessGroups(
 }
 
 /** Owns only the synthetic REPLs that confirmed an isolated group in this fixture. */
-export function ownFixturePtys(root: string, ownerPid = process.pid) {
+export function ownFixturePtys(
+  root: string,
+  ownerPid = process.pid,
+  readBirth: (pid: number) => string | undefined = processBirth,
+) {
   const lease = path.join(root, "pty-lifetime");
   const groups = lease + ".groups";
   const closing = lease + ".closing";
+  const downgradeMarkerPath = lease + ".groups.legacy";
   writeFileSync(lease, "", { flag: "wx", mode: 0o600 });
-  function activeGroups() {
-    if (!existsSync(groups)) return [];
-    return [
-      ...new Set(readFileSync(groups, "utf8").split("\n").filter(Boolean).map(Number)),
-    ].filter((group) => Number.isSafeInteger(group) && group > 1 && groupAlive(group));
+  function readGroupLedger() {
+    const records: FixtureGroupIdentity[] = [];
+    const unverifiedLines: string[] = [];
+    if (!existsSync(groups)) return { records, unverifiedLines };
+    for (const line of readFileSync(groups, "utf8").split("\n").filter(Boolean)) {
+      try {
+        const record = JSON.parse(line) as Partial<FixtureGroupIdentity>;
+        if (
+          Number.isSafeInteger(record.group) &&
+          Number.isSafeInteger(record.pid) &&
+          typeof record.birth === "string"
+        ) {
+          records.push({ group: record.group, pid: record.pid, birth: record.birth });
+          continue;
+        }
+      } catch {
+        // Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.
+      }
+      unverifiedLines.push(line);
+    }
+    return { records, unverifiedLines };
   }
-  const signalGroups = (groupsToSignal: readonly number[], signal: NodeJS.Signals) =>
-    signalFixtureProcessGroups(groupsToSignal, signal);
+  function activeGroups() {
+    return readGroupLedger().records.filter(
+      (record) => ownsFixtureGroup(record, readBirth) && groupAlive(record.group),
+    );
+  }
+  /*
+   * Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.
+   * They have no birth proof, so silently deleting them would leave their process
+   * groups unmanaged while pretending teardown completed.
+   */
+  function writeDowngradeMarker(unverifiedLines: readonly string[]) {
+    writeFileSync(
+      downgradeMarkerPath,
+      JSON.stringify({ reason: "legacy-group-ledger-unverified", groups: unverifiedLines }) + "\n",
+      { flag: "w", mode: 0o600 },
+    );
+  }
+  const signalGroups = (groupsToSignal: readonly FixtureGroupIdentity[], signal: NodeJS.Signals) =>
+    signalFixtureProcessGroups(
+      groupsToSignal
+        .filter((record) => ownsFixtureGroup(record, readBirth))
+        .map((record) => record.group),
+      signal,
+    );
   const waitForGroups = async (deadline: number) => {
     let live = activeGroups();
     while (live.length && performance.now() < deadline) {
@@ -93,6 +149,13 @@ export function ownFixturePtys(root: string, ownerPid = process.pid) {
         const detail = denied.length ? ` (EPERM groups: ${denied.join(",")})` : "";
         throw new Error(
           `Test PTY fixture did not release its process groups: ${live.join(",")}${detail}`,
+        );
+      }
+      const unverifiedLines = readGroupLedger().unverifiedLines;
+      if (unverifiedLines.length) {
+        writeDowngradeMarker(unverifiedLines);
+        throw new Error(
+          `Test PTY fixture retained legacy group records without birth proof: ${unverifiedLines.join(",")}`,
         );
       }
       rmSync(groups, { force: true });

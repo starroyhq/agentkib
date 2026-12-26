@@ -6,7 +6,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownFixturePtys, signalFixtureProcessGroups } from "./fixtures/owned-pty-fixture";
 import { armProcessExit, waitForFixtureExit } from "./fixtures/process-exit-witness.mjs";
 
@@ -317,6 +317,44 @@ it.runIf(posix)("rejects a late registration after the closing gate is set", asy
   } finally {
     child.kill("SIGKILL");
     await scope.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.runIf(posix)("does not signal a resurrected group at the production teardown call", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-reused-group-"));
+  const groups = path.join(root, "pty-lifetime.groups");
+  const signals: NodeJS.Signals[] = [];
+  let birthReads = 0;
+  const kill = vi.spyOn(process, "kill").mockImplementation(((pid, signal) => {
+    if (pid === -4242 && signal !== 0) signals.push(signal as NodeJS.Signals);
+    return true;
+  }) as typeof process.kill);
+  const scope = ownFixturePtys(root, process.pid, () =>
+    ++birthReads === 1 ? "birth-1" : "birth-2",
+  );
+  writeFileSync(groups, JSON.stringify({ group: 4242, pid: 4242, birth: "birth-1" }) + "\n");
+  try {
+    await scope.close();
+    expect(birthReads).toBeGreaterThanOrEqual(2);
+    expect(signals).toEqual([]);
+  } finally {
+    kill.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.runIf(posix)("retains a legacy group ledger with an explicit downgrade marker", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "agentkib-legacy-groups-"));
+  const scope = ownFixturePtys(root);
+  const groups = path.join(root, "pty-lifetime.groups");
+  const marker = path.join(root, "pty-lifetime.groups.legacy");
+  writeFileSync(groups, "4242\n");
+  try {
+    await expect(scope.close()).rejects.toThrow("legacy group records");
+    expect(existsSync(groups)).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

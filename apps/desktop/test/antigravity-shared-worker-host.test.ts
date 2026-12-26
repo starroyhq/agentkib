@@ -216,6 +216,13 @@ function fixture(
   const commitsAtPrompt: string[] = [];
   const confirmed = new Set<string>();
   const promptReplies = new Map<string, Frame>();
+  const promptWaiters = new Map<string, Set<() => void>>();
+  let heldPrompt:
+    | {
+        started: () => void;
+        release: Promise<void>;
+      }
+    | undefined;
   const publish = vi.fn();
   let owner: AntigravitySharedProcess | undefined;
   let closeOwner: (() => boolean) | undefined;
@@ -379,14 +386,27 @@ function fixture(
                   break;
                 }
                 case "session/prompt": {
-                  const session = store.sessions.id("antigravity", params.sessionId);
-                  commitsAtPrompt.push(binding(session).status);
-                  expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
-                  confirmed.delete(params.sessionId);
-                  promptReplies.set(params.sessionId, frame);
-                  const observe = observeFirstPrompt;
-                  observeFirstPrompt = undefined;
-                  observe?.(params.sessionId);
+                  const deliverPrompt = () => {
+                    const session = store.sessions.id("antigravity", params.sessionId);
+                    commitsAtPrompt.push(binding(session).status);
+                    expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
+                    confirmed.delete(params.sessionId);
+                    promptReplies.set(params.sessionId, frame);
+                    const waiters = promptWaiters.get(params.sessionId);
+                    if (waiters) {
+                      promptWaiters.delete(params.sessionId);
+                      for (const resolve of waiters) resolve();
+                    }
+                    const observe = observeFirstPrompt;
+                    observeFirstPrompt = undefined;
+                    observe?.(params.sessionId);
+                  };
+                  const barrier = heldPrompt;
+                  heldPrompt = undefined;
+                  if (barrier) {
+                    barrier.started();
+                    void barrier.release.then(deliverPrompt);
+                  } else deliverPrompt();
                   break;
                 }
                 case "session/load": {
@@ -549,6 +569,14 @@ function fixture(
     confirmed.add(sessionId);
     respond({ id: promptReplies.get(sessionId)?.id, result: { stopReason } });
   };
+  const waitForPromptReply = (sessionId: string) => {
+    if (promptReplies.has(sessionId)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const waiters = promptWaiters.get(sessionId) ?? new Set<() => void>();
+      waiters.add(resolve);
+      promptWaiters.set(sessionId, waiters);
+    });
+  };
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   const requestPermission = (
     sessionId: string,
@@ -618,6 +646,12 @@ function fixture(
           ),
         );
       return pending.promise;
+    },
+    holdNextPrompt() {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      heldPrompt = { started: started.resolve, release: release.promise };
+      return { started: started.promise, release: release.resolve };
     },
     recordedActivity(sessionId: string) {
       const current = binding(sessionId);
@@ -788,7 +822,9 @@ function fixture(
       publish.mockImplementation((id, type, _payload, live) => {
         if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve();
       });
-      done(nativeId(sessionId), stopReason);
+      const nativeSessionId = nativeId(sessionId);
+      await waitForPromptReply(nativeSessionId);
+      done(nativeSessionId, stopReason);
       await idle.promise;
     },
     isRecoverableWriter: (identity: { pid: number; pgid: number; startTime: string }) => {
@@ -926,6 +962,23 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
     paired: (lead: string) => orchestration.overview(lead, workspaceId, [workspaceId]),
   };
 }
+
+it("waits for the ACP prompt frame before injecting a terminal response", async () => {
+  const f = fixture();
+  const held = f.holdNextPrompt();
+  const creating = f.create();
+  await held.started;
+  const created = await creating;
+  let settled = false;
+  const finishing = f.finishTurn(created.sessionId).then(() => {
+    settled = true;
+  });
+  await Promise.resolve();
+  expect(settled).toBe(false);
+  held.release();
+  await finishing;
+  expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
+});
 
 it.each([
   ["replace", "native-store-unverified"],

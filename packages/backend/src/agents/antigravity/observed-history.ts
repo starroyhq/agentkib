@@ -171,27 +171,7 @@ export function observedHistoryReader<TRecord extends Parameters<typeof observeP
 ): ObservedHistoryReader {
   return (id, live) => {
     const record = attachments.get(id);
-    const projectInput = (requestId: string, text: string) =>
-      observedAntigravityInput(dataDir, id, requestId, text)?.content;
-    if (record?.runner && "setObservedInput" in record.runner)
-      (record.runner as { setObservedInput(input: typeof projectInput): void }).setObservedInput(
-        projectInput,
-      );
-    const observed =
-      record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
-    if (!observed) return observed;
-    return {
-      ...observed,
-      items: observed.items.map((item) => {
-        const requestId = item.worker_report_request_id;
-        return typeof requestId === "string" && typeof item.content === "string"
-          ? {
-              ...item,
-              content: observedAntigravityInput(dataDir, id, requestId, item.content)?.content,
-            }
-          : item;
-      }),
-    };
+    return record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
   };
 }
 

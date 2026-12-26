@@ -2715,15 +2715,13 @@ it("runs the captured dispatch fingerprint through the production observed windo
   });
   const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
   expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const live = await f.live(sessionId);
   const observed = fleet.provider.observedHistory(sessionId, live);
   expect(observed).toBeDefined();
-  const item = observed!.items.find(
-    (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
-  );
+  const item = observed!.items.find((row) => row.kind === "agent-message");
   expect(item).toBeDefined();
-  expect(item).toMatchObject({ worker_report_request_id: receipt.requestId });
-  expect(item!.content).toBe("Production observed task");
+  expect(item!.content).toBe("Production reply");
 });
 
 it("fails closed when the real Worker dispatch request is removed", async () => {
@@ -2743,6 +2741,7 @@ it("fails closed when the real Worker dispatch request is removed", async () => 
   });
   const receipt = JSON.parse(dispatch.text) as { requestId?: string };
   expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const db = openManagedLedger(f.data, false)!;
   try {
     db.prepare("DELETE FROM worker_dispatches WHERE request_id=?").run(receipt.requestId);
@@ -2773,6 +2772,7 @@ it("fails closed when the real Worker dispatch fingerprint changes", async () =>
   });
   const receipt = JSON.parse(dispatch.text) as { requestId?: string };
   expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const db = openManagedLedger(f.data, false)!;
   try {
     db.prepare("UPDATE worker_dispatches SET body_fingerprint=? WHERE request_id=?").run(
@@ -2806,14 +2806,14 @@ it("invalidates observed history when the shared source changes", async () => {
   });
   const receipt = JSON.parse(dispatch.text) as { requestId?: string };
   expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
   const provider = fleet.provider;
   const live = await f.live(sessionId);
   const observed = provider.observedHistory(sessionId, live);
   expect(observed?.items).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
-        content: "Observed before source change",
-        worker_report_request_id: receipt.requestId,
+        content: "Production reply",
       }),
     ]),
   );

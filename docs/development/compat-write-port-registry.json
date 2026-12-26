@@ -35,7 +35,7 @@
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
           "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
-          "entry": "settlement"
+          "entry": "beginQueueStoreCommit"
         }
       },
       "withhold": {

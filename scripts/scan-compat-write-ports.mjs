@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { findTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
 
 const productionRoots = ["packages/backend/src", "apps/desktop/electron/main"];
 const sourceExtension = /\.(?:ts|tsx|js|mjs)$/;
@@ -11,6 +12,10 @@ const declarationPatterns = [
 ];
 const effectPattern =
   /(?:\.run\s*\(|\.exec\s*\(|\.write\s*\(|\.send\s*\(|\.set\s*\(|\.commit\s*\(|\b(?:INSERT|UPDATE|DELETE|REPLACE)\b|\b(?:authorize|consume|commit|record|persist|migrate|settle|bind|queue|dispatch|withdraw|transfer|review)\w*\s*\()/i;
+const sqlWritePattern =
+  /\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_][\w]*)/gi;
+const protectedTable =
+  /^(?:managed_|worker_|orchestration_|claude_|codex_|queue_|dsh_|antigravity_|lead_)/;
 
 function filesUnder(root, directory) {
   const absolute = join(root, directory);
@@ -87,4 +92,53 @@ export function scanCompatWritePorts(root = process.cwd()) {
     }
   }
   return { ports, errors };
+}
+
+function nearestOwner(source, offset) {
+  const declarations =
+    /(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|(?:export\s+)?class\s+([A-Za-z_$][\w$]*)|(?:async\s+)?(#?[A-Za-z_$][\w$]*)\([^)]*\)\s*(?::[^{}]+)?\s*\{/g;
+  let owner = "<module>";
+  let match;
+  while ((match = declarations.exec(source)) && match.index < offset)
+    owner = match[1] ?? (match[2] ? `class ${match[2]}` : match[3]);
+  return owner;
+}
+
+export function scanPhysicalWritePorts(root = process.cwd()) {
+  const rows = [];
+  const errors = [];
+  for (const file of filesUnder(root, "packages/backend/src")) {
+    const source = readFileSync(join(root, file), "utf8");
+    const relativeFile = file.replace(/^packages\/backend\/src\//, "");
+    try {
+      rows.push(
+        ...findTransitionWritePorts(relativeFile, source).map((row) => ({
+          ...row,
+          source: "transition-inventory",
+        })),
+      );
+    } catch (error) {
+      errors.push(`${file}: ${error.message}`);
+    }
+    sqlWritePattern.lastIndex = 0;
+    let match;
+    while ((match = sqlWritePattern.exec(source))) {
+      if (!protectedTable.test(match[2])) continue;
+      rows.push({
+        file: relativeFile,
+        owner: nearestOwner(source, match.index),
+        operation: match[1].replace(/\s+/g, " "),
+        table: match[2],
+        line: source.slice(0, match.index).split("\n").length,
+        expression: match[0],
+        source: "sql",
+      });
+    }
+  }
+  const unique = new Map();
+  for (const row of rows) {
+    const key = JSON.stringify([row.file, row.owner, row.line, row.expression]);
+    unique.set(key, row);
+  }
+  return { rows: [...unique.values()], errors };
 }

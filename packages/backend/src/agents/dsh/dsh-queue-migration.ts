@@ -96,6 +96,7 @@ function verifiedJournalCopy(row: JournalRow) {
   return copy && sameNativeCopy(row, copy) && copyMatchesSignature(copy) ? copy : null;
 }
 
+/* write-port: dsh-queue-migration */
 function recordMigrationRoot(db: DatabaseSync, target: DshQueueMigrationScope, row: JournalRow) {
   return recordMigratedQueueRoot(db, {
     ...target,
@@ -172,7 +173,6 @@ async function reconcileCopies(
 }
 
 /** The caller serializes this operation per native session and retries on a fresh report. */
-/* write-port: dsh-queue-migration */
 export async function migrateDshQueue(
   journal: DshQueueMigration,
   target: DshQueueMigrationScope,

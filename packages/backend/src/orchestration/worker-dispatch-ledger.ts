@@ -501,7 +501,6 @@ export function bindWorkerDispatchQueueSteer(
   workId: string,
   requestId: string,
 ): void {
-/* write-port: worker-dispatch-projection */
   writeDispatchProjection(db, () => {
     const origin = readDispatchQueueOrigin(db, workerId, workId, {});
     const card = origin && readProjectionCard(db, origin, workerId, workId, null);
@@ -997,6 +996,7 @@ function writeDispatchProjection<T>(db: DatabaseSync, write: () => T): T | undef
 }
 
 /** Optional effect. A failed projection rolls back only its own write. */
+/* write-port: worker-dispatch-projection */
 export function commitWorkerDispatchQueueSettlement(
   db: DatabaseSync,
   plan: WorkerDispatchQueueProjection | undefined,

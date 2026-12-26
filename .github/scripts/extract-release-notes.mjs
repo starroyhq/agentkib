@@ -2,13 +2,13 @@ import { readFile } from "node:fs/promises";
 
 const versionPattern = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const headingPattern = /^##\s+(.+?)\s*$/;
+const datedSuffixPattern = /^(?:\s*[-–—:]\s*|\s*\(\s*|\s*\[\s*)\d{4}-\d{2}-\d{2}\s*(?:\)|\])?\s*$/;
 
 function normalizeVersionHeading(value) {
-  const trimmed = value
-    .trim()
-    .replace(/^\[|\]$/g, "")
-    .replace(/^v(?=\d)/i, "");
-  return versionPattern.test(trimmed) ? trimmed : null;
+  const trimmed = value.trim();
+  const match = /^(?:\[)?(?:v)?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:\])?(.*)$/i.exec(trimmed);
+  if (!match || !versionPattern.test(match[1])) return null;
+  return !match[2] || datedSuffixPattern.test(match[2]) ? match[1] : null;
 }
 
 /** Return one complete version section, including its level-two heading. */
@@ -28,11 +28,14 @@ export function extractReleaseNotes(markdown, version) {
     const match = headingPattern.exec(line);
     return match !== null && normalizeVersionHeading(match[1]) !== null;
   });
-  const section = lines
-    .slice(start, end < 0 ? lines.length : end)
+  const sectionLines = lines.slice(start, end < 0 ? lines.length : end);
+  const body = sectionLines
+    .slice(1)
     .join("\n")
+    .replace(/<!--[\s\S]*?-->/g, "")
     .trim();
-  if (!section) throw new Error(`Empty CHANGELOG section for ${expected}`);
+  if (!body) throw new Error(`Empty CHANGELOG section for ${expected}`);
+  const section = sectionLines.join("\n").trim();
   return `${section}\n`;
 }
 

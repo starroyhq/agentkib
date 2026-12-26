@@ -352,10 +352,20 @@ test("release publishing applies the exact CHANGELOG version section with a gene
     "1.2.3",
   );
   assert.equal(notes, "## 1.2.3\n\n### English\n\n- Current\n");
+  assert.equal(
+    extractReleaseNotes(
+      "## 1.2.3 - 2026-12-26\n\n### English\n\n- Dated\n\n## [v1.2.2] (2026-12-25)\n\n- Previous\n",
+      "1.2.3",
+    ),
+    "## 1.2.3 - 2026-12-26\n\n### English\n\n- Dated\n",
+  );
   assert.throws(
     () => extractReleaseNotes("## 1.2.30\n\n- Other\n", "1.2.3"),
     /Missing CHANGELOG section/,
   );
+  for (const empty of ["## 1.2.3\n\n## 1.2.2\n", "## 1.2.3\n<!-- generated later -->\n"]) {
+    assert.throws(() => extractReleaseNotes(empty, "1.2.3"), /Empty CHANGELOG section/);
+  }
 });
 
 test("a stable release can mirror after successful publication even when collectors are reused", () => {

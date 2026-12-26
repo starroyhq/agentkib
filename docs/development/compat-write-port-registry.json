@@ -22,7 +22,8 @@
           "entry": "not-dispatched"
         }
       },
-      "retirement": "Remove only after every supported managed dispatch route consumes the same transition permit and the old route has a real zero-write mutation witness."
+      "retirement": "Remove only after every supported managed dispatch route consumes the same transition permit and the old route has a real zero-write mutation witness.",
+      "classification": "permit"
     },
     {
       "id": "managed-command-settlement",
@@ -45,7 +46,8 @@
           "entry": "readControlReceipt"
         }
       },
-      "retirement": "Retire only after unknown, rollback and committed settlement shapes are all owned by the transition permit path."
+      "retirement": "Retire only after unknown, rollback and committed settlement shapes are all owned by the transition permit path.",
+      "classification": "permit"
     },
     {
       "id": "native-control-receipt",
@@ -68,7 +70,8 @@
           "entry": "not-dispatched"
         }
       },
-      "retirement": "Remove compatibility readers only after old receipts with missing boot or device fields are read-only and no longer enter a write path."
+      "retirement": "Remove compatibility readers only after old receipts with missing boot or device fields are read-only and no longer enter a write path.",
+      "classification": "permit"
     },
     {
       "id": "queue-store-commit",
@@ -88,10 +91,11 @@
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
           "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
-          "entry": "permit"
+          "entry": "beginQueueStoreCommit"
         }
       },
-      "retirement": "Retire old queue writers only after every supported queue entry consumes the registered root and preserves the original item on unknown."
+      "retirement": "Retire old queue writers only after every supported queue entry consumes the registered root and preserves the original item on unknown.",
+      "classification": "permit"
     },
     {
       "id": "queued-upload-evidence",
@@ -110,11 +114,12 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/serial-queue-withdrawal-evidence.test.ts",
-          "anchor": "enumerates each historical-withdrawal and ownership crossing once",
-          "entry": "withdraw"
+          "anchor": "withdraws released text with exact history: $agent / $source / $host / $history",
+          "entry": "queue.control"
         }
       },
-      "retirement": "Remove old upload evidence compatibility only after attachment start, finish and withdrawal each have production-entry zero-write mutants."
+      "retirement": "Remove old upload evidence compatibility only after attachment start, finish and withdrawal each have production-entry zero-write mutants.",
+      "classification": "permit"
     },
     {
       "id": "worker-report-retain",
@@ -134,10 +139,11 @@
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
           "anchor": "hides an archived machine result in ordinary details and preserves a same-text archive note",
-          "entry": "archive"
+          "entry": "archive_id"
         }
       },
-      "retirement": "Retire legacy report projections only after old ledgers are retained read-only and the submit/settle effect remains single-owner."
+      "retirement": "Retire legacy report projections only after old ledgers are retained read-only and the submit/settle effect remains single-owner.",
+      "classification": "permit"
     },
     {
       "id": "worker-dispatch-projection",
@@ -157,10 +163,11 @@
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
           "anchor": "evicts a dispatch card and its mapping without removing the queued work",
-          "entry": "evicts"
+          "entry": "ledger.registerTask"
         }
       },
-      "retirement": "Remove projection compatibility only after the durable dispatch card and queued item are independently verified in real worker_send paths."
+      "retirement": "Remove projection compatibility only after the durable dispatch card and queued item are independently verified in real worker_send paths.",
+      "classification": "permit"
     },
     {
       "id": "lead-transfer-commit",
@@ -183,7 +190,8 @@
           "entry": "registry.transfer"
         }
       },
-      "retirement": "Retire legacy transfer readers only after cross-device, cross-boot and unknown-result transfer mutants fail at the production transfer entry."
+      "retirement": "Retire legacy transfer readers only after cross-device, cross-boot and unknown-result transfer mutants fail at the production transfer entry.",
+      "classification": "permit"
     },
     {
       "id": "antigravity-native-frame",
@@ -203,10 +211,11 @@
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
           "anchor": "does not extend the original stop to another turn, an unknown outcome or a disabled policy",
-          "entry": "stop"
+          "entry": "run.invoke"
         }
       },
-      "retirement": "Retire native frame compatibility only after the real ACP write path records the same request, attempt and frame witness."
+      "retirement": "Retire native frame compatibility only after the real ACP write path records the same request, attempt and frame witness.",
+      "classification": "permit"
     },
     {
       "id": "antigravity-prompt-terminal",
@@ -229,7 +238,8 @@
           "entry": "f.create"
         }
       },
-      "retirement": "Retire terminal compatibility only after late, duplicate and unknown ACP terminal frames are all bound to their original request."
+      "retirement": "Retire terminal compatibility only after late, duplicate and unknown ACP terminal frames are all bound to their original request.",
+      "classification": "permit"
     },
     {
       "id": "dsh-queue-migration",
@@ -252,14 +262,15 @@
           "entry": "registry.remove"
         }
       },
-      "retirement": "Retire DSH migration compatibility only after journal replay and withdrawal mutants remain bound to current custody."
+      "retirement": "Retire DSH migration compatibility only after journal replay and withdrawal mutants remain bound to current custody.",
+      "classification": "permit"
     },
     {
       "id": "codex-owner-wait",
       "version": "0.41.x+",
       "callPoint": {
         "file": "packages/backend/src/agents/codex/owner-wait.ts",
-        "symbol": "class CodexOwnerWait"
+        "symbol": "accept"
       },
       "allow": {
         "witness": {
@@ -275,7 +286,8 @@
           "entry": "f.ownerWait"
         }
       },
-      "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait."
+      "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait.",
+      "classification": "permit"
     },
     {
       "id": "devin-management-receipts",
@@ -298,7 +310,8 @@
           "entry": "devinUsageLimitHit"
         }
       },
-      "retirement": "Retire Devin receipt compatibility only after old and new runtime boots preserve the original management request and unknown outcome."
+      "retirement": "Retire Devin receipt compatibility only after old and new runtime boots preserve the original management request and unknown outcome.",
+      "classification": "permit"
     }
   ]
 }

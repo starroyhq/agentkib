@@ -27,7 +27,7 @@ function testWitness(source, witness) {
     return false;
   const escaped = witness.anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const title = new RegExp(
-    "(?:it|test|describe)(?:\\.each)?[\\s\\S]{0,500}?[\"']" + escaped + "[\"']",
+    "(?:it|test|describe)(?:\\.each)?\\s*\\([\\s\\S]{0,500}?[\"']" + escaped + "[\"']",
   );
   const match = title.exec(source);
   if (!match) return false;
@@ -37,8 +37,16 @@ function testWitness(source, witness) {
   let depth = 0;
   for (let index = opening; index < source.length; index += 1) {
     if (source[index] === "{") depth += 1;
-    if (source[index] === "}" && --depth === 0)
-      return source.slice(match.index, index + 1).includes(witness.entry);
+    if (source[index] === "}" && --depth === 0) {
+      const body = source.slice(match.index, index + 1);
+      const escapedEntry = witness.entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const entryPattern = /[-_]/.test(witness.entry)
+        ? new RegExp("(?:[\\\"']" + escapedEntry + "[\\\"']|\\b" + escapedEntry + "\\s*[:(])")
+        : witness.entry.includes(".")
+          ? new RegExp(`\\b${escapedEntry}(?:\\s*\\(|\\b)`)
+          : new RegExp(`\\b${escapedEntry}\\s*\\(`);
+      return entryPattern.test(body) && /\b(?:expect|assert)\s*\(/.test(body);
+    }
   }
   return false;
 }
@@ -66,6 +74,49 @@ function compareScannedPorts(registry, scanned, errors) {
   for (const id of registryById.keys()) {
     if (!scannedById.has(id)) errors.push(`registry: unexpected write port ${id}`);
   }
+}
+
+function validatePortClassification(port, prefix, errors) {
+  const classification = port.classification;
+  if (
+    !["permit", "legacy-registered", "exempt-read", "migrated", "retired"].includes(classification)
+  ) {
+    errors.push(`${prefix}: classification must be explicit`);
+    return;
+  }
+  if (classification !== "legacy-registered") return;
+  const legacy = port.legacy;
+  if (
+    !legacy ||
+    typeof legacy.hContract !== "string" ||
+    !legacy.hContract ||
+    typeof legacy.compatId !== "string" ||
+    legacy.compatId !== port.id ||
+    !legacy.physicalWrite ||
+    typeof legacy.physicalWrite.file !== "string" ||
+    typeof legacy.physicalWrite.symbol !== "string" ||
+    !legacy.physicalWrite.file ||
+    !legacy.physicalWrite.symbol ||
+    port.dPermit === true
+  ) {
+    errors.push(
+      `${prefix}: legacy-registered requires H contract, physical write, compatId and no D permit`,
+    );
+  }
+}
+
+function canonicalPhysicalRows(rows) {
+  const byId = new Map();
+  for (const row of rows) {
+    const operation = row.operation ?? "delegate";
+    const target = row.table ?? row.expression;
+    const expression = row.expression.replace(/\s+/g, " ").trim();
+    const physicalId = [row.file, row.owner, operation, target, row.line, expression].join("|");
+    const existing = byId.get(physicalId);
+    if (existing) existing.evidenceSources.push(row.source);
+    else byId.set(physicalId, { physicalId, row, evidenceSources: [row.source] });
+  }
+  return [...byId.values()];
 }
 
 function physicalReport(registry, physical, reverse) {
@@ -100,6 +151,59 @@ function physicalReport(registry, physical, reverse) {
     }
   }
   const physicalKeys = new Set(physical.rows.map((row) => key(row.file, row.owner)));
+  const canonical = canonicalPhysicalRows(physical.rows);
+  const reverseByLocation = new Map();
+  for (const port of reverse.ports) {
+    const location = `${port.file}:${port.line}`;
+    const dispositions = reverseByLocation.get(location) ?? [];
+    dispositions.push(port.disposition);
+    reverseByLocation.set(location, dispositions);
+  }
+  const canonicalByRegistry = new Map();
+  const classification = {
+    permit: 0,
+    legacyRegistered: 0,
+    exemptRead: 0,
+    migrated: 0,
+    retired: 0,
+    violation: 0,
+  };
+  const registryByKey = new Map();
+  for (const port of registry.writePorts) {
+    const registryKey = key(
+      port.callPoint?.file?.replace(/^packages\/backend\/src\//, ""),
+      port.callPoint?.symbol ?? "",
+    );
+    const ports = registryByKey.get(registryKey) ?? [];
+    ports.push(port);
+    registryByKey.set(registryKey, ports);
+  }
+  for (const item of canonical) {
+    const matchedRegistry = registryByKey.get(key(item.row.file, item.row.owner)) ?? [];
+    const registryIds = matchedRegistry.map((port) => port.id);
+    const reverseDisposition = reverseByLocation.get(`${item.row.file}:${item.row.line}`) ?? [];
+    if (registryIds.length === 1 && reverseDisposition.includes("permit")) {
+      const status = matchedRegistry[0].classification;
+      const bucket = {
+        permit: "permit",
+        "legacy-registered": "legacyRegistered",
+        "exempt-read": "exemptRead",
+        migrated: "migrated",
+        retired: "retired",
+      }[status];
+      classification[bucket ?? "violation"] += 1;
+      const members = canonicalByRegistry.get(registryIds[0]) ?? [];
+      members.push(item.physicalId);
+      canonicalByRegistry.set(registryIds[0], members);
+    } else if (
+      registryIds.length === 0 &&
+      (reverseDisposition.includes("pure") || reverseDisposition.includes("removed"))
+    ) {
+      classification.exemptRead += 1;
+    } else {
+      classification.violation += 1;
+    }
+  }
   const registryFiles = new Set(
     registry.writePorts.map((port) =>
       port.callPoint?.file?.replace(/^packages\/backend\/src\//, ""),
@@ -118,7 +222,21 @@ function physicalReport(registry, physical, reverse) {
       transitionWritePorts.filter((port) => port.disposition === disposition).length,
     ]),
   );
+  const stage =
+    physical.errors.length || physicalOnly.unclassified || registryOutsideReverse.length
+      ? "G0"
+      : classification.violation ||
+          classification.legacyRegistered ||
+          classification.migrated ||
+          classification.retired ||
+          reverse.drift.missing.length ||
+          reverse.drift.stale.length
+        ? "G1"
+        : "G2";
   return {
+    rawRows: physical.rows.length,
+    canonicalRows: canonical.length,
+    duplicateSources: physical.rows.length - canonical.length,
     physicalWrites: physical.rows.length,
     physicalScanErrors: physical.errors,
     reverseInventoryRows: transitionWritePorts.length,
@@ -130,6 +248,13 @@ function physicalReport(registry, physical, reverse) {
     physicalOutsideReverse,
     physicalOnly,
     registryOnly: [...registryKeys].filter((entry) => !physicalKeys.has(entry)),
+    classification,
+    registryMembers: Object.fromEntries(canonicalByRegistry),
+    phase: {
+      current: stage,
+      green: stage === "G2",
+      next: stage === "G0" ? "G1" : stage === "G1" ? "G2" : "H3",
+    },
     drift: reverse.drift,
   };
 }
@@ -151,7 +276,7 @@ export function validateCompatWriteRegistry(
     errors.push(...physical.errors.map((error) => `physical scanner: ${error}`));
   if (report?.physicalOnly) {
     const { permit, unclassified } = report.physicalOnly;
-    if (permit || unclassified)
+    if (permit || unclassified || report.classification?.violation)
       errors.push(`physical registry drift: permit=${permit}, unclassified=${unclassified}`);
     if (report.registryOnly.length)
       errors.push(`physical registry drift: registryOnly=${report.registryOnly.length}`);
@@ -180,6 +305,7 @@ export function validateCompatWriteRegistry(
       if (ids.has(port.id)) errors.push(`${prefix}: duplicate id ${port.id}`);
       ids.add(port.id);
     }
+    validatePortClassification(port, prefix, errors);
     const call = port.callPoint;
     if (
       !call ||

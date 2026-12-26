@@ -104,7 +104,6 @@ function lockReleased(file: string): boolean {
   }
 }
 
-/* write-port: codex-owner-wait */
 export class CodexOwnerWait {
   #timers = new Map<string, ReturnType<typeof setTimeout>>();
   #ready = new Map<string, OwnerWaitEntry>();
@@ -196,6 +195,7 @@ export class CodexOwnerWait {
     );
   }
 
+  /* write-port: codex-owner-wait */
   accept(entry: OwnerWaitEntry, fingerprint: string, evidence: Record<string, unknown>) {
     const { request } = entry;
     const result = {

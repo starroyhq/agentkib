@@ -1208,7 +1208,7 @@ export function SessionComposer({
   const primaryAction = (
     <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
   );
-  if (isReadOnlyReplacement && !degradedReadOnly) {
+  if (isReadOnlyReplacement) {
     return (
       <SessionReadOnly
         session={session}
@@ -1227,7 +1227,6 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
-        hideEditor={degradedReadOnly}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={
@@ -1449,7 +1448,7 @@ export function SessionComposer({
           sessionId={surface === "desktop" ? selected : undefined}
         />
       )}
-      {!degradedReadOnly && queuePanel?.surface === "managed" && (
+      {queuePanel?.surface === "managed" && (
         <SessionSendQueue
           session={session}
           key={JSON.stringify([selected, access?.bootId, access?.device?.id])}

@@ -99,7 +99,6 @@ export function SessionComposerInput({
   readClipboardFiles,
   sendState,
   sendSubstate,
-  hideEditor = false,
 }: {
   editor: Omit<ComponentPropsWithRef<"textarea">, "className" | "rows">;
   editorContextKey?: string;
@@ -115,8 +114,6 @@ export function SessionComposerInput({
   readClipboardFiles?: () => Promise<File[] | undefined>;
   sendState?: "ready" | "queue" | "in-progress" | "blocked";
   sendSubstate?: string;
-  /** Keep attachments, references and settings visible while a fenced composer is read-only. */
-  hideEditor?: boolean;
 }) {
   const composing = useRef(false);
   useEffect(() => {
@@ -179,62 +176,56 @@ export function SessionComposerInput({
       }}
     >
       {beforeEditor}
-      {!hideEditor && (
-        <textarea
-          data-slot="textarea"
-          className="block field-sizing-content min-h-10 max-h-40 w-full resize-none overflow-y-auto rounded-none border-0 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
-          rows={1}
-          {...editor}
-          onCompositionStart={(event) => {
-            composing.current = true;
-            editor.onCompositionStart?.(event);
-          }}
-          onCompositionEnd={(event) => {
-            composing.current = false;
-            editor.onCompositionEnd?.(event);
-          }}
-          onBlur={(event) => {
-            composing.current = false;
-            editor.onBlur?.(event);
-          }}
-          onKeyDown={(event) => {
-            editor.onKeyDown?.(event);
-            if (event.defaultPrevented || onEditorKeyDown?.(event, composing.current)) return;
-            if (!onSubmit || !enterSends || !isSendEnter(event, composing.current)) return;
-            event.preventDefault();
-            if (
-              !event.repeat &&
-              !event.currentTarget.disabled &&
-              (canSubmitFromKeyboard?.() ?? true)
-            )
-              event.currentTarget.form?.requestSubmit();
-          }}
-          onPaste={(event) => {
-            editor.onPaste?.(event);
-            if (event.defaultPrevented) return;
-            const data = event.clipboardData;
-            const files = transferredFiles(data);
-            const hasFiles = files.length > 0 || fileTransfer(data) || hasFileReference(data);
-            const emptyBrowserClipboard = !data.types?.length && !data.getData?.("text/plain");
-            if (!hasFiles && !(readClipboardFiles && emptyBrowserClipboard)) return;
+      <textarea
+        data-slot="textarea"
+        className="block field-sizing-content min-h-10 max-h-40 w-full resize-none overflow-y-auto rounded-none border-0 bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        rows={1}
+        {...editor}
+        onCompositionStart={(event) => {
+          composing.current = true;
+          editor.onCompositionStart?.(event);
+        }}
+        onCompositionEnd={(event) => {
+          composing.current = false;
+          editor.onCompositionEnd?.(event);
+        }}
+        onBlur={(event) => {
+          composing.current = false;
+          editor.onBlur?.(event);
+        }}
+        onKeyDown={(event) => {
+          editor.onKeyDown?.(event);
+          if (event.defaultPrevented || onEditorKeyDown?.(event, composing.current)) return;
+          if (!onSubmit || !enterSends || !isSendEnter(event, composing.current)) return;
+          event.preventDefault();
+          if (!event.repeat && !event.currentTarget.disabled && (canSubmitFromKeyboard?.() ?? true))
+            event.currentTarget.form?.requestSubmit();
+        }}
+        onPaste={(event) => {
+          editor.onPaste?.(event);
+          if (event.defaultPrevented) return;
+          const data = event.clipboardData;
+          const files = transferredFiles(data);
+          const hasFiles = files.length > 0 || fileTransfer(data) || hasFileReference(data);
+          const emptyBrowserClipboard = !data.types?.length && !data.getData?.("text/plain");
+          if (!hasFiles && !(readClipboardFiles && emptyBrowserClipboard)) return;
 
-            event.preventDefault();
-            if (!attachments || attachments.disabled || files.length || !readClipboardFiles) {
-              offerFiles(files);
-              return;
-            }
-            const request = ++clipboardRequest.current;
-            void readClipboardFiles()
-              .then((nativeFiles) => {
-                if (request !== clipboardRequest.current) return;
-                if (nativeFiles !== undefined || hasFiles) offerFiles(nativeFiles ?? []);
-              })
-              .catch(() => {
-                if (request === clipboardRequest.current) rejectAttachment();
-              });
-          }}
-        />
-      )}
+          event.preventDefault();
+          if (!attachments || attachments.disabled || files.length || !readClipboardFiles) {
+            offerFiles(files);
+            return;
+          }
+          const request = ++clipboardRequest.current;
+          void readClipboardFiles()
+            .then((nativeFiles) => {
+              if (request !== clipboardRequest.current) return;
+              if (nativeFiles !== undefined || hasFiles) offerFiles(nativeFiles ?? []);
+            })
+            .catch(() => {
+              if (request === clipboardRequest.current) rejectAttachment();
+            });
+        }}
+      />
       {afterEditor}
       {statusBar}
       {attachments && (

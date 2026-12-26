@@ -19,7 +19,7 @@
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
           "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
-          "entry": "not-dispatched"
+          "entry": "finishManagedCommand"
         }
       },
       "retirement": "Remove only after every supported managed dispatch route consumes the same transition permit and the old route has a real zero-write mutation witness.",
@@ -67,7 +67,7 @@
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
           "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
-          "entry": "not-dispatched"
+          "entry": "finishManagedCommand"
         }
       },
       "retirement": "Remove compatibility readers only after old receipts with missing boot or device fields are read-only and no longer enter a write path.",
@@ -84,7 +84,7 @@
         "witness": {
           "file": "apps/desktop/test/serial-session-queue.test.ts",
           "anchor": "queue action transitions at the stored item",
-          "entry": "db.prepare"
+          "entry": "finishManagedCommand"
         }
       },
       "withhold": {
@@ -139,7 +139,7 @@
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
           "anchor": "hides an archived machine result in ordinary details and preserves a same-text archive note",
-          "entry": "archive_id"
+          "entry": "claudeToolDetail"
         }
       },
       "retirement": "Retire legacy report projections only after old ledgers are retained read-only and the submit/settle effect remains single-owner.",
@@ -204,7 +204,7 @@
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
           "anchor": "rechecks delegated approval at the native write and never answers one approval twice",
-          "entry": "worker_send"
+          "entry": "run.invoke"
         }
       },
       "withhold": {
@@ -228,7 +228,7 @@
         "witness": {
           "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
           "anchor": "records both shared turns as unknown on a bad ACP frame and resumes their original sessions without replay",
-          "entry": "outcome-unknown"
+          "entry": "f.badPromptReply"
         }
       },
       "withhold": {
@@ -276,14 +276,14 @@
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
           "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "f.ownerWait"
+          "entry": "f.ownerWait.suspendDevice"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
           "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "f.ownerWait"
+          "entry": "f.ownerWait.suspendDevice"
         }
       },
       "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait.",

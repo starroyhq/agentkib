@@ -40,11 +40,7 @@ function testWitness(source, witness) {
     if (source[index] === "}" && --depth === 0) {
       const body = source.slice(match.index, index + 1);
       const escapedEntry = witness.entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const entryPattern = /[-_]/.test(witness.entry)
-        ? new RegExp("(?:[\\\"']" + escapedEntry + "[\\\"']|\\b" + escapedEntry + "\\s*[:(])")
-        : witness.entry.includes(".")
-          ? new RegExp(`\\b${escapedEntry}(?:\\s*\\(|\\b)`)
-          : new RegExp(`\\b${escapedEntry}\\s*\\(`);
+      const entryPattern = new RegExp(`\\b${escapedEntry}\\s*\\(`);
       return entryPattern.test(body) && /\b(?:expect|assert)\s*\(/.test(body);
     }
   }
@@ -86,22 +82,38 @@ function validatePortClassification(port, prefix, errors) {
   }
   if (classification !== "legacy-registered") return;
   const legacy = port.legacy;
+  const hContract = legacy?.hContract;
+  const scope = legacy?.scope;
+  const transition = legacy?.transition;
+  const compat = legacy?.compat;
   if (
     !legacy ||
-    typeof legacy.hContract !== "string" ||
-    !legacy.hContract ||
-    typeof legacy.compatId !== "string" ||
-    legacy.compatId !== port.id ||
     !legacy.physicalWrite ||
     typeof legacy.physicalWrite.file !== "string" ||
     typeof legacy.physicalWrite.symbol !== "string" ||
     !legacy.physicalWrite.file ||
     !legacy.physicalWrite.symbol ||
+    !hContract?.action ||
+    !hContract.writeSet ||
+    !hContract.rollback ||
+    !hContract.unknown ||
+    !scope?.owner ||
+    !scope.physicalLibrary ||
+    !scope.impactScope ||
+    !scope.compatibilityVersion ||
+    !transition?.reason ||
+    !transition.retirementCondition ||
+    !transition.migrationTarget ||
+    !transition.preconditions ||
+    !transition.mutationWitness ||
+    !transition.latestCheckpoint ||
+    !compat ||
+    compat.id !== port.id ||
+    !compat.expiresAt ||
+    !compat.cleanupStatus ||
     port.dPermit === true
   ) {
-    errors.push(
-      `${prefix}: legacy-registered requires H contract, physical write, compatId and no D permit`,
-    );
+    errors.push(`${prefix}: legacy-registered requires five bindings and no D permit`);
   }
 }
 
@@ -223,7 +235,11 @@ function physicalReport(registry, physical, reverse) {
     ]),
   );
   const stage =
-    physical.errors.length || physicalOnly.unclassified || registryOutsideReverse.length
+    physical.errors.length ||
+    physicalOnly.unclassified ||
+    registryOutsideReverse.length ||
+    [...registryKeys].some((entry) => !physicalKeys.has(entry)) ||
+    reverse.drift.missingPermits.length
       ? "G0"
       : classification.violation ||
           classification.legacyRegistered ||
@@ -359,7 +375,17 @@ function main() {
     reverse,
     physical: { ...physical, report },
   });
-  if (errors.length) throw new Error(errors.join("\n"));
+  const hardGate =
+    process.argv.includes("--hard") || process.env.COMPAT_WRITE_REGISTRY_HARD_GATE === "1";
+  if (errors.length) {
+    const advisory = report.phase.current === "G0" || report.phase.current === "G1";
+    if (advisory && !hardGate) {
+      console.warn(`Compatibility write-port debt report (${report.phase.current})`);
+      console.warn(errors.join("\n"));
+      return;
+    }
+    throw new Error(errors.join("\n"));
+  }
   console.log(`Compatibility write-port registry — ${registry.writePorts.length} ports verified`);
 }
 

@@ -10,7 +10,6 @@ type Command = {
   deviceId: string | undefined;
 };
 
-/* write-port: devin-management-receipts */
 export function settleDevinManagement(
   dataDir: string,
   runtimeBootId: string,

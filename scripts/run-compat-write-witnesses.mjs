@@ -1,0 +1,169 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const desktop = join(root, "apps/desktop");
+const vitest = fileURLToPath(
+  new URL("../apps/desktop/node_modules/vitest/vitest.mjs", import.meta.url),
+);
+const filesystemWitnesses = new Set([
+  "test/history-search-source.test.ts",
+  "test/serial-session-queue.test.ts",
+]);
+
+function escapePattern(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function titlePattern(value) {
+  return value
+    .split(/%s|\$[A-Za-z_][A-Za-z0-9_]*/)
+    .map(escapePattern)
+    .join(".*");
+}
+
+function declarationBody(source, symbol) {
+  const name = symbol.startsWith("async ") ? symbol.slice(6) : symbol.replace(/^class /, "");
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declarationPattern = symbol.startsWith("class ")
+    ? new RegExp(`\\bclass\\s+${escaped}\\b`)
+    : name.startsWith("#")
+      ? new RegExp(`${escaped}\\s*\\(`)
+      : new RegExp(`(?:\\bfunction\\s+)?\\b${escaped}\\s*\\(`);
+  const declaration = declarationPattern.exec(source)?.index ?? -1;
+  if (declaration < 0) throw new Error(`call point not found: ${symbol}`);
+  const opening = source.indexOf("{", declaration);
+  if (opening < 0) throw new Error(`call point has no body: ${symbol}`);
+  let depth = 0;
+  for (let index = opening; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    if (source[index] === "}" && --depth === 0) return { opening, end: index };
+  }
+  throw new Error(`call point body is unbalanced: ${symbol}`);
+}
+
+function mutateCallPoint(file, symbol) {
+  const source = readFileSync(file, "utf8");
+  const { opening, end } = declarationBody(source, symbol);
+  return `${source.slice(0, opening)}{ throw new Error("compat witness mutation"); }${source.slice(end + 1)}`;
+}
+
+function testCommand(cwd, file, titles, config) {
+  const pattern = titles.map(titlePattern).join("|");
+  const relativeFile = file.replace(/^apps\/desktop\//, "");
+  const project = filesystemWitnesses.has(relativeFile) ? "filesystem" : "desktop";
+  const output = execFileSync(
+    process.execPath,
+    [
+      vitest,
+      "run",
+      "--project",
+      project,
+      "--no-cache",
+      ...(config ? ["--config", config] : []),
+      `--testNamePattern=${pattern}`,
+      relativeFile,
+    ],
+    { cwd, encoding: "utf8", stdio: "pipe" },
+  );
+  if (/Tests\s+0 passed/.test(output) || /No test files found/.test(output))
+    throw new Error(`witness did not execute: ${file}`);
+  return output;
+}
+
+function groupWitnesses(registry) {
+  const grouped = new Map();
+  for (const port of registry.writePorts) {
+    for (const kind of ["allow", "withhold"]) {
+      const witness = port[kind]?.witness;
+      if (!witness) continue;
+      const rows = grouped.get(witness.file) ?? [];
+      rows.push({ id: port.id, kind, title: witness.anchor });
+      grouped.set(witness.file, rows);
+    }
+  }
+  return grouped;
+}
+
+function prepareWorktree() {
+  const directory = mkdtempSync(join(tmpdir(), "compat-write-witness-"));
+  execFileSync("git", ["worktree", "add", "--detach", directory, "HEAD"], {
+    cwd: root,
+    stdio: "pipe",
+  });
+  for (const relative of [
+    "node_modules",
+    "apps/desktop/node_modules",
+    "packages/backend/node_modules",
+  ]) {
+    const target = join(directory, relative);
+    symlinkSync(join(root, relative), target, "dir");
+  }
+  return directory;
+}
+
+function removeWorktree(directory) {
+  try {
+    execFileSync("git", ["worktree", "remove", "--force", directory], {
+      cwd: root,
+      stdio: "pipe",
+    });
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+}
+
+export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
+  const grouped = groupWitnesses(registry);
+  const production = [];
+  const mutations = [];
+  for (const [file, witnesses] of grouped) {
+    testCommand(
+      desktop,
+      file,
+      witnesses.map(({ title }) => title),
+    );
+    production.push({ file, witnesses: witnesses.length });
+  }
+  for (const port of registry.writePorts.slice(0, limit)) {
+    const directory = prepareWorktree();
+    try {
+      const callFile = join(directory, port.callPoint.file);
+      writeFileSync(callFile, mutateCallPoint(callFile, port.callPoint.symbol));
+      const affected = [];
+      for (const kind of ["allow", "withhold"]) {
+        const witness = port[kind]?.witness;
+        if (!witness) continue;
+        affected.push({ file: witness.file, title: witness.anchor, kind });
+      }
+      for (const witness of affected) {
+        try {
+          testCommand(join(directory, "apps/desktop"), witness.file, [witness.title]);
+          throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
+        } catch (error) {
+          if (error.message.includes("stayed green")) throw error;
+          mutations.push({ id: port.id, kind: witness.kind, result: "red" });
+        }
+      }
+    } finally {
+      removeWorktree(directory);
+    }
+  }
+  return { production, mutations };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const registry = JSON.parse(
+    readFileSync(join(root, "docs/development/compat-write-port-registry.json"), "utf8"),
+  );
+  const limit = Number(process.env.COMPAT_WRITE_WITNESS_LIMIT ?? Infinity);
+  try {
+    console.log(JSON.stringify(executeCompatWitnesses(registry, { limit })));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { REMOTE_ERROR_CODES, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
 import { readClaudeDeliveredInputs } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import { MAX_CLAUDE_TAIL_BYTES } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
@@ -21,6 +21,7 @@ import {
   finishManagedCommand,
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
+import * as transitionAuthorityModule from "../../../packages/backend/src/sessions/transition-authority";
 import {
   claudePromptRecorded,
   codexPromptRecorded,
@@ -293,6 +294,89 @@ it.each([
     ).toEqual(projected);
   },
 );
+
+it("consumes the real completion permit once and rejects a second consume without another write", () => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "session-a";
+  const turnId = "turn-a";
+  const evidence = {
+    operation: "stop",
+    workspaceId: "workspace-a",
+    executionMode: "codex-managed",
+    turnId,
+  };
+  const accepted = { accepted: true, completed: false, runtimeBootId: randomUUID() };
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, evidence);
+  dispatchManagedCommand(dataDir, requestId);
+  finishManagedCommand(dataDir, requestId, accepted);
+  const candidate = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isAcceptedStopAwaitingCompletion(candidate)) throw new Error("expected an accepted stop");
+  let consumed: transitionAuthorityModule.TransitionPermit | undefined;
+  const original = transitionAuthorityModule.consumeTransitionPermit;
+  const spy = vi
+    .spyOn(transitionAuthorityModule, "consumeTransitionPermit")
+    .mockImplementation((permit, ...args) => {
+      consumed = permit;
+      return original(permit, ...args);
+    });
+  try {
+    expect(completeAcceptedStopReceipt(dataDir, deviceId, candidate)).toMatchObject({
+      completionObserved: true,
+      ack: { completed: true, completionObserved: true, turnId },
+    });
+    expect(consumed).toBeDefined();
+    expect(() => original(consumed!, "settle", consumed!.objectId, ["command:receipt"])).toThrow(
+      "transition-permit-mismatch",
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+      completionObserved: true,
+    });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([
+  ["sessionId", "other-session"],
+  ["workspaceId", "other-workspace"],
+  ["executionMode", "other-mode"],
+  ["requestId", randomUUID()],
+  ["deviceId", "device-b"],
+  ["turnId", "turn-b"],
+] as const)("rejects stop completion when %s changes", (field, value) => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "session-a";
+  const turnId = "turn-a";
+  const evidence = {
+    operation: "stop",
+    workspaceId: "workspace-a",
+    executionMode: "codex-managed",
+    turnId,
+  };
+  const accepted = { accepted: true, completed: false, runtimeBootId: randomUUID() };
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, evidence);
+  dispatchManagedCommand(dataDir, requestId);
+  finishManagedCommand(dataDir, requestId, accepted);
+  const candidate = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isAcceptedStopAwaitingCompletion(candidate)) throw new Error("expected an accepted stop");
+  const changed = { ...candidate, [field]: value };
+  const result =
+    field === "deviceId"
+      ? completeAcceptedStopReceipt(dataDir, "device-b", candidate)
+      : completeAcceptedStopReceipt(dataDir, deviceId, changed);
+  if (field === "requestId" || field === "deviceId")
+    expect(result).toEqual({ found: false, requestId: field === "requestId" ? value : requestId });
+  else expect(result).toMatchObject(candidate);
+  expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+    completionObserved: false,
+    ack: accepted,
+  });
+});
 
 it("preserves the accepted stop and records completion only on its own device, request and turn", () => {
   const { dataDir } = fixture();

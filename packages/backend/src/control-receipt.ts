@@ -10,6 +10,7 @@ import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
+import { consumeTransitionPermit, transitionAuthority } from "./sessions/transition-authority";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -138,34 +139,64 @@ export function completeAcceptedStopReceipt(
   const database = openManagedLedger(dataDir);
   if (!database) return receipt;
   try {
-    database
+    beginManagedLedgerWrite(database);
+    const stopWhere = `request_id=? AND session_id=? AND device_id=? AND phase='resolved'
+      AND json_extract(evidence,'$.operation')='stop'
+      AND json_extract(evidence,'$.workspaceId')=?
+      AND json_extract(evidence,'$.executionMode')=?
+      AND json_extract(evidence,'$.turnId')=?
+      AND json_type(result,'$.accepted')='true'
+      AND COALESCE(json_extract(result,'$.controlOutcome'),'accepted')='accepted'
+      AND COALESCE(json_extract(result,'$.turnId'),?)=?
+      AND (json_type(result,'$.completed') IS NOT 'true' OR
+           json_type(result,'$.completionObserved') IS NOT 'true' OR
+           json_extract(result,'$.turnId') IS NOT ?)`;
+    const stopArgs = [
+      requestId,
+      sessionId,
+      deviceId,
+      workspaceId,
+      executionMode,
+      turnId,
+      turnId,
+      turnId,
+      turnId,
+    ] as const;
+    if (!database.prepare(`SELECT 1 FROM managed_commands WHERE ${stopWhere}`).get(...stopArgs)) {
+      database.exec("COMMIT");
+      return readControlReceipt(dataDir, { requestId, deviceId });
+    }
+    const subject = JSON.stringify([
+      requestId,
+      sessionId,
+      deviceId,
+      workspaceId,
+      executionMode,
+      turnId,
+    ]);
+    const decision = transitionAuthority({
+      kind: "control-receipt-commit",
+      subject,
+      inTransaction: true,
+      ownerMatches: true,
+    });
+    if (decision.effect !== "allow-control-receipt-commit")
+      throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
+    const changes = database
       .prepare(
         `UPDATE managed_commands
           SET result=json_set(result,'$.completed',json('true'),'$.completionObserved',json('true'),'$.turnId',?)
-          WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved'
-            AND json_extract(evidence,'$.operation')='stop'
-            AND json_extract(evidence,'$.workspaceId')=?
-            AND json_extract(evidence,'$.executionMode')=?
-            AND json_extract(evidence,'$.turnId')=?
-            AND json_type(result,'$.accepted')='true'
-            AND COALESCE(json_extract(result,'$.controlOutcome'),'accepted')='accepted'
-            AND COALESCE(json_extract(result,'$.turnId'),?)=?
-            AND (json_type(result,'$.completed') IS NOT 'true' OR
-                 json_type(result,'$.completionObserved') IS NOT 'true' OR
-                 json_extract(result,'$.turnId') IS NOT ?)`,
+          WHERE ${stopWhere}`,
       )
-      .run(
-        turnId,
-        requestId,
-        sessionId,
-        deviceId,
-        workspaceId,
-        executionMode,
-        turnId,
-        turnId,
-        turnId,
-        turnId,
-      );
+      .run(turnId, ...stopArgs).changes;
+    if (changes !== 1) throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
+    consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
+    commitReadDeliveryFacts(database, dataDir, () => {
+      queueReadFactsChanged(dataDir, "ledger", [sessionId]);
+    });
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }

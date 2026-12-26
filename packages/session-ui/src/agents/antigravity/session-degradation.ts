@@ -231,6 +231,10 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
     return { kind: "replacement", label: retained };
   const outcome = antigravitySendOutcome(source);
   const refused = isSend(noticeSource) && notice === "notDispatched";
+  // A structured draft refusal is a send-queue compatibility result. Keep the normal
+  // composer and let Slot B explain the refusal even when the follow-up live snapshot
+  // temporarily reports a non-writable send capability.
+  if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
   const refusalReason =
     writeRefusal?.reason ?? (presentation === "writable" && refused ? noticeReason : undefined);
   if (!outcome && isWriteRefusal(refusalReason)) {
@@ -248,7 +252,6 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
     return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
   }
   if (outcome) return outcome;
-  if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
   if (
     (refused && noticeReason === "antigravity-usage-limited") ||
     (observed.status === "idle" &&

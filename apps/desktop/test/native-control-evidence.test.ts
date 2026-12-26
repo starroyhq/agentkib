@@ -294,6 +294,45 @@ it.each([
   },
 );
 
+it.each([
+  ["sessionId", "other-session"],
+  ["workspaceId", "other-workspace"],
+  ["executionMode", "other-mode"],
+  ["requestId", randomUUID()],
+  ["deviceId", "device-b"],
+  ["turnId", "turn-b"],
+] as const)("rejects stop completion when %s changes", (field, value) => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "session-a";
+  const turnId = "turn-a";
+  const evidence = {
+    operation: "stop",
+    workspaceId: "workspace-a",
+    executionMode: "codex-managed",
+    turnId,
+  };
+  const accepted = { accepted: true, completed: false, runtimeBootId: randomUUID() };
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, evidence);
+  dispatchManagedCommand(dataDir, requestId);
+  finishManagedCommand(dataDir, requestId, accepted);
+  const candidate = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isAcceptedStopAwaitingCompletion(candidate)) throw new Error("expected an accepted stop");
+  const changed = { ...candidate, [field]: value };
+  const result =
+    field === "deviceId"
+      ? completeAcceptedStopReceipt(dataDir, "device-b", candidate)
+      : completeAcceptedStopReceipt(dataDir, deviceId, changed);
+  if (field === "requestId" || field === "deviceId")
+    expect(result).toEqual({ found: false, requestId: field === "requestId" ? value : requestId });
+  else expect(result).toMatchObject(candidate);
+  expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+    completionObserved: false,
+    ack: accepted,
+  });
+});
+
 it("preserves the accepted stop and records completion only on its own device, request and turn", () => {
   const { dataDir } = fixture();
   const requestId = randomUUID();

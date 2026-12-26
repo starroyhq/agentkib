@@ -4,6 +4,10 @@
 
 在手机 App 发布到 TestFlight 前，手机端以 0.35.0 及以上主机为兼容范围。只为更早主机服务的分支标为可删，并在删除前核对 0.35.0 的契约。远程 Web 有外部用户，Web 与主机之间的现有兼容照常保留。桌面旧数据格式的迁移保留至 0.38.0（含），移除前核对从受支持版本升级的数据。
 
+## Mechanical write-port registry
+
+受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。每条记录必须绑定生产源码调用点、版本范围、allow/withhold 真实入口见证和清退条件。`node scripts/check-compat-write-registry.mjs` 会在架构 CI 中检查调用点与见证锚点漂移，登记缺失或指向测试合成入口时直接失败。
+
 ## Tracked branches
 
 | `packages/backend/src/agents/codex/codex-turn-error.ts` | `legacyText` | 没有更具体的结构化分类时，仅接受完整字段等于固定目录限制标记。同步 RPC 另需错误码 400、−32600 或 −32602。标准 TurnError 的 `modelNotFound` 本身为宽分类，仍须核对独立的完整标记。 | 使用固定标记的受支持 Codex CLI 0.147.0 及以后版本。新版本优先使用结构化原因。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化原因后，删除文本分支并复跑实际 RPC 和终态测试。 |

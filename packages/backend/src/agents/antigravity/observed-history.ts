@@ -112,13 +112,31 @@ export function providerObservedHistory(
 }
 
 export function providerObservedWindow(
-  record: { runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined }; workspaceId: string },
+  record: {
+    runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined };
+    workspaceId: string;
+  },
   live: Item,
   runtimeBootId: string,
   invalid: boolean,
   verify: () => void,
 ) {
   return verifiedProviderObservedHistory(record, live, runtimeBootId, invalid, verify);
+}
+
+export function observeProviderHistory(
+  record: {
+    binding?: { storageScope?: string };
+    workspaceId: string;
+    runner: { observedHistory(live: Item): { items: Item[]; current(): boolean } | undefined };
+  },
+  live: Item,
+  runtimeBootId: string,
+  invalid: boolean,
+  verify: () => void,
+) {
+  if (record.binding?.storageScope !== "shared-slot") return;
+  return providerObservedWindow(record, live, runtimeBootId, invalid, verify);
 }
 
 function publicText(content: string): string | undefined {

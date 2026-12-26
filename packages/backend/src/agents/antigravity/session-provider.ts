@@ -112,7 +112,7 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
-import { observedAntigravityInput, providerObservedWindow } from "./observed-history";
+import { observedAntigravityInput, observeProviderHistory } from "./observed-history";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -614,7 +614,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   observedHistory(id: string, live: Record<string, unknown>) {
     const record = this.#attachments.get(id);
-    if (record?.binding?.storageScope !== "shared-slot") return;
+    if (!record) return;
     const verify = () => {
       if (this.#deletion.active(id) || live.workspaceId !== record.workspaceId)
         throw new Error("session-unavailable");
@@ -622,7 +622,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     verify();
     if (live.runtimeBootId !== this.host.runtimeBootId) throw new Error("session-unavailable");
-    return providerObservedWindow(record, live, this.host.runtimeBootId, false, verify);
+    return observeProviderHistory(record, live, this.host.runtimeBootId, false, verify);
   }
   clearObservedHistory() {
     for (const [, record] of this.#attachments.entries()) record.runner.clearObservedHistory();

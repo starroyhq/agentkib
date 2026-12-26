@@ -42,6 +42,7 @@ async function unsupportedWorkerRestart(): Promise<WorkerRestartResult> {
 }
 
 interface SessionExecutor {
+  readonly supportTier?: string;
   live(sessionId: string, enabled: boolean): Promise<unknown>;
   /** Reuse only verified idle history. The live read still runs on every snapshot. */
   snapshotHistoryVersion?(
@@ -435,11 +436,20 @@ function projectCapabilities(
   raw: unknown,
   platform = PROJECT_AGENT_HOST_PLATFORM,
 ): CapabilityResult {
-  const { provider: _reportedProvider, ...value } = parseResult(capabilities, raw);
+  const { provider: _reportedProvider, supportTier, ...value } = parseResult(capabilities, raw);
   const provider = projectProvider(agent, platform);
+  if (supportTier === "shallow" && provider) {
+    provider.projectAgent = { lead: false, worker: false };
+    provider.projectAgentWorkerActions = [];
+    if ("queue" in provider) provider.queue = { actions: ["list"] };
+    if ("composer" in provider && provider.composer)
+      provider.composer = { ...provider.composer, attachments: false };
+    if ("create" in provider) provider.create = { ...provider.create, attachments: false };
+  }
   const commandMenu = projectCommandMenu(agent, value.commands);
   return {
     ...value,
+    ...(supportTier ? { supportTier } : {}),
     execution: value.execution ?? projectSessionExecution(value),
     ...projectFeedback(value.reason),
     ...(provider ? { provider } : {}),

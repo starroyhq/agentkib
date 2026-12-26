@@ -66,6 +66,7 @@ import {
 } from "../../sessions/validate/antigravity";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
+import * as shallowSupport from "../../sessions/antigravity-shallow-support";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
@@ -114,6 +115,7 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
+const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -151,6 +153,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       (!this.host.launchRevision || this.host.launchRevision() !== undefined)
     );
   }
+  get supportTier() {
+    return shallowSupport.shallowTier(this.host.environment);
+  }
   #unobserveRoles: () => void;
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
@@ -160,16 +165,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   ): void {
     this.#leadEndpoint = source;
   }
-
-  // The CLI write phase admits Workers. Lead MCP tools need separate permission evidence.
   leadCapable(_sessionId: string): boolean {
     return false;
   }
-
   async prepareLead(sessionId: string): Promise<boolean> {
     return this.leadCapable(sessionId);
   }
-
   constructor(private readonly host: AntigravitySessionHost) {
     this.#attachments = new AntigravityAttachmentLifecycle(
       2 ** 52 + createHash("sha256").update(host.runtimeBootId).digest().readUIntBE(0, 6),
@@ -182,7 +183,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       executable: () => host.sessions.antigravityControlExecutable(),
       writerRefusal: () => this.#writerRefusal(true, this.#shared.supportsCreate),
       checkWritable: () => this.#checkWritable(true, this.#shared.supportsCreate),
-      shared: (executable) => this.#shared.connection(executable),
+      shared: (executable) => (this.supportTier ? undefined : this.#shared.connection(executable)),
     });
     this.#settings = new AntigravitySessionSettings(host.dataDir);
     this.#deletion = new AntigravityBindingDeletion(host, {
@@ -235,18 +236,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#options.close();
     return this.#attachments.close();
   }
-
   *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
     for (const [id, { runner }] of this.#attachments.entries()) {
       if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
       if (runner.running) yield id;
     }
   }
-
   async contextUsage(sessionId: string) {
     return this.host.normalizeContextUsage(await this.live(sessionId));
   }
-
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
@@ -254,14 +252,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const runner = this.#attachments.get(id)?.runner;
     return !!runner?.connected && runner.snapshot().sendEnabled !== true;
   }
-
   managedDelete(value: unknown) {
     return this.#deletion.delete(value);
   }
   blocksQueueAdd(id: string): boolean {
     return this.#deletion.blocksQueueAdd(id);
   }
-
   async control(
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
@@ -287,9 +283,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new Error("request-id-reused-with-different-input");
       return existing.result;
     }
-
-    // Reserve before reading the durable receipt. The first call can still be attaching or
-    // have an issued receipt that cannot yet tell a replay the result of this native write.
     const result = Promise.resolve().then(admit);
     this.#controlFlights.set(requestId, { fingerprint, result });
     try {
@@ -298,7 +291,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#controlFlights.delete(requestId);
     }
   }
-
   updateSettings(value: Record<string, unknown>) {
     return this.control(value);
   }
@@ -331,12 +323,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       settingsScope: record.settingsScope,
     };
   }
-
   async workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
     const runner = await this.#targets.observeSettings(sessionId).catch(() => undefined);
     return runner ? projectAntigravitySettings(runner) : { available: false };
   }
-
   /**
    * What a new Antigravity session can start with, read from a session the CLI opens and never
    * stores (it has no message), in a private temporary directory.
@@ -344,7 +334,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   options() {
     return this.#options.options();
   }
-
   async create(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const request = antigravityCreateSchema.parse(value);
     const fingerprint = createHash("sha256").update(stableJson(value)).digest("hex");
@@ -366,7 +355,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       antigravityPermissionRequiresFullAccess(request.permissionMode)
     )
       return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
-    const useShared = this.#shared.supportsCreate;
+    const useShared = !this.supportTier && this.#shared.supportsCreate;
     const refusal = await this.#writerRefusal(true, useShared);
     if (refusal) return result("not-dispatched", { reason: refusal });
     let workspace: string;
@@ -436,7 +425,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                   canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
                 )
                   throw new AcpUndispatchedError("stale-or-disabled-control");
-                // Creation holds the same host admission needed to answer approvals.
                 if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
                   throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
               }
@@ -574,6 +562,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     } as SessionProviderResponse;
   }
   async #request(request: SessionProviderRequest): Promise<unknown> {
+    shallowSupport.assertAntigravityShallowOperation(
+      this.supportTier,
+      request.operation,
+      request.operation === "send" && request.allowQueue === true,
+    );
     switch (request.operation) {
       case "create":
         return this.create({ ...request, operation: this.createOperation });
@@ -586,7 +579,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         return this.host.readSession(legacySessionFields(request));
       case "inspect":
       case "capabilities":
-        // Common capability reads include the PA-2 queue affordances and operation fencing.
         return this.host.querySession(request);
       case "queue-list": {
         const { operation, sessionId, limit, deviceId } = request;
@@ -620,6 +612,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.acpEnabled,
       this.host.runtimeBootId,
       features,
+      this.supportTier === "shallow",
     );
   }
   snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
@@ -705,6 +698,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (refusal) throw new Error(refusal);
   }
   reconcileWorkerRestart(lease: WorkerRestartLease) {
+    if (this.supportTier === "shallow") return Promise.resolve(false);
     const resident = this.#attachments.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
   }
@@ -715,6 +709,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       controlOutcome: "not-dispatched" as const,
       reason,
     });
+    if (this.supportTier === "shallow") return reject("shallow-support-operation-disabled");
     if (
       request.runtimeBootId !== this.host.runtimeBootId ||
       !request.experimentalEnabled ||
@@ -773,6 +768,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
   recheckAssignedWorker(...[id, workspace, assigned, scope]: AntigravityWorkerRecheckArguments) {
+    if (this.supportTier === "shallow") return shallowSupport.shallowRecoveryRefusal();
     return recheckColdAntigravityWorker(
       this.host,
       this.#targets,
@@ -796,7 +792,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         return replies?.length ? replies : null;
       });
     } catch {
-      // An unavailable native projection can still have readable history.
       return null;
     }
   }
@@ -829,12 +824,23 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       operation === "stop" || operation === "approve",
     );
     const { nativeId, binding } = target;
+    shallowSupport.assertAntigravityShallowAttachment(
+      this.supportTier,
+      binding?.storageScope,
+      true,
+    );
     if (
       binding?.storageScope === "shared-slot" &&
       !(operation === "send" && this.#attachments.canRetryUnpublishedRepair(sessionId))
     )
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     const cached = this.#attachments.get(sessionId);
+    shallowSupport.assertAntigravityShallowAttachment(
+      this.supportTier,
+      binding?.storageScope,
+      cached?.runner.connected === true,
+      operation,
+    );
     const database = () => this.#dispatchStore.version(nativeId, false, binding);
     const runner = settingsReadTarget
       ? readableRunner(cached, target)
@@ -1042,7 +1048,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        // Replay and repair candidates become visible only after registration.
         deferAttachmentEvents: unbound || !!repair,
         stageSharedRepair:
           repair && ((runner) => this.#attachments.stageRepair(sessionId, runner, repair)),
@@ -1123,6 +1128,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("unsupported-setting-clear");
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
       throw new Error("stale-or-disabled-control");
+    assertShallowInput(this.supportTier, request.operation, request.input);
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
     const writesIdleSession = request.operation === "send" || request.operation === "settings";
     const target =
@@ -1444,7 +1450,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       const result = {
         accepted: true,
-        // Antigravity confirms a setting when it is set; the next turn runs with it.
         completed: request.operation === "settings",
         ...(request.operation === "settings" ? { appliesTo: "next-turn" } : {}),
         sessionId: request.sessionId,
@@ -1482,8 +1487,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           }
         );
       }
-      // A failed readback can follow native writes. Keep that receipt unknown, but the
-      // next operation must reconnect and restore the last verified settings before it writes.
       if (settingsReadbackFailed)
         settleAntigravityControlRefusal(this.host.dataDir, identity, result, "dispatched");
       return result;

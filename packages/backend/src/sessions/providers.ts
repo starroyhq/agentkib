@@ -372,9 +372,20 @@ export function withProviderCapabilities(
     throw new Error("invalid-provider-response");
   const optionsValue = value as Record<string, unknown>;
   const declared = sessionProviderCapabilities(provider.agent)!;
-  if (!creating) return { ...optionsValue, provider: declared };
+  const shallow = provider.supportTier === "shallow";
+  const visible = shallow
+    ? {
+        ...declared,
+        projectAgent: { lead: false, worker: false },
+        projectAgentWorkerActions: [] as const,
+        queue: { actions: ["list"] as const },
+        composer: { ...declared.composer!, attachments: false },
+        create: { ...declared.create, attachments: false },
+      }
+    : declared;
+  if (!creating) return { ...optionsValue, provider: visible };
   const { nativePlan, nativeGoals, ...options } = optionsValue;
-  const { planMode, goal, goalBudget, workspaceResources, ...create } = declared.create;
+  const { planMode, goal, goalBudget, workspaceResources, ...create } = visible.create;
   const available = optionsValue.available === true;
   const claudePlan =
     provider.agent === "claude-code" &&
@@ -390,7 +401,7 @@ export function withProviderCapabilities(
   return {
     ...options,
     provider: {
-      ...declared,
+      ...visible,
       create: {
         ...create,
         ...(available && planMode && (nativePlan === true || claudePlan) ? { planMode } : {}),

@@ -364,7 +364,12 @@ const antigravityAdmissionResults = {
   "recovery-binding": ["verified", "binding-unverified"],
   "recovery-store": ["verified", "native-store-unverified"],
   "recovery-ledger": ["verified", ...antigravityRecoveryBlockReasons],
-  "recovery-transport": ["verified", "slot-startup-unverified", "connection-unverified"],
+  "recovery-transport": [
+    "verified",
+    "slot-startup-unverified",
+    "connection-unverified",
+    "shallow-support-operation-disabled",
+  ],
   "recovery-recheck": ["verified", ...antigravityRecoveryBlockReasons],
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],

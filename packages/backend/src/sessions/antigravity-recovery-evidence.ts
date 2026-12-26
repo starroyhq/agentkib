@@ -11,6 +11,7 @@ export const antigravityRecoveryBlockReasons = [
   "repair-unconfirmed",
   "slot-startup-unverified",
   "connection-unverified",
+  "shallow-support-operation-disabled",
 ] as const;
 
 export type AntigravityRecoveryBlocker = {

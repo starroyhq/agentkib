@@ -94,7 +94,7 @@ import {
   type FirstMessageGrant,
 } from "./new-session-draft";
 import type { ControlEvidenceCheck } from "./session-send-admission";
-import { SessionReadOnly } from "./session-read-only";
+import { retainedComposerDraft, SessionReadOnly } from "./session-read-only";
 import type { SessionComposerProps } from "./session-composer-types";
 export type { SessionComposerProps } from "./session-composer-types";
 export function SessionComposer({
@@ -1216,6 +1216,8 @@ export function SessionComposer({
         session={session}
         reason={connectionReasonShown ? undefined : display.reason}
         local={surface === "desktop"}
+        degradation={degradation}
+        draft={retainedComposerDraft(message, uploads, historyReferences)}
       />
     );
   }
@@ -1261,8 +1263,7 @@ export function SessionComposer({
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
           readOnly: sendOutcomePending,
-          disabled:
-            providerDisabled || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
+          disabled: !writeAvailable || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
         onEditorKeyDown={(event, composing) =>
@@ -1283,7 +1284,7 @@ export function SessionComposer({
         attachments={{
           inputRef: fileInput,
           label: copy.attachment,
-          disabled: !uploadPermission || busy || submitted || sendOutcomePending,
+          disabled: !writeAvailable || !uploadPermission || busy || sendOutcomePending,
           scope: addActionsScope,
           onFiles: (files) => {
             if (files.length) disarmStopGuard();
@@ -1303,7 +1304,7 @@ export function SessionComposer({
               retry: layout.retry,
               remove: (name) => `${copy.remove}: ${name}`,
             }}
-            removeDisabled={busy || submitted || sendOutcomePending}
+            removeDisabled={!writeAvailable || busy || sendOutcomePending}
             retryDisabled={!canChooseAttachments}
             onPreview={(item) => setPreviewKey(item.key)}
             onPreviewError={(item) => unavailablePreview(item.key)}
@@ -1325,7 +1326,7 @@ export function SessionComposer({
             locale={locale}
             references={historyReferences}
             message={message}
-            disabled={busy}
+            disabled={!writeAvailable || busy}
             onRemove={(item) =>
               setHistoryReferences?.(historyReferences.filter((entry) => entry !== item))
             }
@@ -1433,7 +1434,6 @@ export function SessionComposer({
       />
     </div>
   );
-  // Hide the same mounted editor so attachments and the caret survive the write lock.
   return (
     <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {!renderWriteLock && provider && !("controls" in provider) && (

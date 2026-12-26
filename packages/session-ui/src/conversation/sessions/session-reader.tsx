@@ -734,11 +734,7 @@ function SessionReaderContent({
   );
   const compactionBanner = resolveCompactionLiveBannerState({
     online,
-    suppressed:
-      writerRestart ||
-      degraded?.kind === "replacement" ||
-      degraded?.kind === "refused" ||
-      Boolean(writeLockLabel),
+    suppressed: writerRestart || Boolean(writeLockLabel),
     compacting: isCompacting,
     afterCompaction: observedContextUsage.afterCompaction,
     usageReason: observedContextUsage.usage?.reason,

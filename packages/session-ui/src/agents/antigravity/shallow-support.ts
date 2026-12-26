@@ -16,3 +16,7 @@ export function antigravityCapabilitiesPending(
 ): boolean {
   return agent === "antigravity" && capabilitiesLoading === true && capabilities === undefined;
 }
+
+// Consumers use neutral names so the shared budget counts this profile once in its provider module.
+export const isShallowSupportCapabilities = isAntigravityShallowCapabilities;
+export const shallowCapabilitiesPending = antigravityCapabilitiesPending;

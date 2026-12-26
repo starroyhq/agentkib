@@ -77,8 +77,8 @@ import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
 import { useQueueReadAccess } from "./queue-read-access";
 import {
-  antigravityCapabilitiesPending,
-  isAntigravityShallowCapabilities,
+  shallowCapabilitiesPending,
+  isShallowSupportCapabilities,
 } from "../../agents/antigravity/shallow-support";
 
 type ActionFields = Omit<
@@ -168,9 +168,14 @@ export function SessionTools({
   const agentCopy = sessionAgentCopy[locale];
   const archiveCopy = archiveQueueCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
+  const selectedCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
   const shallowUiBlocked =
-    isAntigravityShallowCapabilities(capabilities) ||
-    antigravityCapabilitiesPending(current?.agent, capabilities, session.capabilitiesLoading);
+    isShallowSupportCapabilities(selectedCapabilities) ||
+    shallowCapabilitiesPending(
+      current?.id === selected ? current.agent : undefined,
+      selectedCapabilities,
+      session.capabilitiesLoading,
+    );
   const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const lan = client?.connection?.type === "lan-http";
   const registeredQueue = sessionQueuePlacement(

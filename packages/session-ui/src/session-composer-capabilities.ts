@@ -12,8 +12,8 @@ import { resolveSessionProvider } from "./session-provider";
 import { nativeAppControlsSession } from "./agents/codex/settings-ownership";
 import { sessionModelSettings } from "./agents/session-model-settings";
 import {
-  antigravityCapabilitiesPending,
-  isAntigravityShallowCapabilities,
+  shallowCapabilitiesPending,
+  isShallowSupportCapabilities,
 } from "./agents/antigravity/shallow-support";
 
 export { observedClaudePermissionLabel } from "./agents/claude-code/permission-observation";
@@ -145,12 +145,12 @@ export function sessionComposerCapabilities({
   agent?: string;
 }) {
   const selectedCapabilities = capabilities?.sessionId === sessionId ? capabilities : undefined;
-  const shallowPending = antigravityCapabilitiesPending(
+  const shallowPending = shallowCapabilitiesPending(
     agent,
     selectedCapabilities,
     capabilitiesLoading,
   );
-  const shallow = isAntigravityShallowCapabilities(selectedCapabilities);
+  const shallow = isShallowSupportCapabilities(selectedCapabilities);
   const legacyFallback = legacyReads && capabilities === undefined;
   const feature = (name: keyof SessionCapabilities["features"]) =>
     selectedCapabilities?.features[name];

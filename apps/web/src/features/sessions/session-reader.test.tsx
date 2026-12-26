@@ -94,6 +94,37 @@ it("marks a partially cached Antigravity history and keeps the known read-only c
   expect(screen.queryByRole("textbox")).toBeNull();
 });
 
+it("keeps a fenced Antigravity draft available without reopening the editor", () => {
+  state = {
+    ...state,
+    online: true,
+    controlReady: true,
+    current: { ...state.current!, agent: "antigravity", workspace_id: "project" },
+    message: "Saved draft",
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    },
+    capabilities: undefined,
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "session-read-only",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(screen.getByText("草稿已保留")).toBeVisible();
+});
+
 it("keeps shallow direct send while fencing unsupported composer controls", () => {
   state = {
     ...state,

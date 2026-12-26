@@ -24,7 +24,7 @@ import {
   sessionDegradationEntry,
   type SessionDegradationState,
 } from "../../agents/session-degradation";
-import { antigravityCapabilitiesPending } from "../../agents/antigravity/shallow-support";
+import { shallowCapabilitiesPending } from "../../agents/antigravity/shallow-support";
 
 type State = Pick<
   SessionController,
@@ -82,7 +82,7 @@ export function sessionDisplayState(
   const controlReady = state.controlReady || settingsOnlyBlocked;
   const busy = state.busy && !settingsOnlyBlocked;
   const c = webLayoutCopy[locale];
-  if (antigravityCapabilitiesPending(state.current?.agent, capabilities, state.capabilitiesLoading))
+  if (shallowCapabilitiesPending(state.current?.agent, capabilities, state.capabilitiesLoading))
     return { label: c.verifying, reason: c.verifying, tone: "muted", loading: true };
   const reason =
     live?.reason === "handoff-required" &&

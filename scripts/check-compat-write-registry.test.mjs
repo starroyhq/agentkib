@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -29,6 +30,18 @@ function realFixtureRoot() {
 
 test("accepts the registry against the real production and witness files", () => {
   assert.deepEqual(validateCompatWriteRegistry(registry, root), []);
+});
+
+test("reports G0/G1 debt without blocking the advisory CI invocation", () => {
+  const script = join(root, "scripts/check-compat-write-registry.mjs");
+  const advisory = spawnSync(process.execPath, [script], { cwd: root, encoding: "utf8" });
+  assert.equal(advisory.status, 0);
+  assert.match(
+    `${advisory.stdout}${advisory.stderr}`,
+    /Compatibility write-port debt report \(G0\)/,
+  );
+  const hard = spawnSync(process.execPath, [script, "--hard"], { cwd: root, encoding: "utf8" });
+  assert.notEqual(hard.status, 0);
 });
 
 test("detects a source marker removed from a real temporary copy", () => {
@@ -127,7 +140,7 @@ test("requires the full H contract for legacy-registered ports", () => {
   const bad = structuredClone(registry);
   bad.writePorts[0].classification = "legacy-registered";
   const errors = validateCompatWriteRegistry(bad, root).join("\n");
-  assert.match(errors, /legacy-registered requires H contract/);
+  assert.match(errors, /legacy-registered requires five bindings/);
 });
 
 test("accepts a complete legacy-registered contract without a D permit", () => {
@@ -136,9 +149,28 @@ test("accepts a complete legacy-registered contract without a D permit", () => {
   port.classification = "legacy-registered";
   port.dPermit = false;
   port.legacy = {
-    hContract: "existing-H-write-contract",
-    compatId: port.id,
     physicalWrite: port.callPoint,
+    hContract: {
+      action: "send",
+      writeSet: "managed_commands.result",
+      rollback: "preserve prepared row",
+      unknown: "manual hold",
+    },
+    scope: {
+      owner: "legacy-host",
+      physicalLibrary: "managed-ledger",
+      impactScope: "single session",
+      compatibilityVersion: "0.41.x",
+    },
+    transition: {
+      reason: "awaiting D migration",
+      retirementCondition: "all readers migrated",
+      migrationTarget: "D root",
+      preconditions: "H lease held",
+      mutationWitness: "real entry mutation",
+      latestCheckpoint: "G1",
+    },
+    compat: { id: port.id, expiresAt: "0.42.0", cleanupStatus: "open" },
   };
   assert.deepEqual(validateCompatWriteRegistry(good, root), []);
 });

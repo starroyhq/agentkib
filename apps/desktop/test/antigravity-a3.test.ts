@@ -3119,8 +3119,13 @@ describe("Antigravity A3 over isolated ACP", () => {
     const custody = vi
       .spyOn(AntigravitySharedBindings.prototype, "withBindingCustody")
       .mockImplementation(() => true);
+    const recovery = vi.spyOn(WebReadRequests.prototype, "reconcileWorkerRestart");
     const beforeWire = f.wire.length;
     await run.orchestration.catchUp();
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(recovery).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId, sessionId: f.workerId, phase: "prepared" }),
+    );
     expect(custody).not.toHaveBeenCalled();
     expect(f.wire.slice(beforeWire)).toEqual([]);
     expect(run.orchestration.registry.workerRestartWindow(f.workerId).pending).toMatchObject({

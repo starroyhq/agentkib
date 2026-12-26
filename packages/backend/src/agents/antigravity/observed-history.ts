@@ -174,11 +174,10 @@ export function observedHistoryReader<TRecord extends Parameters<typeof observeP
     const record = attachments.get(id);
     const projectInput = (requestId: string, text: string) =>
       observedAntigravityInput(dataDir, id, requestId, text)?.content;
-    (
-      record?.runner as {
-        setObservedInput?(input: (requestId: string, text: string) => string | undefined): void;
-      }
-    ).setObservedInput?.(projectInput);
+    if (record?.runner && "setObservedInput" in record.runner)
+      (record.runner as { setObservedInput(input: typeof projectInput): void }).setObservedInput(
+        projectInput,
+      );
     const observed =
       record && providerObservedRecord(record, live, runtimeBootId, () => verify(id, record));
     if (!observed) return observed;

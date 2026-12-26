@@ -325,14 +325,18 @@ it.runIf(posix)("does not signal a resurrected group at the production teardown 
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-reused-group-"));
   const groups = path.join(root, "pty-lifetime.groups");
   const signals: NodeJS.Signals[] = [];
+  let birthReads = 0;
   const kill = vi.spyOn(process, "kill").mockImplementation(((pid, signal) => {
     if (pid === -4242 && signal !== 0) signals.push(signal as NodeJS.Signals);
     return true;
   }) as typeof process.kill);
-  const scope = ownFixturePtys(root, process.pid, () => "birth-2");
+  const scope = ownFixturePtys(root, process.pid, () =>
+    ++birthReads === 1 ? "birth-1" : "birth-2",
+  );
   writeFileSync(groups, JSON.stringify({ group: 4242, pid: 4242, birth: "birth-1" }) + "\n");
   try {
     await scope.close();
+    expect(birthReads).toBeGreaterThanOrEqual(2);
     expect(signals).toEqual([]);
   } finally {
     kill.mockRestore();

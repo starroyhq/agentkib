@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 /** An Antigravity ACP session whose runner reports `status`, as the runner's snapshot does. */
-function fixture() {
+function fixture(support: "shallow" | undefined = undefined) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-antigravity-turn-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, "workspace");
@@ -66,6 +66,7 @@ function fixture() {
     USERPROFILE: root,
     CODEX_HOME: path.join(root, "codex"),
     AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    ...(support ? { AGENTKIB_ANTIGRAVITY_SUPPORT: support } : {}),
   };
   const commands = new Commands();
   cleanups.push(() => commands.close());
@@ -355,4 +356,84 @@ describe("Antigravity sessions run by AgentKib", () => {
     f.state.status = "idle";
     expect(workStoppedByQuit([await f.row()])).toEqual([]);
   });
+});
+
+it("keeps shallow catalog rows fenced without a live same-source runner", async () => {
+  const f = fixture("shallow");
+  const environment = {
+    HOME: f.root,
+    AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    AGENTKIB_ANTIGRAVITY_SUPPORT: "shallow",
+  };
+  // The fixture's web instance intentionally remains the real catalog entry point. The shallow
+  // provider must not turn the indexed row into a writable continuation without an owned runner.
+  const commands = new Commands();
+  const readers = new SessionReaders(f.web.store.sessions, commands, environment, {
+    profiles: () => [],
+  });
+  const web = new WebReadRequests(f.web.store, readers, f.root, () => 0n, environment);
+  try {
+    const catalog = (await web.request({ operation: "catalog" })) as {
+      sessions: Array<{ id: string; continuation?: Record<string, unknown> }>;
+    };
+    const row = catalog.sessions.find((session) => session.id === f.id);
+    expect(row?.continuation).toMatchObject({
+      status: "unsupported",
+      executionLocation: null,
+      reason: "session-unavailable",
+    });
+    expect(f.connect).not.toHaveBeenCalled();
+    expect(f.sendNative).not.toHaveBeenCalled();
+  } finally {
+    await web.closeAsync();
+    readers.close();
+    commands.close();
+  }
+});
+
+it("projects a shallow same-process continuation without probing ACP", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: randomUUID(),
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Same process",
+  });
+  expect((await f.row()).continuation).toMatchObject({
+    status: "idle",
+    executionLocation: "agentkib",
+    reason: null,
+  });
+  expect(f.connect).toHaveBeenCalledOnce();
+  expect(f.sendNative).toHaveBeenCalledOnce();
+});
+
+it("keeps a shallow unknown receipt fenced in the catalog", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: randomUUID(),
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Before unknown",
+  });
+  const requestId = randomUUID();
+  claimManagedCommand(f.root, requestId, f.id, "unknown-message", "fixture", {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  dispatchManagedCommand(f.root, requestId);
+  expect((await f.row()).continuation).toMatchObject({
+    status: "outcome-unknown",
+    executionLocation: null,
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.sendNative).toHaveBeenCalledOnce();
 });

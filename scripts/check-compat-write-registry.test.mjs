@@ -123,6 +123,26 @@ test("rejects an empty call-point field", () => {
   assert.match(errors, /callPoint requires file and symbol/);
 });
 
+test("requires the full H contract for legacy-registered ports", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts[0].classification = "legacy-registered";
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /legacy-registered requires H contract/);
+});
+
+test("accepts a complete legacy-registered contract without a D permit", () => {
+  const good = structuredClone(registry);
+  const port = good.writePorts[0];
+  port.classification = "legacy-registered";
+  port.dPermit = false;
+  port.legacy = {
+    hContract: "existing-H-write-contract",
+    compatId: port.id,
+    physicalWrite: port.callPoint,
+  };
+  assert.deepEqual(validateCompatWriteRegistry(good, root), []);
+});
+
 test("rejects a call point copied from another production file", () => {
   const bad = structuredClone(registry);
   bad.writePorts[0].callPoint = structuredClone(bad.writePorts[1].callPoint);

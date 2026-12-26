@@ -612,6 +612,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
     this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
+  observedHistory = (id: string, live: Record<string, unknown>) => {
+    const record = this.#attachments.get(id);
+    return (
+      record &&
+      observedHistory.providerObservedRecord(record, live, this.host.runtimeBootId, () =>
+        this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
+      )
+    );
+  };
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }

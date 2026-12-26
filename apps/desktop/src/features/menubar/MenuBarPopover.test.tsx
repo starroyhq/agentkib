@@ -436,6 +436,37 @@ describe("menu bar sessions", () => {
     expect(value.markAnswered).toHaveBeenCalledWith("approval");
   });
 
+  it("disables shallow approval and stop actions in the real menu-bar tree", async () => {
+    const shallow = session("shallow", "Approve the shallow task", {
+      agent: "antigravity",
+      continuation: { status: "awaiting-approval" },
+    });
+    const shallowRunning = session("shallow-running", "Run the shallow task", {
+      agent: "antigravity",
+      continuation: { status: "running", executionLocation: "agentkib" },
+    });
+    const fixture = replies();
+    const { value, live } = fixture;
+    value.client = {
+      ...value.client,
+      sessionCapabilities: vi.fn(async (sessionId: string) => ({
+        sessionId,
+        supportTier: "shallow" as const,
+        executionMode: "acp-managed",
+        status: "idle" as const,
+        features: { send: { available: true }, stop: { available: false } },
+      })),
+    } as unknown as HomeReplies["client"];
+    live.mockResolvedValue({ ...waiting, sessionId: shallow.id, executionMode: "acp-managed" });
+    renderSessions([shallow, shallowRunning], {
+      value,
+      expanded: shallow.id,
+      runningExpanded: true,
+    });
+    expect(await screen.findByRole("button", { name: /Allow once/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: tr("menubar.stop") })).not.toBeInTheDocument();
+  });
+
   it("offers deny-and-stop when the request has no plain denial", async () => {
     const { value, live } = replies();
     live.mockResolvedValue({

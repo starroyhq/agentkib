@@ -54,12 +54,15 @@ function complete<T>() {
 beforeEach(() => {
   state = {
     selected: "first",
+    client: new WebClient(vi.fn()),
     liveContentVersion: 0,
     access: { protocolVersion: 2, experimentalEnabled: false },
     current: { id: "first", agent: "codex" },
     t: dictionaries["zh-CN"],
     locale: "zh-CN",
     page: { events: [message("tail", "First answer")], warnings: [], next_cursor: "older" },
+    message: "first line",
+    setMessage: vi.fn(),
     scroll: { current: null },
     earlier: vi.fn(),
     setModal: vi.fn(),
@@ -89,6 +92,159 @@ it("marks a partially cached Antigravity history and keeps the known read-only c
   expect(screen.getByText("仅显示本地已缓存记录")).toBeVisible();
   expect(screen.getByText("仅可查看")).toBeVisible();
   expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("keeps a fenced Antigravity draft available without reopening the editor", () => {
+  state = {
+    ...state,
+    online: true,
+    controlReady: true,
+    current: { ...state.current!, agent: "antigravity", workspace_id: "project" },
+    message: "Saved draft",
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    },
+    capabilities: {
+      sessionId: "first",
+      supportTier: "shallow",
+      executionMode: "acp-managed",
+      status: "unsupported",
+      features: { send: { available: false, reason: "session-read-only" } },
+    },
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "session-read-only",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByRole("textbox")).toHaveValue("Saved draft");
+  expect(screen.getByRole("textbox")).toBeDisabled();
+  expect(screen.getAllByText("草稿已保留").length).toBeGreaterThan(0);
+});
+
+it("keeps shallow direct send while fencing unsupported composer controls", () => {
+  state = {
+    ...state,
+    online: true,
+    controlReady: true,
+    canSend: true,
+    busy: false,
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        approve: false,
+        attachments: true,
+      },
+    },
+    current: { ...state.current!, agent: "antigravity" },
+    capabilitiesLoading: false,
+    capabilities: {
+      sessionId: "first",
+      supportTier: "shallow",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: {
+        send: { available: true },
+        stop: { available: false, reason: "shallow-support-operation-disabled" },
+        attachments: { available: false, reason: "shallow-support-operation-disabled" },
+        settings: { available: false, reason: "shallow-support-operation-disabled" },
+      },
+    },
+    live: {
+      sessionId: "first",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByRole("textbox")).toBeEnabled();
+  expect(screen.getByRole("button", { name: /发送|send/i })).toBeEnabled();
+  expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
+});
+
+it("keeps direct send disabled while shallow capabilities are still being read", () => {
+  state = {
+    ...state,
+    online: true,
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    },
+    current: { ...state.current!, agent: "antigravity" },
+    capabilities: undefined,
+    capabilitiesLoading: true,
+    live: {
+      sessionId: "first",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByRole("textbox")).toHaveValue("first line");
+  expect(screen.getByRole("textbox")).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /send/i })).toBeNull();
+  expect(screen.getByText("状态未确认")).toBeVisible();
+});
+
+it("explains the shallow operation refusal without exposing its code", () => {
+  state = {
+    ...state,
+    online: true,
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    },
+    current: { ...state.current!, agent: "antigravity" },
+    notice: "notDispatched",
+    noticeSource: "send",
+    noticeReason: "shallow-support-operation-disabled",
+    capabilities: {
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    },
+    live: {
+      sessionId: "first",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByText(/此 Antigravity 会话只支持直接对话/)).toBeVisible();
+  expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
 });
 
 it("does not turn an empty Antigravity cache projection into an empty new session", () => {
@@ -135,7 +291,8 @@ it.each(["notDispatched", "uncertain"] as const)(
     };
     render(<SessionReader />);
     expect(screen.getByText("仅可查看")).toBeVisible();
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("original draft");
+    expect(screen.getByRole("textbox")).toBeDisabled();
     if (notice === "uncertain") {
       expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
       expect(screen.queryByRole("button", { name: /开新会话/ })).not.toBeInTheDocument();
@@ -193,7 +350,8 @@ it.each([false, true])(
         <SessionReader />
       </NewSessionEntryContext.Provider>,
     );
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("Other editor content");
+    expect(screen.getByRole("textbox")).toBeDisabled();
     if (unknown) {
       expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
       expect(screen.queryByRole("button", { name: "开新会话继续" })).not.toBeInTheDocument();

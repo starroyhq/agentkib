@@ -17,6 +17,7 @@ import type { SendAdmissionPhase } from "./composer-send-state";
 import type { ContinuationComposerDraft, MoveForkAttachments } from "./continuation-draft";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import type { SessionComposerControlsProps } from "./session-composer-controls";
+import type { SessionWriteRefusal } from "./session-control-notice";
 import type { SessionOutcomeControls } from "./session-outcome-action";
 import type { SessionPanels } from "./session-panels";
 import type { useSessionResourceDraft } from "./session-resource-draft";
@@ -41,6 +42,7 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     pendingSend?: PendingSend & { sessionId: string };
     pendingMessagePreviews?: readonly PendingSendPreview[];
     canStop: boolean;
+    writeRefusal?: SessionWriteRefusal;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;

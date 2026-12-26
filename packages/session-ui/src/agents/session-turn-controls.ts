@@ -88,7 +88,8 @@ export function sessionStopCapabilityAllows(
   if (isCodexFollowerUnavailable(live, capabilities, selected)) return false;
   const requiresCapability =
     isLegacyClaudeFollower(live) ||
-    registeredTurnControls(provider)?.stopRequiresCapability?.(live) === true;
+    registeredTurnControls(provider)?.stopRequiresCapability?.(live) === true ||
+    (capabilities?.sessionId === selected && capabilities.features.stop?.available === false);
   return (
     !requiresCapability ||
     (live.sessionId === selected &&

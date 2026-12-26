@@ -9,6 +9,10 @@ import type {
   UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionApprovalRuntime } from "./agents/session-approvals";
+import {
+  shallowCapabilitiesPending,
+  isShallowSupportCapabilities,
+} from "./agents/antigravity/shallow-support";
 import { claudeConnectionReason } from "./agents/claude-code/connection-copy";
 import { ClaudeTerminalHandover } from "./agents/claude-code/terminal-handover";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "./session-provider";
@@ -45,6 +49,7 @@ interface SessionInteractionState extends SessionOutcomeControls {
     item: InteractionIdentity,
   ) => InteractionOutcome | undefined;
   canStop: boolean;
+  capabilitiesLoading?: boolean;
   runSessionAction?: (
     action: "adopt-terminal" | "handover-terminal",
     fields?: { handoffConfirmed?: true; turnId?: string },
@@ -110,6 +115,15 @@ export function SessionInteractionDock({
     session.current?.id === selected ? session.current.agent : undefined,
     live.reason,
   );
+  const selectedCapabilities =
+    session.capabilities?.sessionId === selected ? session.capabilities : undefined;
+  const shallowUiBlocked =
+    isShallowSupportCapabilities(selectedCapabilities) ||
+    shallowCapabilitiesPending(
+      session.current?.id === selected ? session.current.agent : undefined,
+      selectedCapabilities,
+      session.capabilitiesLoading,
+    );
   const fromCard = noticeSource === "approve" || noticeSource === "answer";
   const connection = resolveSessionProvider(session.current, session.capabilities)?.connection
     ?.kind;
@@ -134,8 +148,8 @@ export function SessionInteractionDock({
     agent,
     workspacePath: currentWorkspace?.path,
     connection,
-    canStop: canStop && !providerDisabled,
-    ready: online && controlReady && !providerDisabled,
+    canStop: canStop && !providerDisabled && !shallowUiBlocked,
+    ready: online && controlReady && !providerDisabled && !shallowUiBlocked,
     blocked: session.blocksOutcome,
     uncertain: false,
   });

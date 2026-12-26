@@ -13,6 +13,7 @@ import {
   terminalGoneAuthScope,
   userTodoCopy,
   useTerminalGoneInteractions,
+  useShallowSupportGate,
   type ApprovalDockItem,
   type HomeListGroups,
   type HomeListNeed,
@@ -552,10 +553,11 @@ function RunningRow({
   onOpen: (session: Session) => void;
 }) {
   const { locale, tr } = useI18n();
+  const shallowGate = useShallowSupportGate(replies?.client, session.id, session.agent);
   const [stopping, setStopping] = useState(false);
   const [failure, setFailure] = useState<string>();
   const stop = async () => {
-    if (!replies || stopping) return;
+    if (!replies || stopping || shallowGate.blocked) return;
     setStopping(true);
     setFailure(undefined);
     try {
@@ -593,7 +595,7 @@ function RunningRow({
         }
         onClick={() => onOpen(session)}
       />
-      {stoppable && (
+      {stoppable && !shallowGate.blocked && (
         <Button
           variant="bare"
           size="content"
@@ -647,6 +649,7 @@ function MenuBarApproval({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ key: string; text: string }>();
   const { client, access } = replies;
+  const shallowGate = useShallowSupportGate(client, session.id, session.agent);
   useEffect(() => {
     const controller = new AbortController();
     client.live(session.id, controller.signal).then(
@@ -684,7 +687,7 @@ function MenuBarApproval({
           connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
           actionQueue: true,
           canStop: false,
-          ready: !busy,
+          ready: !busy && !shallowGate.blocked,
           uncertain: false,
         })
       : undefined;

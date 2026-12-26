@@ -914,6 +914,112 @@ function renderApprovals(
 }
 
 describe("approval card", () => {
+  it("fences approval, question, and stop actions for shallow Antigravity capabilities", () => {
+    const control = vi.fn(() => true);
+    render(
+      <SessionInteractionDock
+        agent="Antigravity"
+        surface="web"
+        session={{
+          selected: "session",
+          current: { id: "session", agent: "antigravity" },
+          locale: "en-US",
+          online: true,
+          controlReady: true,
+          busy: false,
+          canStop: true,
+          setModal: vi.fn(),
+          control,
+          capabilities: {
+            sessionId: "session",
+            supportTier: "shallow",
+            status: "idle",
+            executionMode: "acp-managed",
+            features: { send: { available: true }, stop: { available: false } },
+          },
+          access: {
+            status: "approved",
+            protocolVersion: 2,
+            experimentalEnabled: true,
+            answerNotesVersion: 1,
+            bootId: "boot",
+            csrfToken: "fixture",
+            device: { id: "device", name: "Fixture", approve: true, send: true },
+          },
+          live: {
+            sessionId: "session",
+            executionMode: "acp-managed",
+            status: "awaiting-approval",
+            revision: 3,
+            sendEnabled: false,
+            stopEnabled: true,
+            approvals: [command],
+            questions: [single],
+          },
+        }}
+      />,
+    );
+    const actionButtons = screen
+      .getAllByRole("button")
+      .filter((button) => /Allow|Deny|stop/i.test(button.textContent ?? ""));
+    expect(actionButtons.length).toBeGreaterThan(0);
+    expect(actionButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    fireEvent.click(actionButtons[0]!);
+    expect(control).not.toHaveBeenCalled();
+
+    cleanup();
+    render(
+      <SessionInteractionDock
+        agent="Antigravity"
+        surface="web"
+        session={{
+          selected: "session",
+          current: { id: "session", agent: "antigravity" },
+          locale: "en-US",
+          online: true,
+          controlReady: true,
+          busy: false,
+          canStop: true,
+          setModal: vi.fn(),
+          control,
+          capabilities: {
+            sessionId: "session",
+            supportTier: "shallow",
+            status: "idle",
+            executionMode: "acp-managed",
+            features: { send: { available: true }, stop: { available: false } },
+          },
+          access: {
+            status: "approved",
+            protocolVersion: 2,
+            experimentalEnabled: true,
+            answerNotesVersion: 1,
+            bootId: "boot",
+            csrfToken: "fixture",
+            device: { id: "device", name: "Fixture", approve: true, send: true },
+          },
+          live: {
+            sessionId: "session",
+            executionMode: "acp-managed",
+            status: "awaiting-input",
+            revision: 4,
+            sendEnabled: false,
+            stopEnabled: true,
+            approvals: [],
+            questions: [single],
+          },
+        }}
+      />,
+    );
+    const questionButtons = screen
+      .getAllByRole("button")
+      .filter((button) => /Allow|Send|Answer|Option|A|B/i.test(button.textContent ?? ""));
+    expect(questionButtons.length).toBeGreaterThan(0);
+    expect(questionButtons.every((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    fireEvent.click(questionButtons[0]!);
+    expect(control).not.toHaveBeenCalled();
+  });
+
   it("gives the command preview keyboard focus without consuming scroll keys", () => {
     const longCommand = Array.from({ length: 60 }, (_, index) => `echo line ${index + 1}`).join(
       "\n",

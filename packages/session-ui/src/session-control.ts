@@ -164,7 +164,6 @@ type DevinRefusal =
   | "devin-session-not-found"
   | "session-open-elsewhere"
   | "attachments-unsupported";
-
 export type NotDispatchedReason =
   | DegradedWriteRefusal
   | CodexSettingsRecoveryReason
@@ -173,7 +172,8 @@ export type NotDispatchedReason =
   | AttachmentRefusal
   | SendDraftRefusal
   | DshCommandReason
-  | DevinRefusal;
+  | DevinRefusal
+  | "shallow-support-operation-disabled";
 
 function modelRefusal(reasons: (string | undefined)[]): ModelRefusal | undefined {
   if (reasons.includes("unsupported-model") || reasons.includes("unsupported_model"))

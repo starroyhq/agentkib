@@ -491,6 +491,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity 的额度已用完或请求过于频繁，这一轮没有完成。稍后再发送，或在 Antigravity 中查看额度。",
     "antigravity-run-failed":
       "Antigravity 没能完成这一轮。可以稍后重试，或在 Antigravity 中查看原因。",
+    "shallow-support-operation-disabled":
+      "此 Antigravity 会话只支持直接对话。队列、恢复、附件和设置操作已关闭。",
     "devin-run-failed": "Devin 没能完成这一轮。可以稍后重试，或在终端运行 devin 查看原因。",
     unsupported_permission_mode: "Devin 未应用所选权限。",
     "unsupported-service-tier": "Devin 未应用所选服务档。",
@@ -648,6 +650,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity 的額度已用完或請求過於頻繁，這一輪沒有完成。稍後再傳送，或在 Antigravity 中查看額度。",
     "antigravity-run-failed":
       "Antigravity 沒能完成這一輪。可以稍後重試，或在 Antigravity 中查看原因。",
+    "shallow-support-operation-disabled":
+      "此 Antigravity 對話只支援直接對話。佇列、復原、附件和設定操作已關閉。",
     "devin-run-failed": "Devin 沒能完成這一輪。可以稍後重試，或在終端機執行 devin 查看原因。",
     unsupported_permission_mode: "Devin 未套用所選權限。",
     "unsupported-service-tier": "Devin 未套用所選服務等級。",
@@ -821,6 +825,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity hit its usage quota or rate limit, so this turn did not finish. Send again later, or check your quota in Antigravity.",
     "antigravity-run-failed":
       "Antigravity could not finish this turn. Try again later, or check Antigravity for the cause.",
+    "shallow-support-operation-disabled":
+      "This Antigravity session supports direct conversation only. Queue, recovery, attachment and settings actions are disabled.",
     "devin-run-failed":
       "Devin could not finish this turn. Try again later, or run devin in a terminal to see why.",
     unsupported_permission_mode: "Devin did not apply the selected permissions.",
@@ -1004,6 +1010,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity の使用量の上限またはレート制限に達したため、このターンは完了しませんでした。しばらくしてから再送信するか、Antigravity で使用量を確認してください。",
     "antigravity-run-failed":
       "Antigravity はこのターンを完了できませんでした。しばらくしてから再試行するか、Antigravity で原因を確認してください。",
+    "shallow-support-operation-disabled":
+      "この Antigravity セッションは直接の会話のみ対応しています。キュー、復元、添付ファイル、設定の操作は無効です。",
     "devin-run-failed":
       "Devin はこのターンを完了できませんでした。後でもう一度試すか、ターミナルで devin を実行して原因を確認してください。",
     unsupported_permission_mode: "Devin は選択した権限を適用できませんでした。",

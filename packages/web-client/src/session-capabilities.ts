@@ -11,6 +11,8 @@ import type { SessionAction } from "./index";
 
 export interface SessionCapabilities {
   sessionId: string;
+  /** Opt-in provider tier projected by the host. */
+  supportTier?: "shallow";
   /** Backend incarnation that supplied these grants. */
   runtimeBootId?: string;
   /** The current provider mode can report a native turn plan. */

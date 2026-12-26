@@ -11,6 +11,7 @@ import {
   sessionInteractionItems,
   terminalGoneAuthScope,
   useTerminalGoneInteractions,
+  useShallowSupportGate,
   type InteractionDockItem,
 } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
@@ -40,6 +41,7 @@ export function HomeInteraction({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const { client, access } = replies;
+  const shallowGate = useShallowSupportGate(client, session.id, session.agent);
   // Read again after a decision, to see whether anything else waits.
   const load = useCallback(async () => {
     try {
@@ -78,7 +80,7 @@ export function HomeInteraction({
           // Stopping the turn stays in the session view's composer.
           actionQueue: true,
           canStop: false,
-          ready: !busy,
+          ready: !busy && !shallowGate.blocked,
           uncertain: false,
         })
       : undefined;

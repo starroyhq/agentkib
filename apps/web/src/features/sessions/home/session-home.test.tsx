@@ -108,6 +108,13 @@ const sessions = [
 function client() {
   return {
     live: vi.fn(async () => waiting),
+    sessionCapabilities: vi.fn(async (sessionId: string) => ({
+      sessionId,
+      supportTier: undefined as "shallow" | undefined,
+      executionMode: "codex-managed",
+      status: "idle" as const,
+      features: { send: { available: true }, stop: { available: true } },
+    })),
     request: vi.fn(async () => ({ accepted: true })),
     access: vi.fn(async () => fixture.session.access),
     receipt: vi.fn(async (requestId: string) => ({ found: false, requestId })),
@@ -190,6 +197,31 @@ describe("Web home", () => {
     fixture.navigate.mockReset();
   });
   afterEach(cleanup);
+
+  it("disables shallow approval actions in the real Home interaction tree", async () => {
+    const shallow = session("shallow", "Approve the shallow task", {
+      agent: "antigravity",
+      continuation: { status: "awaiting-approval" },
+    });
+    const { fake } = setup({ list: [shallow] });
+    fake.live.mockResolvedValue({
+      ...waiting,
+      sessionId: shallow.id,
+      executionMode: "acp-managed",
+    });
+    fake.sessionCapabilities.mockResolvedValue({
+      sessionId: shallow.id,
+      supportTier: "shallow",
+      executionMode: "acp-managed",
+      status: "idle",
+      features: { send: { available: true }, stop: { available: false } },
+    });
+    fireEvent.click(row(/Approve the shallow task/));
+    const cardRegion = await screen.findByRole("region", {
+      name: interactionCardCopy("en-US").waitingApproval,
+    });
+    expect(within(cardRegion).getByRole("button", { name: /Allow once/ })).toBeDisabled();
+  });
 
   it("puts a read-only to-do group between waiting sessions and running turns", async () => {
     const todo: UserTodoEntry = {

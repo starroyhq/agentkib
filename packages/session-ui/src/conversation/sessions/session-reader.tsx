@@ -62,6 +62,7 @@ import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   sessionDegradationEntry,
+  writeEvidenceIsCurrent,
   type SessionWritePresentation,
 } from "../../agents/session-degradation";
 import {
@@ -692,6 +693,14 @@ function SessionReaderContent({
       : [{ requestId: rejectedRequestId, draft: rejectedDraftFallback }];
   const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
+  const writableEvidenceCurrent = writeEvidenceIsCurrent({
+    current,
+    selected,
+    live: selectedLive,
+    capabilities: session.capabilities,
+    writeRefusal: session.writeRefusal,
+    notice,
+  });
   const canContinue =
     online && !sendOutcome && (degraded?.kind !== "replacement" || !degraded.awaitingEvidence);
   const openNewSession = canContinue && !session.writeRefusal ? onContinueInNewSession : undefined;
@@ -734,11 +743,7 @@ function SessionReaderContent({
   );
   const compactionBanner = resolveCompactionLiveBannerState({
     online,
-    suppressed:
-      writerRestart ||
-      degraded?.kind === "replacement" ||
-      degraded?.kind === "refused" ||
-      Boolean(writeLockLabel),
+    suppressed: writerRestart || Boolean(writeLockLabel),
     compacting: isCompacting,
     afterCompaction: observedContextUsage.afterCompaction,
     usageReason: observedContextUsage.usage?.reason,
@@ -930,8 +935,8 @@ function SessionReaderContent({
             composerSurface !== "history" &&
             !writerRestart &&
             !writeLockLabel &&
-            degraded?.kind !== "replacement" &&
-            degraded?.kind !== "refused"
+            ((degraded?.kind !== "replacement" && degraded?.kind !== "refused") ||
+              writableEvidenceCurrent)
               ? {
                   agentLabel: agent,
                   message,
@@ -1068,7 +1073,7 @@ function SessionReaderContent({
                 }
                 live={selectedLive}
                 notice={
-                  writerRestart || degraded
+                  writerRestart || (degraded && !draftKept)
                     ? undefined
                     : turnStartError
                       ? "notDispatched"
@@ -1132,10 +1137,20 @@ function SessionReaderContent({
                   </InlineQueueSnapshotContext>
                 </InlineQueueRecoveryContext>
               ) : degradedComposer?.state.kind === "replacement" ? (
-                <SessionDegradationSlot
-                  degradation={degradedComposer}
-                  draft={{ text: message, files: [], references: historyReferences }}
-                />
+                <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                  <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
+                    <CompactionComposerSubmitContext value={reportCompactionSubmit}>
+                      <Composer
+                        connectionStatusInBanner={!!banner && !composerBanner}
+                        connectionNoticeInToolbar={connectionNoticeInToolbar}
+                        writeLockLabel={writeLockLabel}
+                        degradation={degradedComposer}
+                        retryRef={retrySendRef}
+                        key={selected}
+                      />
+                    </CompactionComposerSubmitContext>
+                  </InlineQueueSnapshotContext>
+                </InlineQueueRecoveryContext>
               ) : writerRestart ? (
                 (readOnlyDuringRestart ?? unavailableSlot())
               ) : composerSurface === "basic" ? (

@@ -831,7 +831,13 @@ describe("desktop workbench navigation regressions", () => {
       }
       if (draft) fireEvent.change(editor(), { target: { value: draft } });
       await publishLive({ status: "unsupported", revision: 0 });
-      expect(within(main()).queryByRole("textbox")).toBeNull();
+      const preservedEditor = within(main()).queryByRole("textbox");
+      if (draft) {
+        expect(preservedEditor).toHaveValue(draft);
+        expect(preservedEditor).toBeDisabled();
+      } else {
+        expect(preservedEditor).toBeNull();
+      }
       fireEvent.click(
         within(main()).getByRole("button", {
           name: draft ? "Continue in new session" : "New session",

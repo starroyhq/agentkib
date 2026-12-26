@@ -6,6 +6,7 @@ import type {
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionWriteRefusal } from "../../conversation/sessions/session-control-notice";
+import { ANTIGRAVITY_SHALLOW_DISABLED_REASON } from "./shallow-support";
 
 export type SessionDegradationDraft = {
   text: string;
@@ -167,8 +168,22 @@ type Source = {
   writeRefusal?: SessionWriteRefusal;
 };
 
+export function writeEvidenceIsCurrent(source: Source) {
+  return (
+    source.current?.agent === "antigravity" &&
+    source.live?.status === "idle" &&
+    source.live.sendEnabled === true &&
+    source.capabilities?.sessionId === source.selected &&
+    source.capabilities?.status === "supported" &&
+    !source.writeRefusal &&
+    source.notice !== "notDispatched"
+  );
+}
+
 export function antigravitySettingsRefusal(locale: InteractionLocale, reason?: string) {
-  return isWriteRefusal(reason) ? antigravityDegradationCopy[locale].settingsUnverified : undefined;
+  return isWriteRefusal(reason) || reason === ANTIGRAVITY_SHALLOW_DISABLED_REASON
+    ? antigravityDegradationCopy[locale].settingsUnverified
+    : undefined;
 }
 
 export function antigravitySendOutcome({
@@ -199,6 +214,9 @@ export function antigravityWritePresentation({
   const observed = live?.sessionId === selected ? live : undefined;
   const projection = observed ?? (retainedLive?.sessionId === selected ? retainedLive : undefined);
   const capability = capabilities?.sessionId === selected ? capabilities : undefined;
+  const sendAvailable =
+    capability?.features.send?.available === true ||
+    (capability?.features.send as { enabled?: boolean } | undefined)?.enabled === true;
   const reasons = [projection?.reason, capability?.features.send?.reason, capability?.reason];
   if (current?.availability === "metadata-only" || reasons.includes("session-read-only"))
     return "viewOnly";
@@ -208,10 +226,10 @@ export function antigravityWritePresentation({
   }
   if (
     observed &&
-    capability?.features.send &&
+    sendAvailable &&
     (!observed.runtimeBootId ||
-      !capability.runtimeBootId ||
-      observed.runtimeBootId === capability.runtimeBootId)
+      !capability?.runtimeBootId ||
+      observed.runtimeBootId === capability?.runtimeBootId)
   )
     return "writable";
 }
@@ -228,6 +246,18 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
     return { kind: "replacement", label: retained };
   const outcome = antigravitySendOutcome(source);
   const refused = isSend(noticeSource) && notice === "notDispatched";
+  // A structured draft refusal is a send-queue compatibility result. Keep the normal
+  // composer and let Slot B explain the refusal even when the follow-up live snapshot
+  // temporarily reports a non-writable send capability.
+  if (
+    refused &&
+    noticeReason !== "antigravity-usage-limited" &&
+    !isWriteRefusal(noticeReason) &&
+    (presentation === "writable" ||
+      noticeReason === "queue-text-only" ||
+      noticeReason === "paused-queue-text-only")
+  )
+    return undefined;
   const refusalReason =
     writeRefusal?.reason ?? (presentation === "writable" && refused ? noticeReason : undefined);
   if (!outcome && isWriteRefusal(refusalReason)) {
@@ -245,7 +275,6 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
     return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
   }
   if (outcome) return outcome;
-  if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
   if (
     (refused && noticeReason === "antigravity-usage-limited") ||
     (observed.status === "idle" &&

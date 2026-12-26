@@ -66,6 +66,49 @@ describe("Antigravity composer shortcuts", () => {
     expect(screen.queryByText(/Antigravity app/)).toBeNull();
   });
 
+  it("keeps shallow direct send while fencing unsupported composer controls", () => {
+    state.session.capabilities = {
+      sessionId: "s",
+      supportTier: "shallow",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: {
+        send: { available: true },
+        stop: { available: false, reason: "shallow-support-operation-disabled" },
+        attachments: { available: false, reason: "shallow-support-operation-disabled" },
+        settings: { available: false, reason: "shallow-support-operation-disabled" },
+      },
+    };
+    render(<SessionReader />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
+  });
+
+  it("keeps direct send disabled while shallow capabilities are still being read", () => {
+    state.session = {
+      ...state.session,
+      capabilities: undefined,
+      capabilitiesLoading: true,
+    };
+    render(<SessionReader />);
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    expect(screen.getByText("State unverified")).toBeVisible();
+  });
+
+  it("explains the shallow operation refusal without exposing its code", () => {
+    state.session = {
+      ...state.session,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "shallow-support-operation-disabled",
+    };
+    render(<SessionReader />);
+    expect(screen.getByText(/direct conversation only/i)).toBeVisible();
+    expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
+  });
+
   it("keeps a verified zero-write refusal in Slot B and disables another send", () => {
     state.session = {
       ...state.session,

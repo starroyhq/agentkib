@@ -278,6 +278,12 @@ export {
   type ComposerDegradation,
 } from "./agents/session-degradation-slot";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
+export {
+  ANTIGRAVITY_SHALLOW_DISABLED_REASON,
+  ANTIGRAVITY_SHALLOW_SUPPORT_TIER,
+  antigravityCapabilitiesPending,
+  isAntigravityShallowCapabilities,
+} from "./agents/antigravity/shallow-support";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";
 export { DshBridgePanel } from "./agents/deepseek-harness/dsh-bridge-panel";

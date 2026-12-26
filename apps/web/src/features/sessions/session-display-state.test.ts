@@ -45,6 +45,25 @@ describe("session display state", () => {
       }).label,
     ).toBe("仅可查看");
   });
+  it("keeps the Antigravity header fenced while shallow capabilities are pending", () => {
+    expect(
+      sessionDisplayState({
+        ...state,
+        current: {
+          id: "agy",
+          agent: "antigravity",
+          workspace_id: "workspace",
+          availability: "readable",
+          archived: false,
+          sidechain: false,
+        },
+        selected: "agy",
+        capabilities: undefined,
+        capabilitiesLoading: true,
+        live: { ...state.live!, sessionId: "agy" },
+      }),
+    ).toMatchObject({ label: "正在检查状态", loading: true });
+  });
   it("keeps a settings-only write fence out of the conversation status", () => {
     const settings = {
       ...state,

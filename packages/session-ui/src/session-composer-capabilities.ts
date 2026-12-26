@@ -11,6 +11,10 @@ import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { resolveSessionProvider } from "./session-provider";
 import { nativeAppControlsSession } from "./agents/codex/settings-ownership";
 import { sessionModelSettings } from "./agents/session-model-settings";
+import {
+  antigravityCapabilitiesPending,
+  isAntigravityShallowCapabilities,
+} from "./agents/antigravity/shallow-support";
 
 export { observedClaudePermissionLabel } from "./agents/claude-code/permission-observation";
 
@@ -89,6 +93,7 @@ export function existingSessionComposerCapabilities({
   agent,
   access,
   legacyReads,
+  capabilitiesLoading,
 }: {
   capabilities?: SessionCapabilities;
   sessionId: string;
@@ -96,6 +101,7 @@ export function existingSessionComposerCapabilities({
   agent?: string;
   access?: Access;
   legacyReads: boolean;
+  capabilitiesLoading?: boolean;
 }) {
   const declaration = resolveSessionProvider(
     currentId === sessionId && currentId && agent ? { id: currentId, agent } : undefined,
@@ -105,6 +111,8 @@ export function existingSessionComposerCapabilities({
     capabilities,
     sessionId,
     legacyReads,
+    capabilitiesLoading,
+    agent,
     attachmentsGranted: access?.device?.attachments === true,
     provider: declaration && "models" in declaration ? declaration : undefined,
     slotsGranted:
@@ -123,6 +131,8 @@ export function sessionComposerCapabilities({
   settingsSlots,
   provider,
   slotsGranted = false,
+  capabilitiesLoading = false,
+  agent,
 }: {
   capabilities?: SessionCapabilities;
   sessionId: string;
@@ -131,8 +141,16 @@ export function sessionComposerCapabilities({
   settingsSlots?: Pick<SessionProviderCapabilities["create"], "modelPicker" | "permissionPicker">;
   provider?: SessionProviderCapabilities;
   slotsGranted?: boolean;
+  capabilitiesLoading?: boolean;
+  agent?: string;
 }) {
   const selectedCapabilities = capabilities?.sessionId === sessionId ? capabilities : undefined;
+  const shallowPending = antigravityCapabilitiesPending(
+    agent,
+    selectedCapabilities,
+    capabilitiesLoading,
+  );
+  const shallow = isAntigravityShallowCapabilities(selectedCapabilities);
   const legacyFallback = legacyReads && capabilities === undefined;
   const feature = (name: keyof SessionCapabilities["features"]) =>
     selectedCapabilities?.features[name];
@@ -146,42 +164,66 @@ export function sessionComposerCapabilities({
   const settingsWriteReason =
     feature("settings")?.available === false ? feature("settings")?.reason : undefined;
   const terminalModel = sessionModelSettings(provider)?.inTerminal(selectedCapabilities) === true;
-  const goalReadable = legacyFallback || goalFeatures.some((key) => feature(key)?.available);
-  const goalDraftOffered = feature("goal-draft")?.available === true;
+  const goalReadable =
+    !shallowPending &&
+    !shallow &&
+    (legacyFallback || goalFeatures.some((key) => feature(key)?.available));
+  const goalDraftOffered = !shallowPending && !shallow && feature("goal-draft")?.available === true;
   const resourcesReadable =
-    legacyFallback || !!(feature("resources")?.available || feature("context")?.available);
+    !shallowPending &&
+    !shallow &&
+    (legacyFallback || !!(feature("resources")?.available || feature("context")?.available));
 
   return {
     feature,
     settingsReadable:
       !settingsAccessDenied &&
+      !shallowPending &&
+      !shallow &&
       (legacyFallback ||
         !!(feature("settings-state")?.available || feature("settings")?.available)),
-    settingsWritable: feature("settings")?.available === true,
+    settingsWritable: !shallowPending && !shallow && feature("settings")?.available === true,
     settingsReadOnly:
       settingsWriteReason === "follower-operation-unverified" ||
       settingsWriteReason === "native-operation-not-integrated" ||
       settingsWriteReason === "open-in-original-client",
     terminalModel,
     canOpenTerminalModel:
-      !settingsAccessDenied && slotsGranted && feature("open-model-picker")?.available === true,
+      !shallowPending &&
+      !shallow &&
+      !settingsAccessDenied &&
+      slotsGranted &&
+      feature("open-model-picker")?.available === true,
     settingsAccessDenied,
     settingsReadReason,
-    modelRegistered: (provider?.composer?.modelPicker ?? settingsSlots?.modelPicker) === true,
+    modelRegistered:
+      !shallowPending &&
+      !shallow &&
+      (provider?.composer?.modelPicker ?? settingsSlots?.modelPicker) === true,
     permissionRegistered:
+      !shallowPending &&
+      !shallow &&
       (provider?.composer?.permissionPicker ?? settingsSlots?.permissionPicker) === true,
     reservesModelSlot:
-      !settingsAccessDenied && (slots?.modelPicker ?? settingsSlots?.modelPicker) === true,
+      !shallowPending &&
+      !shallow &&
+      !settingsAccessDenied &&
+      (slots?.modelPicker ?? settingsSlots?.modelPicker) === true,
     reservesPermissionSlot:
+      !shallowPending &&
+      !shallow &&
       !settingsAccessDenied &&
       (slots?.permissionPicker ?? settingsSlots?.permissionPicker) === true,
     goalReadable,
     goalDraftOffered,
-    goalOffered: slots?.goal === true || goalReadable || goalDraftOffered,
-    planOffered: slots?.plan === true,
+    goalOffered:
+      !shallowPending && !shallow && (slots?.goal === true || goalReadable || goalDraftOffered),
+    planOffered: !shallowPending && !shallow && slots?.plan === true,
     resourcesReadable,
-    resourcesOffered: slots?.workspaceResources === true || resourcesReadable,
-    attachmentOffered: slots?.attachments === true || legacyFallback || attachments,
-    attachmentAllowed: attachments && attachmentsGranted,
+    resourcesOffered:
+      !shallowPending && !shallow && (slots?.workspaceResources === true || resourcesReadable),
+    attachmentOffered:
+      !shallowPending && !shallow && (slots?.attachments === true || legacyFallback || attachments),
+    attachmentAllowed: !shallowPending && !shallow && attachments && attachmentsGranted,
   };
 }

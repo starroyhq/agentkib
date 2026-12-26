@@ -76,6 +76,10 @@ import { sessionDeleteDetail } from "../../agents/session-delete-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
 import { useQueueReadAccess } from "./queue-read-access";
+import {
+  antigravityCapabilitiesPending,
+  isAntigravityShallowCapabilities,
+} from "../../agents/antigravity/shallow-support";
 
 type ActionFields = Omit<
   Partial<SessionActionBody>,
@@ -97,6 +101,7 @@ type SessionToolsSession = {
   selected: string;
   client: WebClient;
   capabilities?: SessionCapabilities;
+  capabilitiesLoading?: boolean;
   runSessionAction(
     action: SessionAction,
     fields?: ActionFields,
@@ -163,6 +168,9 @@ export function SessionTools({
   const agentCopy = sessionAgentCopy[locale];
   const archiveCopy = archiveQueueCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
+  const shallowUiBlocked =
+    isAntigravityShallowCapabilities(capabilities) ||
+    antigravityCapabilitiesPending(current?.agent, capabilities, session.capabilitiesLoading);
   const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
   const lan = client?.connection?.type === "lan-http";
   const registeredQueue = sessionQueuePlacement(
@@ -178,13 +186,16 @@ export function SessionTools({
   const queueAgent = operationsQueue?.agent;
   // LAN Codex capabilities only grant queue actions for this device's own waiting item.
   const lanWaitQueue = lan && operationsQueue?.connection === "native-app";
-  const queueReadable = lanWaitQueue
-    ? access?.status === "approved" &&
-      access.device?.send === true &&
-      capabilities?.sessionId === selected &&
-      capabilities.features["queue-list"]?.available === true
-    : canReadSessionQueue(operationsQueue, selected, capabilities, access);
+  const queueReadable =
+    !shallowUiBlocked &&
+    (lanWaitQueue
+      ? access?.status === "approved" &&
+        access.device?.send === true &&
+        capabilities?.sessionId === selected &&
+        capabilities.features["queue-list"]?.available === true
+      : canReadSessionQueue(operationsQueue, selected, capabilities, access));
   const queuePermitted =
+    !shallowUiBlocked &&
     !!operationsQueue &&
     (lanWaitQueue
       ? access?.status === "approved" && access.device?.send === true

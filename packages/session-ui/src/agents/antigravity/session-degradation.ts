@@ -6,6 +6,7 @@ import type {
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionWriteRefusal } from "../../conversation/sessions/session-control-notice";
+import { ANTIGRAVITY_SHALLOW_DISABLED_REASON } from "./shallow-support";
 
 export type SessionDegradationDraft = {
   text: string;
@@ -168,7 +169,9 @@ type Source = {
 };
 
 export function antigravitySettingsRefusal(locale: InteractionLocale, reason?: string) {
-  return isWriteRefusal(reason) ? antigravityDegradationCopy[locale].settingsUnverified : undefined;
+  return isWriteRefusal(reason) || reason === ANTIGRAVITY_SHALLOW_DISABLED_REASON
+    ? antigravityDegradationCopy[locale].settingsUnverified
+    : undefined;
 }
 
 export function antigravitySendOutcome({
@@ -208,7 +211,7 @@ export function antigravityWritePresentation({
   }
   if (
     observed &&
-    capability?.features.send &&
+    capability?.features.send?.available === true &&
     (!observed.runtimeBootId ||
       !capability.runtimeBootId ||
       observed.runtimeBootId === capability.runtimeBootId)

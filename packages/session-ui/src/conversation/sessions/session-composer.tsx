@@ -138,6 +138,7 @@ export function SessionComposer({
     runSessionAction,
     controlReady,
     capabilities,
+    capabilitiesLoading,
     canSend: sessionCanSend,
     canStop: sessionCanStop,
     busy,
@@ -171,8 +172,11 @@ export function SessionComposer({
     }).canSend;
   const degradedReadOnly = degradation?.state.kind === "replacement";
   const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
-  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled && !degradedWriteBlocked;
-  const canStop = sessionCanStop && !providerDisabled && !degradedWriteBlocked;
+  const shallowCapabilitiesPending =
+    current?.agent === "antigravity" && !!capabilitiesLoading && !capabilities;
+  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !shallowCapabilitiesPending;
+  const canSend = (sessionCanSend || workspaceResume) && writeAvailable;
+  const canStop = sessionCanStop && writeAvailable;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   const sendOutcomePending = false; // U118 keeps the composer available after unknown outcomes.
   const reason = (code?: string | null) =>
@@ -313,6 +317,7 @@ export function SessionComposer({
     agent: current?.agent,
     currentId: current?.id,
     capabilities,
+    capabilitiesLoading,
     sessionId: selected,
     legacyReads: current?.agent === "codex" && typeof client.sessionCapabilities !== "function",
   });

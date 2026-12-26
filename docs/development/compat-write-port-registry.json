@@ -75,7 +75,7 @@
       "version": "0.41.x+",
       "callPoint": {
         "file": "packages/backend/src/sessions/queue-store-commit.ts",
-        "symbol": "queueCommandIntent"
+        "symbol": "beginQueueStoreCommit"
       },
       "allow": {
         "witness": {
@@ -144,7 +144,7 @@
       "version": "0.41.x+",
       "callPoint": {
         "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",
-        "symbol": "writeDispatchProjection"
+        "symbol": "commitWorkerDispatchQueueSettlement"
       },
       "allow": {
         "witness": {
@@ -184,29 +184,6 @@
         }
       },
       "retirement": "Retire legacy transfer readers only after cross-device, cross-boot and unknown-result transfer mutants fail at the production transfer entry."
-    },
-    {
-      "id": "worker-review-ledger",
-      "version": "0.41.x+",
-      "callPoint": {
-        "file": "packages/backend/src/worker-review/ledger.ts",
-        "symbol": "reviewDispatchUnsettled"
-      },
-      "allow": {
-        "witness": {
-          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
-          "anchor": "lets the current report attempt settle while fencing both sessions from new attempts",
-          "entry": "pumps.start"
-        }
-      },
-      "withhold": {
-        "witness": {
-          "file": "apps/desktop/test/orchestration-lead-transfer.test.ts",
-          "anchor": "releases the transfer fence at the deadline while a report is still sending",
-          "entry": "pumps.finish"
-        }
-      },
-      "retirement": "Remove old review compatibility only after an unsettled review cannot obtain a second production dispatch permit."
     },
     {
       "id": "antigravity-native-frame",
@@ -259,7 +236,7 @@
       "version": "0.41.x+",
       "callPoint": {
         "file": "packages/backend/src/agents/dsh/dsh-queue-migration.ts",
-        "symbol": "migrateDshQueue"
+        "symbol": "recordMigrationRoot"
       },
       "allow": {
         "witness": {

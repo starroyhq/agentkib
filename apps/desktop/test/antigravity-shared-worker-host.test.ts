@@ -2719,9 +2719,11 @@ it("runs the captured dispatch fingerprint through the production observed windo
   const live = await f.live(sessionId);
   const observed = fleet.provider.observedHistory(sessionId, live);
   expect(observed).toBeDefined();
-  const item = observed!.items.find((row) => row.kind === "agent-message");
+  const item = observed!.items.find(
+    (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
+  );
   expect(item).toBeDefined();
-  expect(item!.content).toBe("Production reply");
+  expect(item!.content).toBe("Production observed task");
 });
 
 it("fails closed when the real Worker dispatch request is removed", async () => {

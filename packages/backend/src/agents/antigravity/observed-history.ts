@@ -163,10 +163,7 @@ export type ObservedHistoryReader = (
   live: Item,
 ) => ReturnType<typeof providerObservedRecord>;
 
-export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(
-  attachments: { get(id: string): TRecord | undefined },
-  dataDir: string,
-  runtimeBootId: string,
+export function observedHistoryReader<TRecord extends Parameters<typeof observeProviderHistory>[0]>(attachments: { get(id: string): TRecord | undefined }, runtimeBootId: string,
   verify: (id: string, record: TRecord) => void,
 ): ObservedHistoryReader {
   return (id, live) => {

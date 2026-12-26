@@ -218,7 +218,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
     this.#observedHistory = observedHistory.observedHistoryReader(
       this.#attachments,
-      host.dataDir,
       host.runtimeBootId,
       (id, record) => this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
     );
@@ -1315,6 +1314,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? await prepare(record.runner.client.compatibility?.promptAttachments)
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
+        record.runner.setObservedInput((id, text) =>
+          observedHistory.observedAntigravityInput(this.host.dataDir, request.sessionId, id, text)
+            ?.content,
+        );
         await record.runner.send(
           prompt,
           writeRevision(),

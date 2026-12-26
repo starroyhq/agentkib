@@ -249,6 +249,9 @@ export class D4ChainRecorder {
     const missing: D4Node[] = [];
     const first = events.find((event) => event.node === "intent") as D4Intent | undefined;
     if (!first) return this.#failure(events, "intent", "missing intent");
+    if (!first.intentId) mismatches.push(mismatch("intent", "intentId", "present", first.intentId));
+    if (!first.payloadHash)
+      mismatches.push(mismatch("intent", "payloadHash", "present", first.payloadHash));
     if (expected.action && first.action !== expected.action)
       mismatches.push(mismatch("intent", "action", expected.action, first.action));
     if (expected.terminal === "manual-hold") {
@@ -267,6 +270,8 @@ export class D4ChainRecorder {
       return this.#finish(events, missing, mismatches, "manual-hold");
     }
     const hasQueue = events.some((event) => event.node === "queue-admission");
+    const hasRequest = events.some((event) => event.node === "request");
+    const hasAttempt = events.some((event) => event.node === "dispatch-attempt");
     const required: D4Node[] = ["intent", "d-root"];
     if (hasQueue) required.push("queue-admission", "queue-item");
     if (hasQueue) {
@@ -278,8 +283,34 @@ export class D4ChainRecorder {
     for (const node of required)
       if (!events.some((event) => event.node === node)) missing.push(node);
 
+    for (const node of [
+      "d-root",
+      "queue-admission",
+      "queue-item",
+      "request",
+      "dispatch-attempt",
+      "native-frame",
+      "receipt",
+      "settlement",
+    ] as D4Node[]) {
+      const count = events.filter((event) => event.node === node).length;
+      if (count > 1) mismatches.push(mismatch(node, "count", 1, count));
+    }
+
+    if (expected.terminal === "queued" && !hasQueue)
+      mismatches.push(mismatch("queue-admission", "branch", "queue", "direct"));
+    if (hasQueue && hasRequest)
+      mismatches.push(mismatch("request", "branch", "queue dispatch", "direct request"));
+    if (!hasQueue && hasAttempt)
+      mismatches.push(mismatch("dispatch-attempt", "branch", "direct request", "queue attempt"));
+    if (hasQueue && expected.terminal === "queued" && hasAttempt)
+      mismatches.push(
+        mismatch("dispatch-attempt", "terminal", "queued without dispatch", "dispatched"),
+      );
+
     const root = events.find((event) => event.node === "d-root");
     if (root) {
+      if (!root.rootId) mismatches.push(mismatch("d-root", "rootId", "present", root.rootId));
       for (const field of rootFields) {
         if (!root.rootEvidence?.[field])
           mismatches.push(mismatch("d-root", `evidence.${field}`, "present", undefined));
@@ -289,12 +320,21 @@ export class D4ChainRecorder {
     for (const event of events) {
       if (event.node !== "intent" && event.payloadHash && event.payloadHash !== payloadHash)
         mismatches.push(mismatch(event.node, "payloadHash", payloadHash, event.payloadHash));
+      if (event.node !== "intent" && event.node !== "manual-hold") {
+        if (!event.rootId) mismatches.push(mismatch(event.node, "rootId", "present", event.rootId));
+        else if (root?.rootId && event.rootId !== root.rootId)
+          mismatches.push(mismatch(event.node, "rootId", root.rootId, event.rootId));
+      }
     }
     const request = events.find(
       (event) => event.node === "request" || event.node === "dispatch-attempt",
     );
-    for (const event of events.filter((item) => item.requestId && request)) {
-      if (event.requestId !== request!.requestId)
+    for (const event of events.filter((item) =>
+      ["request", "dispatch-attempt", "native-frame", "receipt", "settlement"].includes(item.node),
+    )) {
+      if (!event.requestId)
+        mismatches.push(mismatch(event.node, "requestId", "present", event.requestId));
+      else if (request?.requestId && event.requestId !== request.requestId)
         mismatches.push(mismatch(event.node, "requestId", request!.requestId, event.requestId));
     }
     const nativeFrame = events.find((event) => event.node === "native-frame");
@@ -302,34 +342,52 @@ export class D4ChainRecorder {
     if (frames.length > 1) mismatches.push(mismatch("native-frame", "count", 1, frames.length));
     const receipts = events.filter((event) => event.node === "receipt");
     const receipt = receipts[0];
-    if (request && nativeFrame && request.seq >= nativeFrame.seq)
-      mismatches.push(
-        mismatch("native-frame", "sequence", `${request.node} before native-frame`, {
-          requestSeq: request.seq,
-          frameSeq: nativeFrame.seq,
-        }),
-      );
-    if (nativeFrame && receipt && nativeFrame.seq >= receipt.seq)
-      mismatches.push(
-        mismatch("receipt", "sequence", "native-frame before receipt", {
-          frameSeq: nativeFrame.seq,
-          receiptSeq: receipt.seq,
-        }),
-      );
-    if (request && receipt && request.seq >= receipt.seq)
-      mismatches.push(
-        mismatch("receipt", "sequence", `${request.node} before receipt`, {
-          requestSeq: request.seq,
-          receiptSeq: receipt.seq,
-        }),
-      );
+    for (const event of receipts) {
+      if (!event.status) mismatches.push(mismatch("receipt", "status", "present", event.status));
+    }
+    const settlement = events.find((event) => event.node === "settlement");
+    const sequenceEdges: readonly [D4Node, D4Node][] = [
+      ["intent", "d-root"],
+      ...(hasQueue
+        ? [
+            ["d-root", "queue-admission"],
+            ["queue-admission", "queue-item"],
+            ...(expected.terminal !== "queued"
+              ? [
+                  ["queue-item", "dispatch-attempt"],
+                  ["dispatch-attempt", "native-frame"],
+                ]
+              : []),
+          ]
+        : [
+            ["d-root", "request"],
+            ["request", "native-frame"],
+          ]),
+      ...(expected.terminal !== "queued" ? [["native-frame", "receipt"]] : []),
+      ...(expected.terminal === "success" || expected.terminal === "rollback"
+        ? [["receipt", "settlement"]]
+        : []),
+    ];
+    for (const [beforeNode, afterNode] of sequenceEdges) {
+      const before = events.find((event) => event.node === beforeNode);
+      const after = events.find((event) => event.node === afterNode);
+      if (before && after && before.seq >= after.seq)
+        mismatches.push(
+          mismatch(afterNode, "sequence", `${beforeNode} before ${afterNode}`, {
+            beforeSeq: before.seq,
+            afterSeq: after.seq,
+          }),
+        );
+    }
+    if (nativeFrame && !nativeFrame.frameId)
+      mismatches.push(mismatch("native-frame", "frameId", "present", nativeFrame.frameId));
     if (nativeFrame && receipt && receipt.frameId !== nativeFrame.frameId)
       mismatches.push(mismatch("receipt", "frameId", nativeFrame.frameId, receipt.frameId));
     if (receipts.length > 1) mismatches.push(mismatch("receipt", "count", 1, receipts.length));
     const queueEvents = events.filter(
       (event) =>
         ["queue-admission", "queue-item", "dispatch-attempt"].includes(event.node) ||
-        (event.node === "settlement" && event.queueItemId !== undefined),
+        (hasQueue && event.node === "settlement"),
     );
     const queueItem = queueEvents.find((event) => event.queueItemId)?.queueItemId;
     const originRequest = events.find((event) => event.originRequestId)?.originRequestId;
@@ -361,7 +419,6 @@ export class D4ChainRecorder {
           mismatches.push(mismatch(event.node, "attemptId", attempt, event.attemptId));
       }
     }
-    const settlement = events.find((event) => event.node === "settlement");
     if (expected.terminal === "unknown") {
       if (!receipt || !["unknown", "outcome-unknown"].includes(receipt.status ?? ""))
         mismatches.push(mismatch("receipt", "status", "unknown", receipt?.status));

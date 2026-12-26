@@ -216,6 +216,119 @@ describe("D4 total chain recorder", () => {
     );
   });
 
+  it("rejects queue settlement without a queue item identifier", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: "settlement-without-item",
+      action: "queue-add",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-settlement-without-item",
+      evidence: rootEvidence,
+    });
+    const admission = recorder.recordQueueAdmission(root, {
+      queueItemId: "item-settlement-without-item",
+      originRequestId: "origin-settlement-without-item",
+      edition: "edition-1",
+    });
+    recorder.recordQueueItem(admission, {
+      queueItemId: "item-settlement-without-item",
+      edition: "edition-1",
+    });
+    const attempt = recorder.recordDispatchAttempt(admission, {
+      attemptId: "attempt-settlement-without-item",
+      requestId: "request-settlement-without-item",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(attempt, {
+      requestId: "request-settlement-without-item",
+      frameId: "frame-settlement-without-item",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: "request-settlement-without-item",
+      frameId: "frame-settlement-without-item",
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, {
+      requestId: "request-settlement-without-item",
+      status: "committed",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("settlement");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "settlement", field: "queueItemId" }),
+      ]),
+    );
+  });
+
+  it("rejects a queue item recorded before its admission", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: "item-before-admission",
+      action: "queue-add",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-item-before-admission",
+      evidence: rootEvidence,
+    });
+    const item = recorder.recordQueueItem(
+      { ...root, queueItemId: "item-before-admission", originRequestId: "origin-before-admission" },
+      { queueItemId: "item-before-admission", edition: "edition-1" },
+    );
+    recorder.recordQueueAdmission(root, {
+      queueItemId: item.queueItemId!,
+      originRequestId: item.originRequestId!,
+      edition: "edition-1",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "queued" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("queue-item");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ node: "queue-item", field: "sequence" })]),
+    );
+  });
+
+  it("rejects settlement recorded before its receipt", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: "settlement-before-receipt",
+      action: "direct-send",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-settlement-before-receipt",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "request-settlement-before-receipt",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: "request-settlement-before-receipt",
+      frameId: "frame-settlement-before-receipt",
+      payloadHash: intent.payloadHash!,
+    });
+    recorder.recordSettlement(frame, {
+      requestId: "request-settlement-before-receipt",
+      status: "committed",
+    });
+    recorder.recordReceipt(frame, {
+      requestId: "request-settlement-before-receipt",
+      frameId: "frame-settlement-before-receipt",
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("settlement");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ node: "settlement", field: "sequence" })]),
+    );
+  });
+
   it("rejects a receipt tied to a different native frame", () => {
     const recorder = new D4ChainRecorder();
     const intent = recorder.recordIntent({ intentId: "frame-mismatch", action: "direct-send" });

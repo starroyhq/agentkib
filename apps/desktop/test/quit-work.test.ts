@@ -637,6 +637,7 @@ describe("explicit desktop quit work", () => {
     claimManagedCommand(directory, id, session.sessionId, "fixture", "desktop-local", {
       operation: "send",
       executionMode: "claude-managed",
+      runtimeBootId: "fixture-boot",
     });
     dispatchManagedCommand(directory, id);
     finishManagedCommand(directory, id, { accepted: true });
@@ -742,6 +743,7 @@ describe("explicit desktop quit work", () => {
             operation: "send",
             executionMode: "claude-managed",
             workspaceId: "workspace",
+            runtimeBootId: "fixture-boot",
           });
           dispatchManagedCommand(directory, id);
           return "unknown";

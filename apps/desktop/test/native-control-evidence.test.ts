@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { REMOTE_ERROR_CODES, parseRemoteErrorCode } from "@agentkib/runtime-protocol";
 import { readClaudeDeliveredInputs } from "../../../packages/backend/src/agents/claude/claude-input-delivery";
 import { MAX_CLAUDE_TAIL_BYTES } from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
@@ -21,10 +21,7 @@ import {
   finishManagedCommand,
   replayManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
-import {
-  consumeTransitionPermit,
-  transitionAuthority,
-} from "../../../packages/backend/src/sessions/transition-authority";
+import * as transitionAuthorityModule from "../../../packages/backend/src/sessions/transition-authority";
 import {
   claudePromptRecorded,
   codexPromptRecorded,
@@ -298,21 +295,48 @@ it.each([
   },
 );
 
-it("consumes a completion permit once and rejects a second consume without changing the write count", () => {
-  const decision = transitionAuthority({
-    kind: "control-receipt-commit",
-    subject: "stop-completion-test",
-    inTransaction: true,
-    ownerMatches: true,
-  });
-  if (decision.effect !== "allow-control-receipt-commit") throw new Error("permit missing");
-  let writes = 0;
-  consumeTransitionPermit(decision.permit, "settle", "stop-completion-test", ["command:receipt"]);
-  writes++;
-  expect(() =>
-    consumeTransitionPermit(decision.permit, "settle", "stop-completion-test", ["command:receipt"]),
-  ).toThrow("transition-permit-mismatch");
-  expect(writes).toBe(1);
+it("consumes the real completion permit once and rejects a second consume without another write", () => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "session-a";
+  const turnId = "turn-a";
+  const evidence = {
+    operation: "stop",
+    workspaceId: "workspace-a",
+    executionMode: "codex-managed",
+    turnId,
+  };
+  const accepted = { accepted: true, completed: false, runtimeBootId: randomUUID() };
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, evidence);
+  dispatchManagedCommand(dataDir, requestId);
+  finishManagedCommand(dataDir, requestId, accepted);
+  const candidate = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isAcceptedStopAwaitingCompletion(candidate)) throw new Error("expected an accepted stop");
+  let consumed: transitionAuthorityModule.TransitionPermit | undefined;
+  const original = transitionAuthorityModule.consumeTransitionPermit;
+  const spy = vi
+    .spyOn(transitionAuthorityModule, "consumeTransitionPermit")
+    .mockImplementation((permit, ...args) => {
+      consumed = permit;
+      return original(permit, ...args);
+    });
+  try {
+    expect(completeAcceptedStopReceipt(dataDir, deviceId, candidate)).toMatchObject({
+      completionObserved: true,
+      ack: { completed: true, completionObserved: true, turnId },
+    });
+    expect(consumed).toBeDefined();
+    expect(() => original(consumed!, "settle", consumed!.objectId, ["command:receipt"])).toThrow(
+      "transition-permit-mismatch",
+    );
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+      completionObserved: true,
+    });
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 it.each([

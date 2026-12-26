@@ -23,3 +23,9 @@
 新增一次性结算许可回归。首次消费后再次消费同一许可固定抛出 `transition-permit-mismatch`，写计数保持 1。移除首次 `consumeTransitionPermit` 的变异转红，证明常跑 oracle 能感知许可消费缺失。
 
 对 Desktop 2/2 的历史失败进一步核验，日志是共享宿主 ACP request outcome unknown 与健康第二次发送被拒，未出现 `Invalid ACP JSON value`。该签名与 #1243 的旧 JSON 噪声不同，属于既有 AGY 共享宿主时序波动，已留给独立 flake 案处理。
+
+## #1247 微修 2：真实完成路径许可消费证明
+
+此前二次消费用例直接构造许可，未证明 `completeAcceptedStopReceipt` 真正消费许可。现改为真实 ledger 夹具：创建、派发并完成一个 accepted stop，调用真实完成观察入口，由 spy 捕获该入口内部签发并消费的许可，再对同一许可发起第二次消费。第二次消费被 `transition-permit-mismatch` 拒绝，回执仍保持已完成。移除生产路径内的 `consumeTransitionPermit` 后该用例转红。
+
+Windows ARM64 失败已定性为单次 Vitest worker 异常退出，退出码 `3221226356`（`0xC0000374`，Windows heap corruption）。同一作业此前 33 个文件、1207 个测试已通过，未见产品断言失败。

@@ -41,7 +41,16 @@ function testWitness(source, witness) {
       const body = source.slice(match.index, index + 1);
       const escapedEntry = witness.entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const entryPattern = new RegExp(`\\b${escapedEntry}\\s*\\(`);
-      return entryPattern.test(body) && /\b(?:expect|assert)\s*\(/.test(body);
+      const entryRoot = witness.entry.split(".", 1)[0];
+      const escapedRoot = entryRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const localFunction = new RegExp(
+        `(?:function\\s+${escapedRoot}\\s*\\(|(?:const|let|var)\\s+${escapedRoot}\\s*=\\s*(?:async\\s*)?\\()`,
+      );
+      return (
+        entryPattern.test(body) &&
+        !localFunction.test(body) &&
+        /\b(?:expect|assert)\s*\(/.test(body)
+      );
     }
   }
   return false;
@@ -129,6 +138,35 @@ function canonicalPhysicalRows(rows) {
     else byId.set(physicalId, { physicalId, row, evidenceSources: [row.source] });
   }
   return [...byId.values()];
+}
+
+export function phaseForReport({
+  physicalErrors = [],
+  unclassified = 0,
+  registryOutsideReverse = [],
+  registryOnly = [],
+  missingPermits = 0,
+  classification,
+  drift,
+}) {
+  const stage =
+    physicalErrors.length ||
+    unclassified ||
+    registryOutsideReverse.length ||
+    registryOnly.length ||
+    missingPermits
+      ? "G0"
+      : classification.violation ||
+          classification.legacyRegistered ||
+          drift.missing.length ||
+          drift.stale.length
+        ? "G1"
+        : "G2";
+  return {
+    current: stage,
+    green: stage === "G2",
+    next: stage === "G0" ? "G1" : stage === "G1" ? "G2" : "H3",
+  };
 }
 
 function physicalReport(registry, physical, reverse) {
@@ -234,21 +272,15 @@ function physicalReport(registry, physical, reverse) {
       transitionWritePorts.filter((port) => port.disposition === disposition).length,
     ]),
   );
-  const stage =
-    physical.errors.length ||
-    physicalOnly.unclassified ||
-    registryOutsideReverse.length ||
-    [...registryKeys].some((entry) => !physicalKeys.has(entry)) ||
-    reverse.drift.missingPermits.length
-      ? "G0"
-      : classification.violation ||
-          classification.legacyRegistered ||
-          classification.migrated ||
-          classification.retired ||
-          reverse.drift.missing.length ||
-          reverse.drift.stale.length
-        ? "G1"
-        : "G2";
+  const phase = phaseForReport({
+    physicalErrors: physical.errors,
+    unclassified: physicalOnly.unclassified,
+    registryOutsideReverse,
+    registryOnly: [...registryKeys].filter((entry) => !physicalKeys.has(entry)),
+    missingPermits: reverse.drift.missingPermits.length,
+    classification,
+    drift: reverse.drift,
+  });
   return {
     rawRows: physical.rows.length,
     canonicalRows: canonical.length,
@@ -266,11 +298,7 @@ function physicalReport(registry, physical, reverse) {
     registryOnly: [...registryKeys].filter((entry) => !physicalKeys.has(entry)),
     classification,
     registryMembers: Object.fromEntries(canonicalByRegistry),
-    phase: {
-      current: stage,
-      green: stage === "G2",
-      next: stage === "G0" ? "G1" : stage === "G1" ? "G2" : "H3",
-    },
+    phase,
     drift: reverse.drift,
   };
 }

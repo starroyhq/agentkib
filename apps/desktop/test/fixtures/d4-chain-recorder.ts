@@ -269,7 +269,7 @@ export class D4ChainRecorder {
       if (writes.length) mismatches.push(mismatch("manual-hold", "writes", 0, writes.length));
       return this.#finish(events, missing, mismatches, "manual-hold");
     }
-    const hasQueue = events.some((event) => event.node === "queue-admission");
+    const hasQueue = events.some((event) => ["queue-admission", "queue-item"].includes(event.node));
     const hasRequest = events.some((event) => event.node === "request");
     const hasAttempt = events.some((event) => event.node === "dispatch-attempt");
     const required: D4Node[] = ["intent", "d-root"];
@@ -284,6 +284,7 @@ export class D4ChainRecorder {
       if (!events.some((event) => event.node === node)) missing.push(node);
 
     for (const node of [
+      "intent",
       "d-root",
       "queue-admission",
       "queue-item",
@@ -307,6 +308,21 @@ export class D4ChainRecorder {
       mismatches.push(
         mismatch("dispatch-attempt", "terminal", "queued without dispatch", "dispatched"),
       );
+    if (first.action === "queue-dispatch" && expected.terminal === "queued")
+      mismatches.push(mismatch("dispatch-attempt", "terminal", "queue dispatch", "queued"));
+    if (first.action === "queue-add" && expected.terminal !== "queued")
+      mismatches.push(mismatch("intent", "action", "queue-dispatch", first.action));
+    if (expected.terminal === "queued") {
+      const firstForbidden = events.find((event) =>
+        ["request", "dispatch-attempt", "native-frame", "receipt", "settlement"].includes(
+          event.node,
+        ),
+      );
+      if (firstForbidden)
+        mismatches.push(
+          mismatch(firstForbidden.node, "branch", "queued without dispatch", "dispatched"),
+        );
+    }
 
     const root = events.find((event) => event.node === "d-root");
     if (root) {
@@ -318,8 +334,15 @@ export class D4ChainRecorder {
     }
     const payloadHash = first.payloadHash;
     for (const event of events) {
-      if (event.node !== "intent" && event.payloadHash && event.payloadHash !== payloadHash)
-        mismatches.push(mismatch(event.node, "payloadHash", payloadHash, event.payloadHash));
+      if (
+        event.node !== "intent" &&
+        ["d-root", "request", "dispatch-attempt", "native-frame", "receipt"].includes(event.node)
+      ) {
+        if (!event.payloadHash)
+          mismatches.push(mismatch(event.node, "payloadHash", "present", event.payloadHash));
+        else if (event.payloadHash !== payloadHash)
+          mismatches.push(mismatch(event.node, "payloadHash", payloadHash, event.payloadHash));
+      }
       if (event.node !== "intent" && event.node !== "manual-hold") {
         if (!event.rootId) mismatches.push(mismatch(event.node, "rootId", "present", event.rootId));
         else if (root?.rootId && event.rootId !== root.rootId)
@@ -391,6 +414,7 @@ export class D4ChainRecorder {
     );
     const queueItem = queueEvents.find((event) => event.queueItemId)?.queueItemId;
     const originRequest = events.find((event) => event.originRequestId)?.originRequestId;
+    const edition = queueEvents.find((event) => event.mutation)?.mutation;
     for (const event of queueEvents) {
       if (!event.queueItemId)
         mismatches.push(mismatch(event.node, "queueItemId", "present", event.queueItemId));
@@ -405,6 +429,12 @@ export class D4ChainRecorder {
           mismatches.push(
             mismatch(event.node, "originRequestId", originRequest, event.originRequestId),
           );
+      }
+      if (["queue-admission", "queue-item"].includes(event.node)) {
+        if (!event.mutation)
+          mismatches.push(mismatch(event.node, "edition", "present", event.mutation));
+        else if (edition && event.mutation !== edition)
+          mismatches.push(mismatch(event.node, "edition", edition, event.mutation));
       }
     }
     const attempts = events.filter((event) =>
@@ -424,6 +454,11 @@ export class D4ChainRecorder {
         mismatches.push(mismatch("receipt", "status", "unknown", receipt?.status));
       if (settlement) mismatches.push(mismatch("settlement", "count", 0, 1));
     }
+    if (
+      (expected.terminal === "success" || expected.terminal === "rollback") &&
+      (!receipt || ["unknown", "outcome-unknown"].includes(receipt.status ?? ""))
+    )
+      mismatches.push(mismatch("receipt", "status", "known outcome", receipt?.status));
     if (expected.terminal === "rollback" && settlement?.status !== "rolled-back")
       mismatches.push(mismatch("settlement", "status", "rolled-back", settlement?.status));
     if (expected.terminal === "success" && settlement?.status !== "committed")

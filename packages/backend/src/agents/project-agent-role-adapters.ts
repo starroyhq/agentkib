@@ -204,12 +204,13 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
         });
       case "antigravity":
         return sources.web(async (owner) => {
+          const provider = owner.antigravitySessionProvider() as AntigravitySessionProvider;
+          if (provider.supportTier === "shallow") return refused(codes.workerAgentUnsupported);
           if (lead)
             return {
               executionSide: "agentkib",
               reason: owner.antigravityLeadCapable(id) ? undefined : codes.leadNotControllable,
             };
-          const provider = owner.antigravitySessionProvider() as AntigravitySessionProvider;
           const observedRefusal =
             purpose === "observe" ? provider.observedWorkerRefusal(id, live) : undefined;
           const { reason, verifyAssignment } =

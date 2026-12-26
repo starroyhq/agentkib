@@ -27,6 +27,7 @@ import {
   AntigravityWorkerAdmission,
 } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
+import { assertAntigravityShallowControl } from "./sessions/antigravity-shallow-support";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
 import { readManagedCatalogRecord, type ManagedRecord } from "./agents/codex/managed-records";
 import {
@@ -159,19 +160,15 @@ export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
   readonly sessionProviders: SessionProviderRegistry;
   readonly providerSettings: ProviderPolicyControl;
-
   codexSessionProvider(): CodexSessionProvider {
     return this.#codex;
   }
-
   claudeSessionProvider(): SessionProviders["claude-code"] {
     return this.claudeProvider;
   }
-
   devinSessionProvider(): DevinSessionProvider {
     return this.#devin;
   }
-
   async reconcileWorkerRestart(lease: WorkerRestartLease): Promise<boolean> {
     const providers = {
       "claude-managed": this.claudeProvider,
@@ -181,11 +178,9 @@ export class WebReadRequests {
     };
     return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
   }
-
   antigravitySessionProvider() {
     return this.#antigravity;
   }
-
   #controlSessions = new Map<string, { count: number; observed: boolean }>();
   #laneObserver?: LaneObserver;
   readonly #serialQueue: SerialSessionQueue;
@@ -204,7 +199,6 @@ export class WebReadRequests {
     result: ConversationReadResult,
     options: { turnStartedAt: string },
   ) => void;
-
   constructor(
     readonly store: BackendStore,
     readonly sessions: SessionReaders,
@@ -395,12 +389,10 @@ export class WebReadRequests {
   close(): void {
     void this.closeAsync().catch(() => undefined);
   }
-
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
   readFollowerSnapshot(sessionId: string) {
     return this.#codex.readFollowerSnapshot(sessionId);
   }
-
   closeAsync(): Promise<void> {
     if (this.#closing) return this.#closing;
     this.#shuttingDown = true;
@@ -731,6 +723,8 @@ export class WebReadRequests {
       if (!isObject(value) || typeof value.sessionId !== "string") return this.#codex.queue(value);
       const target = this.#serialQueueTarget(value.sessionId);
       if (!target) return this.#codex.queue(value);
+      if (this.#sessionProviderForSession(value.sessionId)?.supportTier === "shallow")
+        throw new Error("shallow-support-operation-disabled");
       const deviceId = typeof value.deviceId === "string" ? value.deviceId : undefined;
       const queue = this.#serialQueue.listForDevice(value.sessionId, 100, deviceId);
       if (target.agent !== "antigravity" || this.#antigravity.acpEnabled) return queue;
@@ -745,14 +739,19 @@ export class WebReadRequests {
   }
 
   managedDelete(value: unknown) {
-    return this.#runOperation(() =>
-      managedDeleteWithReceipt(
+    return this.#runOperation(() => {
+      if (isObject(value) && typeof value.sessionId === "string") {
+        const provider = this.#sessionProviderForSession(value.sessionId);
+        if (provider?.supportTier === "shallow")
+          throw new Error("shallow-support-operation-disabled");
+      }
+      return managedDeleteWithReceipt(
         this.dataDir,
         value,
         (id) => this.#sessionProviderForSession(id),
         (id) => !this.store.sessions.get(id),
-      ),
-    );
+      );
+    });
   }
 
   managedSettingsState(value: unknown) {
@@ -790,7 +789,8 @@ export class WebReadRequests {
         request.operation !== "capabilities" ||
         !isObject(result) ||
         result.status === "unsupported" ||
-        !this.#serialQueueTarget(request.sessionId)
+        !this.#serialQueueTarget(request.sessionId) ||
+        provider.supportTier === "shallow"
       )
         return result;
       const queue = this.#serialQueue.features(
@@ -830,6 +830,7 @@ export class WebReadRequests {
         throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
       const provider = this.#sessionProviderForSession(value.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
+      assertAntigravityShallowControl(provider.supportTier, value.operation);
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;

@@ -57,6 +57,7 @@ export function projectAntigravityQuery(
   acpEnabled: boolean,
   runtimeBootId: string,
   deleteFeature?: { available: boolean; reason?: string },
+  shallowSupport = false,
 ) {
   const experimental = request.experimentalEnabled === true;
   if (live.status === "unsupported") {
@@ -140,11 +141,16 @@ export function projectAntigravityQuery(
         ? { available: true }
         : { available: false, reason: "usage-not-reported" },
   };
+  if (shallowSupport) {
+    for (const operation of ["stop", "approve", "attachments", "settings", "resume"] as const)
+      features[operation] = { available: false, reason: "shallow-support-operation-disabled" };
+  }
   if (request.operation === "capabilities")
     return {
       sessionId: request.sessionId,
       executionMode: "acp-managed",
       runtimeBootId,
+      ...(shallowSupport ? { supportTier: "shallow" } : {}),
       status: live.status,
       reason: live.reason,
       features,

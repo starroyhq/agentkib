@@ -2954,6 +2954,30 @@ it("reports the observed terminal once when history recovery reaches its deadlin
 });
 
 describe("Antigravity A3 over isolated ACP", () => {
+  it("exposes only direct conversation in shallow support and rejects queue/control paths", async () => {
+    const f = await fixture();
+    const run = f.makeRuntime("shallow-support");
+    f.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
+    const capabilities = await run.web.managedQuery({
+      operation: "capabilities",
+      sessionId: f.workerId,
+      experimentalEnabled: true,
+    });
+    expect(capabilities).toMatchObject({ features: { send: { available: true } } });
+    expect(capabilities.features.stop).toMatchObject({ available: false });
+    await expect(
+      run.web.managedControl({
+        operation: "queue-add",
+        sessionId: f.workerId,
+        requestId: randomUUID(),
+        runtimeBootId: "shallow-support",
+        expectedRevision: 0,
+        experimentalEnabled: true,
+        text: "queued",
+      }),
+    ).rejects.toThrow("shallow-support-operation-disabled");
+  });
   it("reads idle live, capabilities and settings from the resident when the native list is unavailable", async () => {
     const f = await fixture();
     const { list } = f.useNativeResolution();

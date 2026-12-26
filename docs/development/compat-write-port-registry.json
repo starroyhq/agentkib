@@ -54,20 +54,20 @@
       "version": "0.41.x+",
       "callPoint": {
         "file": "packages/backend/src/control-receipt.ts",
-        "symbol": "acceptNativeControlReceipt"
+        "symbol": "completeAcceptedStopReceipt"
       },
       "allow": {
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
-          "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
-          "entry": "readControlReceipt"
+          "anchor": "consumes the real completion permit once and rejects a second consume without another write",
+          "entry": "completeAcceptedStopReceipt"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
-          "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
-          "entry": "finishManagedCommand"
+          "anchor": "rejects stop completion when %s changes",
+          "entry": "completeAcceptedStopReceipt"
         }
       },
       "retirement": "Remove compatibility readers only after old receipts with missing boot or device fields are read-only and no longer enter a write path.",
@@ -101,21 +101,21 @@
       "id": "queued-upload-evidence",
       "version": "0.41.x+",
       "callPoint": {
-        "file": "packages/backend/src/sessions/queued-upload-write.ts",
-        "symbol": "writeQueuedUploadEvidence"
+        "file": "packages/backend/src/sessions/queued-acp-uploads.ts",
+        "symbol": "queuedUploadDispatch"
       },
       "allow": {
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
-          "entry": "database.exec"
+          "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
+          "entry": "f.queue.schedule"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/serial-queue-withdrawal-evidence.test.ts",
-          "anchor": "withdraws released text with exact history: $agent / $source / $host / $history",
-          "entry": "queue.control"
+          "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
+          "entry": "f.queue.schedule"
         }
       },
       "retirement": "Remove old upload evidence compatibility only after attachment start, finish and withdrawal each have production-entry zero-write mutants.",
@@ -137,9 +137,9 @@
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
-          "anchor": "hides an archived machine result in ordinary details and preserves a same-text archive note",
-          "entry": "claudeToolDetail"
+          "file": "apps/desktop/test/worker-report-ledger.test.ts",
+          "anchor": "requires both the native message identity and matching delivered content in the same lead",
+          "entry": "bindWorkerReportMessage"
         }
       },
       "retirement": "Retire legacy report projections only after old ledgers are retained read-only and the submit/settle effect remains single-owner.",
@@ -275,42 +275,18 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
-          "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "f.ownerWait.suspendDevice"
+          "anchor": "records one receipt, waits on the exact held lock, and sends on the first probe after release",
+          "entry": "f.accept"
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/codex-owner-wait.test.ts",
-          "anchor": "withdraws a ready remote wait at shutdown and retains the accepted message",
-          "entry": "f.ownerWait.suspendDevice"
+          "anchor": "does not retry an interrupted dispatch and can dismiss its unknown receipt",
+          "entry": "f.accept"
         }
       },
       "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait.",
-      "classification": "permit"
-    },
-    {
-      "id": "devin-management-receipts",
-      "version": "0.41.x+",
-      "callPoint": {
-        "file": "packages/backend/src/agents/devin/devin-management-receipts.ts",
-        "symbol": "settleDevinManagement"
-      },
-      "allow": {
-        "witness": {
-          "file": "apps/desktop/test/devin-managed.test.ts",
-          "anchor": "arms a continue once the reset is known, as for Codex, and none without it",
-          "entry": "holdUsageLimit"
-        }
-      },
-      "withhold": {
-        "witness": {
-          "file": "apps/desktop/test/devin-managed.test.ts",
-          "anchor": "leaves %j alone",
-          "entry": "devinUsageLimitHit"
-        }
-      },
-      "retirement": "Retire Devin receipt compatibility only after old and new runtime boots preserve the original management request and unknown outcome.",
       "classification": "permit"
     }
   ]

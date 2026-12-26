@@ -20,7 +20,7 @@ import { AntigravityDispatchStore } from "./dispatch-store";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
 import { antigravityCreateSchema } from "./create-schema";
-import { claimAntigravityCreate } from "./create-first-write";
+import { antigravityCreateOutcome, claimAntigravityCreate } from "./create-first-write";
 import {
   assertNoPendingAntigravityRepair,
   assertResidentRepairScope,
@@ -339,15 +339,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const fingerprint = createHash("sha256").update(stableJson(value)).digest("hex");
     const replay = replayManagedCommand(this.host.dataDir, request.requestId, fingerprint);
     if (replay) return replay;
-    const result = (outcome: "accepted" | "not-dispatched" | "unknown", extra = {}) => ({
-      accepted: outcome === "accepted",
-      completed: outcome === "accepted",
-      requestId: request.requestId,
-      runtimeBootId: this.host.runtimeBootId,
-      executionMode: "acp-managed",
-      controlOutcome: outcome,
-      ...extra,
-    });
+    const result = (outcome: "accepted" | "not-dispatched" | "unknown", extra = {}) =>
+      antigravityCreateOutcome(request, fingerprint, this.host.runtimeBootId, outcome, extra);
     const unconfirmed = () => result("unknown", { reason: "control-outcome-unconfirmed" });
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
     if (
@@ -521,7 +514,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.catalogWorkspace = this.#targets.catalogWorkspace(created);
       this.#attachments.register(created, record);
       registered = true;
-      const outcome = claim.settle("dispatched", result("accepted", { sessionId: created }));
+      const outcome = claim.settle(
+        "dispatched",
+        result("accepted", {
+          sessionId: created,
+          cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+          nativeId: record.nativeId,
+        }),
+      );
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {

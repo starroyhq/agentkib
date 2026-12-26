@@ -541,6 +541,23 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
             accepted: true,
             sessionId: store.sessions.id("antigravity", "fresh"),
           });
+          const receipt = readControlReceipt(root, {
+            requestId: request.requestId,
+            deviceId: request.deviceId,
+          });
+          expect(receipt).toMatchObject({
+            found: true,
+            requestId: request.requestId,
+            ack: {
+              deviceId: request.deviceId,
+              workspaceId: request.workspaceId,
+              requestFingerprint: expect.any(String),
+              runtimeBootId: expect.any(String),
+              executionMode: "acp-managed",
+              cliDatabaseIdentity: "fixture-cli-db",
+              nativeId: expect.any(String),
+            },
+          });
           expect(methods).toEqual([
             "initialize",
             "session/new",

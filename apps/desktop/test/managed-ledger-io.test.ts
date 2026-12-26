@@ -12,6 +12,7 @@ import {
   listManagedRecords,
   managedSessionHasUnknownCommands,
   openManagedLedger,
+  observeManagedCommandCompletion,
   pruneManagedCommandReceipts,
   readManagedCatalogSnapshot,
   readManagedEvents,
@@ -169,25 +170,72 @@ describe("managed command receipt retention", () => {
   });
 
   it("does not let a late finish overwrite a resolved receipt", () => {
-    const { dir, file } = fixture();
     const id = ids[0]!;
-    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
-    const accepted = { accepted: true, completed: false, requestId: id };
+    const protectedEvidence = {
+      operation: "queue-delete",
+      executionMode: "antigravity-acp-managed",
+      archivedQueueDiscard: { itemId: id },
+    };
+    const accepted = { accepted: true, completed: true, requestId: id };
     const late = {
       accepted: false,
       completed: false,
       requestId: id,
       controlOutcome: "not-dispatched",
     };
-    finishManagedCommand(dir, id, accepted);
-    finishManagedCommand(dir, id, late);
-    const database = new DatabaseSync(file);
+    const { dir, file } = fixture();
+    const database = openManagedLedger(dir, true)!;
+    database
+      .prepare(
+        "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,?,?,?,?,?)",
+      )
+      .run(
+        id,
+        "session",
+        "fingerprint",
+        "resolved",
+        JSON.stringify(accepted),
+        "dev-a",
+        JSON.stringify(protectedEvidence),
+        1,
+      );
+    database.close();
+    expect(() => finishManagedCommand(dir, id, late)).toThrow("control-outcome-unconfirmed");
+    const reopened = new DatabaseSync(file);
     try {
       expect(
-        database.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(id),
+        reopened.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(id),
       ).toEqual({
         phase: "resolved",
         result: JSON.stringify(accepted),
+      });
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("completes a resolved accepted intermediate receipt", () => {
+    const { dir, file } = fixture();
+    const id = ids[0]!;
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", evidence);
+    const intermediate = { accepted: true, completed: false, requestId: id };
+    finishManagedCommand(dir, id, intermediate);
+    observeManagedCommandCompletion(
+      dir,
+      "session",
+      { operation: "send", executionMode: "claude-managed" },
+      { accepted: true, completed: true },
+    );
+    const database = new DatabaseSync(file);
+    try {
+      const receipt = database
+        .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+        .get(id) as { phase: string; result: string };
+      expect(receipt.phase).toBe("resolved");
+      expect(JSON.parse(receipt.result)).toMatchObject({
+        accepted: true,
+        completed: true,
+        requestId: id,
       });
     } finally {
       database.close();

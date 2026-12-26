@@ -27,3 +27,10 @@
 
 按预备文档粗数，仍约剩 2–3 个独立写口刀位，主要是 control-receipts 和 queue evidence
 旁路，需继续按物理保护域拆分。
+
+
+## #1245 修轮：可细化回执与真正终态分离
+
+根因是新增的 `resolved` 早退把“已有收据”误当成“完成观察已结案”。`accepted=true, completed=false` 是可继续接收完成观察的中间状态。修复移除入口层早退，继续使用 `replayQueueEffectReceipt` 的既有终态判断，真正终态保持原有 fail-closed 保护。新增回归覆盖真实 `claimManagedCommand`、中间回执、`observeManagedCommandCompletion`，并保留迟到终态覆盖拒绝。
+
+本地联合套件通过 14,255/14,255。`managed-ledger.ts` 仍为 1,500 行，oxfmt 已通过。

@@ -891,18 +891,16 @@ const groups = [
   [
     "sessions/queue-store-commit.ts",
     "writeQueueStoreRecord",
-    "removed",
-    "The SQL is an internal callback of the registered commitQueueRow sink, not an independent write port.",
-    [
-      'database .prepare( "INSERT INTO claude_host_states(session_id,record) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record", )',
-    ],
+    "permit",
+    permit("commitQueueRow(", "sessions/queue-store-commit.ts"),
+    ["commitQueueRow(database, sessionId, previous ?? null, record, ticket)"],
   ],
   [
     "sessions/queue-store-commit.ts",
     "deleteQueueStoreRecord",
-    "removed",
-    "The SQL is an internal callback of the registered commitQueueRow sink, not an independent write port.",
-    ['database.prepare("DELETE FROM claude_host_states WHERE session_id=?")'],
+    "permit",
+    permit("commitQueueRow(", "sessions/queue-store-commit.ts"),
+    ["commitQueueRow(database, sessionId, current, null, ticket)"],
   ],
   [
     "sessions/serial-queue-dispatch.ts",

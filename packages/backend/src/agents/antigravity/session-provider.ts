@@ -76,17 +76,14 @@ import {
   connectAntigravityWithLease,
   recoverUnboundAntigravityHistory,
 } from "./session-lease";
-import {
-  antigravityContinuation,
-  antigravityLiveState,
-  projectAntigravityQuery,
-} from "./control-capabilities";
+import { antigravityLiveState, projectAntigravityQuery } from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
+import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import {
   claimAntigravityControl,
@@ -1469,6 +1466,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
   }
   continuation<T extends { id: string }>(session: T): T {
-    return antigravityContinuation(session, this.#attachments.get(session.id)?.runner.snapshot());
+    return projectAntigravityCatalogContinuation(session, {
+      supportTier: this.supportTier,
+      dataDir: this.host.dataDir,
+      store: this.host.store,
+      record: this.#attachments.get(session.id),
+      dispatchStore: this.#dispatchStore,
+    });
   }
 }

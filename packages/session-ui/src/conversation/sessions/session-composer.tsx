@@ -1229,6 +1229,7 @@ export function SessionComposer({
         editorContextKey={selected}
         hideEditor={
           degradation?.state.kind === "usage" ||
+          (!!session.writeRefusal && degradation?.state.kind === "replacement") ||
           (degradedReadOnly &&
             (degradation?.state.label === "viewOnly" ||
               degradation?.state.label === "stopped" ||

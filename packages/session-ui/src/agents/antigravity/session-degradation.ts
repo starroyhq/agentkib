@@ -237,7 +237,14 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
   // A structured draft refusal is a send-queue compatibility result. Keep the normal
   // composer and let Slot B explain the refusal even when the follow-up live snapshot
   // temporarily reports a non-writable send capability.
-  if (refused && (noticeReason === "queue-text-only" || noticeReason === "paused-queue-text-only"))
+  if (
+    refused &&
+    noticeReason !== "antigravity-usage-limited" &&
+    !isWriteRefusal(noticeReason) &&
+    (presentation === "writable" ||
+      noticeReason === "queue-text-only" ||
+      noticeReason === "paused-queue-text-only")
+  )
     return undefined;
   const refusalReason =
     writeRefusal?.reason ?? (presentation === "writable" && refused ? noticeReason : undefined);

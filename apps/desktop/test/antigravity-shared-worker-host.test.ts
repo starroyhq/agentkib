@@ -233,6 +233,7 @@ function fixture(
   let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
+  let hostClosed = Promise.resolve();
   let slotDir = "";
   const trajectoryFile = (nativeId: string) =>
     path.join(slotDir, "conversations", nativeId + ".db");
@@ -333,6 +334,8 @@ function fixture(
             });
           };
           const input = new PassThrough();
+          const closed = Promise.withResolvers<void>();
+          hostClosed = closed.promise;
           respond = (frame: unknown) =>
             input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
           const sink = new Writable({
@@ -524,7 +527,10 @@ function fixture(
           });
           disconnect = () => acp.shutdown();
           vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
-          input.once("close", () => summary.close());
+          input.once("close", () => {
+            summary.close();
+            closed.resolve();
+          });
           return acp;
         },
       })),
@@ -900,6 +906,7 @@ function fixture(
     publish,
     commitsAtPrompt,
     launches: () => launches,
+    waitForHostExit: () => hostClosed,
     hasTrajectory: (id: string) => existsSync(path.join(slotDir, "conversations", id + ".db")),
   };
 }
@@ -2387,6 +2394,8 @@ it("records both shared turns as unknown on a bad ACP frame and resumes their or
       reason: "control-outcome-unconfirmed",
     });
   expect(f.confirmExit()).toBe(true);
+  // Do not start the replacement host while the old ACP transport still drains.
+  await f.waitForHostExit();
   expect(prompts()).toHaveLength(2);
 
   for (const [index, sessionId] of sessions.entries()) {

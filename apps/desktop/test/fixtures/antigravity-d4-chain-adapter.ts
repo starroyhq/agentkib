@@ -245,9 +245,8 @@ export class AntigravityD4ChainAdapter {
   }
 
   recordManualHold(reason: string) {
-    const intent = this.#requireIntent("launch");
+    this.#requireIntent("launch");
     this.#hold("launch", reason);
-    this.recorder.recordManualHold(intent, reason);
   }
 
   assertSixGateChain(
@@ -349,7 +348,10 @@ export class AntigravityD4ChainAdapter {
     if (this.#manualHoldReason) return;
     this.#manualHoldReason = reason;
     this.#manualHoldNode = firstBrokenNode[gate];
-    if (this.#intent) this.#appendGate({ gate, ...input, status: "manual-hold" });
+    if (this.#intent) {
+      this.#appendGate({ gate, ...input, status: "manual-hold" });
+      this.recorder.recordManualHold(this.#intent, reason);
+    }
   }
 
   #appendGate(input: Omit<AgyGateEvent, "seq" | "intentId">) {

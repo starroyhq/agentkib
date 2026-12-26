@@ -3,6 +3,7 @@ import {
   AntigravityD4ChainAdapter,
   type AntigravityD4Root,
 } from "./fixtures/antigravity-d4-chain-adapter";
+import { D4ChainRecorder } from "./fixtures/d4-chain-recorder";
 
 const root: AntigravityD4Root = {
   rootId: "agy-root-1",
@@ -192,5 +193,56 @@ describe("Antigravity D4 chain adapter", () => {
     expect(report.reason).toContain("manual-hold");
     expect(report.events.some((event) => event.node === "receipt")).toBe(false);
     expect(report.events.some((event) => event.node === "settlement")).toBe(false);
+  });
+
+  it("closes every recorder write method after manual-hold", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "held", action: "direct-send", payload: "x" });
+    recorder.recordManualHold(intent, "production-fact-unlinked");
+    expect(() =>
+      recorder.recordIntent({ intentId: "new", action: "direct-send", payload: "x" }),
+    ).toThrow(/manual-hold/);
+    expect(() => recorder.recordRoot(intent, { rootId: "r", evidence: {} })).toThrow(/manual-hold/);
+    expect(() =>
+      recorder.recordQueueAdmission(intent, {
+        queueItemId: "q",
+        originRequestId: "o",
+        edition: "e",
+      }),
+    ).toThrow(/manual-hold/);
+    expect(() => recorder.recordQueueItem(intent, { queueItemId: "q", edition: "e" })).toThrow(
+      /manual-hold/,
+    );
+    expect(() => recorder.recordRequest(intent, { requestId: "r", payloadHash: "p" })).toThrow(
+      /manual-hold/,
+    );
+    expect(() =>
+      recorder.recordDispatchAttempt(intent, {
+        attemptId: "a",
+        requestId: "r",
+        payloadHash: "p",
+      }),
+    ).toThrow(/manual-hold/);
+    expect(() =>
+      recorder.recordNativeFrame(intent, {
+        requestId: "r",
+        frameId: "f",
+        payloadHash: "p",
+      }),
+    ).toThrow(/manual-hold/);
+    expect(() =>
+      recorder.recordReceipt(intent, {
+        requestId: "r",
+        frameId: "f",
+        payloadHash: "p",
+        status: "accepted",
+      }),
+    ).toThrow(/manual-hold/);
+    expect(() =>
+      recorder.recordSettlement(intent, { requestId: "r", status: "committed" }),
+    ).toThrow(/manual-hold/);
+    expect(() => recorder.recordObservationWindow(intent, "read-to-bind", "changed")).toThrow(
+      /manual-hold/,
+    );
   });
 });

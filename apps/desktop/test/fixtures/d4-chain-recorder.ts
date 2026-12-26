@@ -88,6 +88,7 @@ function mismatch(
 export class D4ChainRecorder {
   #events: D4ChainEvent[] = [];
   #seq = 0;
+  #manualHoldReason?: string;
 
   recordIntent(input: {
     intentId: string;
@@ -228,12 +229,17 @@ export class D4ChainRecorder {
   }
 
   recordManualHold(intent: D4Intent, reason: string) {
-    return this.#append({
-      node: "manual-hold",
-      intentId: intent.intentId,
-      reason,
-      status: "manual-hold",
-    });
+    if (this.#manualHoldReason) return;
+    this.#manualHoldReason = reason;
+    this.#events.push(
+      Object.freeze({
+        seq: ++this.#seq,
+        node: "manual-hold",
+        intentId: intent.intentId,
+        reason,
+        status: "manual-hold",
+      }),
+    );
   }
 
   events(intentId?: string) {
@@ -467,6 +473,8 @@ export class D4ChainRecorder {
   }
 
   #append(event: Omit<D4ChainEvent, "seq">) {
+    if (this.#manualHoldReason)
+      throw new Error(`D4 recorder is in manual-hold: ${this.#manualHoldReason}`);
     const recorded = Object.freeze({ seq: ++this.#seq, ...event });
     this.#events.push(recorded);
     return recorded;

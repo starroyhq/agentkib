@@ -40,6 +40,27 @@ type CreateClaimKey = {
   evidence: string;
 };
 
+export function antigravityCreateOutcome(
+  request: { requestId: string; deviceId: string; workspaceId: string },
+  fingerprint: string,
+  runtimeBootId: string,
+  outcome: "accepted" | "not-dispatched" | "unknown",
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    accepted: outcome === "accepted",
+    completed: outcome === "accepted",
+    requestId: request.requestId,
+    deviceId: request.deviceId,
+    workspaceId: request.workspaceId,
+    requestFingerprint: fingerprint,
+    runtimeBootId,
+    executionMode: "acp-managed",
+    controlOutcome: outcome,
+    ...extra,
+  };
+}
+
 const claimMatch = `request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
   AND fingerprint=$fingerprint AND claim_version=1 AND evidence=$evidence`;
 

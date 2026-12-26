@@ -20,7 +20,6 @@ const requestSchema = z
 
 type ReceiptRow = {
   session_id: string;
-  fingerprint: string;
   phase: string;
   result: string | null;
   evidence: string | null;
@@ -264,13 +263,10 @@ function projectReceipt(
     found: true,
     requestId,
     sessionId: row.session_id,
-    deviceId: row.device_id || null,
-    requestFingerprint: row.fingerprint,
     workspaceId: evidenceRecord.workspaceId ?? null,
     operation: evidenceRecord.operation ?? null,
     executionMode: evidenceRecord.executionMode ?? null,
     runtimeBootId: evidenceRecord.runtimeBootId ?? null,
-    cliDatabaseIdentity: evidenceRecord.cliDatabaseIdentity ?? null,
     expectedRevision: evidenceRecord.expectedRevision ?? null,
     turnId: evidenceRecord.turnId ?? null,
     ...(typeof evidenceRecord.historyInputHash === "string" &&
@@ -298,7 +294,7 @@ export function observeControlReceipt(database: DatabaseSync, requestId: string,
     return { receipt: { found: false as const, requestId }, hasClaim: false };
   const row = database
     .prepare(
-      "SELECT session_id,fingerprint,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
+      "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
     )
     .get(requestId) as ReceiptRow | undefined;
   if (!row || row.device_id !== deviceId)
@@ -321,7 +317,7 @@ export function readControlReceipt(dataDir: string, value: unknown) {
 
     const row = database
       .prepare(
-        "SELECT session_id,fingerprint,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
+        "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
       )
       .get(requestId, deviceId) as ReceiptRow | undefined;
     if (!row) {

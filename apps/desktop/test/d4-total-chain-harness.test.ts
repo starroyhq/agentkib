@@ -94,6 +94,106 @@ describe("D4 total chain recorder", () => {
     expect(recorder.assertChain("queued", { terminal: "success" }).ok).toBe(true);
   });
 
+  it("rejects a receipt recorded before its request and native frame", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "receipt-first", action: "direct-send" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-receipt-first",
+      evidence: rootEvidence,
+    });
+    recorder.recordReceipt(root, {
+      requestId: "request-receipt-first",
+      frameId: "frame-receipt-first",
+      status: "accepted",
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "request-receipt-first",
+      payloadHash: intent.payloadHash!,
+    });
+    recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-receipt-first",
+      payloadHash: intent.payloadHash!,
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "unknown" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("receipt");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ node: "receipt", field: "sequence" })]),
+    );
+  });
+
+  it("rejects a queue item whose identifiers diverge across admission and dispatch", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "queue-item-mismatch", action: "queue-add" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-queue-item-mismatch",
+      evidence: rootEvidence,
+    });
+    const admission = recorder.recordQueueAdmission(root, {
+      queueItemId: "item-a",
+      originRequestId: "origin-a",
+      edition: "edition-a",
+    });
+    recorder.recordQueueItem(admission, { queueItemId: "item-b", edition: "edition-a" });
+    const report = recorder.assertChain(intent.intentId, { terminal: "queued" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("queue-item");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "queue-item", field: "queueItemId" }),
+      ]),
+    );
+  });
+
+  it("rejects a receipt tied to a different native frame", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "frame-mismatch", action: "direct-send" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-frame-mismatch",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "request-frame-mismatch",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-a",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: request.requestId!,
+      frameId: "frame-b",
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, { requestId: request.requestId!, status: "committed" });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("receipt");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ node: "receipt", field: "frameId" })]),
+    );
+  });
+
+  it("rejects duplicate receipts instead of silently using the first one", () => {
+    const recorder = new D4ChainRecorder();
+    const { intent, frame, receipt } = direct(recorder, "duplicate-receipt");
+    recorder.recordReceipt(frame, {
+      requestId: receipt.requestId!,
+      frameId: frame.frameId,
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("receipt");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([expect.objectContaining({ node: "receipt", field: "count" })]),
+    );
+  });
+
   it.each([
     [
       "missing root",

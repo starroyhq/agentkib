@@ -297,9 +297,47 @@ export class D4ChainRecorder {
       if (event.requestId !== request!.requestId)
         mismatches.push(mismatch(event.node, "requestId", request!.requestId, event.requestId));
     }
+    const nativeFrame = events.find((event) => event.node === "native-frame");
     const frames = events.filter((event) => event.node === "native-frame");
     if (frames.length > 1) mismatches.push(mismatch("native-frame", "count", 1, frames.length));
-    const receipt = events.find((event) => event.node === "receipt");
+    const receipts = events.filter((event) => event.node === "receipt");
+    const receipt = receipts[0];
+    if (request && nativeFrame && request.seq >= nativeFrame.seq)
+      mismatches.push(
+        mismatch("native-frame", "sequence", `${request.node} before native-frame`, {
+          requestSeq: request.seq,
+          frameSeq: nativeFrame.seq,
+        }),
+      );
+    if (nativeFrame && receipt && nativeFrame.seq >= receipt.seq)
+      mismatches.push(
+        mismatch("receipt", "sequence", "native-frame before receipt", {
+          frameSeq: nativeFrame.seq,
+          receiptSeq: receipt.seq,
+        }),
+      );
+    if (request && receipt && request.seq >= receipt.seq)
+      mismatches.push(
+        mismatch("receipt", "sequence", `${request.node} before receipt`, {
+          requestSeq: request.seq,
+          receiptSeq: receipt.seq,
+        }),
+      );
+    if (nativeFrame && receipt && receipt.frameId !== nativeFrame.frameId)
+      mismatches.push(mismatch("receipt", "frameId", nativeFrame.frameId, receipt.frameId));
+    if (receipts.length > 1) mismatches.push(mismatch("receipt", "count", 1, receipts.length));
+    const queueEvents = events.filter(
+      (event) =>
+        ["queue-admission", "queue-item", "dispatch-attempt"].includes(event.node) ||
+        (event.node === "settlement" && event.queueItemId !== undefined),
+    );
+    const queueItem = queueEvents.find((event) => event.queueItemId)?.queueItemId;
+    for (const event of queueEvents) {
+      if (!event.queueItemId)
+        mismatches.push(mismatch(event.node, "queueItemId", "present", event.queueItemId));
+      else if (queueItem && event.queueItemId !== queueItem)
+        mismatches.push(mismatch(event.node, "queueItemId", queueItem, event.queueItemId));
+    }
     const settlement = events.find((event) => event.node === "settlement");
     if (expected.terminal === "unknown") {
       if (!receipt || !["unknown", "outcome-unknown"].includes(receipt.status ?? ""))

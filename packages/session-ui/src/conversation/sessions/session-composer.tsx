@@ -86,7 +86,6 @@ import {
   ComposerUploadStrip,
   handleComposerEditorKeyDown,
   renderComposerPrimaryAction,
-  shouldHideEditor,
 } from "./inline-composer-parts";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
@@ -1223,12 +1222,7 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
-        hideEditor={shouldHideEditor(
-          degradation?.state,
-          !!session.writeRefusal,
-          degradedReadOnly,
-          shallowCapabilitiesPending,
-        )}
+        hideEditor={degradedReadOnly}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={

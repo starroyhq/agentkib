@@ -10,23 +10,6 @@ import { SessionOutcomeAction } from "./session-outcome-action";
 const floatingNotice =
   "pointer-events-auto rounded-lg border px-3 py-2 text-xs leading-5 shadow-sm";
 
-type ComposerViewState = { kind: string; label?: string };
-
-export function shouldHideEditor(
-  state: ComposerViewState | undefined,
-  hasWriteRefusal: boolean,
-  degradedReadOnly: boolean,
-  capsPending: boolean,
-) {
-  if (state?.kind === "usage" || (hasWriteRefusal && state?.kind === "replacement")) return true;
-  return (
-    degradedReadOnly &&
-    (state?.label === "viewOnly" ||
-      state?.label === "stopped" ||
-      (state?.label === "unverifiedStatus" && capsPending))
-  );
-}
-
 export function ComposerToolbarContents({
   spaced,
   children,

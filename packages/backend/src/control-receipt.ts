@@ -87,16 +87,24 @@ export function acceptNativeControlReceipt(
   completedTurnId?: string,
 ) {
   const { requestId, sessionId, runtimeBootId } = receipt;
+  if (typeof runtimeBootId !== "string" || runtimeBootId.length === 0) return receipt;
   const database = openManagedLedger(dataDir);
   if (!database) return receipt;
   try {
     beginManagedLedgerWrite(database);
     const target =
       "request_id=? AND session_id=? AND device_id=? AND " +
+      "json_type(evidence,'$.runtimeBootId')='text' AND json_extract(evidence,'$.runtimeBootId')=? AND " +
       "((phase='dispatched' AND result IS NULL) OR " +
       "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1 " +
       "AND COALESCE(json_extract(result,'$.recovery'),'')<>'orphaned-claude-command'))";
-    const args = [requestId, sessionId, deviceId, REMOTE_CONTROL_OUTCOMES.unknown] as const;
+    const args = [
+      requestId,
+      sessionId,
+      deviceId,
+      runtimeBootId,
+      REMOTE_CONTROL_OUTCOMES.unknown,
+    ] as const;
     const result = {
       accepted: true,
       reconciled: true,

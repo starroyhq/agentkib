@@ -209,6 +209,48 @@ it("consumes the native acceptance permit once on the real path", () => {
   }
 });
 
+it.each([
+  {
+    label: "a different runtime boot",
+    mutate: (candidate: Record<string, unknown>) => ({
+      ...candidate,
+      runtimeBootId: randomUUID(),
+    }),
+  },
+  {
+    label: "a missing runtime boot",
+    mutate: (candidate: Record<string, unknown>) => {
+      const missing = { ...candidate };
+      delete missing.runtimeBootId;
+      return missing;
+    },
+  },
+])("does not settle a native receipt with $label", ({ mutate }) => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "session-a";
+  const runtimeBootId = randomUUID();
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, {
+    operation: "send",
+    workspaceId: "workspace-a",
+    runtimeBootId,
+  });
+  dispatchManagedCommand(dataDir, requestId);
+  const pending = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isPendingNativeReceipt(pending)) throw new Error("expected pending receipt");
+  expect(acceptNativeControlReceipt(dataDir, deviceId, mutate(pending))).toMatchObject({
+    status: "unknown",
+  });
+  expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+    status: "unknown",
+  });
+  expect(acceptNativeControlReceipt(dataDir, deviceId, pending)).toMatchObject({
+    status: "accepted",
+    runtimeBootId,
+  });
+});
+
 it("settles only the matching dispatched claim and preserves a definite concurrent result", () => {
   const { dataDir } = fixture();
   const requestId = randomUUID();

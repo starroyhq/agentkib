@@ -206,6 +206,14 @@ test("rejects a call point copied from another production file", () => {
   assert.match(errors, /callPoint drift from source/);
 });
 
+test("rejects a wrapper whose physical write binding drifts", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWrite.symbol =
+    "missingPhysicalWrite";
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /physicalWrite drift/);
+});
+
 test("rejects a witness that names a const instead of a production entry", () => {
   const bad = structuredClone(registry);
   bad.writePorts[0].allow.witness.entry = "const";

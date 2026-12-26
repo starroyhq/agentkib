@@ -43,7 +43,6 @@ import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
   dispatchManagedCommand,
-  managedSessionHasUnknownCommands,
   managedSessionHasPendingCommands,
   replayManagedCommand,
 } from "../../managed-ledger";
@@ -116,6 +115,7 @@ import {
   type LookupTarget,
 } from "./session-target";
 import * as observedHistory from "./observed-history";
+import { antigravityLiveRead } from "./antigravity-live-read";
 import { isRecord as isObject } from "./antigravity-frame-value";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
@@ -158,7 +158,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #unobserveRoles: () => void;
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
-  #observedHistory!: observedHistory.ObservedHistoryReader;
   #leadEndpoint: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined;
   leadEndpoints(
     source: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined,
@@ -216,11 +215,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       checkTrajectory: (nativeId, binding, check, unique) =>
         this.#dispatchStore.version(nativeId, false, binding, check, unique),
     });
-    this.#observedHistory = observedHistory.observedHistoryReader(
-      this.#attachments,
-      host.runtimeBootId,
-      (id, record) => this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
-    );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
       host.sessions,
@@ -618,7 +612,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
     this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
-  observedHistory = (id: string, live: Record<string, unknown>) => this.#observedHistory(id, live);
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
@@ -636,55 +629,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     attachments = false,
     onTarget?: (target: AntigravityTarget) => void,
   ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
-    try {
-      return await this.#targets.read(sessionId, true, async (target) => {
-        onTarget?.(target);
-        const executable = this.host.sessions.antigravityControlExecutable();
-        const cached = target.residentRead ?? this.#attachments.get(sessionId);
-        const unknown =
-          cached?.runner.snapshot().status === "outcome-unknown" ||
-          managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
-        const current = readableRunner(cached, target);
-        const { snapshot, canAttach } = antigravityLiveState(current, {
-          inactiveRevision: () => this.#attachments.inactiveRevision(sessionId, cached),
-          supervision,
-          unknown,
-          currentLaunch: cached?.launchRevision === this.host.launchRevision?.(),
-        });
-        let promptAttachments: AcpPromptAttachmentSupport | undefined;
-        if (attachments && canAttach) {
-          if (current) promptAttachments = current.client.compatibility?.promptAttachments;
-          else if (!cached?.runner.policyActiveTurn)
-            promptAttachments = await this.#options.probeAttachments(
-              executable,
-              Boolean(target.binding?.slotId),
-            );
-        }
-        return {
-          ...snapshot,
-          ...(promptAttachments && { promptAttachments }),
-          sessionId,
-          runtimeBootId: this.host.runtimeBootId,
-          workspaceId: target.workspaceId,
-        };
-      });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "open-in-original-client";
-      this.#listRecovery.observe(sessionId, reason);
-      return {
-        sessionId,
-        executionMode: "acp-managed",
-        runtimeBootId: this.host.runtimeBootId,
-        workspaceId: this.host.store.sessions.get(sessionId)?.workspace_id ?? null,
-        status: "unsupported",
-        revision: 0,
-        turnId: null,
-        sendEnabled: false,
-        stopEnabled: false,
-        approvals: [],
-        reason,
-      };
-    }
+    return antigravityLiveRead(
+      this.host,
+      this.#targets,
+      this.#attachments,
+      this.#options,
+      this.#listRecovery,
+      this.acpEnabled,
+      sessionId,
+      supervision,
+      attachments,
+      onTarget,
+    );
   }
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;

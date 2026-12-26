@@ -1,0 +1,71 @@
+import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
+import type { AntigravitySessionHost } from "./session-host";
+import { antigravityLiveState } from "./control-capabilities";
+import { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
+import { AntigravityListRecovery } from "./list-recovery";
+import { AntigravityOptions } from "./session-options";
+import { AntigravityTargets, readableRunner, type AntigravityTarget } from "./session-target";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+
+export function antigravityLiveRead(
+  host: AntigravitySessionHost,
+  targets: AntigravityTargets,
+  attachments: AntigravityAttachmentLifecycle,
+  options: AntigravityOptions,
+  listRecovery: AntigravityListRecovery,
+  acpEnabled: boolean,
+  sessionId: string,
+  supervision: boolean,
+  withAttachments = false,
+  onTarget?: (target: AntigravityTarget) => void,
+): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
+  try {
+    return targets.read(sessionId, true, async (target) => {
+      onTarget?.(target);
+      const executable = host.sessions.antigravityControlExecutable();
+      const cached = target.residentRead ?? attachments.get(sessionId);
+      const unknown =
+        cached?.runner.snapshot().status === "outcome-unknown" ||
+        managedSessionHasUnknownCommands(host.dataDir, sessionId);
+      const current = readableRunner(cached, target);
+      const { snapshot, canAttach } = antigravityLiveState(current, {
+        inactiveRevision: () => attachments.inactiveRevision(sessionId, cached),
+        supervision,
+        unknown,
+        currentLaunch: cached?.launchRevision === host.launchRevision?.(),
+      });
+      let promptAttachments: AcpPromptAttachmentSupport | undefined;
+      if (withAttachments && canAttach) {
+        if (current) promptAttachments = current.client.compatibility?.promptAttachments;
+        else if (!cached?.runner.policyActiveTurn)
+          promptAttachments = await options.probeAttachments(
+            executable,
+            Boolean(target.binding?.slotId),
+          );
+      }
+      return {
+        ...snapshot,
+        ...(promptAttachments && { promptAttachments }),
+        sessionId,
+        runtimeBootId: host.runtimeBootId,
+        workspaceId: target.workspaceId,
+      };
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "open-in-original-client";
+    listRecovery.observe(sessionId, reason);
+    return Promise.resolve({
+      sessionId,
+      executionMode: "acp-managed",
+      runtimeBootId: host.runtimeBootId,
+      workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
+      status: "unsupported",
+      revision: 0,
+      turnId: null,
+      sendEnabled: false,
+      stopEnabled: false,
+      approvals: [],
+      reason,
+    });
+  }
+}

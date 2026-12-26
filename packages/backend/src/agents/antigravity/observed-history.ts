@@ -58,6 +58,14 @@ export const configureInput = (
   d: string,
   s: string,
 ) => r.setObservedInput(observedInput(d, s));
+
+export function createObservedHistoryReader(
+  attachments: { get(id: string): any },
+  runtimeBootId: string,
+  verify: (id: string, record: any) => void,
+) {
+  return observedHistoryReader(attachments, runtimeBootId, verify);
+}
 export function verifiedObservedHistory(
   read: { items: Item[]; current(): boolean } | undefined,
   verify: () => void,

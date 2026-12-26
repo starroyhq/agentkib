@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
 import { registryPath, validateCompatWriteRegistry } from "./check-compat-write-registry.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
 
@@ -80,6 +81,27 @@ test("detects an unmarked managed-table UPDATE in a real temporary copy", () => 
   }
 });
 
+test("routes an unmarked managed-table UPDATE through the full validator", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(
+      file,
+      `${source}\nexport function unmarkedPhysicalWrite(database) { database.prepare("UPDATE managed_commands SET phase='prepared'").run(); }\n`,
+    );
+    const physical = scanPhysicalWritePorts(fixtureRoot);
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot, {
+      physical,
+      reverse: auditTransitionWritePorts(undefined, { diagnosticOnly: true }),
+    }).join("\n");
+    assert.match(errors, /physical registry drift/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
 test("rejects a marker attached to a const instead of a declaration", () => {
   const fixtureRoot = realFixtureRoot();
   try {
@@ -108,9 +130,9 @@ test("rejects a call point copied from another production file", () => {
   assert.match(errors, /callPoint drift from source/);
 });
 
-test("rejects a witness that only names a synthetic test entry", () => {
+test("rejects a witness that names a const instead of a production entry", () => {
   const bad = structuredClone(registry);
-  bad.writePorts[0].allow.witness.entry = "setupOnlySyntheticEntry";
+  bad.writePorts[0].allow.witness.entry = "const";
   const errors = validateCompatWriteRegistry(bad, root).join("\n");
   assert.match(errors, /anchor drift/);
 });

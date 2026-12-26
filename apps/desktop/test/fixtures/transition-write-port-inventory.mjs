@@ -39,6 +39,8 @@ const queueCalls = new Set([
   "assertActionEffect",
   "finishManagedCommand",
   "writeQueueStoreRecord",
+  "commitQueueRow",
+  "commitQueueRow",
   "commitWorkerDispatchQueueSettlement",
   "deleteQueueStoreRecord",
   "appendSessionQueueInput",

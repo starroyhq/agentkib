@@ -151,6 +151,18 @@ it.each([
   },
 );
 
+it("uses the physical queue committer for an ordinary Claude write and deletion", () => {
+  const root = fixtureRoot();
+  const store = new ClaudeHostStateStore(root, "boot");
+  const sessionId = "claude-session";
+  store.update(sessionId, (state) => {
+    state.title = "ordinary Claude";
+  });
+  expect(store.peek(sessionId)).toMatchObject({ title: "ordinary Claude" });
+  store.forget(sessionId);
+  expect(store.peek(sessionId)).toBeNull();
+});
+
 it.each([
   "retain",
   "finish and restart",

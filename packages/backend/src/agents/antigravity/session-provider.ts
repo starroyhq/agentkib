@@ -182,7 +182,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       executable: () => host.sessions.antigravityControlExecutable(),
       writerRefusal: () => this.#writerRefusal(true, this.#shared.supportsCreate),
       checkWritable: () => this.#checkWritable(true, this.#shared.supportsCreate),
-      shared: (executable) => this.#shared.connection(executable),
+      shared: (executable) => (this.supportTier ? undefined : this.#shared.connection(executable)),
     });
     this.#settings = new AntigravitySessionSettings(host.dataDir);
     this.#deletion = new AntigravityBindingDeletion(host, {

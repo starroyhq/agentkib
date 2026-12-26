@@ -501,6 +501,7 @@ export function bindWorkerDispatchQueueSteer(
   workId: string,
   requestId: string,
 ): void {
+/* write-port: worker-dispatch-projection */
   writeDispatchProjection(db, () => {
     const origin = readDispatchQueueOrigin(db, workerId, workId, {});
     const card = origin && readProjectionCard(db, origin, workerId, workId, null);

@@ -4,15 +4,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import {
-  baselinePath,
-  registryPath,
-  validateCompatWriteRegistry,
-} from "./check-compat-write-registry.mjs";
+import { registryPath, validateCompatWriteRegistry } from "./check-compat-write-registry.mjs";
+import { scanCompatWritePorts } from "./scan-compat-write-ports.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
-const baseline = JSON.parse(readFileSync(join(root, baselinePath), "utf8"));
 
 function realFixtureRoot() {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-real-"));
@@ -31,62 +27,80 @@ function realFixtureRoot() {
 }
 
 test("accepts the registry against the real production and witness files", () => {
-  assert.deepEqual(validateCompatWriteRegistry(registry, root, baseline), []);
+  assert.deepEqual(validateCompatWriteRegistry(registry, root), []);
 });
 
-test("rejects a registry entry missing from the authoritative baseline", () => {
-  const bad = structuredClone(registry);
-  bad.writePorts.pop();
-  const errors = validateCompatWriteRegistry(bad, root, baseline).join("\n");
-  assert.match(errors, /missing baseline write port devin-management-receipts/);
+test("detects a source marker removed from a real temporary copy", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
+    const marker = `/* write-port: ${registry.writePorts[0].id} */\n`;
+    writeFileSync(file, readFileSync(file, "utf8").replace(marker, ""));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot).join("\n");
+    assert.match(errors, /unexpected write port managed-command-dispatch/);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
-test("rejects an unlisted registry entry", () => {
-  const bad = structuredClone(registry);
-  bad.writePorts.push(structuredClone(bad.writePorts[0]));
-  bad.writePorts.at(-1).id = "ghost-write-port";
-  const errors = validateCompatWriteRegistry(bad, root, baseline).join("\n");
-  assert.match(errors, /unexpected write port ghost-write-port/);
-});
-
-test("rejects a production symbol mutation in a real temporary copy", () => {
+test("detects a new source write marker in a real temporary copy", () => {
   const fixtureRoot = realFixtureRoot();
   try {
     const call = registry.writePorts[0].callPoint;
     const file = join(fixtureRoot, call.file);
     const source = readFileSync(file, "utf8");
-    writeFileSync(file, source.replace(call.symbol, `${call.symbol}__mutated`));
-    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
-    assert.match(errors, /callPoint drift/);
+    writeFileSync(
+      file,
+      `${source}\n/* write-port: scanner-injected */\nexport function scannerInjected(database) { database.prepare("UPDATE managed_commands SET phase='prepared'").run(); }\n`,
+    );
+    const scanned = scanCompatWritePorts(fixtureRoot);
+    assert.ok(scanned.ports.some((port) => port.id === "scanner-injected"));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot).join("\n");
+    assert.match(errors, /missing source write port scanner-injected/);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
 });
 
-test("rejects a witness anchor mutation in a real temporary copy", () => {
+test("rejects a marker attached to a const instead of a declaration", () => {
   const fixtureRoot = realFixtureRoot();
   try {
-    const witness = registry.writePorts[0].allow.witness;
-    const file = join(fixtureRoot, witness.file);
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
     const source = readFileSync(file, "utf8");
-    writeFileSync(file, source.replace(witness.anchor, `${witness.anchor}__mutated`));
-    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
-    assert.match(errors, /anchor drift/);
+    writeFileSync(file, source.replace(`function ${call.symbol}`, `const ${call.symbol} =`));
+    const errors = validateCompatWriteRegistry(registry, fixtureRoot).join("\n");
+    assert.match(errors, /not attached to a function, method or class/);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
 });
 
-test("rejects a witness entry mutation in a real temporary copy", () => {
-  const fixtureRoot = realFixtureRoot();
-  try {
-    const witness = registry.writePorts[0].withhold.witness;
-    const file = join(fixtureRoot, witness.file);
-    const source = readFileSync(file, "utf8");
-    writeFileSync(file, source.replaceAll(witness.entry, `${witness.entry}__mutated`));
-    const errors = validateCompatWriteRegistry(registry, fixtureRoot, baseline).join("\n");
-    assert.match(errors, /production entry witness drift/);
-  } finally {
-    rmSync(fixtureRoot, { recursive: true, force: true });
-  }
+test("rejects an empty call-point field", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts[0].callPoint.symbol = "";
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /callPoint requires file and symbol/);
+});
+
+test("rejects a call point copied from another production file", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts[0].callPoint = structuredClone(bad.writePorts[1].callPoint);
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /callPoint drift from source/);
+});
+
+test("rejects a witness that only names a synthetic test entry", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts[0].allow.witness.entry = "setupOnlySyntheticEntry";
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /anchor drift/);
+});
+
+test("rejects a test-only call point", () => {
+  const bad = structuredClone(registry);
+  bad.writePorts[0].callPoint.file = bad.writePorts[0].allow.witness.file;
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /callPoint drift from source|callPoint must be production code/);
 });

@@ -104,6 +104,7 @@ function lockReleased(file: string): boolean {
   }
 }
 
+/* write-port: codex-owner-wait */
 export class CodexOwnerWait {
   #timers = new Map<string, ReturnType<typeof setTimeout>>();
   #ready = new Map<string, OwnerWaitEntry>();

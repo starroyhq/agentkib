@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scanCompatWritePorts } from "./scan-compat-write-ports.mjs";
 
 export const registryPath = "docs/development/compat-write-port-registry.json";
-export const baselinePath = "docs/development/compat-write-port-baseline.json";
 const productionPath = /^(?:apps\/desktop\/electron\/main|packages\/backend\/src)\//;
 const witnessPath = /^apps\/desktop\/test\//;
 const requiredWitnesses = ["allow", "withhold"];
@@ -15,63 +15,60 @@ function text(root, file) {
   return readFileSync(path, "utf8");
 }
 
-function readJson(root, file) {
-  const source = text(root, file);
-  if (source === null) return null;
-  try {
-    return JSON.parse(source);
-  } catch {
-    return null;
-  }
-}
-
 function hasExactToken(source, token) {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(source);
 }
 
-function compareBaseline(registry, baseline, errors) {
-  if (!baseline || baseline.schemaVersion !== 1 || !Array.isArray(baseline.writePorts)) {
-    errors.push("compat write-port baseline must have schemaVersion 1 and writePorts[]");
-    return;
+function testWitness(source, witness) {
+  const escaped = witness.anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const title = new RegExp(
+    "(?:it|test|describe)(?:\\.each)?[\\s\\S]{0,500}?[\"']" + escaped + "[\"']",
+  );
+  const match = title.exec(source);
+  if (!match) return false;
+  const callbackStart = source.indexOf("=>", match.index + match[0].length);
+  const opening = source.indexOf("{", callbackStart < 0 ? match.index : callbackStart);
+  if (opening < 0) return false;
+  let depth = 0;
+  for (let index = opening; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    if (source[index] === "}" && --depth === 0)
+      return source.slice(match.index, index + 1).includes(witness.entry);
   }
+  return false;
+}
+
+function compareScannedPorts(registry, scanned, errors) {
+  errors.push(...scanned.errors.map((error) => `scanner: ${error}`));
   const registryById = new Map();
-  const baselineById = new Map();
+  const scannedById = new Map();
   for (const [index, port] of registry.writePorts.entries()) {
     if (port?.id) registryById.set(port.id, { port, index });
   }
-  for (const [index, port] of baseline.writePorts.entries()) {
-    if (!port?.id) {
-      errors.push(`baseline.writePorts[${index}]: missing id`);
-      continue;
-    }
-    if (baselineById.has(port.id)) errors.push(`baseline: duplicate id ${port.id}`);
-    baselineById.set(port.id, { port, index });
+  for (const port of scanned.ports) {
+    if (scannedById.has(port.id)) errors.push(`scanner: duplicate source write port ${port.id}`);
+    scannedById.set(port.id, port);
   }
-  for (const [id, { port }] of baselineById) {
+  for (const [id, port] of scannedById) {
     const registered = registryById.get(id);
     if (!registered) {
-      errors.push(`registry: missing baseline write port ${id}`);
+      errors.push(`registry: missing source write port ${id}`);
       continue;
     }
-    if (registered.port.version !== port.version) errors.push(`registry: version drift for ${id}`);
     if (JSON.stringify(registered.port.callPoint) !== JSON.stringify(port.callPoint))
-      errors.push(`registry: callPoint drift from baseline for ${id}`);
+      errors.push(`registry: callPoint drift from source for ${id}`);
   }
   for (const id of registryById.keys()) {
-    if (!baselineById.has(id)) errors.push(`registry: unexpected write port ${id}`);
+    if (!scannedById.has(id)) errors.push(`registry: unexpected write port ${id}`);
   }
 }
 
-export function validateCompatWriteRegistry(
-  registry,
-  root = process.cwd(),
-  baseline = readJson(root, baselinePath),
-) {
+export function validateCompatWriteRegistry(registry, root = process.cwd()) {
   const errors = [];
   if (!registry || registry.schemaVersion !== 1 || !Array.isArray(registry.writePorts))
     return ["compat write-port registry must have schemaVersion 1 and writePorts[]"];
-  compareBaseline(registry, baseline, errors);
+  compareScannedPorts(registry, scanCompatWritePorts(root), errors);
   const ids = new Set();
   for (const [index, port] of registry.writePorts.entries()) {
     const prefix = `writePorts[${index}]`;
@@ -80,14 +77,23 @@ export function validateCompatWriteRegistry(
       continue;
     }
     for (const key of ["id", "version", "retirement", "callPoint", "allow", "withhold"])
-      if (typeof port[key] !== "string" && (!port[key] || typeof port[key] !== "object"))
+      if (
+        (typeof port[key] !== "string" && (!port[key] || typeof port[key] !== "object")) ||
+        (typeof port[key] === "string" && port[key].trim().length === 0)
+      )
         errors.push(`${prefix}: missing ${key}`);
     if (typeof port.id === "string") {
       if (ids.has(port.id)) errors.push(`${prefix}: duplicate id ${port.id}`);
       ids.add(port.id);
     }
     const call = port.callPoint;
-    if (!call || typeof call.file !== "string" || typeof call.symbol !== "string") {
+    if (
+      !call ||
+      typeof call.file !== "string" ||
+      !call.file ||
+      typeof call.symbol !== "string" ||
+      !call.symbol
+    ) {
       errors.push(`${prefix}: callPoint requires file and symbol`);
     } else {
       if (!productionPath.test(call.file))
@@ -102,8 +108,11 @@ export function validateCompatWriteRegistry(
       if (
         !witness ||
         typeof witness.file !== "string" ||
+        !witness.file ||
         typeof witness.anchor !== "string" ||
-        typeof witness.entry !== "string"
+        !witness.anchor ||
+        typeof witness.entry !== "string" ||
+        !witness.entry
       ) {
         errors.push(`${prefix}.${kind}: witness requires file, anchor and entry`);
         continue;
@@ -112,12 +121,8 @@ export function validateCompatWriteRegistry(
         errors.push(`${prefix}.${kind}: witness must be a desktop test`);
       const source = text(root, witness.file);
       if (source === null) errors.push(`${prefix}.${kind}: witness file missing ${witness.file}`);
-      else {
-        if (!hasExactToken(source, witness.anchor))
-          errors.push(`${prefix}.${kind}: anchor drift in ${witness.file}`);
-        if (!hasExactToken(source, witness.entry))
-          errors.push(`${prefix}.${kind}: production entry witness drift in ${witness.file}`);
-      }
+      else if (!testWitness(source, witness))
+        errors.push(`${prefix}.${kind}: anchor drift in ${witness.file}`);
     }
   }
   return errors;
@@ -126,8 +131,7 @@ export function validateCompatWriteRegistry(
 function main() {
   const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
   const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
-  const baseline = JSON.parse(readFileSync(join(root, baselinePath), "utf8"));
-  const errors = validateCompatWriteRegistry(registry, root, baseline);
+  const errors = validateCompatWriteRegistry(registry, root);
   if (errors.length) throw new Error(errors.join("\n"));
   console.log(`Compatibility write-port registry — ${registry.writePorts.length} ports verified`);
 }

@@ -39,6 +39,7 @@ function readReview(row: Row): WorkerReview {
 }
 
 /** A review may reuse its UUID after a refusal that never reached the Provider ledger. */
+/* write-port: worker-review-ledger */
 export function reviewDispatchUnsettled(
   dataDir: string,
   lead: Lead,

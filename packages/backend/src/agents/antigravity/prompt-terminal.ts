@@ -16,6 +16,7 @@ type Claim = {
 };
 
 /** Record the original parent's terminal without changing its receipt or certifying descendants. */
+/* write-port: antigravity-prompt-terminal */
 export function recordAntigravityPromptTerminal(
   dataDir: string,
   claim: Claim,

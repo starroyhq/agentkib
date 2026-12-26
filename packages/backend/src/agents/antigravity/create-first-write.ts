@@ -170,7 +170,11 @@ function dispatchAntigravityFirstWrite(
   try {
     database = openManagedLedger(dataDir, false, shared ? 0 : undefined);
     if (!database) throw refuse();
-    let association = "{}";
+    const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
+    let association = JSON.stringify({
+      nativeId,
+      ...(cliDatabaseIdentity ? { cliDatabaseIdentity } : {}),
+    });
     if (shared && lease) {
       beginManagedLedgerWrite(database);
       const current = readManagedBindingFrom(database, binding);
@@ -180,10 +184,9 @@ function dispatchAntigravityFirstWrite(
         !sharedSlotLeaseMatches(database, lease)
       )
         throw refuse();
-      if (!record.idleCliVersion.cliDatabaseIdentity) throw refuse();
       association = JSON.stringify({
         ...sharedCreateEvidence(record, workspaceId),
-        cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+        ...(cliDatabaseIdentity ? { cliDatabaseIdentity } : {}),
       });
     }
     const current = database

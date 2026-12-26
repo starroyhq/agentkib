@@ -263,10 +263,13 @@ function projectReceipt(
     found: true,
     requestId,
     sessionId: row.session_id,
+    deviceId: row.device_id || null,
+    requestFingerprint: row.fingerprint,
     workspaceId: evidenceRecord.workspaceId ?? null,
     operation: evidenceRecord.operation ?? null,
     executionMode: evidenceRecord.executionMode ?? null,
     runtimeBootId: evidenceRecord.runtimeBootId ?? null,
+    cliDatabaseIdentity: evidenceRecord.cliDatabaseIdentity ?? null,
     expectedRevision: evidenceRecord.expectedRevision ?? null,
     turnId: evidenceRecord.turnId ?? null,
     ...(typeof evidenceRecord.historyInputHash === "string" &&

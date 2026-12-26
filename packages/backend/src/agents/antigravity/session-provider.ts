@@ -343,6 +343,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       accepted: outcome === "accepted",
       completed: outcome === "accepted",
       requestId: request.requestId,
+      deviceId: request.deviceId,
+      workspaceId: request.workspaceId,
+      requestFingerprint: fingerprint,
       runtimeBootId: this.host.runtimeBootId,
       executionMode: "acp-managed",
       controlOutcome: outcome,
@@ -521,7 +524,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.catalogWorkspace = this.#targets.catalogWorkspace(created);
       this.#attachments.register(created, record);
       registered = true;
-      const outcome = claim.settle("dispatched", result("accepted", { sessionId: created }));
+      const outcome = claim.settle(
+        "dispatched",
+        result("accepted", {
+          sessionId: created,
+          cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+          nativeId: record.nativeId,
+        }),
+      );
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {

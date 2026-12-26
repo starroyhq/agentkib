@@ -1137,10 +1137,20 @@ function SessionReaderContent({
                   </InlineQueueSnapshotContext>
                 </InlineQueueRecoveryContext>
               ) : degradedComposer?.state.kind === "replacement" ? (
-                <SessionDegradationSlot
-                  degradation={degradedComposer}
-                  draft={{ text: message, files: [], references: historyReferences }}
-                />
+                <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
+                  <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
+                    <CompactionComposerSubmitContext value={reportCompactionSubmit}>
+                      <Composer
+                        connectionStatusInBanner={!!banner && !composerBanner}
+                        connectionNoticeInToolbar={connectionNoticeInToolbar}
+                        writeLockLabel={writeLockLabel}
+                        degradation={degradedComposer}
+                        retryRef={retrySendRef}
+                        key={selected}
+                      />
+                    </CompactionComposerSubmitContext>
+                  </InlineQueueSnapshotContext>
+                </InlineQueueRecoveryContext>
               ) : writerRestart ? (
                 (readOnlyDuringRestart ?? unavailableSlot())
               ) : composerSurface === "basic" ? (

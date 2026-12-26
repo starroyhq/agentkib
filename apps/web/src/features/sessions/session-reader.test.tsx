@@ -127,7 +127,8 @@ it("keeps a fenced Antigravity draft available without reopening the editor", ()
     },
   };
   render(<SessionReader />);
-  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveValue("Saved draft");
+  expect(screen.getByRole("textbox")).toBeDisabled();
   expect(screen.getByText("草稿已保留")).toBeVisible();
 });
 
@@ -205,7 +206,8 @@ it("keeps direct send disabled while shallow capabilities are still being read",
     },
   };
   render(<SessionReader />);
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.getByRole("textbox")).toHaveValue("first line");
+  expect(screen.getByRole("textbox")).toBeDisabled();
   expect(screen.queryByRole("button", { name: /send/i })).toBeNull();
   expect(screen.getByText("状态未确认")).toBeVisible();
 });
@@ -289,7 +291,8 @@ it.each(["notDispatched", "uncertain"] as const)(
     };
     render(<SessionReader />);
     expect(screen.getByText("仅可查看")).toBeVisible();
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("original draft");
+    expect(screen.getByRole("textbox")).toBeDisabled();
     if (notice === "uncertain") {
       expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
       expect(screen.queryByRole("button", { name: /开新会话/ })).not.toBeInTheDocument();
@@ -347,7 +350,8 @@ it.each([false, true])(
         <SessionReader />
       </NewSessionEntryContext.Provider>,
     );
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("Other editor content");
+    expect(screen.getByRole("textbox")).toBeDisabled();
     if (unknown) {
       expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
       expect(screen.queryByRole("button", { name: "开新会话继续" })).not.toBeInTheDocument();

@@ -62,7 +62,8 @@ describe("Antigravity composer shortcuts", () => {
     };
     render(<SessionReader />);
     expect(screen.getByText("View only")).toBeVisible();
-    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeDisabled();
     expect(screen.queryByText(/Antigravity app/)).toBeNull();
   });
 
@@ -109,8 +110,9 @@ describe("Antigravity composer shortcuts", () => {
       capabilitiesLoading: true,
     };
     render(<SessionReader />);
-    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     expect(screen.getByText("State unverified")).toBeVisible();
   });
 
@@ -196,7 +198,8 @@ describe("Antigravity composer shortcuts", () => {
       screen.getByText("Can't confirm the last task stopped · Paused in this session"),
     ).toBeVisible();
     expect(screen.queryByText("Send a message once quota is available")).toBeNull();
-    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeDisabled();
   });
 
   it("disables the composer while keeping the draft and its send control visible", async () => {

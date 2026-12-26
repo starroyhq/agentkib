@@ -1204,7 +1204,7 @@ export function SessionComposer({
     sendOutcomePending: false,
   });
   const primaryAction = composerOutcomeActions(session, standardPrimaryAction);
-  if (isReadOnlyReplacement && !degradedReadOnly)
+  if (isReadOnlyReplacement && !degradedReadOnly && draftEmpty)
     return (
       <SessionReadOnly
         session={session}
@@ -1222,7 +1222,7 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
-        hideEditor={degradedReadOnly}
+        hideEditor={degradedReadOnly && draftEmpty}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={
@@ -1488,7 +1488,7 @@ export function SessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || !shallowCapabilitiesPending) && composer}
+      {(!degradedReadOnly || !shallowCapabilitiesPending || !draftEmpty) && composer}
     </div>
   );
 }

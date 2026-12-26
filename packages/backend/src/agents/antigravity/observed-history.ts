@@ -170,6 +170,7 @@ export function clearProviderObservedHistory(
 export const clearObserved = clearProviderObservedHistory;
 
 export const clearProvider = clearProviderObservedHistory;
+export const observed = providerObservedRecord;
 
 export const runnerObservedHistory = (
   history: AntigravityObservedHistory | undefined,

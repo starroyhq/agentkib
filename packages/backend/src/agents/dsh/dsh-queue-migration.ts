@@ -96,6 +96,7 @@ function verifiedJournalCopy(row: JournalRow) {
   return copy && sameNativeCopy(row, copy) && copyMatchesSignature(copy) ? copy : null;
 }
 
+/* write-port: dsh-queue-migration */
 function recordMigrationRoot(db: DatabaseSync, target: DshQueueMigrationScope, row: JournalRow) {
   return recordMigratedQueueRoot(db, {
     ...target,

@@ -195,6 +195,7 @@ export class CodexOwnerWait {
     );
   }
 
+  /* write-port: codex-owner-wait */
   accept(entry: OwnerWaitEntry, fingerprint: string, evidence: Record<string, unknown>) {
     const { request } = entry;
     const result = {

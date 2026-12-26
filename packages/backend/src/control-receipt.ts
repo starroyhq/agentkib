@@ -153,6 +153,7 @@ export function acceptNativeControlReceipt(
 }
 
 /** Persist native completion on the exact accepted stop without replacing its acknowledgement. */
+/* write-port: native-control-receipt */
 export function completeAcceptedStopReceipt(
   dataDir: string,
   deviceId: string,

@@ -243,8 +243,7 @@ export function SessionComposer({
     capabilities?.sessionId === selected &&
     capabilities.features.attachments?.available
   );
-  // DeepSeek Harness runs a message naming one of its commands itself; the host refuses the
-  // ones that need full access to a device without it, so the menu leaves them out.
+  // DeepSeek Harness commands needing full device access are omitted unless the host supports them.
   const fullAccess = access?.device?.accessMode === "full";
   const addActionsScope = JSON.stringify([
     selected,
@@ -260,7 +259,6 @@ export function SessionComposer({
     showLimitedPlan && capabilities?.sessionId === selected
       ? capabilities.features.settings
       : undefined;
-  // Restricted devices can receive the native mode in a live snapshot without its own session ID.
   const observedSettings =
     live?.sessionId === selected &&
     (!live.settings?.sessionId || live.settings.sessionId === selected)
@@ -1210,7 +1208,7 @@ export function SessionComposer({
   const primaryAction = (
     <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
   );
-  if (isReadOnlyReplacement) {
+  if (isReadOnlyReplacement && !degradedReadOnly) {
     return (
       <SessionReadOnly
         session={session}
@@ -1229,6 +1227,7 @@ export function SessionComposer({
     >
       <SessionComposerInput
         editorContextKey={selected}
+        hideEditor={degradedReadOnly}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
         statusBar={
@@ -1494,7 +1493,7 @@ export function SessionComposer({
           />
         </div>
       )}
-      {!degradedReadOnly && composer}
+      {(!degradedReadOnly || !shallowCapabilitiesPending) && composer}
     </div>
   );
 }

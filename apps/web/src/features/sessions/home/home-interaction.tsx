@@ -11,6 +11,7 @@ import {
   sessionInteractionItems,
   terminalGoneAuthScope,
   useTerminalGoneInteractions,
+  useShallowSupportGate,
   type InteractionDockItem,
 } from "@agentkib/session-ui";
 import { useSession } from "@/features/conversation/web-session-context";
@@ -38,6 +39,7 @@ export function HomeInteraction({
   const { locale, client, access, origin } = useSession();
   const copy = homeSessionCopy(locale);
   const t = interactionCardCopy(locale);
+  const shallowGate = useShallowSupportGate(client, session.id, session.agent);
   const [live, setLive] = useState<Live>();
   const [state, setState] = useState<"loading" | "ready" | "gone" | "failed">("loading");
   const [busy, setBusy] = useState(false);
@@ -79,7 +81,7 @@ export function HomeInteraction({
           // Stopping the turn stays in the session view's composer.
           actionQueue: true,
           canStop: false,
-          ready: !busy && !offline,
+          ready: !busy && !offline && !shallowGate.blocked,
           uncertain: false,
         })
       : undefined;

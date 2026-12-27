@@ -13,6 +13,7 @@ import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
 import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from "./prompt-terminal";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
 import type { UpgradeCommandRow } from "./upgrade-command-candidates";
+import { notifyD4SettlementObserver, settlementStatus } from "../../d4/settlement-observer";
 
 const activeCreates = new Map<CreateClaimKey, string>();
 
@@ -296,6 +297,11 @@ function settleAntigravityCreate(
       if (database.isTransaction) database.exec("COMMIT");
       if (changes === 1) {
         notifyManagedCommandResolution(dataDir, key.requestId);
+        notifyD4SettlementObserver({
+          source: "create",
+          requestId: key.requestId,
+          status: settlementStatus(outcome),
+        });
         return outcome;
       }
     }

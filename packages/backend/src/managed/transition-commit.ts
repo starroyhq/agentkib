@@ -1,5 +1,6 @@
 import { finishManagedCommand } from "../managed-ledger";
 import { assertManagedReceipt } from "../sessions/transition-authority";
+import { notifyD4SettlementObserver, settlementStatus } from "../d4/settlement-observer";
 
 export function finishManagedCommandWithAuthority(
   dataDir: string,
@@ -9,5 +10,10 @@ export function finishManagedCommandWithAuthority(
 ): void {
   assertManagedReceipt(result, expectedRuntimeBootId);
   const requestId = result.requestId as string;
-  finishManagedCommand(dataDir, requestId, result, recoveryEvidence);
+  const committed = finishManagedCommand(dataDir, requestId, result, recoveryEvidence);
+  notifyD4SettlementObserver({
+    source: !committed || result.controlOutcome === "unknown" ? "unknown-withheld" : "control",
+    requestId,
+    status: !committed ? "unknown-withheld" : settlementStatus(result),
+  });
 }

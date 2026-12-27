@@ -11,6 +11,7 @@ import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
 import { consumeTransitionPermit, transitionAuthority } from "./sessions/transition-authority";
+import { notifyD4ReceiptObserver } from "./d4/receipt-observer";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -360,7 +361,21 @@ export function readControlReceipt(dataDir: string, value: unknown) {
       return { found: false, requestId };
     }
     database.exec("COMMIT");
-    return projectReceipt(row, requestId, ack, evidenceRecord);
+    const receipt = projectReceipt(row, requestId, ack, evidenceRecord);
+    notifyD4ReceiptObserver({
+      source: "control-receipt",
+      requestId,
+      sessionId: row.session_id,
+      nativeId:
+        typeof evidenceRecord.nativeId === "string"
+          ? evidenceRecord.nativeId
+          : typeof ackRecord.nativeId === "string"
+            ? ackRecord.nativeId
+            : undefined,
+      status: typeof receipt.status === "string" ? receipt.status : undefined,
+      completionObserved: receipt.completionObserved === true,
+    });
+    return receipt;
   } catch (error) {
     try {
       database.exec("ROLLBACK");

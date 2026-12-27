@@ -97,6 +97,14 @@ import {
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  installD4ReceiptObserver,
+  type D4ReceiptObservation,
+} from "../../../packages/backend/src/d4/receipt-observer";
+import {
+  installD4SettlementObserver,
+  type D4SettlementObservation,
+} from "../../../packages/backend/src/d4/settlement-observer";
 import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
 import { claudeCommandFingerprintInput } from "../../../packages/backend/src/sessions/control-fingerprint";
 
@@ -1245,6 +1253,187 @@ it("uses every production claim identity field in later D4 identity checks", asy
     ] as const)
       assertMismatch(field);
     await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
+});
+
+it("keeps terminal, receipt readback, and observed history on one production requestId", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4ReceiptObservation[] = [];
+  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
+  try {
+    const created = await f.create(requestId);
+    await f.observeUpdate(created.sessionId, () =>
+      f.reply(f.nativeId(created.sessionId), "Observed while the same request is running"),
+    );
+    const provider = f.web.antigravitySessionProvider();
+    const live = await f.live(created.sessionId);
+    expect(provider.observedHistory(created.sessionId, live)).toBeDefined();
+    await f.finishTurn(created.sessionId);
+    expect(f.receipt(requestId)).toMatchObject({ found: true, requestId });
+
+    expect(observations.map(({ source }) => source)).toEqual(
+      expect.arrayContaining(["observed-history", "prompt-terminal", "control-receipt"]),
+    );
+    expect(new Set(observations.map(({ requestId: observed }) => observed))).toEqual(
+      new Set([requestId]),
+    );
+    expect(observations.every(({ sessionId }) => typeof sessionId === "string" && sessionId)).toBe(
+      true,
+    );
+  } finally {
+    restore();
+  }
+});
+
+it("observes committed and refused create settlements from the production paths", async () => {
+  const f = fixture();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  try {
+    const committedRequestId = randomUUID();
+    const committed = await f.create(committedRequestId);
+    await f.finishTurn(committed.sessionId);
+    const refusedRequestId = randomUUID();
+    f.refuseNextCreate();
+    await expect(f.create(refusedRequestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "create", requestId: committedRequestId, status: "committed" },
+        { source: "create", requestId: refusedRequestId, status: "refused" },
+      ]),
+    );
+  } finally {
+    restore();
+  }
+});
+
+it("does not observe a committed settlement when the real ledger transaction rolls back", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  database.exec(`CREATE TRIGGER d4_p5_fail_settlement BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT, 'd4 p5 rollback'); END`);
+  try {
+    await expect(f.create(requestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(
+      observations.some(
+        ({ requestId: observed, status }) => observed === requestId && status === "committed",
+      ),
+    ).toBe(false);
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
+  } finally {
+    restore();
+  }
+});
+
+it("withholds control settlement when the real ledger row disappears before update", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const requestId = randomUUID();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  database.exec(`CREATE TRIGGER d4_p5_delete_control BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN DELETE FROM managed_commands WHERE request_id=NEW.request_id; END`);
+  try {
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Control row disappearance probe",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true, requestId });
+    expect(f.receipt(requestId)).toEqual({ found: false, requestId });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "unknown-withheld", requestId, status: "unknown-withheld" },
+      ]),
+    );
+    expect(
+      observations.some(
+        ({ requestId: observed, status }) => observed === requestId && status === "committed",
+      ),
+    ).toBe(false);
+  } finally {
+    restore();
+  }
+});
+
+it("observes committed control and refusal settlements from the provider entry", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  try {
+    const live = await f.live(sessionId);
+    const controlRequestId = randomUUID();
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: controlRequestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Control settlement observer probe",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true, requestId: controlRequestId });
+    await f.finishTurn(sessionId);
+
+    const refusalRequestId = randomUUID();
+    await expect(
+      f.web.antigravitySessionProvider().control(
+        {
+          operation: "send",
+          sessionId,
+          requestId: refusalRequestId,
+          deviceId,
+          runtimeBootId: (await f.live(sessionId)).runtimeBootId,
+          expectedRevision: (await f.live(sessionId)).revision,
+          experimentalEnabled: true,
+          text: "Refusal settlement observer probe",
+        },
+        () => {
+          throw new Error("session-busy");
+        },
+      ),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "control", requestId: controlRequestId, status: "committed" },
+        { source: "refusal", requestId: refusalRequestId, status: "refused" },
+      ]),
+    );
   } finally {
     restore();
   }

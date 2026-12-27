@@ -114,6 +114,7 @@ import {
   type LookupTarget,
 } from "./session-target";
 import * as observedHistory from "./observed-history";
+import { observeD4History } from "../../d4/receipt-observer";
 import { antigravityLiveRead } from "./antigravity-live-read";
 import { isRecord as isObject } from "./antigravity-frame-value";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
@@ -621,12 +622,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
   observedHistory = (id: string, live: Record<string, unknown>) => {
     const record = this.#attachments.get(id);
-    return (
+    const observation =
       record &&
       observedHistory.providerObservedRecord(record, live, this.host.runtimeBootId, () =>
         this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
-      )
-    );
+      );
+    observeD4History(observation, record?.runner.policyActiveTurn, id, record?.nativeId);
+    return observation;
   };
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);

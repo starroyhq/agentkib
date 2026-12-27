@@ -227,6 +227,12 @@ it.skipIf(process.platform !== "darwin")(
     const setup = await fixture();
     const authBase = path.join(setup.directory, "home", ".gemini");
     mkdirSync(authBase);
+    mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
+    writeFileSync(
+      path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
+      "fixture-token",
+      { mode: 0o600 },
+    );
     const executable = realpathSync(process.execPath);
     const ticket = {} as nativeLaunch.AcpLaunchTicket;
     vi.spyOn(nativeLaunch, "prepareAntigravityControlLaunch").mockResolvedValue(ticket);
@@ -282,6 +288,11 @@ it.skipIf(process.platform !== "darwin")(
       environment: {},
     });
     const session = await owner.create({ workspace: setup.dataDir, onEvent: () => {} });
+    const slotDir = path.join(setup.dataDir, "antigravity", "shared-slots", session.lease.slotId);
+    writeFileSync(path.join(slotDir, "antigravity-oauth-token-unified"), "fixture-token", {
+      mode: 0o600,
+    });
+    writeFileSync(path.join(slotDir, "antigravity-oauth-token-unified.tmp-old-pid"), "stale");
     await session.close();
     const finished = vi.fn();
     const closing = setup.daemon.close();
@@ -307,6 +318,10 @@ it.skipIf(process.platform !== "darwin")(
       ...session.lease,
       state: "retired",
     });
+    expect(existsSync(path.join(slotDir, "antigravity-oauth-token-unified"))).toBe(false);
+    expect(existsSync(path.join(slotDir, "antigravity-oauth-token-unified.tmp-old-pid"))).toBe(
+      false,
+    );
     acquireAntigravityAuthLease(authBase, setup.dataDir)();
   },
 );

@@ -8,6 +8,7 @@ import {
   withManagedLedgerReader,
 } from "../../managed-ledger";
 import { traceAntigravityCommandClaim } from "./admission-trace";
+import { notifyD4SettlementObserver, settlementStatus } from "../../d4/settlement-observer";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityRecoveryEvidence } from "./recovery-ledger";
 import {
@@ -184,6 +185,11 @@ export function settleAntigravityControlRefusal(
       if (changes === 1) {
         if (result.controlOutcome !== "unknown")
           notifyManagedCommandResolution(dataDir, claim.requestId);
+        notifyD4SettlementObserver({
+          source: result.controlOutcome === "unknown" ? "unknown-withheld" : "refusal",
+          requestId: claim.requestId,
+          status: settlementStatus(result),
+        });
         return result;
       }
     }

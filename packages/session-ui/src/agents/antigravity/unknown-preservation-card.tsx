@@ -135,6 +135,7 @@ export function UnknownPreservationCard({
   const canNewIntent = projection.explicitNewIntentAvailable && !!onNewIntent && hasDraft;
   const riskKey = JSON.stringify([
     projection.state,
+    projection.requestId,
     projection.source,
     projection.reason,
     projection.version,

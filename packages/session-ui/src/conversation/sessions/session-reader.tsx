@@ -7,6 +7,7 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   sessionProviderCapabilities,
+  sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ConversationHistoryFailure,
   type ResolvedHistoryReference,
@@ -120,6 +121,7 @@ import {
   showsPausedSessionQueue,
   SessionUnavailableSlot,
 } from "./session-unavailable-slot";
+import { toUnknownPreservationProjection } from "../../agents/antigravity/unknown-preservation-adapter";
 
 const codexTurnStartRejected = {
   "en-US": "Codex could not start the turn.",
@@ -219,6 +221,9 @@ type SessionReaderProps = {
       | "retryRef"
       | "renderWriteLock"
       | "degradation"
+      | "unknownPreservation"
+      | "onUnknownNewIntent"
+      | "onUnknownRecheck"
     >
   >;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
@@ -669,6 +674,57 @@ function SessionReaderContent({
   const sendOutcomes = session.selectedOutcomes?.filter(
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
+  const unknownRequestId =
+    session.writeRefusal?.requestId ?? pendingMessage?.requestId ?? sendOutcomes?.at(-1)?.requestId;
+  const unknownDraftProjection =
+    message || historyReferences.length
+      ? {
+          text: message,
+          items: historyReferences.map((reference) => ({
+            id: reference.reference.recordId,
+            label: reference.content,
+            kind: "reference" as const,
+          })),
+        }
+      : undefined;
+  const liveProjection = selectedLive as
+    | (Record<string, unknown> & { status?: string })
+    | undefined;
+  const unknownSupportTier = (session.capabilities as { supportTier?: unknown } | undefined)
+    ?.supportTier;
+  const antigravityUnknownSurface =
+    sessionProviderDeclaration(current?.agent)?.connection?.kind === "acp";
+  const unknownPreservation = toUnknownPreservationProjection(
+    antigravityUnknownSurface &&
+      (unknownSupportTier === undefined || unknownSupportTier === "shallow") &&
+      (liveProjection?.preservationState ||
+        liveProjection?.status === "outcome-unknown" ||
+        session.writeRefusal?.reason === "control-outcome-unconfirmed")
+      ? {
+          ...liveProjection,
+          state: liveProjection?.preservationState ?? liveProjection?.status,
+          requestId: unknownRequestId,
+          draftProjection: liveProjection?.draftProjection ?? unknownDraftProjection,
+          explicitNewIntentAvailable:
+            liveProjection?.explicitNewIntentAvailable === true || !!onContinueInNewSession,
+        }
+      : undefined,
+  );
+  const onUnknownNewIntent =
+    unknownPreservation?.draft && onContinueInNewSession
+      ? () =>
+          onContinueInNewSession(
+            {
+              text: unknownPreservation.draft?.text ?? "",
+              files: [],
+              references: historyReferences,
+            },
+            unknownPreservation.requestId,
+          )
+      : undefined;
+  const onUnknownRecheck = unknownPreservation?.recheckAvailable
+    ? () => void session.refresh(true, true)
+    : undefined;
   const degradation = sessionDegradationEntry(current?.agent);
   const selectedCapabilities =
     session.capabilities?.sessionId === selected ? session.capabilities : undefined;
@@ -1137,6 +1193,9 @@ function SessionReaderContent({
                         connectionNoticeInToolbar={connectionNoticeInToolbar}
                         writeLockLabel={writeLockLabel}
                         degradation={degradedComposer}
+                        unknownPreservation={unknownPreservation}
+                        onUnknownNewIntent={onUnknownNewIntent}
+                        onUnknownRecheck={onUnknownRecheck}
                         renderWriteLock={
                           writerRestart
                             ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)

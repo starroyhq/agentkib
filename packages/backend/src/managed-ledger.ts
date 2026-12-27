@@ -34,6 +34,7 @@ import { notifyManagedCommandResolution } from "./sessions/managed-command-resol
 import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { registerWriteGuards } from "./sessions/queued-upload-write";
 import { beginManagedLedgerWrite, guardLedgerWrites } from "./managed/transition-write-sink";
+import { notifyManagedClaimObserver } from "./managed/d4-claim-observer";
 export { beginManagedLedgerWrite };
 import { managedLedgerPath } from "./sessions/read-delivery-database";
 import { sqliteLockFailure } from "./sqlite-lock-timing";
@@ -753,6 +754,44 @@ export function claimManagedCommand(
       evidence,
     );
     database.exec("COMMIT");
+    try {
+      const claimed = database
+        .prepare(
+          "SELECT request_id,session_id,fingerprint,phase,device_id,evidence FROM managed_commands WHERE request_id=?",
+        )
+        .get(requestId) as
+        | {
+            request_id: string;
+            session_id: string;
+            fingerprint: string;
+            phase: string;
+            device_id: string | null;
+            evidence: string | null;
+          }
+        | undefined;
+      if (claimed) {
+        let observedEvidence: Record<string, unknown> = {};
+        if (claimed.evidence) {
+          try {
+            const parsed = JSON.parse(claimed.evidence);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+              observedEvidence = parsed as Record<string, unknown>;
+          } catch {
+            // Keep the diagnostic observation safe if a legacy row is malformed.
+          }
+        }
+        notifyManagedClaimObserver({
+          requestId: claimed.request_id,
+          sessionId: claimed.session_id,
+          fingerprint: claimed.fingerprint,
+          deviceId: claimed.device_id ?? "",
+          phase: claimed.phase,
+          evidence: observedEvidence,
+        });
+      }
+    } catch {
+      // D4 observation is diagnostic only and must not alter a committed claim.
+    }
     return null;
   } catch (error) {
     try {

@@ -82,6 +82,11 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
+  installManagedClaimObserver,
+  type ManagedClaimObservation,
+} from "../../../packages/backend/src/managed/d4-claim-observer";
+import { D4ChainRecorder } from "./fixtures/d4-chain-recorder";
+import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
@@ -1092,6 +1097,83 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
     new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
   ]);
   expect(exitSettlement).toBe("rejected");
+});
+
+it("feeds D4 prepared claims from the production create and control ledger paths", async () => {
+  const f = fixture();
+  const observations: ManagedClaimObservation[] = [];
+  const restore = installManagedClaimObserver((observation) => observations.push(observation));
+  try {
+    const createRequestId = randomUUID();
+    const created = await f.create(createRequestId);
+    expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+    const createClaim = observations.find(({ requestId }) => requestId === createRequestId);
+    expect(createClaim).toMatchObject({
+      requestId: createRequestId,
+      sessionId: `antigravity-create:${createRequestId}`,
+      fingerprint: expect.any(String),
+      deviceId,
+      phase: "prepared",
+      evidence: {
+        operation: "create",
+        workspaceId,
+        runtimeBootId: expect.any(String),
+        executionMode: "antigravity-acp-managed",
+      },
+    });
+
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: createRequestId,
+      action: "direct-send",
+      payload: "Synthetic first turn",
+    });
+    recorder.recordPreparedClaim(intent, {
+      requestId: createClaim!.requestId,
+      runtimeBootId: String(createClaim!.evidence.runtimeBootId),
+      deviceId: createClaim!.deviceId,
+      workspaceId: String(createClaim!.evidence.workspaceId),
+      executionMode: String(createClaim!.evidence.executionMode),
+    });
+    expect(recorder.events(createRequestId)).toHaveLength(2);
+    await f.finishTurn(created.sessionId);
+
+    const live = await f.live(created.sessionId);
+    const controlRequestId = randomUUID();
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId: created.sessionId,
+          requestId: controlRequestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Second real control turn",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true });
+    const controlClaim = observations.find(({ requestId }) => requestId === controlRequestId);
+    expect(controlClaim).toMatchObject({
+      requestId: controlRequestId,
+      sessionId: created.sessionId,
+      fingerprint: expect.any(String),
+      deviceId,
+      phase: "prepared",
+      evidence: {
+        operation: "send",
+        workspaceId,
+        runtimeBootId: live.runtimeBootId,
+        executionMode: "antigravity-acp-managed",
+      },
+    });
+    await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
 });
 
 it.each([

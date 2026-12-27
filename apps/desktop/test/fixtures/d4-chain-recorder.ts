@@ -63,6 +63,11 @@ export type D4ChainEvent = Readonly<{
   executionMode?: string;
 }>;
 
+type D4Identity = Pick<
+  D4ChainEvent,
+  "runtimeBootId" | "deviceId" | "workspaceId" | "executionMode"
+>;
+
 export type D4ChainReport = Readonly<{
   ok: boolean;
   firstBrokenNode?: D4Node;
@@ -186,7 +191,10 @@ export class D4ChainRecorder {
     });
   }
 
-  recordRequest(root: D4ChainEvent, input: { requestId: string; payloadHash: string }) {
+  recordRequest(
+    root: D4ChainEvent,
+    input: { requestId: string; payloadHash: string } & Partial<D4Identity>,
+  ) {
     return this.#append({
       node: "request",
       phase: "request",
@@ -194,12 +202,16 @@ export class D4ChainRecorder {
       rootId: root.rootId,
       requestId: input.requestId,
       payloadHash: input.payloadHash,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
   recordDispatchAttempt(
     parent: D4ChainEvent,
-    input: { attemptId: string; requestId: string; payloadHash: string },
+    input: { attemptId: string; requestId: string; payloadHash: string } & Partial<D4Identity>,
   ) {
     return this.#append({
       node: "dispatch-attempt",
@@ -212,12 +224,16 @@ export class D4ChainRecorder {
       requestId: input.requestId,
       attemptId: input.attemptId,
       payloadHash: input.payloadHash,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
   recordNativeFrame(
     parent: D4ChainEvent,
-    input: { requestId: string; frameId: string; payloadHash: string },
+    input: { requestId: string; frameId: string; payloadHash: string } & Partial<D4Identity>,
   ) {
     return this.#append({
       node: "native-frame",
@@ -228,12 +244,21 @@ export class D4ChainRecorder {
       attemptId: parent.attemptId,
       frameId: input.frameId,
       payloadHash: input.payloadHash,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
   recordReceipt(
     parent: D4ChainEvent,
-    input: { requestId: string; frameId?: string; payloadHash?: string; status: string },
+    input: {
+      requestId: string;
+      frameId?: string;
+      payloadHash?: string;
+      status: string;
+    } & Partial<D4Identity>,
   ) {
     return this.#append({
       node: "receipt",
@@ -245,6 +270,10 @@ export class D4ChainRecorder {
       frameId: input.frameId,
       payloadHash: input.payloadHash,
       status: input.status,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
@@ -254,7 +283,7 @@ export class D4ChainRecorder {
       requestId: string;
       status: "committed" | "rolled-back" | "unknown";
       queueItemId?: string;
-    },
+    } & Partial<D4Identity>,
   ) {
     return this.#append({
       node: "settlement",
@@ -265,6 +294,10 @@ export class D4ChainRecorder {
       attemptId: parent.attemptId,
       queueItemId: input.queueItemId,
       status: input.status,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
@@ -333,7 +366,6 @@ export class D4ChainRecorder {
     const hasRequest = events.some((event) => event.node === "request");
     const hasAttempt = events.some((event) => event.node === "dispatch-attempt");
     const required: D4Node[] = ["intent", "d-root"];
-    if (preparedClaim) required.splice(1, 0, "prepared-claim");
     if (hasQueue) required.push("queue-admission", "queue-item");
     if (hasQueue) {
       if (expected.terminal !== "queued")
@@ -343,6 +375,7 @@ export class D4ChainRecorder {
       required.push("settlement");
     for (const node of required)
       if (!events.some((event) => event.node === node)) missing.push(node);
+    if (!preparedClaim) missing.push("prepared-claim");
 
     for (const node of [
       "intent",
@@ -430,6 +463,32 @@ export class D4ChainRecorder {
     const request = events.find(
       (event) => event.node === "request" || event.node === "dispatch-attempt",
     );
+    if (preparedClaim) {
+      const linkedRequest =
+        request?.requestId ??
+        events.find((event) => event.node === "queue-admission")?.originRequestId;
+      if (!preparedClaim.requestId)
+        mismatches.push(mismatch("prepared-claim", "requestId", "present", undefined));
+      else if (linkedRequest && preparedClaim.requestId !== linkedRequest)
+        mismatches.push(
+          mismatch("prepared-claim", "requestId", linkedRequest, preparedClaim.requestId),
+        );
+      for (const event of events.filter(
+        (item) => item.node !== "intent" && item.node !== "prepared-claim",
+      )) {
+        for (const field of [
+          "runtimeBootId",
+          "deviceId",
+          "workspaceId",
+          "executionMode",
+        ] as const) {
+          const expectedValue = preparedClaim[field];
+          const actualValue = event[field];
+          if (actualValue !== undefined && expectedValue !== actualValue)
+            mismatches.push(mismatch(event.node, field, expectedValue, actualValue));
+        }
+      }
+    }
     for (const event of events.filter((item) =>
       ["request", "dispatch-attempt", "native-frame", "receipt", "settlement"].includes(item.node),
     )) {
@@ -567,7 +626,8 @@ export class D4ChainRecorder {
     mismatches: D4ChainReport["mismatches"],
     reason?: string,
   ): D4ChainReport {
-    const firstBrokenNode = missing[0] ?? mismatches[0]?.node;
+    const firstBrokenNode =
+      missing.find((node) => node !== "prepared-claim") ?? mismatches[0]?.node ?? missing[0];
     return {
       ok: !missing.length && !mismatches.length,
       ...(firstBrokenNode ? { firstBrokenNode } : {}),

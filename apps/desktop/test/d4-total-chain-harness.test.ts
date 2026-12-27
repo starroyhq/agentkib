@@ -14,6 +14,13 @@ function direct(
   settlementStatus: "committed" | "rolled-back" | "unknown" = "committed",
 ) {
   const intent = recorder.recordIntent({ intentId: id, action: "direct-send", payload: "hello" });
+  recorder.recordPreparedClaim(intent, {
+    requestId: `request-${id}`,
+    runtimeBootId: `boot-${id}`,
+    deviceId: `device-${id}`,
+    workspaceId: `workspace-${id}`,
+    executionMode: "antigravity-acp-managed",
+  });
   const root = recorder.recordRoot(intent, { rootId: `root-${id}`, evidence: rootEvidence });
   const request = recorder.recordRequest(root, {
     requestId: `request-${id}`,
@@ -42,6 +49,13 @@ function queued(
   itemEdition = "edition-1",
 ) {
   const intent = recorder.recordIntent({ intentId: id, action, payload: "queued" });
+  recorder.recordPreparedClaim(intent, {
+    requestId: `origin-${id}`,
+    runtimeBootId: `boot-${id}`,
+    deviceId: `device-${id}`,
+    workspaceId: `workspace-${id}`,
+    executionMode: "antigravity-acp-managed",
+  });
   const root = recorder.recordRoot(intent, { rootId: `root-${id}`, evidence: rootEvidence });
   const admission = recorder.recordQueueAdmission(root, {
     queueItemId: `item-${id}`,
@@ -151,6 +165,80 @@ describe("D4 total chain recorder", () => {
     );
   });
 
+  it("breaks a successful chain when the prepared claim node is removed", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "claim-removed", action: "direct-send" });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-claim-removed",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "request-claim-removed",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-claim-removed",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: request.requestId!,
+      frameId: frame.frameId,
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, { requestId: request.requestId!, status: "committed" });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("prepared-claim");
+    expect(report.missing).toContain("prepared-claim");
+  });
+
+  it("binds claim identity to the request and later runtime/device facts", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({ intentId: "claim-identity", action: "direct-send" });
+    recorder.recordPreparedClaim(intent, {
+      requestId: "claim-request",
+      runtimeBootId: "claim-boot",
+      deviceId: "claim-device",
+      workspaceId: "claim-workspace",
+      executionMode: "antigravity-acp-managed",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-claim-identity",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "different-request",
+      payloadHash: intent.payloadHash!,
+      runtimeBootId: "different-boot",
+      deviceId: "different-device",
+      workspaceId: "claim-workspace",
+      executionMode: "antigravity-acp-managed",
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-claim-identity",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: request.requestId!,
+      frameId: frame.frameId,
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, { requestId: request.requestId!, status: "committed" });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "prepared-claim", field: "requestId" }),
+        expect.objectContaining({ node: "request", field: "runtimeBootId" }),
+        expect.objectContaining({ node: "request", field: "deviceId" }),
+      ]),
+    );
+  });
+
   it("accepts a direct chain and reports a serializable event list", () => {
     const recorder = new D4ChainRecorder();
     const { intent } = direct(recorder);
@@ -158,13 +246,14 @@ describe("D4 total chain recorder", () => {
     expect(report.ok).toBe(true);
     expect(report.events.map(({ node }) => node)).toEqual([
       "intent",
+      "prepared-claim",
       "d-root",
       "request",
       "native-frame",
       "receipt",
       "settlement",
     ]);
-    expect(JSON.parse(JSON.stringify(report.events))).toHaveLength(6);
+    expect(JSON.parse(JSON.stringify(report.events))).toHaveLength(7);
   });
 
   it("keeps explicit queue admission separate from dispatch", () => {
@@ -173,6 +262,13 @@ describe("D4 total chain recorder", () => {
       intentId: "queued",
       action: "queue-add",
       payload: "queued",
+    });
+    recorder.recordPreparedClaim(intent, {
+      requestId: "origin-1",
+      runtimeBootId: "boot-queued",
+      deviceId: "device-queued",
+      workspaceId: "workspace-queued",
+      executionMode: "antigravity-acp-managed",
     });
     const root = recorder.recordRoot(intent, { rootId: "root-queued", evidence: rootEvidence });
     const admission = recorder.recordQueueAdmission(root, {
@@ -189,6 +285,13 @@ describe("D4 total chain recorder", () => {
       intentId: "dispatched",
       action: "queue-dispatch",
       payload: "queued",
+    });
+    recorder.recordPreparedClaim(dispatchIntent, {
+      requestId: "request-queued",
+      runtimeBootId: "boot-dispatched",
+      deviceId: "device-dispatched",
+      workspaceId: "workspace-dispatched",
+      executionMode: "antigravity-acp-managed",
     });
     const dispatchRoot = recorder.recordRoot(dispatchIntent, {
       rootId: "root-dispatched",
@@ -740,6 +843,13 @@ describe("D4 total chain recorder", () => {
       intentId: `${window}-${status}`,
       action: "direct-send",
       payload: "hello",
+    });
+    recorder.recordPreparedClaim(intent, {
+      requestId: `request-${window}-${status}`,
+      runtimeBootId: `boot-${window}-${status}`,
+      deviceId: `device-${window}-${status}`,
+      workspaceId: `workspace-${window}-${status}`,
+      executionMode: "antigravity-acp-managed",
     });
     const root = recorder.recordRoot(intent, {
       rootId: `root-${window}-${status}`,

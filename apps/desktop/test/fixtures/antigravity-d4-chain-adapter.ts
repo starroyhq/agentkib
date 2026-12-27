@@ -123,6 +123,17 @@ export class AntigravityD4ChainAdapter {
     return this.#intent;
   }
 
+  observePreparedClaim(input: {
+    requestId: string;
+    runtimeBootId: string;
+    deviceId: string;
+    workspaceId: string;
+    executionMode: string;
+  }) {
+    const intent = this.#requireIntent("prepared-claim");
+    return this.recorder.recordPreparedClaim(intent, input);
+  }
+
   observeLaunch(input: AntigravityD4Root) {
     if (this.#manualHoldReason) return;
     const intent = this.#requireIntent("launch");

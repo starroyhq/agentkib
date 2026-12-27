@@ -17,6 +17,13 @@ export type UnknownPreservationDraftItem = {
   id: string;
   label: string;
   kind: "attachment" | "reference" | "item";
+  mime?: string;
+  size?: number;
+  hash?: string;
+};
+
+export type UnknownPreservationRelatedContent = UnknownPreservationDraftItem & {
+  observed: boolean;
 };
 
 export type UnknownPreservationProjection = {
@@ -26,6 +33,7 @@ export type UnknownPreservationProjection = {
   version?: string;
   integrity?: string;
   draft?: UnknownPreservationDraft;
+  relatedContent?: readonly UnknownPreservationRelatedContent[];
   recheckAvailable?: boolean;
   explicitNewIntentAvailable?: boolean;
 };
@@ -56,7 +64,17 @@ function draftItemOf(value: unknown, index: number): UnknownPreservationDraftIte
           ? item.title
           : "保全项";
   const kind = item?.kind === "attachment" || item?.kind === "reference" ? item.kind : "item";
-  return { id, label, kind };
+  const mime = typeof item?.mime === "string" ? item.mime : undefined;
+  const size = typeof item?.size === "number" && Number.isFinite(item.size) ? item.size : undefined;
+  const hash = typeof item?.hash === "string" ? item.hash : undefined;
+  return {
+    id,
+    label,
+    kind,
+    ...(mime ? { mime } : {}),
+    ...(size !== undefined ? { size } : {}),
+    ...(hash ? { hash } : {}),
+  };
 }
 
 function draftOf(value: unknown): UnknownPreservationDraft | undefined {
@@ -66,6 +84,15 @@ function draftOf(value: unknown): UnknownPreservationDraft | undefined {
     ? draft.items.map((item, index) => draftItemOf(item, index))
     : [];
   return { text: draft.text, items };
+}
+
+function relatedContentOf(value: unknown): UnknownPreservationRelatedContent[] | undefined {
+  const input = Array.isArray(value) ? value : record(value)?.items;
+  if (!Array.isArray(input)) return undefined;
+  return input.map((item, index) => ({
+    ...draftItemOf(item, index),
+    observed: record(item)?.observed !== false,
+  }));
 }
 
 function stringField(input: UnknownRecord | undefined, ...keys: string[]) {
@@ -93,6 +120,7 @@ export function toUnknownPreservationProjection(
     version: stringField(input, "version", "sourceVersion", "runtimeVersion"),
     integrity: stringField(input, "integrity", "integritySummary", "readCompleteness"),
     draft: draftOf(input?.draftProjection ?? input?.draft),
+    relatedContent: relatedContentOf(input?.relatedContentProjection ?? input?.relatedContent),
     recheckAvailable: input?.recheckAvailable === true,
     explicitNewIntentAvailable: input?.explicitNewIntentAvailable === true,
   };

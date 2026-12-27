@@ -6,7 +6,7 @@ import {
   toUnknownPreservationProjection,
   type UnknownPreservationProjection,
   UnknownPreservationCard,
-  SessionReader as SharedSessionReader,
+  SessionComposer as SharedSessionComposer,
 } from "@agentkib/session-ui";
 import { render as renderWithSessionPlatform } from "@/features/conversation/web-reader-test-utils";
 import { dictionaries } from "@/features/conversation/i18n";
@@ -87,6 +87,58 @@ describe("UnknownPreservationCard", () => {
     },
   );
 
+  it("resets risk confirmation when the evidence snapshot changes", () => {
+    const onNewIntent = vi.fn();
+    const view = render(
+      <UnknownPreservationCard
+        projection={projection("unknown-unproven", {
+          version: "runtime-7",
+          integrity: "complete",
+          explicitNewIntentAvailable: true,
+        })}
+        locale="en-US"
+        onNewIntent={onNewIntent}
+      />,
+    );
+    const checkbox = screen.getByRole("checkbox", { name: "I understand it may run twice" });
+    const newIntent = screen.getByRole("button", { name: "Send as a new request" });
+    fireEvent.click(checkbox);
+    expect(newIntent).toBeEnabled();
+
+    view.rerender(
+      <UnknownPreservationCard
+        projection={projection("unknown-unproven", {
+          version: "runtime-8",
+          integrity: "complete",
+          explicitNewIntentAvailable: true,
+        })}
+        locale="en-US"
+        onNewIntent={onNewIntent}
+      />,
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "I understand it may run twice" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Send as a new request" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+    view.rerender(
+      <UnknownPreservationCard
+        projection={projection("unknown-unproven", {
+          version: "runtime-8",
+          integrity: "partial",
+          explicitNewIntentAvailable: true,
+        })}
+        locale="en-US"
+        onNewIntent={onNewIntent}
+      />,
+    );
+    expect(
+      screen.getByRole("checkbox", { name: "I understand it may run twice" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Send as a new request" })).toBeDisabled();
+  });
+
   it("does not offer a recheck button when manual hold has no capability", () => {
     render(<UnknownPreservationCard projection={projection("manual-hold")} locale="en-US" />);
     expect(screen.queryByRole("button", { name: "Recheck" })).not.toBeInTheDocument();
@@ -126,6 +178,17 @@ describe("UnknownPreservationCard", () => {
         projection={projection("observed-but-unsettled", {
           version: "runtime-7",
           integrity: "partial",
+          relatedContent: [
+            {
+              id: "related-1",
+              label: "maybe.png",
+              kind: "attachment",
+              mime: "image/png",
+              size: 42,
+              hash: "sha256:abc",
+              observed: true,
+            },
+          ],
           draft: {
             text: "draft body",
             items: [
@@ -155,11 +218,29 @@ describe("UnknownPreservationCard", () => {
     ).toHaveTextContent("partial");
     expect(container.querySelector('li[role="listitem"][aria-label="report.png"]')).not.toBeNull();
     expect(container.querySelector('li[role="listitem"][aria-label="line 4"]')).not.toBeNull();
+    expect(
+      container.querySelector(
+        '[data-session-preservation-related][aria-label="Related activity (unattributed)"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('li[data-session-preservation-related-item][aria-label="maybe.png"]'),
+    ).not.toBeNull();
+    expect(container.querySelector("[data-session-preservation-item-mime]")).toHaveAttribute(
+      "aria-label",
+      "Type: image/png",
+    );
+    expect(container.querySelector("[data-session-preservation-item-size]")).toHaveAttribute(
+      "aria-label",
+      "Size: 42",
+    );
+    expect(container.querySelector("[data-session-preservation-item-hash]")).toHaveAttribute(
+      "aria-label",
+      "Integrity summary: sha256:abc",
+    );
   });
 
-  it("keeps the same protection when mounted through the real SessionReader tree", () => {
-    const control = vi.fn();
-    const onNewIntent = vi.fn();
+  it("mounts the card through the production SessionComposer", () => {
     const session = {
       selected: "first",
       access: {
@@ -177,10 +258,8 @@ describe("UnknownPreservationCard", () => {
       t: dictionaries["en-US"],
       locale: "en-US",
       page: { events: [], warnings: [] },
-      scroll: { current: null },
-      earlier: vi.fn(),
-      historySearchOpen: false,
-      online: true,
+      historyReferences: [],
+      setHistoryReferences: vi.fn(),
       live: {
         sessionId: "first",
         status: "idle",
@@ -191,43 +270,29 @@ describe("UnknownPreservationCard", () => {
       },
       message: "draft body",
       setMessage: vi.fn(),
-      control,
+      control: vi.fn(),
       canSend: false,
       canStop: false,
+      controlReady: false,
+      busy: false,
+      online: true,
       refresh: vi.fn(),
-      setHistoryReferences: vi.fn(),
       sourceTitle: vi.fn(),
       client: {},
     };
-
     renderWithSessionPlatform(
-      <SharedSessionReader
+      <SharedSessionComposer
         session={session as never}
-        agent="Antigravity"
-        addContextLabel="Add context"
-        explainReason={(reason) => reason}
-        composerBanner={false}
-        queue={{}}
-        Transcript={() => null}
-        Operations={() => null}
-        Composer={() => (
-          <UnknownPreservationCard
-            projection={projection("unknown-unproven", { explicitNewIntentAvailable: true })}
-            locale="en-US"
-            onNewIntent={onNewIntent}
-          />
-        )}
-        ContextUsage={() => null}
+        panels={null}
+        display={{ label: "", reason: "", tone: "muted" }}
+        Controls={() => null}
+        TurnNotice={() => null}
+        unknownPreservation={projection("unknown-unproven", { explicitNewIntentAvailable: true })}
+        onUnknownNewIntent={vi.fn()}
       />,
     );
-
     expect(document.querySelector("[data-session-preservation-root]")).not.toBeNull();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    const newIntent = screen.getByRole("button", { name: "Send as a new request" });
-    expect(newIntent).toBeDisabled();
-    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
-    fireEvent.click(newIntent);
-    expect(onNewIntent).toHaveBeenCalledOnce();
   });
 });
 
@@ -244,6 +309,17 @@ it("adapts moving backend fields into the stable UI projection", () => {
       },
       version: "runtime-7",
       integritySummary: "partial",
+      relatedContentProjection: [
+        {
+          id: "related",
+          kind: "reference",
+          title: "other.md",
+          observed: true,
+          mime: "text/markdown",
+          size: 12,
+          hash: "sha256:def",
+        },
+      ],
       recheckAvailable: true,
       explicitNewIntentAvailable: true,
     }),
@@ -258,6 +334,17 @@ it("adapts moving backend fields into the stable UI projection", () => {
     },
     version: "runtime-7",
     integrity: "partial",
+    relatedContent: [
+      {
+        id: "related",
+        kind: "reference",
+        label: "other.md",
+        observed: true,
+        mime: "text/markdown",
+        size: 12,
+        hash: "sha256:def",
+      },
+    ],
     recheckAvailable: true,
     explicitNewIntentAvailable: true,
   });

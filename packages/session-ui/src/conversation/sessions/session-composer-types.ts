@@ -21,6 +21,7 @@ import type { SessionOutcomeControls } from "./session-outcome-action";
 import type { SessionPanels } from "./session-panels";
 import type { useSessionResourceDraft } from "./session-resource-draft";
 import type { ControlEvidenceCheck } from "./session-send-admission";
+import type { UnknownPreservationProjection } from "../../agents/antigravity/unknown-preservation-adapter";
 
 export type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
@@ -100,4 +101,7 @@ export type SessionComposerProps = {
     surface?: "desktop" | "web";
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
+  unknownPreservation?: UnknownPreservationProjection;
+  onUnknownNewIntent?: () => void;
+  onUnknownRecheck?: () => void;
 };

@@ -19,7 +19,11 @@ const copy: Record<
     | "risk"
     | "riskConfirm"
     | "version"
-    | "integrity",
+    | "integrity"
+    | "related"
+    | "mime"
+    | "size"
+    | "hash",
     string
   >
 > = {
@@ -38,6 +42,10 @@ const copy: Record<
     riskConfirm: "我已知悉可能重复执行",
     version: "证据版本",
     integrity: "读取完整性",
+    related: "相关活动（未归属）",
+    mime: "类型",
+    size: "大小",
+    hash: "校验摘要",
   },
   "zh-Hant": {
     "unknown-unproven": "傳送結果未確認",
@@ -54,6 +62,10 @@ const copy: Record<
     riskConfirm: "我已知悉可能重複執行",
     version: "證據版本",
     integrity: "讀取完整性",
+    related: "相關活動（未歸屬）",
+    mime: "類型",
+    size: "大小",
+    hash: "校驗摘要",
   },
   "en-US": {
     "unknown-unproven": "Send outcome unconfirmed",
@@ -71,6 +83,10 @@ const copy: Record<
     riskConfirm: "I understand it may run twice",
     version: "Evidence version",
     integrity: "Read integrity",
+    related: "Related activity (unattributed)",
+    mime: "Type",
+    size: "Size",
+    hash: "Integrity summary",
   },
   "ja-JP": {
     "unknown-unproven": "送信結果を確認できません",
@@ -87,6 +103,10 @@ const copy: Record<
     riskConfirm: "二重実行の可能性を理解しました",
     version: "証拠バージョン",
     integrity: "読み取り完全性",
+    related: "関連アクティビティ（未帰属）",
+    mime: "種類",
+    size: "サイズ",
+    hash: "整合性サマリー",
   },
 };
 
@@ -117,8 +137,19 @@ export function UnknownPreservationCard({
     projection.state,
     projection.source,
     projection.reason,
+    projection.version,
+    projection.integrity,
     draft?.text,
-    draft?.items.map((item) => [item.id, item.label, item.kind]),
+    draft?.items.map((item) => [item.id, item.label, item.kind, item.mime, item.size, item.hash]),
+    projection.relatedContent?.map((item) => [
+      item.id,
+      item.label,
+      item.kind,
+      item.mime,
+      item.size,
+      item.hash,
+      item.observed,
+    ]),
   ]);
   const [acknowledgedRiskKey, setAcknowledgedRiskKey] = useState<string>();
   const riskAcknowledged = acknowledgedRiskKey === riskKey;
@@ -215,6 +246,43 @@ export function UnknownPreservationCard({
           )}
         </div>
       )}
+
+      {projection.state === "observed-but-unsettled" && projection.relatedContent?.length ? (
+        <section
+          data-session-preservation-related=""
+          aria-label={c.related}
+          className="rounded-xl border border-current/15 bg-background/50 p-2"
+        >
+          <p className="text-xs font-medium">{c.related}</p>
+          <ul className="mt-1 list-disc pl-5 text-xs">
+            {projection.relatedContent.map((item) => (
+              <li
+                key={item.id}
+                role="listitem"
+                aria-label={item.label}
+                data-session-preservation-related-item=""
+              >
+                <span>{item.label}</span>
+                {item.mime && (
+                  <span data-session-preservation-item-mime aria-label={`${c.mime}: ${item.mime}`}>
+                    {` · ${c.mime}: ${item.mime}`}
+                  </span>
+                )}
+                {item.size !== undefined && (
+                  <span data-session-preservation-item-size aria-label={`${c.size}: ${item.size}`}>
+                    {` · ${c.size}: ${item.size}`}
+                  </span>
+                )}
+                {item.hash && (
+                  <span data-session-preservation-item-hash aria-label={`${c.hash}: ${item.hash}`}>
+                    {` · ${c.hash}: ${item.hash}`}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {projection.state === "awaiting-explicit-action" && hasDraft && (
         <p className="text-xs opacity-80">{c["awaiting-explicit-action"]}</p>

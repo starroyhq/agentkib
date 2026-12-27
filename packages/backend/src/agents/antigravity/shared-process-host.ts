@@ -6,7 +6,7 @@ import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
 import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
-import { AntigravityAcp } from "./antigravity-acp";
+import { AntigravityAcp, AcpUndispatchedError } from "./antigravity-acp";
 import { supplyAntigravitySlotCredential } from "./auth-supply";
 import {
   acquireAntigravityAuthOwnershipLease,
@@ -87,7 +87,7 @@ const host: AntigravitySharedProcessHost = {
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
-    // mutation: omit the credential supply
+    // mutation: remove production credential supply and fail-closed gate
     const ticket = await prepareAntigravityControlLaunch(
       executable,
       launchRevision,

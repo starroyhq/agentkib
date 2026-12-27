@@ -38,6 +38,7 @@ import {
   type AcpLaunchTicket,
 } from "../../../packages/backend/src/agents/acp/native-launch";
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
+import { supplyAntigravitySlotCredential } from "../../../packages/backend/src/agents/antigravity/auth-supply";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
@@ -260,6 +261,48 @@ describe("Antigravity ACP transport exit proof", () => {
 });
 
 describe("ACP launch boundary", () => {
+  it("cleans the staged credential when the slot target cannot be replaced", () => {
+    const { cwd } = fixture();
+    const authBase = path.join(cwd, ".gemini");
+    const slot = path.join(cwd, "slot");
+    mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(
+      path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
+      "token",
+    );
+    mkdirSync(path.join(slot, "antigravity-oauth-token-unified"));
+    expect(() => supplyAntigravitySlotCredential(authBase, slot)).toThrow();
+    expect(() =>
+      statSync(`${path.join(slot, "antigravity-oauth-token-unified")}.tmp-${process.pid}`),
+    ).toThrow();
+  });
+
+  it("fails closed when shared spawn has no file credential supply", async () => {
+    const { cwd, file } = fixture();
+    const authBase = path.join(cwd, ".gemini");
+    mkdirSync(authBase, { recursive: true });
+    const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
+      throw new Error("native spawn must not be reached");
+    });
+    try {
+      const owner = antigravitySharedProcess({
+        dataDir: realpathSync(cwd),
+        authBase: realpathSync(authBase),
+        environment: { HOME: cwd },
+        executable: realpathSync(file),
+        bindingHostId: "missing-token-host",
+      });
+      await expect(owner.create({ workspace: cwd, onEvent: vi.fn() })).rejects.toMatchObject({
+        reason: "session-unavailable",
+      });
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      spawn.mockRestore();
+      await closeAntigravitySharedProcesses(cwd);
+    }
+  });
+
   it.skipIf(process.platform !== "darwin")(
     "gives the shared Antigravity sandbox the OS login HOME while keeping the host auth and slot roots",
     async () => {
@@ -291,10 +334,17 @@ describe("ACP launch boundary", () => {
       const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
         throw new Error("stop at the native launch boundary");
       });
-      const supply = vi.spyOn(
-        await import("../../../packages/backend/src/agents/antigravity/auth-supply"),
-        "supplyAntigravitySlotCredential",
-      );
+      const authSupply =
+        await import("../../../packages/backend/src/agents/antigravity/auth-supply");
+      const originalSupply = authSupply.supplyAntigravitySlotCredential;
+      const supply = vi.spyOn(authSupply, "supplyAntigravitySlotCredential");
+      supply.mockImplementation((source, target) => {
+        const supplied = originalSupply(source, target);
+        expect(readFileSync(path.join(target, "antigravity-oauth-token-unified"), "utf8")).toBe(
+          "fixture-token",
+        );
+        return supplied;
+      });
       try {
         const owner = antigravitySharedProcess({
           dataDir,
@@ -313,9 +363,6 @@ describe("ACP launch boundary", () => {
         expect(environment.HOME).toBe(home);
         expect(path.dirname(slot)).toBe(path.join(dataDir, "antigravity", "shared-slots"));
         expect(supply).toHaveBeenCalledWith(authBase, slot);
-        expect(readFileSync(path.join(slot, "antigravity-oauth-token-unified"), "utf8")).toBe(
-          "fixture-token",
-        );
         expect(args).toEqual([
           "acp",
           "--gemini-dir",

@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, lstatSync, renameSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, renameSync, unlinkSync } from "node:fs";
 import path from "node:path";
 
 const TOKEN_FILE = "antigravity-oauth-token-unified";
@@ -10,8 +10,28 @@ export function supplyAntigravitySlotCredential(authBase: string, slotDir: strin
   const sourceStat = lstatSync(source, { throwIfNoEntry: false });
   if (!sourceStat?.isFile() || sourceStat.isSymbolicLink()) return false;
   const staged = `${target}.tmp-${process.pid}`;
-  copyFileSync(source, staged);
-  chmodSync(staged, 0o600);
-  renameSync(staged, target);
+  try {
+    copyFileSync(source, staged);
+    chmodSync(staged, 0o600);
+    renameSync(staged, target);
+  } catch (error) {
+    try {
+      unlinkSync(staged);
+    } catch {}
+    throw error;
+  }
   return true;
+}
+
+export function clearAntigravitySlotCredential(slotDir: string): void {
+  for (const file of [
+    path.join(slotDir, TOKEN_FILE),
+    `${path.join(slotDir, TOKEN_FILE)}.tmp-${process.pid}`,
+  ]) {
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
 }

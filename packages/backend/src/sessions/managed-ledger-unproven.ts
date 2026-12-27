@@ -41,6 +41,7 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
               expectedRevision: proof.expectedRevision,
             },
             "P",
+            { identityMode: "cold" },
           );
           if (observation.unknown || observation.affirmativelyContradictory) return true;
           if (observation.result === "accepted") {

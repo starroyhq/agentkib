@@ -2889,6 +2889,56 @@ it("blocks a cold receipt with a native refusal counterevidence", async () => {
   );
 });
 
+it.each(["requestId", "sessionId", "both", "wrong requestId"] as const)(
+  "rejects a cold receipt with missing or mismatched %s identity",
+  async (variant) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const requestId = randomUUID();
+    claimManagedCommand(f.data, requestId, sessionId, "identity", deviceId, {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+    });
+    const result: Record<string, unknown> = {
+      requestId,
+      sessionId,
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+    };
+    if (variant === "requestId") delete result.requestId;
+    if (variant === "sessionId") delete result.sessionId;
+    if (variant === "both") {
+      delete result.requestId;
+      delete result.sessionId;
+    }
+    if (variant === "wrong requestId") result.requestId = randomUUID();
+    finishManagedCommand(f.data, requestId, result);
+    const ledger = openManagedLedger(f.data, true)!;
+    try {
+      ledger
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
+        )
+        .run("native-id", requestId);
+    } finally {
+      ledger.close();
+    }
+    await f.web.closeAsync();
+    f.confirmExit();
+    f.dropSharedOwner();
+    const restarted = f.restartProcess();
+    onTestFinished(async () => {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    });
+    await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+  },
+);
+
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

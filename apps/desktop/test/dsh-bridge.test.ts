@@ -46,6 +46,7 @@ import type { LeadRegistry } from "../../../packages/backend/src/orchestration-r
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import * as dshCompletionObserver from "../../../packages/backend/src/agents/dsh/dsh-completion-observer";
 import { readPendingManagedCommands } from "../../../packages/backend/src/managed-ledger";
 import {
   accountBlocking,
@@ -2674,6 +2675,64 @@ describe("DeepSeek Harness bridge", () => {
     } finally {
       transport.mockRestore();
     }
+  });
+
+  it("uses the DSH turn-end event as the only missing-request completion witness", async () => {
+    const f = await fixture();
+    await f.control("send", { text: "event witness" });
+    await until(() => f.bridge.live("ak-session-a", true).turnId === "dsh-turn-1");
+    const before = f.dsh.prompts.length;
+    const transport = vi.spyOn(dshClient, "post");
+    const observer = vi.spyOn(dshCompletionObserver, "observeDshStoppedTurn");
+    const stopped = await f.control("stop", { turnId: "dsh-turn-1" });
+    expect(stopped).toMatchObject({ controlOutcome: "accepted" });
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        requestId: stopped.requestId,
+        deviceId: "device-1",
+      }),
+    ).toMatchObject({ status: "accepted", completionObserved: false });
+    transport.mockClear();
+    f.dsh.append("session-a", "turn/start", { turn: 1 });
+    f.dsh.append("session-a", "user/message", {
+      role: "user",
+      id: "event-witness-user",
+      content: [{ type: "text", text: "event witness" }],
+      source: { kind: "user", rpcId: stopped.requestId },
+    });
+    f.dsh.append("session-a", "assistant/message", {
+      turn: 1,
+      step: 0,
+      message: { role: "assistant", content: [{ type: "text", text: "cancelled" }] },
+    });
+    f.dsh.append("session-a", "turn/end", { turn: 1, reason: { kind: "aborted" } });
+    f.dsh.emit(
+      "session/event",
+      { id: "session-a" },
+      {
+        seq: 99,
+        time: Date.now(),
+        type: "turn/end",
+        data: { turn: 1, reason: { kind: "aborted" } },
+      },
+    );
+    await f.bridge.events("session-a", null, 20);
+    await until(() => f.dsh.prompts.length === before);
+    expect(observer).toHaveBeenCalledWith(
+      f.bridge.options.dataDir,
+      "ak-session-a",
+      "session-a",
+      expect.any(String),
+      "dsh-turn-1",
+    );
+    expect(
+      readControlReceipt(f.bridge.options.dataDir, {
+        requestId: stopped.requestId,
+        deviceId: "device-1",
+      }),
+    ).toMatchObject({ status: "accepted", completionObserved: true });
+    expect(transport.mock.calls.some(([, route]) => route === DSH_BRIDGE_PATHS.result)).toBe(true);
+    transport.mockRestore();
   });
 
   it("keeps the control revision while DSH streams, so a queued message is not stale", async () => {

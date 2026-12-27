@@ -1338,6 +1338,107 @@ it("does not observe a committed settlement when the real ledger transaction rol
   }
 });
 
+it("withholds control settlement when the real ledger row disappears before update", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const requestId = randomUUID();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  database.exec(`CREATE TRIGGER d4_p5_delete_control BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN DELETE FROM managed_commands WHERE request_id=NEW.request_id; END`);
+  try {
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Control row disappearance probe",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true, requestId });
+    expect(f.receipt(requestId)).toEqual({ found: false, requestId });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "unknown-withheld", requestId, status: "unknown-withheld" },
+      ]),
+    );
+    expect(
+      observations.some(
+        ({ requestId: observed, status }) => observed === requestId && status === "committed",
+      ),
+    ).toBe(false);
+  } finally {
+    restore();
+  }
+});
+
+it("observes committed control and refusal settlements from the provider entry", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  try {
+    const live = await f.live(sessionId);
+    const controlRequestId = randomUUID();
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: controlRequestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Control settlement observer probe",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true, requestId: controlRequestId });
+    await f.finishTurn(sessionId);
+
+    const refusalRequestId = randomUUID();
+    await expect(
+      f.web.antigravitySessionProvider().control(
+        {
+          operation: "send",
+          sessionId,
+          requestId: refusalRequestId,
+          deviceId,
+          runtimeBootId: (await f.live(sessionId)).runtimeBootId,
+          expectedRevision: (await f.live(sessionId)).revision,
+          experimentalEnabled: true,
+          text: "Refusal settlement observer probe",
+        },
+        () => {
+          throw new Error("session-busy");
+        },
+      ),
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "control", requestId: controlRequestId, status: "committed" },
+        { source: "refusal", requestId: refusalRequestId, status: "refused" },
+      ]),
+    );
+  } finally {
+    restore();
+  }
+});
+
 it("keeps a real claim receipt mismatched and unaltered after requestId mutation", async () => {
   const f = fixture();
   const originalRequestId = randomUUID();

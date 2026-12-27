@@ -10,10 +10,10 @@ export function finishManagedCommandWithAuthority(
 ): void {
   assertManagedReceipt(result, expectedRuntimeBootId);
   const requestId = result.requestId as string;
-  finishManagedCommand(dataDir, requestId, result, recoveryEvidence);
+  const committed = finishManagedCommand(dataDir, requestId, result, recoveryEvidence);
   notifyD4SettlementObserver({
-    source: result.controlOutcome === "unknown" ? "unknown-withheld" : "control",
+    source: !committed || result.controlOutcome === "unknown" ? "unknown-withheld" : "control",
     requestId,
-    status: settlementStatus(result),
+    status: !committed ? "unknown-withheld" : settlementStatus(result),
   });
 }

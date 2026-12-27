@@ -26,6 +26,7 @@ import {
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import { sessionDegradationEntry } from "../../agents/session-degradation";
+import { WriterLockDraftChip } from "../../agents/claude-code/writer-lock-draft";
 import { SessionDegradationSlot } from "../../agents/session-degradation-slot";
 import {
   isWorkspaceResumeSend,
@@ -171,10 +172,15 @@ export function SessionComposer({
     }).canSend;
   const degradedReadOnly = degradation?.state.kind === "replacement";
   const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
-  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled && !degradedWriteBlocked;
-  const canStop = sessionCanStop && !providerDisabled && !degradedWriteBlocked;
+  const selectedCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
+  const shallow =
+    (selectedCapabilities as { supportTier?: string } | undefined)?.supportTier === "shallow";
+  const shallowPending =
+    !!degradation && !selectedCapabilities && session.capabilitiesLoading !== undefined;
+  const writeAvailable = !providerDisabled && !degradedWriteBlocked && !shallowPending;
+  const operationAvailable = writeAvailable && !shallow;
+  const canSend = (sessionCanSend || workspaceResume) && writeAvailable;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
-  const sendOutcomePending = false; // U118 keeps the composer available after unknown outcomes.
   const reason = (code?: string | null) =>
     sessionReason(locale, code ?? undefined, surface, platformCopy.unavailableReason).text;
   const resume = sessionContinuationRegistration(
@@ -233,36 +239,28 @@ export function SessionComposer({
   const [addMenuScope, setAddMenuScope] = useState<string>();
   const firstMessage = useRef<FirstMessageGrant>(undefined);
   const generation = useRef(0);
-  const uploadPermission = !!(
-    !providerDisabled &&
-    access?.device?.attachments &&
-    capabilities?.sessionId === selected &&
-    capabilities.features.attachments?.available
-  );
-  // DeepSeek Harness runs a message naming one of its commands itself; the host refuses the
-  // ones that need full access to a device without it, so the menu leaves them out.
-  const fullAccess = access?.device?.accessMode === "full";
-  const addActionsScope = JSON.stringify([
-    selected,
-    access?.bootId,
-    access?.device?.id,
-    live?.connectionGeneration,
-  ]);
-  const compacting = live?.sessionId === selected && live.activity === "compacting";
-  const settingsTurnActive = !!sessionTurnStatus(selected, live, current?.externalTurn);
+  const fullAccess = access?.device?.accessMode === "full",
+    compacting = live?.sessionId === selected && live.activity === "compacting";
+  const addActionsScope = `${selected}|${access?.bootId}|${access?.device?.id}|${live?.connectionGeneration}`;
   const showLimitedPlan =
     restrictedPlan && separatePlan === true && !fullAccess && current?.id === selected;
+  const uploadPermission = Boolean(
+    !providerDisabled &&
+    !shallow &&
+    !shallowPending &&
+    access?.device?.attachments &&
+    capabilities?.sessionId === selected &&
+    capabilities.features.attachments?.available,
+  );
   const limitedSettings =
     showLimitedPlan && capabilities?.sessionId === selected
       ? capabilities.features.settings
       : undefined;
-  // Restricted devices can receive the native mode in a live snapshot without its own session ID.
   const observedSettings =
     live?.sessionId === selected &&
     (!live.settings?.sessionId || live.settings.sessionId === selected)
       ? live.settings
       : undefined;
-  // Older restricted hosts do not expose a mode directory. The settings action verifies this on write.
   const offeredModes =
     observedSettings?.options?.collaborationModes?.map((item) => item.id) ??
     (["default", "plan"] as const);
@@ -289,7 +287,7 @@ export function SessionComposer({
       live,
       capabilities,
       observedSettings,
-      settingsTurnActive,
+      !!sessionTurnStatus(selected, live, current?.externalTurn),
     ) &&
     session.settingsNotice?.status !== "writing"
   );
@@ -316,7 +314,7 @@ export function SessionComposer({
     sessionId: selected,
     legacyReads: current?.agent === "codex" && typeof client.sessionCapabilities !== "function",
   });
-  const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
+  const canUploadDraft = uploadPermission && !busy && !submitted;
   const draftKey = (id: string, workspace: string | undefined) =>
     composerAttachmentDraftKey(id, workspace, access);
   const attachmentDraftKey =
@@ -375,7 +373,9 @@ export function SessionComposer({
     capabilities,
     canSend: canSend && directSendReady && !settingsOnlyBlocked,
     canReadNativeCommands:
-      canSend || (access?.status === "approved" && access.device?.send === true),
+      !shallow &&
+      !shallowPending &&
+      (canSend || (access?.status === "approved" && access.device?.send === true)),
     localOwner: commandOwner,
     fullAccess,
     model: localSettings,
@@ -393,12 +393,9 @@ export function SessionComposer({
           feature(action)?.available === true)),
     actionDisabledReason: (action) => reason(feature(action)?.reason),
   });
-  // A refused command keeps its draft; the explanation goes once the draft changes.
   const [commandNotice, setCommandNotice] = useState<{ draft: string; reason: string }>();
-  // A command typed without an argument opens AgentKib's control for it, as a button would.
   const controls = useRef<ComposerControlsHandle>(null);
   const limitedUsage = useRef<ContextUsageHandle>(null);
-  // Plan shortcuts use the same readiness as the visible plan control.
   const [reportedPlan, setPlanState] = useState<ComposerPlanState>({
     on: false,
     available: false,
@@ -520,7 +517,6 @@ export function SessionComposer({
     session.takeContinuationDraft,
     setResources,
   ]);
-  // A new-session draft goes out once when ready; failed uploads and blocked sends stay drafted.
   useEffect(() => {
     if (!online || !controlReady || busy || submitted || capabilities?.sessionId !== selected)
       return;
@@ -954,15 +950,16 @@ export function SessionComposer({
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
     online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
-  const canAdvanced = !!(
+  const canAdvanced =
     !providerDisabled &&
     !degradedWriteBlocked &&
-    access?.device?.advancedControl &&
+    !shallow &&
+    !shallowPending &&
+    !!access?.device?.advancedControl &&
     controlReady &&
     online &&
     !busy &&
-    !settingsOnlyBlocked
-  );
+    !settingsOnlyBlocked;
   const serialTurn = serialQueue && online ? sessionTurnStatus(selected, live) : undefined;
   const followUp = running || compacting || !!serialTurn;
   const hasCurrentFollowUpPreference = () =>
@@ -988,7 +985,8 @@ export function SessionComposer({
   const canPromptForMessage =
     resourceNeedsMessage && ready && directReady && !draftUnknown && !busy && !submitted;
   const stopAllowed =
-    canStop &&
+    sessionCanStop &&
+    operationAvailable &&
     live?.sessionId === selected &&
     sessionStopCapabilityAllows(
       live,
@@ -997,7 +995,10 @@ export function SessionComposer({
       sessionProviderDeclaration(current?.agent),
     );
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
-  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
+  const stopping =
+    !localCommandReady &&
+    !runningReady &&
+    (stopAllowed || (serialStopTarget && operationAvailable));
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useAutoSubmitFirstMessage(
     firstMessage,
@@ -1114,7 +1115,7 @@ export function SessionComposer({
     canSubmit,
     directReady,
     valid,
-    sendOutcomePending,
+    sendOutcomePending: false,
     submitted,
     showSending,
     waitingForSettings,
@@ -1200,12 +1201,12 @@ export function SessionComposer({
     valid,
     busy,
     submitted,
-    sendOutcomePending,
+    sendOutcomePending: false,
   });
   const primaryAction = (
     <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
   );
-  if (isReadOnlyReplacement) {
+  if (isReadOnlyReplacement && !(degradedReadOnly && !draftEmpty && (shallow || shallowPending))) {
     return (
       <SessionReadOnly
         session={session}
@@ -1255,9 +1256,8 @@ export function SessionComposer({
           onFocus: () => {
             if (resume?.refreshOccupancy) void session.checkContinuation?.();
           },
-          readOnly: sendOutcomePending,
-          disabled:
-            providerDisabled || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
+          readOnly: false,
+          disabled: !writeAvailable || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
         onEditorKeyDown={(event, composing) =>
@@ -1278,7 +1278,7 @@ export function SessionComposer({
         attachments={{
           inputRef: fileInput,
           label: copy.attachment,
-          disabled: !uploadPermission || busy || submitted || sendOutcomePending,
+          disabled: !uploadPermission || busy || submitted,
           scope: addActionsScope,
           onFiles: (files) => {
             if (files.length) disarmStopGuard();
@@ -1288,30 +1288,35 @@ export function SessionComposer({
         }}
         readClipboardFiles={desktop?.readClipboardFiles}
         beforeEditor={
-          <ComposerUploadStrip
-            uploads={uploads}
-            copy={{
-              listLabel: composerAttachmentCopy(locale).listLabel,
-              preview: copy.previewAttachment,
-              uploading: copy.uploading,
-              uploadFailed: copy.uploadFailed,
-              retry: layout.retry,
-              remove: (name) => `${copy.remove}: ${name}`,
-            }}
-            removeDisabled={busy || submitted || sendOutcomePending}
-            retryDisabled={!canChooseAttachments}
-            onPreview={(item) => setPreviewKey(item.key)}
-            onPreviewError={(item) => unavailablePreview(item.key)}
-            onRetry={(item) => {
-              const target = uploads.find((entry) => entry.key === item.key);
-              if (target) retryAttachment(target);
-            }}
-            onRemove={(item) => {
-              const target = uploads.find((entry) => entry.key === item.key);
-              if (target) void remove(target);
-              firstMessage.current = undefined;
-            }}
-          />
+          <>
+            {(shallow || shallowPending) && degradedReadOnly && !draftEmpty && (
+              <WriterLockDraftChip draft={{ text: message, items: [] }} locale={locale} />
+            )}
+            <ComposerUploadStrip
+              uploads={uploads}
+              copy={{
+                listLabel: composerAttachmentCopy(locale).listLabel,
+                preview: copy.previewAttachment,
+                uploading: copy.uploading,
+                uploadFailed: copy.uploadFailed,
+                retry: layout.retry,
+                remove: (name) => `${copy.remove}: ${name}`,
+              }}
+              removeDisabled={busy || submitted}
+              retryDisabled={!canChooseAttachments}
+              onPreview={(item) => setPreviewKey(item.key)}
+              onPreviewError={(item) => unavailablePreview(item.key)}
+              onRetry={(item) => {
+                const target = uploads.find((entry) => entry.key === item.key);
+                if (target) retryAttachment(target);
+              }}
+              onRemove={(item) => {
+                const target = uploads.find((entry) => entry.key === item.key);
+                if (target) void remove(target);
+                firstMessage.current = undefined;
+              }}
+            />
+          </>
         }
         afterEditor={
           <ComposerAfterEditor
@@ -1356,7 +1361,7 @@ export function SessionComposer({
                   setResources(next);
                 }}
                 openPhoneFiles={() => fileInput.current?.click()}
-                disabled={providerDisabled || degradedWriteBlocked || busy || submitted || !online}
+                disabled={!operationAvailable || busy || submitted || !online}
                 action={primaryAction}
                 startupGoal={startupGoal}
                 onStageGoal={stageGoal}
@@ -1428,7 +1433,6 @@ export function SessionComposer({
       />
     </div>
   );
-  // Hide the same mounted editor so attachments and the caret survive the write lock.
   return (
     <div className="relative w-full max-w-3xl shrink-0 self-center space-y-2">
       {!renderWriteLock && provider && !("controls" in provider) && (
@@ -1489,7 +1493,8 @@ export function SessionComposer({
           />
         </div>
       )}
-      {!degradedReadOnly && composer}
+      {(!degradedReadOnly || (degradedReadOnly && !draftEmpty && (shallow || shallowPending))) &&
+        composer}
     </div>
   );
 }

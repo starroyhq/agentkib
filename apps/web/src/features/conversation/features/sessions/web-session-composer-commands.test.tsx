@@ -131,6 +131,30 @@ describe("slash commands in the Web composer", () => {
       client: { request: vi.fn() } as unknown as SessionController["client"],
     };
   });
+
+  it("does not expose local commands for an Antigravity shallow session", () => {
+    doubles.session = {
+      ...doubles.session,
+      current: { id: "session", agent: "antigravity" } as SessionController["current"],
+      capabilities: {
+        sessionId: "session",
+        supportTier: "shallow",
+        executionMode: "acp-managed",
+        status: "idle",
+        commands: catalog,
+        commandMenu: {
+          state: "ready",
+          entries: catalog.map((entry) => ({ ...entry, run: { kind: "native" as const } })),
+        },
+        features: { send: { available: true } },
+      } as SessionController["capabilities"],
+    };
+    const { input } = renderComposer("/");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+  });
   afterEach(cleanup);
 
   it("lists only what a paired browser may run, and points the textarea at the active one", () => {

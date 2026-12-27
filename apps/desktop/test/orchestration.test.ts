@@ -84,6 +84,7 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { projectCatalogRoles } from "../../../packages/backend/src/orchestration-notifications";
 import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
+import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import { projectCatalog } from "../../../packages/backend/src/sessions/scoped-catalog";
 import { catalogSummaryIdentity } from "../../../packages/backend/src/sessions/catalog-lead-summaries";
 import { DesktopSessionNotifier } from "../electron/main/push/desktop-session-notifier";
@@ -11933,6 +11934,34 @@ describe("orchestration service", () => {
       accepted: false,
       controlOutcome: "unknown",
       unknownSince: expect.any(Number),
+    });
+    const workerSendEvent = {
+      id: `worker-send:${first.requestId}`,
+      kind: "tool-summary",
+      tool_name: "worker_send",
+      tool_status: "completed",
+      tool: {
+        mcp: { server: "agentkib_workers", tool: "worker_send" },
+        content: [
+          {
+            type: "text",
+            label: "output",
+            text: JSON.stringify({ ...first, operation: "send" }),
+          },
+        ],
+      },
+    };
+    expect(
+      snapshotHistoryFromPage({ events: [workerSendEvent], next_cursor: null }, root, LEAD)
+        .items[0],
+    ).toMatchObject({
+      worker_dispatch: {
+        dispatchId: first.requestId,
+        requestId: first.requestId,
+        status: "unknown",
+        preservationState: "unknown-unproven",
+        unknownSince: expect.any(Number),
+      },
     });
     const db = openManagedLedger(root)!;
     try {

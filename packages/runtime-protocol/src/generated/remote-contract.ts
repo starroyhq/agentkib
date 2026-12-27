@@ -416,6 +416,52 @@ export const REMOTE_WORKER_DISPATCH_CONTRACT = {
             type: "string",
             minLength: 1,
           },
+          requestId: {
+            type: "string",
+            minLength: 1,
+          },
+          preservationState: {
+            $ref: "#/$defs/WorkerUnknownPreservationState",
+          },
+          version: {
+            type: "string",
+            minLength: 1,
+          },
+          evidenceVersion: {
+            type: "string",
+            minLength: 1,
+          },
+          unknownSince: {
+            type: "number",
+            minimum: 0,
+          },
+          observationSequence: {
+            type: "number",
+            minimum: 0,
+          },
+          integrity: {
+            type: "string",
+            minLength: 1,
+          },
+          readCompleteness: {
+            type: "string",
+            minLength: 1,
+          },
+          draftProjection: {
+            $ref: "#/$defs/WorkerUnknownPreservationDraft",
+          },
+          relatedContentProjection: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/WorkerUnknownPreservationRelatedContent",
+            },
+          },
+          recheckAvailable: {
+            type: "boolean",
+          },
+          explicitNewIntentAvailable: {
+            type: "boolean",
+          },
         },
       },
       {
@@ -478,6 +524,99 @@ export const REMOTE_WORKER_DISPATCH_CONTRACT = {
       WorkerDispatchStatus: {
         type: "string",
         enum: ["sent", "queued", "not-dispatched", "unknown"],
+      },
+      WorkerUnknownPreservationState: {
+        type: "string",
+        enum: [
+          "unknown-unproven",
+          "unknown-fenced",
+          "observed-but-unsettled",
+          "awaiting-explicit-action",
+          "manual-hold",
+        ],
+      },
+      WorkerUnknownPreservationDraftItem: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label", "kind"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+          },
+          label: {
+            type: "string",
+            minLength: 1,
+          },
+          kind: {
+            type: "string",
+            enum: ["attachment", "reference", "item"],
+          },
+          mime: {
+            type: "string",
+          },
+          size: {
+            type: "number",
+            minimum: 0,
+          },
+          hash: {
+            type: "string",
+          },
+          version: {
+            type: "string",
+          },
+        },
+      },
+      WorkerUnknownPreservationDraft: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text", "items"],
+        properties: {
+          text: {
+            type: "string",
+          },
+          items: {
+            type: "array",
+            items: {
+              $ref: "#/$defs/WorkerUnknownPreservationDraftItem",
+            },
+          },
+        },
+      },
+      WorkerUnknownPreservationRelatedContent: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "label", "kind", "observed"],
+        properties: {
+          id: {
+            type: "string",
+            minLength: 1,
+          },
+          label: {
+            type: "string",
+            minLength: 1,
+          },
+          kind: {
+            type: "string",
+            enum: ["attachment", "reference", "item"],
+          },
+          mime: {
+            type: "string",
+          },
+          size: {
+            type: "number",
+            minimum: 0,
+          },
+          hash: {
+            type: "string",
+          },
+          version: {
+            type: "string",
+          },
+          observed: {
+            type: "boolean",
+          },
+        },
       },
     },
   },
@@ -10198,6 +10337,39 @@ export type WorkerDispatchPeer = {
 
 export type WorkerDispatchStatus = "sent" | "queued" | "not-dispatched" | "unknown";
 
+export type WorkerUnknownPreservationState =
+  | "unknown-unproven"
+  | "unknown-fenced"
+  | "observed-but-unsettled"
+  | "awaiting-explicit-action"
+  | "manual-hold";
+
+export type WorkerUnknownPreservationDraftItem = {
+  id: string;
+  label: string;
+  kind: "attachment" | "reference" | "item";
+  mime?: string;
+  size?: number;
+  hash?: string;
+  version?: string;
+};
+
+export type WorkerUnknownPreservationDraft = {
+  text: string;
+  items: Array<WorkerUnknownPreservationDraftItem>;
+};
+
+export type WorkerUnknownPreservationRelatedContent = {
+  id: string;
+  label: string;
+  kind: "attachment" | "reference" | "item";
+  mime?: string;
+  size?: number;
+  hash?: string;
+  version?: string;
+  observed: boolean;
+};
+
 export type WorkerDispatchView =
   | {
       dispatchId: string;
@@ -10207,6 +10379,18 @@ export type WorkerDispatchView =
       title?: string;
       status?: WorkerDispatchStatus;
       reason?: string;
+      requestId?: string;
+      preservationState?: WorkerUnknownPreservationState;
+      version?: string;
+      evidenceVersion?: string;
+      unknownSince?: number;
+      observationSequence?: number;
+      integrity?: string;
+      readCompleteness?: string;
+      draftProjection?: WorkerUnknownPreservationDraft;
+      relatedContentProjection?: Array<WorkerUnknownPreservationRelatedContent>;
+      recheckAvailable?: boolean;
+      explicitNewIntentAvailable?: boolean;
     }
   | {
       dispatchId: string;

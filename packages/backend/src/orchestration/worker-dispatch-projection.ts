@@ -8,12 +8,23 @@ import {
   publicDispatchToolSource,
 } from "./worker-dispatch-public";
 import { workerDispatchProof, type WorkerDispatchAdapter } from "./worker-dispatch-proof";
+import { projectWorkerUnknownPreservation } from "./worker-unknown-preservation-projection";
 
 function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | undefined {
   if (!isObject(row) || typeof row.label !== "string" || !row.label) return;
   const { worker_id: workerId, role, title, status } = row;
-  if (status !== "sent" && status !== "queued" && status !== "not-dispatched") return;
+  if (
+    status !== "sent" &&
+    status !== "queued" &&
+    status !== "not-dispatched" &&
+    status !== "unknown"
+  )
+    return;
   const reason = parseRemoteErrorCode(row.reason);
+  const preservation =
+    status === "unknown" && typeof row.managed_result === "string"
+      ? projectWorkerUnknownPreservation(row.managed_result, dispatchId)
+      : undefined;
   return {
     dispatchId,
     direction: "sent",
@@ -26,6 +37,8 @@ function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | un
     status,
     ...(typeof title === "string" && { title }),
     ...(reason && { reason }),
+    ...(status === "unknown" && { requestId: dispatchId }),
+    ...(preservation && { ...preservation }),
   };
 }
 
@@ -91,8 +104,14 @@ function projectItems(
     try {
       withManagedLedgerReader(dataDir, (db) => {
         const lookup = db.prepare(
-          `SELECT worker_id,label,role,title,status,reason,operation FROM worker_dispatches
-           WHERE request_id=? AND lead_id=? AND source='worker-send'`,
+          `SELECT dispatch.worker_id,dispatch.label,dispatch.role,dispatch.title,dispatch.status,
+             dispatch.reason,dispatch.operation,command.result AS managed_result
+           FROM worker_dispatches AS dispatch
+           LEFT JOIN managed_commands AS command
+             ON command.request_id=dispatch.request_id
+            AND command.session_id=dispatch.worker_id
+            AND command.device_id=dispatch.device_id
+           WHERE dispatch.request_id=? AND dispatch.lead_id=? AND dispatch.source='worker-send'`,
         );
         for (const id of wanted) {
           const row = lookup.get(id, sessionId);

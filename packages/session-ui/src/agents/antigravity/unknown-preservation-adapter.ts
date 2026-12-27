@@ -115,10 +115,7 @@ export function toUnknownPreservationProjection(
   value: unknown,
 ): UnknownPreservationProjection | undefined {
   const input = record(value);
-  const state =
-    stateOf(input?.preservationState) ??
-    stateOf(input?.state) ??
-    (input?.status === "outcome-unknown" ? "unknown-unproven" : undefined);
+  const state = stateOf(input?.preservationState) ?? stateOf(input?.state);
   if (!state) return undefined;
   return {
     state,

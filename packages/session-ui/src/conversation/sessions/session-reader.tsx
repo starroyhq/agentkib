@@ -697,12 +697,9 @@ function SessionReaderContent({
   const unknownPreservation = toUnknownPreservationProjection(
     antigravityUnknownSurface &&
       (unknownSupportTier === undefined || unknownSupportTier === "shallow") &&
-      (liveProjection?.preservationState ||
-        liveProjection?.status === "outcome-unknown" ||
-        session.writeRefusal?.reason === "control-outcome-unconfirmed")
+      liveProjection?.preservationState
       ? {
           ...liveProjection,
-          state: liveProjection?.preservationState ?? liveProjection?.status,
           requestId: unknownRequestId,
           draftProjection: liveProjection?.draftProjection ?? unknownDraftProjection,
           explicitNewIntentAvailable:

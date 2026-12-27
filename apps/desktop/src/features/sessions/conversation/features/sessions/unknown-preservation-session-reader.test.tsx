@@ -36,6 +36,7 @@ beforeEach(() => {
     live: {
       sessionId: "first",
       status: "outcome-unknown",
+      preservationState: "unknown-unproven",
       reason: "control-outcome-unconfirmed",
       revision: 1,
       sendEnabled: false,

@@ -134,4 +134,31 @@ describe("unknown preservation binding in the production Web SessionReader", () 
     );
     expect(view.container.querySelector("[data-session-preservation-root]")).toBeNull();
   });
+
+  it.each([
+    "unknown-unproven",
+    "unknown-fenced",
+    "observed-but-unsettled",
+    "awaiting-explicit-action",
+    "manual-hold",
+  ] as const)("projects the real reader into the %s preservation state", (preservationState) => {
+    state = {
+      ...state,
+      live: {
+        ...state.live,
+        status: "outcome-unknown",
+        preservationState,
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: vi.fn() }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(
+      view.container.querySelector(
+        `[data-session-preservation-root][data-session-preservation-state="${preservationState}"]`,
+      ),
+    ).not.toBeNull();
+  });
 });

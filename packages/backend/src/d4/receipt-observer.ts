@@ -3,6 +3,7 @@ export type D4ReceiptObservation = Readonly<{
   requestId: string;
   sessionId?: string;
   nativeId?: string;
+  runtimeBootId?: string;
   status?: string;
   outcome?: string;
   completionObserved?: boolean;
@@ -33,6 +34,7 @@ export function observeD4History(
   requestId: string | null | undefined,
   sessionId: string,
   nativeId: string | undefined,
+  runtimeBootId: string | undefined,
 ): void {
   if (observation && typeof requestId === "string" && requestId.length)
     notifyD4ReceiptObserver({
@@ -40,6 +42,7 @@ export function observeD4History(
       requestId,
       sessionId,
       nativeId,
+      runtimeBootId,
       status: "observed",
     });
 }

@@ -627,7 +627,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       observedHistory.providerObservedRecord(record, live, this.host.runtimeBootId, () =>
         this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
       );
-    observeD4History(observation, record?.runner.policyActiveTurn, id, record?.nativeId);
+    observeD4History(
+      observation,
+      record?.runner.policyActiveTurn,
+      id,
+      record?.nativeId,
+      this.host.runtimeBootId,
+    );
     return observation;
   };
   live(sessionId: string): Promise<Record<string, unknown>> {

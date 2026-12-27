@@ -1130,6 +1130,7 @@ it("feeds D4 prepared claims from the production create and control ledger paths
     });
     recorder.recordPreparedClaim(intent, {
       requestId: createClaim!.requestId,
+      fingerprint: createClaim!.fingerprint,
       runtimeBootId: String(createClaim!.evidence.runtimeBootId),
       deviceId: createClaim!.deviceId,
       workspaceId: String(createClaim!.evidence.workspaceId),
@@ -1174,6 +1175,114 @@ it("feeds D4 prepared claims from the production create and control ledger paths
   } finally {
     restore();
   }
+});
+
+it("uses every production claim identity field in later D4 identity checks", async () => {
+  const f = fixture();
+  const observations: ManagedClaimObservation[] = [];
+  const restore = installManagedClaimObserver((observation) => observations.push(observation));
+  try {
+    const requestId = randomUUID();
+    const created = await f.create(requestId);
+    const claim = observations.find(({ requestId: observed }) => observed === requestId);
+    expect(claim).toBeDefined();
+    const identity = {
+      requestId,
+      fingerprint: claim!.fingerprint,
+      runtimeBootId: String(claim!.evidence.runtimeBootId),
+      deviceId: claim!.deviceId,
+      workspaceId: String(claim!.evidence.workspaceId),
+      executionMode: String(claim!.evidence.executionMode),
+    };
+    const assertMismatch = (field: keyof typeof identity) => {
+      const recorder = new D4ChainRecorder();
+      const intent = recorder.recordIntent({
+        intentId: requestId,
+        action: "direct-send",
+        payload: "D4 identity guard probe",
+      });
+      const prepared = recorder.recordPreparedClaim(intent, {
+        ...identity,
+      });
+      const root = recorder.recordRoot(intent, {
+        rootId: created.sessionId,
+        evidence: {
+          serialQueueBound: "claim-probe",
+          physicalRoot: "claim-probe",
+          workerDispatchCard: "claim-probe",
+          leadTransferRevision: "claim-probe",
+        },
+      });
+      const request = recorder.recordRequest(root, {
+        payloadHash: intent.payloadHash,
+        ...identity,
+      });
+      const frameIdentity = { ...identity, [field]: `${identity[field]}-mismatch` };
+      const frame = recorder.recordNativeFrame(request, {
+        frameId: "claim-probe-frame",
+        payloadHash: intent.payloadHash,
+        ...frameIdentity,
+      });
+      recorder.recordReceipt(frame, {
+        frameId: frame.frameId,
+        payloadHash: intent.payloadHash,
+        status: "unknown",
+        ...frameIdentity,
+      });
+      const report = recorder.assertChain(requestId, { terminal: "unknown" });
+      expect(prepared.fingerprint).toBe(identity.fingerprint);
+      expect(report.ok).toBe(false);
+      expect(report.mismatches).toEqual(
+        expect.arrayContaining([expect.objectContaining({ node: "native-frame", field })]),
+      );
+    };
+    for (const field of [
+      "requestId",
+      "fingerprint",
+      "runtimeBootId",
+      "deviceId",
+      "workspaceId",
+    ] as const)
+      assertMismatch(field);
+    await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
+});
+
+it("keeps a real claim receipt mismatched and unaltered after requestId mutation", async () => {
+  const f = fixture();
+  const originalRequestId = randomUUID();
+  const created = await f.create(originalRequestId);
+  await f.finishTurn(created.sessionId);
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  const replacementRequestId = randomUUID();
+  const before = database
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(originalRequestId) as
+    | { session_id: string; phase: string; result: string; evidence: string }
+    | undefined;
+  expect(before).toMatchObject({ session_id: `antigravity-create:${originalRequestId}` });
+  expect(
+    database
+      .prepare("UPDATE managed_commands SET request_id=? WHERE request_id=?")
+      .run(replacementRequestId, originalRequestId).changes,
+  ).toBe(1);
+
+  expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
+  const replacementReceipt = f.receipt(replacementRequestId);
+  expect(replacementReceipt).toMatchObject({ found: true, requestId: replacementRequestId });
+  expect(replacementReceipt).toHaveProperty("ack.requestId", originalRequestId);
+  const after = database
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(replacementRequestId) as typeof before;
+  expect(after).toMatchObject({
+    session_id: before!.session_id,
+    phase: before!.phase,
+    result: before!.result,
+    evidence: before!.evidence,
+  });
 });
 
 it.each([

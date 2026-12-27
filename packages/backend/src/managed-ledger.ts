@@ -7,10 +7,7 @@ import {
 export { dispatchManagedCommandInTransaction, resolvePreparedManagedCommand };
 import { updateCommandEvidencePreservingQueue } from "./sessions/queue-private-evidence";
 import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
-import {
-  observeControlClaimPreparation,
-  assertScheduledControlClaim,
-} from "./sessions/control-claim-observation";
+import { observeControlClaimPreparation } from "./sessions/control-claim-observation";
 import { assertPersistedScheduledControlOwnership } from "./sessions/scheduled-control-ownership";
 import {
   managedAttributionChanged,
@@ -34,13 +31,14 @@ import { notifyManagedCommandResolution } from "./sessions/managed-command-resol
 import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { registerWriteGuards } from "./sessions/queued-upload-write";
 import { beginManagedLedgerWrite, guardLedgerWrites } from "./managed/transition-write-sink";
-import { notifyManagedClaimObserver } from "./managed/d4-claim-observer";
+import { observeCommittedManagedClaim } from "./managed/d4-claim-observer";
+import { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
+export { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
 export { beginManagedLedgerWrite };
 import { managedLedgerPath } from "./sessions/read-delivery-database";
 import { sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
-import { leadGenerationAtDelete } from "./orchestration/deleted-leads";
 import {
   retireCodexActivity,
   writeCodexSnapshotActivity,
@@ -680,39 +678,6 @@ export function replayManagedCommand(
   };
 }
 
-export function prepareManagedCommandInTransaction(
-  database: DatabaseSync,
-  requestId: string,
-  sessionId: string,
-  fingerprint: string,
-  deviceId: string | null,
-  evidence: Record<string, unknown>,
-): void {
-  assertScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence);
-  observeControlClaimPreparation(requestId);
-  authorizeQueueEvidenceWrite("prepare", requestId, requestId, [
-    sessionId,
-    deviceId,
-    fingerprint,
-    evidence,
-  ]);
-  const leadCreatedAt =
-    evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
-  database
-    .prepare(
-      "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'prepared',NULL,?,?,1)",
-    )
-    .run(
-      requestId,
-      sessionId,
-      fingerprint,
-      deviceId ?? "",
-      JSON.stringify(
-        leadCreatedAt ? { ...evidence, projectAgentLeadCreatedAt: leadCreatedAt } : evidence,
-      ),
-    );
-}
-
 /** Claim a command atomically before any external side effect can be dispatched. */
 export function claimManagedCommand(
   dataDir: string,
@@ -754,44 +719,7 @@ export function claimManagedCommand(
       evidence,
     );
     database.exec("COMMIT");
-    try {
-      const claimed = database
-        .prepare(
-          "SELECT request_id,session_id,fingerprint,phase,device_id,evidence FROM managed_commands WHERE request_id=?",
-        )
-        .get(requestId) as
-        | {
-            request_id: string;
-            session_id: string;
-            fingerprint: string;
-            phase: string;
-            device_id: string | null;
-            evidence: string | null;
-          }
-        | undefined;
-      if (claimed) {
-        let observedEvidence: Record<string, unknown> = {};
-        if (claimed.evidence) {
-          try {
-            const parsed = JSON.parse(claimed.evidence);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-              observedEvidence = parsed as Record<string, unknown>;
-          } catch {
-            // Keep the diagnostic observation safe if a legacy row is malformed.
-          }
-        }
-        notifyManagedClaimObserver({
-          requestId: claimed.request_id,
-          sessionId: claimed.session_id,
-          fingerprint: claimed.fingerprint,
-          deviceId: claimed.device_id ?? "",
-          phase: claimed.phase,
-          evidence: observedEvidence,
-        });
-      }
-    } catch {
-      // D4 observation is diagnostic only and must not alter a committed claim.
-    }
+    observeCommittedManagedClaim(database, requestId);
     return null;
   } catch (error) {
     try {

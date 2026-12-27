@@ -1358,9 +1358,13 @@ it("pairs a committed settlement witness with a rolled-back production create", 
     expect(observations).toEqual(
       expect.arrayContaining([
         { source: "create", requestId: committedRequestId, status: "committed" },
-        { source: "unknown-withheld", requestId: rollbackRequestId, status: "unknown-withheld" },
       ]),
     );
+    expect(f.receipt(rollbackRequestId)).toMatchObject({
+      found: true,
+      requestId: rollbackRequestId,
+      status: "unknown",
+    });
     expect(
       observations.some(
         ({ requestId, status }) => requestId === rollbackRequestId && status === "committed",

@@ -1,6 +1,10 @@
-import { managedSessionHasPendingCommands, withManagedLedgerReader } from "../../managed-ledger";
-import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import {
+  managedSessionHasPendingCommands,
+  managedSessionHasUnknownCommands,
+  withManagedLedgerReader,
+} from "../../managed-ledger";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravityRunnerRecord } from "./session-target";
 
 type ContinuationHost = { dataDir: string; launchRevision?(): number | undefined };
@@ -11,6 +15,7 @@ export function assertAntigravityShallowContinuation(
   host: ContinuationHost,
   request: ContinuationRequest,
   record: AntigravityRunnerRecord,
+  readSource: () => AntigravityTrajectoryVersion,
 ) {
   const snapshot = record.runner.snapshot();
   if (
@@ -22,26 +27,39 @@ export function assertAntigravityShallowContinuation(
     record.launchRevision !== host.launchRevision?.()
   )
     throw new AcpUndispatchedError("stale-or-disabled-control");
+  try {
+    const source = readSource();
+    if (
+      source.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity ||
+      source.cli !== record.idleCliVersion.cli
+    )
+      throw new AcpUndispatchedError("session-open-elsewhere");
+  } catch (error) {
+    if (error instanceof AcpUndispatchedError) throw error;
+    throw new AcpUndispatchedError("session-open-elsewhere");
+  }
   if (
     managedSessionHasPendingCommands(host.dataDir, request.sessionId) ||
     managedSessionHasUnknownCommands(host.dataDir, request.sessionId) ||
     hasResolvedUnknown(host.dataDir, request.sessionId)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
-  if (request.deviceId && !sameDevice(host.dataDir, request.sessionId, request.deviceId))
+  const boundDevice = latestResolvedDevice(host.dataDir, request.sessionId);
+  if (!request.deviceId || !boundDevice || request.deviceId !== boundDevice)
     throw new AcpUndispatchedError("session-unavailable");
 }
 
-function sameDevice(dataDir: string, sessionId: string, deviceId: string) {
+function latestResolvedDevice(dataDir: string, sessionId: string) {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       const row = database
         .prepare(
-          `SELECT device_id AS deviceId FROM managed_commands WHERE session_id=? AND phase='resolved' ORDER BY rowid DESC LIMIT 1`,
+          `SELECT device_id AS deviceId FROM managed_commands
+           WHERE session_id=? AND phase='resolved' ORDER BY rowid DESC LIMIT 1`,
         )
         .get(sessionId) as { deviceId?: string } | undefined;
-      return row?.deviceId === deviceId;
-    }) ?? false
+      return row?.deviceId || undefined;
+    }) ?? undefined
   );
 }
 

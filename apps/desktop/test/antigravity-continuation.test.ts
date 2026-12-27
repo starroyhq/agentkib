@@ -424,6 +424,7 @@ it("projects a shallow same-process continuation without probing ACP", async () 
     requestId: firstRequest,
     runtimeBootId: live.runtimeBootId,
     expectedRevision: live.revision,
+    deviceId: "fixture-device",
     experimentalEnabled: true,
     text: "Same process",
   });
@@ -439,6 +440,7 @@ it("projects a shallow same-process continuation without probing ACP", async () 
       operation: "send",
       sessionId: f.id,
       requestId: randomUUID(),
+      deviceId: "fixture-device",
       runtimeBootId: next.runtimeBootId,
       expectedRevision: next.revision,
       experimentalEnabled: true,
@@ -447,6 +449,41 @@ it("projects a shallow same-process continuation without probing ACP", async () 
   ).resolves.toMatchObject({ accepted: true });
   expect(f.connect).toHaveBeenCalledOnce();
   expect(f.sendNative).toHaveBeenCalledTimes(2);
+});
+
+it("rejects a shallow continuation while the previous turn is still in flight", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: randomUUID(),
+    deviceId: "fixture-device",
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "First turn",
+  });
+  f.state.status = "running";
+  f.state.completedTurnId = null;
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "fixture-device",
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must wait for terminal state",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
 });
 
 it("fences a shallow continuation after the physical source changes", async () => {
@@ -459,6 +496,7 @@ it("fences a shallow continuation after the physical source changes", async () =
     requestId: first,
     runtimeBootId: live.runtimeBootId,
     expectedRevision: live.revision,
+    deviceId: "fixture-device",
     experimentalEnabled: true,
     text: "First committed turn",
   });
@@ -470,6 +508,7 @@ it("fences a shallow continuation after the physical source changes", async () =
       operation: "send",
       sessionId: f.id,
       requestId: randomUUID(),
+      deviceId: "fixture-device",
       runtimeBootId: next.runtimeBootId,
       expectedRevision: next.revision,
       experimentalEnabled: true,

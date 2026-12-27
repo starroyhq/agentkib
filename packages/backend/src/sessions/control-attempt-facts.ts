@@ -18,44 +18,6 @@ export function hasUnconfirmedControlOutcome(result: RecordValue | undefined) {
   return result?.outcome !== undefined || result?.controlOutcome === outcomes.unknown;
 }
 
-export function hasProvenManagedCommandResult(
-  result: unknown,
-  evidence: unknown,
-  identity: { requestId: string; sessionId: string },
-): boolean {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
-  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return false;
-  const receipt = result as RecordValue;
-  const proof = evidence as RecordValue;
-  if (hasUnconfirmedControlOutcome(receipt) || hasUnconfirmedControlOutcome(proof)) return false;
-  if (
-    receipt.reason === "control-outcome-unconfirmed" ||
-    proof.reason === "control-outcome-unconfirmed"
-  )
-    return false;
-  if (receipt.requestId !== identity.requestId || receipt.sessionId !== identity.sessionId)
-    return false;
-  if (proof.requestId !== undefined && proof.requestId !== identity.requestId) return false;
-  if (proof.sessionId !== undefined && proof.sessionId !== identity.sessionId) return false;
-  if (receipt.controlOutcome === "not-dispatched")
-    return (
-      receipt.accepted === false &&
-      receipt.completed === false &&
-      proof.nativeMessageId === undefined
-    );
-  if (receipt.controlOutcome !== "accepted" && receipt.controlOutcome !== undefined) return false;
-  if (receipt.accepted !== true || receipt.completed !== true) return false;
-  if (
-    receipt.controlOutcome === undefined &&
-    receipt.reconciled !== true &&
-    receipt.completed !== true
-  )
-    return false;
-  const nativeMessageId = proof.nativeMessageId;
-  if (typeof nativeMessageId !== "string" || nativeMessageId.length === 0) return false;
-  return receipt.nativeMessageId === undefined || receipt.nativeMessageId === nativeMessageId;
-}
-
 /** Completion flags may be absent. If present, they must be boolean. */
 export function hasMalformedCompletionEvidence(value: RecordValue) {
   return [value.completed, value.completionObserved].some(

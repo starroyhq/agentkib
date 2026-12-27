@@ -2850,6 +2850,45 @@ it("reads a settled not-dispatched receipt without a native message", async () =
   await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
 });
 
+it("blocks a cold receipt with a native refusal counterevidence", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "counterevidence", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  finishManagedCommand(f.data, requestId, {
+    requestId,
+    sessionId,
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  });
+  const ledger = openManagedLedger(f.data, true)!;
+  try {
+    ledger
+      .prepare(
+        "UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeRequestId',?) WHERE request_id=?",
+      )
+      .run("native-request", requestId);
+  } finally {
+    ledger.close();
+  }
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+});
+
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

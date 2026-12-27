@@ -1,4 +1,4 @@
-import { hasProvenManagedCommandResult } from "./control-attempt-facts";
+import { observeAttempt } from "./evidence-adjudication";
 import { withManagedLedgerReader } from "../managed-ledger";
 
 /** Any non-proven outcome keeps native content out of the historical fact view. */
@@ -20,10 +20,40 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
       return rows.some(({ request_id, session_id, phase, result, evidence }) => {
         if (phase !== "resolved" || !result || !evidence) return true;
         try {
-          return !hasProvenManagedCommandResult(JSON.parse(result), JSON.parse(evidence), {
-            requestId: request_id,
-            sessionId: session_id,
-          });
+          const receipt = JSON.parse(result) as Record<string, unknown>;
+          const proof = JSON.parse(evidence) as Record<string, unknown>;
+          if (
+            receipt.reason === "control-outcome-unconfirmed" ||
+            proof.reason === "control-outcome-unconfirmed"
+          )
+            return true;
+          const observation = observeAttempt(
+            receipt,
+            proof,
+            {
+              operation: proof.operation,
+              requestId: request_id,
+              sessionId: session_id,
+              runtimeBootId: proof.runtimeBootId,
+              executionMode: proof.executionMode,
+              deviceId: proof.deviceId,
+              workspaceId: proof.workspaceId,
+              expectedRevision: proof.expectedRevision,
+            },
+            "P",
+          );
+          if (observation.unknown || observation.affirmativelyContradictory) return true;
+          if (observation.result === "accepted") {
+            if (observation.countersAcceptance || typeof proof.nativeMessageId !== "string")
+              return true;
+            return (
+              receipt.nativeMessageId !== undefined &&
+              receipt.nativeMessageId !== proof.nativeMessageId
+            );
+          }
+          if (observation.result === "unwritten")
+            return observation.countersRefusal || proof.nativeMessageId !== undefined;
+          return true;
         } catch {
           return true;
         }

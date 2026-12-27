@@ -42,6 +42,29 @@ function numberField(input: UnknownRecord, key: string): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+function safeReferenceLabel(value: string): boolean {
+  return (
+    value.length > 0 &&
+    !/^~(?:[\\/]|$)/.test(value) &&
+    !/^[a-z]:[\\/]/iu.test(value) &&
+    !/^[\\/]/.test(value) &&
+    !/[\\/]/.test(value) &&
+    !/(^|[\\/])\.\.?($|[\\/])/.test(value)
+  );
+}
+
+function safeReferenceId(value: string): boolean {
+  return /^[A-Za-z0-9._:-]{1,256}$/.test(value);
+}
+
+function safeReferenceHash(value: string): boolean {
+  return /^[A-Za-z0-9._:-]{1,256}$/.test(value);
+}
+
+function safeReason(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z][a-z0-9._-]{1,127}$/iu.test(value) ? value : undefined;
+}
+
 function draftItem(value: unknown, index: number): WorkerUnknownPreservationDraftItem | undefined {
   const item = record(value);
   if (!item)
@@ -62,6 +85,8 @@ function draftItem(value: unknown, index: number): WorkerUnknownPreservationDraf
     item.kind === "attachment" || item.kind === "reference" || item.kind === "item"
       ? item.kind
       : "item";
+  if (kind === "attachment" && (!safeReferenceId(id) || !safeReferenceLabel(label))) return;
+  if (typeof item.hash === "string" && !safeReferenceHash(item.hash)) return;
   return {
     id,
     label,
@@ -89,8 +114,10 @@ function relatedProjection(value: unknown): WorkerUnknownPreservationRelatedCont
   const input = Array.isArray(value) ? value : record(value)?.items;
   if (!Array.isArray(input)) return;
   return input.flatMap((item, index) => {
+    const observed = record(item)?.observed;
+    if (typeof observed !== "boolean") return [];
     const projected = draftItem(item, index);
-    return projected ? [{ ...projected, observed: record(item)?.observed !== false }] : [];
+    return projected ? [{ ...projected, observed }] : [];
   });
 }
 
@@ -121,10 +148,18 @@ export function projectWorkerUnknownPreservation(
   const unknownSince = numberField(input, "unknownSince");
   const observationSequence = numberField(input, "observationSequence");
   const reason = parseRemoteErrorCode(input.reason);
+  const preservationReason = safeReason(input.preservationReason);
+  const capabilityReason = safeReason(input.capabilityReason);
+  const preservationSource = stringField(input, "preservationSource", "sourceFact", "source");
+  const observationWindow = stringField(input, "observationWindow", "window");
   return {
     requestId,
     preservationState: state,
     ...(reason && { reason }),
+    ...(preservationReason && { preservationReason }),
+    ...(capabilityReason && { capabilityReason }),
+    ...(preservationSource && { preservationSource }),
+    ...(observationWindow && { observationWindow }),
     ...(version && { version }),
     ...(evidenceVersion && { evidenceVersion }),
     ...(unknownSince !== undefined && { unknownSince }),

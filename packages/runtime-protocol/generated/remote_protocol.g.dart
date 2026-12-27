@@ -467,6 +467,22 @@ abstract final class AgentKibRemoteContract {
               "type": "string",
               "minLength": 1,
             },
+            "preservationReason": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "capabilityReason": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "preservationSource": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "observationWindow": {
+              "type": "string",
+              "minLength": 1,
+            },
             "requestId": {
               "type": "string",
               "minLength": 1,

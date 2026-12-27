@@ -219,7 +219,7 @@ it("projects an unconfirmed dispatch card without settling it", () => {
   }
 });
 
-it("projects the durable unknown preservation envelope through the real dispatch history path", () => {
+it("projects an existing unknown preservation envelope through the read-only history path", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-preservation-projection-"));
   const { lead, ledger } = dispatchFixture(dataDir);
   try {
@@ -240,6 +240,11 @@ it("projects the durable unknown preservation envelope through the real dispatch
           workerUnknownPreserved: true,
           preservationState: "unknown-fenced",
           reason: "control-outcome-unconfirmed",
+          preservationReason: "source-changed",
+          capabilityReason: "shallow-support-operation-disabled",
+          preservationSource: "antigravity-acp",
+          observationWindow: "commit-to-receipt",
+          readCompleteness: "complete",
           unknownSince: 1700000000123,
           evidenceVersion: "ev-7",
           observationSequence: 7,
@@ -255,10 +260,13 @@ it("projects the durable unknown preservation envelope through the real dispatch
                 version: "v1",
                 hash: "sha256:fixture",
               },
+              { id: "attachment-unsafe", label: "/Users/private/secret.txt", kind: "attachment" },
             ],
           },
           relatedContentProjection: [
             { id: "reference-1", label: "prior context", kind: "reference", observed: false },
+            { id: "reference-missing", label: "no observation" },
+            { id: "attachment-unsafe", label: "../secret.txt", kind: "attachment", observed: true },
           ],
         }),
         requestId,
@@ -283,6 +291,11 @@ it("projects the durable unknown preservation envelope through the real dispatch
       status: "unknown",
       requestId,
       preservationState: "unknown-fenced",
+      preservationReason: "source-changed",
+      capabilityReason: "shallow-support-operation-disabled",
+      preservationSource: "antigravity-acp",
+      observationWindow: "commit-to-receipt",
+      readCompleteness: "complete",
       unknownSince: 1700000000123,
       evidenceVersion: "ev-7",
       observationSequence: 7,
@@ -303,6 +316,79 @@ it("projects the durable unknown preservation envelope through the real dispatch
       relatedContentProjection: [
         { id: "reference-1", label: "prior context", kind: "reference", observed: false },
       ],
+    });
+    const card = projected.worker_dispatch as Record<string, unknown>;
+    expect((card.draftProjection as { items: unknown[] }).items).toHaveLength(1);
+    expect(card.relatedContentProjection).toEqual([
+      { id: "reference-1", label: "prior context", kind: "reference", observed: false },
+    ]);
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("does not borrow preservation fields from malformed or neighboring records", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-preservation-gaps-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  const missingDraftId = "9c0d6a8a-71dc-4c54-b3ef-7029d62a91c1";
+  const seed = (id: string, encoded: string) => {
+    claimManagedCommand(dataDir, id, lane.sessionId, `worker-send-${id}`, "desktop", {
+      operation: "send",
+      workspaceId: lane.workspaceId,
+      runtimeBootId: "boot",
+    });
+    const request = { requestId: id, operation: "send" as const, text: id };
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "unknown" }, undefined);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(encoded, id);
+    } finally {
+      database.close();
+    }
+  };
+  try {
+    seed(forwardedId, "{broken");
+    seed(
+      missingDraftId,
+      JSON.stringify({
+        accepted: false,
+        controlOutcome: "unknown",
+        workerUnknownPreserved: true,
+        preservationState: "unknown-fenced",
+      }),
+    );
+    const projected = projectWorkerDispatches(dataDir, leadId, {
+      events: [
+        result(forwardedId, {
+          accepted: false,
+          controlOutcome: "unknown",
+          requestId: forwardedId,
+          operation: "send",
+        }),
+        result(missingDraftId, {
+          accepted: false,
+          controlOutcome: "unknown",
+          requestId: missingDraftId,
+          operation: "send",
+        }),
+        { id: "neighbor", kind: "user-message", content: "neighbor must not supply a draft" },
+      ],
+    });
+    const malformedCard = (projected.events[0] as Record<string, unknown>)
+      .worker_dispatch as Record<string, unknown>;
+    const missingCard = (projected.events[1] as Record<string, unknown>).worker_dispatch as Record<
+      string,
+      unknown
+    >;
+    expect(malformedCard).not.toHaveProperty("preservationState");
+    expect(missingCard).toMatchObject({ preservationState: "unknown-fenced" });
+    expect(missingCard).not.toHaveProperty("draftProjection");
+    expect(projected.events[2]).toEqual({
+      id: "neighbor",
+      kind: "user-message",
+      content: "neighbor must not supply a draft",
     });
   } finally {
     ledger.close();

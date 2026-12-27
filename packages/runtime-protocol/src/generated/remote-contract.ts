@@ -416,6 +416,22 @@ export const REMOTE_WORKER_DISPATCH_CONTRACT = {
             type: "string",
             minLength: 1,
           },
+          preservationReason: {
+            type: "string",
+            minLength: 1,
+          },
+          capabilityReason: {
+            type: "string",
+            minLength: 1,
+          },
+          preservationSource: {
+            type: "string",
+            minLength: 1,
+          },
+          observationWindow: {
+            type: "string",
+            minLength: 1,
+          },
           requestId: {
             type: "string",
             minLength: 1,
@@ -10379,6 +10395,10 @@ export type WorkerDispatchView =
       title?: string;
       status?: WorkerDispatchStatus;
       reason?: string;
+      preservationReason?: string;
+      capabilityReason?: string;
+      preservationSource?: string;
+      observationWindow?: string;
       requestId?: string;
       preservationState?: WorkerUnknownPreservationState;
       version?: string;

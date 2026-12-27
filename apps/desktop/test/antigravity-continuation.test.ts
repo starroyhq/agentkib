@@ -108,6 +108,7 @@ function fixture(support: "shallow" | undefined = undefined) {
     }),
     confirmedSettings: {},
     publishDeferredAttachment,
+    setObservedInput: vi.fn(),
     send: vi.fn(async (_text: string, revision: number, beforeDispatch?: () => void) => {
       if (revision !== state.revision) throw new Error("stale Antigravity revision");
       beforeDispatch?.();

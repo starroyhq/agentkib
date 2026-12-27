@@ -2597,8 +2597,12 @@ it("reads committed shared history from the physical slot after the host dies", 
   const exited = once(child, "exit");
   child.send({ file: f.trajectoryFile(f.nativeId(sessionId)) });
   await once(child, "message");
+  const deadPid = child.pid;
+  expect(deadPid).toBeGreaterThan(0);
   child.kill("SIGTERM");
-  await exited;
+  const [exitCode, signal] = await exited;
+  expect(exitCode).toBeNull();
+  expect(signal).toBe("SIGTERM");
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
@@ -2645,6 +2649,39 @@ it("withholds an unproven shared turn after a real host restart", async () => {
     executionMode: "antigravity-acp-managed",
   });
   dispatchManagedCommand(f.data, requestId);
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+});
+
+it("withholds a resolved receipt whose outcome is still unknown", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "resolved-unknown", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  const ledger = openManagedLedger(f.data, true)!;
+  try {
+    ledger
+      .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
+      .run(
+        JSON.stringify({ accepted: false, completed: false, controlOutcome: "unknown" }),
+        requestId,
+      );
+  } finally {
+    ledger.close();
+  }
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();

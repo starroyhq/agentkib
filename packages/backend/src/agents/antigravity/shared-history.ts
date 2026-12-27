@@ -15,7 +15,7 @@ import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
 import { readActiveAntigravitySlotBindings } from "./shared-binding";
 import { AntigravityLocalStore } from "./antigravity-local-store";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
-import { managedSessionHasPendingCommands } from "../../managed-ledger";
+import { managedSessionHasUnprovenCommands } from "../../managed-ledger";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -126,7 +126,7 @@ export function sharedAntigravityHistory(
   ) => {
     if (!workspace) throw new Error("session-unavailable");
     const initial = source(nativeId, workspace);
-    if (managedSessionHasPendingCommands(dataDir, initial.binding.sessionId))
+    if (managedSessionHasUnprovenCommands(dataDir, initial.binding.sessionId))
       throw new Error("control-outcome-unconfirmed");
     const local = new AntigravityLocalStore(environment, undefined, {
       sharedSlot: antigravitySharedSlotPath(dataDir, initial.binding.slotId!),

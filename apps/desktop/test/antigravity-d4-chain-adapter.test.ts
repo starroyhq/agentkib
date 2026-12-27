@@ -17,12 +17,19 @@ const root: AntigravityD4Root = {
 };
 
 function identity(requestId: string, overrides: Partial<typeof root> = {}) {
-  return { requestId, ...root, ...overrides };
+  return { requestId, ...root, executionMode: "antigravity-acp-managed", ...overrides };
 }
 
 function healthy(status: "accepted" | "unknown" = "accepted") {
   const adapter = new AntigravityD4ChainAdapter();
   adapter.beginIntent({ intentId: "agy-intent-1", prompt: "hello" });
+  adapter.observePreparedClaim({
+    requestId: "agy-request-1",
+    runtimeBootId: root.runtimeBootId,
+    deviceId: root.deviceId,
+    workspaceId: root.workspaceId,
+    executionMode: "antigravity-acp-managed",
+  });
   adapter.observeLaunch(root);
   adapter.observeHandshake(identity("agy-request-1"));
   adapter.observeSession({ ...identity("agy-request-1"), nativeId: "agy-native-1" });
@@ -50,6 +57,7 @@ describe("Antigravity D4 chain adapter", () => {
     ]);
     expect(report.events.map(({ node }) => node)).toEqual([
       "intent",
+      "prepared-claim",
       "d-root",
       "request",
       "native-frame",
@@ -61,6 +69,13 @@ describe("Antigravity D4 chain adapter", () => {
   it("accepts the #1256 first-write evidence envelope without inventing a request", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "first-write", prompt: "hello" });
+    adapter.observePreparedClaim({
+      requestId: "first-write-request",
+      runtimeBootId: root.runtimeBootId,
+      deviceId: root.deviceId,
+      workspaceId: root.workspaceId,
+      executionMode: "antigravity-acp-managed",
+    });
     adapter.observeLaunch(root);
     adapter.observeFirstWrite({
       source: "antigravity-first-write",
@@ -81,6 +96,13 @@ describe("Antigravity D4 chain adapter", () => {
   it("rejects a late receipt before the prompt frame", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "late-receipt", prompt: "hello" });
+    adapter.observePreparedClaim({
+      requestId: "late-request",
+      runtimeBootId: root.runtimeBootId,
+      deviceId: root.deviceId,
+      workspaceId: root.workspaceId,
+      executionMode: "antigravity-acp-managed",
+    });
     adapter.observeLaunch(root);
     adapter.observeHandshake(identity("late-request"));
     adapter.observeSession({ ...identity("late-request"), nativeId: "late-native" });
@@ -156,6 +178,13 @@ describe("Antigravity D4 chain adapter", () => {
   it("rejects a request-id or runtime generation mismatch across AGY gates", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "identity-mismatch", prompt: "hello" });
+    adapter.observePreparedClaim({
+      requestId: "request-a",
+      runtimeBootId: root.runtimeBootId,
+      deviceId: root.deviceId,
+      workspaceId: root.workspaceId,
+      executionMode: "antigravity-acp-managed",
+    });
     adapter.observeLaunch(root);
     adapter.observeHandshake(identity("request-a", { runtimeBootId: "boot-other" }));
     adapter.observeSession({ ...identity("request-b"), nativeId: "native-1" });
@@ -176,6 +205,13 @@ describe("Antigravity D4 chain adapter", () => {
   it("holds a missing receipt without creating receipt or settlement nodes", () => {
     const adapter = new AntigravityD4ChainAdapter();
     adapter.beginIntent({ intentId: "missing-receipt", prompt: "hello" });
+    adapter.observePreparedClaim({
+      requestId: "missing-receipt-request",
+      runtimeBootId: root.runtimeBootId,
+      deviceId: root.deviceId,
+      workspaceId: root.workspaceId,
+      executionMode: "antigravity-acp-managed",
+    });
     adapter.observeLaunch(root);
     adapter.observeHandshake(identity("missing-receipt-request"));
     adapter.observeSession({

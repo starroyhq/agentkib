@@ -84,6 +84,7 @@ import { AntigravityOptions, projectAntigravitySettings } from "./session-option
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
+import { assertAntigravityShallowContinuation } from "./continuation-eligibility";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import {
   claimAntigravityControl,
@@ -1123,6 +1124,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     if (writesIdleSession) assertAntigravityControlAttachment(this.host, request, target, !!runner);
+    if (this.supportTier === "shallow" && request.operation === "send" && runner)
+      assertAntigravityShallowContinuation(this.host, request, cached!, () =>
+        this.#dispatchStore.version(target.nativeId, false, target.binding, "reattach-check"),
+      );
     if (!before && !writesIdleSession) throw new Error("session-not-running");
     if (
       !before &&

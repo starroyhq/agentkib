@@ -3206,6 +3206,7 @@ export class ClaudeBridge {
       observeManagedCommandCompletion(
         this.options.dataDir,
         row.target.sessionId,
+        { permitMissingRequestId: true },
         {
           operation: "stop",
           executionMode: "claude-follower",

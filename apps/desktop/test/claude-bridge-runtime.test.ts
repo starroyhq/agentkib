@@ -1072,11 +1072,12 @@ describe.skipIf(process.platform !== "darwin")(
         turnId,
       });
       const nextCommands = commands(2_000);
+      const stopRequestId = randomUUID();
       const stopped = http("/stop", {
         sessionId,
         bootId,
         expectedRevision: running.revision,
-        requestId: randomUUID(),
+        requestId: stopRequestId,
         turnId,
       });
       const [stop] = await nextCommands;
@@ -1089,6 +1090,43 @@ describe.skipIf(process.platform !== "darwin")(
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({
         completionObserved: true,
       });
+      expect((await http(`/requests/${stopRequestId}`)).body).toMatchObject({
+        completionObserved: true,
+      });
+    });
+
+    it("binds an aborted terminal event to the exact request and rejects an unbound completion", async () => {
+      await connect();
+      const initial = await live();
+      const requestId = randomUUID();
+      const pending = commands(2_000);
+      const sent = http("/send", {
+        sessionId,
+        bootId,
+        expectedRevision: initial.revision,
+        requestId,
+        text: "Observe exact stop identity",
+      });
+      const [command] = await pending;
+      const turnId = randomUUID();
+      await events({ type: "turn-start", turnId, revision: 2 });
+      await accept(command!, turnId, 2);
+      expect((await sent).status).toBe(200);
+      const stopRequestId = randomUUID();
+      const stop = http("/stop", {
+        sessionId,
+        bootId,
+        expectedRevision: (await live()).revision,
+        requestId: stopRequestId,
+        turnId,
+      });
+      const [stopCommand] = await commands(2_000);
+      await events({ type: "turn-complete", turnId, text: "", aborted: true, revision: 3 });
+      await stop;
+      expect((await http(`/requests/${stopRequestId}`)).body).toMatchObject({
+        completionObserved: true,
+      });
+      expect((await http(`/requests/${randomUUID()}`)).body).toMatchObject({ found: false });
     });
 
     it("negotiates expanded prompt bytes with the original terminal and forwards UTF-8 intact", async () => {

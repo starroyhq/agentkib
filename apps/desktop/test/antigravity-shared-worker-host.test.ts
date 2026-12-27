@@ -319,11 +319,6 @@ function fixture(
               conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
               last_modified_time TEXT, raw_summary BLOB
             );
-            CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
-              conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED,
-              chunk_last_step UNINDEXED, user_body, agent_body,
-              user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED
-            );
           `);
         const selections = new Map<string, Record<string, string>>();
         const optionsFor = (nativeId: string) => {
@@ -398,20 +393,6 @@ function fixture(
                   .run(
                     sessionId,
                     JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
-                  );
-                summary
-                  .prepare(
-                    "INSERT INTO conversations_fts(conversation_id,chunk_index,chunk_first_step,chunk_last_step,user_body,agent_body,user_step_byte_offsets,agent_step_byte_offsets) VALUES(?,?,?,?,?,?,?,?)",
-                  )
-                  .run(
-                    sessionId,
-                    0,
-                    0,
-                    1,
-                    "Cold restart input",
-                    "Cold restart reply",
-                    JSON.stringify([[0, 0]]),
-                    JSON.stringify([[1, 0]]),
                   );
                 respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
                 break;
@@ -2580,6 +2561,23 @@ it("reads committed shared history from the physical slot after the host dies", 
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
+  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
+  physical.exec(
+    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+  );
+  physical
+    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
+    .run(
+      f.nativeId(sessionId),
+      0,
+      0,
+      1,
+      "Cold restart input",
+      "Cold restart reply",
+      JSON.stringify([[0, 0]]),
+      JSON.stringify([[1, 0]]),
+    );
+  physical.close();
   const child = spawn(
     process.execPath,
     [
@@ -2594,8 +2592,12 @@ it("reads committed shared history from the physical slot after the host dies", 
     ],
     { stdio: ["ignore", "ignore", "inherit", "ipc"] },
   );
-  const exited = once(child, "exit");
-  child.send({ file: f.trajectoryFile(f.nativeId(sessionId)) });
+  let deathObservedAt: number | undefined;
+  const exited = once(child, "exit").then(([exitCode, signal]) => {
+    if (exitCode === null && signal === "SIGTERM") deathObservedAt = performance.now();
+    return [exitCode, signal] as const;
+  });
+  child.send({ file: path.join(f.slotDirectory(), "conversation_summaries.db") });
   await once(child, "message");
   const deadPid = child.pid;
   expect(deadPid).toBeGreaterThan(0);
@@ -2603,10 +2605,13 @@ it("reads committed shared history from the physical slot after the host dies", 
   const [exitCode, signal] = await exited;
   expect(exitCode).toBeNull();
   expect(signal).toBe("SIGTERM");
+  expect(deathObservedAt).toBeDefined();
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
   const restarted = f.restartProcess();
+  const reboundAt = performance.now();
+  expect(reboundAt).toBeGreaterThanOrEqual(deathObservedAt!);
   onTestFinished(async () => {
     await restarted.web.closeAsync();
     restarted.readers.close();
@@ -2627,6 +2632,23 @@ it("opens the cold slot source read-only", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
+  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
+  physical.exec(
+    "PRAGMA journal_mode=WAL; CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+  );
+  physical
+    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
+    .run(
+      f.nativeId(sessionId),
+      0,
+      0,
+      1,
+      "Cold restart input",
+      "Cold restart reply",
+      JSON.stringify([[0, 0]]),
+      JSON.stringify([[1, 0]]),
+    );
+  onTestFinished(() => physical.close());
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
@@ -2636,8 +2658,27 @@ it("opens the cold slot source read-only", async () => {
     restarted.readers.close();
     restarted.commands.close();
   });
+  const originalExec = DatabaseSync.prototype.exec;
+  const writeAttempts: string[] = [];
+  vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql: string) {
+    if (!sql.includes("PRAGMA query_only=ON; BEGIN DEFERRED")) return originalExec.call(this, sql);
+    const probe = (phase: "before-query-only" | "after-query-only") => {
+      try {
+        originalExec.call(this, "CREATE TABLE IF NOT EXISTS __cold_read_probe(value)");
+        writeAttempts.push(`${phase}:allowed`);
+      } catch {
+        writeAttempts.push(`${phase}:denied`);
+      }
+    };
+    probe("before-query-only");
+    const result = originalExec.call(this, sql);
+    probe("after-query-only");
+    return result;
+  });
   const page = await restarted.readers.events({ sessionId, limit: 10 });
   expect(page.events.length).toBeGreaterThan(0);
+  expect(writeAttempts.length).toBeGreaterThanOrEqual(2);
+  expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
 });
 
 it("withholds an unproven shared turn after a real host restart", async () => {

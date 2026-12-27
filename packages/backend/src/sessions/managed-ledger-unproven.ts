@@ -11,7 +11,8 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
             WHERE session_id=? AND (
               phase IN ('prepared','dispatched') OR
               (phase='resolved' AND (
-                json_extract(result,'$.controlOutcome')='unknown' OR
+                (json_extract(result,'$.controlOutcome') IS NULL OR
+                 json_extract(result,'$.controlOutcome')='unknown') OR
                 json_extract(result,'$.reason')='control-outcome-unconfirmed'
               ))
             )

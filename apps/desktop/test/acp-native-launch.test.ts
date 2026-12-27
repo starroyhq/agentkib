@@ -283,6 +283,11 @@ describe("ACP launch boundary", () => {
     const dataDir = realpathSync(cwd);
     const authBase = path.join(dataDir, ".gemini");
     mkdirSync(authBase);
+    mkdirSync(path.join(authBase, "antigravity-cli"));
+    writeFileSync(
+      path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
+      "fixture-token",
+    );
     const events: { phase: string; method: string; sessionId?: string }[] = [];
     const toNative = new PassThrough();
     const fromNative = new PassThrough();

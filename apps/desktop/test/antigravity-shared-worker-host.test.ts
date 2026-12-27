@@ -2748,8 +2748,14 @@ it("reads a legacy resolved receipt without controlOutcome when completion is ex
   const ledger = openManagedLedger(f.data, true)!;
   try {
     ledger
-      .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
-      .run(JSON.stringify({ accepted: true, completed: true }), requestId);
+      .prepare(
+        "UPDATE managed_commands SET phase='resolved',result=?,evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
+      )
+      .run(
+        JSON.stringify({ accepted: true, completed: true, requestId, sessionId }),
+        "legacy-native-message",
+        requestId,
+      );
   } finally {
     ledger.close();
   }
@@ -2807,6 +2813,41 @@ it("withholds a contradictory legacy unknown outcome beside accepted controlOutc
   await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
     "control-outcome-unconfirmed",
   );
+});
+
+it("reads a settled not-dispatched receipt without a native message", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "clear-refusal", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  finishManagedCommand(f.data, requestId, {
+    requestId,
+    sessionId,
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  });
+  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
+  physical.exec(
+    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+  );
+  physical
+    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
+    .run(f.nativeId(sessionId), 0, 0, 1, "Clear input", "Clear reply", "[[0,0]]", "[[1,0]]");
+  physical.close();
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {

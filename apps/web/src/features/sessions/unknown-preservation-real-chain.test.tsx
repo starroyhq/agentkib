@@ -65,6 +65,10 @@ describe("unknown preservation real backend projection chain", () => {
                           preservationState: "unknown-unproven",
                           unknownSince: 1700000000000,
                           evidenceVersion: "ledger-v3",
+                          preservationReason: "control-outcome-unconfirmed",
+                          capabilityReason: "session-read-only",
+                          preservationSource: "managed-ledger",
+                          observationWindow: "runtime-boot-7",
                           draftProjection: { text: "Persisted backend draft", items: [] },
                           explicitNewIntentAvailable: true,
                         },
@@ -130,6 +134,10 @@ describe("unknown preservation real backend projection chain", () => {
     await waitFor(() => expect(controllerRef.current?.sessions).toHaveLength(1));
     await waitFor(() => expect(controllerRef.current?.selected).toBe("lead"));
     await waitFor(() => expect(screen.getByText("Persisted backend draft")).toBeVisible());
+    expect(screen.getByLabelText("Source fact")).toHaveTextContent("managed-ledger");
+    expect(screen.getByLabelText("Observation window")).toHaveTextContent("runtime-boot-7");
+    expect(screen.getByLabelText("Preservation reason")).toBeVisible();
+    expect(screen.getByLabelText("Capability state")).toBeVisible();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     expect(screen.getByRole("status")).toHaveTextContent("Send outcome unconfirmed");
   });

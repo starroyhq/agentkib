@@ -32,6 +32,10 @@ export type UnknownPreservationProjection = {
   requestId?: string;
   source?: string;
   reason?: string;
+  preservationReason?: string;
+  capabilityReason?: string;
+  preservationSource?: string;
+  observationWindow?: string;
   version?: string;
   evidenceVersion?: string;
   unknownSince?: number;
@@ -132,6 +136,10 @@ export function toUnknownPreservationProjection(
     requestId: typeof input?.requestId === "string" ? input.requestId : undefined,
     source: typeof input?.source === "string" ? input.source : undefined,
     reason: typeof input?.reason === "string" ? input.reason : undefined,
+    preservationReason: stringField(input, "preservationReason"),
+    capabilityReason: stringField(input, "capabilityReason"),
+    preservationSource: stringField(input, "preservationSource", "sourceFact"),
+    observationWindow: stringField(input, "observationWindow", "window"),
     version: stringField(input, "version", "evidenceVersion", "sourceVersion", "runtimeVersion"),
     evidenceVersion: stringField(input, "evidenceVersion"),
     unknownSince: numberField(input, "unknownSince"),

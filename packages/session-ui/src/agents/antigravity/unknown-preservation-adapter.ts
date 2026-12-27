@@ -20,6 +20,7 @@ export type UnknownPreservationDraftItem = {
   mime?: string;
   size?: number;
   hash?: string;
+  version?: string;
 };
 
 export type UnknownPreservationRelatedContent = UnknownPreservationDraftItem & {
@@ -67,6 +68,7 @@ function draftItemOf(value: unknown, index: number): UnknownPreservationDraftIte
   const mime = typeof item?.mime === "string" ? item.mime : undefined;
   const size = typeof item?.size === "number" && Number.isFinite(item.size) ? item.size : undefined;
   const hash = typeof item?.hash === "string" ? item.hash : undefined;
+  const version = typeof item?.version === "string" ? item.version : undefined;
   return {
     id,
     label,
@@ -74,6 +76,7 @@ function draftItemOf(value: unknown, index: number): UnknownPreservationDraftIte
     ...(mime ? { mime } : {}),
     ...(size !== undefined ? { size } : {}),
     ...(hash ? { hash } : {}),
+    ...(version ? { version } : {}),
   };
 }
 

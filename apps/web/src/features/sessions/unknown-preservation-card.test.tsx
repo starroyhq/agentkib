@@ -186,6 +186,7 @@ describe("UnknownPreservationCard", () => {
               mime: "image/png",
               size: 42,
               hash: "sha256:abc",
+              version: "artifact-v2",
               observed: true,
             },
           ],
@@ -303,7 +304,7 @@ it("adapts moving backend fields into the stable UI projection", () => {
       draftProjection: {
         text: "draft body",
         items: [
-          { id: "notes", kind: "reference", label: "notes.md" },
+          { id: "notes", kind: "reference", label: "notes.md", version: "draft-v1" },
           { id: "image", kind: "attachment", name: "shot.png" },
         ],
       },
@@ -318,6 +319,7 @@ it("adapts moving backend fields into the stable UI projection", () => {
           mime: "text/markdown",
           size: 12,
           hash: "sha256:def",
+          version: "ref-v3",
         },
       ],
       recheckAvailable: true,
@@ -328,7 +330,7 @@ it("adapts moving backend fields into the stable UI projection", () => {
     draft: {
       text: "draft body",
       items: [
-        { id: "notes", kind: "reference", label: "notes.md" },
+        { id: "notes", kind: "reference", label: "notes.md", version: "draft-v1" },
         { id: "image", kind: "attachment", label: "shot.png" },
       ],
     },
@@ -343,6 +345,7 @@ it("adapts moving backend fields into the stable UI projection", () => {
         mime: "text/markdown",
         size: 12,
         hash: "sha256:def",
+        version: "ref-v3",
       },
     ],
     recheckAvailable: true,

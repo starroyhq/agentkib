@@ -140,7 +140,15 @@ export function UnknownPreservationCard({
     projection.version,
     projection.integrity,
     draft?.text,
-    draft?.items.map((item) => [item.id, item.label, item.kind, item.mime, item.size, item.hash]),
+    draft?.items.map((item) => [
+      item.id,
+      item.label,
+      item.kind,
+      item.mime,
+      item.size,
+      item.hash,
+      item.version,
+    ]),
     projection.relatedContent?.map((item) => [
       item.id,
       item.label,
@@ -148,6 +156,7 @@ export function UnknownPreservationCard({
       item.mime,
       item.size,
       item.hash,
+      item.version,
       item.observed,
     ]),
   ]);

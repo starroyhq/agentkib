@@ -398,6 +398,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               workspaceId: request.workspaceId,
             });
           },
+          observeD4Write: this.host.observeD4Write,
           confirmSettings: true,
           canRetireForLogin: (current) =>
             registered &&
@@ -1030,6 +1031,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         observeSession: (event) => {
           this.host.observeD4Session?.({ ...event, sessionId, workspaceId: target.workspaceId });
         },
+        observeD4Write: this.host.observeD4Write,
         confirmSettings: true,
         deferAttachmentEvents: unbound || !!repair,
         stageSharedRepair:

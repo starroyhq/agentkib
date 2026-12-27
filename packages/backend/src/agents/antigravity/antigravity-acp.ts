@@ -28,6 +28,7 @@ import {
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { authorizeAntigravityFrame, issueAntigravityWritePermit } from "./write-gate";
 import { AcpResumeRefusals } from "./acp-resume-refusals";
+import { observeD4Write, type AntigravityD4WriteObserver } from "./d4-write-observer";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -193,6 +194,7 @@ type AcpTransportOptions = {
   /** The caller reads history from its store, independently of the load handshake. */
   isolateReplayUpdates?: boolean;
   traceRequest?(method: string): AcpRequestTrace | undefined;
+  observeD4Write?: AntigravityD4WriteObserver;
   stopChild?(pid: number): void;
 };
 
@@ -1265,6 +1267,7 @@ export class AntigravityAcp {
           )
         : undefined;
       permit?.consume();
+      if (permit) observeD4Write(this.options.observeD4Write, "permit-consumed", value);
       authorizeAntigravityFrame(bytes.toString("utf8"), deadline);
     } catch (error) {
       trace?.("not-written");
@@ -1287,7 +1290,10 @@ export class AntigravityAcp {
         this.writer.write(bytes, (error) => {
           clearTimeout(timer);
           if (error) reject(error);
-          else resolve();
+          else {
+            // mutation: remove production writer hook
+            resolve();
+          }
         });
       });
       this.#check();

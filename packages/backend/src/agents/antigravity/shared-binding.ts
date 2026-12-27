@@ -21,6 +21,7 @@ import {
 } from "./antigravity-local-store";
 import { bindingWorkspace, projectAntigravityBinding } from "./binding-catalog";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
+import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 import { antigravitySharedProcess } from "./shared-process-host";
 import type { AntigravityDispatchStore } from "./dispatch-store";
 import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
@@ -73,6 +74,7 @@ export class AntigravitySharedBindings {
       >;
       launchRevision?(): number | undefined;
       runtimeBootId: string;
+      observeD4Write?: AntigravityD4WriteObserver;
     },
   ) {}
 
@@ -151,6 +153,7 @@ export class AntigravitySharedBindings {
       environment: { ...process.env, ...environment },
       bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
       launchRevision: this.host.launchRevision,
+      observeD4Write: this.host.observeD4Write,
     };
     const owner = antigravitySharedProcess(options, mode);
     return owner && { owner, slotId: binding?.slotId ?? undefined };

@@ -31,6 +31,7 @@ import { AntigravityActivityHistory } from "./activity-evidence";
 import { traceAntigravitySharedProcess } from "./admission-trace";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
+import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
@@ -56,6 +57,7 @@ export type AntigravitySharedProcessOptions = {
   environment: NodeJS.ProcessEnv;
   bindingHostId: string;
   launchRevision?: () => number | undefined;
+  observeD4Write?: AntigravityD4WriteObserver;
 };
 export type AntigravitySharedProcessHost = {
   lock(

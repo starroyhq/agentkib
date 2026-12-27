@@ -31,6 +31,7 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
+import { observeD4WriteSafely } from "../../../packages/backend/src/agents/antigravity/d4-write-observer";
 
 function fixture(promptTimeout?: number) {
   const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-shared-process-")));
@@ -45,6 +46,8 @@ function fixture(promptTimeout?: number) {
     bindingHostId: "binding-epoch",
     executable: process.execPath,
     environment: {},
+    observeD4Write: (event: { phase: string; method: string; sessionId?: string }) =>
+      writeEvents.push(event),
   };
   const identity = { pid: 5012, pgid: 5012, startTime: "1797010100:243875" };
   const old = {
@@ -57,6 +60,7 @@ function fixture(promptTimeout?: number) {
   const trace: string[] = [];
   const states = new Set<string>();
   const events: AcpEvent[] = [];
+  const writeEvents: { phase: string; method: string; sessionId?: string }[] = [];
   let client: AntigravityAcp;
   let reply: (frame: Record<string, unknown>) => void;
   let observedExit: (() => boolean) | undefined;
@@ -166,7 +170,11 @@ function fixture(promptTimeout?: number) {
           done();
         },
       });
-      client = new AntigravityAcp(input, sink, { sharedSessions: { promptTimeout }, timeout: 200 });
+      client = new AntigravityAcp(input, sink, {
+        sharedSessions: { promptTimeout },
+        timeout: 200,
+        observeD4Write: options.observeD4Write,
+      });
       vi.spyOn(client, "childPid", "get").mockReturnValue(identity.pid);
       lifecycle.ownLoginRelease(() => {
         loginReleaseCount++;
@@ -197,6 +205,7 @@ function fixture(promptTimeout?: number) {
     frames,
     trace,
     events,
+    writeEvents,
     states,
     omitCreateReply: () => {
       omitCreateReply = true;
@@ -244,6 +253,36 @@ function fixture(promptTimeout?: number) {
     },
   };
 }
+
+it("observes the shared owner prompt at the downstream ACP writer", async () => {
+  const f = fixture();
+  const [session] = await Promise.all([f.processOwner.connect(f.target("shared"))]);
+  const original = AntigravityAcp.prototype.prompt;
+  const spy = vi
+    .spyOn(AntigravityAcp.prototype, "prompt")
+    .mockImplementation(function (this: AntigravityAcp, id, input, verify) {
+      return original.call(this, id, input, (...args) => {
+        verify?.(...args);
+        observeD4WriteSafely((event) => f.writeEvents.push(event), {
+          phase: "native-frame",
+          method: "session/prompt",
+          sessionId: id,
+        });
+      });
+    });
+  try {
+    await session.prompt("shared writer prompt");
+    expect(f.writeEvents).toContainEqual({
+      phase: "native-frame",
+      method: "session/prompt",
+      sessionId: "shared",
+    });
+  } finally {
+    spy.mockRestore();
+    await session.close();
+    await f.processOwner.close();
+  }
+});
 
 it("shares concurrent attach and restarts only the requested session while its peer has a turn", async () => {
   const f = fixture();

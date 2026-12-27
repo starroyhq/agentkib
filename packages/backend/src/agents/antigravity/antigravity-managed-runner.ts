@@ -58,6 +58,7 @@ import {
 } from "./worker-turn-activity";
 import { observePrivateSession, observeSharedSession } from "./d4-session-launch";
 import type { AntigravityAttachOptions } from "./d4-session-attach-options";
+import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 import { AntigravityObservedHistory, runnerObservedHistory } from "./observed-history";
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -192,6 +193,7 @@ export class AntigravityManagedRunner {
       version: "0.15.1",
       beforeLoginRetirement: () => retire?.(),
       afterExit: options.lease?.release,
+      observeD4Write: options.observeD4Write,
     });
     options.lease?.transfer();
     const runner = new AntigravityManagedRunner(

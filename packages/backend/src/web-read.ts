@@ -279,7 +279,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
-      observeD4Session: this.antigravityD4SessionObservation.sink,
+      observeD4Session: this.antigravityD4SessionObservation.sink, observeD4Write: this.antigravityD4SessionObservation.writeSink,
       observeTurn: (sessionId) => ({
         watchActivity: (attemptId) =>
           this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),

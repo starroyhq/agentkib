@@ -1259,6 +1259,7 @@ export class AntigravityAcp {
         this.#poison(error);
         throw error;
       }
+      if (beforeDispatch) observeD4Write(this.options.observeD4Write, "before-dispatch", value);
       const permit = beforeDispatch
         ? issueAntigravityWritePermit(
             beforeDispatch,

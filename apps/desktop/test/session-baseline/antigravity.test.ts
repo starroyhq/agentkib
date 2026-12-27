@@ -1155,6 +1155,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         beforeLoginRetirement: expect.any(Function),
         afterExit: expect.any(Function),
         traceRequest: expect.any(Function),
+        observeD4Write: expect.any(Function),
       },
     );
     expect(acp.frames.map(({ method, params }) => ({ method, params }))).toEqual([

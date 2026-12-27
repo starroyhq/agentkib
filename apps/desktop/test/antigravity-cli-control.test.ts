@@ -868,6 +868,9 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     try {
       await runner.send("production writer frame", 0, () => {});
       expect(observed).toContainEqual(
+        expect.objectContaining({ phase: "before-dispatch", method: "session/prompt" }),
+      );
+      expect(observed).toContainEqual(
         expect.objectContaining({ phase: "permit-consumed", method: "session/prompt" }),
       );
       expect(observed).toContainEqual(

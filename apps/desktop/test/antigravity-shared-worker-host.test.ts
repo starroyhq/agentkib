@@ -2737,6 +2737,78 @@ it("withholds a resolved receipt whose outcome is still unknown", async () => {
   );
 });
 
+it("reads a legacy resolved receipt without controlOutcome when completion is explicit", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "legacy-success", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  const ledger = openManagedLedger(f.data, true)!;
+  try {
+    ledger
+      .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
+      .run(JSON.stringify({ accepted: true, completed: true }), requestId);
+  } finally {
+    ledger.close();
+  }
+  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
+  physical.exec(
+    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+  );
+  physical
+    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
+    .run(f.nativeId(sessionId), 0, 0, 1, "Legacy input", "Legacy reply", "[[0,0]]", "[[1,0]]");
+  physical.close();
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
+});
+
+it("withholds a contradictory legacy unknown outcome beside accepted controlOutcome", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "contradictory", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  const ledger = openManagedLedger(f.data, true)!;
+  try {
+    ledger.prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?").run(
+      JSON.stringify({
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+        outcome: "unknown",
+      }),
+      requestId,
+    );
+  } finally {
+    ledger.close();
+  }
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+});
+
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

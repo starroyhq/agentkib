@@ -18,6 +18,20 @@ export function hasUnconfirmedControlOutcome(result: RecordValue | undefined) {
   return result?.outcome !== undefined || result?.controlOutcome === outcomes.unknown;
 }
 
+/** A resolved managed receipt is historical fact only when its legacy and current fields agree. */
+export function hasProvenManagedCommandResult(result: unknown): boolean {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const record = result as RecordValue;
+  if (hasUnconfirmedControlOutcome(record)) return false;
+  if (record.controlOutcome === "accepted")
+    return record.accepted === true && record.completed === true;
+  if (record.controlOutcome === "not-dispatched")
+    return record.accepted === false && record.completed === false;
+  if (record.controlOutcome === undefined)
+    return record.accepted === true && (record.completed === true || record.reconciled === true);
+  return false;
+}
+
 /** Completion flags may be absent. If present, they must be boolean. */
 export function hasMalformedCompletionEvidence(value: RecordValue) {
   return [value.completed, value.completionObserved].some(

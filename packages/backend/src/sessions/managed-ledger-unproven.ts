@@ -1,25 +1,24 @@
+import { hasProvenManagedCommandResult } from "./control-attempt-facts";
 import { withManagedLedgerReader } from "../managed-ledger";
 
 /** Any non-proven outcome keeps native content out of the historical fact view. */
 export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: string): boolean {
   return (
     withManagedLedgerReader(dataDir, (database) => {
-      const row = database
+      const rows = database
         .prepare(
-          `SELECT EXISTS(
-            SELECT 1 FROM managed_commands
-            WHERE session_id=? AND (
-              phase IN ('prepared','dispatched') OR
-              (phase='resolved' AND (
-                (json_extract(result,'$.controlOutcome') IS NULL OR
-                 json_extract(result,'$.controlOutcome')='unknown') OR
-                json_extract(result,'$.reason')='control-outcome-unconfirmed'
-              ))
-            )
-          ) AS found`,
+          `SELECT phase,result FROM managed_commands
+           WHERE session_id=? AND (phase IN ('prepared','dispatched') OR phase='resolved')`,
         )
-        .get(sessionId) as { found: number };
-      return row.found === 1;
+        .all(sessionId) as Array<{ phase: string; result: string | null }>;
+      return rows.some(({ phase, result }) => {
+        if (phase !== "resolved" || !result) return true;
+        try {
+          return !hasProvenManagedCommandResult(JSON.parse(result));
+        } catch {
+          return true;
+        }
+      });
     }) ?? false
   );
 }

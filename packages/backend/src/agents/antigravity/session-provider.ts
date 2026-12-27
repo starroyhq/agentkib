@@ -390,6 +390,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           create: true,
           shared,
           config,
+          observeSession: (event) => {
+            this.host.observeD4Session?.({
+              ...event,
+              ...(created ? { sessionId: created } : {}),
+              workspaceId: request.workspaceId,
+            });
+          },
           confirmSettings: true,
           canRetireForLogin: (current) =>
             registered &&
@@ -1019,6 +1026,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         shared: shared ? this.#shared.connection(executable, binding) : undefined,
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
+        observeSession: (event) => {
+          this.host.observeD4Session?.({ ...event, sessionId, workspaceId: target.workspaceId });
+        },
         confirmSettings: true,
         deferAttachmentEvents: unbound || !!repair,
         stageSharedRepair:

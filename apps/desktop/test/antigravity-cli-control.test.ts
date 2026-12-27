@@ -81,10 +81,12 @@ function fakeCli({
   modeConfirmation,
   promptCapabilities,
   nativeMode = "default",
+  resumeSession = true,
 }: {
   modeConfirmation?: "missing" | "mismatch" | "rejected" | "stale" | "confirmed";
   promptCapabilities?: Record<string, boolean>;
   nativeMode?: string;
+  resumeSession?: boolean;
 } = {}) {
   const fromAgent = new PassThrough();
   const toAgent = new PassThrough();
@@ -128,7 +130,7 @@ function fakeCli({
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
             agentCapabilities: {
               loadSession: true,
-              sessionCapabilities: { resume: {}, load: {} },
+              sessionCapabilities: resumeSession ? { resume: {}, load: {} } : { load: {} },
               ...(promptCapabilities && { promptCapabilities }),
             },
           },
@@ -145,6 +147,11 @@ function fakeCli({
         send({ id: frame.id, result: { sessionId: "fresh", configOptions: configOptions() } });
       }
       if (frame.method === "session/resume")
+        send({
+          id: frame.id,
+          result: { sessionId: frame.params.sessionId, configOptions: configOptions() },
+        });
+      if (frame.method === "session/load")
         send({
           id: frame.id,
           result: { sessionId: frame.params.sessionId, configOptions: configOptions() },
@@ -653,6 +660,101 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     ).rejects.toThrow("session-busy");
     runner.close();
   });
+
+  it.each([
+    { operation: "create", nativeId: "", kind: "new" },
+    { operation: "connect", nativeId: "shared-existing", kind: "resume" },
+  ] as const)(
+    "observes the native identity returned by a shared owner $operation",
+    async ({ operation, nativeId, kind }) => {
+      const observed: unknown[] = [];
+      const attached = {
+        nativeId: nativeId || "shared-native",
+        lease: { slotId: "slot-a" },
+        configuration: { configOptions: [] },
+        transportOpen: true,
+        compatibility: { loadSession: true, resumeSession: true },
+        onTurnItems: vi.fn(),
+        onRestored: vi.fn(),
+        onTransportClosed: vi.fn(),
+        setConfigOption: vi.fn(async () => ({})),
+        close: vi.fn(async () => undefined),
+      };
+      const owner = {
+        create: vi.fn(async () => attached),
+        connect: vi.fn(async () => attached),
+      };
+      const runner = await AntigravityManagedRunner.connect(
+        "/bin/agy",
+        "/tmp",
+        operation === "create" ? "" : "shared-existing",
+        {},
+        undefined,
+        undefined,
+        0,
+        undefined,
+        {
+          create: operation === "create",
+          shared: { owner: owner as never, slotId: "slot-a" },
+          observeSession: (event) => observed.push(event),
+        },
+      );
+      try {
+        expect(owner[operation]).toHaveBeenCalledOnce();
+        expect(observed).toEqual([
+          expect.objectContaining({
+            source: "acp-session-response",
+            kind,
+            transport: "shared",
+            nativeId: nativeId || "shared-native",
+            workspace: "/tmp",
+            slotId: "slot-a",
+          }),
+        ]);
+      } finally {
+        runner.close();
+      }
+    },
+  );
+
+  it.each([
+    { name: "new", sessionId: "", create: true },
+    { name: "resume", sessionId: "known", create: false },
+    { name: "load", sessionId: "known", create: false },
+  ] as const)(
+    "observes the ACP $name response identity through the production runner",
+    async ({ name, sessionId, create }) => {
+      const cli = fakeCli({ resumeSession: name !== "load" });
+      const observed: unknown[] = [];
+      const runner = await AntigravityManagedRunner.connect(
+        "/bin/agy",
+        "/tmp",
+        sessionId,
+        {},
+        undefined,
+        undefined,
+        0,
+        undefined,
+        { create, observeSession: (event) => observed.push(event) },
+      );
+      try {
+        expect(observed).toEqual([
+          expect.objectContaining({
+            source: "acp-session-response",
+            kind: name,
+            transport: "private",
+            nativeId: runner.sessionId,
+            workspace: "/tmp",
+          }),
+        ]);
+        expect(cli.frames.some(({ method }) => method === `session/${create ? "new" : name}`)).toBe(
+          true,
+        );
+      } finally {
+        runner.close();
+      }
+    },
+  );
 
   it("keeps ACP permission requests visible even when the MCP tool name matches the Project Agent registration", async () => {
     const cli = fakeCli();

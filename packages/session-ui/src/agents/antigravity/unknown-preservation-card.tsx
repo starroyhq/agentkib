@@ -1,4 +1,5 @@
 import { useClipboardFeedback } from "../../message-actions";
+import { useState } from "react";
 import type {
   UnknownPreservationProjection,
   UnknownPreservationState,
@@ -9,7 +10,16 @@ type Locale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 const copy: Record<
   Locale,
   Record<
-    UnknownPreservationState | "copy" | "copied" | "newIntent" | "recheck" | "send" | "risk",
+    | UnknownPreservationState
+    | "copy"
+    | "copied"
+    | "newIntent"
+    | "recheck"
+    | "send"
+    | "risk"
+    | "riskConfirm"
+    | "version"
+    | "integrity",
     string
   >
 > = {
@@ -25,6 +35,9 @@ const copy: Record<
     recheck: "重新核验",
     send: "发送",
     risk: "原消息可能已经写入，继续发送可能造成第二次执行。",
+    riskConfirm: "我已知悉可能重复执行",
+    version: "证据版本",
+    integrity: "读取完整性",
   },
   "zh-Hant": {
     "unknown-unproven": "傳送結果未確認",
@@ -38,6 +51,9 @@ const copy: Record<
     recheck: "重新核驗",
     send: "傳送",
     risk: "原訊息可能已寫入，繼續傳送可能造成第二次執行。",
+    riskConfirm: "我已知悉可能重複執行",
+    version: "證據版本",
+    integrity: "讀取完整性",
   },
   "en-US": {
     "unknown-unproven": "Send outcome unconfirmed",
@@ -52,6 +68,9 @@ const copy: Record<
     recheck: "Recheck",
     send: "Send",
     risk: "The original message may have been written. Sending again may run it twice.",
+    riskConfirm: "I understand it may run twice",
+    version: "Evidence version",
+    integrity: "Read integrity",
   },
   "ja-JP": {
     "unknown-unproven": "送信結果を確認できません",
@@ -65,6 +84,9 @@ const copy: Record<
     recheck: "再確認",
     send: "送信",
     risk: "元のメッセージは書き込まれた可能性があります。再送すると二重実行になる場合があります。",
+    riskConfirm: "二重実行の可能性を理解しました",
+    version: "証拠バージョン",
+    integrity: "読み取り完全性",
   },
 };
 
@@ -91,6 +113,15 @@ export function UnknownPreservationCard({
   const draft = projection.draft;
   const hasDraft = !!draft?.text.length || !!draft?.items.length;
   const canNewIntent = projection.explicitNewIntentAvailable && !!onNewIntent && hasDraft;
+  const riskKey = JSON.stringify([
+    projection.state,
+    projection.source,
+    projection.reason,
+    draft?.text,
+    draft?.items.map((item) => [item.id, item.label, item.kind]),
+  ]);
+  const [acknowledgedRiskKey, setAcknowledgedRiskKey] = useState<string>();
+  const riskAcknowledged = acknowledgedRiskKey === riskKey;
   const canRecheck =
     projection.state === "manual-hold" && projection.recheckAvailable && !!onRecheck;
 
@@ -108,6 +139,24 @@ export function UnknownPreservationCard({
           {projection.source && (
             <p data-session-preservation-source="" className="mt-1 text-xs opacity-80">
               {projection.source}
+            </p>
+          )}
+          {projection.version && (
+            <p
+              data-session-preservation-version=""
+              aria-label={c.version}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.version}: {projection.version}
+            </p>
+          )}
+          {projection.integrity && (
+            <p
+              data-session-preservation-integrity=""
+              aria-label={c.integrity}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.integrity}: {projection.integrity}
             </p>
           )}
           {projection.reason && <p className="mt-1 text-xs opacity-80">{projection.reason}</p>}
@@ -134,7 +183,12 @@ export function UnknownPreservationCard({
             {draft?.items.length ? (
               <ul className="mt-2 list-disc pl-5">
                 {draft.items.map((item) => (
-                  <li key={item.id} data-session-preservation-item-kind={item.kind}>
+                  <li
+                    key={item.id}
+                    role="listitem"
+                    aria-label={item.label}
+                    data-session-preservation-item-kind={item.kind}
+                  >
                     {item.label}
                   </li>
                 ))}
@@ -167,20 +221,39 @@ export function UnknownPreservationCard({
       )}
 
       {canNewIntent && (
-        <p data-session-preservation-risk="" className="text-xs opacity-80">
+        <p
+          id="session-preservation-risk"
+          data-session-preservation-risk=""
+          className="text-xs opacity-80"
+        >
           {c.risk}
         </p>
       )}
 
       {canNewIntent && (
-        <button
-          type="button"
-          data-session-preservation-action="new-intent"
-          className="self-start rounded-md bg-amber-700 px-2.5 py-1.5 text-xs font-medium text-white"
-          onClick={onNewIntent}
-        >
-          {c.newIntent}
-        </button>
+        <div className="flex flex-col items-start gap-2">
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              data-session-preservation-risk-confirm=""
+              checked={riskAcknowledged}
+              onChange={(event) =>
+                setAcknowledgedRiskKey(event.target.checked ? riskKey : undefined)
+              }
+            />
+            {c.riskConfirm}
+          </label>
+          <button
+            type="button"
+            data-session-preservation-action="new-intent"
+            aria-describedby="session-preservation-risk"
+            disabled={!riskAcknowledged}
+            className="self-start rounded-md bg-amber-700 px-2.5 py-1.5 text-xs font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={onNewIntent}
+          >
+            {c.newIntent}
+          </button>
+        </div>
       )}
     </div>
   );

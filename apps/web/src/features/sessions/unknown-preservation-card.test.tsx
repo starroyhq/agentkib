@@ -6,7 +6,10 @@ import {
   toUnknownPreservationProjection,
   type UnknownPreservationProjection,
   UnknownPreservationCard,
+  SessionReader as SharedSessionReader,
 } from "@agentkib/session-ui";
+import { render as renderWithSessionPlatform } from "@/features/conversation/web-reader-test-utils";
+import { dictionaries } from "@/features/conversation/i18n";
 const draft = {
   text: "draft body",
   items: [{ id: "reference-1", label: "notes.md", kind: "reference" as const }],
@@ -75,6 +78,9 @@ describe("UnknownPreservationCard", () => {
       const newIntent = screen.getByRole("button", { name: "Send as a new request" });
       expect(risk).not.toBeNull();
       expect(risk?.compareDocumentPosition(newIntent) ?? 0).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(newIntent).toBeDisabled();
+      fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+      expect(newIntent).toBeEnabled();
       fireEvent.click(newIntent);
       expect(onNewIntent).toHaveBeenCalledOnce();
       expect(container.querySelectorAll("[data-session-preservation-root]")).toHaveLength(1);
@@ -118,6 +124,8 @@ describe("UnknownPreservationCard", () => {
     const { container } = render(
       <UnknownPreservationCard
         projection={projection("observed-but-unsettled", {
+          version: "runtime-7",
+          integrity: "partial",
           draft: {
             text: "draft body",
             items: [
@@ -139,6 +147,87 @@ describe("UnknownPreservationCard", () => {
     expect(container.querySelector('[aria-label="Quote selection"]')).toBeNull();
     expect(screen.getByText("report.png")).toBeVisible();
     expect(screen.getByText("line 4")).toBeVisible();
+    expect(
+      container.querySelector('[data-session-preservation-version][aria-label="Evidence version"]'),
+    ).toHaveTextContent("runtime-7");
+    expect(
+      container.querySelector('[data-session-preservation-integrity][aria-label="Read integrity"]'),
+    ).toHaveTextContent("partial");
+    expect(container.querySelector('li[role="listitem"][aria-label="report.png"]')).not.toBeNull();
+    expect(container.querySelector('li[role="listitem"][aria-label="line 4"]')).not.toBeNull();
+  });
+
+  it("keeps the same protection when mounted through the real SessionReader tree", () => {
+    const control = vi.fn();
+    const onNewIntent = vi.fn();
+    const session = {
+      selected: "first",
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: { id: "browser", accessMode: "full", send: true },
+      },
+      current: {
+        id: "first",
+        agent: "antigravity",
+        workspace_id: "workspace",
+        availability: "readable",
+      },
+      t: dictionaries["en-US"],
+      locale: "en-US",
+      page: { events: [], warnings: [] },
+      scroll: { current: null },
+      earlier: vi.fn(),
+      historySearchOpen: false,
+      online: true,
+      live: {
+        sessionId: "first",
+        status: "idle",
+        revision: 1,
+        sendEnabled: false,
+        approvals: [],
+        questions: [],
+      },
+      message: "draft body",
+      setMessage: vi.fn(),
+      control,
+      canSend: false,
+      canStop: false,
+      refresh: vi.fn(),
+      setHistoryReferences: vi.fn(),
+      sourceTitle: vi.fn(),
+      client: {},
+    };
+
+    renderWithSessionPlatform(
+      <SharedSessionReader
+        session={session as never}
+        agent="Antigravity"
+        addContextLabel="Add context"
+        explainReason={(reason) => reason}
+        composerBanner={false}
+        queue={{}}
+        Transcript={() => null}
+        Operations={() => null}
+        Composer={() => (
+          <UnknownPreservationCard
+            projection={projection("unknown-unproven", { explicitNewIntentAvailable: true })}
+            locale="en-US"
+            onNewIntent={onNewIntent}
+          />
+        )}
+        ContextUsage={() => null}
+      />,
+    );
+
+    expect(document.querySelector("[data-session-preservation-root]")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    const newIntent = screen.getByRole("button", { name: "Send as a new request" });
+    expect(newIntent).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+    fireEvent.click(newIntent);
+    expect(onNewIntent).toHaveBeenCalledOnce();
   });
 });
 
@@ -153,6 +242,8 @@ it("adapts moving backend fields into the stable UI projection", () => {
           { id: "image", kind: "attachment", name: "shot.png" },
         ],
       },
+      version: "runtime-7",
+      integritySummary: "partial",
       recheckAvailable: true,
       explicitNewIntentAvailable: true,
     }),
@@ -165,6 +256,8 @@ it("adapts moving backend fields into the stable UI projection", () => {
         { id: "image", kind: "attachment", label: "shot.png" },
       ],
     },
+    version: "runtime-7",
+    integrity: "partial",
     recheckAvailable: true,
     explicitNewIntentAvailable: true,
   });

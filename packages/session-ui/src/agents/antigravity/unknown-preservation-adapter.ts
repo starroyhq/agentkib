@@ -23,6 +23,8 @@ export type UnknownPreservationProjection = {
   state: UnknownPreservationState;
   source?: string;
   reason?: string;
+  version?: string;
+  integrity?: string;
   draft?: UnknownPreservationDraft;
   recheckAvailable?: boolean;
   explicitNewIntentAvailable?: boolean;
@@ -66,6 +68,14 @@ function draftOf(value: unknown): UnknownPreservationDraft | undefined {
   return { text: draft.text, items };
 }
 
+function stringField(input: UnknownRecord | undefined, ...keys: string[]) {
+  for (const key of keys) {
+    const value = input?.[key];
+    if (typeof value === "string") return value;
+  }
+  return undefined;
+}
+
 /**
  * Converts the still-moving preservation payload into the stable UI contract.
  * The card and its tests must consume this projection, never backend field names.
@@ -80,6 +90,8 @@ export function toUnknownPreservationProjection(
     state,
     source: typeof input?.source === "string" ? input.source : undefined,
     reason: typeof input?.reason === "string" ? input.reason : undefined,
+    version: stringField(input, "version", "sourceVersion", "runtimeVersion"),
+    integrity: stringField(input, "integrity", "integritySummary", "readCompleteness"),
     draft: draftOf(input?.draftProjection ?? input?.draft),
     recheckAvailable: input?.recheckAvailable === true,
     explicitNewIntentAvailable: input?.explicitNewIntentAvailable === true,

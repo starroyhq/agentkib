@@ -1291,7 +1291,7 @@ export class AntigravityAcp {
           clearTimeout(timer);
           if (error) reject(error);
           else {
-            // mutation: remove production writer hook
+            observeD4Write(this.options.observeD4Write, "native-frame", value);
             resolve();
           }
         });

@@ -31,7 +31,6 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
-import { observeD4WriteSafely } from "../../../packages/backend/src/agents/antigravity/d4-write-observer";
 
 function fixture(promptTimeout?: number) {
   const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-shared-process-")));
@@ -257,19 +256,6 @@ function fixture(promptTimeout?: number) {
 it("observes the shared owner prompt at the downstream ACP writer", async () => {
   const f = fixture();
   const [session] = await Promise.all([f.processOwner.connect(f.target("shared"))]);
-  const original = AntigravityAcp.prototype.prompt;
-  const spy = vi
-    .spyOn(AntigravityAcp.prototype, "prompt")
-    .mockImplementation(function (this: AntigravityAcp, id, input, verify) {
-      return original.call(this, id, input, (...args) => {
-        verify?.(...args);
-        observeD4WriteSafely((event) => f.writeEvents.push(event), {
-          phase: "native-frame",
-          method: "session/prompt",
-          sessionId: id,
-        });
-      });
-    });
   try {
     await session.prompt("shared writer prompt");
     expect(f.writeEvents).toContainEqual({
@@ -278,7 +264,6 @@ it("observes the shared owner prompt at the downstream ACP writer", async () => 
       sessionId: "shared",
     });
   } finally {
-    spy.mockRestore();
     await session.close();
     await f.processOwner.close();
   }

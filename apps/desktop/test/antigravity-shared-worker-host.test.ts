@@ -1288,6 +1288,55 @@ it("keeps terminal, receipt readback, and observed history on one production req
   }
 });
 
+it("carries the production runtime generation through every D4 receipt observation", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4ReceiptObservation[] = [];
+  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
+  try {
+    const created = await f.create(requestId);
+    const live = await f.live(created.sessionId);
+    await f.observeUpdate(created.sessionId, () =>
+      f.reply(f.nativeId(created.sessionId), "Runtime generation probe"),
+    );
+    expect(
+      f.web.antigravitySessionProvider().observedHistory(created.sessionId, live),
+    ).toBeDefined();
+    await f.finishTurn(created.sessionId);
+    f.receipt(requestId);
+    expect(observations.length).toBeGreaterThanOrEqual(3);
+    expect(observations.every(({ runtimeBootId }) => runtimeBootId === live.runtimeBootId)).toBe(
+      true,
+    );
+  } finally {
+    restore();
+  }
+});
+
+it("rejects observed history after the production runtime generation changes", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4ReceiptObservation[] = [];
+  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
+  try {
+    const created = await f.create(requestId);
+    const provider = f.web.antigravitySessionProvider();
+    const live = await f.live(created.sessionId);
+    await f.finishTurn(created.sessionId);
+    expect(provider.observedHistory(created.sessionId, live)).toBeDefined();
+    const before = observations.filter(({ source }) => source === "observed-history");
+    const host = provider.host as { runtimeBootId: string };
+    host.runtimeBootId = `${live.runtimeBootId}-replacement`;
+    expect(() => provider.observedHistory(created.sessionId, live)).toThrow("session-unavailable");
+    expect(observations.filter(({ source }) => source === "observed-history")).toEqual(before);
+    expect(observations.every(({ runtimeBootId }) => runtimeBootId !== host.runtimeBootId)).toBe(
+      true,
+    );
+  } finally {
+    restore();
+  }
+});
+
 it("observes committed and refused create settlements from the production paths", async () => {
   const f = fixture();
   const observations: D4SettlementObservation[] = [];

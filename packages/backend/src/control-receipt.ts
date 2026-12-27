@@ -372,6 +372,8 @@ export function readControlReceipt(dataDir: string, value: unknown) {
           : typeof ackRecord.nativeId === "string"
             ? ackRecord.nativeId
             : undefined,
+      runtimeBootId:
+        typeof evidenceRecord.runtimeBootId === "string" ? evidenceRecord.runtimeBootId : undefined,
       status: typeof receipt.status === "string" ? receipt.status : undefined,
       completionObserved: receipt.completionObserved === true,
     });

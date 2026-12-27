@@ -20,6 +20,15 @@ type Claim = {
   evidence: string;
 };
 
+function claimRuntimeBootId(claim: Claim): string | undefined {
+  try {
+    const evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
+    return typeof evidence.runtimeBootId === "string" ? evidence.runtimeBootId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Record the original parent's terminal without changing its receipt or certifying descendants. */
 export function recordAntigravityPromptTerminal(
   dataDir: string,
@@ -27,6 +36,7 @@ export function recordAntigravityPromptTerminal(
   { binding, runner, idleCliVersion, nativeId }: AntigravityRunnerRecord,
   terminal: AntigravityPromptTerminal,
 ): void {
+  const runtimeBootId = claimRuntimeBootId(claim);
   const lease = runner.sharedLease;
   const originalDatabase = idleCliVersion.cliDatabaseIdentity;
   if (binding?.storageScope !== "shared-slot") {
@@ -39,6 +49,7 @@ export function recordAntigravityPromptTerminal(
         requestId: claim.requestId,
         sessionId: claim.sessionId,
         nativeId,
+        runtimeBootId,
         outcome: terminal.outcome,
         status: "unverified",
       });
@@ -68,6 +79,7 @@ export function recordAntigravityPromptTerminal(
       requestId: claim.requestId,
       sessionId: claim.sessionId,
       nativeId,
+      runtimeBootId,
       outcome: terminal.outcome,
     });
     return;
@@ -78,6 +90,7 @@ export function recordAntigravityPromptTerminal(
       requestId: claim.requestId,
       sessionId: claim.sessionId,
       nativeId,
+      runtimeBootId,
       outcome: terminal.outcome,
       status: "unverified",
     });
@@ -164,6 +177,7 @@ export function recordAntigravityPromptTerminal(
       requestId: claim.requestId,
       sessionId: claim.sessionId,
       nativeId,
+      runtimeBootId,
       outcome: terminal.outcome,
       status: outcome,
     });

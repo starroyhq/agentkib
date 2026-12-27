@@ -87,7 +87,8 @@ const host: AntigravitySharedProcessHost = {
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
-    // mutation: remove production credential supply and fail-closed gate
+    if (!supplyAntigravitySlotCredential(authBase, slotDir))
+      throw new AcpUndispatchedError("antigravity-login-required");
     const ticket = await prepareAntigravityControlLaunch(
       executable,
       launchRevision,

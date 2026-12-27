@@ -38,7 +38,10 @@ import {
   type AcpLaunchTicket,
 } from "../../../packages/backend/src/agents/acp/native-launch";
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
-import { supplyAntigravitySlotCredential } from "../../../packages/backend/src/agents/antigravity/auth-supply";
+import {
+  clearAntigravitySlotCredential,
+  supplyAntigravitySlotCredential,
+} from "../../../packages/backend/src/agents/antigravity/auth-supply";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
@@ -278,6 +281,17 @@ describe("ACP launch boundary", () => {
     ).toThrow();
   });
 
+  it("cleans staged credentials from an older process", () => {
+    const { cwd } = fixture();
+    const authBase = path.join(cwd, ".gemini");
+    const slot = path.join(cwd, "slot");
+    mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(path.join(slot, "antigravity-oauth-token-unified.tmp-123"), "stale");
+    clearAntigravitySlotCredential(slot);
+    expect(() => statSync(path.join(slot, "antigravity-oauth-token-unified.tmp-123"))).toThrow();
+  });
+
   it("fails closed when shared spawn has no file credential supply", async () => {
     const { cwd, file } = fixture();
     const authBase = path.join(cwd, ".gemini");
@@ -294,7 +308,7 @@ describe("ACP launch boundary", () => {
         bindingHostId: "missing-token-host",
       });
       await expect(owner.create({ workspace: cwd, onEvent: vi.fn() })).rejects.toMatchObject({
-        reason: "session-unavailable",
+        reason: "antigravity-login-required",
       });
       expect(spawn).not.toHaveBeenCalled();
     } finally {

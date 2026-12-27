@@ -555,7 +555,7 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
               runtimeBootId: expect.any(String),
               executionMode: "acp-managed",
               cliDatabaseIdentity: "fixture-cli-db",
-              nativeId: expect.any(String),
+              nativeId: "fresh",
             },
           });
           expect(methods).toEqual([

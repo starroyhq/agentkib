@@ -259,10 +259,24 @@ function settleAntigravityCreate(
     }
     const claim = database
       .prepare(
-        `SELECT request_id FROM managed_commands WHERE ${claimMatch} AND phase=$phase AND result IS NULL`,
+        `SELECT request_id,evidence FROM managed_commands WHERE ${claimMatch} AND phase=$phase AND result IS NULL`,
       )
       .get({ ...key, phase });
     if (typeof claim?.request_id === "string") {
+      if (outcome.accepted === true || outcome.controlOutcome === "accepted") {
+        let persistedEvidence: unknown;
+        try {
+          persistedEvidence = JSON.parse(String(claim.evidence));
+        } catch {
+          return;
+        }
+        if (
+          !isRecord(persistedEvidence) ||
+          typeof persistedEvidence.nativeId !== "string" ||
+          persistedEvidence.nativeId !== outcome.nativeId
+        )
+          return;
+      }
       authorizeQueueEvidenceWrite("settle", key.requestId, claim.request_id, [
         key,
         phase,

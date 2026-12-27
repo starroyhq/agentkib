@@ -38,7 +38,7 @@ export function recordAntigravityPromptTerminal(
     observeManagedCommandCompletion(
       dataDir,
       claim.sessionId,
-      "antigravity",
+      { permitMissingRequestId: false },
       {
         operation: "send",
         executionMode: "antigravity-acp-managed",

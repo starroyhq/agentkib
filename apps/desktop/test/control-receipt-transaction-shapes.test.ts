@@ -453,7 +453,7 @@ it.each(["prepared", "dispatched", "native recovery"] as const)(
             ? observeManagedCommandCompletion(
                 directory,
                 owner.sessionId,
-                "antigravity",
+                { permitMissingRequestId: false },
                 serialEvidence,
                 accepted,
               )

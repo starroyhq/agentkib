@@ -61,12 +61,12 @@ export {
 } from "./sessions/managed-command-resolutions";
 import {
   observeManagedCommandCompletion as observeManagedCommandCompletionImpl,
-  type ManagedCompletionProvider,
+  type ManagedCompletionCapabilities,
 } from "./sessions/managed-command-completion";
 export function observeManagedCommandCompletion(
   dataDir: string,
   sessionId: string,
-  provider: ManagedCompletionProvider,
+  capabilities: ManagedCompletionCapabilities,
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
 ): void {
@@ -77,7 +77,7 @@ export function observeManagedCommandCompletion(
       database,
       dataDir,
       sessionId,
-      provider,
+      capabilities,
       expectedEvidence,
       result,
       beginManagedLedgerWrite,

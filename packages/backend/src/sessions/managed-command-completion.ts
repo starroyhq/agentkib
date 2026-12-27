@@ -4,7 +4,7 @@ import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import { queueReadFactsChanged } from "./queue-read-world";
 import { commitReadDeliveryFacts } from "./read-delivery-write";
 
-export type ManagedCompletionProvider = "antigravity" | "claude" | "dsh";
+export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
 type CompletionRow = {
   request_id: string;
   phase: string;
@@ -22,10 +22,6 @@ function requestIdOf(result: Record<string, unknown>): string | null | "invalid"
   return typeof value === "string" ? value : "invalid";
 }
 
-function providerAllowsLegacyRequestId(provider: ManagedCompletionProvider): boolean {
-  return { antigravity: false, claude: true, dsh: true }[provider];
-}
-
 /**
  * Completes a native observation only when its provider-specific identity can
  * be proven. AGY never falls back from a missing request ID. Claude and DSH may
@@ -36,7 +32,7 @@ export function observeManagedCommandCompletion(
   database: DatabaseSync,
   dataDir: string,
   sessionId: string,
-  provider: ManagedCompletionProvider,
+  capabilities: ManagedCompletionCapabilities,
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
   beginWrite: (database: DatabaseSync) => void,
@@ -65,10 +61,10 @@ export function observeManagedCommandCompletion(
         Object.entries(expectedEvidence).every(([key, value]) => evidence[key] === value)
       );
     });
-    // Compatibility: Claude/DSH legacy receipts may omit request IDs.
-    // Missing IDs are compatible only for Claude/DSH and only with one exact
+    // Compatibility: Claude/DSH legacy receipts may omit request IDs. Missing IDs are compatible
+    // only for Claude/DSH and only with one exact
     // native evidence match. AGY stays fenced rather than scanning its session.
-    if (requestId === null && (!providerAllowsLegacyRequestId(provider) || matches.length !== 1)) {
+    if (requestId === null && (!capabilities.permitMissingRequestId || matches.length !== 1)) {
       database.exec("ROLLBACK");
       return;
     }

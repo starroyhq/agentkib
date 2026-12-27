@@ -223,7 +223,7 @@ describe("managed command receipt retention", () => {
     observeManagedCommandCompletion(
       dir,
       "session",
-      "claude",
+      { permitMissingRequestId: true },
       { operation: "send", executionMode: "claude-managed" },
       { accepted: true, completed: true },
     );
@@ -254,7 +254,7 @@ describe("managed command receipt retention", () => {
     observeManagedCommandCompletion(
       dir,
       "session",
-      "claude",
+      { permitMissingRequestId: true },
       { operation: "send", executionMode: "claude-managed" },
       { accepted: true, completed: true, requestId: first },
     );
@@ -284,7 +284,7 @@ describe("managed command receipt retention", () => {
     };
     claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
     finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
-    observeManagedCommandCompletion(dir, "session", "antigravity", facts, {
+    observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: false }, facts, {
       accepted: true,
       completed: true,
       requestId: "",
@@ -315,7 +315,7 @@ describe("managed command receipt retention", () => {
     observeManagedCommandCompletion(
       dir,
       "session",
-      "antigravity",
+      { permitMissingRequestId: false },
       {
         operation: "send",
       } as Record<string, string>,
@@ -356,7 +356,7 @@ describe("managed command receipt retention", () => {
       finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
     }
     for (const requestId of [null, ids[6]!])
-      observeManagedCommandCompletion(dir, "session", "antigravity", facts, {
+      observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: false }, facts, {
         accepted: true,
         completed: true,
         requestId,
@@ -396,13 +396,13 @@ describe("managed command receipt retention", () => {
     claimManagedCommand(dir, dshId, "session", "dsh", "dev-a", dshFacts);
     finishManagedCommand(dir, claudeId, { accepted: true, completed: false, requestId: claudeId });
     finishManagedCommand(dir, dshId, { accepted: true, completed: false, requestId: dshId });
-    observeManagedCommandCompletion(dir, "session", "claude", claudeFacts, {
+    observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: true }, claudeFacts, {
       accepted: true,
       completed: true,
       requestId: "",
       turnId: "claude-turn",
     });
-    observeManagedCommandCompletion(dir, "session", "dsh", dshFacts, {
+    observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: true }, dshFacts, {
       accepted: true,
       completed: true,
       requestId: null,
@@ -436,7 +436,7 @@ describe("managed command receipt retention", () => {
       claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
       finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
     }
-    observeManagedCommandCompletion(dir, "session", "claude", facts, {
+    observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: true }, facts, {
       accepted: true,
       completed: true,
       requestId: "",

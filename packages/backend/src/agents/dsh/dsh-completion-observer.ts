@@ -10,7 +10,7 @@ export function observeDshStoppedTurn(
   observeManagedCommandCompletion(
     dataDir,
     sessionId,
-    "dsh",
+    { permitMissingRequestId: true },
     {
       operation: "stop",
       executionMode: "dsh-follower",

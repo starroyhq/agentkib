@@ -22,10 +22,14 @@ function requestIdOf(result: Record<string, unknown>): string | null | "invalid"
   return typeof value === "string" ? value : "invalid";
 }
 
+function providerAllowsLegacyRequestId(provider: ManagedCompletionProvider): boolean {
+  return { antigravity: false, claude: true, dsh: true }[provider];
+}
+
 /**
  * Completes a native observation only when its provider-specific identity can
  * be proven. AGY never falls back from a missing request ID. Claude and DSH may
- * use one unique native evidence match, which preserves their legacy empty-ID
+ * use one unique native evidence match, which preserves their older empty-ID
  * receipt shape without allowing a session-wide scan.
  */
 export function observeManagedCommandCompletion(
@@ -64,7 +68,7 @@ export function observeManagedCommandCompletion(
     // Compatibility: Claude/DSH legacy receipts may omit request IDs.
     // Missing IDs are compatible only for Claude/DSH and only with one exact
     // native evidence match. AGY stays fenced rather than scanning its session.
-    if (requestId === null && (provider === "antigravity" || matches.length !== 1)) {
+    if (requestId === null && (!providerAllowsLegacyRequestId(provider) || matches.length !== 1)) {
       database.exec("ROLLBACK");
       return;
     }

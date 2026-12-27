@@ -453,7 +453,8 @@ it.each(["prepared", "dispatched", "native recovery"] as const)(
             ? observeManagedCommandCompletion(
                 directory,
                 owner.sessionId,
-                { operation: "queue-delete" },
+                "antigravity",
+                serialEvidence,
                 accepted,
               )
             : acceptNativeControlReceipt(directory, owner.deviceId, {

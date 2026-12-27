@@ -1,5 +1,9 @@
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
-import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  observeManagedCommandCompletion,
+  openManagedLedger,
+} from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { traceAntigravityAdmission } from "./admission-trace";
@@ -24,7 +28,34 @@ export function recordAntigravityPromptTerminal(
 ): void {
   const lease = runner.sharedLease;
   const originalDatabase = idleCliVersion.cliDatabaseIdentity;
-  if (binding?.storageScope !== "shared-slot" || !lease || !originalDatabase) return;
+  if (binding?.storageScope !== "shared-slot") {
+    let evidence: Record<string, unknown>;
+    try {
+      evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    observeManagedCommandCompletion(
+      dataDir,
+      claim.sessionId,
+      {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: String(evidence.workspaceId ?? ""),
+        runtimeBootId: String(evidence.runtimeBootId ?? ""),
+      },
+      {
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+        requestId: claim.requestId,
+        sessionId: claim.sessionId,
+        runtimeBootId: evidence.runtimeBootId,
+      },
+    );
+    return;
+  }
+  if (!lease || !originalDatabase) return;
   const started = performance.now();
   let outcome: "recorded" | "unverified" = "unverified";
   let database: ReturnType<typeof openManagedLedger> = null;

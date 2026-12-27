@@ -18,6 +18,7 @@ import { Commands } from "../../../packages/backend/src/commands";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
+  openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
@@ -131,11 +132,16 @@ function fixture(support: "shallow" | undefined = undefined) {
         state.completedTurnId = `completed-${state.revision}`;
         state.revision++;
         onIdle?.();
-        reporting?.onNativeTerminal?.({
-          rpcId: `rpc-${state.revision}`,
-          outcome: "completed",
-          at: Date.now(),
-        });
+        if (reporting?.onNativeTerminal)
+          setTimeout(
+            () =>
+              reporting.onNativeTerminal?.({
+                rpcId: `rpc-${state.revision}`,
+                outcome: "completed",
+                at: Date.now(),
+              }),
+            0,
+          );
       },
     ),
     close: () => {
@@ -451,6 +457,57 @@ it("projects a shallow same-process continuation without probing ACP", async () 
   expect(f.sendNative).toHaveBeenCalledTimes(2);
 });
 
+it("rejects a shallow continuation after an accepted incomplete receipt", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  const first = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: first,
+    deviceId: "fixture-device",
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "First turn",
+  });
+  const ledger = openManagedLedger(f.root, true)!;
+  try {
+    ledger.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(
+      JSON.stringify({
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId: first,
+        sessionId: f.id,
+        runtimeBootId: live.runtimeBootId,
+      }),
+      first,
+    );
+  } finally {
+    ledger.close();
+  }
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "fixture-device",
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must wait for terminal state",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
+});
+
 it("rejects a shallow continuation while the previous turn is still in flight", async () => {
   const f = fixture("shallow");
   const live = await f.live();
@@ -567,11 +624,13 @@ it("rejects a shallow continuation with a changed runtime or device", async () =
     operation: "send",
     sessionId: f.id,
     requestId: randomUUID(),
+    deviceId: "fixture-device",
     runtimeBootId: live.runtimeBootId,
     expectedRevision: live.revision,
     experimentalEnabled: true,
     text: "First turn",
   });
+  await new Promise((resolve) => setTimeout(resolve, 20));
   const next = await f.live();
   const before = f.sendNative.mock.calls.length;
   await expect(

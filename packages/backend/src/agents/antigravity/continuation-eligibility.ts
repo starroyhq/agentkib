@@ -41,7 +41,8 @@ export function assertAntigravityShallowContinuation(
   if (
     managedSessionHasPendingCommands(host.dataDir, request.sessionId) ||
     managedSessionHasUnknownCommands(host.dataDir, request.sessionId) ||
-    hasResolvedUnknown(host.dataDir, request.sessionId)
+    hasResolvedUnknown(host.dataDir, request.sessionId) ||
+    hasIncompleteAccepted(host.dataDir, request.sessionId)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
   const boundDevice = latestResolvedDevice(host.dataDir, request.sessionId);
@@ -78,6 +79,25 @@ function hasResolvedUnknown(dataDir: string, sessionId: string) {
             value.outcome === "unknown" ||
             value.reason === "control-outcome-unconfirmed"
           );
+        } catch {
+          return true;
+        }
+      });
+    }) ?? true
+  );
+}
+
+function hasIncompleteAccepted(dataDir: string, sessionId: string) {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      const rows = database
+        .prepare(`SELECT result FROM managed_commands WHERE session_id=? AND phase='resolved'`)
+        .all(sessionId) as Array<{ result: string | null }>;
+      return rows.some(({ result }) => {
+        if (!result) return false;
+        try {
+          const value = JSON.parse(result) as Record<string, unknown>;
+          return value.accepted === true && value.completed !== true;
         } catch {
           return true;
         }

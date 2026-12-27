@@ -18,7 +18,6 @@ export function hasUnconfirmedControlOutcome(result: RecordValue | undefined) {
   return result?.outcome !== undefined || result?.controlOutcome === outcomes.unknown;
 }
 
-/** A resolved managed receipt is historical fact only when its legacy and current fields agree. */
 export function hasProvenManagedCommandResult(result: unknown): boolean {
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
   const record = result as RecordValue;

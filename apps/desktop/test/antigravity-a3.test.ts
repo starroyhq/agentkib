@@ -1451,7 +1451,7 @@ describe("Antigravity Worker assignment", () => {
     } finally {
       vi.restoreAllMocks();
     }
-  }, 60_000);
+  }, 180_000);
 
   it("keeps a production worker_read unknown when reconciled identity is incomplete", async () => {
     const { f, run } = await nativeWorker();

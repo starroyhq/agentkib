@@ -1398,13 +1398,15 @@ describe("Antigravity Worker assignment", () => {
     registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
-    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
-      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
+    const claim = vi
+      .spyOn(managedLedger, "claimManagedCommand")
+      .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
         realClaimManagedCommand(dataDir, randomUUID(), sessionId, fingerprint, deviceId, evidence),
-    );
+      );
     try {
       const result = await run.invoke("worker_send", { ...worker, text: "P6 claim mutation" });
       expect(result).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+      expect(claim).toHaveBeenCalledTimes(1);
     } finally {
       vi.restoreAllMocks();
     }
@@ -1415,10 +1417,11 @@ describe("Antigravity Worker assignment", () => {
     registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
-    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
-      (dataDir, _requestId, sessionId, fingerprint, deviceId, evidence) =>
+    const claim = vi
+      .spyOn(managedLedger, "claimManagedCommand")
+      .mockImplementation((dataDir, _requestId, sessionId, fingerprint, deviceId, evidence) =>
         realClaimManagedCommand(dataDir, randomUUID(), sessionId, fingerprint, deviceId, evidence),
-    );
+      );
     try {
       const first = await run.invoke("worker_send", { ...worker, text: "unknown-0" });
       expect(first).toMatchObject({ accepted: false, controlOutcome: "unknown" });
@@ -1434,6 +1437,7 @@ describe("Antigravity Worker assignment", () => {
           ),
         ).toBe(true);
       }
+      expect(claim).toHaveBeenCalledTimes(2_001);
       const database = openManagedLedger(f.root)!;
       try {
         expect(
@@ -1454,16 +1458,18 @@ describe("Antigravity Worker assignment", () => {
     registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
-    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
-      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
+    const claim = vi
+      .spyOn(managedLedger, "claimManagedCommand")
+      .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
         realClaimManagedCommand(dataDir, requestId, sessionId, fingerprint, deviceId, {
           ...evidence,
           runtimeBootId: undefined,
         }),
-    );
+      );
     try {
       const sent = await run.invoke("worker_send", { ...worker, text: "incomplete identity" });
       expect(sent).toMatchObject({ accepted: false, requestId: expect.any(String) });
+      expect(claim).toHaveBeenCalledTimes(1);
       expect(
         await run.invoke("worker_read", { ...worker, requestId: sent.requestId }),
       ).toMatchObject({

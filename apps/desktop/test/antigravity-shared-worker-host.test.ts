@@ -1338,6 +1338,39 @@ it("does not observe a committed settlement when the real ledger transaction rol
   }
 });
 
+it("pairs a committed settlement witness with a rolled-back production create", async () => {
+  const f = fixture();
+  const committedRequestId = randomUUID();
+  const rollbackRequestId = randomUUID();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  database.exec(`CREATE TRIGGER d4_p6_pair_rollback BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${rollbackRequestId}' BEGIN SELECT RAISE(ABORT, 'd4 p6 paired rollback'); END`);
+  try {
+    const committed = await f.create(committedRequestId);
+    await f.finishTurn(committed.sessionId);
+    await expect(f.create(rollbackRequestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "create", requestId: committedRequestId, status: "committed" },
+        { source: "unknown-withheld", requestId: rollbackRequestId, status: "unknown-withheld" },
+      ]),
+    );
+    expect(
+      observations.some(
+        ({ requestId, status }) => requestId === rollbackRequestId && status === "committed",
+      ),
+    ).toBe(false);
+  } finally {
+    restore();
+  }
+});
+
 it("withholds control settlement when the real ledger row disappears before update", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -1486,20 +1519,23 @@ it.each(["device", "session", "runtime"] as const)(
     const f = fixture();
     const requestId = randomUUID();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
-    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
-      (dataDir, claimedRequestId, sessionId, fingerprint, claimedDeviceId, evidence) =>
-        realClaimManagedCommand(
-          dataDir,
-          claimedRequestId,
-          kind === "session" ? `${sessionId}-mismatch` : sessionId,
-          fingerprint,
-          kind === "device" ? `${claimedDeviceId}-mismatch` : claimedDeviceId,
-          kind === "runtime" ? { ...evidence, runtimeBootId: "mismatch" } : evidence,
-        ),
-    );
+    const claim = vi
+      .spyOn(managedLedger, "claimManagedCommand")
+      .mockImplementation(
+        (dataDir, claimedRequestId, sessionId, fingerprint, claimedDeviceId, evidence) =>
+          realClaimManagedCommand(
+            dataDir,
+            claimedRequestId,
+            kind === "session" ? `${sessionId}-mismatch` : sessionId,
+            fingerprint,
+            kind === "device" ? `${claimedDeviceId}-mismatch` : claimedDeviceId,
+            kind === "runtime" ? { ...evidence, runtimeBootId: "mismatch" } : evidence,
+          ),
+      );
     try {
       const created = await f.create(requestId);
       expect(created.controlOutcome).toBe("unknown");
+      expect(claim).toHaveBeenCalled();
       const receipt = f.receipt(requestId);
       expect(receipt).toMatchObject({ found: kind !== "device" ? true : false, requestId });
       if (kind !== "device") expect(receipt).not.toMatchObject({ status: "accepted" });
@@ -1581,13 +1617,15 @@ it("keeps an earlier same-session request fenced when production settlement is r
   await f.finishTurn(first.sessionId);
   const secondRequestId = randomUUID();
   const realFinishManagedCommand = managedLedger.finishManagedCommand;
-  vi.spyOn(managedLedger, "finishManagedCommand").mockImplementation((dataDir, requestId, result) =>
-    realFinishManagedCommand(
-      dataDir,
-      requestId === secondRequestId ? firstRequestId : requestId,
-      result,
-    ),
-  );
+  const finish = vi
+    .spyOn(managedLedger, "finishManagedCommand")
+    .mockImplementation((dataDir, requestId, result) =>
+      realFinishManagedCommand(
+        dataDir,
+        requestId === secondRequestId ? firstRequestId : requestId,
+        result,
+      ),
+    );
   try {
     const live = await f.live(first.sessionId);
     await expect(
@@ -1603,6 +1641,7 @@ it("keeps an earlier same-session request fenced when production settlement is r
       }),
     ).resolves.toMatchObject({ accepted: true, requestId: secondRequestId });
     await f.finishTurn(first.sessionId);
+    expect(finish).toHaveBeenCalled();
     expect(f.receipt(firstRequestId)).toMatchObject({ found: true, status: "accepted" });
     expect(f.receipt(secondRequestId)).toMatchObject({
       found: true,

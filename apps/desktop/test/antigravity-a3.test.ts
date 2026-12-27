@@ -43,6 +43,7 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import * as managedLedger from "../../../packages/backend/src/managed-ledger";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import {
@@ -1391,6 +1392,87 @@ describe("Antigravity Worker assignment", () => {
     const options = () => run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]);
     return { f, run, addIde, options };
   }
+
+  it("keeps an unknown worker_send from the production entry after a claim-id mutation", async () => {
+    const { f, run } = await nativeWorker();
+    registerDefaultWorker(f);
+    await run.assign();
+    const realClaimManagedCommand = managedLedger.claimManagedCommand;
+    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
+      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
+        realClaimManagedCommand(dataDir, randomUUID(), sessionId, fingerprint, deviceId, evidence),
+    );
+    try {
+      const result = await run.invoke("worker_send", { ...worker, text: "P6 claim mutation" });
+      expect(result).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("retains unknown dispatch debt beyond the production history limit", async () => {
+    const { f, run } = await nativeWorker();
+    registerDefaultWorker(f);
+    await run.assign();
+    const realClaimManagedCommand = managedLedger.claimManagedCommand;
+    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
+      (dataDir, _requestId, sessionId, fingerprint, deviceId, evidence) =>
+        realClaimManagedCommand(dataDir, randomUUID(), sessionId, fingerprint, deviceId, evidence),
+    );
+    try {
+      const first = await run.invoke("worker_send", { ...worker, text: "unknown-0" });
+      expect(first).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+      for (let start = 1; start <= 2_000; start += 100) {
+        const results = await Promise.all(
+          Array.from({ length: 100 }, (_, offset) =>
+            run.invoke("worker_send", { ...worker, text: `unknown-${start + offset}` }),
+          ),
+        );
+        expect(
+          results.every(
+            (result) => result.accepted === false && result.controlOutcome === "unknown",
+          ),
+        ).toBe(true);
+      }
+      const database = openManagedLedger(f.root)!;
+      try {
+        expect(
+          database
+            .prepare("SELECT COUNT(*) AS count FROM worker_dispatches WHERE status='unknown'")
+            .get().count,
+        ).toBe(2_001);
+      } finally {
+        database.close();
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
+
+  it("keeps a production worker_read unknown when reconciled identity is incomplete", async () => {
+    const { f, run } = await nativeWorker();
+    registerDefaultWorker(f);
+    await run.assign();
+    const realClaimManagedCommand = managedLedger.claimManagedCommand;
+    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
+      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
+        realClaimManagedCommand(dataDir, requestId, sessionId, fingerprint, deviceId, {
+          ...evidence,
+          runtimeBootId: undefined,
+        }),
+    );
+    try {
+      const sent = await run.invoke("worker_send", { ...worker, text: "incomplete identity" });
+      expect(sent).toMatchObject({ accepted: false, requestId: expect.any(String) });
+      expect(
+        await run.invoke("worker_read", { ...worker, requestId: sent.requestId }),
+      ).toMatchObject({
+        receipt: { requestId: sent.requestId, controlOutcome: "unknown" },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 
   it("refuses a native IDE row before probing its external writer or registering a Worker", async () => {
     const f = await fixture({

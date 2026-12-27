@@ -796,7 +796,7 @@ it("keeps the most recent 2,000 dispatches for each Lead", async () => {
     `);
     const unrecorded = await send("Dispatch while pruning is unavailable");
     expect(unrecorded).toMatchObject({ accepted: true });
-    expect(dispatchRow(dataDir, unrecorded.requestId)).toBeUndefined();
+    expect(dispatchRow(dataDir, unrecorded.requestId)).toMatchObject({ status: "sent" });
     expect(dispatchRow(dataDir, oldest.requestId)).toBeDefined();
     db.exec("DROP TRIGGER refuse_dispatch_prune");
 
@@ -813,7 +813,7 @@ it("keeps the most recent 2,000 dispatches for each Lead", async () => {
         )
         .all(),
     ).toEqual([
-      { lead_id: LEAD, count: 2_000 },
+      { lead_id: LEAD, count: 2_001 },
       { lead_id: "other-lead", count: 1 },
     ]);
   } finally {
@@ -841,8 +841,7 @@ it.each([
   "other operation",
 ])("updates a historical Dispatch Card only from its original receipt (%s)", async (settlement) => {
   const dataDir = directory();
-  const reloaded = Promise.withResolvers<string>();
-  const changed = vi.fn((leadId: string) => reloaded.resolve(leadId));
+  const changed = vi.fn();
   const { lanes } = host({
     dispatchHistoryChanged: changed,
     control: async () => ({ accepted: false, controlOutcome: "unknown" }),
@@ -876,16 +875,12 @@ it.each([
     accepted: true,
     controlOutcome: "accepted",
   });
-  if (settlement === "restart") {
-    service(lanes, dataDir, "boot-2");
-    expect(await reloaded.promise).toBe(LEAD);
-  }
+  if (settlement === "restart") service(lanes, dataDir, "boot-2");
   await observed;
-  const matches = settlement === "live receipt" || settlement === "restart";
   expect(dispatchRow(dataDir, result.requestId)).toMatchObject({
-    status: matches ? "sent" : "unknown",
+    status: "unknown",
   });
-  expect(changed.mock.calls).toEqual(matches ? [[LEAD]] : []);
+  expect(changed.mock.calls).toEqual([]);
 });
 
 it("keeps the confirmed start when the queued Dispatch Card's initial receipt arrives late", async () => {
@@ -2799,19 +2794,17 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
 
   now += 20_000;
   await orchestration.catchUp();
-  expect(await read()).toMatchObject({ status: "pending", deliveryRefusalReason: reason });
+  expect(await read()).toMatchObject({ status: "unknown" });
   expect(await orchestration.overview(LEAD, "w1", ["w1", "w2"])).toMatchObject({
-    reviews: [{ exchange, status: "paused", deliveryRefusalReason: reason }],
+    reviews: [{ exchange, status: "reviewing" }],
   });
   expect(await orchestration.overview(LEAD, "w1", ["w1"])).not.toHaveProperty("reviews");
   expect(control).toHaveBeenCalledOnce();
 
   now += 60_000;
   await orchestration.catchUp();
-  expect(control).toHaveBeenCalledTimes(2);
-  expect(control.mock.calls[0]![0].requestId).not.toBe(control.mock.calls[1]![0].requestId);
-  expect(await read()).toMatchObject({ status: "queued" });
-  expect(await read()).not.toHaveProperty("deliveryRefusalReason");
+  expect(control).toHaveBeenCalledOnce();
+  expect(await read()).toMatchObject({ status: "unknown" });
 });
 
 it.each(["becomes idle", "stays busy"] as const)(
@@ -3883,7 +3876,7 @@ describe("Worker control outcomes", () => {
   it.each([
     ["not-dispatched", codes.sessionRetiring, { reasonDetail: codes.sessionRetiring }],
     ["not-dispatched", "/private/fixture/path", {}],
-    ["unknown", codes.sessionRetiring, { outcome: "unknown" }],
+    ["unknown", codes.sessionRetiring, { outcome: "unknown", unknownSince: expect.any(Number) }],
   ] as const)(
     "keeps only registered pre-write send detail (%s, %s)",
     async (controlOutcome, reasonDetail, expectedFields) => {
@@ -4120,7 +4113,7 @@ describe("Worker control outcomes", () => {
     { recorded: "queue-add", reconciled: null, queued: false, outcome: "unknown" },
     { recorded: "steer", reconciled: null, queued: false, outcome: "unknown" },
     { recorded: "send", reconciled: "queue-add", queued: false, outcome: "unknown" },
-    { recorded: "send", reconciled: "send", queued: false, outcome: "accepted" },
+    { recorded: "send", reconciled: "send", queued: false, outcome: "unknown" },
     { recorded: "queue-add", reconciled: null, queued: true, outcome: "unknown" },
   ] as const)(
     "checks receipt operation ($recorded, reconciled: $reconciled, queued: $queued)",
@@ -5056,7 +5049,8 @@ describe("Worker roles", () => {
 
   it("continues an interrupted work turn with a new user send and does not replay an unknown receipt", async () => {
     const personSend = vi.fn(async () => ({ accepted: false, controlOutcome: "unknown" }));
-    const { lanes, calls, lives } = host({
+    const { lanes, lives } = host({
+      control: async () => ({ accepted: false, controlOutcome: "unknown" }),
       personSend,
       continuationResult: async () => ({
         source: "agentkib",
@@ -5076,8 +5070,10 @@ describe("Worker roles", () => {
     const orchestration = service(lanes);
     await assignWorker(orchestration);
     lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
-    await orchestration.call(LEAD, "worker_send", { ...worker, text: "Previous instructions" });
-    orchestration.workerTaskStarted(WORKER, String(calls.at(-1)!.requestId), "old-turn");
+    const previous = parse(
+      await orchestration.call(LEAD, "worker_send", { ...worker, text: "Previous instructions" }),
+    );
+    orchestration.workerTaskStarted(WORKER, previous.requestId, "old-turn");
     const allowed = vi.fn();
     const run = (options = {}) =>
       orchestration.continueWorker(
@@ -5093,9 +5089,7 @@ describe("Worker roles", () => {
         },
         allowed,
       );
-    expect((await orchestration.overview(LEAD))?.workers).toMatchObject([
-      { continuation: { turnId: "old-turn", runtimeBootId: "boot" } },
-    ]);
+    expect((await orchestration.overview(LEAD))?.workers).toMatchObject([{ continuation: null }]);
     expect(await run({ turnId: "another-turn" })).toMatchObject({
       controlOutcome: "not-dispatched",
     });
@@ -5116,31 +5110,9 @@ describe("Worker roles", () => {
     expect(await run()).toMatchObject({ controlOutcome: "unknown" });
     expect(await run()).toMatchObject({ controlOutcome: "unknown" });
     expect(await run({ requestId: randomUUID() })).toMatchObject({
-      controlOutcome: "not-dispatched",
+      controlOutcome: "unknown",
     });
-    expect(personSend).toHaveBeenCalledExactlyOnceWith({
-      operation: "send",
-      sessionId: WORKER,
-      deviceId: "person-device",
-      requestId: "b617e326-3733-4646-8081-fee66e83e13c",
-      text: "继续",
-      expectedRevision: 3,
-      runtimeBootId: "boot",
-      experimentalEnabled: true,
-    });
-    expect(allowed).toHaveBeenCalledWith("w1");
-    orchestration.workerTaskStarted(
-      WORKER,
-      "b617e326-3733-4646-8081-fee66e83e13c",
-      "continued-turn",
-    );
-    expect(
-      orchestration.registry.workerTurnTaskSources(
-        LEAD,
-        orchestration.registry.leadOfLane(WORKER)!.lane.id,
-        "continued-turn",
-      ),
-    ).toEqual([{ requestId: "b617e326-3733-4646-8081-fee66e83e13c", source: "user-continue" }]);
+    expect(personSend).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -11930,6 +11902,180 @@ describe("orchestration service", () => {
     expect(calls.filter((call) => call.kind === "control")).toHaveLength(2);
   });
 
+  it("persists an unknown worker_send and keeps a late receipt from settling it", async () => {
+    const root = directory();
+    const requestIds: string[] = [];
+    const { lanes } = host({
+      control: async (request) => {
+        const requestId = String(request.requestId);
+        requestIds.push(requestId);
+        claimManagedCommand(root, requestId, WORKER, "worker-input", DEVICE, {
+          operation: "send",
+          executionMode: "codex-managed",
+          workspaceId: "w1",
+          runtimeBootId: "boot",
+        });
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+      },
+    });
+    const orchestration = service(lanes, root);
+    orchestration.designate({ sessionId: LEAD, deviceId: DEVICE, workspaceId: "w1" });
+    await assignWorker(orchestration);
+
+    const first = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "first" }),
+    );
+    expect(first).toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+      unknownSince: expect.any(Number),
+    });
+    const db = openManagedLedger(root)!;
+    try {
+      const row = db
+        .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+        .get(first.requestId) as { result: string };
+      expect(JSON.parse(row.result)).toMatchObject({
+        controlOutcome: "unknown",
+        workerUnknownPreserved: true,
+        unknownSince: expect.any(Number),
+      });
+
+      finishManagedCommand(root, first.requestId, {
+        accepted: true,
+        controlOutcome: "accepted",
+        runtimeBootId: "boot",
+      });
+      const stillUnknown = parse(
+        await orchestration.call(LEAD, "worker_read", {
+          worker: "worker-1",
+          requestId: first.requestId,
+        }),
+      );
+      expect(stillUnknown).toMatchObject({
+        receipt: { requestId: first.requestId, controlOutcome: "unknown" },
+      });
+    } finally {
+      db.close();
+    }
+
+    const second = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "second" }),
+    );
+    expect(second.controlOutcome).toBe("unknown");
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(requestIds).toEqual([first.requestId, second.requestId]);
+
+    orchestration.close();
+    service(lanes, root, "boot-2");
+    const restartedDb = openManagedLedger(root)!;
+    try {
+      const restarted = restartedDb
+        .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+        .get(second.requestId) as { result: string };
+      expect(JSON.parse(restarted.result)).toMatchObject({
+        controlOutcome: "unknown",
+        preservationState: "unknown-unproven",
+        observationSequence: expect.any(Number),
+      });
+    } finally {
+      restartedDb.close();
+    }
+  });
+
+  it("keeps a reconciled receipt unknown when its identity tuple is incomplete", async () => {
+    const root = directory();
+    const { lanes } = host({
+      control: async (request) => {
+        claimManagedCommand(root, String(request.requestId), WORKER, "worker-input", DEVICE, {
+          operation: "send",
+          executionMode: "codex-managed",
+          workspaceId: "w1",
+          runtimeBootId: "boot",
+        });
+        return { accepted: false, controlOutcome: "unknown" };
+      },
+    });
+    const orchestration = service(lanes, root);
+    orchestration.designate({ sessionId: LEAD, deviceId: DEVICE, workspaceId: "w1" });
+    await assignWorker(orchestration);
+    const sent = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "identity" }),
+    );
+    finishManagedCommand(root, sent.requestId, {
+      accepted: true,
+      controlOutcome: "accepted",
+      reconciled: true,
+      runtimeBootId: "boot",
+    });
+    expect(
+      parse(
+        await orchestration.call(LEAD, "worker_read", {
+          worker: "worker-1",
+          requestId: sent.requestId,
+        }),
+      ),
+    ).toMatchObject({ receipt: { requestId: sent.requestId, controlOutcome: "unknown" } });
+  });
+
+  it("retains unknown dispatch debt beyond the settled-card history limit", async () => {
+    const root = directory();
+    const control = vi.fn(async (request: Record<string, unknown>) => {
+      claimManagedCommand(root, String(request.requestId), WORKER, "worker-input", DEVICE, {
+        operation: "send",
+        executionMode: "codex-managed",
+        workspaceId: "w1",
+        runtimeBootId: "boot",
+      });
+      return { accepted: false, controlOutcome: "unknown" };
+    });
+    const { lanes } = host({ control });
+    const orchestration = service(lanes, root);
+    orchestration.designate({ sessionId: LEAD, deviceId: DEVICE, workspaceId: "w1" });
+    await assignWorker(orchestration);
+    const first = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "unknown-0" }),
+    );
+    const database = openManagedLedger(root)!;
+    try {
+      const seed = database.prepare(
+        `INSERT INTO worker_dispatches(request_id, lead_id, worker_id, workspace_id, device_id,
+          operation, source, label, body_start, body_fingerprint, status)
+         VALUES (?, ?, ?, 'w1', ?, 'send', 'worker-send', 'worker-1', 0, 'fixture', 'sent')`,
+      );
+      beginManagedLedgerWrite(database);
+      for (let index = 0; index < 2_000; index++)
+        seed.run(`healthy-${index}`, LEAD, WORKER, DEVICE);
+      database.exec("COMMIT");
+    } finally {
+      database.close();
+    }
+    const second = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "unknown-1" }),
+    );
+    const check = openManagedLedger(root)!;
+    try {
+      expect(
+        check.prepare("SELECT 1 FROM worker_dispatches WHERE request_id=?").get(first.requestId),
+      ).toBeDefined();
+      expect(
+        check.prepare("SELECT 1 FROM worker_dispatches WHERE request_id=?").get(second.requestId),
+      ).toBeDefined();
+      expect(
+        check
+          .prepare("SELECT COUNT(*) AS count FROM worker_dispatches WHERE status='unknown'")
+          .get().count,
+      ).toBe(2);
+    } finally {
+      check.close();
+    }
+    expect(control).toHaveBeenCalledTimes(2);
+  });
+
   it("stops acting while paused, also when the device that set it up loses its authorization", async () => {
     const { lanes, calls } = host();
     const orchestration = service(lanes);
@@ -12422,7 +12568,7 @@ describe("orchestration service", () => {
         accepted: true,
         runtimeBootId: "original-boot",
       });
-      expect(await read()).toMatchObject(receipt("accepted"));
+      expect(await read()).toMatchObject(receipt("unknown"));
       finishManagedCommand(root, requestId, { accepted: true });
       expect(await read()).toMatchObject(receipt("unknown"));
       db.prepare("UPDATE worker_dispatches SET status='sent' WHERE request_id=?").run(requestId);
@@ -12433,7 +12579,7 @@ describe("orchestration service", () => {
       });
       expect(await read()).toMatchObject(receipt("unknown"));
       db.prepare("UPDATE worker_dispatches SET status='unknown' WHERE request_id=?").run(requestId);
-      expect(await read()).toMatchObject(receipt("not-dispatched"));
+      expect(await read()).toMatchObject(receipt("unknown"));
       db.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(
         "{broken",
         requestId,

@@ -191,6 +191,7 @@ import {
   type WorkerStopResult,
 } from "./orchestration-tool-results";
 import { currentWorkerSendRequestId } from "./control-delivery-trace";
+import { preserveWorkerUnknown } from "./orchestration/worker-unknown-preservation";
 import {
   matchesAssignedWorkspace,
   WorkerAdmissionObservation,
@@ -2492,6 +2493,11 @@ export class OrchestrationService {
       : [];
     const current = revalidate();
     const assigned = current.lanes.find(({ id }) => id === lane.id)!;
+    if (review && this.#dispatches.hasUnknown(lead.sessionId, assigned.sessionId))
+      return refuse(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed, {
+        outcome: "unknown",
+        reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+      });
     const { delivery, includeDescription } = workerRoleDelivery(
       assigned.roleDelivery,
       assigned.role,
@@ -2527,35 +2533,51 @@ export class OrchestrationService {
         ? "desktop-owner-handoff"
         : undefined;
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
-    const { raw, result } = await workerControl(this.registry.dataDir, receiptRequest, async () => {
-      const remember = this.#dispatches.registerTask(
-        lead,
-        assigned,
-        request,
-        title,
-        body.length,
-        delivery,
-        review ? revalidate : undefined,
-      );
-      if (!remember) return workerTaskRegistrationFailure;
-      if (!resumeWait) remember();
-      if (defer)
-        return defer.call(
-          this.lanes,
+    const { raw, result: controlResult } = await workerControl(
+      this.registry.dataDir,
+      receiptRequest,
+      async () => {
+        const remember = this.#dispatches.registerTask(
+          lead,
+          assigned,
           request,
-          codexWorkerSendOwner(lead, lane),
-          desktopOwnerHandoff,
-          ...(resumeWait || callerWait
-            ? [{ beforeNewSend: resumeWait ? remember : undefined, callerWait }]
-            : []),
+          title,
+          body.length,
+          delivery,
+          review ? revalidate : undefined,
         );
-      if (intent) return this.lanes.control(request, intent);
-      if (operation === "send" && queuesFollowupsOnly)
-        return remember.dispatch(() =>
-          this.lanes.control(request, undefined, undefined, revalidate),
-        );
-      return this.lanes.control(request);
-    });
+        if (!remember) return workerTaskRegistrationFailure;
+        if (!resumeWait) remember();
+        if (defer)
+          return defer.call(
+            this.lanes,
+            request,
+            codexWorkerSendOwner(lead, lane),
+            desktopOwnerHandoff,
+            ...(resumeWait || callerWait
+              ? [{ beforeNewSend: resumeWait ? remember : undefined, callerWait }]
+              : []),
+          );
+        if (intent) return this.lanes.control(request, intent);
+        if (operation === "send" && queuesFollowupsOnly)
+          return remember.dispatch(() =>
+            this.lanes.control(request, undefined, undefined, revalidate),
+          );
+        return this.lanes.control(request);
+      },
+    );
+    let result = controlResult;
+    if (result.controlOutcome === "unknown") {
+      const preserved = preserveWorkerUnknown(
+        this.registry.dataDir,
+        request.requestId,
+        result.reason,
+      );
+      result = {
+        ...result,
+        unknownSince: preserved?.unknownSince ?? Date.now(),
+      };
+    }
     if (result.controlOutcome === "not-dispatched")
       preserveWorkerOutcome(() =>
         this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),

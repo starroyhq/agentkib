@@ -162,7 +162,8 @@ export async function readWorkerSendReceipt(
       observation.counterevidence.taskSource === scoped.source) &&
     !hasQueueCounterevidence(observation.counterevidence.queue) &&
     !recorded?.item &&
-    lastSend(after)?.outcome === "refused" &&
+    (recorded?.status !== "unknown" || recorded.observed_receipt !== 1) &&
+    (recorded?.status === "not-dispatched" || lastSend(after)?.outcome === "refused") &&
     (!reviewFingerprint || !reviewDispatchUnsettled(dataDir, lead, lane, requestId));
   const outcome =
     status === "accepted" || status === "not-dispatched"

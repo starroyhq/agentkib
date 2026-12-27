@@ -10,6 +10,7 @@ import { preserveWorkerOutcome, workerControl } from "../orchestration-tool-resu
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { isObject, workerHostQueue, workerStatus } from "../orchestration-worker-state";
+import { hasUnknownWorkerCommand } from "./worker-unknown-preservation";
 
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 
@@ -194,6 +195,7 @@ export async function dispatchContinuation(
     !workspaceMatches(lane, live)
   )
     return unavailable;
+  if (hasUnknownWorkerCommand(registry.dataDir, worker)) return unknown;
   const request = {
     operation: "send",
     sessionId: worker,

@@ -46,7 +46,7 @@ function safeReferenceLabel(value: string): boolean {
   return (
     value.length > 0 &&
     !/^~(?:[\\/]|$)/.test(value) &&
-    !/^[a-z]:[\\/]/iu.test(value) &&
+    !/^[a-z]:/iu.test(value) &&
     !/^[\\/]/.test(value) &&
     !/[\\/]/.test(value) &&
     !/(^|[\\/])\.\.?($|[\\/])/.test(value)

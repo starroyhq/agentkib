@@ -261,6 +261,7 @@ it("projects an existing unknown preservation envelope through the read-only his
                 hash: "sha256:fixture",
               },
               { id: "attachment-unsafe", label: "/Users/private/secret.txt", kind: "attachment" },
+              { id: "attachment-drive-relative", label: "C:relative", kind: "attachment" },
             ],
           },
           relatedContentProjection: [

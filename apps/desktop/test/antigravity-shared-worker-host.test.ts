@@ -165,6 +165,25 @@ function seedQueueLedger(data: string, sql: string, ...args: SQLInputValue[]) {
   }
 }
 
+function seedSharedHistoryIndex(
+  slot: string,
+  nativeId: string,
+  user = "Identity input",
+  agent = "Identity reply",
+) {
+  const database = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
+  try {
+    database.exec(
+      "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+    );
+    database
+      .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
+      .run(nativeId, 0, 0, 1, user, agent, "[[0,0]]", "[[1,0]]");
+  } finally {
+    database.close();
+  }
+}
+
 function fixture(
   invalidWorkspace = false,
   resetOnResume = false,
@@ -2914,6 +2933,7 @@ it.each(["requestId", "sessionId", "both", "wrong requestId"] as const)(
     }
     if (variant === "wrong requestId") result.requestId = randomUUID();
     finishManagedCommand(f.data, requestId, result);
+    seedSharedHistoryIndex(f.slotDirectory(), f.nativeId(sessionId));
     const ledger = openManagedLedger(f.data, true)!;
     try {
       ledger

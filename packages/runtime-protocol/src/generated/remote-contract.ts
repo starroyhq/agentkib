@@ -406,6 +406,10 @@ export const REMOTE_WORKER_DISPATCH_CONTRACT = {
           peer: {
             $ref: "#/$defs/WorkerDispatchPeer",
           },
+          operation: {
+            type: "string",
+            enum: ["send", "steer", "queue-add"],
+          },
           title: {
             type: "string",
           },
@@ -10392,6 +10396,7 @@ export type WorkerDispatchView =
       direction: "sent";
       source: "worker-send";
       peer: WorkerDispatchPeer;
+      operation?: "send" | "steer" | "queue-add";
       title?: string;
       status?: WorkerDispatchStatus;
       reason?: string;

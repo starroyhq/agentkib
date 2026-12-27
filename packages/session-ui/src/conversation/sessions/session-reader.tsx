@@ -738,23 +738,41 @@ function SessionReaderContent({
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
   const liveProjection = selectedLive as Record<string, unknown> | undefined;
-  const unknownSupportTier = (session.capabilities as { supportTier?: unknown } | undefined)
+  const selectedCapabilities =
+    session.capabilities?.sessionId === selected ? session.capabilities : undefined;
+  const unknownSupportTier = (selectedCapabilities as { supportTier?: unknown } | undefined)
     ?.supportTier;
   const antigravityUnknownSurface =
     sessionProviderDeclaration(current?.agent)?.connection?.kind === "acp";
-  const durableUnknown =
+  const currentSendRequestIds = new Set(
+    sendOutcomes
+      ?.filter((outcome) => outcome.kind === "send")
+      .map((outcome) => outcome.requestId)
+      .filter((requestId): requestId is string => typeof requestId === "string"),
+  );
+  const durableUnknownCandidates =
     antigravityUnknownSurface &&
     (unknownSupportTier === undefined || unknownSupportTier === "shallow")
-      ? page?.events
-          .map((event) => event.worker_dispatch)
+      ? (page?.events ?? [])
+          .flatMap((event) => (event.worker_dispatch ? [event.worker_dispatch] : []))
           .filter(
             (dispatch) =>
               dispatch?.direction === "sent" &&
+              dispatch.operation === "send" &&
               dispatch.status === "unknown" &&
               typeof dispatch.preservationState === "string",
           )
-          .at(-1)
-      : undefined;
+      : [];
+  const durableUnknown =
+    durableUnknownCandidates.find(
+      (dispatch) =>
+        dispatch.direction === "sent" &&
+        typeof dispatch.requestId === "string" &&
+        currentSendRequestIds.has(dispatch.requestId),
+    ) ??
+    (currentSendRequestIds.size === 0 && durableUnknownCandidates.length === 1
+      ? durableUnknownCandidates[0]
+      : undefined);
   const unknownPreservation = toUnknownPreservationProjection(
     durableUnknown ??
       (antigravityUnknownSurface &&
@@ -787,8 +805,6 @@ function SessionReaderContent({
     ? () => void session.refresh(true, true)
     : undefined;
   const degradation = sessionDegradationEntry(current?.agent);
-  const selectedCapabilities =
-    session.capabilities?.sessionId === selected ? session.capabilities : undefined;
   const capabilitiesLoading = (session as { capabilitiesLoading?: boolean }).capabilitiesLoading;
   const selectedSupportTier = (selectedCapabilities as { supportTier?: string } | undefined)
     ?.supportTier;

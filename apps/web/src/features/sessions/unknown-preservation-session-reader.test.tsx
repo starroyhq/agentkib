@@ -117,6 +117,18 @@ describe("unknown preservation binding in the production Web SessionReader", () 
         reason: undefined,
         preservationState: undefined,
       },
+      page: {
+        events: [
+          {
+            id: "settled-history",
+            kind: "user-message",
+            content: "Settled history body",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+      },
     } as unknown as ReturnType<typeof useSession>;
     view.rerender(
       <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
@@ -124,6 +136,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
       </NewSessionEntryContext.Provider>,
     );
     expect(view.container.querySelector("[data-session-preservation-root]")).toBeNull();
+    expect(screen.getByText("Settled history body")).toBeVisible();
   });
 
   it("keeps non-AGY unknown sessions on their existing surface", () => {
@@ -170,6 +183,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
     state = {
       ...state,
       current: { ...state.current!, agent: "antigravity" },
+      selectedOutcomes: [],
       message: "Unsaved editor text",
       live: { ...state.live, status: "idle", preservationState: undefined },
       page: {
@@ -185,6 +199,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
               requestId: "bridged-request",
               direction: "sent",
               source: "worker-send",
+              operation: "send",
               peer: { label: "Worker" },
               status: "unknown",
               preservationState: "unknown-unproven",
@@ -233,6 +248,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
     state = {
       ...state,
       current: { ...state.current!, agent: "antigravity" },
+      selectedOutcomes: [],
       page: {
         events: [
           {
@@ -246,6 +262,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
               requestId: "structured-request",
               direction: "sent",
               source: "worker-send",
+              operation: "send",
               peer: { label: "Worker" },
               status: "unknown",
               preservationState: "awaiting-explicit-action",
@@ -286,6 +303,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
     state = {
       ...state,
       current: { ...state.current!, agent: "antigravity" },
+      selectedOutcomes: [],
       live: { ...state.live, status: "idle", preservationState: undefined },
       page: {
         events: [
@@ -300,6 +318,7 @@ describe("unknown preservation binding in the production Web SessionReader", () 
               requestId: "unmatched-request",
               direction: "sent",
               source: "worker-send",
+              operation: "send",
               peer: { label: "Worker" },
               status: "unknown",
               preservationState: "awaiting-explicit-action",
@@ -322,6 +341,66 @@ describe("unknown preservation binding in the production Web SessionReader", () 
     expect(screen.getByText("Attachment-bearing draft")).toBeVisible();
     expect(view.container.querySelector("[data-session-preservation-copy-only]")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Send as a new request" })).not.toBeInTheDocument();
+    view.unmount();
+  });
+
+  it("binds the card to the selected send request instead of the last queue or steer record", () => {
+    state = {
+      ...state,
+      current: { ...state.current!, agent: "antigravity" },
+      selectedOutcomes: [{ sessionId: "first", kind: "send", requestId: "send-request" }],
+      live: { ...state.live, status: "idle", preservationState: undefined },
+      page: {
+        events: [
+          {
+            id: "send-unknown",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            worker_dispatch: {
+              dispatchId: "send-request",
+              requestId: "send-request",
+              direction: "sent",
+              source: "worker-send",
+              operation: "send",
+              peer: { label: "Worker" },
+              status: "unknown",
+              preservationState: "unknown-unproven",
+              draftProjection: { text: "Send draft", items: [] },
+              explicitNewIntentAvailable: true,
+            },
+          },
+          {
+            id: "queue-unknown",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            worker_dispatch: {
+              dispatchId: "queue-request",
+              requestId: "queue-request",
+              direction: "sent",
+              source: "worker-send",
+              operation: "queue-add",
+              peer: { label: "Worker" },
+              status: "unknown",
+              preservationState: "unknown-unproven",
+              draftProjection: { text: "Queue draft", items: [] },
+              explicitNewIntentAvailable: true,
+            },
+          },
+        ],
+        warnings: [],
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: vi.fn() }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(screen.getByText("Send draft")).toBeVisible();
+    expect(screen.queryByText("Queue draft")).not.toBeInTheDocument();
     view.unmount();
   });
 });

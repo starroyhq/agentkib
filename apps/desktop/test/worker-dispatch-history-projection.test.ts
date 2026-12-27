@@ -111,6 +111,7 @@ it("reads the durable status from the sending lead and strips unverified cards",
       dispatchId: requestId,
       direction: "sent",
       source: "worker-send",
+      operation: "queue-add",
       title: "Regression",
       peer: { label: lane.name, sessionId: lane.sessionId },
     };
@@ -167,6 +168,7 @@ it("keeps the original send card off subsequent refusals in history and live upd
       dispatchId: requestId,
       direction: "sent",
       source: "worker-send",
+      operation: "queue-add",
       peer: { label: lane.name, sessionId: lane.sessionId },
       status: "queued",
     };
@@ -212,6 +214,69 @@ it("projects an unconfirmed dispatch card without settling it", () => {
         status: "unknown",
         requestId,
       },
+    });
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("runs unknown preservation through the production response projection chain", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-response-chain-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  try {
+    const request = { requestId, operation: "send" as const, text: "Response chain draft" };
+    claimManagedCommand(
+      dataDir,
+      requestId,
+      lane.sessionId,
+      "worker-send-response-chain",
+      "desktop",
+      {
+        operation: "send",
+        workspaceId: lane.workspaceId,
+        runtimeBootId: "boot",
+      },
+    );
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "unknown" }, undefined);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(
+        JSON.stringify({
+          accepted: false,
+          controlOutcome: "unknown",
+          workerUnknownPreserved: true,
+          preservationState: "unknown-unproven",
+          draftProjection: { text: request.text, items: [] },
+          evidenceVersion: "response-chain-v1",
+        }),
+        requestId,
+      );
+    } finally {
+      database.close();
+    }
+    const raw = result(requestId, {
+      accepted: false,
+      controlOutcome: "unknown",
+      requestId,
+      operation: "send",
+    });
+    const response = await new SessionSentAttachments(dataDir, {}).response(
+      { operation: "events", sessionId: leadId },
+      { events: [raw], next_cursor: null },
+    );
+    expect(response).toMatchObject({
+      events: [
+        {
+          worker_dispatch: {
+            operation: "send",
+            requestId,
+            preservationState: "unknown-unproven",
+            draftProjection: { text: request.text, items: [] },
+          },
+        },
+      ],
     });
   } finally {
     ledger.close();

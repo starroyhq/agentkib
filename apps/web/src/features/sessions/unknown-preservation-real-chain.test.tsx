@@ -60,6 +60,7 @@ describe("unknown preservation real backend projection chain", () => {
                           requestId: "chain-request",
                           direction: "sent",
                           source: "worker-send",
+                          operation: "send",
                           peer: { label: "Worker" },
                           status: "unknown",
                           preservationState: "unknown-unproven",

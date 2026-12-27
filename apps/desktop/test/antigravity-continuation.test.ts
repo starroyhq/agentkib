@@ -83,7 +83,13 @@ function fixture(support: "shallow" | undefined = undefined) {
     workspace,
   });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue("/synthetic/acp");
-  const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
+  const state = {
+    status: "idle",
+    reason: null as string | null,
+    revision: 0,
+    connected: false,
+    completedTurnId: null as string | null,
+  };
   let onIdle: (() => void) | undefined;
   const register = vi.spyOn(AntigravityAttachmentLifecycle.prototype, "register");
   const publishDeferredAttachment = vi.fn();
@@ -101,6 +107,7 @@ function fixture(support: "shallow" | undefined = undefined) {
       status: state.status,
       revision: state.revision,
       turnId: state.status === "idle" ? null : "turn",
+      completedTurnId: state.completedTurnId,
       sendEnabled: state.status === "idle",
       stopEnabled: state.status !== "idle",
       approvals: [],
@@ -109,13 +116,28 @@ function fixture(support: "shallow" | undefined = undefined) {
     confirmedSettings: {},
     publishDeferredAttachment,
     setObservedInput: vi.fn(),
-    send: vi.fn(async (_text: string, revision: number, beforeDispatch?: () => void) => {
-      if (revision !== state.revision) throw new Error("stale Antigravity revision");
-      beforeDispatch?.();
-      appendFileSync(database, "Native prompt");
-      state.revision++;
-      onIdle?.();
-    }),
+    send: vi.fn(
+      async (
+        _text: string,
+        revision: number,
+        beforeDispatch?: () => void,
+        reporting?: {
+          onNativeTerminal?: (terminal: { rpcId: string; outcome: string; at: number }) => void;
+        },
+      ) => {
+        if (revision !== state.revision) throw new Error("stale Antigravity revision");
+        beforeDispatch?.();
+        appendFileSync(database, "Native prompt");
+        state.completedTurnId = `completed-${state.revision}`;
+        state.revision++;
+        onIdle?.();
+        reporting?.onNativeTerminal?.({
+          rpcId: `rpc-${state.revision}`,
+          outcome: "completed",
+          at: Date.now(),
+        });
+      },
+    ),
     close: () => {
       state.connected = false;
     },
@@ -395,6 +417,75 @@ it("keeps shallow catalog rows fenced without a live same-source runner", async 
 it("projects a shallow same-process continuation without probing ACP", async () => {
   const f = fixture("shallow");
   const live = await f.live();
+  const firstRequest = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: firstRequest,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Same process",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect((await f.row()).continuation).toMatchObject({
+    status: "idle",
+    executionLocation: "agentkib",
+    reason: null,
+  });
+  const next = await f.live();
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Same process follow-up",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(f.connect).toHaveBeenCalledOnce();
+  expect(f.sendNative).toHaveBeenCalledTimes(2);
+});
+
+it("fences a shallow continuation after the physical source changes", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  const first = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: first,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "First committed turn",
+  });
+  appendFileSync(`${f.database}-wal`, "external writer");
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must remain fenced",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
+});
+
+it("refuses a shallow send after an unknown prior receipt", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
   await f.web.managedControl({
     operation: "send",
     sessionId: f.id,
@@ -402,15 +493,80 @@ it("projects a shallow same-process continuation without probing ACP", async () 
     runtimeBootId: live.runtimeBootId,
     expectedRevision: live.revision,
     experimentalEnabled: true,
-    text: "Same process",
+    text: "Before unknown",
   });
-  expect((await f.row()).continuation).toMatchObject({
-    status: "idle",
-    executionLocation: "agentkib",
-    reason: null,
+  const requestId = randomUUID();
+  claimManagedCommand(f.root, requestId, f.id, "unknown-message", "fixture", {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
   });
-  expect(f.connect).toHaveBeenCalledOnce();
-  expect(f.sendNative).toHaveBeenCalledOnce();
+  dispatchManagedCommand(f.root, requestId);
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must not replay",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
+});
+
+it("rejects a shallow continuation with a changed runtime or device", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: randomUUID(),
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "First turn",
+  });
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      runtimeBootId: "different-runtime",
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must remain fenced",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "stale-or-disabled-control",
+  });
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "other-device",
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must remain fenced",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-unavailable",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
 });
 
 it("keeps a shallow unknown receipt fenced in the catalog", async () => {

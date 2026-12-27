@@ -84,6 +84,7 @@ import { AntigravityOptions, projectAntigravitySettings } from "./session-option
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
+import { assertAntigravityShallowContinuation } from "./continuation-eligibility";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import {
   claimAntigravityControl,
@@ -818,6 +819,26 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ? readableRunner(cached, target)
       : currentRunner(cached, target);
     const current = runner?.snapshot();
+    if (this.supportTier === "shallow" && operation === "send" && cached && current) {
+      if (cached.launchRevision !== this.host.launchRevision?.())
+        throw new AcpUndispatchedError("stale-or-disabled-control");
+      try {
+        const source = this.#dispatchStore.version(
+          nativeId,
+          false,
+          cached.binding,
+          "reattach-check",
+        );
+        if (
+          source.cliDatabaseIdentity !== cached.idleCliVersion.cliDatabaseIdentity ||
+          source.cli !== cached.idleCliVersion.cli
+        )
+          throw new AcpUndispatchedError("session-open-elsewhere");
+      } catch (error) {
+        if (error instanceof AcpUndispatchedError) throw error;
+        throw new AcpUndispatchedError("session-open-elsewhere");
+      }
+    }
     if (
       attachment &&
       (!sameTarget(attachment.target, target) ||
@@ -1123,6 +1144,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     if (writesIdleSession) assertAntigravityControlAttachment(this.host, request, target, !!runner);
+    if (
+      this.supportTier === "shallow" &&
+      request.operation === "send" &&
+      runner &&
+      runner.snapshot().completedTurnId !== null
+    )
+      assertAntigravityShallowContinuation(this.host, request, cached!);
     if (!before && !writesIdleSession) throw new Error("session-not-running");
     if (
       !before &&

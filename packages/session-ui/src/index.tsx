@@ -277,6 +277,14 @@ export {
   SessionDegradationSlot,
   type ComposerDegradation,
 } from "./agents/session-degradation-slot";
+export {
+  toUnknownPreservationProjection,
+  UNKNOWN_PRESERVATION_STATES,
+  type UnknownPreservationDraft,
+  type UnknownPreservationProjection,
+  type UnknownPreservationState,
+} from "./agents/antigravity/unknown-preservation-adapter";
+export { UnknownPreservationCard } from "./agents/antigravity/unknown-preservation-card";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";

@@ -678,6 +678,7 @@ function fixture(
     restartHost,
     restartProcess,
     trajectoryFile,
+    slotDirectory: () => slotDir,
     readSlotLease,
     useWal() {
       journalMode = "wal";
@@ -2579,6 +2580,25 @@ it("reads committed shared history from the physical slot after the host dies", 
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
+  const child = spawn(
+    process.execPath,
+    [
+      "-e",
+      `const { DatabaseSync } = require("node:sqlite");
+       let db;
+       process.on("message", ({ file }) => {
+         db = new DatabaseSync(file);
+         db.exec("BEGIN IMMEDIATE");
+         process.send({ ready: true });
+       });`,
+    ],
+    { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+  );
+  const exited = once(child, "exit");
+  child.send({ file: f.trajectoryFile(f.nativeId(sessionId)) });
+  await once(child, "message");
+  child.kill("SIGTERM");
+  await exited;
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
@@ -2597,6 +2617,46 @@ it("reads committed shared history from the physical slot after the host dies", 
     ]),
   );
   expect(f.launches()).toBe(1);
+});
+
+it("opens the cold slot source read-only", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  const page = await restarted.readers.events({ sessionId, limit: 10 });
+  expect(page.events.length).toBeGreaterThan(0);
+});
+
+it("withholds an unproven shared turn after a real host restart", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const requestId = randomUUID();
+  claimManagedCommand(f.data, requestId, sessionId, "restart-unknown", deviceId, {
+    operation: "send",
+    executionMode: "antigravity-acp-managed",
+  });
+  dispatchManagedCommand(f.data, requestId);
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {

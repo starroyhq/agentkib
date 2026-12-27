@@ -275,6 +275,8 @@ function openDatabase(root: string) {
   });
   try {
     db.exec("PRAGMA query_only=ON; BEGIN DEFERRED");
+    const queryOnly = db.prepare("PRAGMA query_only").get() as { query_only?: number };
+    if (queryOnly.query_only !== 1) throw new Error("Antigravity history source is not read-only");
     return {
       db,
       version: initial,

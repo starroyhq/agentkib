@@ -97,6 +97,10 @@ import {
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  installD4ReceiptObserver,
+  type D4ReceiptObservation,
+} from "../../../packages/backend/src/d4/receipt-observer";
 import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
 import { claudeCommandFingerprintInput } from "../../../packages/backend/src/sessions/control-fingerprint";
 
@@ -1245,6 +1249,36 @@ it("uses every production claim identity field in later D4 identity checks", asy
     ] as const)
       assertMismatch(field);
     await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
+});
+
+it("keeps terminal, receipt readback, and observed history on one production requestId", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4ReceiptObservation[] = [];
+  const restore = installD4ReceiptObserver((observation) => observations.push(observation));
+  try {
+    const created = await f.create(requestId);
+    await f.observeUpdate(created.sessionId, () =>
+      f.reply(f.nativeId(created.sessionId), "Observed while the same request is running"),
+    );
+    const provider = f.web.antigravitySessionProvider();
+    const live = await f.live(created.sessionId);
+    expect(provider.observedHistory(created.sessionId, live)).toBeDefined();
+    await f.finishTurn(created.sessionId);
+    expect(f.receipt(requestId)).toMatchObject({ found: true, requestId });
+
+    expect(observations.map(({ source }) => source)).toEqual(
+      expect.arrayContaining(["observed-history", "prompt-terminal", "control-receipt"]),
+    );
+    expect(new Set(observations.map(({ requestId: observed }) => observed))).toEqual(
+      new Set([requestId]),
+    );
+    expect(observations.every(({ sessionId }) => typeof sessionId === "string" && sessionId)).toBe(
+      true,
+    );
   } finally {
     restore();
   }

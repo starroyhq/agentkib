@@ -10,7 +10,13 @@ export type UnknownPreservationState = (typeof UNKNOWN_PRESERVATION_STATES)[numb
 
 export type UnknownPreservationDraft = {
   text: string;
-  items: readonly string[];
+  items: readonly UnknownPreservationDraftItem[];
+};
+
+export type UnknownPreservationDraftItem = {
+  id: string;
+  label: string;
+  kind: "attachment" | "reference" | "item";
 };
 
 export type UnknownPreservationProjection = {
@@ -35,11 +41,27 @@ function stateOf(value: unknown): UnknownPreservationState | undefined {
     : undefined;
 }
 
+function draftItemOf(value: unknown, index: number): UnknownPreservationDraftItem {
+  if (typeof value === "string") return { id: `item-${index}`, label: value, kind: "item" };
+  const item = record(value);
+  const id = typeof item?.id === "string" ? item.id : `item-${index}`;
+  const label =
+    typeof item?.label === "string"
+      ? item.label
+      : typeof item?.name === "string"
+        ? item.name
+        : typeof item?.title === "string"
+          ? item.title
+          : "保全项";
+  const kind = item?.kind === "attachment" || item?.kind === "reference" ? item.kind : "item";
+  return { id, label, kind };
+}
+
 function draftOf(value: unknown): UnknownPreservationDraft | undefined {
   const draft = record(value);
   if (!draft || typeof draft.text !== "string") return undefined;
   const items = Array.isArray(draft.items)
-    ? draft.items.filter((item): item is string => typeof item === "string")
+    ? draft.items.map((item, index) => draftItemOf(item, index))
     : [];
   return { text: draft.text, items };
 }

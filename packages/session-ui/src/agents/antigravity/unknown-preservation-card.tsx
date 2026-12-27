@@ -8,7 +8,10 @@ type Locale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
 const copy: Record<
   Locale,
-  Record<UnknownPreservationState | "copy" | "copied" | "newIntent" | "recheck" | "send", string>
+  Record<
+    UnknownPreservationState | "copy" | "copied" | "newIntent" | "recheck" | "send" | "risk",
+    string
+  >
 > = {
   "zh-CN": {
     "unknown-unproven": "发送结果未确认",
@@ -21,6 +24,7 @@ const copy: Record<
     newIntent: "作为新请求发送",
     recheck: "重新核验",
     send: "发送",
+    risk: "原消息可能已经写入，继续发送可能造成第二次执行。",
   },
   "zh-Hant": {
     "unknown-unproven": "傳送結果未確認",
@@ -33,6 +37,7 @@ const copy: Record<
     newIntent: "作為新請求傳送",
     recheck: "重新核驗",
     send: "傳送",
+    risk: "原訊息可能已寫入，繼續傳送可能造成第二次執行。",
   },
   "en-US": {
     "unknown-unproven": "Send outcome unconfirmed",
@@ -46,6 +51,7 @@ const copy: Record<
     newIntent: "Send as a new request",
     recheck: "Recheck",
     send: "Send",
+    risk: "The original message may have been written. Sending again may run it twice.",
   },
   "ja-JP": {
     "unknown-unproven": "送信結果を確認できません",
@@ -58,6 +64,7 @@ const copy: Record<
     newIntent: "新しいリクエストとして送信",
     recheck: "再確認",
     send: "送信",
+    risk: "元のメッセージは書き込まれた可能性があります。再送すると二重実行になる場合があります。",
   },
 };
 
@@ -72,7 +79,7 @@ export interface UnknownPreservationCardProps {
   onRecheck?: () => void;
 }
 
-/** Fixture-driven preservation surface. It intentionally contains no ordinary send controls. */
+/** Fixture-driven preservation surface. Ordinary send controls stay read-only here. */
 export function UnknownPreservationCard({
   projection,
   locale,
@@ -127,7 +134,9 @@ export function UnknownPreservationCard({
             {draft?.items.length ? (
               <ul className="mt-2 list-disc pl-5">
                 {draft.items.map((item) => (
-                  <li key={item}>{item}</li>
+                  <li key={item.id} data-session-preservation-item-kind={item.kind}>
+                    {item.label}
+                  </li>
                 ))}
               </ul>
             ) : null}
@@ -155,6 +164,12 @@ export function UnknownPreservationCard({
 
       {projection.state === "awaiting-explicit-action" && hasDraft && (
         <p className="text-xs opacity-80">{c["awaiting-explicit-action"]}</p>
+      )}
+
+      {canNewIntent && (
+        <p data-session-preservation-risk="" className="text-xs opacity-80">
+          {c.risk}
+        </p>
       )}
 
       {canNewIntent && (

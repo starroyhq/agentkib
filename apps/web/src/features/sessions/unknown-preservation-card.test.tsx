@@ -7,7 +7,10 @@ import {
   type UnknownPreservationProjection,
   UnknownPreservationCard,
 } from "@agentkib/session-ui";
-const draft = { text: "draft body", items: ["notes.md"] } as const;
+const draft = {
+  text: "draft body",
+  items: [{ id: "reference-1", label: "notes.md", kind: "reference" as const }],
+} as const;
 
 function projection(
   state: UnknownPreservationProjection["state"],
@@ -56,20 +59,27 @@ describe("UnknownPreservationCard", () => {
     expect(writeText).not.toHaveBeenCalledWith(expect.stringContaining("unconfirmed"));
   });
 
-  it("requires a new intent action and preserves the old root", () => {
-    const onNewIntent = vi.fn();
-    const { container } = render(
-      <UnknownPreservationCard
-        projection={projection("awaiting-explicit-action", { explicitNewIntentAvailable: true })}
-        locale="en-US"
-        onNewIntent={onNewIntent}
-      />,
-    );
+  it.each(["unknown-unproven", "unknown-fenced", "observed-but-unsettled", "manual-hold"] as const)(
+    "shows the duplicate-execution risk before a new intent for %s",
+    (state) => {
+      const onNewIntent = vi.fn();
+      const { container } = render(
+        <UnknownPreservationCard
+          projection={projection(state, { explicitNewIntentAvailable: true })}
+          locale="en-US"
+          onNewIntent={onNewIntent}
+        />,
+      );
 
-    fireEvent.click(screen.getByRole("button", { name: "Send as a new request" }));
-    expect(onNewIntent).toHaveBeenCalledOnce();
-    expect(container.querySelectorAll("[data-session-preservation-root]")).toHaveLength(1);
-  });
+      const risk = container.querySelector("[data-session-preservation-risk]");
+      const newIntent = screen.getByRole("button", { name: "Send as a new request" });
+      expect(risk).not.toBeNull();
+      expect(risk?.compareDocumentPosition(newIntent) ?? 0).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      fireEvent.click(newIntent);
+      expect(onNewIntent).toHaveBeenCalledOnce();
+      expect(container.querySelectorAll("[data-session-preservation-root]")).toHaveLength(1);
+    },
+  );
 
   it("does not offer a recheck button when manual hold has no capability", () => {
     render(<UnknownPreservationCard projection={projection("manual-hold")} locale="en-US" />);
@@ -103,19 +113,58 @@ describe("UnknownPreservationCard", () => {
     expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("unconfirmed");
   });
+
+  it("locks every ordinary entry point while preserving structured items", () => {
+    const { container } = render(
+      <UnknownPreservationCard
+        projection={projection("observed-but-unsettled", {
+          draft: {
+            text: "draft body",
+            items: [
+              { id: "file-1", label: "report.png", kind: "attachment" },
+              { id: "ref-1", label: "line 4", kind: "reference" },
+            ],
+          },
+        })}
+        locale="en-US"
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(container.querySelector('[data-session-preservation-action="retry"]')).toBeNull();
+    expect(container.querySelector('[data-session-preservation-action="queue-add"]')).toBeNull();
+    expect(container.querySelector('[data-session-preservation-action="steer"]')).toBeNull();
+    expect(container.querySelector('[data-session-preservation-action="stop"]')).toBeNull();
+    expect(container.querySelector('[role="listbox"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Add attachments"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Quote selection"]')).toBeNull();
+    expect(screen.getByText("report.png")).toBeVisible();
+    expect(screen.getByText("line 4")).toBeVisible();
+  });
 });
 
 it("adapts moving backend fields into the stable UI projection", () => {
   expect(
     toUnknownPreservationProjection({
       state: "manual-hold",
-      draftProjection: { text: "draft body", items: ["notes.md", 42] },
+      draftProjection: {
+        text: "draft body",
+        items: [
+          { id: "notes", kind: "reference", label: "notes.md" },
+          { id: "image", kind: "attachment", name: "shot.png" },
+        ],
+      },
       recheckAvailable: true,
       explicitNewIntentAvailable: true,
     }),
   ).toEqual({
     state: "manual-hold",
-    draft: { text: "draft body", items: ["notes.md"] },
+    draft: {
+      text: "draft body",
+      items: [
+        { id: "notes", kind: "reference", label: "notes.md" },
+        { id: "image", kind: "attachment", label: "shot.png" },
+      ],
+    },
     recheckAvailable: true,
     explicitNewIntentAvailable: true,
   });

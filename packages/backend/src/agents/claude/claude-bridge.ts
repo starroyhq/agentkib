@@ -563,7 +563,7 @@ export class ClaudeBridge {
     // receipt once the native process exit and managed transfer are verified.
     return this.#queueCommand(row!, connection!, command, requestId, deviceId, {
       dispatch,
-      finish: () => {},
+      finish: () => false,
     });
   }
 

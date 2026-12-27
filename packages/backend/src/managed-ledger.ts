@@ -907,16 +907,16 @@ export function finishManagedCommand(
   requestId: string,
   result: Record<string, unknown>,
   recoveryEvidence?: Record<string, unknown>,
-): void {
+): boolean {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
     const current = database.prepare(managedCommandReplaySql).get(requestId);
-    if (!current) return;
+    if (!current) return false;
     assertPersistedScheduledControlOwnership(database, current);
     const options = { native: true, recoveryEvidence };
-    if (replayQueueEffectReceipt(current, result, options)) return;
+    if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
@@ -926,6 +926,7 @@ export function finishManagedCommand(
     });
     if (changes && result.controlOutcome !== "unknown")
       notifyManagedCommandResolution(dataDir, requestId);
+    return changes === 1;
   } finally {
     database.close();
   }

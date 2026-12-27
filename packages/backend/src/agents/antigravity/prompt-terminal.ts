@@ -8,6 +8,7 @@ import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { traceAntigravityAdmission } from "./admission-trace";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+import { notifyD4ReceiptObserver } from "../../d4/receipt-observer";
 
 export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
 
@@ -23,7 +24,7 @@ type Claim = {
 export function recordAntigravityPromptTerminal(
   dataDir: string,
   claim: Claim,
-  { binding, runner, idleCliVersion }: AntigravityRunnerRecord,
+  { binding, runner, idleCliVersion, nativeId }: AntigravityRunnerRecord,
   terminal: AntigravityPromptTerminal,
 ): void {
   const lease = runner.sharedLease;
@@ -33,6 +34,14 @@ export function recordAntigravityPromptTerminal(
     try {
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
     } catch {
+      notifyD4ReceiptObserver({
+        source: "prompt-terminal",
+        requestId: claim.requestId,
+        sessionId: claim.sessionId,
+        nativeId,
+        outcome: terminal.outcome,
+        status: "unverified",
+      });
       return;
     }
     observeManagedCommandCompletion(
@@ -54,9 +63,26 @@ export function recordAntigravityPromptTerminal(
         runtimeBootId: evidence.runtimeBootId,
       },
     );
+    notifyD4ReceiptObserver({
+      source: "prompt-terminal",
+      requestId: claim.requestId,
+      sessionId: claim.sessionId,
+      nativeId,
+      outcome: terminal.outcome,
+    });
     return;
   }
-  if (!lease || !originalDatabase) return;
+  if (!lease || !originalDatabase) {
+    notifyD4ReceiptObserver({
+      source: "prompt-terminal",
+      requestId: claim.requestId,
+      sessionId: claim.sessionId,
+      nativeId,
+      outcome: terminal.outcome,
+      status: "unverified",
+    });
+    return;
+  }
   const started = performance.now();
   let outcome: "recorded" | "unverified" = "unverified";
   let database: ReturnType<typeof openManagedLedger> = null;
@@ -133,5 +159,13 @@ export function recordAntigravityPromptTerminal(
   } finally {
     database?.close();
     traceAntigravityAdmission({ stage: "prompt-terminal", result: outcome }, started);
+    notifyD4ReceiptObserver({
+      source: "prompt-terminal",
+      requestId: claim.requestId,
+      sessionId: claim.sessionId,
+      nativeId,
+      outcome: terminal.outcome,
+      status: outcome,
+    });
   }
 }

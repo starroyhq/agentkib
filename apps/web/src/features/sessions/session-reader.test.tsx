@@ -68,6 +68,75 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it("fails closed for an Antigravity approval when capability reading failed", () => {
+  state = {
+    ...state,
+    online: true,
+    current: {
+      id: "first",
+      agent: "antigravity",
+      workspace_id: "workspace",
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+    },
+    capabilities: undefined,
+    capabilitiesLoading: false,
+    message: "draft",
+    setMessage: vi.fn(),
+    control: vi.fn(),
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", send: true, approve: true },
+    },
+    live: {
+      sessionId: "first",
+      status: "awaiting-approval",
+      revision: 1,
+      sendEnabled: false,
+      stopEnabled: true,
+      approvals: [
+        {
+          requestId: "approval",
+          turnId: "turn",
+          method: "item/commandExecution/requestApproval",
+          command: "echo test",
+          cwd: "/tmp",
+          supported: true,
+          availableDecisions: ["accept"],
+          decisionOptions: [{ id: "once", label: "accept", decision: "accept", scope: "once" }],
+        },
+      ],
+      questions: [
+        {
+          requestId: "question",
+          turnId: "turn",
+          method: "item/permissions/requestUserInput",
+          supported: true,
+          questions: [
+            {
+              id: "choice",
+              question: "Choose",
+              options: [{ label: "Yes" }],
+              multiSelect: false,
+              allowCustom: false,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.queryByRole("button", { name: /允许一次|Allow once/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: /Approval required|Question waiting/ })).toBeNull();
+  fireEvent.keyDown(document, { key: "1" });
+  expect(state.control).not.toHaveBeenCalled();
+});
+
 it("marks a partially cached Antigravity history and keeps the known read-only composer closed", () => {
   state = {
     ...state,

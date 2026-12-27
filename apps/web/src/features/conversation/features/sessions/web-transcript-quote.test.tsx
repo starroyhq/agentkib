@@ -322,6 +322,72 @@ it("keeps the quote toolbar inactive in a read-only Paired Web session", () => {
   expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
 });
 
+it("keeps history references read-only in an Antigravity shallow session", () => {
+  vi.mocked(useSession).mockReturnValue({
+    selected: "session-shallow",
+    current: { id: "session-shallow", agent: "antigravity" },
+    client: {},
+    locale: "en-US",
+    t: dictionaries["en-US"],
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      device: { accessMode: "full", send: true, approve: true, files: false },
+    },
+    capabilities: {
+      sessionId: "session-shallow",
+      supportTier: "shallow",
+      executionMode: "acp-managed",
+      status: "idle",
+      features: { send: { available: true } },
+    },
+    page: {
+      events: [
+        {
+          id: "a1",
+          kind: "agent-message",
+          content: "Shallow response body",
+          attachment_count: 0,
+          truncated: false,
+        },
+      ],
+      warnings: [],
+      next_cursor: null,
+    },
+    live: {
+      sessionId: "session-shallow",
+      status: "idle",
+      revision: 1,
+      sendEnabled: true,
+      approvals: [],
+      questions: [],
+    },
+    online: true,
+    controlReady: true,
+    busy: false,
+    canSend: true,
+    canStop: false,
+    message: "Draft",
+    setMessage: vi.fn(),
+    scroll: { current: null },
+    setModal: vi.fn(),
+    control: vi.fn(),
+    historyReferences: [],
+    setHistoryReferences: vi.fn(),
+    refresh: vi.fn(),
+    sourceTitle: vi.fn(),
+    historySearchOpen: false,
+  } as unknown as Session);
+  const view = render(<SessionReader />);
+  const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+  viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+  const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+  selectText(bubble, "Shallow response body");
+  fireEvent.mouseUp(bubble);
+  expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+});
+
 it("F7 multi-range: keeps Paired Web toolbar and quotes both segments when first range scrolls out in Firefox multi-range selection", () => {
   const control = vi.fn();
   const timestamp = "2026-12-15T07:15:00.000Z";

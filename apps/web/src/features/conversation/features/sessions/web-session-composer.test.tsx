@@ -134,6 +134,121 @@ describe("composer sending shortcuts", () => {
       } as unknown as SessionController["client"],
     };
   });
+
+  it("keeps shallow direct send while fencing queue, steer, stop, and attachments", () => {
+    doubles.session = {
+      ...doubles.session,
+      current: { id: "session", agent: "antigravity" } as SessionController["current"],
+      canStop: true,
+      capabilities: {
+        sessionId: "session",
+        supportTier: "shallow",
+        executionMode: "acp-managed",
+        status: "idle",
+        features: {
+          send: { available: true },
+          stop: { available: false },
+          attachments: { available: false },
+          "queue-add": { available: false },
+          steer: { available: false },
+        },
+      } as SessionController["capabilities"],
+    };
+    renderComposer("Draft");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Queue|steer/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: sessionCopy["en-US"].addContext })).toBeDisabled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+  });
+
+  function shallowRunningFixture() {
+    doubles.session = {
+      ...doubles.session,
+      current: { id: "session", agent: "antigravity" } as SessionController["current"],
+      canSend: false,
+      canStop: true,
+      access: {
+        ...doubles.session.access!,
+        device: { ...doubles.session.access?.device, advancedControl: true },
+      } as SessionController["access"],
+      live: {
+        ...doubles.session.live!,
+        status: "running",
+        sendEnabled: false,
+        turnId: "turn",
+        executionLocation: "agentkib",
+      },
+      capabilities: {
+        sessionId: "session",
+        supportTier: "shallow",
+        executionMode: "acp-managed",
+        status: "running",
+        features: {
+          send: { available: true },
+          stop: { available: true },
+          attachments: { available: false },
+          "queue-list": { available: true },
+          "queue-add": { available: true },
+          steer: { available: true },
+        },
+      } as SessionController["capabilities"],
+    };
+  }
+
+  it("does not dispatch queue-add from a real running shallow composer", () => {
+    shallowRunningFixture();
+    const { input } = renderComposer("Queue me");
+    expect(screen.queryByRole("button", { name: /Queue|steer/i })).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    expect(doubles.runSessionAction).not.toHaveBeenCalledWith("queue-add", expect.anything());
+  });
+
+  it("does not dispatch steer from a real running shallow composer", () => {
+    shallowRunningFixture();
+    const { input } = renderComposer("Steer me");
+    expect(screen.queryByRole("button", { name: /Queue|steer/i })).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(doubles.runSessionAction).not.toHaveBeenCalledWith("steer", expect.anything());
+  });
+
+  it("does not dispatch stop from a real running shallow composer", () => {
+    shallowRunningFixture();
+    const { input } = renderComposer("Keep this draft");
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(doubles.control).not.toHaveBeenCalledWith("stop");
+  });
+
+  it("rejects a real pasted attachment in a shallow composer", async () => {
+    doubles.session = {
+      ...doubles.session,
+      current: { id: "session", agent: "antigravity" } as SessionController["current"],
+      access: {
+        ...doubles.session.access!,
+        device: { ...doubles.session.access?.device, attachments: true },
+      } as SessionController["access"],
+      capabilities: {
+        sessionId: "session",
+        supportTier: "shallow",
+        executionMode: "acp-managed",
+        status: "idle",
+        features: { send: { available: true }, attachments: { available: true } },
+      } as SessionController["capabilities"],
+    };
+    const { input } = renderComposer("Draft");
+    const file = new File(["attachment"], "blocked.txt", { type: "text/plain" });
+    doubles.upload.mockResolvedValue({
+      id: file.name,
+      name: file.name,
+      mime: file.type,
+      size: file.size,
+      version: "1",
+    });
+    expect(fireEvent.paste(input, { clipboardData: { files: [file] } })).toBe(false);
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: /blocked.txt/ })).toBeNull());
+    expect(doubles.upload).not.toHaveBeenCalled();
+  });
   afterEach(() => {
     cleanup();
     localStorage.removeItem(followUpStorageKey);

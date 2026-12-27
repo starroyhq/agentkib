@@ -670,6 +670,15 @@ function SessionReaderContent({
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
   const degradation = sessionDegradationEntry(current?.agent);
+  const selectedCapabilities =
+    session.capabilities?.sessionId === selected ? session.capabilities : undefined;
+  const capabilitiesLoading = (session as { capabilitiesLoading?: boolean }).capabilitiesLoading;
+  const selectedSupportTier = (selectedCapabilities as { supportTier?: string } | undefined)
+    ?.supportTier;
+  const shallowUiBlocked =
+    !!degradation &&
+    (selectedSupportTier === "shallow" ||
+      (selectedCapabilities === undefined && capabilitiesLoading !== undefined));
   const degradationInput = {
     ...session,
     retainedLive: displayLive,
@@ -706,6 +715,11 @@ function SessionReaderContent({
           openRejectedDraft,
         }
       : undefined;
+  const shallowReplacement =
+    degradedComposer?.state.kind === "replacement" &&
+    current?.id === selected &&
+    (selectedSupportTier === "shallow" ||
+      (selectedCapabilities === undefined && capabilitiesLoading !== undefined));
   const cachedHistory =
     current?.id === selected && !!degradation && page?.warnings.includes("history.warning.partial");
   const protectedHistoryMissing =
@@ -930,6 +944,7 @@ function SessionReaderContent({
             composerSurface !== "history" &&
             !writerRestart &&
             !writeLockLabel &&
+            !shallowUiBlocked &&
             degraded?.kind !== "replacement" &&
             degraded?.kind !== "refused"
               ? {
@@ -1058,13 +1073,15 @@ function SessionReaderContent({
                     : undefined
                 }
                 interactions={
-                  <SessionInteractionDock
-                    session={session}
-                    agent={agent}
-                    explainReason={explainReason}
-                    history={page?.events}
-                    surface={kind}
-                  />
+                  shallowUiBlocked ? undefined : (
+                    <SessionInteractionDock
+                      session={session}
+                      agent={agent}
+                      explainReason={explainReason}
+                      history={page?.events}
+                      surface={kind}
+                    />
+                  )
                 }
                 live={selectedLive}
                 notice={
@@ -1111,7 +1128,7 @@ function SessionReaderContent({
                   onJumpToBoundary={jumpToCompactionBoundary}
                 />
               )}
-              {composerSurface === "managed" ? (
+              {composerSurface === "managed" || shallowReplacement ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
                   <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
                     <CompactionComposerSubmitContext value={reportCompactionSubmit}>

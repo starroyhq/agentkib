@@ -66,6 +66,86 @@ describe("Antigravity composer shortcuts", () => {
     expect(screen.queryByText(/Antigravity app/)).toBeNull();
   });
 
+  it("keeps shallow direct send while fencing queue, steer, stop, and attachments", () => {
+    state.session = {
+      ...state.session,
+      capabilities: {
+        sessionId: "s",
+        supportTier: "shallow",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: {
+          send: { available: true },
+          stop: { available: false, reason: "shallow-support-operation-disabled" },
+          attachments: { available: false, reason: "shallow-support-operation-disabled" },
+          "queue-add": { available: false, reason: "shallow-support-operation-disabled" },
+          steer: { available: false, reason: "shallow-support-operation-disabled" },
+        },
+      } as SessionController["capabilities"],
+    };
+    render(<SessionReader />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Add context|添加上下文/ })).toBeDisabled();
+    expect(screen.queryByText("shallow-support-operation-disabled")).toBeNull();
+  });
+
+  it("keeps a shallow fenced draft visible, disabled, and copyable", () => {
+    state.session = {
+      ...state.session,
+      live: { ...state.session.live!, status: "unsupported", reason: "session-read-only" },
+      capabilities: {
+        sessionId: "s",
+        supportTier: "shallow",
+        status: "unsupported",
+        executionMode: "acp-managed",
+        features: { send: { available: false, reason: "session-read-only" } },
+      } as SessionController["capabilities"],
+    };
+    render(<SessionReader />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeDisabled();
+    expect(screen.getAllByText("Draft saved").length).toBeGreaterThan(0);
+  });
+
+  it("copies a shallow draft through the production Copy button", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    state.session = {
+      ...state.session,
+      live: { ...state.session.live!, status: "unsupported", reason: "session-read-only" },
+      capabilities: {
+        sessionId: "s",
+        supportTier: "shallow",
+        status: "unsupported",
+        executionMode: "acp-managed",
+        features: { send: { available: false, reason: "session-read-only" } },
+      } as SessionController["capabilities"],
+    };
+    render(<SessionReader />);
+    fireEvent.click(screen.getAllByRole("button", { name: "Draft saved" })[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("first line");
+  });
+
+  it("keeps a pending shallow draft visible and copyable while disabling the composer", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    state.session = {
+      ...state.session,
+      capabilities: undefined,
+      capabilitiesLoading: true,
+    };
+    render(<SessionReader />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeDisabled();
+    expect(screen.getAllByText("Draft saved").length).toBeGreaterThan(0);
+    expect(screen.getByText("State unverified")).toBeVisible();
+    fireEvent.click(screen.getAllByRole("button", { name: "Draft saved" })[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("first line");
+  });
+
   it("keeps a verified zero-write refusal in Slot B and disables another send", () => {
     state.session = {
       ...state.session,

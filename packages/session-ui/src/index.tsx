@@ -188,7 +188,7 @@ export { SessionTools, type SessionToolsProps } from "./conversation/sessions/se
 export {
   SessionComposer,
   type SessionComposerProps,
-} from "./conversation/sessions/session-composer";
+} from "./conversation/sessions/session-composer-entry";
 export {
   ALL_COMPOSER_SEND_SUBSTATES,
   resolveComposerSendState,
@@ -277,6 +277,16 @@ export {
   SessionDegradationSlot,
   type ComposerDegradation,
 } from "./agents/session-degradation-slot";
+export {
+  toUnknownPreservationProjection,
+  UNKNOWN_PRESERVATION_STATES,
+  type UnknownPreservationDraft,
+  type UnknownPreservationDraftItem,
+  type UnknownPreservationProjection,
+  type UnknownPreservationRelatedContent,
+  type UnknownPreservationState,
+} from "./agents/antigravity/unknown-preservation-adapter";
+export { UnknownPreservationCard } from "./agents/antigravity/unknown-preservation-card";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";

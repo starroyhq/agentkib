@@ -98,7 +98,7 @@ import type { ControlEvidenceCheck } from "./session-send-admission";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionComposerProps } from "./session-composer-types";
 export type { SessionComposerProps } from "./session-composer-types";
-export function SessionComposer({
+export function ManagedSessionComposer({
   session,
   panels,
   display,

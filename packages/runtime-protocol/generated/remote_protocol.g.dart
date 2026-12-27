@@ -467,6 +467,68 @@ abstract final class AgentKibRemoteContract {
               "type": "string",
               "minLength": 1,
             },
+            "preservationReason": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "capabilityReason": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "preservationSource": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "observationWindow": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "preservationState": {
+              "\$ref": "#/\$defs/WorkerUnknownPreservationState",
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "evidenceVersion": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "unknownSince": {
+              "type": "number",
+              "minimum": 0,
+            },
+            "observationSequence": {
+              "type": "number",
+              "minimum": 0,
+            },
+            "integrity": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "readCompleteness": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "draftProjection": {
+              "\$ref": "#/\$defs/WorkerUnknownPreservationDraft",
+            },
+            "relatedContentProjection": {
+              "type": "array",
+              "items": {
+                "\$ref": "#/\$defs/WorkerUnknownPreservationRelatedContent",
+              },
+            },
+            "recheckAvailable": {
+              "type": "boolean",
+            },
+            "explicitNewIntentAvailable": {
+              "type": "boolean",
+            },
           },
         },
         {
@@ -546,6 +608,119 @@ abstract final class AgentKibRemoteContract {
             "not-dispatched",
             "unknown",
           ],
+        },
+        "WorkerUnknownPreservationState": {
+          "type": "string",
+          "enum": [
+            "unknown-unproven",
+            "unknown-fenced",
+            "observed-but-unsettled",
+            "awaiting-explicit-action",
+            "manual-hold",
+          ],
+        },
+        "WorkerUnknownPreservationDraftItem": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "label",
+            "kind",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "attachment",
+                "reference",
+                "item",
+              ],
+            },
+            "mime": {
+              "type": "string",
+            },
+            "size": {
+              "type": "number",
+              "minimum": 0,
+            },
+            "hash": {
+              "type": "string",
+            },
+            "version": {
+              "type": "string",
+            },
+          },
+        },
+        "WorkerUnknownPreservationDraft": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "items",
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "\$ref": "#/\$defs/WorkerUnknownPreservationDraftItem",
+              },
+            },
+          },
+        },
+        "WorkerUnknownPreservationRelatedContent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "label",
+            "kind",
+            "observed",
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "attachment",
+                "reference",
+                "item",
+              ],
+            },
+            "mime": {
+              "type": "string",
+            },
+            "size": {
+              "type": "number",
+              "minimum": 0,
+            },
+            "hash": {
+              "type": "string",
+            },
+            "version": {
+              "type": "string",
+            },
+            "observed": {
+              "type": "boolean",
+            },
+          },
         },
       },
     },

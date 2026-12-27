@@ -4,7 +4,10 @@ import {
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  claimManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -185,7 +188,7 @@ it("keeps the original send card off subsequent refusals in history and live upd
   }
 });
 
-it("does not project an unconfirmed dispatch card", () => {
+it("projects an unconfirmed dispatch card without settling it", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-unknown-card-"));
   const { lead, ledger } = dispatchFixture(dataDir);
   try {
@@ -203,8 +206,191 @@ it("does not project an unconfirmed dispatch card", () => {
       operation: "send",
     });
     const projected = projectWorkerDispatches(dataDir, leadId, { events: [event] }).events[0];
-    expect(projected).not.toHaveProperty("worker_dispatch");
-    expect(JSON.stringify(projected)).toContain("Outcome unconfirmed");
+    expect(projected).toMatchObject({
+      worker_dispatch: {
+        dispatchId: requestId,
+        status: "unknown",
+        requestId,
+      },
+    });
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("projects an existing unknown preservation envelope through the read-only history path", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-preservation-projection-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  try {
+    const request = { requestId, operation: "send" as const, text: "Preserve this draft" };
+    claimManagedCommand(dataDir, requestId, lane.sessionId, "worker-send-fixture", "desktop", {
+      operation: "send",
+      workspaceId: lane.workspaceId,
+      runtimeBootId: "boot",
+    });
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "unknown" }, undefined);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(
+        JSON.stringify({
+          accepted: false,
+          controlOutcome: "unknown",
+          workerUnknownPreserved: true,
+          preservationState: "unknown-fenced",
+          reason: "control-outcome-unconfirmed",
+          preservationReason: "source-changed",
+          capabilityReason: "shallow-support-operation-disabled",
+          preservationSource: "antigravity-acp",
+          observationWindow: "commit-to-receipt",
+          readCompleteness: "complete",
+          unknownSince: 1700000000123,
+          evidenceVersion: "ev-7",
+          observationSequence: 7,
+          draftProjection: {
+            text: request.text,
+            items: [
+              {
+                id: "attachment-1",
+                label: "screenshot.png",
+                kind: "attachment",
+                mime: "image/png",
+                size: 42,
+                version: "v1",
+                hash: "sha256:fixture",
+              },
+              { id: "attachment-unsafe", label: "/Users/private/secret.txt", kind: "attachment" },
+              { id: "attachment-drive-relative", label: "C:relative", kind: "attachment" },
+            ],
+          },
+          relatedContentProjection: [
+            { id: "reference-1", label: "prior context", kind: "reference", observed: false },
+            { id: "reference-missing", label: "no observation" },
+            { id: "attachment-unsafe", label: "../secret.txt", kind: "attachment", observed: true },
+          ],
+        }),
+        requestId,
+      );
+    } finally {
+      database.close();
+    }
+
+    const event = result(requestId, {
+      accepted: false,
+      controlOutcome: "unknown",
+      requestId,
+      operation: "send",
+    });
+    const projected = snapshotHistoryFromPage(
+      { events: [event], next_cursor: null },
+      dataDir,
+      lead.sessionId,
+    ).items[0]!;
+    expect(projected.worker_dispatch).toMatchObject({
+      dispatchId: requestId,
+      status: "unknown",
+      requestId,
+      preservationState: "unknown-fenced",
+      preservationReason: "source-changed",
+      capabilityReason: "shallow-support-operation-disabled",
+      preservationSource: "antigravity-acp",
+      observationWindow: "commit-to-receipt",
+      readCompleteness: "complete",
+      unknownSince: 1700000000123,
+      evidenceVersion: "ev-7",
+      observationSequence: 7,
+      draftProjection: {
+        text: request.text,
+        items: [
+          expect.objectContaining({
+            id: "attachment-1",
+            label: "screenshot.png",
+            kind: "attachment",
+            mime: "image/png",
+            size: 42,
+            version: "v1",
+            hash: "sha256:fixture",
+          }),
+        ],
+      },
+      relatedContentProjection: [
+        { id: "reference-1", label: "prior context", kind: "reference", observed: false },
+      ],
+    });
+    const card = projected.worker_dispatch as Record<string, unknown>;
+    expect((card.draftProjection as { items: unknown[] }).items).toHaveLength(1);
+    expect(card.relatedContentProjection).toEqual([
+      { id: "reference-1", label: "prior context", kind: "reference", observed: false },
+    ]);
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it("does not borrow preservation fields from malformed or neighboring records", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-preservation-gaps-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  const missingDraftId = "9c0d6a8a-71dc-4c54-b3ef-7029d62a91c1";
+  const seed = (id: string, encoded: string) => {
+    claimManagedCommand(dataDir, id, lane.sessionId, `worker-send-${id}`, "desktop", {
+      operation: "send",
+      workspaceId: lane.workspaceId,
+      runtimeBootId: "boot",
+    });
+    const request = { requestId: id, operation: "send" as const, text: id };
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "unknown" }, undefined);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(encoded, id);
+    } finally {
+      database.close();
+    }
+  };
+  try {
+    seed(forwardedId, "{broken");
+    seed(
+      missingDraftId,
+      JSON.stringify({
+        accepted: false,
+        controlOutcome: "unknown",
+        workerUnknownPreserved: true,
+        preservationState: "unknown-fenced",
+      }),
+    );
+    const projected = projectWorkerDispatches(dataDir, leadId, {
+      events: [
+        result(forwardedId, {
+          accepted: false,
+          controlOutcome: "unknown",
+          requestId: forwardedId,
+          operation: "send",
+        }),
+        result(missingDraftId, {
+          accepted: false,
+          controlOutcome: "unknown",
+          requestId: missingDraftId,
+          operation: "send",
+        }),
+        { id: "neighbor", kind: "user-message", content: "neighbor must not supply a draft" },
+      ],
+    });
+    const malformedCard = (projected.events[0] as Record<string, unknown>)
+      .worker_dispatch as Record<string, unknown>;
+    const missingCard = (projected.events[1] as Record<string, unknown>).worker_dispatch as Record<
+      string,
+      unknown
+    >;
+    expect(malformedCard).not.toHaveProperty("preservationState");
+    expect(missingCard).toMatchObject({ preservationState: "unknown-fenced" });
+    expect(missingCard).not.toHaveProperty("draftProjection");
+    expect(projected.events[2]).toEqual({
+      id: "neighbor",
+      kind: "user-message",
+      content: "neighbor must not supply a draft",
+    });
   } finally {
     ledger.close();
     rmSync(dataDir, { recursive: true, force: true });

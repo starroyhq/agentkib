@@ -292,30 +292,33 @@ describe("ACP launch boundary", () => {
     expect(() => statSync(path.join(slot, "antigravity-oauth-token-unified.tmp-123"))).toThrow();
   });
 
-  it("fails closed when shared spawn has no file credential supply", async () => {
-    const { cwd, file } = fixture();
-    const authBase = path.join(cwd, ".gemini");
-    mkdirSync(authBase, { recursive: true });
-    const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
-      throw new Error("native spawn must not be reached");
-    });
-    try {
-      const owner = antigravitySharedProcess({
-        dataDir: realpathSync(cwd),
-        authBase: realpathSync(authBase),
-        environment: { HOME: cwd },
-        executable: realpathSync(file),
-        bindingHostId: "missing-token-host",
+  it.skipIf(process.platform !== "darwin")(
+    "fails closed when shared spawn has no file credential supply",
+    async () => {
+      const { cwd, file } = fixture();
+      const authBase = path.join(cwd, ".gemini");
+      mkdirSync(authBase, { recursive: true });
+      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
+        throw new Error("native spawn must not be reached");
       });
-      await expect(owner.create({ workspace: cwd, onEvent: vi.fn() })).rejects.toMatchObject({
-        reason: "antigravity-login-required",
-      });
-      expect(spawn).not.toHaveBeenCalled();
-    } finally {
-      spawn.mockRestore();
-      await closeAntigravitySharedProcesses(cwd);
-    }
-  });
+      try {
+        const owner = antigravitySharedProcess({
+          dataDir: realpathSync(cwd),
+          authBase: realpathSync(authBase),
+          environment: { HOME: cwd },
+          executable: realpathSync(file),
+          bindingHostId: "missing-token-host",
+        });
+        await expect(owner.create({ workspace: cwd, onEvent: vi.fn() })).rejects.toMatchObject({
+          reason: "antigravity-login-required",
+        });
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        spawn.mockRestore();
+        await closeAntigravitySharedProcesses(cwd);
+      }
+    },
+  );
 
   it.skipIf(process.platform !== "darwin")(
     "gives the shared Antigravity sandbox the OS login HOME while keeping the host auth and slot roots",

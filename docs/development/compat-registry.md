@@ -6,6 +6,7 @@
 
 ## Tracked branches
 
+| `packages/backend/src/agents/antigravity/antigravity-live-read.ts` | `compatibility` | 观察窗口的 live 读取沿用 ACP 握手能力，旧单会话与共享会话均按同一能力投影读取附件支持。 | 受支持的托管 AGY ACP 会话。 | 所有支持的宿主统一走能力投影并完成混版往返后移除适配。 |
 | `packages/backend/src/agents/antigravity/acp-enabled.ts` | `Compatibility: AGENTKIB_ANTIGRAVITY_SUPPORT=shallow` | 首批浅支持只开放单会话、单受管 ACP 进程和同宿主代直接会话。队列、Worker、接回、撤回、附件和设置写入在能力投影、请求路由和原生写闸保持关闭，未知状态保号保稿。 | 0.41.0 浅支持候选及其混版宿主。 | 共享槽、跨代恢复和危险动作均有独立证据、变异回归和兼容往返，且浅支持 profile 可安全并入完整能力声明后再移除。 |
 
 CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库相对路径和源码中对应的标识符或注释片段。注释片段须包含用于识别分支的文字，例如 `legacy`、`compat` 或 `fallback`。单元格内避免使用竖线。

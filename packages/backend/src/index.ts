@@ -213,7 +213,11 @@ import {
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
-import { reconcilingSessionSnapshot, streamHistoryForLive } from "./session-stream-reconciliation";
+import {
+  reconcilingSessionSnapshot,
+  streamHistoryForLive,
+  streamObservedHistory,
+} from "./session-stream-reconciliation";
 import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
@@ -1381,6 +1385,10 @@ export class TypeScriptBackend {
             delete live.subagents;
             const checking = reconcilingSessionSnapshot(live);
             if (checking) return checking;
+            const observation = this.#webRead
+              ?.antigravitySessionProvider()
+              .observedHistory(sessionId, live);
+            if (observation) return streamObservedHistory(live, observation);
             const subagents = await this.#readStreamSubagents(sessionId, live);
             signal.throwIfAborted();
             live.subagents = subagents;

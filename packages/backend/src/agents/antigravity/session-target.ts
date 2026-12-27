@@ -483,6 +483,23 @@ export class AntigravityTargets {
       throw new AcpUndispatchedError("session-unavailable");
   }
 
+  verifyObservedSharedHistory(
+    sessionId: string,
+    record: AntigravityRunnerRecord,
+    shared: AntigravitySharedBindings,
+  ) {
+    if (this.checks.runner(sessionId) !== record || !record.runner.connected)
+      throw new AcpUndispatchedError("session-unavailable");
+    this.verifyBinding(sessionId, record, "initial-live");
+    const version = shared.source(record.binding)?.trajectoryVersion(record.nativeId);
+    if (
+      !version?.cliDatabaseIdentity ||
+      version.appIde ||
+      version.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+  }
+
   canReuseForSend(sessionId: string, resident: AntigravityRunnerRecord): boolean {
     if (
       this.checks.runner(sessionId) !== resident ||

@@ -242,6 +242,35 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("binds completion observation to the exact request id", () => {
+    const { dir, file } = fixture();
+    const first = ids[0]!;
+    const second = ids[1]!;
+    claimManagedCommand(dir, first, "session", "fingerprint-a", "dev-a", evidence);
+    claimManagedCommand(dir, second, "session", "fingerprint-b", "dev-a", evidence);
+    finishManagedCommand(dir, first, { accepted: true, completed: false, requestId: first });
+    finishManagedCommand(dir, second, { accepted: true, completed: false, requestId: second });
+    observeManagedCommandCompletion(
+      dir,
+      "session",
+      { operation: "send", executionMode: "claude-managed" },
+      { accepted: true, completed: true, requestId: first },
+    );
+    const database = new DatabaseSync(file);
+    try {
+      const rows = database
+        .prepare(
+          "SELECT request_id,result FROM managed_commands WHERE session_id=? ORDER BY request_id",
+        )
+        .all("session") as Array<{ request_id: string; result: string }>;
+      const byId = new Map(rows.map((row) => [row.request_id, JSON.parse(row.result)]));
+      expect(byId.get(first)).toMatchObject({ completed: true, requestId: first });
+      expect(byId.get(second)).toMatchObject({ completed: false, requestId: second });
+    } finally {
+      database.close();
+    }
+  });
+
   it("skips settled-looking contradictions before the batch limit and still prunes a historical receipt", () => {
     const { dir, file } = fixture();
     const blocked = [

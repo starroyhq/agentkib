@@ -974,12 +974,14 @@ export function observeManagedCommandCompletion(
   if (!database) return;
   try {
     beginManagedLedgerWrite(database);
+    const boundRequestId = typeof result.requestId === "string" ? result.requestId : null;
     const rows = database
       .prepare(
-        "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? AND " +
+        "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? " +
+          "AND (? IS NULL OR request_id=?) AND " +
           "(phase='dispatched' OR (phase='resolved' AND json_extract(result,'$.accepted')=1 AND json_extract(result,'$.completed') IS NOT 1))",
       )
-      .all(sessionId) as Array<{
+      .all(sessionId, boundRequestId, boundRequestId) as Array<{
       request_id: string;
       phase: string;
       evidence: string | null;

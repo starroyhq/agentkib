@@ -68,6 +68,7 @@ import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
 import * as shallowSupport from "../../sessions/antigravity-shallow-support";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { observeCreateRoot, observeFinalSendRoot } from "./d4-root-writer";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
 import {
@@ -484,6 +485,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#targets.verifyBinding(binding.sessionId, record!);
             assertAntigravityUpgradeAdmission(this.host, binding);
           }
+          observeCreateRoot(this.host, this.host.runtimeBootId, request, record!);
           claim.dispatch(record!);
           dispatched = true;
         },
@@ -1272,6 +1274,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (!originalControl)
           assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);
         verifySource?.();
+        observeFinalSendRoot(this.host, this.host.runtimeBootId, request, record);
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);

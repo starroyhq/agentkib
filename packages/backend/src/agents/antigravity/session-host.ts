@@ -11,6 +11,7 @@ import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { WorkerReadHost } from "./worker-read-snapshot";
 import type { AntigravitySessionLifecycle } from "./d4-session-observer";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
+import type { AntigravityD4RootObserver } from "./d4-root-observer";
 
 export type AntigravitySessionHost = WorkerReadHost & {
   projectAgentPlatform?: NodeJS.Platform;
@@ -22,6 +23,7 @@ export type AntigravitySessionHost = WorkerReadHost & {
     event: AntigravitySessionLifecycle & { sessionId?: string; workspaceId?: string },
   ): void;
   observeD4Write?: AntigravityD4WriteObserver;
+  observeD4Root?: AntigravityD4RootObserver;
   publishConversationEvent?: (
     sessionId: string,
     type: "snapshot" | "state" | "text-delta" | "item-upsert" | "invalidate",

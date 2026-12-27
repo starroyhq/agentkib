@@ -280,6 +280,7 @@ export class WebReadRequests {
       activityChanged: () => catalogChanged?.("activity"),
       observeD4Session: this.antigravityD4SessionObservation.sink,
       observeD4Write: this.antigravityD4SessionObservation.writeSink,
+      observeD4Root: this.antigravityD4SessionObservation.rootSink,
       observeTurn: (sessionId) => ({
         watchActivity: (attemptId) =>
           this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),

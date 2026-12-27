@@ -1185,6 +1185,41 @@ it("feeds D4 prepared claims from the production create and control ledger paths
   }
 });
 
+it("observes final write roots from create, send and reattach production boundaries", async () => {
+  const f = fixture();
+  const roots = f.web.antigravityD4SessionObservation.rootEvents;
+  const requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const createRoot = roots.find((event) => event.operation === "create");
+  expect(createRoot).toMatchObject({
+    source: "antigravity-final-write-root",
+    requestId,
+    workspaceId,
+    runtimeBootId: expect.any(String),
+    deviceId,
+    physicalLibraryIdentity: expect.any(String),
+  });
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const sendRequestId = randomUUID();
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId: sendRequestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "root witness send",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  const sendRoot = roots.find((event) => event.operation === "send");
+  expect(sendRoot).toMatchObject({ requestId: sendRequestId, sessionId: created.sessionId });
+  await f.finishTurn(created.sessionId);
+});
+
 it("uses every production claim identity field in later D4 identity checks", async () => {
   const f = fixture();
   const observations: ManagedClaimObservation[] = [];

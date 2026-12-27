@@ -729,7 +729,7 @@ export class AntigravityLocalStore {
     return { records: result, incomplete, ...(issues.length ? { issues } : {}) };
   }
   events(
-    surface: AntigravityLocalSurface,
+    surface: AntigravityLocalSurface | "shared",
     id: string,
     workspace: string,
     cursor: string | null,
@@ -737,8 +737,13 @@ export class AntigravityLocalStore {
   ): ConversationEventPage {
     if (!UUID.test(id) || !Number.isInteger(limit) || limit < 1 || limit > 500)
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
-    const root = safeRoot(this.#home(), surface);
-    if (!root || !safeFile(root, `conversations/${id.toLowerCase()}.pb`, 512 * 1024 * 1024))
+    const root = this.storage?.sharedSlot
+      ? this.#cliRoot()
+      : safeRoot(this.#home(), surface as AntigravityLocalSurface);
+    const trajectory = this.storage?.sharedSlot
+      ? `${id.toLowerCase()}.db`
+      : `${id.toLowerCase()}.pb`;
+    if (!root || !safeFile(root, `conversations/${trajectory}`, 512 * 1024 * 1024))
       throw new Error("session-workspace-mismatch");
     const source = openDatabase(root);
     if (!source) throw new Error("session-workspace-mismatch");
@@ -757,7 +762,7 @@ export class AntigravityLocalStore {
       )
         throw new Error("session-workspace-mismatch");
       const prefix = `antigravity-local-v1-${createHash("sha256")
-        .update([surface, id, workspaceKey, source.version].join("\0"))
+        .update([this.storage ? "shared" : surface, id, workspaceKey, source.version].join("\0"))
         .digest("hex")}-`;
       const page = readIndexedAntigravityPage(
         db,

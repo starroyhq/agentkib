@@ -291,253 +291,301 @@ function fixture(
     choices[0].options = Object.keys(efforts).map((value) => ({ value, name: value }));
     choices[2].options.push({ value: "auto", name: "Auto" });
   }
-  vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation(
-    (options) =>
-      (owner ??= new AntigravitySharedProcess(options, {
-        lock: () => ({ unlock: () => {}, ownershipExisted: false }),
-        scanOwnership: () => {},
-        inspect: () => ({
-          kind: "live",
-          pid: writerPid,
-          pgid: writerPid,
-          executable: options.executable,
-          startTime: "1797000000:000001",
-        }),
-        terminate: async () => true,
-        now: () => 1_797_000_000_000,
-        wait: async () => {},
-        async spawn(_options, slot, lifecycle) {
-          beforeSpawn?.();
-          lifecycle.beforeSpawn();
-          launches++;
-          closeOwner = lifecycle.onExit;
-          slotDir = slot;
-          mkdirSync(path.join(slot, "conversations"), { recursive: true });
-          const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
-          summary.exec(
-            "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
-          );
-          const selections = new Map<string, Record<string, string>>();
-          const optionsFor = (nativeId: string) => {
-            const selected = selections.get(nativeId);
-            const levels = efforts?.[selected?.model ?? "synthetic"];
-            return choices.flatMap((option) => {
-              const currentValue = selected?.[option.id] ?? option.currentValue;
-              if (option.id !== "thought_level" || !levels) return [{ ...option, currentValue }];
-              if (!levels.length) return [];
-              return [
-                {
-                  ...option,
-                  currentValue: levels.includes(currentValue) ? currentValue : levels[0],
-                  options: levels.map((value) => ({ value, name: value })),
-                },
-              ];
-            });
-          };
-          const input = new PassThrough();
-          const closed = Promise.withResolvers<void>();
-          hostClosed = closed.promise;
-          respond = (frame: unknown) =>
-            input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
-          const sink = new Writable({
-            write(chunk, _encoding, done) {
-              const frame = parseAcpJson(chunk) as Frame;
-              const { id, method, params } = frame;
-              writes.push(frame);
-              if (!method) return done();
-              switch (method) {
-                case "initialize":
-                  respond({
-                    id,
-                    result: {
-                      protocolVersion: 1n,
-                      agentInfo: { name: "Antigravity ACP Server", version: cliVersion },
-                      agentCapabilities: {
-                        ...(queuedAttachments && {
-                          promptCapabilities: { embeddedContext: true, image: true },
-                        }),
-                        loadSession: true,
-                        sessionCapabilities: { resume: {}, close: {} },
-                      },
+  vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation((options, mode) => {
+    if (mode === "existing" && !owner) return undefined;
+    return (owner ??= new AntigravitySharedProcess(options, {
+      lock: () => ({ unlock: () => {}, ownershipExisted: false }),
+      scanOwnership: () => {},
+      inspect: () => ({
+        kind: "live",
+        pid: writerPid,
+        pgid: writerPid,
+        executable: options.executable,
+        startTime: "1797000000:000001",
+      }),
+      terminate: async () => true,
+      now: () => 1_797_000_000_000,
+      wait: async () => {},
+      async spawn(_options, slot, lifecycle) {
+        beforeSpawn?.();
+        lifecycle.beforeSpawn();
+        launches++;
+        closeOwner = lifecycle.onExit;
+        slotDir = slot;
+        mkdirSync(path.join(slot, "conversations"), { recursive: true });
+        const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));
+        summary.exec(`
+            CREATE TABLE IF NOT EXISTS conversation_summaries(
+              conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
+              last_modified_time TEXT, raw_summary BLOB
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
+              conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED,
+              chunk_last_step UNINDEXED, user_body, agent_body,
+              user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED
+            );
+          `);
+        const selections = new Map<string, Record<string, string>>();
+        const optionsFor = (nativeId: string) => {
+          const selected = selections.get(nativeId);
+          const levels = efforts?.[selected?.model ?? "synthetic"];
+          return choices.flatMap((option) => {
+            const currentValue = selected?.[option.id] ?? option.currentValue;
+            if (option.id !== "thought_level" || !levels) return [{ ...option, currentValue }];
+            if (!levels.length) return [];
+            return [
+              {
+                ...option,
+                currentValue: levels.includes(currentValue) ? currentValue : levels[0],
+                options: levels.map((value) => ({ value, name: value })),
+              },
+            ];
+          });
+        };
+        const input = new PassThrough();
+        const closed = Promise.withResolvers<void>();
+        hostClosed = closed.promise;
+        respond = (frame: unknown) =>
+          input.write(stringifyAcpJson({ jsonrpc: "2.0", ...(frame as object) }) + "\n");
+        const sink = new Writable({
+          write(chunk, _encoding, done) {
+            const frame = parseAcpJson(chunk) as Frame;
+            const { id, method, params } = frame;
+            writes.push(frame);
+            if (!method) return done();
+            switch (method) {
+              case "initialize":
+                respond({
+                  id,
+                  result: {
+                    protocolVersion: 1n,
+                    agentInfo: { name: "Antigravity ACP Server", version: cliVersion },
+                    agentCapabilities: {
+                      ...(queuedAttachments && {
+                        promptCapabilities: { embeddedContext: true, image: true },
+                      }),
+                      loadSession: true,
+                      sessionCapabilities: { resume: {}, close: {} },
                     },
-                  });
+                  },
+                });
+                break;
+              case "session/new": {
+                if (refuseNew) {
+                  refuseNew = false;
+                  respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
                   break;
-                case "session/new": {
-                  if (refuseNew) {
-                    refuseNew = false;
-                    respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
-                    break;
-                  }
-                  const sessionId = nextNativeId ?? randomUUID();
-                  nextNativeId = undefined;
-                  const trajectory = new DatabaseSync(
-                    path.join(slot, "conversations", sessionId + ".db"),
-                  );
-                  try {
-                    if (journalMode === "wal") {
-                      expect(
-                        trajectory.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode,
-                      ).toBe("wal");
-                    }
-                    trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
-                  } finally {
-                    trajectory.close();
-                  }
-                  summary
-                    .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
-                    .run(
-                      sessionId,
-                      JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
+                }
+                const sessionId = nextNativeId ?? randomUUID();
+                nextNativeId = undefined;
+                const trajectory = new DatabaseSync(
+                  path.join(slot, "conversations", sessionId + ".db"),
+                );
+                try {
+                  if (journalMode === "wal") {
+                    expect(trajectory.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode).toBe(
+                      "wal",
                     );
-                  respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
-                  break;
-                }
-                case "session/prompt": {
-                  const deliverPrompt = () => {
-                    const session = store.sessions.id("antigravity", params.sessionId);
-                    commitsAtPrompt.push(binding(session).status);
-                    expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
-                    confirmed.delete(params.sessionId);
-                    const waiters = promptWaiters.get(params.sessionId);
-                    const waiter = waiters?.shift();
-                    if (waiters?.length === 0) promptWaiters.delete(params.sessionId);
-                    if (waiter) waiter.resolve(frame);
-                    else {
-                      const queued = promptReplies.get(params.sessionId) ?? [];
-                      queued.push(frame);
-                      promptReplies.set(params.sessionId, queued);
-                    }
-                    const observe = observeFirstPrompt;
-                    observeFirstPrompt = undefined;
-                    observe?.(params.sessionId);
-                  };
-                  const barrier = heldPrompt;
-                  heldPrompt = undefined;
-                  if (barrier) {
-                    barrier.started();
-                    void barrier.release.then(deliverPrompt);
-                  } else deliverPrompt();
-                  break;
-                }
-                case "session/load": {
-                  respond({
-                    method: "session/update",
-                    params: {
-                      sessionId: params.sessionId,
-                      update: {
-                        sessionUpdate: "agent_message_chunk",
-                        ...(storedReplyId && { messageId: storedReplyId }),
-                        content: { type: "text", text: "Stored shared reply" },
-                      },
-                    },
-                  });
-                  const reply = () => {
-                    if (historyFailure === "load") {
-                      historyFailure = undefined;
-                      respond({ id, error: { code: -32603n, message: "Fixture load failed" } });
-                    } else {
-                      closeAfterHistory = historyFailure === "close";
-                      respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
-                    }
-                  };
-                  if (holdLoad) holdLoad(reply);
-                  else reply();
-                  holdLoad = undefined;
-                  break;
-                }
-                case "session/close":
-                  if (closeAfterHistory) {
-                    closeAfterHistory = false;
-                    historyFailure = undefined;
-                    respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
-                  } else if (holdClose) {
-                    const hold = holdClose;
-                    holdClose = undefined;
-                    hold(() => respond({ id, result: {} }));
-                  } else respond({ id, result: { configOptions: choices } });
-                  break;
-                case "session/resume":
-                  duringResume?.(params.sessionId);
-                  if (resumeReply) {
-                    const reply = resumeReply;
-                    resumeReply = undefined;
-                    reply(id!, (value) => respond(value));
-                    break;
                   }
-                  respond({
-                    id,
-                    result: {
-                      configOptions: resetOnResume
-                        ? choices.map((option) =>
-                            option.id === "mode"
-                              ? { ...option, currentValue: "unverified-default" }
-                              : option,
-                          )
-                        : optionsFor(params.sessionId),
-                    },
-                  });
-                  break;
-                case "session/set_config_option": {
-                  const { configId, value } = params as typeof params & {
-                    configId: string;
-                    value: string;
-                  };
-                  const available = optionsFor(params.sessionId).find(
-                    (option) => option.id === configId,
-                  )?.options;
-                  if (
-                    efforts &&
-                    (!available?.some((choice) => choice.value === value) ||
-                      (configId === "model" && value === "removed"))
-                  ) {
-                    respond({ id, error: { code: -32602n, message: "not offered" } });
-                    break;
-                  }
-                  expect(available).toContainEqual(expect.objectContaining({ value }));
-                  if (omitSettingsReadback) {
-                    omitSettingsReadback = false;
-                    respond({ id, result: { configOptions: [] } });
-                    break;
-                  }
-                  selections.set(params.sessionId, {
-                    ...selections.get(params.sessionId),
-                    [configId]: value,
-                  });
-                  respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
-                  break;
+                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
+                } finally {
+                  trajectory.close();
                 }
-                case "session/cancel":
-                  if (holdCancel) holdCancel = false;
-                  else {
-                    const prompt = takePromptReply(params.sessionId);
-                    if (!prompt)
-                      throw new Error(`Missing ACP prompt reply for ${params.sessionId}`);
-                    respond({ id: prompt.id, result: { stopReason: "cancelled" } });
-                  }
-                  break;
-                default:
-                  respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
+                summary
+                  .prepare(
+                    "INSERT OR REPLACE INTO conversation_summaries(conversation_id,workspace_uris) VALUES(?,?)",
+                  )
+                  .run(
+                    sessionId,
+                    JSON.stringify([pathToFileURL(invalidWorkspace ? home : params.cwd).href]),
+                  );
+                summary
+                  .prepare(
+                    "INSERT INTO conversations_fts(conversation_id,chunk_index,chunk_first_step,chunk_last_step,user_body,agent_body,user_step_byte_offsets,agent_step_byte_offsets) VALUES(?,?,?,?,?,?,?,?)",
+                  )
+                  .run(
+                    sessionId,
+                    0,
+                    0,
+                    1,
+                    "Cold restart input",
+                    "Cold restart reply",
+                    JSON.stringify([[0, 0]]),
+                    JSON.stringify([[1, 0]]),
+                  );
+                respond({ id, result: { sessionId, configOptions: optionsFor(sessionId) } });
+                break;
               }
-              done();
-            },
-          });
-          const acp = new AntigravityAcp(input, sink, {
-            sharedSessions: {},
-            timeout: 500,
-            traceRequest: traceAntigravityFrame,
-          });
-          disconnect = () => acp.shutdown();
-          vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
-          input.once("close", () => {
-            summary.close();
-            closed.resolve();
-          });
-          return acp;
-        },
-      })),
-  );
+              case "session/prompt": {
+                const deliverPrompt = () => {
+                  const session = store.sessions.id("antigravity", params.sessionId);
+                  commitsAtPrompt.push(binding(session).status);
+                  expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
+                  confirmed.delete(params.sessionId);
+                  const waiters = promptWaiters.get(params.sessionId);
+                  const waiter = waiters?.shift();
+                  if (waiters?.length === 0) promptWaiters.delete(params.sessionId);
+                  if (waiter) waiter.resolve(frame);
+                  else {
+                    const queued = promptReplies.get(params.sessionId) ?? [];
+                    queued.push(frame);
+                    promptReplies.set(params.sessionId, queued);
+                  }
+                  const observe = observeFirstPrompt;
+                  observeFirstPrompt = undefined;
+                  observe?.(params.sessionId);
+                };
+                const barrier = heldPrompt;
+                heldPrompt = undefined;
+                if (barrier) {
+                  barrier.started();
+                  void barrier.release.then(deliverPrompt);
+                } else deliverPrompt();
+                break;
+              }
+              case "session/load": {
+                respond({
+                  method: "session/update",
+                  params: {
+                    sessionId: params.sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      ...(storedReplyId && { messageId: storedReplyId }),
+                      content: { type: "text", text: "Stored shared reply" },
+                    },
+                  },
+                });
+                const reply = () => {
+                  if (historyFailure === "load") {
+                    historyFailure = undefined;
+                    respond({ id, error: { code: -32603n, message: "Fixture load failed" } });
+                  } else {
+                    closeAfterHistory = historyFailure === "close";
+                    respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                  }
+                };
+                if (holdLoad) holdLoad(reply);
+                else reply();
+                holdLoad = undefined;
+                break;
+              }
+              case "session/close":
+                if (closeAfterHistory) {
+                  closeAfterHistory = false;
+                  historyFailure = undefined;
+                  respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
+                } else if (holdClose) {
+                  const hold = holdClose;
+                  holdClose = undefined;
+                  hold(() => respond({ id, result: {} }));
+                } else respond({ id, result: { configOptions: choices } });
+                break;
+              case "session/resume":
+                duringResume?.(params.sessionId);
+                if (resumeReply) {
+                  const reply = resumeReply;
+                  resumeReply = undefined;
+                  reply(id!, (value) => respond(value));
+                  break;
+                }
+                respond({
+                  id,
+                  result: {
+                    configOptions: resetOnResume
+                      ? choices.map((option) =>
+                          option.id === "mode"
+                            ? { ...option, currentValue: "unverified-default" }
+                            : option,
+                        )
+                      : optionsFor(params.sessionId),
+                  },
+                });
+                break;
+              case "session/set_config_option": {
+                const { configId, value } = params as typeof params & {
+                  configId: string;
+                  value: string;
+                };
+                const available = optionsFor(params.sessionId).find(
+                  (option) => option.id === configId,
+                )?.options;
+                if (
+                  efforts &&
+                  (!available?.some((choice) => choice.value === value) ||
+                    (configId === "model" && value === "removed"))
+                ) {
+                  respond({ id, error: { code: -32602n, message: "not offered" } });
+                  break;
+                }
+                expect(available).toContainEqual(expect.objectContaining({ value }));
+                if (omitSettingsReadback) {
+                  omitSettingsReadback = false;
+                  respond({ id, result: { configOptions: [] } });
+                  break;
+                }
+                selections.set(params.sessionId, {
+                  ...selections.get(params.sessionId),
+                  [configId]: value,
+                });
+                respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                break;
+              }
+              case "session/cancel":
+                if (holdCancel) holdCancel = false;
+                else {
+                  const prompt = takePromptReply(params.sessionId);
+                  if (!prompt) throw new Error(`Missing ACP prompt reply for ${params.sessionId}`);
+                  respond({ id: prompt.id, result: { stopReason: "cancelled" } });
+                }
+                break;
+              default:
+                respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
+            }
+            done();
+          },
+        });
+        const acp = new AntigravityAcp(input, sink, {
+          sharedSessions: {},
+          timeout: 500,
+          traceRequest: traceAntigravityFrame,
+        });
+        disconnect = () => acp.shutdown();
+        vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
+        input.once("close", () => {
+          summary.close();
+          closed.resolve();
+        });
+        return acp;
+      },
+    }));
+  });
   const restartHost = () =>
     new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
+  const restartProcess = () => {
+    const nextCommands = new Commands();
+    const nextReaders = new SessionReaders(
+      store.sessions,
+      nextCommands,
+      env,
+      { profiles: () => [] },
+      undefined,
+      undefined,
+      policy,
+    );
+    vi.spyOn(nextReaders.antigravityWriter, "sharedRefusal").mockResolvedValue(null);
+    const nextWeb = new WebReadRequests(
+      store,
+      nextReaders,
+      data,
+      () => 0n,
+      env,
+      publish,
+      undefined,
+      undefined,
+      policy,
+    );
+    return { commands: nextCommands, readers: nextReaders, web: nextWeb };
+  };
   const web = restartHost();
   onTestFinished(async () => {
     try {
@@ -628,6 +676,7 @@ function fixture(
       holdCancel = true;
     },
     restartHost,
+    restartProcess,
     trajectoryFile,
     readSlotLease,
     useWal() {
@@ -816,6 +865,9 @@ function fixture(
         for (const waiter of waiters) waiter.reject(error);
       promptWaiters.clear();
       return closeOwner?.();
+    },
+    dropSharedOwner: () => {
+      owner = undefined;
     },
     duringSpawn: (run: () => void) => {
       beforeSpawn = run;
@@ -2521,6 +2573,30 @@ it("classifies shared history contention during a session restart as a busy read
   await expect(read()).resolves.toMatchObject({
     events: [expect.objectContaining({ content: "Stored shared reply" })],
   });
+});
+
+it("reads committed shared history from the physical slot after the host dies", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+
+  const page = await restarted.readers.events({ sessionId, limit: 10 });
+  expect(page.events).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "user-message", content: "Cold restart input" }),
+      expect.objectContaining({ kind: "agent-message", content: "Cold restart reply" }),
+    ]),
+  );
+  expect(f.launches()).toBe(1);
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {

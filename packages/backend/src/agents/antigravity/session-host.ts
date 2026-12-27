@@ -9,6 +9,7 @@ import type {
 import type { BackendStore } from "../../store";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { WorkerReadHost } from "./worker-read-snapshot";
+import type { AntigravitySessionLifecycle } from "./d4-session-observer";
 
 export type AntigravitySessionHost = WorkerReadHost & {
   projectAgentPlatform?: NodeJS.Platform;
@@ -16,6 +17,9 @@ export type AntigravitySessionHost = WorkerReadHost & {
   sessions: SessionReaders;
   environment: NodeJS.ProcessEnv;
   activityChanged?(sessionId: string): void;
+  observeD4Session?(
+    event: AntigravitySessionLifecycle & { sessionId?: string; workspaceId?: string },
+  ): void;
   publishConversationEvent?: (
     sessionId: string,
     type: "snapshot" | "state" | "text-delta" | "item-upsert" | "invalidate",

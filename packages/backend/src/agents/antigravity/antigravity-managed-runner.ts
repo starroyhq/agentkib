@@ -56,6 +56,8 @@ import {
   type ReportableSend,
   type ReportableTurn,
 } from "./worker-turn-activity";
+import { observePrivateSession, observeSharedSession } from "./d4-session-launch";
+import type { AntigravityAttachOptions } from "./d4-session-attach-options";
 import { AntigravityObservedHistory, runnerObservedHistory } from "./observed-history";
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -83,29 +85,7 @@ type PermissionState = AcpPermission & {
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
-export type AntigravityAttachOptions = {
-  launchRevision?(): number | undefined;
-  beforeNativeStart?(): void;
-  beforeAttach?(): Promise<void>;
-  beforeConfigure?(sessionId: string): Promise<void>;
-  stageSharedRepair?(runner: AntigravityManagedRunner): void;
-  deferAttachmentEvents?: boolean;
-  verifyManagedWrite?(operation: "attach" | "settings"): void;
-  lease?: { transfer(): void; release(): void };
-  shared?: { owner: AntigravitySharedProcess; slotId?: string };
-  beforeSharedStart?(): void;
-  /** The Project Agent MCP tools registered for this session, if any. */
-  leadTools?: LeadToolRegistration;
-  /** Start a new session with `session/new` instead of resuming one. */
-  create?: boolean;
-  /** ACP option values the session should run with, set before its next turn. */
-  config?: Record<string, string>;
-  confirmSettings?: boolean;
-  onResumeRefused?(): boolean;
-  onIdle?(): void;
-  onNativeMode?(mode: string): void;
-  canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
-};
+export type { AntigravityAttachOptions } from "./d4-session-attach-options";
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
 export class AntigravityManagedRunner {
   #cli = false;
@@ -252,6 +232,7 @@ export class AntigravityManagedRunner {
         if (typeof created !== "string" || !created)
           throw new Error("Antigravity ACP session/new returned no session");
         runner.sessionId = created;
+        observePrivateSession(options.observeSession, "new", created, workspace);
       } else {
         const compatibility = client.compatibility;
         if (!compatibility?.loadSession && !compatibility?.resumeSession)
@@ -263,6 +244,12 @@ export class AntigravityManagedRunner {
           method === "session/resume" ? client.resumeSession : client.loadSession
         ).call(client, sessionId, workspace, mcpServers, write);
         attached = await waitForResponse(attach, method, deadline);
+        observePrivateSession(
+          options.observeSession,
+          method === "session/resume" ? "resume" : "load",
+          sessionId,
+          workspace,
+        );
       }
       await options.beforeConfigure?.(runner.sessionId);
       await runner.#initializeSession(attached, initialRevision, options, async (id, value) =>
@@ -340,6 +327,14 @@ export class AntigravityManagedRunner {
       throw reason ? new AcpUndispatchedError(reason) : error;
     });
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
+    observeSharedSession(
+      options.observeSession,
+      options.create ? "new" : "resume",
+      attached.nativeId,
+      workspace,
+      attached.lease.slotId,
+      attached.lease.leaseEpoch,
+    );
     runner.#shared = attached;
     runner.#observedHistory = new AntigravityObservedHistory();
     runner.#cli = true;

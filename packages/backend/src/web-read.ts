@@ -27,6 +27,7 @@ import {
   AntigravityWorkerAdmission,
 } from "./agents/antigravity/admission-trace";
 import { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
+import { createD4SessionObservationBuffer } from "./d4/session-host-observer";
 import { assertAntigravityShallowControl } from "./sessions/antigravity-shallow-support";
 import type { ClaudeManagedReadOwner } from "./agents/claude/claude-managed-read";
 import { readManagedCatalogRecord, type ManagedRecord } from "./agents/codex/managed-records";
@@ -190,7 +191,7 @@ export class WebReadRequests {
   #operations = new Set<Promise<unknown>>();
   #bootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
-  // Only the live read for this dispatch may be consumed by its eligibility check.
+  readonly antigravityD4SessionObservation = createD4SessionObservationBuffer();
   readonly #antigravityWorkerAdmission = new AntigravityWorkerAdmission();
   readonly #devin: DevinSessionProvider;
   /** See `observeResults`. */
@@ -278,6 +279,7 @@ export class WebReadRequests {
       runtimeBootId: this.#bootId,
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
+      observeD4Session: this.antigravityD4SessionObservation.sink,
       observeTurn: (sessionId) => ({
         watchActivity: (attemptId) =>
           this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
@@ -351,9 +353,7 @@ export class WebReadRequests {
       capture: (database, agent) => {
         const active = new Map<string, string>();
         const provider = agent === this.#devin.agent ? this.#devin : this.#antigravity;
-        // The iterator consults resident state only, including turns awaiting approval.
         for (const _ of provider.runningSessionIds((id, turnId) => active.set(id, turnId))) {
-          // Consume the iterator to visit all resident turns.
         }
         return captureProviderWork(database, agent, session, active);
       },

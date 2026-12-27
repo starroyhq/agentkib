@@ -1,7 +1,8 @@
-// @vitest-environment jsdom
+// @vitest-environment node
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { JSDOM } from "jsdom";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,21 @@ import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestra
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
 import { UnknownPreservationCard } from "../../../packages/session-ui/src/agents/antigravity/unknown-preservation-card";
 import { toUnknownPreservationProjection } from "../../../packages/session-ui/src/agents/antigravity/unknown-preservation-adapter";
+
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  url: "http://localhost",
+});
+Object.assign(globalThis, {
+  window: dom.window,
+  document: dom.window.document,
+  HTMLElement: dom.window.HTMLElement,
+  Node: dom.window.Node,
+  getComputedStyle: dom.window.getComputedStyle,
+});
+Object.defineProperty(globalThis, "navigator", {
+  value: dom.window.navigator,
+  configurable: true,
+});
 
 const leadId = "lead";
 const requestId = "3c0b8e34-31ea-48a9-9c9e-f2d168e0dc65";
@@ -123,10 +139,10 @@ it("renders the Web preservation card from the production response projection", 
       observationWindow: "commit-to-receipt",
     });
 
-    render(<UnknownPreservationCard projection={projection!} locale="en-US" />);
-    expect(screen.getByRole("status")).toHaveTextContent("source or host changed");
-    expect(screen.getByLabelText("Source fact")).toHaveTextContent("managed-ledger");
-    expect(screen.getByLabelText("Observation window")).toHaveTextContent("commit-to-receipt");
+    const view = render(<UnknownPreservationCard projection={projection!} locale="en-US" />);
+    expect(view.getByRole("status")).toHaveTextContent("source or host changed");
+    expect(view.getByLabelText("Source fact")).toHaveTextContent("managed-ledger");
+    expect(view.getByLabelText("Observation window")).toHaveTextContent("commit-to-receipt");
   } finally {
     ledger.close();
     rmSync(dataDir, { recursive: true, force: true });

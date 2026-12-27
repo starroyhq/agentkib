@@ -101,6 +101,10 @@ import {
   installD4ReceiptObserver,
   type D4ReceiptObservation,
 } from "../../../packages/backend/src/d4/receipt-observer";
+import {
+  installD4SettlementObserver,
+  type D4SettlementObservation,
+} from "../../../packages/backend/src/d4/settlement-observer";
 import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
 import { claudeCommandFingerprintInput } from "../../../packages/backend/src/sessions/control-fingerprint";
 
@@ -1279,6 +1283,56 @@ it("keeps terminal, receipt readback, and observed history on one production req
     expect(observations.every(({ sessionId }) => typeof sessionId === "string" && sessionId)).toBe(
       true,
     );
+  } finally {
+    restore();
+  }
+});
+
+it("observes committed and refused create settlements from the production paths", async () => {
+  const f = fixture();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  try {
+    const committedRequestId = randomUUID();
+    const committed = await f.create(committedRequestId);
+    await f.finishTurn(committed.sessionId);
+    const refusedRequestId = randomUUID();
+    f.refuseNextCreate();
+    await expect(f.create(refusedRequestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(observations).toEqual(
+      expect.arrayContaining([
+        { source: "create", requestId: committedRequestId, status: "committed" },
+        { source: "create", requestId: refusedRequestId, status: "refused" },
+      ]),
+    );
+  } finally {
+    restore();
+  }
+});
+
+it("does not observe a committed settlement when the real ledger transaction rolls back", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const observations: D4SettlementObservation[] = [];
+  const restore = installD4SettlementObserver((observation) => observations.push(observation));
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  database.exec(`CREATE TRIGGER d4_p5_fail_settlement BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT, 'd4 p5 rollback'); END`);
+  try {
+    await expect(f.create(requestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(
+      observations.some(
+        ({ requestId: observed, status }) => observed === requestId && status === "committed",
+      ),
+    ).toBe(false);
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
   } finally {
     restore();
   }

@@ -457,6 +457,14 @@ abstract final class AgentKibRemoteContract {
             "peer": {
               "\$ref": "#/\$defs/WorkerDispatchPeer",
             },
+            "operation": {
+              "type": "string",
+              "enum": [
+                "send",
+                "steer",
+                "queue-add",
+              ],
+            },
             "title": {
               "type": "string",
             },

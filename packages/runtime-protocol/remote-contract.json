@@ -1442,6 +1442,7 @@
             "direction": { "const": "sent" },
             "source": { "const": "worker-send" },
             "peer": { "$ref": "#/$defs/WorkerDispatchPeer" },
+            "operation": { "type": "string", "enum": ["send", "steer", "queue-add"] },
             "title": { "type": "string" },
             "status": { "$ref": "#/$defs/WorkerDispatchStatus" },
             "reason": { "type": "string", "minLength": 1 },

@@ -7,6 +7,7 @@ import {
   isLiveSessionAgent,
   managedAgentOf,
   sessionProviderCapabilities,
+  sessionProviderDeclaration,
   type ConversationSessionSummary,
   type ConversationHistoryFailure,
   type ResolvedHistoryReference,
@@ -120,6 +121,70 @@ import {
   showsPausedSessionQueue,
   SessionUnavailableSlot,
 } from "./session-unavailable-slot";
+import {
+  toUnknownPreservationProjection,
+  type UnknownPreservationProjection,
+} from "../../agents/antigravity/unknown-preservation-adapter";
+import type { SessionDegradationDraft } from "../../agents/session-degradation";
+
+type PreservedPendingMessage = {
+  requestId?: string;
+  attachmentFiles?: readonly File[];
+};
+
+function continuationForPreservedDraft(
+  projection: UnknownPreservationProjection | undefined,
+  pending: PreservedPendingMessage | undefined,
+  historyReferences: readonly ResolvedHistoryReference[],
+): { available: boolean; draft?: SessionDegradationDraft } | undefined {
+  const draft = projection?.draft;
+  if (!draft) return undefined;
+  const attachments = draft.items.filter((item) => item.kind === "attachment");
+  const references = draft.items.filter((item) => item.kind === "reference");
+  const files = Array.from(pending?.attachmentFiles ?? []);
+  if (attachments.length) {
+    if (!projection.requestId || pending?.requestId !== projection.requestId) {
+      return { available: false };
+    }
+    if (
+      files.length !== attachments.length ||
+      attachments.some(
+        (item) =>
+          item.hash ||
+          item.version ||
+          !files.some(
+            (file) =>
+              file.name === item.label &&
+              (!item.mime || file.type === item.mime) &&
+              (item.size === undefined || file.size === item.size),
+          ),
+      )
+    ) {
+      return { available: false };
+    }
+  }
+  if (references.length) {
+    if (
+      historyReferences.length !== references.length ||
+      references.some(
+        (item) =>
+          item.version ||
+          !historyReferences.some(
+            (reference) =>
+              reference.reference.recordId === item.id &&
+              reference.content === item.label &&
+              (!item.hash || reference.reference.contentHash === item.hash),
+          ),
+      )
+    ) {
+      return { available: false };
+    }
+  }
+  return {
+    available: true,
+    draft: { text: draft.text, files, references: references.length ? historyReferences : [] },
+  };
+}
 
 const codexTurnStartRejected = {
   "en-US": "Codex could not start the turn.",
@@ -219,6 +284,9 @@ type SessionReaderProps = {
       | "retryRef"
       | "renderWriteLock"
       | "degradation"
+      | "unknownPreservation"
+      | "onUnknownNewIntent"
+      | "onUnknownRecheck"
     >
   >;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
@@ -669,9 +737,74 @@ function SessionReaderContent({
   const sendOutcomes = session.selectedOutcomes?.filter(
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
-  const degradation = sessionDegradationEntry(current?.agent);
+  const liveProjection = selectedLive as Record<string, unknown> | undefined;
   const selectedCapabilities =
     session.capabilities?.sessionId === selected ? session.capabilities : undefined;
+  const unknownSupportTier = (selectedCapabilities as { supportTier?: unknown } | undefined)
+    ?.supportTier;
+  const antigravityUnknownSurface =
+    sessionProviderDeclaration(current?.agent)?.connection?.kind === "acp";
+  const currentSendRequestIds = new Set(
+    sendOutcomes
+      ?.filter((outcome) => outcome.kind === "send")
+      .map((outcome) => outcome.requestId)
+      .filter((requestId): requestId is string => typeof requestId === "string"),
+  );
+  const durableUnknownCandidates =
+    antigravityUnknownSurface &&
+    (unknownSupportTier === undefined || unknownSupportTier === "shallow")
+      ? (page?.events ?? [])
+          .flatMap((event) => (event.worker_dispatch ? [event.worker_dispatch] : []))
+          .filter(
+            (dispatch) =>
+              dispatch?.direction === "sent" &&
+              dispatch.operation === "send" &&
+              dispatch.status === "unknown" &&
+              typeof dispatch.preservationState === "string",
+          )
+      : [];
+  const durableUnknown =
+    durableUnknownCandidates.find(
+      (dispatch) =>
+        dispatch.direction === "sent" &&
+        typeof dispatch.requestId === "string" &&
+        currentSendRequestIds.has(dispatch.requestId),
+    ) ??
+    (currentSendRequestIds.size === 0 && durableUnknownCandidates.length === 1
+      ? durableUnknownCandidates[0]
+      : undefined);
+  const unknownPreservation = toUnknownPreservationProjection(
+    durableUnknown ??
+      (antigravityUnknownSurface &&
+      (unknownSupportTier === undefined || unknownSupportTier === "shallow") &&
+      liveProjection?.preservationState
+        ? {
+            ...liveProjection,
+          }
+        : undefined),
+  );
+  const continuation = continuationForPreservedDraft(
+    unknownPreservation,
+    unknownPreservation?.requestId
+      ? pendingMessage?.requestId === unknownPreservation.requestId
+        ? pendingMessage
+        : session.pendingMessagePreviews?.find(
+            (preview) => preview.requestId === unknownPreservation.requestId,
+          )
+      : undefined,
+    historyReferences,
+  );
+  const unknownPreservationForRender = unknownPreservation
+    ? { ...unknownPreservation, continuationAvailable: continuation?.available ?? true }
+    : undefined;
+  const onUnknownNewIntent =
+    unknownPreservationForRender?.draft && continuation?.available && onContinueInNewSession
+      ? () => onContinueInNewSession(continuation.draft!, unknownPreservationForRender.requestId)
+      : undefined;
+  const onUnknownRecheck = unknownPreservation?.recheckAvailable
+    ? () => void session.refresh(true, true)
+    : undefined;
+  const degradation = sessionDegradationEntry(current?.agent);
   const capabilitiesLoading = (session as { capabilitiesLoading?: boolean }).capabilitiesLoading;
   const selectedSupportTier = (selectedCapabilities as { supportTier?: string } | undefined)
     ?.supportTier;
@@ -1137,6 +1270,9 @@ function SessionReaderContent({
                         connectionNoticeInToolbar={connectionNoticeInToolbar}
                         writeLockLabel={writeLockLabel}
                         degradation={degradedComposer}
+                        unknownPreservation={unknownPreservationForRender}
+                        onUnknownNewIntent={onUnknownNewIntent}
+                        onUnknownRecheck={onUnknownRecheck}
                         renderWriteLock={
                           writerRestart
                             ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)

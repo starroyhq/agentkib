@@ -16,6 +16,9 @@ export function SessionComposer({
   renderWriteLock,
   degradation,
   retryRef,
+  unknownPreservation,
+  onUnknownNewIntent,
+  onUnknownRecheck,
 }: Pick<
   SessionComposerProps,
   | "connectionStatusInBanner"
@@ -24,6 +27,9 @@ export function SessionComposer({
   | "retryRef"
   | "renderWriteLock"
   | "degradation"
+  | "unknownPreservation"
+  | "onUnknownNewIntent"
+  | "onUnknownRecheck"
 >) {
   const session = useSession();
   const panels = useSessionPanels();
@@ -38,6 +44,9 @@ export function SessionComposer({
       renderWriteLock={renderWriteLock}
       degradation={degradation}
       retryRef={retryRef}
+      unknownPreservation={unknownPreservation}
+      onUnknownNewIntent={onUnknownNewIntent}
+      onUnknownRecheck={onUnknownRecheck}
       Controls={SessionComposerControls}
       ContextUsage={SessionContextUsageGauge}
       TurnNotice={ManagedTurnNotice}

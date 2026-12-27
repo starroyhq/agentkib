@@ -25,6 +25,10 @@ function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | un
     status === "unknown" && typeof row.managed_result === "string"
       ? projectWorkerUnknownPreservation(row.managed_result, dispatchId)
       : undefined;
+  const operation =
+    row.operation === "send" || row.operation === "steer" || row.operation === "queue-add"
+      ? row.operation
+      : undefined;
   return {
     dispatchId,
     direction: "sent",
@@ -34,6 +38,7 @@ function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | un
       ...(typeof role === "string" && { role }),
       ...(typeof workerId === "string" && workerId && { sessionId: workerId }),
     },
+    ...(operation && { operation }),
     status,
     ...(typeof title === "string" && { title }),
     ...(reason && { reason }),

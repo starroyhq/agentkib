@@ -1,4 +1,5 @@
 import { useClipboardFeedback } from "../../message-actions";
+import { projectAgentReasonPhrase } from "../../project-agent-reasons";
 import { useState } from "react";
 import type {
   UnknownPreservationProjection,
@@ -23,7 +24,12 @@ const copy: Record<
     | "related"
     | "mime"
     | "size"
-    | "hash",
+    | "hash"
+    | "preservationReason"
+    | "capabilityReason"
+    | "preservationSource"
+    | "observationWindow"
+    | "copyOnly",
     string
   >
 > = {
@@ -46,6 +52,11 @@ const copy: Record<
     mime: "类型",
     size: "大小",
     hash: "校验摘要",
+    preservationReason: "保全原因",
+    capabilityReason: "能力状态",
+    preservationSource: "来源事实",
+    observationWindow: "观察窗口",
+    copyOnly: "附件或引用只能以只读方式保留，请复制后手动加入新会话。",
   },
   "zh-Hant": {
     "unknown-unproven": "傳送結果未確認",
@@ -66,6 +77,11 @@ const copy: Record<
     mime: "類型",
     size: "大小",
     hash: "校驗摘要",
+    preservationReason: "保全原因",
+    capabilityReason: "能力狀態",
+    preservationSource: "來源事實",
+    observationWindow: "觀察窗口",
+    copyOnly: "附件或引用僅能以唯讀方式保留，請複製後手動加入新會話。",
   },
   "en-US": {
     "unknown-unproven": "Send outcome unconfirmed",
@@ -87,6 +103,12 @@ const copy: Record<
     mime: "Type",
     size: "Size",
     hash: "Integrity summary",
+    preservationReason: "Preservation reason",
+    capabilityReason: "Capability state",
+    preservationSource: "Source fact",
+    observationWindow: "Observation window",
+    copyOnly:
+      "Attachments or references are read-only here. Copy them into a new session manually.",
   },
   "ja-JP": {
     "unknown-unproven": "送信結果を確認できません",
@@ -107,6 +129,12 @@ const copy: Record<
     mime: "種類",
     size: "サイズ",
     hash: "整合性サマリー",
+    preservationReason: "保全理由",
+    capabilityReason: "能力状態",
+    preservationSource: "ソース事実",
+    observationWindow: "観測ウィンドウ",
+    copyOnly:
+      "添付ファイルや引用は読み取り専用です。コピーして新しいセッションに手動で追加してください。",
   },
 };
 
@@ -129,14 +157,27 @@ export function UnknownPreservationCard({
   onRecheck,
 }: UnknownPreservationCardProps) {
   const c = words(locale);
+  const reasonPhrase = (code: string) => projectAgentReasonPhrase(locale, code);
   const { feedback, copyText } = useClipboardFeedback();
   const draft = projection.draft;
   const hasDraft = !!draft?.text.length || !!draft?.items.length;
-  const canNewIntent = projection.explicitNewIntentAvailable && !!onNewIntent && hasDraft;
+  const canNewIntent =
+    projection.explicitNewIntentAvailable &&
+    projection.continuationAvailable !== false &&
+    !!onNewIntent &&
+    hasDraft;
   const riskKey = JSON.stringify([
     projection.state,
+    projection.requestId,
+    projection.evidenceVersion,
+    projection.unknownSince,
+    projection.observationSequence,
     projection.source,
     projection.reason,
+    projection.preservationReason,
+    projection.capabilityReason,
+    projection.preservationSource,
+    projection.observationWindow,
     projection.version,
     projection.integrity,
     draft?.text,
@@ -179,6 +220,42 @@ export function UnknownPreservationCard({
           {projection.source && (
             <p data-session-preservation-source="" className="mt-1 text-xs opacity-80">
               {projection.source}
+            </p>
+          )}
+          {projection.preservationSource && (
+            <p
+              data-session-preservation-source-fact=""
+              aria-label={c.preservationSource}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.preservationSource}: {projection.preservationSource}
+            </p>
+          )}
+          {projection.preservationReason && (
+            <p
+              data-session-preservation-reason=""
+              aria-label={c.preservationReason}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.preservationReason}: {reasonPhrase(projection.preservationReason)}
+            </p>
+          )}
+          {projection.capabilityReason && (
+            <p
+              data-session-preservation-capability=""
+              aria-label={c.capabilityReason}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.capabilityReason}: {reasonPhrase(projection.capabilityReason)}
+            </p>
+          )}
+          {projection.observationWindow && (
+            <p
+              data-session-preservation-observation-window=""
+              aria-label={c.observationWindow}
+              className="mt-1 text-xs opacity-80"
+            >
+              {c.observationWindow}: {projection.observationWindow}
             </p>
           )}
           {projection.version && (
@@ -295,6 +372,12 @@ export function UnknownPreservationCard({
 
       {projection.state === "awaiting-explicit-action" && hasDraft && (
         <p className="text-xs opacity-80">{c["awaiting-explicit-action"]}</p>
+      )}
+
+      {projection.continuationAvailable === false && hasDraft && (
+        <p data-session-preservation-copy-only="" className="text-xs opacity-80">
+          {c.copyOnly}
+        </p>
       )}
 
       {canNewIntent && (

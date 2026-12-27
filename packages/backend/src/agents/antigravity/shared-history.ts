@@ -15,7 +15,7 @@ import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
 import { readActiveAntigravitySlotBindings } from "./shared-binding";
 import { AntigravityLocalStore } from "./antigravity-local-store";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
-import { managedSessionHasUnprovenCommands } from "../../managed-ledger-unproven";
+import { managedSessionHasUnprovenCommands } from "../../sessions/managed-ledger-unproven";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,

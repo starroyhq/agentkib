@@ -1,4 +1,4 @@
-import { withManagedLedgerReader } from "./managed-ledger";
+import { withManagedLedgerReader } from "../managed-ledger";
 
 /** Any non-proven outcome keeps native content out of the historical fact view. */
 export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: string): boolean {

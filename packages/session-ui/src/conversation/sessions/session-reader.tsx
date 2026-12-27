@@ -767,7 +767,13 @@ function SessionReaderContent({
   );
   const continuation = continuationForPreservedDraft(
     unknownPreservation,
-    pendingMessage,
+    unknownPreservation?.requestId
+      ? pendingMessage?.requestId === unknownPreservation.requestId
+        ? pendingMessage
+        : session.pendingMessagePreviews?.find(
+            (preview) => preview.requestId === unknownPreservation.requestId,
+          )
+      : undefined,
     historyReferences,
   );
   const unknownPreservationForRender = unknownPreservation

@@ -2,7 +2,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
-import { finishDocument } from "../../session-document-providers";
+import { finishDocument, readEventDocument } from "../../session-document-providers";
 import type { SessionHistoryContext } from "../../sessions/history-provider";
 import { managedBindingHostId } from "../../sessions/managed-bindings";
 import type { AntigravityBindingCatalog } from "./binding-catalog";
@@ -13,6 +13,9 @@ import { antigravitySharedProcess } from "./shared-process-host";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
 import { readActiveAntigravitySlotBindings } from "./shared-binding";
+import { AntigravityLocalStore } from "./antigravity-local-store";
+import { antigravitySharedSlotPath } from "./shared-slot-path";
+import { managedSessionHasUnprovenCommands } from "../../sessions/managed-ledger-unproven";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -115,6 +118,21 @@ export function sharedAntigravityHistory(
     verify();
     return { session: initial.session, updates };
   };
+  const coldEvents = async (
+    nativeId: string,
+    cursor: string | null,
+    limit: number,
+    workspace?: string,
+  ) => {
+    if (!workspace) throw new Error("session-unavailable");
+    const initial = source(nativeId, workspace);
+    if (managedSessionHasUnprovenCommands(dataDir, initial.binding.sessionId))
+      throw new Error("control-outcome-unconfirmed");
+    const local = new AntigravityLocalStore(environment, undefined, {
+      sharedSlot: antigravitySharedSlotPath(dataDir, initial.binding.slotId!),
+    });
+    return local.events("shared", nativeId, workspace, cursor, limit);
+  };
   const paging = new AntigravityPaging({
     // Prevent a cursor from crossing into the user's default library.
     executable: () => `shared:${dataDir}`,
@@ -122,8 +140,37 @@ export function sharedAntigravityHistory(
     replay,
   });
   return {
-    events: paging.readEvents.bind(paging),
+    async events(nativeId: string, cursor: string | null, limit: number, workspace?: string) {
+      // A new host has no in-memory owner. Read the already committed slot index directly,
+      // keeping this path read-only and avoiding ACP initialize/load/close frames.
+      const options = {
+        authBase,
+        dataDir: canonicalize(dataDir),
+        executable: canonicalize(antigravity.controlExecutable()),
+        bindingHostId: managedBindingHostId(store.identitySalt()),
+        environment: { ...process.env, ...environment },
+        launchRevision,
+      };
+      const owner = antigravitySharedProcess(options, "existing");
+      if (!owner) return coldEvents(nativeId, cursor, limit, workspace);
+      return paging.readEvents(nativeId, cursor, limit, workspace);
+    },
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
+      const existing = antigravitySharedProcess(
+        {
+          authBase,
+          dataDir: canonicalize(dataDir),
+          executable: canonicalize(antigravity.controlExecutable()),
+          bindingHostId: managedBindingHostId(store.identitySalt()),
+          environment: { ...process.env, ...environment },
+          launchRevision,
+        },
+        "existing",
+      );
+      if (!existing)
+        return readEventDocument(summary, (cursor, limit) =>
+          coldEvents(id, cursor, limit, workspace),
+        );
       const deadline = performance.now() + 15_000;
       const { updates } = await replay(id, deadline, workspace);
       const parsed = parseAntigravityReplay(updates, deadline);

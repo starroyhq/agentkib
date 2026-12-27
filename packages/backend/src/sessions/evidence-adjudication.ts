@@ -114,13 +114,23 @@ export function observeAttempt(
   evidence: Fact | undefined,
   scope: ControlAttemptScope,
   receipt: EvidenceAxis = "P",
-  { localQueue = false } = {},
+  { localQueue = false, identityMode = "online" as "online" | "cold" } = {},
 ): AttemptEvidence {
-  const outcome = controlAttemptResult(result, scope, localQueue);
+  const strictIdentity = identityMode === "cold";
+  const identityMismatch =
+    strictIdentity &&
+    (typeof scope.requestId !== "string" ||
+      typeof scope.sessionId !== "string" ||
+      result?.requestId !== scope.requestId ||
+      result?.sessionId !== scope.sessionId ||
+      (evidence?.requestId !== undefined && evidence.requestId !== scope.requestId) ||
+      (evidence?.sessionId !== undefined && evidence.sessionId !== scope.sessionId));
+  const outcome = identityMismatch ? "unresolved" : controlAttemptResult(result, scope, localQueue);
   const unknown = hasUnconfirmedControlOutcome(result) || hasUnconfirmedControlOutcome(evidence);
   const contradictory =
     !!result &&
-    (!matchesControlAttemptScope(result, scope) ||
+    (identityMismatch ||
+      !matchesControlAttemptScope(result, scope) ||
       hasMalformedCompletionEvidence(result) ||
       (result.accepted === true && result.controlOutcome === "not-dispatched") ||
       (result.controlOutcome === "not-dispatched" &&
@@ -132,7 +142,8 @@ export function observeAttempt(
     unknown,
     affirmativelyContradictory:
       !!evidence &&
-      (!matchesControlAttemptScope(evidence, scope) ||
+      (identityMismatch ||
+        !matchesControlAttemptScope(evidence, scope) ||
         hasMalformedCompletionEvidence(evidence) ||
         (evidence.controlOutcome === "not-dispatched" &&
           (evidence.accepted === true || hasNativeWriteAnchor(evidence, scope.operation)))),

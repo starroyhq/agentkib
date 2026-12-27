@@ -3,7 +3,20 @@ import { createHash } from "node:crypto";
 export type D4Action = "direct-send" | "queue-add" | "queue-dispatch" | "retry";
 export type D4Node =
   | "intent"
+  | "prepared-claim"
   | "d-root"
+  | "queue-admission"
+  | "queue-item"
+  | "request"
+  | "dispatch-attempt"
+  | "native-frame"
+  | "receipt"
+  | "settlement"
+  | "manual-hold";
+export type D4Phase =
+  | "intent"
+  | "prepared-claim"
+  | "launch"
   | "queue-admission"
   | "queue-item"
   | "request"
@@ -29,6 +42,7 @@ export type D4RootEvidence = Readonly<{
 export type D4ChainEvent = Readonly<{
   seq: number;
   node: D4Node;
+  phase: D4Phase;
   intentId: string;
   action?: D4Action;
   rootId?: string;
@@ -43,6 +57,10 @@ export type D4ChainEvent = Readonly<{
   window?: D4ObservationWindow;
   mutation?: string;
   rootEvidence?: Partial<D4RootEvidence>;
+  runtimeBootId?: string;
+  deviceId?: string;
+  workspaceId?: string;
+  executionMode?: string;
 }>;
 
 export type D4ChainReport = Readonly<{
@@ -98,6 +116,7 @@ export class D4ChainRecorder {
   }): D4Intent {
     const event = this.#append({
       node: "intent",
+      phase: "intent",
       intentId: input.intentId,
       action: input.action,
       payloadHash: input.payloadHash ?? hash(input.payload ?? "synthetic payload"),
@@ -105,9 +124,33 @@ export class D4ChainRecorder {
     return event;
   }
 
+  recordPreparedClaim(
+    intent: D4Intent,
+    input: {
+      requestId?: string;
+      runtimeBootId?: string;
+      deviceId?: string;
+      workspaceId?: string;
+      executionMode?: string;
+    },
+  ) {
+    return this.#append({
+      node: "prepared-claim",
+      phase: "prepared-claim",
+      intentId: intent.intentId,
+      requestId: input.requestId,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
+      payloadHash: intent.payloadHash,
+    });
+  }
+
   recordRoot(intent: D4Intent, input: { rootId: string; evidence: Partial<D4RootEvidence> }) {
     return this.#append({
       node: "d-root",
+      phase: "launch",
       intentId: intent.intentId,
       rootId: input.rootId,
       payloadHash: intent.payloadHash,
@@ -121,6 +164,7 @@ export class D4ChainRecorder {
   ) {
     return this.#append({
       node: "queue-admission",
+      phase: "queue-admission",
       intentId: root.intentId,
       rootId: root.rootId,
       queueItemId: input.queueItemId,
@@ -133,6 +177,7 @@ export class D4ChainRecorder {
   recordQueueItem(admission: D4ChainEvent, input: { queueItemId: string; edition: string }) {
     return this.#append({
       node: "queue-item",
+      phase: "queue-item",
       intentId: admission.intentId,
       rootId: admission.rootId,
       queueItemId: input.queueItemId,
@@ -144,6 +189,7 @@ export class D4ChainRecorder {
   recordRequest(root: D4ChainEvent, input: { requestId: string; payloadHash: string }) {
     return this.#append({
       node: "request",
+      phase: "request",
       intentId: root.intentId,
       rootId: root.rootId,
       requestId: input.requestId,
@@ -157,6 +203,7 @@ export class D4ChainRecorder {
   ) {
     return this.#append({
       node: "dispatch-attempt",
+      phase: "dispatch-attempt",
       intentId: parent.intentId,
       action: "queue-dispatch",
       rootId: parent.rootId,
@@ -174,6 +221,7 @@ export class D4ChainRecorder {
   ) {
     return this.#append({
       node: "native-frame",
+      phase: "native-frame",
       intentId: parent.intentId,
       rootId: parent.rootId,
       requestId: input.requestId,
@@ -189,6 +237,7 @@ export class D4ChainRecorder {
   ) {
     return this.#append({
       node: "receipt",
+      phase: "receipt",
       intentId: parent.intentId,
       rootId: parent.rootId,
       requestId: input.requestId,
@@ -209,6 +258,7 @@ export class D4ChainRecorder {
   ) {
     return this.#append({
       node: "settlement",
+      phase: "settlement",
       intentId: parent.intentId,
       rootId: parent.rootId,
       requestId: input.requestId,
@@ -221,6 +271,7 @@ export class D4ChainRecorder {
   recordObservationWindow(intent: D4Intent, window: D4ObservationWindow, mutation: string) {
     return this.#append({
       node: "manual-hold",
+      phase: "manual-hold",
       intentId: intent.intentId,
       window,
       mutation,
@@ -235,6 +286,7 @@ export class D4ChainRecorder {
       Object.freeze({
         seq: ++this.#seq,
         node: "manual-hold",
+        phase: "manual-hold" as const,
         intentId: intent.intentId,
         reason,
         status: "manual-hold",
@@ -263,6 +315,7 @@ export class D4ChainRecorder {
     if (expected.terminal === "manual-hold") {
       const writes = events.filter((event) =>
         [
+          "prepared-claim",
           "d-root",
           "queue-admission",
           "queue-item",
@@ -276,9 +329,11 @@ export class D4ChainRecorder {
       return this.#finish(events, missing, mismatches, "manual-hold");
     }
     const hasQueue = events.some((event) => ["queue-admission", "queue-item"].includes(event.node));
+    const preparedClaim = events.find((event) => event.node === "prepared-claim");
     const hasRequest = events.some((event) => event.node === "request");
     const hasAttempt = events.some((event) => event.node === "dispatch-attempt");
     const required: D4Node[] = ["intent", "d-root"];
+    if (preparedClaim) required.splice(1, 0, "prepared-claim");
     if (hasQueue) required.push("queue-admission", "queue-item");
     if (hasQueue) {
       if (expected.terminal !== "queued")
@@ -291,6 +346,7 @@ export class D4ChainRecorder {
 
     for (const node of [
       "intent",
+      "prepared-claim",
       "d-root",
       "queue-admission",
       "queue-item",
@@ -331,6 +387,18 @@ export class D4ChainRecorder {
     }
 
     const root = events.find((event) => event.node === "d-root");
+    if (preparedClaim) {
+      for (const field of [
+        "requestId",
+        "runtimeBootId",
+        "deviceId",
+        "workspaceId",
+        "executionMode",
+      ] as const) {
+        if (!preparedClaim[field])
+          mismatches.push(mismatch("prepared-claim", field, "present", undefined));
+      }
+    }
     if (root) {
       if (!root.rootId) mismatches.push(mismatch("d-root", "rootId", "present", root.rootId));
       for (const field of rootFields) {
@@ -349,7 +417,11 @@ export class D4ChainRecorder {
         else if (event.payloadHash !== payloadHash)
           mismatches.push(mismatch(event.node, "payloadHash", payloadHash, event.payloadHash));
       }
-      if (event.node !== "intent" && event.node !== "manual-hold") {
+      if (
+        event.node !== "intent" &&
+        event.node !== "manual-hold" &&
+        event.node !== "prepared-claim"
+      ) {
         if (!event.rootId) mismatches.push(mismatch(event.node, "rootId", "present", event.rootId));
         else if (root?.rootId && event.rootId !== root.rootId)
           mismatches.push(mismatch(event.node, "rootId", root.rootId, event.rootId));
@@ -376,7 +448,12 @@ export class D4ChainRecorder {
     }
     const settlement = events.find((event) => event.node === "settlement");
     const sequenceEdges: readonly [D4Node, D4Node][] = [
-      ["intent", "d-root"],
+      ...(preparedClaim
+        ? ([
+            ["intent", "prepared-claim"],
+            ["prepared-claim", "d-root"],
+          ] as const)
+        : (["intent", "d-root"] as const)),
       ...(hasQueue
         ? [
             ["d-root", "queue-admission"],

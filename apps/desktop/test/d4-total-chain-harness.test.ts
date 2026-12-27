@@ -56,6 +56,101 @@ function queued(
 }
 
 describe("D4 total chain recorder", () => {
+  it("records a prepared claim before launch without reordering the facts", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: "claim-before-launch",
+      action: "direct-send",
+      payload: "claimed",
+    });
+    const claim = recorder.recordPreparedClaim(intent, {
+      requestId: "request-claim-before-launch",
+      runtimeBootId: "boot-1",
+      deviceId: "device-1",
+      workspaceId: "workspace-1",
+      executionMode: "antigravity-acp-managed",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-claim-before-launch",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: claim.requestId!,
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-claim-before-launch",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: request.requestId!,
+      frameId: frame.frameId,
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, {
+      requestId: request.requestId!,
+      status: "committed",
+    });
+    expect(recorder.assertChain(intent.intentId, { terminal: "success" }).ok).toBe(true);
+    expect(recorder.events(intent.intentId).map(({ node, phase }) => [node, phase])).toEqual([
+      ["intent", "intent"],
+      ["prepared-claim", "prepared-claim"],
+      ["d-root", "launch"],
+      ["request", "request"],
+      ["native-frame", "native-frame"],
+      ["receipt", "receipt"],
+      ["settlement", "settlement"],
+    ]);
+  });
+
+  it("does not synthesize missing prepared-claim identity", () => {
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: "claim-missing-identity",
+      action: "direct-send",
+      payload: "missing identity",
+    });
+    recorder.recordPreparedClaim(intent, {
+      runtimeBootId: "boot-1",
+      deviceId: "device-1",
+    });
+    const root = recorder.recordRoot(intent, {
+      rootId: "root-claim-missing-identity",
+      evidence: rootEvidence,
+    });
+    const request = recorder.recordRequest(root, {
+      requestId: "request-claim-missing-identity",
+      payloadHash: intent.payloadHash!,
+    });
+    const frame = recorder.recordNativeFrame(request, {
+      requestId: request.requestId!,
+      frameId: "frame-claim-missing-identity",
+      payloadHash: intent.payloadHash!,
+    });
+    const receipt = recorder.recordReceipt(frame, {
+      requestId: request.requestId!,
+      frameId: frame.frameId,
+      payloadHash: intent.payloadHash!,
+      status: "accepted",
+    });
+    recorder.recordSettlement(receipt, {
+      requestId: request.requestId!,
+      status: "committed",
+    });
+    const report = recorder.assertChain(intent.intentId, { terminal: "success" });
+    expect(report.ok).toBe(false);
+    expect(report.firstBrokenNode).toBe("prepared-claim");
+    expect(report.mismatches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ node: "prepared-claim", field: "requestId" }),
+        expect.objectContaining({ node: "prepared-claim", field: "workspaceId" }),
+        expect.objectContaining({ node: "prepared-claim", field: "executionMode" }),
+      ]),
+    );
+  });
+
   it("accepts a direct chain and reports a serializable event list", () => {
     const recorder = new D4ChainRecorder();
     const { intent } = direct(recorder);

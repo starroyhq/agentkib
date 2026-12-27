@@ -106,6 +106,7 @@ const host: AntigravitySharedProcessHost = {
         timeout: 10_000,
         sharedSessions: {},
         traceRequest: traceAntigravityFrame,
+        observeD4Write: options.observeD4Write,
         beforeLoginRetirement,
         ownLoginRelease: lifecycle.ownLoginRelease,
         loginEnvironment: environment,

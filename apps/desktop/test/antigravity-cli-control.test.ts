@@ -849,6 +849,39 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     }
   });
 
+  it("records a native frame through the provider host after permit consumption", async () => {
+    const cli = fakeCli();
+    const observed: unknown[] = [];
+    const runner = await AntigravityManagedRunner.connect(
+      "/bin/agy",
+      "/tmp",
+      "known",
+      {},
+      undefined,
+      undefined,
+      0,
+      undefined,
+      {
+        observeD4Write: (event) => observed.push(event),
+      },
+    );
+    try {
+      await runner.send("production writer frame", 0, () => {});
+      expect(observed).toContainEqual(
+        expect.objectContaining({ phase: "before-dispatch", method: "session/prompt" }),
+      );
+      expect(observed).toContainEqual(
+        expect.objectContaining({ phase: "permit-consumed", method: "session/prompt" }),
+      );
+      expect(observed).toContainEqual(
+        expect.objectContaining({ phase: "native-frame", method: "session/prompt" }),
+      );
+      expect(cli.frames.some(({ method }) => method === "session/prompt")).toBe(true);
+    } finally {
+      runner.close();
+    }
+  });
+
   it("keeps ACP permission requests visible even when the MCP tool name matches the Project Agent registration", async () => {
     const cli = fakeCli();
     const runner = await AntigravityManagedRunner.connect(

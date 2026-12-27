@@ -194,7 +194,6 @@ export class WebReadRequests {
   readonly antigravityD4SessionObservation = createD4SessionObservationBuffer();
   readonly #antigravityWorkerAdmission = new AntigravityWorkerAdmission();
   readonly #devin: DevinSessionProvider;
-  /** See `observeResults`. */
   #resultObserver?: (
     target: Omit<ReadStateTarget, "transcript">,
     result: ConversationReadResult,
@@ -280,6 +279,7 @@ export class WebReadRequests {
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeD4Session: this.antigravityD4SessionObservation.sink,
+      observeD4Write: this.antigravityD4SessionObservation.writeSink,
       observeTurn: (sessionId) => ({
         watchActivity: (attemptId) =>
           this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),

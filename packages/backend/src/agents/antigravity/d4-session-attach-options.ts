@@ -2,8 +2,10 @@ import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { AntigravitySharedProcess } from "./shared-process";
 import type { AntigravitySessionObservation } from "./d4-session-launch";
+import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 
 export type AntigravityAttachOptions = {
+  observeD4Write?: AntigravityD4WriteObserver;
   /** Pure D4 observation of the native session response. It cannot affect control. */
   observeSession?(event: AntigravitySessionObservation): void;
   launchRevision?(): number | undefined;

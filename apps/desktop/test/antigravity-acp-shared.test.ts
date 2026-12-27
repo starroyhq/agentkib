@@ -33,6 +33,8 @@ function peer(
     close?: boolean;
     useDefault?: true;
     onWrite?: (frame: Record<string, unknown>) => void | Promise<void>;
+    failWrite?: string;
+    observeD4Write?: (event: { phase: string; method: string; sessionId?: string }) => void;
   } = {},
 ) {
   const reader = new PassThrough();
@@ -42,6 +44,8 @@ function peer(
       const frame = parseAcpJson(chunk) as Record<string, unknown>;
       frames.push(frame);
       const written = shared.onWrite?.(frame);
+      if (shared.failWrite && frame.method === shared.failWrite)
+        return done(new Error("fixture writer failed"));
       if (written) void written.then(() => done(), done);
       else done();
     },
@@ -50,6 +54,7 @@ function peer(
     timeout: shared.timeout ?? 1000,
     sharedSessions: shared.useDefault ? undefined : { promptTimeout: shared.promptTimeout },
     traceRequest: traceAntigravityFrame,
+    observeD4Write: shared.observeD4Write,
   });
   onTestFinished(() => client.shutdown());
   const send = (frame: Record<string, unknown>) =>
@@ -108,6 +113,23 @@ it("keeps two prompts live, queues a third and settles in response-id order", as
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", sessionId: "C" });
   f.reply(a, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: a, sessionId: "A" });
+});
+
+it("does not turn a consumed permit without a writer frame into success", async () => {
+  const events: { phase: string; method: string; sessionId?: string }[] = [];
+  const f = peer({ failWrite: "session/prompt", observeD4Write: (event) => events.push(event) });
+  await f.start("A");
+  await expect(f.client.prompt("A", "blocked")).rejects.toThrow("fixture writer failed");
+  expect(events).toContainEqual({
+    phase: "permit-consumed",
+    method: "session/prompt",
+    sessionId: "A",
+  });
+  expect(events).not.toContainEqual({
+    phase: "native-frame",
+    method: "session/prompt",
+    sessionId: "A",
+  });
 });
 
 it("keeps management and prompt evidence linked to the initiating request across awaited replies", async () => {

@@ -1,10 +1,10 @@
-import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
+import type { DatabaseSync } from "node:sqlite";
 import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import { queueReadFactsChanged } from "./queue-read-world";
 import { commitReadDeliveryFacts } from "./read-delivery-write";
 
-type CompletionProvider = "antigravity" | "claude" | "dsh";
+export type ManagedCompletionProvider = "antigravity" | "claude" | "dsh";
 type CompletionRow = {
   request_id: string;
   phase: string;
@@ -14,12 +14,6 @@ type CompletionRow = {
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function providerFor(expectedEvidence: Record<string, string>): CompletionProvider {
-  if (expectedEvidence.executionMode.startsWith("dsh-")) return "dsh";
-  if (expectedEvidence.executionMode.startsWith("claude-")) return "claude";
-  return "antigravity";
 }
 
 function requestIdOf(result: Record<string, unknown>): string | null | "invalid" {
@@ -35,21 +29,19 @@ function requestIdOf(result: Record<string, unknown>): string | null | "invalid"
  * receipt shape without allowing a session-wide scan.
  */
 export function observeManagedCommandCompletion(
+  database: DatabaseSync,
   dataDir: string,
   sessionId: string,
+  provider: ManagedCompletionProvider,
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
+  beginWrite: (database: DatabaseSync) => void,
 ): void {
-  const database = openManagedLedger(dataDir);
-  if (!database) return;
-  const provider = providerFor(expectedEvidence);
+  if (typeof expectedEvidence.executionMode !== "string" || !expectedEvidence.executionMode) return;
   const requestId = requestIdOf(result);
-  if (requestId === "invalid") {
-    database.close();
-    return;
-  }
+  if (requestId === "invalid") return;
   try {
-    beginManagedLedgerWrite(database);
+    beginWrite(database);
     const rows = database
       .prepare(
         "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? " +
@@ -69,6 +61,7 @@ export function observeManagedCommandCompletion(
         Object.entries(expectedEvidence).every(([key, value]) => evidence[key] === value)
       );
     });
+    // Compatibility: Claude/DSH legacy receipts may omit request IDs.
     // Missing IDs are compatible only for Claude/DSH and only with one exact
     // native evidence match. AGY stays fenced rather than scanning its session.
     if (requestId === null && (provider === "antigravity" || matches.length !== 1)) {
@@ -110,7 +103,5 @@ export function observeManagedCommandCompletion(
       // Keep the native evidence write failure if SQLite ended the transaction.
     }
     throw error;
-  } finally {
-    database.close();
   }
 }

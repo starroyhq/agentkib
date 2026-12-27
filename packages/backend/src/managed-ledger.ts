@@ -59,7 +59,33 @@ export {
   notifyManagedCommandResolution,
   observeManagedCommandResolutions,
 } from "./sessions/managed-command-resolutions";
-export { observeManagedCommandCompletion } from "./sessions/managed-command-completion";
+import {
+  observeManagedCommandCompletion as observeManagedCommandCompletionImpl,
+  type ManagedCompletionProvider,
+} from "./sessions/managed-command-completion";
+export function observeManagedCommandCompletion(
+  dataDir: string,
+  sessionId: string,
+  provider: ManagedCompletionProvider,
+  expectedEvidence: Record<string, string>,
+  result: Record<string, unknown>,
+): void {
+  const database = openManagedLedger(dataDir);
+  if (!database) return;
+  try {
+    observeManagedCommandCompletionImpl(
+      database,
+      dataDir,
+      sessionId,
+      provider,
+      expectedEvidence,
+      result,
+      beginManagedLedgerWrite,
+    );
+  } finally {
+    database.close();
+  }
+}
 /** Open and migrate the private durable Codex ledger using the native schema. */
 export function openManagedLedger(
   dataDir: string,

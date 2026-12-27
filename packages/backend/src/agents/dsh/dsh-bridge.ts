@@ -70,11 +70,7 @@ import { queueMigrationWire } from "./dsh-queue-migration-wire";
 import { goalRefusal, preflightReason } from "./dsh-control-refusals";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
-import {
-  managedSessionHasUnknownCommands,
-  observeManagedCommandCompletion,
-  readUnknownManagedCommands,
-} from "../../managed-ledger";
+import { managedSessionHasUnknownCommands, readUnknownManagedCommands } from "../../managed-ledger";
 import { admitControlReceipt, stableDshWireValue as stable } from "../../sessions/control-receipts";
 import {
   documentPageSchema,
@@ -102,6 +98,7 @@ import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
 import { dshTurnOutcome } from "./dsh-turn-outcome";
+import { observeDshStoppedTurn } from "./dsh-completion-observer";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
 import { DshQuitAdmission, DshQuitQueueSampling, readDshQuitQueue } from "./dsh-quit-queue";
@@ -3676,19 +3673,7 @@ export class DshBridge {
     const runtime = this.#controlRuntime(nativeId);
     // An early history read must not resolve a receipt still being written by its dispatch.
     if (!turnId || !runtime || this.#ids.get(id) !== nativeId || this.#inflight.has(id)) return;
-    observeManagedCommandCompletion(
-      this.options.dataDir,
-      id,
-      {
-        operation: "stop",
-        executionMode: "dsh-follower",
-        nativeId,
-        runtimeId: runtime.runtimeId,
-        turnId,
-        stopGuard: "turn-scoped",
-      },
-      { ...this.#result(id, "", "accepted"), turnId },
-    );
+    observeDshStoppedTurn(this.options.dataDir, id, nativeId, runtime.runtimeId, turnId);
   }
   /** Reconcile timed-out requests from native history or state after DSH stops working on them. */
   async #reconcile(id: string, nativeId: string, controls: boolean) {

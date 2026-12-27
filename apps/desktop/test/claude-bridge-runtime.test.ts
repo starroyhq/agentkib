@@ -1072,11 +1072,12 @@ describe.skipIf(process.platform !== "darwin")(
         turnId,
       });
       const nextCommands = commands(2_000);
+      const stopRequestId = randomUUID();
       const stopped = http("/stop", {
         sessionId,
         bootId,
         expectedRevision: running.revision,
-        requestId: randomUUID(),
+        requestId: stopRequestId,
         turnId,
       });
       const [stop] = await nextCommands;
@@ -1087,6 +1088,9 @@ describe.skipIf(process.platform !== "darwin")(
       expect((await live()).status).toBe("idle");
       expect(received.map((row) => row.kind)).toEqual(["send", "stop"]);
       expect((await http(`/requests/${requestId}`)).body).toMatchObject({
+        completionObserved: true,
+      });
+      expect((await http(`/requests/${stopRequestId}`)).body).toMatchObject({
         completionObserved: true,
       });
     });

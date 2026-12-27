@@ -223,6 +223,7 @@ describe("managed command receipt retention", () => {
     observeManagedCommandCompletion(
       dir,
       "session",
+      "claude",
       { operation: "send", executionMode: "claude-managed" },
       { accepted: true, completed: true },
     );
@@ -253,6 +254,7 @@ describe("managed command receipt retention", () => {
     observeManagedCommandCompletion(
       dir,
       "session",
+      "claude",
       { operation: "send", executionMode: "claude-managed" },
       { accepted: true, completed: true, requestId: first },
     );
@@ -282,7 +284,7 @@ describe("managed command receipt retention", () => {
     };
     claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
     finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
-    observeManagedCommandCompletion(dir, "session", facts, {
+    observeManagedCommandCompletion(dir, "session", "antigravity", facts, {
       accepted: true,
       completed: true,
       requestId: "",
@@ -294,6 +296,46 @@ describe("managed command receipt retention", () => {
       ).toMatchObject({
         result: JSON.stringify({ accepted: true, completed: false, requestId: id }),
       });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("fails closed when a completion observation omits its execution mode", () => {
+    const { dir, file } = fixture();
+    const id = ids[0]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    observeManagedCommandCompletion(
+      dir,
+      "session",
+      "antigravity",
+      {
+        operation: "send",
+      } as Record<string, string>,
+      {
+        accepted: true,
+        completed: true,
+        requestId: id,
+      },
+    );
+    const database = new DatabaseSync(file);
+    try {
+      expect(
+        JSON.parse(
+          (
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id) as {
+              result: string;
+            }
+          ).result,
+        ).completed,
+      ).toBe(false);
     } finally {
       database.close();
     }
@@ -314,7 +356,7 @@ describe("managed command receipt retention", () => {
       finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
     }
     for (const requestId of [null, ids[6]!])
-      observeManagedCommandCompletion(dir, "session", facts, {
+      observeManagedCommandCompletion(dir, "session", "antigravity", facts, {
         accepted: true,
         completed: true,
         requestId,
@@ -354,13 +396,13 @@ describe("managed command receipt retention", () => {
     claimManagedCommand(dir, dshId, "session", "dsh", "dev-a", dshFacts);
     finishManagedCommand(dir, claudeId, { accepted: true, completed: false, requestId: claudeId });
     finishManagedCommand(dir, dshId, { accepted: true, completed: false, requestId: dshId });
-    observeManagedCommandCompletion(dir, "session", claudeFacts, {
+    observeManagedCommandCompletion(dir, "session", "claude", claudeFacts, {
       accepted: true,
       completed: true,
       requestId: "",
       turnId: "claude-turn",
     });
-    observeManagedCommandCompletion(dir, "session", dshFacts, {
+    observeManagedCommandCompletion(dir, "session", "dsh", dshFacts, {
       accepted: true,
       completed: true,
       requestId: null,
@@ -394,7 +436,7 @@ describe("managed command receipt retention", () => {
       claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
       finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
     }
-    observeManagedCommandCompletion(dir, "session", facts, {
+    observeManagedCommandCompletion(dir, "session", "claude", facts, {
       accepted: true,
       completed: true,
       requestId: "",

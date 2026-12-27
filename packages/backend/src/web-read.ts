@@ -279,8 +279,10 @@ export class WebReadRequests {
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeD4Session: this.antigravityD4SessionObservation.sink,
-      observeD4Write: this.antigravityD4SessionObservation.writeSink,
-      observeD4Root: this.antigravityD4SessionObservation.rootSink,
+      ...{
+        observeD4Write: this.antigravityD4SessionObservation.writeSink,
+        observeD4Root: this.antigravityD4SessionObservation.rootSink,
+      },
       observeTurn: (sessionId) => ({
         watchActivity: (attemptId) =>
           this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
@@ -403,7 +405,6 @@ export class WebReadRequests {
     this.#codex.closeDiscovery();
     return (this.#closing = this.#close());
   }
-
   async #close(): Promise<void> {
     const readerClosed = this.#codex.closeReader();
     const antigravityClosed = this.#antigravity.close();
@@ -424,11 +425,9 @@ export class WebReadRequests {
     const failed = results.find((result) => result.status === "rejected");
     if (failed?.status === "rejected") throw failed.reason;
   }
-
   #assertOpen(): void {
     if (this.#shuttingDown) throw new Error("backend-closing");
   }
-
   #runOperation<T>(run: () => Promise<T>): Promise<T> {
     if (this.#shuttingDown) return Promise.reject(new Error("backend-closing"));
     return trackRuntimeOperation(this.#operations, run);

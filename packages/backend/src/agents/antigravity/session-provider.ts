@@ -68,6 +68,7 @@ import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
 import * as shallowSupport from "../../sessions/antigravity-shallow-support";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { observeAttachRoot } from "./d4-root-writer";
 import { observeCreateRoot, observeFinalSendRoot } from "./d4-root-writer";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
@@ -1005,6 +1006,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       attachmentAuthority?.();
       if (repair) repair.verify(operation);
       else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
+      if (operation === "attach" && version.cliDatabaseIdentity)
+        observeAttachRoot(this.host, sessionId, workspaceId, nativeId, version.cliDatabaseIdentity);
     };
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(

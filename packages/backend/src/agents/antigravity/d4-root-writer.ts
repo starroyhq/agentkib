@@ -48,3 +48,22 @@ export function observeFinalSendRoot(
   const physical = record.idleCliVersion.cliDatabaseIdentity;
   if (physical) observeSendRoot(host, boot, request, record, physical);
 }
+export function observeAttachRoot(
+  host: AntigravitySessionHost,
+  session: string,
+  workspace: string,
+  nativeId: string,
+  physical: string,
+) {
+  observeD4RootWrite(
+    host.observeD4Root,
+    "attach",
+    host.runtimeBootId ?? "",
+    "managed-attachment",
+    workspace,
+    physical,
+    nativeId,
+    undefined,
+    session,
+  );
+}

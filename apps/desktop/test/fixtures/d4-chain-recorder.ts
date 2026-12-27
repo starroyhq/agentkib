@@ -94,6 +94,21 @@ const rootFields: (keyof D4RootEvidence)[] = [
   "workerDispatchCard",
   "leadTransferRevision",
 ];
+const identityFields: (keyof D4Identity)[] = [
+  "runtimeBootId",
+  "deviceId",
+  "workspaceId",
+  "executionMode",
+];
+const identityNodes = new Set<D4Node>([
+  "queue-admission",
+  "queue-item",
+  "request",
+  "dispatch-attempt",
+  "native-frame",
+  "receipt",
+  "settlement",
+]);
 
 function hash(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -106,6 +121,19 @@ function mismatch(
   actual: unknown,
 ): D4ChainReport["mismatches"][number] {
   return { node, field, expected, actual };
+}
+
+function validateNodeIdentity(
+  event: D4ChainEvent,
+  claim: D4ChainEvent,
+  mismatches: D4ChainReport["mismatches"],
+) {
+  for (const field of identityFields) {
+    const expected = claim[field];
+    const actual = event[field];
+    if (!actual) mismatches.push(mismatch(event.node, field, "present", actual));
+    else if (expected !== actual) mismatches.push(mismatch(event.node, field, expected, actual));
+  }
 }
 
 export class D4ChainRecorder {
@@ -165,7 +193,7 @@ export class D4ChainRecorder {
 
   recordQueueAdmission(
     root: D4ChainEvent,
-    input: { queueItemId: string; originRequestId: string; edition: string },
+    input: { queueItemId: string; originRequestId: string; edition: string } & Partial<D4Identity>,
   ) {
     return this.#append({
       node: "queue-admission",
@@ -176,10 +204,17 @@ export class D4ChainRecorder {
       originRequestId: input.originRequestId,
       status: "accepted",
       mutation: input.edition,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
-  recordQueueItem(admission: D4ChainEvent, input: { queueItemId: string; edition: string }) {
+  recordQueueItem(
+    admission: D4ChainEvent,
+    input: { queueItemId: string; edition: string } & Partial<D4Identity>,
+  ) {
     return this.#append({
       node: "queue-item",
       phase: "queue-item",
@@ -188,6 +223,10 @@ export class D4ChainRecorder {
       queueItemId: input.queueItemId,
       originRequestId: admission.originRequestId,
       mutation: input.edition,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
   }
 
@@ -467,27 +506,17 @@ export class D4ChainRecorder {
       const linkedRequest =
         request?.requestId ??
         events.find((event) => event.node === "queue-admission")?.originRequestId;
+      for (const field of identityFields)
+        if (!preparedClaim[field])
+          mismatches.push(mismatch("prepared-claim", field, "present", preparedClaim[field]));
       if (!preparedClaim.requestId)
         mismatches.push(mismatch("prepared-claim", "requestId", "present", undefined));
       else if (linkedRequest && preparedClaim.requestId !== linkedRequest)
         mismatches.push(
           mismatch("prepared-claim", "requestId", linkedRequest, preparedClaim.requestId),
         );
-      for (const event of events.filter(
-        (item) => item.node !== "intent" && item.node !== "prepared-claim",
-      )) {
-        for (const field of [
-          "runtimeBootId",
-          "deviceId",
-          "workspaceId",
-          "executionMode",
-        ] as const) {
-          const expectedValue = preparedClaim[field];
-          const actualValue = event[field];
-          if (actualValue !== undefined && expectedValue !== actualValue)
-            mismatches.push(mismatch(event.node, field, expectedValue, actualValue));
-        }
-      }
+      for (const event of events)
+        if (identityNodes.has(event.node)) validateNodeIdentity(event, preparedClaim, mismatches);
     }
     for (const event of events.filter((item) =>
       ["request", "dispatch-attempt", "native-frame", "receipt", "settlement"].includes(item.node),

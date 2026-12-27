@@ -17,7 +17,7 @@ const root: AntigravityD4Root = {
 };
 
 function identity(requestId: string, overrides: Partial<typeof root> = {}) {
-  return { requestId, ...root, ...overrides };
+  return { requestId, ...root, executionMode: "antigravity-acp-managed", ...overrides };
 }
 
 function healthy(status: "accepted" | "unknown" = "accepted") {

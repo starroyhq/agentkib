@@ -160,6 +160,10 @@ export class AntigravityD4ChainAdapter {
     const request = this.recorder.recordRequest(root, {
       requestId: input.requestId,
       payloadHash: input.payloadHash ?? intent.payloadHash!,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
     this.#request = request;
     this.#appendGate({
@@ -185,6 +189,10 @@ export class AntigravityD4ChainAdapter {
       requestId: input.requestId,
       frameId: input.frameId,
       payloadHash: input.payloadHash ?? intent.payloadHash!,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
     this.#frame = frame;
     this.#appendGate({ gate: "prompt", ...input, status: "native-frame" });
@@ -210,6 +218,10 @@ export class AntigravityD4ChainAdapter {
       frameId: input.frameId,
       payloadHash: input.payloadHash ?? this.#intent!.payloadHash,
       status: input.status,
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
     this.#receipt = receipt;
     this.#appendGate({ gate: "receipt", ...input });
@@ -234,6 +246,10 @@ export class AntigravityD4ChainAdapter {
       requestId: input.requestId,
       status: input.status,
       ...(input.queueItemId ? { queueItemId: input.queueItemId } : {}),
+      runtimeBootId: input.runtimeBootId,
+      deviceId: input.deviceId,
+      workspaceId: input.workspaceId,
+      executionMode: input.executionMode,
     });
     this.#appendGate({ gate: "settlement", ...input });
     return settlement;

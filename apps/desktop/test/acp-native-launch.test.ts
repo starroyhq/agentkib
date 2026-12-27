@@ -268,6 +268,12 @@ describe("ACP launch boundary", () => {
       const home = path.join(dataDir, "isolated home");
       const authBase = path.join(home, ".gemini");
       mkdirSync(authBase, { recursive: true });
+      mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
+      writeFileSync(
+        path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
+        "fixture-token",
+        { mode: 0o600 },
+      );
       const environment = {
         HOME: home,
         USERPROFILE: home,
@@ -285,6 +291,10 @@ describe("ACP launch boundary", () => {
       const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
         throw new Error("stop at the native launch boundary");
       });
+      const supply = vi.spyOn(
+        await import("../../../packages/backend/src/agents/antigravity/auth-supply"),
+        "supplyAntigravitySlotCredential",
+      );
       try {
         const owner = antigravitySharedProcess({
           dataDir,
@@ -302,6 +312,10 @@ describe("ACP launch boundary", () => {
         expect(login).toBe(environment);
         expect(environment.HOME).toBe(home);
         expect(path.dirname(slot)).toBe(path.join(dataDir, "antigravity", "shared-slots"));
+        expect(supply).toHaveBeenCalledWith(authBase, slot);
+        expect(readFileSync(path.join(slot, "antigravity-oauth-token-unified"), "utf8")).toBe(
+          "fixture-token",
+        );
         expect(args).toEqual([
           "acp",
           "--gemini-dir",

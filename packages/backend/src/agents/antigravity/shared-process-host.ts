@@ -7,6 +7,7 @@ import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
 import { AntigravityAcp } from "./antigravity-acp";
+import { supplyAntigravitySlotCredential } from "./auth-supply";
 import {
   acquireAntigravityAuthOwnershipLease,
   antigravityProcessGroupGone,
@@ -86,6 +87,7 @@ const host: AntigravitySharedProcessHost = {
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
+    // mutation: omit the credential supply
     const ticket = await prepareAntigravityControlLaunch(
       executable,
       launchRevision,

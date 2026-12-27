@@ -1439,40 +1439,75 @@ it("observes committed control and refusal settlements from the provider entry",
   }
 });
 
-it("keeps a real claim receipt mismatched and unaltered after requestId mutation", async () => {
+it("keeps a real claim receipt mismatched after production requestId mutation", async () => {
   const f = fixture();
   const originalRequestId = randomUUID();
-  const created = await f.create(originalRequestId);
-  await f.finishTurn(created.sessionId);
-  const database = openManagedLedger(f.data, true)!;
-  onTestFinished(() => database.close());
   const replacementRequestId = randomUUID();
-  const before = database
-    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
-    .get(originalRequestId) as
-    | { session_id: string; phase: string; result: string; evidence: string }
-    | undefined;
-  expect(before).toMatchObject({ session_id: `antigravity-create:${originalRequestId}` });
-  expect(
-    database
-      .prepare("UPDATE managed_commands SET request_id=? WHERE request_id=?")
-      .run(replacementRequestId, originalRequestId).changes,
-  ).toBe(1);
-
-  expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
-  const replacementReceipt = f.receipt(replacementRequestId);
-  expect(replacementReceipt).toMatchObject({ found: true, requestId: replacementRequestId });
-  expect(replacementReceipt).toHaveProperty("ack.requestId", originalRequestId);
-  const after = database
-    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
-    .get(replacementRequestId) as typeof before;
-  expect(after).toMatchObject({
-    session_id: before!.session_id,
-    phase: before!.phase,
-    result: before!.result,
-    evidence: before!.evidence,
-  });
+  const realClaimManagedCommand = managedLedger.claimManagedCommand;
+  const claim = vi
+    .spyOn(managedLedger, "claimManagedCommand")
+    .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
+      realClaimManagedCommand(
+        dataDir,
+        requestId === originalRequestId ? replacementRequestId : requestId,
+        sessionId,
+        fingerprint,
+        deviceId,
+        evidence,
+      ),
+    );
+  try {
+    await expect(f.create(originalRequestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(claim).toHaveBeenCalledWith(
+      f.data,
+      originalRequestId,
+      expect.any(String),
+      expect.any(String),
+      deviceId,
+      expect.objectContaining({ operation: "create" }),
+    );
+    expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
+    expect(f.receipt(replacementRequestId)).toMatchObject({
+      found: true,
+      requestId: replacementRequestId,
+      status: "unknown",
+    });
+  } finally {
+    claim.mockRestore();
+  }
 });
+
+it.each(["device", "session", "runtime"] as const)(
+  "keeps a production receipt untrusted after %s claim identity mutation",
+  async (kind) => {
+    const f = fixture();
+    const requestId = randomUUID();
+    const realClaimManagedCommand = managedLedger.claimManagedCommand;
+    vi.spyOn(managedLedger, "claimManagedCommand").mockImplementation(
+      (dataDir, claimedRequestId, sessionId, fingerprint, claimedDeviceId, evidence) =>
+        realClaimManagedCommand(
+          dataDir,
+          claimedRequestId,
+          kind === "session" ? `${sessionId}-mismatch` : sessionId,
+          fingerprint,
+          kind === "device" ? `${claimedDeviceId}-mismatch` : claimedDeviceId,
+          kind === "runtime" ? { ...evidence, runtimeBootId: "mismatch" } : evidence,
+        ),
+    );
+    try {
+      const created = await f.create(requestId);
+      expect(created.controlOutcome).toBe("unknown");
+      const receipt = f.receipt(requestId);
+      expect(receipt).toMatchObject({ found: kind !== "device" ? true : false, requestId });
+      if (kind !== "device") expect(receipt).not.toMatchObject({ status: "accepted" });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it.each([
   ["replace", "native-store-unverified"],
@@ -1537,6 +1572,46 @@ it.each([
   ).resolves.toMatchObject({ status: "blocked", blocker: { reason } });
   expect(recovery).toHaveBeenCalledTimes(2);
   expect(f.writes).toEqual(frames);
+});
+
+it("keeps an earlier same-session request fenced when production settlement is retargeted", async () => {
+  const f = fixture();
+  const firstRequestId = randomUUID();
+  const first = await f.create(firstRequestId);
+  await f.finishTurn(first.sessionId);
+  const secondRequestId = randomUUID();
+  const realFinishManagedCommand = managedLedger.finishManagedCommand;
+  vi.spyOn(managedLedger, "finishManagedCommand").mockImplementation((dataDir, requestId, result) =>
+    realFinishManagedCommand(
+      dataDir,
+      requestId === secondRequestId ? firstRequestId : requestId,
+      result,
+    ),
+  );
+  try {
+    const live = await f.live(first.sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "send",
+        sessionId: first.sessionId,
+        requestId: secondRequestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Retargeted production settlement probe",
+      }),
+    ).resolves.toMatchObject({ accepted: true, requestId: secondRequestId });
+    await f.finishTurn(first.sessionId);
+    expect(f.receipt(firstRequestId)).toMatchObject({ found: true, status: "accepted" });
+    expect(f.receipt(secondRequestId)).toMatchObject({
+      found: true,
+      requestId: secondRequestId,
+      status: "unknown",
+    });
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 it("withholds a delayed local admission blocker after the Worker is removed", async () => {

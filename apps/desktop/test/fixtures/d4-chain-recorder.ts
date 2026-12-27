@@ -58,6 +58,7 @@ export type D4ChainEvent = Readonly<{
   mutation?: string;
   rootEvidence?: Partial<D4RootEvidence>;
   runtimeBootId?: string;
+  fingerprint?: string;
   deviceId?: string;
   workspaceId?: string;
   executionMode?: string;
@@ -65,7 +66,7 @@ export type D4ChainEvent = Readonly<{
 
 type D4Identity = Pick<
   D4ChainEvent,
-  "runtimeBootId" | "deviceId" | "workspaceId" | "executionMode"
+  "runtimeBootId" | "fingerprint" | "deviceId" | "workspaceId" | "executionMode"
 >;
 
 export type D4ChainReport = Readonly<{
@@ -128,7 +129,8 @@ function validateNodeIdentity(
   claim: D4ChainEvent,
   mismatches: D4ChainReport["mismatches"],
 ) {
-  for (const field of identityFields) {
+  const fields = claim.fingerprint ? [...identityFields, "fingerprint" as const] : identityFields;
+  for (const field of fields) {
     const expected = claim[field];
     const actual = event[field];
     if (!actual) mismatches.push(mismatch(event.node, field, "present", actual));
@@ -161,6 +163,7 @@ export class D4ChainRecorder {
     intent: D4Intent,
     input: {
       requestId?: string;
+      fingerprint?: string;
       runtimeBootId?: string;
       deviceId?: string;
       workspaceId?: string;
@@ -172,6 +175,7 @@ export class D4ChainRecorder {
       phase: "prepared-claim",
       intentId: intent.intentId,
       requestId: input.requestId,
+      fingerprint: input.fingerprint,
       runtimeBootId: input.runtimeBootId,
       deviceId: input.deviceId,
       workspaceId: input.workspaceId,
@@ -460,13 +464,15 @@ export class D4ChainRecorder {
 
     const root = events.find((event) => event.node === "d-root");
     if (preparedClaim) {
-      for (const field of [
+      const requiredClaimFields = [
         "requestId",
         "runtimeBootId",
         "deviceId",
         "workspaceId",
         "executionMode",
-      ] as const) {
+        ...(preparedClaim.fingerprint ? ["fingerprint"] : []),
+      ] as const;
+      for (const field of requiredClaimFields) {
         if (!preparedClaim[field])
           mismatches.push(mismatch("prepared-claim", field, "present", undefined));
       }

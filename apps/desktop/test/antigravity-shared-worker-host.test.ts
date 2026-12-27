@@ -82,6 +82,11 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
+  installManagedClaimObserver,
+  type ManagedClaimObservation,
+} from "../../../packages/backend/src/managed/d4-claim-observer";
+import { D4ChainRecorder } from "./fixtures/d4-chain-recorder";
+import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
@@ -1092,6 +1097,192 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
     new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
   ]);
   expect(exitSettlement).toBe("rejected");
+});
+
+it("feeds D4 prepared claims from the production create and control ledger paths", async () => {
+  const f = fixture();
+  const observations: ManagedClaimObservation[] = [];
+  const restore = installManagedClaimObserver((observation) => observations.push(observation));
+  try {
+    const createRequestId = randomUUID();
+    const created = await f.create(createRequestId);
+    expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+    const createClaim = observations.find(({ requestId }) => requestId === createRequestId);
+    expect(createClaim).toMatchObject({
+      requestId: createRequestId,
+      sessionId: `antigravity-create:${createRequestId}`,
+      fingerprint: expect.any(String),
+      deviceId,
+      phase: "prepared",
+      evidence: {
+        operation: "create",
+        workspaceId,
+        runtimeBootId: expect.any(String),
+        executionMode: "antigravity-acp-managed",
+      },
+    });
+
+    const recorder = new D4ChainRecorder();
+    const intent = recorder.recordIntent({
+      intentId: createRequestId,
+      action: "direct-send",
+      payload: "Synthetic first turn",
+    });
+    recorder.recordPreparedClaim(intent, {
+      requestId: createClaim!.requestId,
+      fingerprint: createClaim!.fingerprint,
+      runtimeBootId: String(createClaim!.evidence.runtimeBootId),
+      deviceId: createClaim!.deviceId,
+      workspaceId: String(createClaim!.evidence.workspaceId),
+      executionMode: String(createClaim!.evidence.executionMode),
+    });
+    expect(recorder.events(createRequestId)).toHaveLength(2);
+    await f.finishTurn(created.sessionId);
+
+    const live = await f.live(created.sessionId);
+    const controlRequestId = randomUUID();
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId: created.sessionId,
+          requestId: controlRequestId,
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Second real control turn",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true });
+    const controlClaim = observations.find(({ requestId }) => requestId === controlRequestId);
+    expect(controlClaim).toMatchObject({
+      requestId: controlRequestId,
+      sessionId: created.sessionId,
+      fingerprint: expect.any(String),
+      deviceId,
+      phase: "prepared",
+      evidence: {
+        operation: "send",
+        workspaceId,
+        runtimeBootId: live.runtimeBootId,
+        executionMode: "antigravity-acp-managed",
+      },
+    });
+    await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
+});
+
+it("uses every production claim identity field in later D4 identity checks", async () => {
+  const f = fixture();
+  const observations: ManagedClaimObservation[] = [];
+  const restore = installManagedClaimObserver((observation) => observations.push(observation));
+  try {
+    const requestId = randomUUID();
+    const created = await f.create(requestId);
+    const claim = observations.find(({ requestId: observed }) => observed === requestId);
+    expect(claim).toBeDefined();
+    const identity = {
+      requestId,
+      fingerprint: claim!.fingerprint,
+      runtimeBootId: String(claim!.evidence.runtimeBootId),
+      deviceId: claim!.deviceId,
+      workspaceId: String(claim!.evidence.workspaceId),
+      executionMode: String(claim!.evidence.executionMode),
+    };
+    const assertMismatch = (field: keyof typeof identity) => {
+      const recorder = new D4ChainRecorder();
+      const intent = recorder.recordIntent({
+        intentId: requestId,
+        action: "direct-send",
+        payload: "D4 identity guard probe",
+      });
+      const prepared = recorder.recordPreparedClaim(intent, {
+        ...identity,
+      });
+      const root = recorder.recordRoot(intent, {
+        rootId: created.sessionId,
+        evidence: {
+          serialQueueBound: "claim-probe",
+          physicalRoot: "claim-probe",
+          workerDispatchCard: "claim-probe",
+          leadTransferRevision: "claim-probe",
+        },
+      });
+      const request = recorder.recordRequest(root, {
+        payloadHash: intent.payloadHash,
+        ...identity,
+      });
+      const frameIdentity = { ...identity, [field]: `${identity[field]}-mismatch` };
+      const frame = recorder.recordNativeFrame(request, {
+        frameId: "claim-probe-frame",
+        payloadHash: intent.payloadHash,
+        ...frameIdentity,
+      });
+      recorder.recordReceipt(frame, {
+        frameId: frame.frameId,
+        payloadHash: intent.payloadHash,
+        status: "unknown",
+        ...frameIdentity,
+      });
+      const report = recorder.assertChain(requestId, { terminal: "unknown" });
+      expect(prepared.fingerprint).toBe(identity.fingerprint);
+      expect(report.ok).toBe(false);
+      expect(report.mismatches).toEqual(
+        expect.arrayContaining([expect.objectContaining({ node: "native-frame", field })]),
+      );
+    };
+    for (const field of [
+      "requestId",
+      "fingerprint",
+      "runtimeBootId",
+      "deviceId",
+      "workspaceId",
+    ] as const)
+      assertMismatch(field);
+    await f.finishTurn(created.sessionId);
+  } finally {
+    restore();
+  }
+});
+
+it("keeps a real claim receipt mismatched and unaltered after requestId mutation", async () => {
+  const f = fixture();
+  const originalRequestId = randomUUID();
+  const created = await f.create(originalRequestId);
+  await f.finishTurn(created.sessionId);
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  const replacementRequestId = randomUUID();
+  const before = database
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(originalRequestId) as
+    | { session_id: string; phase: string; result: string; evidence: string }
+    | undefined;
+  expect(before).toMatchObject({ session_id: `antigravity-create:${originalRequestId}` });
+  expect(
+    database
+      .prepare("UPDATE managed_commands SET request_id=? WHERE request_id=?")
+      .run(replacementRequestId, originalRequestId).changes,
+  ).toBe(1);
+
+  expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
+  const replacementReceipt = f.receipt(replacementRequestId);
+  expect(replacementReceipt).toMatchObject({ found: true, requestId: replacementRequestId });
+  expect(replacementReceipt).toHaveProperty("ack.requestId", originalRequestId);
+  const after = database
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(replacementRequestId) as typeof before;
+  expect(after).toMatchObject({
+    session_id: before!.session_id,
+    phase: before!.phase,
+    result: before!.result,
+    evidence: before!.evidence,
+  });
 });
 
 it.each([

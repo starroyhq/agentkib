@@ -6,7 +6,8 @@ import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
 import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
-import { AntigravityAcp } from "./antigravity-acp";
+import { AntigravityAcp, AcpUndispatchedError } from "./antigravity-acp";
+import { supplyAntigravitySlotCredential } from "./auth-supply";
 import {
   acquireAntigravityAuthOwnershipLease,
   antigravityProcessGroupGone,
@@ -86,6 +87,8 @@ const host: AntigravitySharedProcessHost = {
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
+    if (!supplyAntigravitySlotCredential(authBase, slotDir))
+      throw new AcpUndispatchedError("antigravity-login-required");
     const ticket = await prepareAntigravityControlLaunch(
       executable,
       launchRevision,

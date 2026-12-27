@@ -31,6 +31,7 @@ import { AntigravityActivityHistory } from "./activity-evidence";
 import { traceAntigravitySharedProcess } from "./admission-trace";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
+import { clearAntigravitySlotCredential } from "./auth-supply";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
@@ -867,6 +868,7 @@ export class AntigravitySharedProcess {
             throw unavailable();
         }
         if (this.#current === connection) this.#current = undefined;
+        if (lease) clearAntigravitySlotCredential(antigravitySharedSlotPath(dataDir, lease.slotId));
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
         retirementConfirmed = true;

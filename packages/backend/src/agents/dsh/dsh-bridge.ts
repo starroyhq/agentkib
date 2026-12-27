@@ -3673,12 +3673,20 @@ export class DshBridge {
   #observeStoppedTurn(nativeId: string, turn: number): void {
     const id = this.options.sessionId(nativeId);
     const turnId = turnIdOf(turn);
+    const runtime = this.#controlRuntime(nativeId);
     // An early history read must not resolve a receipt still being written by its dispatch.
-    if (!turnId || this.#ids.get(id) !== nativeId || this.#inflight.has(id)) return;
+    if (!turnId || !runtime || this.#ids.get(id) !== nativeId || this.#inflight.has(id)) return;
     observeManagedCommandCompletion(
       this.options.dataDir,
       id,
-      { operation: "stop", nativeId, turnId, stopGuard: "turn-scoped" },
+      {
+        operation: "stop",
+        executionMode: "dsh-follower",
+        nativeId,
+        runtimeId: runtime.runtimeId,
+        turnId,
+        stopGuard: "turn-scoped",
+      },
       { ...this.#result(id, "", "accepted"), turnId },
     );
   }

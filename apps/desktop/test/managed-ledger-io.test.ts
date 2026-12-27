@@ -271,6 +271,148 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("keeps AGY receipts fenced when the native completion has no request id", () => {
+    const { dir, file } = fixture();
+    const id = ids[0]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    observeManagedCommandCompletion(dir, "session", facts, {
+      accepted: true,
+      completed: true,
+      requestId: "",
+    });
+    const database = new DatabaseSync(file);
+    try {
+      expect(
+        database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id),
+      ).toMatchObject({
+        result: JSON.stringify({ accepted: true, completed: false, requestId: id }),
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("keeps AGY receipts fenced for NULL and mismatched request ids", () => {
+    const { dir, file } = fixture();
+    const first = ids[4]!;
+    const second = ids[5]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+    };
+    for (const id of [first, second]) {
+      claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+      finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    }
+    for (const requestId of [null, ids[6]!])
+      observeManagedCommandCompletion(dir, "session", facts, {
+        accepted: true,
+        completed: true,
+        requestId,
+      });
+    const database = new DatabaseSync(file);
+    try {
+      const rows = database
+        .prepare(
+          "SELECT result FROM managed_commands WHERE request_id IN (?,?) ORDER BY request_id",
+        )
+        .all(first, second) as Array<{ result: string }>;
+      expect(rows.map((row) => JSON.parse(row.result).completed)).toEqual([false, false]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("uses one unique Claude or DSH native evidence match for legacy empty request ids", () => {
+    const { dir, file } = fixture();
+    const claudeId = ids[0]!;
+    const dshId = ids[1]!;
+    const claudeFacts = {
+      operation: "stop",
+      executionMode: "claude-follower",
+      nativeId: "claude-native",
+      turnId: "claude-turn",
+    };
+    const dshFacts = {
+      operation: "stop",
+      executionMode: "dsh-follower",
+      nativeId: "dsh-native",
+      runtimeId: "dsh-runtime",
+      turnId: "dsh-turn",
+      stopGuard: "turn-scoped",
+    };
+    claimManagedCommand(dir, claudeId, "session", "claude", "dev-a", claudeFacts);
+    claimManagedCommand(dir, dshId, "session", "dsh", "dev-a", dshFacts);
+    finishManagedCommand(dir, claudeId, { accepted: true, completed: false, requestId: claudeId });
+    finishManagedCommand(dir, dshId, { accepted: true, completed: false, requestId: dshId });
+    observeManagedCommandCompletion(dir, "session", claudeFacts, {
+      accepted: true,
+      completed: true,
+      requestId: "",
+      turnId: "claude-turn",
+    });
+    observeManagedCommandCompletion(dir, "session", dshFacts, {
+      accepted: true,
+      completed: true,
+      requestId: null,
+      turnId: "dsh-turn",
+    });
+    const database = new DatabaseSync(file);
+    try {
+      const rows = database
+        .prepare(
+          "SELECT request_id,result FROM managed_commands WHERE request_id IN (?,?) ORDER BY request_id",
+        )
+        .all(claudeId, dshId) as Array<{ request_id: string; result: string }>;
+      expect(rows).toHaveLength(2);
+      expect(rows.map((row) => JSON.parse(row.result).completed)).toEqual([true, true]);
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects a legacy empty id when native evidence is shared by two commands", () => {
+    const { dir, file } = fixture();
+    const first = ids[2]!;
+    const second = ids[3]!;
+    const facts = {
+      operation: "stop",
+      executionMode: "claude-follower",
+      nativeId: "claude-native",
+      turnId: "same-turn",
+    };
+    for (const id of [first, second]) {
+      claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+      finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    }
+    observeManagedCommandCompletion(dir, "session", facts, {
+      accepted: true,
+      completed: true,
+      requestId: "",
+      turnId: "same-turn",
+    });
+    const database = new DatabaseSync(file);
+    try {
+      const rows = database
+        .prepare(
+          "SELECT result FROM managed_commands WHERE request_id IN (?,?) ORDER BY request_id",
+        )
+        .all(first, second) as Array<{ result: string }>;
+      expect(rows.map((row) => JSON.parse(row.result).completed)).toEqual([false, false]);
+    } finally {
+      database.close();
+    }
+  });
+
   it("skips settled-looking contradictions before the batch limit and still prunes a historical receipt", () => {
     const { dir, file } = fixture();
     const blocked = [

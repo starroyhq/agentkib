@@ -11,6 +11,7 @@ import {
   type WorkerAdmissionDeadline,
 } from "./worker-admission-clock";
 import { workerContinuation } from "./worker-continue";
+import { hasUnknownWorkerCommand } from "./worker-unknown-preservation";
 import { workerNoticeView } from "./worker-notice";
 import { sameWorker } from "./worker-reads";
 
@@ -88,9 +89,9 @@ export async function leadOverview(
           ...(eligibility && { eligibility }),
           ...(enabled &&
             lanes.personSend && {
-              continuation: await workerContinuation(registry, lanes, lead, lane, live).catch(
-                () => null,
-              ),
+              continuation: hasUnknownWorkerCommand(registry.dataDir, lane.sessionId)
+                ? null
+                : await workerContinuation(registry, lanes, lead, lane, live).catch(() => null),
             }),
           title: lane.title,
           lastReportAt: lane.lastReport?.at ?? null,

@@ -36,6 +36,7 @@ type Response = {
   requestId?: string;
   controlOutcome: WorkerControlOutcome;
   outcome?: "unknown";
+  unknownSince?: number;
   reason?: RemoteErrorCode;
   reasonDetail?: RemoteErrorCode;
 };

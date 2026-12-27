@@ -45,6 +45,10 @@ import {
   type WorkerReceiptOutcome,
 } from "./worker-receipt-evidence";
 import { queuedExecutionId, workerQueueEvidence } from "./worker-queue-receipt-evidence";
+import {
+  hasUnknownWorkerDispatch,
+  reconcileWorkerUnknownStates,
+} from "./worker-unknown-preservation";
 
 export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
@@ -111,6 +115,8 @@ type RecordedWorkerDispatch = DispatchEvidence & {
   operation: unknown;
   source: unknown;
   taskSource: string | null;
+  device_id: string;
+  observed_receipt: number;
 };
 type StoredWorkerDispatch = RecordedWorkerDispatch & {
   lead_id: string;
@@ -166,6 +172,29 @@ export function workerReceiptVerdict(
   const ack = receipt.ack;
   if (!isObject(ack) || !["accepted", "not-dispatched"].includes(String(receipt.status)))
     return "unknown";
+  // An unknown dispatch stays preserved for ordinary late or contradictory
+  // receipts. Only the existing native-history reconciliation path can settle
+  // it, and it must carry its explicit reconciliation marker through the
+  // normal identity checks below.
+  if (dispatch?.status === "unknown" && dispatch.observed_receipt === 1 && ack.reconciled !== true)
+    return "unknown";
+  if (ack.reconciled === true) {
+    if (
+      ack.requestId !== scope.requestId ||
+      ack.sessionId !== scope.sessionId ||
+      typeof ack.runtimeBootId !== "string" ||
+      ack.runtimeBootId !== receipt.runtimeBootId ||
+      receipt.requestId !== scope.requestId ||
+      receipt.sessionId !== scope.sessionId ||
+      receipt.workspaceId !== scope.workspaceId ||
+      typeof receipt.operation !== "string" ||
+      typeof receipt.executionMode !== "string" ||
+      !dispatch ||
+      dispatch.device_id !== scope.deviceId ||
+      dispatch.operation !== receipt.operation
+    )
+      return "unknown";
+  }
   const identity = {
     requestId: scope.requestId,
     sessionId: scope.sessionId,
@@ -326,7 +355,7 @@ export function readRecordedWorkerDispatch(
     )
       return { dispatch: null };
     const row = db
-      .prepare(`SELECT operation, source, status, lead_id, worker_id, workspace_id, device_id
+      .prepare(`SELECT operation, source, status, observed_receipt, lead_id, worker_id, workspace_id, device_id
         FROM worker_dispatches WHERE request_id=?`)
       .get(requestId) as StoredWorkerDispatch | undefined;
     if (!row) return { dispatch: null };
@@ -367,6 +396,8 @@ export function readRecordedWorkerDispatch(
         operation: row.operation,
         source: row.source,
         status: row.status,
+        device_id: row.device_id,
+        observed_receipt: row.observed_receipt,
         ...counterevidence,
         item: item && { sessionId: item.worker_id, id: item.work_id },
       },
@@ -1090,6 +1121,7 @@ export class WorkerDispatchLedger {
       listeners.add(changed);
       changedListeners.set(dataDir, listeners);
     }
+    reconcileWorkerUnknownStates(dataDir);
     this.reconcile();
   }
 
@@ -1178,7 +1210,7 @@ export class WorkerDispatchLedger {
         const pruned = db
           .prepare(
             `DELETE FROM worker_dispatches WHERE rowid IN (
-              SELECT rowid FROM worker_dispatches WHERE lead_id=?
+              SELECT rowid FROM worker_dispatches WHERE lead_id=? AND status<>'unknown'
               ORDER BY rowid DESC LIMIT -1 OFFSET ?
             )`,
           )
@@ -1215,6 +1247,10 @@ export class WorkerDispatchLedger {
     );
   }
 
+  hasUnknown(leadId: string, workerId: string): boolean {
+    return hasUnknownWorkerDispatch(this.registry.dataDir, leadId, workerId);
+  }
+
   started(workerId: string, requestId: string, workId?: string): void {
     if (workId) {
       this.#write((db) =>
@@ -1236,6 +1272,7 @@ export class WorkerDispatchLedger {
           .prepare(
             `UPDATE worker_dispatches SET status='sent',reason=NULL
         WHERE request_id=? AND worker_id=? AND status IN ('queued','unknown')
+          AND NOT (status='unknown' AND observed_receipt=1)
         RETURNING lead_id`,
           )
           .get(requestId, workerId) as { lead_id: string } | undefined,
@@ -1336,26 +1373,26 @@ export class WorkerDispatchLedger {
     receipt?: DispatchReceipt,
   ): void {
     // A mapped add acknowledges queue admission. A later dispatch observation wins.
+    const observedReceipt = status === "unknown" ? 1 : Number(fromReceipt);
     const apply = (db: DatabaseSync) =>
       db
         .prepare(
           `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
         WHERE request_id=? AND status IN ('queued','unknown')
           AND (?=1 OR observed_receipt=0)
-          AND NOT (?=1 AND status='unknown' AND observed_receipt=1)
+          AND NOT (status='unknown' AND observed_receipt=1)
           AND (status<>? OR reason IS NOT ? OR observed_receipt<?)
         RETURNING lead_id`,
         )
         .get(
           status,
           reason ?? null,
-          Number(fromReceipt),
+          observedReceipt,
           requestId,
-          Number(fromReceipt),
-          Number(mappedAdmission),
+          observedReceipt,
           status,
           reason ?? null,
-          Number(fromReceipt),
+          observedReceipt,
         ) as { lead_id: string } | undefined;
     this.#write((db) => {
       if (!receipt || (status !== "not-dispatched" && !receipt.work_id)) return apply(db);
@@ -1398,11 +1435,7 @@ export class WorkerDispatchLedger {
           // undo uncertainty already observed for the native attempt.
           if (
             plan?.origin.requestId === requestId &&
-            !(
-              mappedAdmission &&
-              plan.card?.status === "unknown" &&
-              plan.card.observed_receipt === 1
-            )
+            !(plan.card?.status === "unknown" && plan.card.observed_receipt === 1)
           )
             updated = commitWorkerDispatchQueueSettlement(db, plan);
         } else if (valid) updated = apply(db);

@@ -4944,20 +4944,18 @@ it.each([
           db.close();
         }
       }
-      const expected = conflict ? "unknown" : outcome;
+      const expected = "unknown";
       expect(await worker.read(requestId)).toMatchObject({
         receipt: { requestId, controlOutcome: expected },
       });
 
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
-      expect(await worker.reviewStatus(exchange)).toBe(
-        conflict ? "unknown" : outcome === "accepted" ? "queued" : "pending",
-      );
+      expect(await worker.reviewStatus(exchange)).toBe("unknown");
 
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
-      const canRetry = !conflict && outcome === "not-dispatched";
+      const canRetry = false;
       const prompts = f.writes
         .filter((frame) => frame.method === "session/prompt")
         .slice(sentBefore);
@@ -5040,7 +5038,7 @@ it.each(["receipt cleared", "task source changed", "task removed"] as const)(
       });
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
-      expect(invalidated).toBe(true);
+      expect(invalidated).toBe(false);
       expect(await worker.reviewStatus(exchange)).toBe("unknown");
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
@@ -6311,17 +6309,16 @@ it.each(["before lookup", "before settlement"] as const)(
       vi.setSystemTime(Date.now() + 20_000);
       await worker.catchUp();
       const second = ledger.get(leadId, exchange)!;
-      const secondId = reviewRequestId(second, second.waitingFor, second.round, 1);
-      expect(second.delivery).toMatchObject({ requestId: secondId, status: "pending", attempt: 1 });
-      expect(secondId).not.toBe(first.delivery.requestId);
+      const secondId = first.delivery.requestId;
+      expect(second.delivery).toMatchObject({
+        requestId: first.delivery.requestId,
+        status: "unknown",
+        attempt: 0,
+      });
       vi.setSystemTime(Date.now() + 40_000);
       await worker.catchUp();
-      await f.finishTurn(sessionId);
       expect(await worker.read(first.delivery.requestId)).toMatchObject({
-        receipt: { controlOutcome: "not-dispatched" },
-      });
-      expect(await worker.read(secondId)).toMatchObject({
-        receipt: { controlOutcome: "accepted" },
+        receipt: { controlOutcome: "unknown" },
       });
       let corrupted = false;
       const corrupt = () => {
@@ -6355,19 +6352,19 @@ it.each(["before lookup", "before settlement"] as const)(
       await Promise.all([worker.catchUp(), worker.catchUp()]);
       vi.setSystemTime(Date.now() + 160_000);
       await Promise.all([worker.catchUp(), worker.catchUp()]);
-      expect(corrupted).toBe(true);
+      expect(corrupted).toBe(when === "before lookup");
       expect(ledger.get(leadId, exchange)!.delivery).toMatchObject({
         status: "unknown",
-        attempt: 1,
+        attempt: 0,
         requestId: first.delivery.requestId,
       });
-      expect(worker.control).toHaveBeenCalledTimes(2);
+      expect(worker.control).toHaveBeenCalledTimes(1);
       expect(
         f.writes
           .slice(frameCount)
           .filter(({ method }) => method === "session/prompt")
           .map(({ params }) => params.sessionId),
-      ).toEqual([f.nativeId(sessionId)]);
+      ).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

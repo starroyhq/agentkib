@@ -1,0 +1,227 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../managed-ledger";
+
+export type WorkerUnknownState = "unknown-unproven" | "unknown-fenced";
+
+type JsonRecord = Record<string, unknown>;
+
+function record(value: string | null): JsonRecord {
+  if (!value) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as JsonRecord)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function timestamp(value: unknown, defaultValue: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : defaultValue;
+}
+
+function workerUnknownSince(current: JsonRecord, now: number): number {
+  return timestamp(current.unknownSince, now);
+}
+
+function unknownResult(current: JsonRecord, reason: string | undefined, now: number): JsonRecord {
+  return {
+    ...current,
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    outcome: "unknown",
+    reason: reason || "control-outcome-unconfirmed",
+    unknownSince: workerUnknownSince(current, now),
+    workerUnknownPreserved: true,
+  };
+}
+
+/** Keep an existing command row explicitly unknown without adding a table or changing its phase. */
+export function preserveWorkerUnknown(
+  dataDir: string,
+  requestId: string,
+  reason?: string,
+  now = Date.now(),
+): { unknownSince: number } | undefined {
+  const database = openManagedLedger(dataDir, false, 0);
+  if (!database) return;
+  try {
+    beginManagedLedgerWrite(database);
+    const row = database
+      .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+      .get(requestId) as { result: string | null } | undefined;
+    if (!row) {
+      database.exec("COMMIT");
+      return;
+    }
+    const next = unknownResult(record(row.result), reason, now);
+    database
+      .prepare(
+        "UPDATE managed_commands SET phase=CASE WHEN phase='dispatched' THEN 'resolved' ELSE phase END, result=? WHERE request_id=?",
+      )
+      .run(JSON.stringify(next), requestId);
+    database.exec("COMMIT");
+    return { unknownSince: next.unknownSince as number };
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
+  } finally {
+    database.close();
+  }
+}
+
+/** Automatic review/retry paths must not select a lane with an unresolved unknown dispatch. */
+export function hasUnknownWorkerDispatch(
+  dataDir: string,
+  leadId: string,
+  workerId: string,
+): boolean {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (database) =>
+        database
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+          .get() !== undefined &&
+        database
+          .prepare(
+            "SELECT 1 FROM worker_dispatches WHERE lead_id=? AND worker_id=? AND status='unknown' LIMIT 1",
+          )
+          .get(leadId, workerId) !== undefined,
+      "no-wait",
+    ) ?? false
+  );
+}
+
+/** Unknown worker debt remains visible even after another writer resolves the command phase. */
+export function hasUnknownWorkerCommand(dataDir: string, sessionId: string): boolean {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (database) => {
+        const commandTable = database
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_commands'")
+          .get();
+        if (commandTable) {
+          const command = database
+            .prepare(
+              "SELECT 1 FROM managed_commands WHERE session_id=? AND json_valid(result) AND json_extract(result,'$.workerUnknownPreserved')=1 LIMIT 1",
+            )
+            .get(sessionId);
+          if (command) return true;
+        }
+        const dispatchTable = database
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+          .get();
+        return (
+          !!dispatchTable &&
+          database
+            .prepare(
+              "SELECT 1 FROM worker_dispatches WHERE worker_id=? AND status='unknown' LIMIT 1",
+            )
+            .get(sessionId) !== undefined
+        );
+      },
+      "no-wait",
+    ) ?? false
+  );
+}
+
+function stateForBinding(
+  database: DatabaseSync,
+  sessionId: string,
+): { state: WorkerUnknownState; binding: string | null } {
+  if (
+    database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_bindings'")
+      .get() === undefined
+  )
+    return { state: "unknown-unproven", binding: null };
+  const binding = database
+    .prepare(
+      "SELECT storage_scope AS storageScope, slot_id AS slotId, retired_at AS retiredAt " +
+        "FROM managed_bindings WHERE session_id=?",
+    )
+    .get(sessionId) as
+    | { storageScope: string; slotId: string | null; retiredAt: number | null }
+    | undefined;
+  if (!binding) return { state: "unknown-unproven", binding: null };
+  if (binding.retiredAt !== null) return { state: "unknown-fenced", binding: "retired" };
+  if (binding.storageScope !== "shared-slot")
+    return { state: "unknown-unproven", binding: "active" };
+  if (
+    database
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_shared_slot_leases'",
+      )
+      .get() === undefined
+  )
+    return { state: "unknown-fenced", binding: "lease-missing" };
+  const lease = database
+    .prepare(
+      "SELECT state FROM managed_shared_slot_leases " +
+        "WHERE slot_id=? ORDER BY lease_epoch DESC LIMIT 1",
+    )
+    .get(binding.slotId) as { state: string } | undefined;
+  return lease?.state === "active"
+    ? { state: "unknown-unproven", binding: "active" }
+    : { state: "unknown-fenced", binding: lease?.state || "missing" };
+}
+
+/**
+ * Re-derives unknown state after a host restart from binding, lease and event
+ * facts. It never creates a snapshot or grants a new write permit.
+ */
+export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()): number {
+  const database = openManagedLedger(dataDir, false, 0);
+  if (!database) return 0;
+  try {
+    if (
+      database
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+        .get() === undefined
+    )
+      return 0;
+    beginManagedLedgerWrite(database);
+    const rows = database
+      .prepare(
+        "SELECT request_id AS requestId, worker_id AS workerId " +
+          "FROM worker_dispatches WHERE status='unknown'",
+      )
+      .all() as Array<{ requestId: string; workerId: string }>;
+    const readCommand = database.prepare("SELECT result FROM managed_commands WHERE request_id=?");
+    const readSequence = database.prepare(
+      "SELECT COALESCE(MAX(sequence),0) AS sequence FROM managed_events WHERE session_id=?",
+    );
+    const update = database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?");
+    let changed = 0;
+    for (const row of rows) {
+      const command = readCommand.get(row.requestId) as { result: string | null } | undefined;
+      if (!command) continue;
+      const current = record(command.result);
+      const unknown = unknownResult(current, String(current.reason || ""), now);
+      const derived = stateForBinding(database, row.workerId);
+      const sequence = Number(readSequence.get(row.workerId)?.sequence ?? 0);
+      const next = {
+        ...unknown,
+        preservationState: derived.state,
+        observationSequence: Number.isSafeInteger(sequence) ? sequence : 0,
+      };
+      update.run(JSON.stringify(next), row.requestId);
+      changed += 1;
+    }
+    database.exec("COMMIT");
+    return changed;
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
+  } finally {
+    database.close();
+  }
+}

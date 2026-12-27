@@ -258,7 +258,7 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
         db
           .prepare("SELECT dispatch_id FROM worker_dispatch_queue_items ORDER BY dispatch_id")
           .all(),
-      ).toEqual([{ dispatch_id: next }, { dispatch_id: forwardedId }]);
+      ).toEqual([{ dispatch_id: next }, { dispatch_id: requestId }, { dispatch_id: forwardedId }]);
       expect(
         store.peek(worker.sessionId)?.work.map(({ originRequestId, status }) => ({
           originRequestId,
@@ -270,7 +270,9 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
           status: "pending",
         })),
       );
-      expect(projection.projectConversation(leadId, projectedOld)).toEqual(oldest);
+      expect(projection.projectConversation(leadId, projectedOld)).toMatchObject({
+        worker_dispatch: { dispatchId: requestId, status: "queued" },
+      });
       expect(
         snapshotHistoryFromPage(
           { events: [projectedOld, retained], next_cursor: null },
@@ -278,7 +280,9 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
           leadId,
         ).items,
       ).toEqual([
-        oldest,
+        expect.objectContaining({
+          worker_dispatch: expect.objectContaining({ dispatchId: requestId, status: "queued" }),
+        }),
         expect.objectContaining({
           worker_dispatch: expect.objectContaining({ dispatchId: forwardedId, status: "queued" }),
         }),

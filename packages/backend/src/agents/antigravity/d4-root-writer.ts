@@ -1,5 +1,5 @@
 import { observeD4RootWrite, type AntigravityD4RootObserver } from "./d4-root-observer";
-import type { AntigravityRunnerRecord } from "./session-target";
+import type { AntigravityRunnerRecord, LookupTarget } from "./session-target";
 import type { AntigravitySessionHost } from "./session-host";
 export function observeCreateRoot(
   host: AntigravitySessionHost,
@@ -48,21 +48,22 @@ export function observeFinalSendRoot(
   const physical = record.idleCliVersion.cliDatabaseIdentity;
   if (physical) observeSendRoot(host, boot, request, record, physical);
 }
-export function observeAttachRoot(
+export function observeAttach(
   host: AntigravitySessionHost,
   session: string,
-  workspace: string,
-  nativeId: string,
-  physical: string,
+  target: Pick<LookupTarget, "workspaceId" | "nativeId">,
+  version: Pick<AntigravityRunnerRecord["idleCliVersion"], "cliDatabaseIdentity">,
 ) {
+  const physical = version.cliDatabaseIdentity;
+  if (!physical) return;
   observeD4RootWrite(
     host.observeD4Root,
     "attach",
     host.runtimeBootId ?? "",
     "managed-attachment",
-    workspace,
+    target.workspaceId,
     physical,
-    nativeId,
+    target.nativeId,
     undefined,
     session,
   );

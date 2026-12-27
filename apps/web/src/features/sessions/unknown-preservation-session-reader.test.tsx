@@ -41,6 +41,10 @@ beforeEach(() => {
       sessionId: "first",
       status: "outcome-unknown",
       reason: "control-outcome-unconfirmed",
+      preservationState: "unknown-unproven",
+      requestId: "unknown-request",
+      draftProjection: { text: "Original unknown draft", items: [] },
+      explicitNewIntentAvailable: true,
       revision: 1,
       sendEnabled: false,
       approvals: [],
@@ -160,5 +164,164 @@ describe("unknown preservation binding in the production Web SessionReader", () 
         `[data-session-preservation-root][data-session-preservation-state="${preservationState}"]`,
       ),
     ).not.toBeNull();
+  });
+
+  it("consumes the bridged worker_dispatch preservation payload instead of editor text", () => {
+    state = {
+      ...state,
+      current: { ...state.current!, agent: "antigravity" },
+      message: "Unsaved editor text",
+      live: { ...state.live, status: "idle", preservationState: undefined },
+      page: {
+        events: [
+          {
+            id: "worker-dispatch",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            worker_dispatch: {
+              dispatchId: "bridged-request",
+              requestId: "bridged-request",
+              direction: "sent",
+              source: "worker-send",
+              peer: { label: "Worker" },
+              status: "unknown",
+              preservationState: "unknown-unproven",
+              unknownSince: 1700000000000,
+              evidenceVersion: "ledger-v3",
+              draftProjection: { text: "Persisted sent draft", items: [] },
+              explicitNewIntentAvailable: true,
+            },
+          },
+        ],
+        warnings: [],
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    const onContinueInNewSession = vi.fn();
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(view.container.querySelector("[data-session-preservation-root]")).not.toBeNull();
+    expect(screen.getByText("Persisted sent draft")).toBeVisible();
+    expect(screen.queryByText("Unsaved editor text")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send as a new request" }));
+    expect(onContinueInNewSession.mock.calls[0]?.[1]).toBe("bridged-request");
+  });
+
+  it("only carries structured draft items when the original request custody matches", () => {
+    const file = new File(["image"], "shot.png", { type: "image/png" });
+    const reference = {
+      reference: {
+        sessionId: "first",
+        recordId: "notes",
+        chunkId: "chunk",
+        sourceRevision: "rev-1",
+        start: 0,
+        end: 5,
+        contentHash: "hash",
+      },
+      title: "notes",
+      agent: "antigravity",
+      kind: "user",
+      toolName: null,
+      content: "notes.md",
+    };
+    state = {
+      ...state,
+      current: { ...state.current!, agent: "antigravity" },
+      page: {
+        events: [
+          {
+            id: "worker-dispatch",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            worker_dispatch: {
+              dispatchId: "structured-request",
+              requestId: "structured-request",
+              direction: "sent",
+              source: "worker-send",
+              peer: { label: "Worker" },
+              status: "unknown",
+              preservationState: "awaiting-explicit-action",
+              draftProjection: {
+                text: "Original structured draft",
+                items: [
+                  { id: "shot", label: "shot.png", kind: "attachment", mime: "image/png", size: 5 },
+                  { id: "notes", label: "notes.md", kind: "reference", hash: "hash" },
+                ],
+              },
+              explicitNewIntentAvailable: true,
+            },
+          },
+        ],
+        warnings: [],
+      },
+      pendingSend: { sessionId: "first", requestId: "structured-request", attachmentFiles: [file] },
+      historyReferences: [reference],
+      message: "Different editor text",
+      live: { ...state.live, status: "idle", preservationState: undefined },
+    } as unknown as ReturnType<typeof useSession>;
+    const onContinueInNewSession = vi.fn();
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send as a new request" }));
+    expect(onContinueInNewSession).toHaveBeenCalledWith(
+      { text: "Original structured draft", files: [file], references: [reference] },
+      "structured-request",
+    );
+    view.unmount();
+  });
+
+  it("keeps unmatched structured items copy-only instead of dropping them into a new request", () => {
+    state = {
+      ...state,
+      current: { ...state.current!, agent: "antigravity" },
+      live: { ...state.live, status: "idle", preservationState: undefined },
+      page: {
+        events: [
+          {
+            id: "worker-dispatch",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            worker_dispatch: {
+              dispatchId: "unmatched-request",
+              requestId: "unmatched-request",
+              direction: "sent",
+              source: "worker-send",
+              peer: { label: "Worker" },
+              status: "unknown",
+              preservationState: "awaiting-explicit-action",
+              draftProjection: {
+                text: "Attachment-bearing draft",
+                items: [{ id: "shot", label: "shot.png", kind: "attachment", mime: "image/png" }],
+              },
+              explicitNewIntentAvailable: true,
+            },
+          },
+        ],
+        warnings: [],
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: vi.fn() }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(screen.getByText("Attachment-bearing draft")).toBeVisible();
+    expect(view.container.querySelector("[data-session-preservation-copy-only]")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Send as a new request" })).not.toBeInTheDocument();
+    view.unmount();
   });
 });

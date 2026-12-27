@@ -309,6 +309,9 @@ it("adapts moving backend fields into the stable UI projection", () => {
         ],
       },
       version: "runtime-7",
+      evidenceVersion: "ledger-v3",
+      unknownSince: 1700000000000,
+      observationSequence: 12,
       integritySummary: "partial",
       relatedContentProjection: [
         {
@@ -335,6 +338,9 @@ it("adapts moving backend fields into the stable UI projection", () => {
       ],
     },
     version: "runtime-7",
+    evidenceVersion: "ledger-v3",
+    unknownSince: 1700000000000,
+    observationSequence: 12,
     integrity: "partial",
     relatedContent: [
       {

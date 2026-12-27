@@ -23,7 +23,8 @@ const copy: Record<
     | "related"
     | "mime"
     | "size"
-    | "hash",
+    | "hash"
+    | "copyOnly",
     string
   >
 > = {
@@ -46,6 +47,7 @@ const copy: Record<
     mime: "类型",
     size: "大小",
     hash: "校验摘要",
+    copyOnly: "附件或引用只能以只读方式保留，请复制后手动加入新会话。",
   },
   "zh-Hant": {
     "unknown-unproven": "傳送結果未確認",
@@ -66,6 +68,7 @@ const copy: Record<
     mime: "類型",
     size: "大小",
     hash: "校驗摘要",
+    copyOnly: "附件或引用僅能以唯讀方式保留，請複製後手動加入新會話。",
   },
   "en-US": {
     "unknown-unproven": "Send outcome unconfirmed",
@@ -87,6 +90,8 @@ const copy: Record<
     mime: "Type",
     size: "Size",
     hash: "Integrity summary",
+    copyOnly:
+      "Attachments or references are read-only here. Copy them into a new session manually.",
   },
   "ja-JP": {
     "unknown-unproven": "送信結果を確認できません",
@@ -107,6 +112,8 @@ const copy: Record<
     mime: "種類",
     size: "サイズ",
     hash: "整合性サマリー",
+    copyOnly:
+      "添付ファイルや引用は読み取り専用です。コピーして新しいセッションに手動で追加してください。",
   },
 };
 
@@ -132,10 +139,17 @@ export function UnknownPreservationCard({
   const { feedback, copyText } = useClipboardFeedback();
   const draft = projection.draft;
   const hasDraft = !!draft?.text.length || !!draft?.items.length;
-  const canNewIntent = projection.explicitNewIntentAvailable && !!onNewIntent && hasDraft;
+  const canNewIntent =
+    projection.explicitNewIntentAvailable &&
+    projection.continuationAvailable !== false &&
+    !!onNewIntent &&
+    hasDraft;
   const riskKey = JSON.stringify([
     projection.state,
     projection.requestId,
+    projection.evidenceVersion,
+    projection.unknownSince,
+    projection.observationSequence,
     projection.source,
     projection.reason,
     projection.version,
@@ -296,6 +310,12 @@ export function UnknownPreservationCard({
 
       {projection.state === "awaiting-explicit-action" && hasDraft && (
         <p className="text-xs opacity-80">{c["awaiting-explicit-action"]}</p>
+      )}
+
+      {projection.continuationAvailable === false && hasDraft && (
+        <p data-session-preservation-copy-only="" className="text-xs opacity-80">
+          {c.copyOnly}
+        </p>
       )}
 
       {canNewIntent && (

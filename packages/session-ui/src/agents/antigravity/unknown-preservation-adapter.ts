@@ -33,11 +33,16 @@ export type UnknownPreservationProjection = {
   source?: string;
   reason?: string;
   version?: string;
+  evidenceVersion?: string;
+  unknownSince?: number;
+  observationSequence?: number;
   integrity?: string;
   draft?: UnknownPreservationDraft;
   relatedContent?: readonly UnknownPreservationRelatedContent[];
   recheckAvailable?: boolean;
   explicitNewIntentAvailable?: boolean;
+  /** Set by the reader only after attachment/reference custody is verified. */
+  continuationAvailable?: boolean;
 };
 
 type UnknownRecord = Record<string, unknown>;
@@ -107,6 +112,11 @@ function stringField(input: UnknownRecord | undefined, ...keys: string[]) {
   return undefined;
 }
 
+function numberField(input: UnknownRecord | undefined, key: string) {
+  const value = input?.[key];
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 /**
  * Converts the still-moving preservation payload into the stable UI contract.
  * The card and its tests must consume this projection, never backend field names.
@@ -115,17 +125,17 @@ export function toUnknownPreservationProjection(
   value: unknown,
 ): UnknownPreservationProjection | undefined {
   const input = record(value);
-  const state =
-    stateOf(input?.preservationState) ??
-    stateOf(input?.state) ??
-    (input?.status === "outcome-unknown" ? "unknown-unproven" : undefined);
+  const state = stateOf(input?.preservationState) ?? stateOf(input?.state);
   if (!state) return undefined;
   return {
     state,
     requestId: typeof input?.requestId === "string" ? input.requestId : undefined,
     source: typeof input?.source === "string" ? input.source : undefined,
     reason: typeof input?.reason === "string" ? input.reason : undefined,
-    version: stringField(input, "version", "sourceVersion", "runtimeVersion"),
+    version: stringField(input, "version", "evidenceVersion", "sourceVersion", "runtimeVersion"),
+    evidenceVersion: stringField(input, "evidenceVersion"),
+    unknownSince: numberField(input, "unknownSince"),
+    observationSequence: numberField(input, "observationSequence"),
     integrity: stringField(input, "integrity", "integritySummary", "readCompleteness"),
     draft: draftOf(input?.draftProjection ?? input?.draft),
     relatedContent: relatedContentOf(input?.relatedContentProjection ?? input?.relatedContent),

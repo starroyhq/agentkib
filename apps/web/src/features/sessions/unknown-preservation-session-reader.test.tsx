@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dictionaries } from "@/features/conversation/i18n";
+import { render } from "@/features/conversation/web-reader-test-utils";
+import { NewSessionEntryContext } from "./new-session/new-session-pane";
+import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
+import { useSession } from "@/features/conversation/web-session-context";
+
+vi.mock("@/features/conversation/web-session-context", () => ({
+  useSession: vi.fn(),
+}));
+
+let state: ReturnType<typeof useSession>;
+
+beforeEach(() => {
+  state = {
+    selected: "first",
+    access: {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      device: { id: "browser", accessMode: "full", send: true },
+    },
+    current: {
+      id: "first",
+      agent: "antigravity",
+      workspace_id: "workspace",
+      availability: "readable",
+    },
+    t: dictionaries["en-US"],
+    locale: "en-US",
+    page: { events: [], warnings: [] },
+    scroll: { current: null },
+    historyReferences: [],
+    selectedOutcomes: [{ sessionId: "first", kind: "send", requestId: "unknown-request" }],
+    earlier: vi.fn(),
+    online: true,
+    live: {
+      sessionId: "first",
+      status: "outcome-unknown",
+      reason: "control-outcome-unconfirmed",
+      revision: 1,
+      sendEnabled: false,
+      approvals: [],
+      questions: [],
+    },
+    message: "Original unknown draft",
+    setMessage: vi.fn(),
+    setHistoryReferences: vi.fn(),
+    control: vi.fn(),
+    canSend: false,
+    canStop: false,
+    controlReady: false,
+    busy: false,
+    refresh: vi.fn(),
+    sourceTitle: vi.fn(),
+    client: {},
+  } as unknown as ReturnType<typeof useSession>;
+  vi.mocked(useSession).mockImplementation(() => state);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("unknown preservation binding in the production Web SessionReader", () => {
+  it("renders the card through the real reader and follows unknown to settled", () => {
+    const onContinueInNewSession = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+
+    expect(view.container.querySelector("[data-session-preservation-root]")).not.toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Send outcome unconfirmed");
+    expect(screen.getByText("Original unknown draft")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("Original unknown draft");
+
+    const newIntent = screen.getByRole("button", { name: "Send as a new request" });
+    fireEvent.click(screen.getByRole("checkbox", { name: "I understand it may run twice" }));
+    fireEvent.click(newIntent);
+    expect(onContinueInNewSession).toHaveBeenCalledOnce();
+    expect(onContinueInNewSession.mock.calls[0]?.[1]).toBe("unknown-request");
+
+    state = {
+      ...state,
+      live: { ...state.live, preservationState: "unknown-fenced" },
+    } as unknown as ReturnType<typeof useSession>;
+    view.rerender(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(
+      view.container.querySelector(
+        '[data-session-preservation-root][data-session-preservation-state="unknown-fenced"]',
+      ),
+    ).not.toBeNull();
+
+    state = {
+      ...state,
+      live: {
+        ...state.live,
+        status: "idle",
+        reason: undefined,
+        preservationState: undefined,
+      },
+    } as unknown as ReturnType<typeof useSession>;
+    view.rerender(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(view.container.querySelector("[data-session-preservation-root]")).toBeNull();
+  });
+
+  it("keeps non-AGY unknown sessions on their existing surface", () => {
+    state = {
+      ...state,
+      current: { ...state.current!, agent: "codex" },
+    } as unknown as ReturnType<typeof useSession>;
+    const view = render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: vi.fn() }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(view.container.querySelector("[data-session-preservation-root]")).toBeNull();
+  });
+});

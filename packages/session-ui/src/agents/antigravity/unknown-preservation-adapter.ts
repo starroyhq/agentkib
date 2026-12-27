@@ -29,6 +29,7 @@ export type UnknownPreservationRelatedContent = UnknownPreservationDraftItem & {
 
 export type UnknownPreservationProjection = {
   state: UnknownPreservationState;
+  requestId?: string;
   source?: string;
   reason?: string;
   version?: string;
@@ -114,10 +115,14 @@ export function toUnknownPreservationProjection(
   value: unknown,
 ): UnknownPreservationProjection | undefined {
   const input = record(value);
-  const state = stateOf(input?.preservationState ?? input?.state);
+  const state =
+    stateOf(input?.preservationState) ??
+    stateOf(input?.state) ??
+    (input?.status === "outcome-unknown" ? "unknown-unproven" : undefined);
   if (!state) return undefined;
   return {
     state,
+    requestId: typeof input?.requestId === "string" ? input.requestId : undefined,
     source: typeof input?.source === "string" ? input.source : undefined,
     reason: typeof input?.reason === "string" ? input.reason : undefined,
     version: stringField(input, "version", "sourceVersion", "runtimeVersion"),

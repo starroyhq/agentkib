@@ -89,7 +89,6 @@ function visibleHomeSessions<S extends HomeSession>(sessions: readonly S[]): S[]
         !session.remote &&
         !session.archived &&
         session.availability === "readable" &&
-        session.orchestration?.role !== "worker" &&
         isSessionVisible(session),
     ),
   );

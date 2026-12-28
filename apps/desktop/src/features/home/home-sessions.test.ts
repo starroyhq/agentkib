@@ -35,7 +35,7 @@ const ids = (items: { session: ConversationSessionSummary }[]) =>
   items.map(({ session }) => session.id);
 
 describe("homeSessionGroups", () => {
-  it("does not promote a worker child to an independent home row", () => {
+  it("keeps worker children available to shared consumers", () => {
     const lead = session("lead", { orchestration: { role: "lead", workers: 1, paused: false } });
     const worker = session("worker", {
       orchestration: { role: "worker", leadId: lead.id, name: "api" },
@@ -43,7 +43,7 @@ describe("homeSessionGroups", () => {
 
     const groups = homeSessionGroups([lead, worker]);
 
-    expect(groups.recent.map(({ id }) => id)).toEqual([lead.id]);
+    expect(groups.recent.map(({ id }) => id)).toEqual([worker.id, lead.id]);
     expect(groups.running).toEqual([]);
     expect(groups.needsYou).toEqual([]);
   });

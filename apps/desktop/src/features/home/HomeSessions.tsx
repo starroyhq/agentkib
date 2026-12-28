@@ -74,7 +74,8 @@ export function HomeSessions({
   const unconfirmed = replies?.unconfirmed;
   const answered = replies?.answered;
   const groups = useMemo(() => {
-    const value = homeSessionGroups(sessions, { unconfirmed });
+    const homepageSessions = sessions.filter((session) => session.orchestration?.role !== "worker");
+    const value = homeSessionGroups(homepageSessions, { unconfirmed });
     // An answered request stays off the list until the catalog reports the session again.
     return answered?.size
       ? {

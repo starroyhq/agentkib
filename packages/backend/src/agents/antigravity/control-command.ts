@@ -93,20 +93,32 @@ export function refuseAntigravityCompactingControl(
 }
 
 function submittedResourceRefs(input: unknown): unknown {
-  if (!Array.isArray(input)) return null;
-  return input.flatMap((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+  if (input === undefined) return null;
+  if (!Array.isArray(input)) throw new Error("invalid-resource-reference");
+  return input.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      throw new Error("invalid-resource-reference");
     const value = entry as Record<string, unknown>;
-    if (typeof value.kind !== "string" || value.kind.length === 0) return [];
+    if (typeof value.kind !== "string" || !value.kind.trim())
+      throw new Error("invalid-resource-reference");
     const result: Record<string, string> = { kind: value.kind };
-    for (const key of ["id", "relativePath"])
-      if (
-        typeof value[key] === "string" &&
-        !value[key].includes("\0") &&
-        !value[key].includes("..")
-      )
-        result[key] = value[key];
-    return [result];
+    for (const key of ["id", "relativePath"]) {
+      if (value[key] === undefined) continue;
+      if (typeof value[key] !== "string" || !value[key].trim())
+        throw new Error("invalid-resource-reference");
+      if (key === "relativePath") {
+        const relative = value[key];
+        if (
+          relative.startsWith("/") ||
+          relative.startsWith("\\") ||
+          /^[A-Za-z]:[\\/]/.test(relative) ||
+          relative.split("/").some((part) => part === "." || part === "..")
+        )
+          throw new Error("invalid-resource-reference");
+      }
+      result[key] = value[key];
+    }
+    return result;
   });
 }
 

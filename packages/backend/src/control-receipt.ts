@@ -12,6 +12,11 @@ import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { replayQueueEffectReceipt } from "./sessions/queue-evidence-row";
 import { consumeTransitionPermit, transitionAuthority } from "./sessions/transition-authority";
 import { notifyD4ReceiptObserver } from "./d4/receipt-observer";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "./managed/submitted-intent-state";
+import { submittedIntentSnapshotIsProven } from "./managed/submitted-intent-replay";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -138,9 +143,14 @@ export function acceptNativeControlReceipt(
         throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
       const changes = database
         .prepare(
-          `UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed',result=? WHERE ${target}`,
+          `UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE ${target}`,
         )
-        .run(JSON.stringify(result), ...args).changes;
+        .run(
+          submittedPreservationState(result),
+          submittedSettlementState(result),
+          JSON.stringify(result),
+          ...args,
+        ).changes;
       if (changes !== 1) throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
       consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
       commitReadDeliveryFacts(database, dataDir, () =>
@@ -258,8 +268,14 @@ function receiptNeedsIntentSnapshot(evidence: Record<string, unknown>): boolean 
 }
 
 function receiptEvidenceIsProven(row: ReceiptRow): boolean {
+  let snapshot: unknown;
+  try {
+    snapshot = row.submitted_intent_snapshot ? JSON.parse(row.submitted_intent_snapshot) : null;
+  } catch {
+    snapshot = null;
+  }
   return (
-    !!row.submitted_intent_snapshot &&
+    submittedIntentSnapshotIsProven(snapshot) &&
     row.ledger_row_state !== null &&
     row.preservation_state !== null &&
     row.settlement_state !== null

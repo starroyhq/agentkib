@@ -1,9 +1,14 @@
-import type { SessionScopeRegistryLookup, SessionScope } from "./session-scope-registry";
+import {
+  matchesSessionScope,
+  type SessionScope,
+  type SessionScopeRegistryLookup,
+} from "./session-scope-registry";
 
 export interface ScopeMigrationSession {
   id: string;
   workspace_id: string;
   agent: string;
+  nativeIdentityHash?: string | null;
   updated_at?: string | null;
   created_at?: string | null;
 }
@@ -35,13 +40,23 @@ export function planSessionScopeMigration(
   const byId = new Map(registrations.map((record) => [record.sessionId, record]));
   const candidates = sessions.map((session) => {
     const registration = byId.get(session.id);
+    const nativeIdentityHash = session.nativeIdentityHash ?? null;
     return {
       sessionId: session.id,
       workspaceId: session.workspace_id,
       agent: session.agent,
       observedAt: session.updated_at ?? session.created_at ?? null,
       disposition:
-        registration && registration.revokedAt === null ? registration.scope : "unregistered",
+        registration &&
+        matchesSessionScope(registration, {
+          sessionId: session.id,
+          workspaceId: session.workspace_id,
+          agent: session.agent,
+          scope: registration.scope,
+          nativeIdentityHash,
+        })
+          ? registration.scope
+          : "unregistered",
     } satisfies ScopeMigrationCandidate;
   });
   return {

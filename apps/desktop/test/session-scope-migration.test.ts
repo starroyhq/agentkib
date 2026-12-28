@@ -23,8 +23,20 @@ describe("session scope migration plan", () => {
   it("counts only positive registrations and leaves missing rows unregistered", () => {
     const plan = planSessionScopeMigration(
       [
-        { id: "owned", workspace_id: "workspace", agent: "codex", updated_at: "2026-12-28" },
-        { id: "imported", workspace_id: "workspace", agent: "codex", updated_at: "2026-12-27" },
+        {
+          id: "owned",
+          workspace_id: "workspace",
+          agent: "codex",
+          nativeIdentityHash: "sha256:fixture",
+          updated_at: "2026-12-28",
+        },
+        {
+          id: "imported",
+          workspace_id: "workspace",
+          agent: "codex",
+          nativeIdentityHash: null,
+          updated_at: "2026-12-27",
+        },
         {
           id: "missing",
           workspace_id: "workspace",

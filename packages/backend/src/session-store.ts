@@ -15,6 +15,8 @@ import { canRetrySessionSource, parseSessionSourceReasons } from "./session-sour
 import {
   SessionScopeConflictError,
   SessionScopeRegistry,
+  matchesSessionScope,
+  sessionScopeNativeIdentityHash,
   type SessionScope,
   type SessionScopeRecord,
 } from "./sessions/session-scope-registry";
@@ -218,28 +220,19 @@ export class SessionStore {
         scope,
         id,
       )
-      .map(sessionRow);
+      .map(sessionRow)
+      .filter(({ id: sessionId, workspace_id, agent }) =>
+        this.#matchesCatalogScope(sessionId, workspace_id, agent, scope),
+      );
   }
   filterCatalogRows<T extends { id: string; workspace_id: string; agent: string }>(
     rows: readonly T[],
     scope: SessionScope = "owned",
   ) {
     if (!rows.length) return [] as T[];
-    const allowed = new Set(
-      this.sql
-        .rows(
-          `SELECT scope.session_id FROM session_scope_registry scope
-           JOIN json_each(?) candidate
-             ON scope.session_id=json_extract(candidate.value,'$.id')
-            AND scope.workspace_id=json_extract(candidate.value,'$.workspace_id')
-            AND scope.agent=json_extract(candidate.value,'$.agent')
-           WHERE scope.scope=? AND scope.revoked_at IS NULL`,
-          JSON.stringify(rows),
-          scope,
-        )
-        .map(({ session_id }) => String(session_id)),
+    return rows.filter(({ id, workspace_id, agent }) =>
+      this.#matchesCatalogScope(id, workspace_id, agent, scope),
     );
-    return rows.filter(({ id }) => allowed.has(id));
   }
   scopeRows<T extends { id: string; workspace_id: string; agent: string }>(
     rows: readonly T[],
@@ -248,6 +241,16 @@ export class SessionStore {
     return environment.AGENTKIB_CATALOG_SCOPE === "owned"
       ? this.filterCatalogRows(rows, "owned")
       : [...rows];
+  }
+  #matchesCatalogScope(sessionId: string, workspaceId: string, agent: string, scope: SessionScope) {
+    const nativeRef = this.nativeRefHint(sessionId);
+    return matchesSessionScope(this.scopeRegistry.get(sessionId), {
+      sessionId,
+      workspaceId,
+      agent,
+      scope,
+      nativeIdentityHash: nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null,
+    });
   }
   indexedSessionIds(workspaceId: string, agent: Agent): string[] {
     const table = sessionTable(workspaceId);

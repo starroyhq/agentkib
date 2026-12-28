@@ -64,6 +64,30 @@ export interface SessionScopeRegistryLookup extends SessionScopeRecord {
   registryGeneration: bigint;
 }
 
+export interface SessionScopeIdentityClaim {
+  sessionId: string;
+  workspaceId: string;
+  agent: string;
+  scope: SessionScope;
+  nativeIdentityHash: string | null;
+}
+
+/** Single source of truth for the full active scope identity check. */
+export function matchesSessionScope(
+  record: SessionScopeRegistryLookup | SessionScopeRecord | undefined,
+  claim: SessionScopeIdentityClaim,
+): boolean {
+  return (
+    !!record &&
+    record.revokedAt === null &&
+    record.sessionId === claim.sessionId &&
+    record.workspaceId === claim.workspaceId &&
+    record.agent === claim.agent &&
+    record.scope === claim.scope &&
+    record.nativeIdentityHash === claim.nativeIdentityHash
+  );
+}
+
 export class SessionScopeConflictError extends Error {
   constructor(message: "session-scope-conflict" | "session-scope-revoked") {
     super(message);

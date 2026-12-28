@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
+import { sessionScopeNativeIdentityHash } from "../../../packages/backend/src/sessions/session-scope-registry";
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import { SessionStore, type NativeSession } from "../../../packages/backend/src/session-store";
 import { Sql } from "../../../packages/backend/src/sql";
@@ -55,7 +56,7 @@ describe("catalog scope rollout", () => {
       agent: "codex",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:owned",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("codex", second.native_ref),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,
@@ -81,7 +82,7 @@ describe("catalog scope rollout", () => {
       agent: "codex",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:owned",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("codex", second.native_ref),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,
@@ -134,7 +135,7 @@ describe("catalog scope rollout", () => {
       agent: "devin",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:wrong-owner",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("devin", "wrong-owner"),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,

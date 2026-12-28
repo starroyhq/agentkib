@@ -1185,6 +1185,73 @@ it("feeds D4 prepared claims from the production create and control ledger paths
   }
 });
 
+it("observes final write roots from create, send and reattach production boundaries", async () => {
+  const f = fixture();
+  const roots = f.web.antigravityD4SessionObservation.rootEvents;
+  const requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const trajectory = f.trajectoryFile(f.nativeId(created.sessionId));
+  const { dev, ino } = statSync(trajectory, { bigint: true });
+  const expectedPhysicalLibraryIdentity = `${dev}:${ino}`;
+  const createRoot = roots.find((event) => event.operation === "create");
+  expect(createRoot).toMatchObject({
+    source: "antigravity-final-write-root",
+    requestId,
+    workspaceId,
+    runtimeBootId: expect.any(String),
+    deviceId,
+    physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
+  });
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const sendRequestId = randomUUID();
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId: sendRequestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "root witness send",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  const sendRoot = roots.find((event) => event.operation === "send");
+  expect(sendRoot).toMatchObject({
+    requestId: sendRequestId,
+    sessionId: created.sessionId,
+    physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
+  });
+  await f.finishTurn(created.sessionId);
+});
+
+it("rejects a production send after the physical trajectory source is replaced", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const before = f.web.antigravityD4SessionObservation.rootEvents.filter(
+    (event) => event.operation === "send",
+  ).length;
+  f.replaceTrajectory(f.nativeId(created.sessionId));
+  const live = await f.live(created.sessionId);
+  const result = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "replaced physical source",
+  });
+  expect(result).toMatchObject({ accepted: false });
+  expect(
+    f.web.antigravityD4SessionObservation.rootEvents.filter((event) => event.operation === "send"),
+  ).toHaveLength(before);
+});
+
 it("uses every production claim identity field in later D4 identity checks", async () => {
   const f = fixture();
   const observations: ManagedClaimObservation[] = [];
@@ -5105,6 +5172,9 @@ it.each(["history first", "history during attach"] as const)(
     const attach = Promise.withResolvers<void>();
     const proceed = Promise.withResolvers<null>();
     let initial: ReturnType<typeof f.settings> | undefined;
+    const trajectory = f.trajectoryFile(f.nativeId(sessionId));
+    const { dev, ino } = statSync(trajectory, { bigint: true });
+    const expectedPhysicalLibraryIdentity = `${dev}:${ino}`;
     if (order === "history during attach") {
       // Let target lookup finish, then stop the cold attach at its writer check.
       vi.mocked(f.readers.antigravityWriter.sharedRefusal)
@@ -5131,6 +5201,16 @@ it.each(["history first", "history during attach"] as const)(
         writable: { model: { available: true } },
       });
     }
+    expect(f.web.antigravityD4SessionObservation.rootEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          operation: "attach",
+          sessionId,
+          nativeId: f.nativeId(sessionId),
+          physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
+        }),
+      ]),
+    );
     expect(f.writes.filter(({ method }) => method === "session/resume")).toHaveLength(1);
   },
 );

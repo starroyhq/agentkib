@@ -61,6 +61,7 @@ describe("catalog scope rollout", () => {
       revokedAt: null,
     });
     const index = new SessionIndex(store, { list: async () => [] }, () => true);
+    expect(index.catalogGeneration()).toBe(0n);
     expect((await index.read("workspace-1")).map(({ id }) => id)).toEqual(
       expect.arrayContaining([
         store.id("codex", second.native_ref),
@@ -100,10 +101,55 @@ describe("catalog scope rollout", () => {
     ]);
     expect(
       store.scopeRows(
-        [{ id: store.id("codex", first.native_ref) }, { id: store.id("codex", second.native_ref) }],
+        [
+          {
+            id: store.id("codex", first.native_ref),
+            workspace_id: "workspace-1",
+            agent: "codex",
+          },
+          {
+            id: store.id("codex", second.native_ref),
+            workspace_id: "workspace-1",
+            agent: "codex",
+          },
+        ],
         { AGENTKIB_CATALOG_SCOPE: "owned" },
       ),
-    ).toEqual([{ id: store.id("codex", second.native_ref) }]);
+    ).toEqual([
+      {
+        id: store.id("codex", second.native_ref),
+        workspace_id: "workspace-1",
+        agent: "codex",
+      },
+    ]);
+  });
+
+  it("rejects an owned registration with a mismatched workspace or Agent", async () => {
+    const { store } = fixture();
+    const session = native("wrong-owner");
+    store.sync("workspace-1", "codex", [session]);
+    store.scopeRegistry.register({
+      sessionId: store.id("codex", session.native_ref),
+      workspaceId: "other-workspace",
+      agent: "devin",
+      scope: "owned",
+      evidence: "created",
+      nativeIdentityHash: "sha256:wrong-owner",
+      sourceHostId: null,
+      recordedAt: "2026-12-28T00:00:00.000Z",
+      revokedAt: null,
+    });
+    const index = new SessionIndex(
+      store,
+      { list: async () => [] },
+      () => true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => true,
+    );
+    expect(await index.read("workspace-1")).toEqual([]);
   });
 
   it("does not reuse a completed projection across scope or registry generations", async () => {

@@ -186,7 +186,8 @@ export class SessionIndex {
   generation(): bigint {
     return this.#epoch;
   }
-  catalogGeneration(): string {
+  catalogGeneration(): bigint | string {
+    if (!this.catalogScopeEnabled()) return this.#epoch;
     return JSON.stringify([
       this.#epoch.toString(),
       this.store.scopeRegistry.generation().toString(),

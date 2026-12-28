@@ -211,7 +211,8 @@ export class SessionStore {
       .rows(
         `SELECT session.* FROM ${table} session
          JOIN session_scope_registry scope
-           ON scope.session_id=session.id AND scope.scope=? AND scope.revoked_at IS NULL
+           ON scope.session_id=session.id AND scope.workspace_id=session.workspace_id
+           AND scope.agent=session.agent AND scope.scope=? AND scope.revoked_at IS NULL
          WHERE session.workspace_id=? AND ${visibleClassification("session")}
          ORDER BY COALESCE(session.updated_at,session.created_at) DESC,session.id DESC`,
         scope,
@@ -219,21 +220,31 @@ export class SessionStore {
       )
       .map(sessionRow);
   }
-  filterCatalogRows<T extends { id: string }>(rows: readonly T[], scope: SessionScope = "owned") {
+  filterCatalogRows<T extends { id: string; workspace_id: string; agent: string }>(
+    rows: readonly T[],
+    scope: SessionScope = "owned",
+  ) {
     if (!rows.length) return [] as T[];
     const allowed = new Set(
       this.sql
         .rows(
-          `SELECT session_id FROM session_scope_registry
-           WHERE scope=? AND revoked_at IS NULL AND session_id IN (SELECT value FROM json_each(?))`,
+          `SELECT scope.session_id FROM session_scope_registry scope
+           JOIN json_each(?) candidate
+             ON scope.session_id=json_extract(candidate.value,'$.id')
+            AND scope.workspace_id=json_extract(candidate.value,'$.workspace_id')
+            AND scope.agent=json_extract(candidate.value,'$.agent')
+           WHERE scope.scope=? AND scope.revoked_at IS NULL`,
+          JSON.stringify(rows),
           scope,
-          JSON.stringify(rows.map(({ id }) => id)),
         )
         .map(({ session_id }) => String(session_id)),
     );
     return rows.filter(({ id }) => allowed.has(id));
   }
-  scopeRows<T extends { id: string }>(rows: readonly T[], environment: NodeJS.ProcessEnv) {
+  scopeRows<T extends { id: string; workspace_id: string; agent: string }>(
+    rows: readonly T[],
+    environment: NodeJS.ProcessEnv,
+  ) {
     return environment.AGENTKIB_CATALOG_SCOPE === "owned"
       ? this.filterCatalogRows(rows, "owned")
       : [...rows];

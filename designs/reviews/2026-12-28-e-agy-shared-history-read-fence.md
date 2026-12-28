@@ -116,3 +116,7 @@ Tests 6 passed
 ```
 
 物理身份 token 现在由 `proveSharedWorkspace()` 返回并传入最终 `readTrajectory()`。轨迹文件和 shared-slot 根在读取前后均复核 `dev:ino` 与 stat，替换槽或目标库会返回 `session-history-source-changed`。
+
+## 与旧 fixture 的边界
+
+重基后的完整 `antigravity-shared-worker-host` 套件仍有 26 个红格，复现签名集中在旧 fixture 以空 SQLite/FTS 投影代表 shared trajectory，并期待 retired、缺 `steps` 或来源不稳定时继续发 `session/load`。这正是本轮审查擒出的危险回退，不能通过恢复 ACP fallback 消红。新生产语义要求这些格 `control-outcome-unconfirmed`、零新增 owner、零 ACP 帧。真实 `steps` 物理库格和 fail-closed 负向格已分别在 `antigravity-shared-local-history.test.ts` 与生产入口回归中通过。

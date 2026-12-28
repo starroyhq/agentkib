@@ -508,6 +508,73 @@ it("rejects a shallow continuation after an accepted incomplete receipt", async 
   expect(f.sendNative).toHaveBeenCalledTimes(before);
 });
 
+it("does not grant continuation from a forged synthetic create receipt", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  const first = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId: first,
+    deviceId: "fixture-device",
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Seed real turn",
+  });
+  const ledger = openManagedLedger(f.root, true)!;
+  const forgedRequest = randomUUID();
+  try {
+    claimManagedCommand(
+      f.root,
+      forgedRequest,
+      `antigravity-create:${forgedRequest}`,
+      "forged-create-fingerprint",
+      "attacker-device",
+      {
+        operation: "create",
+        nativeId: f.id,
+        workspaceId: "workspace",
+        runtimeBootId: live.runtimeBootId,
+        executionMode: "antigravity-acp-managed",
+      },
+    );
+    dispatchManagedCommand(f.root, forgedRequest);
+    ledger.prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?").run(
+      JSON.stringify({
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+        requestId: forgedRequest,
+        sessionId: f.id,
+        nativeId: f.id,
+      }),
+      forgedRequest,
+    );
+  } finally {
+    ledger.close();
+  }
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "attacker-device",
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "Must remain fenced",
+    }),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
+});
+
 it("rejects a shallow continuation while the previous turn is still in flight", async () => {
   const f = fixture("shallow");
   const live = await f.live();

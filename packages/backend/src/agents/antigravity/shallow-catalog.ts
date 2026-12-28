@@ -67,3 +67,20 @@ export function projectAntigravityCatalogContinuation<T extends { id: string }>(
   }
   return fenced();
 }
+
+export function projectAntigravityContinuationForProvider<T extends { id: string }>(
+  session: T,
+  supportTier: string,
+  dataDir: string,
+  store: Pick<BackendStore, "sessions">,
+  record: AntigravityRunnerRecord | undefined,
+  dispatchStore: AntigravityDispatchStore,
+): T {
+  return projectAntigravityCatalogContinuation(session, {
+    supportTier,
+    dataDir,
+    store,
+    record,
+    dispatchStore,
+  });
+}

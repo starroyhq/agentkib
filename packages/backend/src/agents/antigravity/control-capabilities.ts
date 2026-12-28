@@ -35,6 +35,9 @@ export function antigravityLiveState(
       snapshot: {
         ...snapshot,
         status: "outcome-unknown",
+        preservationState: "unknown-unproven",
+        recheckAvailable: true,
+        explicitNewIntentAvailable: true,
         sendEnabled: false,
         stopEnabled: false,
         reason: "control-outcome-unconfirmed",

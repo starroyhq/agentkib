@@ -103,9 +103,22 @@ export function claimAntigravityCreate(
       );
       dispatchedKey = { ...key, evidence: dispatchedEvidence };
     },
-    settle(phase: "prepared" | "dispatched", outcome: Record<string, unknown>) {
+    settle(
+      phase: "prepared" | "dispatched",
+      outcome: Record<string, unknown>,
+      settledRecord?: AntigravityRunnerRecord,
+    ) {
       const expected = phase === "prepared" ? key : dispatchedKey;
-      if (expected) return settleAntigravityCreate(host.dataDir, expected, phase, outcome);
+      if (expected)
+        return settleAntigravityCreate(
+          host.dataDir,
+          expected,
+          phase,
+          outcome,
+          undefined,
+          settledRecord,
+          host.runtimeBootId,
+        );
     },
     settleBeforeFirstPrompt(outcome: Record<string, unknown>, record: AntigravityRunnerRecord) {
       const association = sharedCreateEvidence(record, workspaceId);
@@ -120,12 +133,21 @@ export function claimAntigravityCreate(
           outcome,
           { ...association, agyFirstPromptWritten: false, cliDatabaseIdentity },
           record,
+          host.runtimeBootId,
         );
         if (settled) return settled;
       } catch {
         // The refusal remains valid when the optional binding proof cannot be recorded.
       }
-      return settleAntigravityCreate(host.dataDir, key, "prepared", outcome);
+      return settleAntigravityCreate(
+        host.dataDir,
+        key,
+        "prepared",
+        outcome,
+        undefined,
+        undefined,
+        host.runtimeBootId,
+      );
     },
     terminal(record: AntigravityRunnerRecord, terminal: AntigravityPromptTerminal) {
       if (dispatchedKey)
@@ -241,22 +263,27 @@ function settleAntigravityCreate(
   outcome: Record<string, unknown>,
   association?: Record<string, unknown>,
   record?: AntigravityRunnerRecord,
+  expectedRuntimeBootId?: string,
 ): Record<string, unknown> | undefined {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
-    if (association) {
+    const persistOrigin = outcome.accepted === true && !!record;
+    if (association || persistOrigin) {
       beginManagedLedgerWrite(database);
       const binding = record?.binding;
       const lease = record?.runner.sharedLease;
-      if (!binding || !lease) return;
-      const current = readManagedBindingFrom(database, binding);
-      if (
-        current.status !== "active" ||
-        !sameManagedBinding(current.binding, binding) ||
-        !sharedSlotLeaseMatches(database, lease)
-      )
-        return;
+      if (association && (!binding || !lease)) return;
+      if (persistOrigin && record && !record.idleCliVersion.cliDatabaseIdentity) return;
+      if (binding && lease) {
+        const current = readManagedBindingFrom(database, binding);
+        if (
+          current.status !== "active" ||
+          !sameManagedBinding(current.binding, binding) ||
+          !sharedSlotLeaseMatches(database, lease)
+        )
+          return;
+      }
     }
     const claim = database
       .prepare(
@@ -294,6 +321,48 @@ function settleAntigravityCreate(
           result: JSON.stringify(outcome),
           ...(association && { association: JSON.stringify(association) }),
         });
+      if (database.isTransaction && outcome.accepted === true && record) {
+        const result = outcome;
+        const evidence = JSON.parse(String(claim.evidence)) as Record<string, unknown>;
+        const sessionId = typeof result.sessionId === "string" ? result.sessionId : "";
+        const nativeId = typeof result.nativeId === "string" ? result.nativeId : "";
+        const workspaceId =
+          typeof evidence.workspaceId === "string" ? evidence.workspaceId : record.workspaceId;
+        const runtimeBootId = typeof result.runtimeBootId === "string" ? result.runtimeBootId : "";
+        const cliDatabaseIdentity =
+          typeof evidence.cliDatabaseIdentity === "string" ? evidence.cliDatabaseIdentity : "";
+        if (
+          result.accepted !== true ||
+          result.completed !== true ||
+          result.controlOutcome !== "accepted" ||
+          !sessionId ||
+          nativeId !== record.nativeId ||
+          result.workspaceId !== record.workspaceId ||
+          !workspaceId ||
+          workspaceId !== record.workspaceId ||
+          !runtimeBootId ||
+          runtimeBootId !== expectedRuntimeBootId ||
+          !cliDatabaseIdentity ||
+          cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
+        )
+          throw new Error("create-origin-incomplete");
+        database
+          .prepare(`INSERT INTO managed_session_origins(session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,cli_database_identity,request_fingerprint,claim_id,created_at,origin_state)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(
+            sessionId,
+            key.requestId,
+            nativeId,
+            key.deviceId,
+            workspaceId,
+            runtimeBootId,
+            cliDatabaseIdentity,
+            key.fingerprint,
+            key.claimId,
+            Date.now(),
+            "accepted-completed",
+          );
+      }
       if (database.isTransaction) database.exec("COMMIT");
       if (changes === 1) {
         notifyManagedCommandResolution(dataDir, key.requestId);

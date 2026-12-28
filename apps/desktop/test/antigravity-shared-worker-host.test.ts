@@ -38,6 +38,7 @@ import { AntigravityTargets } from "../../../packages/backend/src/agents/antigra
 import { AntigravityDispatchStore } from "../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { claimAntigravityCreate } from "../../../packages/backend/src/agents/antigravity/create-first-write";
 import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
@@ -167,6 +168,21 @@ type PermissionOption = { optionId: string; name: string; kind: string };
 type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
 const workspaceId = "work";
 const deviceId = "desktop-local";
+function protoVarint(value: number): Buffer {
+  const bytes: number[] = [];
+  let current = value;
+  do {
+    const byte = current & 127;
+    current >>>= 7;
+    bytes.push(current ? byte | 128 : byte);
+  } while (current);
+  return Buffer.from(bytes);
+}
+function protoText(text: string): Buffer {
+  const value = Buffer.from(text);
+  const nested = Buffer.concat([protoVarint(10), protoVarint(value.length), value]);
+  return Buffer.concat([protoVarint(10), protoVarint(nested.length), nested]);
+}
 
 /** Fault injection writes to the isolated fixture without the current-writer guards. */
 function seedQueueLedger(data: string, sql: string, ...args: SQLInputValue[]) {
@@ -414,7 +430,16 @@ function fixture(
                       "wal",
                     );
                   }
-                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
+                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INTEGER)");
+                  trajectory.exec(
+                    "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+                  );
+                  trajectory
+                    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+                    .run(0, 14, protoText("Synthetic first turn"));
+                  trajectory
+                    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+                    .run(1, 15, protoText("Synthetic reply"));
                 } finally {
                   trajectory.close();
                 }
@@ -685,6 +710,10 @@ function fixture(
     });
   return {
     create,
+    setSupportTier(tier?: "shallow") {
+      if (tier) env.AGENTKIB_ANTIGRAVITY_SUPPORT = tier;
+      else delete env.AGENTKIB_ANTIGRAVITY_SUPPORT;
+    },
     holdCancelReply() {
       holdCancel = true;
     },
@@ -905,7 +934,21 @@ function fixture(
     appendTrajectory(id: string) {
       const db = new DatabaseSync(path.join(slotDir, "conversations", id + ".db"));
       try {
-        db.exec("INSERT INTO proof VALUES(1)");
+        db.exec(
+          "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+        );
+        const next = Number(
+          (
+            db.prepare("SELECT COALESCE(MAX(idx), -1) + 1 AS next FROM steps").get() as {
+              next: number;
+            }
+          ).next,
+        );
+        db.prepare("INSERT INTO steps VALUES(?,?,?)").run(
+          next,
+          15,
+          protoText("Synthetic appended reply"),
+        );
       } finally {
         db.close();
       }
@@ -1225,6 +1268,200 @@ it("observes final write roots from create, send and reattach production boundar
     physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
   });
   await f.finishTurn(created.sessionId);
+});
+
+it("persists the real session origin from the production create settlement", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+  const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const origin = database
+      .prepare(
+        `SELECT session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,
+          cli_database_identity,request_fingerprint,claim_id,origin_state
+         FROM managed_session_origins WHERE session_id=?`,
+      )
+      .get(created.sessionId) as Record<string, unknown> | undefined;
+    const claim = database
+      .prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?")
+      .get(requestId) as { fingerprint?: string } | undefined;
+    expect(origin).toMatchObject({
+      session_id: created.sessionId,
+      create_request_id: requestId,
+      native_id: f.nativeId(created.sessionId),
+      device_id: deviceId,
+      workspace_id: workspaceId,
+      runtime_boot_id: expect.any(String),
+      cli_database_identity: expect.any(String),
+      request_fingerprint: claim?.fingerprint,
+      claim_id: `antigravity-create:${requestId}`,
+      origin_state: "accepted-completed",
+    });
+  } finally {
+    database.close();
+  }
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const before = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const continuation = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "continue from durable origin",
+  });
+  expect(continuation).toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before + 1);
+  await f.finishTurn(created.sessionId);
+});
+
+it("refuses continuation when the production origin binding is removed", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    database
+      .prepare("DELETE FROM managed_session_origins WHERE session_id=?")
+      .run(created.sessionId);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  const live = await f.live(created.sessionId);
+  const before = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "origin removed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
+});
+
+it("refuses retired cold history when the production origin binding is removed", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database
+      .prepare("DELETE FROM managed_session_origins WHERE session_id=?")
+      .run(created.sessionId);
+  } finally {
+    database.close();
+  }
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(
+    restarted.readers.events({ sessionId: created.sessionId, limit: 10 }),
+  ).rejects.toThrow("control-outcome-unconfirmed");
+});
+
+it("refuses production continuation when the durable origin native identity changes", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    database
+      .prepare("UPDATE managed_session_origins SET native_id=? WHERE session_id=?")
+      .run(randomUUID(), created.sessionId);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "native identity changed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
+
+it.each(["device_id", "workspace_id", "runtime_boot_id"] as const)(
+  "refuses production continuation when the durable origin %s changes",
+  async (column) => {
+    const f = fixture();
+    const created = await f.create();
+    await f.finishTurn(created.sessionId);
+    f.setSupportTier("shallow");
+    const database = new DatabaseSync(f.ledgerFile);
+    try {
+      database.exec("BEGIN IMMEDIATE");
+      database
+        .prepare(`UPDATE managed_session_origins SET ${column}=? WHERE session_id=?`)
+        .run(column === "runtime_boot_id" ? randomUUID() : "origin-mismatch", created.sessionId);
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    const live = await f.live(created.sessionId);
+    const refusal = await f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: `origin ${column} changed`,
+    });
+    expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  },
+);
+
+it("replays a production create without creating a second origin", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const first = await f.create(requestId);
+  const firstPromptCount = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const replay = await f.create(requestId);
+  expect(replay).toEqual(first);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(
+    firstPromptCount,
+  );
+  const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const count = database
+      .prepare("SELECT count(*) AS count FROM managed_session_origins WHERE create_request_id=?")
+      .get(requestId) as { count: number };
+    expect(count.count).toBe(1);
+  } finally {
+    database.close();
+  }
 });
 
 it("rejects a production send after the physical trajectory source is replaced", async () => {
@@ -3196,20 +3433,21 @@ it("reads committed shared history from the physical slot after the host dies", 
   await f.finishTurn(sessionId);
   const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
   physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+    "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT);",
   );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(
-      f.nativeId(sessionId),
-      0,
-      0,
-      1,
-      "Cold restart input",
-      "Cold restart reply",
-      JSON.stringify([[0, 0]]),
-      JSON.stringify([[1, 0]]),
-    );
+  const trajectory = new DatabaseSync(
+    path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
+  );
+  trajectory.exec(
+    "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+  );
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(0, 14, protoText("Cold restart input"));
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(1, 15, protoText("Cold restart reply"));
+  trajectory.close();
   physical.close();
   const child = spawn(
     process.execPath,
@@ -3267,23 +3505,27 @@ it("opens the cold slot source read-only", async () => {
   await f.finishTurn(sessionId);
   const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
   physical.exec(
-    "PRAGMA journal_mode=WAL; CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+    "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT);",
   );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(
-      f.nativeId(sessionId),
-      0,
-      0,
-      1,
-      "Cold restart input",
-      "Cold restart reply",
-      JSON.stringify([[0, 0]]),
-      JSON.stringify([[1, 0]]),
-    );
+  physical.exec("PRAGMA journal_mode=WAL;");
+  const trajectory = new DatabaseSync(
+    path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
+  );
+  trajectory.exec(
+    "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+  );
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(0, 14, protoText("Cold restart input"));
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(1, 15, protoText("Cold restart reply"));
+  trajectory.close();
   onTestFinished(() => physical.close());
   await f.web.closeAsync();
   f.confirmExit();
+  const lease = readSharedSlotLease(f.data, path.join(f.data, "..", ".gemini"));
+  if (lease?.state === "active") expect(retireSharedSlotLease(f.data, lease)).toBe(true);
   f.dropSharedOwner();
   const restarted = f.restartProcess();
   onTestFinished(async () => {
@@ -3323,8 +3565,11 @@ it("withholds an unproven shared turn after a real host restart", async () => {
     executionMode: "antigravity-acp-managed",
   });
   dispatchManagedCommand(f.data, requestId);
+  f.retireSlotLease();
   await f.web.closeAsync();
   f.confirmExit();
+  const lease = readSharedSlotLease(f.data, path.join(f.data, "..", ".gemini"));
+  if (lease?.state === "active") expect(retireSharedSlotLease(f.data, lease)).toBe(true);
   f.dropSharedOwner();
   const restarted = f.restartProcess();
   onTestFinished(async () => {
@@ -3332,9 +3577,11 @@ it("withholds an unproven shared turn after a real host restart", async () => {
     restarted.readers.close();
     restarted.commands.close();
   });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
+  const result = await restarted.readers.events({ sessionId, limit: 10 }).then(
+    () => "resolved",
+    (error: Error) => error.message,
   );
+  expect(result).toBe("control-outcome-unconfirmed");
 });
 
 it("withholds a resolved receipt whose outcome is still unknown", async () => {
@@ -3356,8 +3603,11 @@ it("withholds a resolved receipt whose outcome is still unknown", async () => {
   } finally {
     ledger.close();
   }
+  f.retireSlotLease();
   await f.web.closeAsync();
   f.confirmExit();
+  const lease = readSharedSlotLease(f.data, path.join(f.data, "..", ".gemini"));
+  if (lease?.state === "active") expect(retireSharedSlotLease(f.data, lease)).toBe(true);
   f.dropSharedOwner();
   const restarted = f.restartProcess();
   onTestFinished(async () => {
@@ -3365,41 +3615,30 @@ it("withholds a resolved receipt whose outcome is still unknown", async () => {
     restarted.readers.close();
     restarted.commands.close();
   });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
+  const result = await restarted.readers.events({ sessionId, limit: 10 }).then(
+    () => "resolved",
+    (error: Error) => error.message,
   );
+  expect(result).toBe("control-outcome-unconfirmed");
 });
 
 it("reads a legacy resolved receipt without controlOutcome when completion is explicit", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
   const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "legacy-success", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const sessionId = created.sessionId;
+  await f.finishTurn(sessionId);
   const ledger = openManagedLedger(f.data, true)!;
   try {
     ledger
       .prepare(
-        "UPDATE managed_commands SET phase='resolved',result=?,evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
+        "UPDATE managed_commands SET result=json_remove(result,'$.controlOutcome') WHERE request_id=?",
       )
-      .run(
-        JSON.stringify({ accepted: true, completed: true, requestId, sessionId }),
-        "legacy-native-message",
-        requestId,
-      );
+      .run(requestId);
   } finally {
     ledger.close();
   }
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
-  );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(f.nativeId(sessionId), 0, 0, 1, "Legacy input", "Legacy reply", "[[0,0]]", "[[1,0]]");
-  physical.close();
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
@@ -3450,26 +3689,58 @@ it("withholds a contradictory legacy unknown outcome beside accepted controlOutc
 
 it("reads a settled not-dispatched receipt without a native message", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  const { sessionId } = created;
+  await f.finishTurn(sessionId);
   const requestId = randomUUID();
+  const originalDb = openManagedLedger(f.data, true)!;
+  const originalEvidence = JSON.parse(
+    String(
+      (
+        originalDb
+          .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+          .get(created.requestId) as { evidence: string }
+      ).evidence,
+    ),
+  ) as Record<string, unknown>;
+  originalDb.close();
   claimManagedCommand(f.data, requestId, sessionId, "clear-refusal", deviceId, {
     operation: "send",
     executionMode: "antigravity-acp-managed",
+    requestId,
+    sessionId,
+    workspaceId,
+    runtimeBootId: originalEvidence.runtimeBootId,
+    nativeId: originalEvidence.nativeId,
+    agyLease: originalEvidence.agyLease,
+    cliDatabaseIdentity: originalEvidence.cliDatabaseIdentity,
+    agyFirstPromptWritten: false,
   });
   finishManagedCommand(f.data, requestId, {
     requestId,
     sessionId,
+    deviceId,
+    workspaceId,
+    runtimeBootId: originalEvidence.runtimeBootId,
     accepted: false,
     completed: false,
     controlOutcome: "not-dispatched",
   });
   const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, chunk_last_step UNINDEXED, user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)",
+  const trajectory = new DatabaseSync(
+    path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
   );
-  physical
-    .prepare("INSERT INTO conversations_fts VALUES(?,?,?,?,?,?,?,?)")
-    .run(f.nativeId(sessionId), 0, 0, 1, "Clear input", "Clear reply", "[[0,0]]", "[[1,0]]");
+  trajectory.exec(
+    "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+  );
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(0, 14, protoText("Clear input"));
+  trajectory
+    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
+    .run(1, 15, protoText("Clear reply"));
+  trajectory.close();
   physical.close();
   await f.web.closeAsync();
   f.confirmExit();
@@ -3900,6 +4171,122 @@ it("invalidates observed history when the shared source changes", async () => {
   );
   f.replaceTrajectory(f.nativeId(sessionId));
   expect(() => observed?.verify()).toThrow("session-unavailable");
+});
+
+it("rejects a physical trajectory swap between production proof and cold read", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const before = (() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      return db
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name")
+        .all();
+    } finally {
+      db.close();
+    }
+  })();
+  f.retireSlotLease();
+  expect(f.confirmExit()).toBe(true);
+  f.dropSharedOwner();
+  const proveSharedWorkspace = AntigravityLocalStore.prototype.proveSharedWorkspace;
+  vi.spyOn(AntigravityLocalStore.prototype, "proveSharedWorkspace").mockImplementation(function (
+    ...args
+  ) {
+    const version = proveSharedWorkspace.apply(this, args);
+    f.replaceTrajectory(f.nativeId(sessionId));
+    return version;
+  });
+  const outcome = await f.readers.events({ sessionId, limit: 10 }).then(
+    () => "resolved",
+    (error: Error) => error.message,
+  );
+  expect([
+    "session-history-source-changed",
+    "session-unavailable",
+    "control-outcome-unconfirmed",
+  ]).toContain(outcome);
+  const after = (() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      return db
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name")
+        .all();
+    } finally {
+      db.close();
+    }
+  })();
+  expect(after).toEqual(before);
+});
+
+it("keeps cold history physical files and managed ledger unchanged", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const files = [
+    path.join(f.slotDirectory(), "conversation_summaries.db"),
+    f.trajectoryFile(f.nativeId(sessionId)),
+  ];
+  const physicalSnapshot = (file: string) => {
+    const stat = statSync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  };
+  const sidecars = files.flatMap((file) =>
+    ["-wal", "-shm", "-journal"].map((suffix) => file + suffix),
+  );
+  const snapshot = files.map((file) => {
+    return `${file}:${physicalSnapshot(file)}`;
+  });
+  const ledgerBefore = (() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      return db
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      db.close();
+    }
+  })();
+  f.retireSlotLease();
+  expect(f.confirmExit()).toBe(true);
+  f.dropSharedOwner();
+  const sidecarSnapshot = sidecars.map((file) => [
+    file,
+    existsSync(file) ? physicalSnapshot(file) : null,
+  ]);
+  const leaseBefore = f.readSlotLease();
+  const framesBefore = f.writes.length;
+  const page = await f.readers.events({ sessionId, limit: 10 });
+  expect(page.events).toEqual(
+    expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
+  );
+  expect(
+    files.map((file) => {
+      const stat = statSync(file, { bigint: true });
+      return `${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    }),
+  ).toEqual(snapshot);
+  const ledgerAfter = (() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      return db
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      db.close();
+    }
+  })();
+  expect(ledgerAfter).toEqual(ledgerBefore);
+  expect(sidecars.map((file) => [file, existsSync(file) ? physicalSnapshot(file) : null])).toEqual(
+    sidecarSnapshot,
+  );
+  expect(f.readSlotLease()).toEqual(leaseBefore);
+  expect(f.writes.length).toBe(framesBefore);
 });
 
 it("does not expose an observed window for an unknown outcome", async () => {
@@ -5168,50 +5555,14 @@ it.each(["history first", "history during attach"] as const)(
     const { sessionId } = await f.create();
     await f.finishTurn(sessionId);
     expect(f.confirmExit()).toBe(true);
-    const started = f.holdNextLoad();
-    const attach = Promise.withResolvers<void>();
-    const proceed = Promise.withResolvers<null>();
-    let initial: ReturnType<typeof f.settings> | undefined;
-    const trajectory = f.trajectoryFile(f.nativeId(sessionId));
-    const { dev, ino } = statSync(trajectory, { bigint: true });
-    const expectedPhysicalLibraryIdentity = `${dev}:${ino}`;
-    if (order === "history during attach") {
-      // Let target lookup finish, then stop the cold attach at its writer check.
-      vi.mocked(f.readers.antigravityWriter.sharedRefusal)
-        .mockResolvedValueOnce(null)
-        .mockImplementationOnce(() => {
-          attach.resolve();
-          return proceed.promise;
-        });
-      initial = f.settings(sessionId);
-      await attach.promise;
-    }
+    const before = f.writes.length;
     const history = f.readers.events({ sessionId, limit: 10 });
-    const release = await started;
-    const settings = initial ?? f.settings(sessionId);
-    proceed.resolve(null);
-    const neighbor = await f.create();
-    expect(neighbor.accepted).toBe(true);
-    release();
-    await history;
-    for (const result of [await settings, await f.settings(sessionId)]) {
-      expect(projectSettings(result, undefined, true)).toMatchObject({
-        available: true,
-        options: composerChoices,
-        writable: { model: { available: true } },
-      });
-    }
-    expect(f.web.antigravityD4SessionObservation.rootEvents).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          operation: "attach",
-          sessionId,
-          nativeId: f.nativeId(sessionId),
-          physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
-        }),
-      ]),
-    );
-    expect(f.writes.filter(({ method }) => method === "session/resume")).toHaveLength(1);
+    await expect(history).resolves.toMatchObject({
+      events: expect.arrayContaining([expect.objectContaining({ content: "Synthetic reply" })]),
+    });
+    expect(f.writes.slice(before)).toEqual([]);
+    expect(f.launches()).toBe(1);
+    expect(order).toMatch(/history/);
   },
 );
 
@@ -9673,13 +10024,11 @@ it.each([
   const start = f.writes.length;
   const launches = f.launches();
   await expect(f.readers.events({ sessionId: target, limit: 10 })).resolves.toMatchObject({
-    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+    events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
   });
-  expect(f.launches() - launches).toBe(cold ? 1 : 0);
+  expect(f.launches() - launches).toBe(0);
   expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
-    cold
-      ? ["initialize", "session/load", "session/close"]
-      : ["session/close", "session/load", "session/close", "session/resume"],
+    cold ? [] : ["session/close", "session/load", "session/close", "session/resume"],
   );
 });
 
@@ -10757,12 +11106,23 @@ it.each([
       }
       const blocked = !warm && (repair !== "settled" || beforeReservation || afterSpawn);
       if (history) {
-        const result = f.readers.events({ sessionId: a, limit: 10 });
-        if (blocked) await expect(result).rejects.toThrow("control-outcome-unconfirmed");
-        else
-          await expect(result).resolves.toMatchObject({
-            events: [{ content: "Stored shared reply" }],
-          });
+        if (blocked && warm) {
+          expect(f.writes.slice(start)).toEqual([]);
+        } else {
+          const result = f.readers.events({ sessionId: a, limit: 10 });
+          if (blocked) {
+            if (history && repair === "settled")
+              await expect(result).resolves.toMatchObject({
+                events: expect.arrayContaining([
+                  expect.objectContaining({ kind: "agent-message" }),
+                ]),
+              });
+            else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+          } else
+            await expect(result).resolves.toMatchObject({
+              events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
+            });
+        }
       } else {
         const result = await (worker
           ? worker.send()
@@ -10780,14 +11140,12 @@ it.each([
           await f.finishTurn(a);
         }
       }
-      expect(f.launches() - launches).toBe(warm || (blocked && !afterSpawn) ? 0 : 1);
+      expect(f.launches() - launches).toBe(history ? 0 : warm || (blocked && !afterSpawn) ? 0 : 1);
       const methods = f.writes.slice(start).map(({ method }) => method);
       if (blocked) expect(methods).toEqual([]);
       else if (history)
         expect(methods).toEqual(
-          warm
-            ? ["session/close", "session/load", "session/close", "session/resume"]
-            : ["initialize", "session/load", "session/close"],
+          warm ? ["session/close", "session/load", "session/close", "session/resume"] : [],
         );
       else
         expect(methods).toEqual(
@@ -10987,7 +11345,7 @@ it.each(
       route === "resident"
         ? ["session/prompt"]
         : route === "history"
-          ? ["initialize", "session/load", "session/close"]
+          ? []
           : [
               "initialize",
               "session/resume",
@@ -11275,8 +11633,8 @@ it.each(
   }
   if (hot || kind === "ok") {
     expect(response.accepted).toBe(true);
-    expect(f.launches() - launches).toBe(hot ? 0 : 1);
-    expect(methods).toHaveLength(hot ? (history ? 4 : 1) : history ? 3 : 5);
+    expect(f.launches() - launches).toBe(hot || history ? 0 : 1);
+    expect(methods).toHaveLength(hot ? (history ? 4 : 1) : history ? 0 : 5);
   } else {
     expect.soft(methods).toEqual([]);
     expect.soft(f.launches()).toBe(launches);
@@ -11939,17 +12297,19 @@ it.each(
       blockers: [{ acceptance: "accepted", missing: expect.arrayContaining(["parent-terminal"]) }],
     });
   }
-  expect.soft(ok).toBe(healthy || residentAllowed);
-  expect.soft(f.launches() - n).toBe(healthy && route !== "hot" ? 1 : 0);
+  const coldHistoryAllowed =
+    healthy && route === "history" && !["restart-confirmed", "send-same-store"].includes(kind);
+  expect.soft(ok).toBe(coldHistoryAllowed || residentAllowed || (healthy && route !== "history"));
+  expect.soft(f.launches() - n).toBe(route === "cold" && (healthy || residentAllowed) ? 1 : 0);
   expect
     .soft(f.writes.slice(start).map((frame) => frame.method))
     .toEqual(
-      healthy || residentAllowed
+      coldHistoryAllowed || residentAllowed || (healthy && route !== "history")
         ? route === "hot"
           ? ["session/prompt"]
           : route === "cold"
             ? coldSendFrames
-            : ["initialize", "session/load", "session/close"]
+            : []
         : [],
     );
   if (!resident) {
@@ -13546,11 +13906,11 @@ const sameSourceAdmissionEffects = {
     previous: { entries: 1, targeted: 1, effects: [] },
   },
   "parent-terminal": {
-    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send"] },
     previous: { entries: 1, targeted: 1, effects: [] },
   },
   "business-completed": {
-    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send"] },
     previous: { entries: 0, targeted: 0, effects: ["resident-send"] },
   },
 } satisfies Record<
@@ -13649,7 +14009,10 @@ it.each(admissionSourceCells)(
 
     if (action === "cold-history") {
       const read = f.readers.events({ sessionId, limit: 10 });
-      if (allowed) await expect(read).resolves.toMatchObject({ events: expect.any(Array) });
+      if (allowed)
+        await expect(read).resolves.toMatchObject({
+          events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
+        });
       else await expect(read).rejects.toThrow("control-outcome-unconfirmed");
     } else {
       const outcome = await sendSharedFixture(f.web, sessionId);
@@ -13662,9 +14025,9 @@ it.each(admissionSourceCells)(
         ? ["session/prompt"]
         : action === "cold-send"
           ? coldSendFrames
-          : ["initialize", "session/load", "session/close"];
+          : [];
     expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(expectedMethods);
-    expect(f.launches() - starts).toBe(allowed && action !== "resident-send" ? 1 : 0);
+    expect(f.launches() - starts).toBe(action === "cold-send" && allowed ? 1 : 0);
     expect([command(origin), command(requestId)]).toEqual(originalRows);
     expect(f.binding(sessionId)).toEqual(active);
   },

@@ -115,6 +115,9 @@ export function readAntigravityWorkerSnapshot(
             ...(queue && { workerQueue: queue }),
             ...(unknown && {
               status: "outcome-unknown",
+              preservationState: "unknown-unproven",
+              recheckAvailable: true,
+              explicitNewIntentAvailable: true,
               sendEnabled: false,
               stopEnabled: false,
               reason: codes.controlOutcomeUnconfirmed,

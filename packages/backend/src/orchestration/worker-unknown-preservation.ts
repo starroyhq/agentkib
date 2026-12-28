@@ -63,7 +63,7 @@ export function preserveWorkerUnknown(
     const next = unknownResult(record(row.result), reason, now);
     database
       .prepare(
-        "UPDATE managed_commands SET phase=CASE WHEN phase='dispatched' THEN 'resolved' ELSE phase END, result=? WHERE request_id=?",
+        "UPDATE managed_commands SET phase=CASE WHEN phase='dispatched' THEN 'resolved' ELSE phase END, ledger_row_state='resolved', preservation_state='unknown-unproven', settlement_state='withheld', result=? WHERE request_id=?",
       )
       .run(JSON.stringify(next), requestId);
     database.exec("COMMIT");

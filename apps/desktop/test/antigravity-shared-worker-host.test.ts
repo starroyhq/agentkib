@@ -1836,15 +1836,17 @@ it("keeps a real claim receipt mismatched after production requestId mutation", 
   const realClaimManagedCommand = managedLedger.claimManagedCommand;
   const claim = vi
     .spyOn(managedLedger, "claimManagedCommand")
-    .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
-      realClaimManagedCommand(
-        dataDir,
-        requestId === originalRequestId ? replacementRequestId : requestId,
-        sessionId,
-        fingerprint,
-        deviceId,
-        evidence,
-      ),
+    .mockImplementation(
+      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence, submittedIntentSnapshot) =>
+        realClaimManagedCommand(
+          dataDir,
+          requestId === originalRequestId ? replacementRequestId : requestId,
+          sessionId,
+          fingerprint,
+          deviceId,
+          evidence,
+          submittedIntentSnapshot,
+        ),
     );
   try {
     await expect(f.create(originalRequestId)).resolves.toMatchObject({
@@ -1858,6 +1860,7 @@ it("keeps a real claim receipt mismatched after production requestId mutation", 
       expect.any(String),
       deviceId,
       expect.objectContaining({ operation: "create" }),
+      expect.objectContaining({ requestId: originalRequestId }),
     );
     expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
     expect(f.receipt(replacementRequestId)).toMatchObject({
@@ -4312,6 +4315,78 @@ it("does not expose the prior observed window for an online unknown turn", async
   );
   const live = await f.live(sessionId);
   expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
+});
+
+it("persists a submitted AGY intent snapshot before the native prompt", async () => {
+  const f = fixture();
+  const createRequestId = randomUUID();
+  const created = await f.create(createRequestId);
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  const text = "snapshot input";
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text,
+      model: "synthetic",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    const row = db
+      .prepare(
+        "SELECT submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(requestId) as Record<string, unknown>;
+    const snapshot = JSON.parse(String(row.submitted_intent_snapshot)) as Record<string, unknown>;
+    expect(snapshot).toMatchObject({
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      sessionId: created.sessionId,
+      productionEntry: "session-provider.control",
+      text,
+      targetIdentity: {
+        nativeId: expect.any(String),
+        physicalLibraryIdentity: expect.any(String),
+      },
+    });
+    expect(row.ledger_row_state).toBe("resolved");
+    expect(row.preservation_state).toBe("unknown-unproven");
+    expect(row.settlement_state).toBe("withheld");
+    expect(() =>
+      db
+        .prepare("UPDATE managed_commands SET submitted_intent_snapshot=? WHERE request_id=?")
+        .run("{}", requestId),
+    ).toThrow("submitted-intent-snapshot-immutable");
+
+    const createRow = db
+      .prepare(
+        "SELECT submitted_intent_snapshot,ledger_row_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(createRequestId) as Record<string, unknown>;
+    const createSnapshot = JSON.parse(String(createRow.submitted_intent_snapshot)) as Record<
+      string,
+      unknown
+    >;
+    expect(createSnapshot).toMatchObject({
+      operation: "create",
+      intentId: createRequestId,
+      requestId: createRequestId,
+      sessionId: "antigravity-create:" + createRequestId,
+      text: "Synthetic first turn",
+    });
+    expect(createRow.ledger_row_state).toBe("resolved");
+  } finally {
+    db.close();
+  }
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {

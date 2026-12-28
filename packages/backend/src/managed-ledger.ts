@@ -33,6 +33,10 @@ import { registerWriteGuards } from "./sessions/queued-upload-write";
 import { beginManagedLedgerWrite, guardLedgerWrites } from "./managed/transition-write-sink";
 import { observeCommittedManagedClaim } from "./managed/d4-claim-observer";
 import { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "./managed/submitted-intent-state";
 export { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
 export { beginManagedLedgerWrite };
 import { managedLedgerPath } from "./sessions/read-delivery-database";
@@ -85,6 +89,17 @@ export function observeManagedCommandCompletion(
     database.close();
   }
 }
+function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TRIGGER IF NOT EXISTS managed_commands_submitted_intent_snapshot_immutable
+    BEFORE UPDATE OF submitted_intent_snapshot ON managed_commands
+    WHEN OLD.submitted_intent_snapshot IS NOT NEW.submitted_intent_snapshot
+    BEGIN
+      SELECT RAISE(ABORT, 'submitted-intent-snapshot-immutable');
+    END
+  `);
+}
+
 /** Open and migrate the private durable Codex ledger using the native schema. */
 export function openManagedLedger(
   dataDir: string,
@@ -139,7 +154,16 @@ export function openManagedLedger(
     // Existing ledgers need no DDL or writer lock just to open a connection.
     if (
       tables.count === 3 &&
-      ["evidence", "device_id", "claim_version", "prune_after"].every((name) => columns.has(name))
+      [
+        "evidence",
+        "device_id",
+        "claim_version",
+        "prune_after",
+        "submitted_intent_snapshot",
+        "ledger_row_state",
+        "preservation_state",
+        "settlement_state",
+      ].every((name) => columns.has(name))
     ) {
       const origins = database
         .prepare(
@@ -153,6 +177,7 @@ export function openManagedLedger(
         );
         database.exec("COMMIT");
       }
+      installSubmittedIntentSnapshotGuard(database);
       registerWriteGuards(database);
       return database;
     }
@@ -174,7 +199,22 @@ export function openManagedLedger(
         "ALTER TABLE managed_commands ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0",
       );
     if (!migratedColumns.has("prune_after")) addManagedReceiptRetention(database);
+    if (!migratedColumns.has("submitted_intent_snapshot"))
+      database.exec("ALTER TABLE managed_commands ADD COLUMN submitted_intent_snapshot TEXT");
+    if (!migratedColumns.has("ledger_row_state"))
+      database.exec(
+        "ALTER TABLE managed_commands ADD COLUMN ledger_row_state TEXT NOT NULL DEFAULT 'prepared'",
+      );
+    if (!migratedColumns.has("preservation_state"))
+      database.exec(
+        "ALTER TABLE managed_commands ADD COLUMN preservation_state TEXT NOT NULL DEFAULT 'not-applicable'",
+      );
+    if (!migratedColumns.has("settlement_state"))
+      database.exec(
+        "ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending'",
+      );
     database.exec("COMMIT");
+    installSubmittedIntentSnapshotGuard(database);
     registerWriteGuards(database);
     return database;
   } catch (error) {
@@ -699,6 +739,7 @@ export function claimManagedCommand(
   fingerprint: string,
   deviceId: string | null,
   evidence: Record<string, unknown>,
+  submittedIntentSnapshot?: Record<string, unknown>,
 ): Record<string, unknown> | null {
   if (typeof evidence.operation !== "string" || evidence.operation.length === 0)
     throw new Error("missing-command-operation");
@@ -730,6 +771,7 @@ export function claimManagedCommand(
       fingerprint,
       deviceId,
       evidence,
+      submittedIntentSnapshot,
     );
     database.exec("COMMIT");
     observeCommittedManagedClaim(database, requestId);
@@ -931,9 +973,13 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
+    const preservation = submittedPreservationState(result);
+    const settlement = submittedSettlementState(result);
     const { changes } = database
-      .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
-      .run(JSON.stringify(result), requestId);
+      .prepare(
+        "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
+      )
+      .run(preservation, settlement, JSON.stringify(result), requestId);
     commitReadDeliveryFacts(database, dataDir, () => {
       if (changes) queueReadFactsChanged(dataDir, "ledger");
     });

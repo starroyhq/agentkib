@@ -140,6 +140,56 @@ describe("desktop authoritative session directory", () => {
     expect(screen.queryByRole("button", { name: "unverified-index-row" })).toBeNull();
   });
 
+  it("keeps the catalog boundary across pending, failed, recovered and denied reads", () => {
+    mocks.indexed = [session("indexed-fallback")];
+    mocks.controlled = [];
+    mocks.controlledReady = false;
+    mocks.controlledUsable = false;
+    const view = render(
+      <SessionHubProvider>
+        <Directory />
+      </SessionHubProvider>,
+    );
+    expect(screen.getByRole("button", { name: "indexed-fallback" })).toBeTruthy();
+
+    mocks.controlled = [session("trusted-stale")];
+    mocks.controlledReady = false;
+    mocks.controlledUsable = true;
+    mocks.controlledError = new ApiError(504, "catalog_read_timeout");
+    view.rerender(
+      <SessionHubProvider>
+        <Directory />
+      </SessionHubProvider>,
+    );
+    expect(screen.getByRole("button", { name: "trusted-stale" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "indexed-fallback" })).toBeNull();
+
+    mocks.controlled = [session("recovered")];
+    mocks.controlledReady = true;
+    mocks.controlledUsable = true;
+    mocks.controlledError = undefined;
+    view.rerender(
+      <SessionHubProvider>
+        <Directory />
+      </SessionHubProvider>,
+    );
+    expect(screen.getByRole("button", { name: "recovered" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "trusted-stale" })).toBeNull();
+
+    mocks.controlled = [];
+    mocks.controlledReady = false;
+    mocks.controlledUsable = false;
+    mocks.controlledAccessDenied = true;
+    mocks.controlledError = new ApiError(403, "permission_denied");
+    view.rerender(
+      <SessionHubProvider>
+        <Directory />
+      </SessionHubProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "recovered" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "indexed-fallback" })).toBeNull();
+  });
+
   it("keeps the detail and route while list filters hide its row", () => {
     mocks.search = { sessionId: "unmanaged" };
     mocks.controlled = [{ ...session("unmanaged"), origin: "execution" }];

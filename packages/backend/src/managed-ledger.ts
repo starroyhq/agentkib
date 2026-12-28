@@ -172,7 +172,6 @@ export function openManagedLedger(
         );
         database.exec("COMMIT");
       }
-      normalizeManagedStates(database);
       installSubmittedIntentSnapshotGuard(database);
       registerWriteGuards(database);
       return database;
@@ -209,7 +208,6 @@ export function openManagedLedger(
       database.exec(
         "ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending'",
       );
-    normalizeManagedStates(database);
     database.exec("COMMIT");
     installSubmittedIntentSnapshotGuard(database);
     registerWriteGuards(database);

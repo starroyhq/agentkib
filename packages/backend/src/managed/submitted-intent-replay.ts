@@ -22,6 +22,7 @@ export function normalizeManagedStates(database: DatabaseSync): void {
     WHERE submitted_intent_snapshot IS NULL
       AND json_valid(evidence)
       AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
+      AND json_extract(evidence,'$.operation') IN ('send','settings','antigravity-create')
       AND (ledger_row_state='prepared' OR preservation_state='not-applicable' OR settlement_state='pending')
   `);
 }

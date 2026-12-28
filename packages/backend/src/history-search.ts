@@ -14,6 +14,7 @@ import type { DshBridge } from "./agents/dsh/dsh-bridge";
 import { resolveWorkspaceIdentity } from "./workspace-identity";
 import { readPreferences, writePreference } from "./preferences";
 import { HistorySearchWorker } from "./history-search-worker";
+import { sessionScopeNativeIdentityHash } from "./sessions/session-scope-registry";
 import {
   CONTENT_SEARCH_BUDGET,
   contentHash,
@@ -95,6 +96,40 @@ export class HistorySearch {
   ) {
     this.filename = path.join(dataDir, "session-search.sqlite");
   }
+  #catalogScopeEnabled(): boolean {
+    return this.environment.AGENTKIB_CATALOG_SCOPE === "owned";
+  }
+  #catalogRows(workspaceId: string) {
+    const rows = this.#catalogScopeEnabled()
+      ? this.store.sessions.listCatalog(workspaceId, "owned")
+      : this.store.sessions.list(workspaceId);
+    return this.#catalogScopeEnabled()
+      ? rows.filter(({ id, workspace_id, agent }) =>
+          this.#catalogScopeClaimed(id, workspace_id, agent),
+        )
+      : rows;
+  }
+  #catalogScopeClaimed(sessionId: string, workspaceId: string, agent: string): boolean {
+    if (!this.#catalogScopeEnabled()) return true;
+    const record = this.store.sessions.scopeRegistry.get(sessionId);
+    const nativeRef = this.store.sessions.nativeRefHint(sessionId);
+    return (
+      !!record &&
+      !!nativeRef &&
+      record.scope === "owned" &&
+      record.revokedAt === null &&
+      record.workspaceId === workspaceId &&
+      record.agent === agent &&
+      record.nativeIdentityHash === sessionScopeNativeIdentityHash(agent, nativeRef)
+    );
+  }
+  #catalogScopeCurrent(entry: Entry): boolean {
+    return this.#catalogScopeClaimed(
+      entry.session.sessionId,
+      entry.session.workspaceId,
+      entry.session.agent,
+    );
+  }
   enabled() {
     const preferences = readPreferences(this.dataDir);
     return (
@@ -117,7 +152,7 @@ export class HistorySearch {
         continue;
       }
       const profiles = sessionCollection(id) ? [] : this.bridge.profiles(workspacePath);
-      for (const summary of this.store.sessions.list(id)) {
+      for (const summary of this.#catalogRows(id)) {
         if (["auxiliary", "execution"].includes(summary.origin) || summary.sidechain) continue;
         // A revoked Cursor profile must become invisible before asynchronous deletion finishes.
         const source: HistorySourceInput = {
@@ -125,12 +160,21 @@ export class HistorySearch {
           summary,
           workspacePath,
           environment: this.environment,
+          catalogScope: this.#catalogScopeEnabled() ? "owned" : undefined,
           providerPolicyDataDir: this.dataDir,
           profiles: summary.agent === "cursor" ? profiles : [],
           identitySalt: this.store.sessions.identitySalt(),
         };
         const ownerKey = contentHash(
-          JSON.stringify([id, workspacePath, summary.agent, source.profiles]),
+          JSON.stringify([
+            id,
+            workspacePath,
+            summary.agent,
+            source.profiles,
+            ...(this.#catalogScopeEnabled()
+              ? [this.store.sessions.scopeRegistry.generation().toString()]
+              : []),
+          ]),
         );
         entries.set(summary.id, {
           source,
@@ -151,6 +195,7 @@ export class HistorySearch {
   #current(entry: Entry, epoch: number) {
     if (this.#stopping || !this.enabled() || epoch !== this.#generation) return false;
     try {
+      if (!this.#catalogScopeCurrent(entry)) return false;
       const current = this.store.sessions.get(entry.session.sessionId);
       if (JSON.stringify(current) !== JSON.stringify(entry.source.summary)) return false;
       const id = entry.session.workspaceId;
@@ -160,8 +205,17 @@ export class HistorySearch {
           ? this.bridge.profiles(project)
           : [];
       return (
-        contentHash(JSON.stringify([id, project, entry.session.agent, profiles])) ===
-        entry.session.ownerKey
+        contentHash(
+          JSON.stringify([
+            id,
+            project,
+            entry.session.agent,
+            profiles,
+            ...(this.#catalogScopeEnabled()
+              ? [this.store.sessions.scopeRegistry.generation().toString()]
+              : []),
+          ]),
+        ) === entry.session.ownerKey
       );
     } catch {
       return false;
@@ -358,7 +412,14 @@ export class HistorySearch {
    */
   #dshPages(entry: Entry, force: boolean) {
     const { summary } = entry.source;
-    const key = JSON.stringify([summary.updated_at, summary.title, summary.archived]);
+    const key = JSON.stringify([
+      summary.updated_at,
+      summary.title,
+      summary.archived,
+      ...(this.#catalogScopeEnabled()
+        ? [this.store.sessions.scopeRegistry.generation().toString()]
+        : []),
+    ]);
     if (!force && this.#dshIndexed.get(entry.session.sessionId) === key) return "unchanged";
     const dsh = this.options.dsh?.();
     const nativeId = dsh?.nativeId(entry.session.sessionId);

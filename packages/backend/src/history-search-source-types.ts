@@ -42,6 +42,8 @@ export interface HistorySourceInput {
   summary: NonNullable<ReturnType<SessionStore["get"]>>;
   workspacePath: string;
   environment: NodeJS.ProcessEnv;
+  /** Internal evidence that the source came from the owned catalog projection. */
+  catalogScope?: "owned";
   /** Host-local policy ledger, supplied only by the internal source owner. */
   providerPolicyDataDir?: string;
   profiles: CursorBridgeContext["profile"][];

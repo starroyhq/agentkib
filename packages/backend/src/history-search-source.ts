@@ -123,6 +123,8 @@ export async function readHistorySearchSource(
     options.checkpoint?.();
   };
   check();
+  if (input.environment.AGENTKIB_CATALOG_SCOPE === "owned" && input.catalogScope !== "owned")
+    throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
   if (
     input.summary.id !== input.sessionId ||
     input.summary.availability !== "readable" ||

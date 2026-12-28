@@ -8,7 +8,19 @@ import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravityRunnerRecord } from "./session-target";
 
 type ContinuationHost = { dataDir: string; launchRevision?(): number | undefined };
-type ContinuationRequest = { sessionId: string; deviceId?: string };
+type ContinuationRequest = { sessionId: string; deviceId?: string; runtimeBootId?: string };
+type OriginBinding = {
+  sessionId: string;
+  createRequestId: string;
+  nativeId: string;
+  deviceId: string;
+  workspaceId: string;
+  runtimeBootId: string;
+  cliDatabaseIdentity: string;
+  requestFingerprint: string;
+  claimId: string;
+  originState: string;
+};
 
 /** Gate ordinary shallow sends to the same resident ACP turn generation. */
 export function assertAntigravityShallowContinuation(
@@ -45,20 +57,67 @@ export function assertAntigravityShallowContinuation(
     hasIncompleteAccepted(host.dataDir, request.sessionId)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
-  const boundDevice = latestResolvedDevice(host.dataDir, request.sessionId);
-  if (!request.deviceId || !boundDevice || request.deviceId !== boundDevice)
+  const origin = readOriginBinding(host.dataDir, request.sessionId);
+  if (origin) {
+    if (
+      origin.originState !== "accepted-completed" ||
+      !request.deviceId ||
+      origin.deviceId !== request.deviceId ||
+      origin.nativeId !== record.nativeId ||
+      origin.workspaceId !== record.workspaceId ||
+      !request.runtimeBootId ||
+      origin.runtimeBootId !== request.runtimeBootId ||
+      origin.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity ||
+      !origin.createRequestId ||
+      !origin.requestFingerprint ||
+      !origin.claimId
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+    return;
+  }
+  if (hasSyntheticCreateClaim(host.dataDir, request.sessionId))
+    throw new AcpUndispatchedError("session-unavailable");
+  const legacyDevice = readLegacyResolvedDevice(host.dataDir, request.sessionId);
+  if (!request.deviceId || !legacyDevice || request.deviceId !== legacyDevice)
     throw new AcpUndispatchedError("session-unavailable");
 }
 
-function latestResolvedDevice(dataDir: string, sessionId: string) {
+function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | undefined {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       const origin = database
         .prepare(
-          "SELECT device_id AS deviceId FROM managed_session_origins WHERE session_id=? AND origin_state='accepted-completed'",
+          `SELECT session_id AS sessionId,create_request_id AS createRequestId,native_id AS nativeId,
+             device_id AS deviceId,workspace_id AS workspaceId,runtime_boot_id AS runtimeBootId,
+             cli_database_identity AS cliDatabaseIdentity,request_fingerprint AS requestFingerprint,
+             claim_id AS claimId,origin_state AS originState
+           FROM managed_session_origins WHERE session_id=?`,
         )
-        .get(sessionId) as { deviceId?: string } | undefined;
-      if (origin?.deviceId) return origin.deviceId;
+        .get(sessionId) as OriginBinding | undefined;
+      return origin;
+    }) ?? undefined
+  );
+}
+
+function hasSyntheticCreateClaim(dataDir: string, sessionId: string) {
+  return (
+    withManagedLedgerReader(dataDir, (database) =>
+      Boolean(
+        database
+          .prepare(
+            `SELECT 1 FROM managed_commands
+             WHERE phase='resolved' AND json_extract(evidence,'$.operation')='create'
+               AND json_extract(evidence,'$.agyCreateSessionId')=? LIMIT 1`,
+          )
+          .get(sessionId),
+      ),
+    ) ?? true
+  );
+}
+
+function readLegacyResolvedDevice(dataDir: string, sessionId: string) {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
       const row = database
         .prepare(
           `SELECT device_id AS deviceId FROM managed_commands

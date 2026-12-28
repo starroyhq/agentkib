@@ -710,6 +710,10 @@ function fixture(
     });
   return {
     create,
+    setSupportTier(tier?: "shallow") {
+      if (tier) env.AGENTKIB_ANTIGRAVITY_SUPPORT = tier;
+      else delete env.AGENTKIB_ANTIGRAVITY_SUPPORT;
+    },
     holdCancelReply() {
       holdCancel = true;
     },
@@ -1264,6 +1268,174 @@ it("observes final write roots from create, send and reattach production boundar
     physicalLibraryIdentity: expectedPhysicalLibraryIdentity,
   });
   await f.finishTurn(created.sessionId);
+});
+
+it("persists the real session origin from the production create settlement", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+  const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const origin = database
+      .prepare(
+        `SELECT session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,
+          cli_database_identity,request_fingerprint,claim_id,origin_state
+         FROM managed_session_origins WHERE session_id=?`,
+      )
+      .get(created.sessionId) as Record<string, unknown> | undefined;
+    const claim = database
+      .prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?")
+      .get(requestId) as { fingerprint?: string } | undefined;
+    expect(origin).toMatchObject({
+      session_id: created.sessionId,
+      create_request_id: requestId,
+      native_id: f.nativeId(created.sessionId),
+      device_id: deviceId,
+      workspace_id: workspaceId,
+      runtime_boot_id: expect.any(String),
+      cli_database_identity: expect.any(String),
+      request_fingerprint: claim?.fingerprint,
+      claim_id: `antigravity-create:${requestId}`,
+      origin_state: "accepted-completed",
+    });
+  } finally {
+    database.close();
+  }
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const before = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const continuation = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "continue from durable origin",
+  });
+  expect(continuation).toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before + 1);
+  await f.finishTurn(created.sessionId);
+});
+
+it("refuses continuation when the production origin binding is removed", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    database
+      .prepare("DELETE FROM managed_session_origins WHERE session_id=?")
+      .run(created.sessionId);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  const live = await f.live(created.sessionId);
+  const before = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "origin removed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
+});
+
+it("refuses production continuation when the durable origin native identity changes", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    database
+      .prepare("UPDATE managed_session_origins SET native_id=? WHERE session_id=?")
+      .run(randomUUID(), created.sessionId);
+    database.exec("COMMIT");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+  }
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "native identity changed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
+
+it.each(["device_id", "workspace_id", "runtime_boot_id"] as const)(
+  "refuses production continuation when the durable origin %s changes",
+  async (column) => {
+    const f = fixture();
+    const created = await f.create();
+    await f.finishTurn(created.sessionId);
+    f.setSupportTier("shallow");
+    const database = new DatabaseSync(f.ledgerFile);
+    try {
+      database.exec("BEGIN IMMEDIATE");
+      database
+        .prepare(`UPDATE managed_session_origins SET ${column}=? WHERE session_id=?`)
+        .run(column === "runtime_boot_id" ? randomUUID() : "origin-mismatch", created.sessionId);
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    const live = await f.live(created.sessionId);
+    const refusal = await f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: `origin ${column} changed`,
+    });
+    expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  },
+);
+
+it("replays a production create without creating a second origin", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const first = await f.create(requestId);
+  const firstPromptCount = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const replay = await f.create(requestId);
+  expect(replay).toEqual(first);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(
+    firstPromptCount,
+  );
+  const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const count = database
+      .prepare("SELECT count(*) AS count FROM managed_session_origins WHERE create_request_id=?")
+      .get(requestId) as { count: number };
+    expect(count.count).toBe(1);
+  } finally {
+    database.close();
+  }
 });
 
 it("rejects a production send after the physical trajectory source is replaced", async () => {

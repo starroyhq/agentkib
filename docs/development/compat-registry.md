@@ -6,6 +6,8 @@
 
 ## Tracked branches
 
+| `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: Legacy ordinary Antigravity receipts remain readable without a create origin.` | 新的 AGY 创会续聊只接受 `managed_session_origins` 的完整正本绑定。没有该表或没有正本的旧创会回执不得借 synthetic create JSON 获得续聊写权，普通非创会回执仍沿用旧设备核验。 | 尚未写入 origin 正本的旧内部回执。 | 严格浅档从未进入正式发布版本（0.41.1 及以前标签不含 shallow support），且存量彩排数据不作用户迁移来源。所有支持的生产创会均已双写正本并完成持久往返后，再复核是否可移除旧普通回执分支。 |
+
 | `packages/backend/src/agents/antigravity/antigravity-live-read.ts` | `compatibility` | 观察窗口的 live 读取沿用 ACP 握手能力，旧单会话与共享会话均按同一能力投影读取附件支持。 | 受支持的托管 AGY ACP 会话。 | 所有支持的宿主统一走能力投影并完成混版往返后移除适配。 |
 | `packages/backend/src/agents/antigravity/shared-local-history.ts` | `Compatibility: retired shared-slot steps trajectory reader` | 退役共享槽在无 ACP owner 时从受证明的 `steps` 轨迹做物理只读历史投影。缺表、活动 lease、未知回执或 sidecar 均拒绝，不回退启动 ACP。 | 仍支持包含 `steps(idx,step_type,step_payload)` 的 AGY 共享槽。 | 所有受支持槽均通过统一持久历史投影并完成跨进程往返验证后移除。 |
 | `packages/backend/src/agents/antigravity/acp-enabled.ts` | `Compatibility: AGENTKIB_ANTIGRAVITY_SUPPORT=shallow` | 首批浅支持只开放单会话、单受管 ACP 进程和同宿主代直接会话。队列、Worker、接回、撤回、附件和设置写入在能力投影、请求路由和原生写闸保持关闭，未知状态保号保稿。 | 0.41.0 浅支持候选及其混版宿主。 | 共享槽、跨代恢复和危险动作均有独立证据、变异回归和兼容往返，且浅支持 profile 可安全并入完整能力声明后再移除。 |

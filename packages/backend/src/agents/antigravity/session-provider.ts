@@ -526,6 +526,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
           nativeId: record.nativeId,
         }),
+        record,
       );
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();

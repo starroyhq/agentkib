@@ -87,9 +87,7 @@ function scanPhysicalFiles(root: string): string[] {
 }
 
 function redactedHash(value: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify(value) ?? "null")
-    .digest("hex");
+  return createHash("sha256").update(String(value)).digest("hex");
 }
 
 function sqliteEvidenceSnapshot(
@@ -146,6 +144,31 @@ function sqliteEvidenceSnapshot(
     JSON.stringify(snapshot, null, 2),
   );
   return snapshot;
+}
+
+function originBindingSnapshot(dataDir: string, sessionId: string) {
+  const file = path.join(dataDir, "codex-managed", "executions.sqlite");
+  if (!existsSync(file)) return null;
+  const database = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = database
+      .prepare(
+        `SELECT session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,
+          cli_database_identity,request_fingerprint,claim_id,origin_state
+         FROM managed_session_origins WHERE session_id=?`,
+      )
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return Object.fromEntries(
+      Object.entries(row).map(([key, value]) =>
+        key.endsWith("_id") || key.endsWith("_identity") || key === "request_fingerprint"
+          ? [key, redactedHash(value)]
+          : [key, value],
+      ),
+    );
+  } finally {
+    database.close();
+  }
 }
 
 function runMutation(
@@ -578,6 +601,7 @@ describe("AGY shallow acceptance production driver", () => {
       const createRoot = rootEvents.find(
         (event) => event.operation === "create" && event.requestId === createRequestId,
       );
+      const originBinding = originBindingSnapshot(dataDir, sessionId);
       rows.push({
         stage: "create",
         native_session_id: nativeId,
@@ -585,6 +609,11 @@ describe("AGY shallow acceptance production driver", () => {
         workspace,
         native_prompt_count: createFrames,
         root_witness: createRoot,
+        origin_binding: originBinding,
+        origin_binding_matches_create:
+          originBinding?.session_id === redactedHash(sessionId) &&
+          originBinding?.create_request_id === redactedHash(createRequestId) &&
+          originBinding?.native_id === redactedHash(nativeId),
         production_callsite: "AntigravitySessionProvider.create -> AntigravityManagedRunner.send",
       });
       if (!sessionId || !nativeId) throw new Error("create did not return a session identity");
@@ -600,6 +629,7 @@ describe("AGY shallow acceptance production driver", () => {
       const continueRequestId = randomUUID();
       const writeStart = writeEvents.length;
       const rootStart = rootEvents.length;
+      const originBeforeContinue = originBindingSnapshot(dataDir, sessionId);
       const continued = (await request("send", {
         sessionId,
         requestId: continueRequestId,
@@ -636,6 +666,10 @@ describe("AGY shallow acceptance production driver", () => {
           .filter((event) => event.phase === "native-frame" && event.method === "session/prompt")
           .length,
         root_events: rootEvents.slice(rootStart),
+        origin_binding: originBeforeContinue,
+        origin_binding_matches_create:
+          originBeforeContinue?.session_id === redactedHash(sessionId) &&
+          originBeforeContinue?.native_id === redactedHash(nativeId),
         production_callsite:
           "WebReadRequests.managedControl -> AntigravitySessionProvider.control -> AntigravityManagedRunner.send",
       });
@@ -881,12 +915,45 @@ describe("AGY shallow acceptance production driver", () => {
           evidenceDir,
         ),
         runAttachRootMutation(repoRoot, providerFile, evidenceDir),
+        runMutation(
+          repoRoot,
+          "remove-origin-persistence",
+          path.join(repoRoot, "packages/backend/src/agents/antigravity/create-first-write.ts"),
+          "if (database.isTransaction && outcome.accepted === true && record) {",
+          "if (false && outcome.accepted === true && record) {",
+          "persists the real session origin from the production create settlement",
+          evidenceDir,
+        ),
+        runMutation(
+          repoRoot,
+          "remove-origin-read",
+          path.join(
+            repoRoot,
+            "packages/backend/src/agents/antigravity/continuation-eligibility.ts",
+          ),
+          "if (origin) {",
+          "if (false && origin) {",
+          "refuses continuation when the production origin binding is removed",
+          evidenceDir,
+        ),
+        runMutation(
+          repoRoot,
+          "bypass-origin-native-identity",
+          path.join(
+            repoRoot,
+            "packages/backend/src/agents/antigravity/continuation-eligibility.ts",
+          ),
+          "origin.nativeId !== record.nativeId",
+          "false",
+          "refuses production continuation when the durable origin native identity changes",
+          evidenceDir,
+        ),
       ];
       rows.push({
         stage: "prove",
         mutation_cases: mutations,
         all_mutations_red:
-          mutations.length === 3 && mutations.every((mutation) => mutation.result === "red"),
+          mutations.length === 6 && mutations.every((mutation) => mutation.result === "red"),
         production_callsite: "temporary production-callsite mutation runner",
       });
 

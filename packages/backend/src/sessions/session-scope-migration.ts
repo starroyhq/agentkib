@@ -1,0 +1,54 @@
+import type { SessionScopeRegistryLookup, SessionScope } from "./session-scope-registry";
+
+export interface ScopeMigrationSession {
+  id: string;
+  workspace_id: string;
+  agent: string;
+  updated_at?: string | null;
+  created_at?: string | null;
+}
+
+export interface ScopeMigrationCandidate {
+  sessionId: string;
+  workspaceId: string;
+  agent: string;
+  observedAt: string | null;
+  disposition: SessionScope | "unregistered";
+}
+
+export interface ScopeMigrationPlan {
+  total: number;
+  owned: number;
+  imported: number;
+  unregistered: number;
+  candidates: ScopeMigrationCandidate[];
+}
+
+/**
+ * Builds a metadata-only migration plan. It never promotes an unregistered row and never reads
+ * transcript content. The candidate list is suitable for a checkpoint or an explicit-import UI.
+ */
+export function planSessionScopeMigration(
+  sessions: readonly ScopeMigrationSession[],
+  registrations: readonly SessionScopeRegistryLookup[],
+): ScopeMigrationPlan {
+  const byId = new Map(registrations.map((record) => [record.sessionId, record]));
+  const candidates = sessions.map((session) => {
+    const registration = byId.get(session.id);
+    return {
+      sessionId: session.id,
+      workspaceId: session.workspace_id,
+      agent: session.agent,
+      observedAt: session.updated_at ?? session.created_at ?? null,
+      disposition:
+        registration && registration.revokedAt === null ? registration.scope : "unregistered",
+    } satisfies ScopeMigrationCandidate;
+  });
+  return {
+    total: candidates.length,
+    owned: candidates.filter(({ disposition }) => disposition === "owned").length,
+    imported: candidates.filter(({ disposition }) => disposition === "imported").length,
+    unregistered: candidates.filter(({ disposition }) => disposition === "unregistered").length,
+    candidates,
+  };
+}

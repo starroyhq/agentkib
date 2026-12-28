@@ -61,7 +61,7 @@ export function createAntigravityHistoryReader(
       const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
       if (lease?.state === "active")
         return shared().events(native.native_ref, offset, count, workspace);
-      if (!lease) throw new Error("control-outcome-unconfirmed");
+      if (!lease || lease.state !== "retired") throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))
         throw new Error("control-outcome-unconfirmed");
@@ -81,7 +81,7 @@ export function createAntigravityHistoryReader(
       const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
       if (lease?.state === "active")
         return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
-      if (!lease) throw new Error("control-outcome-unconfirmed");
+      if (!lease || lease.state !== "retired") throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))
         throw new Error("control-outcome-unconfirmed");

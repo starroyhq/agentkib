@@ -4407,6 +4407,39 @@ it("persists a submitted AGY intent snapshot before the native prompt", async ()
   }
 });
 
+it("rejects an AGY replay whose snapshot or state proof is missing", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "replay proof",
+  });
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_immutable");
+    db.prepare("UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?").run(
+      requestId,
+    );
+    const read = readControlReceipt(f.data, { requestId, deviceId });
+    expect(read).toMatchObject({
+      found: true,
+      status: "unknown",
+      reason: "submitted-intent-unproven",
+    });
+  } finally {
+    db.close();
+  }
+});
+
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

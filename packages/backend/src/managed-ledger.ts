@@ -40,6 +40,7 @@ import {
 import {
   installSubmittedIntentSnapshotGuard,
   failClosedManagedReplay,
+  normalizeManagedStates,
   type ManagedCommandReplayRow,
 } from "./managed/submitted-intent-replay";
 export { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
@@ -171,6 +172,7 @@ export function openManagedLedger(
         );
         database.exec("COMMIT");
       }
+      normalizeManagedStates(database);
       installSubmittedIntentSnapshotGuard(database);
       registerWriteGuards(database);
       return database;
@@ -207,14 +209,7 @@ export function openManagedLedger(
       database.exec(
         "ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending'",
       );
-    database.exec(`
-      UPDATE managed_commands
-      SET ledger_row_state=CASE WHEN phase='resolved' THEN 'resolved' ELSE 'prepared' END,
-          preservation_state=CASE WHEN phase='resolved' THEN 'unknown-unproven' ELSE 'not-applicable' END,
-          settlement_state=CASE WHEN phase='resolved' THEN 'withheld' ELSE 'pending' END
-      WHERE submitted_intent_snapshot IS NULL
-        AND (ledger_row_state='prepared' OR preservation_state='not-applicable' OR settlement_state='pending')
-    `);
+    normalizeManagedStates(database);
     database.exec("COMMIT");
     installSubmittedIntentSnapshotGuard(database);
     registerWriteGuards(database);
@@ -698,6 +693,8 @@ export function readManagedCommandReplay(
       }
       if (!isObject(evidence) || evidence.operation !== settledFor.operation) return null;
     }
+    const failClosed = failClosedManagedReplay(row, requestId);
+    if (failClosed && row.result) return { settled: true, result: failClosed };
     return row.result
       ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
       : { settled: false, phase: row.phase };

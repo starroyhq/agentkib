@@ -13,6 +13,45 @@ export type ManagedCommandReplayRow = {
   settlement_state?: string | null;
 };
 
+export function normalizeManagedStates(database: DatabaseSync): void {
+  database.exec(`
+    UPDATE managed_commands
+    SET ledger_row_state=CASE WHEN phase='resolved' THEN 'resolved' ELSE 'prepared' END,
+        preservation_state=CASE WHEN phase='resolved' THEN 'unknown-unproven' ELSE 'not-applicable' END,
+        settlement_state=CASE WHEN phase='resolved' THEN 'withheld' ELSE 'pending' END
+    WHERE submitted_intent_snapshot IS NULL
+      AND (ledger_row_state='prepared' OR preservation_state='not-applicable' OR settlement_state='pending')
+  `);
+}
+
+export function submittedIntentSnapshotIsProven(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const snapshot = value as Record<string, unknown>;
+  const target = snapshot.targetIdentity;
+  return (
+    snapshot.version === 1 &&
+    typeof snapshot.operation === "string" &&
+    snapshot.operation.length > 0 &&
+    typeof snapshot.intentId === "string" &&
+    snapshot.intentId.length > 0 &&
+    typeof snapshot.requestId === "string" &&
+    snapshot.requestId.length > 0 &&
+    typeof snapshot.attemptId === "string" &&
+    snapshot.attemptId.length > 0 &&
+    typeof snapshot.sessionId === "string" &&
+    snapshot.sessionId.length > 0 &&
+    typeof snapshot.source === "string" &&
+    snapshot.source.length > 0 &&
+    typeof snapshot.productionEntry === "string" &&
+    snapshot.productionEntry.length > 0 &&
+    typeof snapshot.observedAt === "number" &&
+    Number.isFinite(snapshot.observedAt) &&
+    !!target &&
+    typeof target === "object" &&
+    !Array.isArray(target)
+  );
+}
+
 export function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {
   database.exec(`
     CREATE TRIGGER IF NOT EXISTS managed_commands_submitted_intent_snapshot_immutable
@@ -24,7 +63,7 @@ export function installSubmittedIntentSnapshotGuard(database: DatabaseSync): voi
     CREATE TRIGGER IF NOT EXISTS managed_commands_submitted_intent_snapshot_delete
     BEFORE DELETE ON managed_commands
     WHEN OLD.submitted_intent_snapshot IS NOT NULL
-      AND OLD.evidence LIKE '%"executionMode":"antigravity-acp-managed"%'
+      AND (json_valid(OLD.evidence)=0 OR json_extract(OLD.evidence,'$.executionMode')='antigravity-acp-managed')
     BEGIN
       SELECT RAISE(ABORT, 'submitted-intent-snapshot-delete-forbidden');
     END
@@ -49,8 +88,14 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
   const ledger = row.ledger_row_state;
   const preservation = row.preservation_state;
   const settlement = row.settlement_state;
+  let parsedSnapshot: unknown;
+  try {
+    parsedSnapshot = snapshot ? JSON.parse(snapshot) : null;
+  } catch {
+    parsedSnapshot = null;
+  }
   if (
-    !snapshot ||
+    !submittedIntentSnapshotIsProven(parsedSnapshot) ||
     !ledger ||
     !preservation ||
     !settlement ||

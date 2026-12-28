@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { installOpenCodeImportAuthority } from "./sessions/opencode-import-authority";
+import { sessionScopeRegistrySql } from "./sessions/session-scope-registry";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { timestamp } from "./timestamps";
 
@@ -64,6 +65,7 @@ export function migrateSharedSchema(database: DatabaseSync): void {
     database.exec(sessionCollections);
     database.exec(quotaCollectionCaches);
     database.exec(nativeMemoryCache);
+    database.exec(sessionScopeRegistrySql());
     installOpenCodeImportAuthority(database);
     // User organization is independent of the replaceable session-index rows.
     database.exec("CREATE TABLE IF NOT EXISTS conversation_pins (session_id TEXT PRIMARY KEY)");

@@ -12,6 +12,11 @@ import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import type { IndexedCodexCandidate } from "./agents/codex/indexed-scope-change";
 import { agentSchema, parameters, type AGENTS } from "./rpc";
 import { canRetrySessionSource, parseSessionSourceReasons } from "./session-source-reasons";
+import {
+  SessionScopeConflictError,
+  SessionScopeRegistry,
+  type SessionScopeRecord,
+} from "./sessions/session-scope-registry";
 import { Sql, positive, type Row } from "./sql";
 import { canonicalize, isDirectory, pathIdentity } from "./paths";
 import { exists, withinLexical } from "./files";
@@ -123,6 +128,7 @@ export function sessionWorkspaceRoot(
 }
 export class SessionStore {
   #identitySalt?: string;
+  readonly scopeRegistry: SessionScopeRegistry;
   // A reversible lookup hint, never a workspace or transcript authorization.
   readonly #nativeRefs = new Map<string, string>();
   readonly #activityObservers = new Map<(ids: readonly string[]) => void, ReadonlySet<string>>();
@@ -172,7 +178,9 @@ export class SessionStore {
     ) => boolean,
     private readonly onQueueReadFactsChanged?: (ids?: readonly string[]) => void,
     private readonly dataDir?: string,
-  ) {}
+  ) {
+    this.scopeRegistry = new SessionScopeRegistry(sql);
+  }
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
     return method === RUNTIME_METHODS.workspaceSessions
@@ -462,6 +470,7 @@ export class SessionStore {
       nestedWorkspaces?: readonly string[];
       previous: ReadonlyMap<string, { workspace_id: string; updated_at: string | null }>;
     },
+    scopeRecord?: SessionScopeRecord,
   ): void {
     const retainedMetadataIds = "length" in retention ? retention : (retention.metadata ?? []);
     const retainedSessionIds = "length" in retention ? [] : (retention.sessions ?? []);
@@ -487,6 +496,12 @@ export class SessionStore {
         forked_from_session_id: parent(session.forked_from_session_id),
       };
     });
+    if (scopeRecord) {
+      if (scopeRecord.workspaceId !== workspace || scopeRecord.agent !== agent)
+        throw new Error("session-scope-index-mismatch");
+      if (!prepared.some(({ id }) => id === scopeRecord.sessionId))
+        throw new Error("session-scope-index-row-missing");
+    }
     const indexed = storedTime(utcNow());
     const isCodex = agent === "codex";
     const probe = this.newlyIndexedChangesScope;
@@ -755,6 +770,7 @@ export class SessionStore {
               workspace,
             );
         }
+        if (scopeRecord) this.scopeRegistry.registerInTransaction(scopeRecord);
         return { changed: changed || checkCommitted, afterCommit };
       },
       {
@@ -771,18 +787,24 @@ export class SessionStore {
     operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
     touched: DeleteProtectionIndexWrite,
   ): void {
-    const { changed } = this.sql.transaction(
-      () => {
-        const inspectIndex = beginDeleteProtectionIndexWrite(this, this.dataDir, touched);
-        const result = operation();
-        const publishIndex = inspectIndex?.();
-        return { ...result, publishIndex };
-      },
-      ({ afterCommit, publishIndex }) => {
-        publishIndex?.();
-        afterCommit();
-      },
-    );
+    let changed: boolean | (() => boolean);
+    try {
+      ({ changed } = this.sql.transaction(
+        () => {
+          const inspectIndex = beginDeleteProtectionIndexWrite(this, this.dataDir, touched);
+          const result = operation();
+          const publishIndex = inspectIndex?.();
+          return { ...result, publishIndex };
+        },
+        ({ afterCommit, publishIndex }) => {
+          publishIndex?.();
+          afterCommit();
+        },
+      ));
+    } catch (error) {
+      if (error instanceof SessionScopeConflictError) this.scopeRegistry.recordConflict();
+      throw error;
+    }
     if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(

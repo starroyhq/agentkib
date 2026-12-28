@@ -187,6 +187,9 @@ it("confines registration and session-scope SQL to versioned transactions", () =
     "sessions/activity-storage.ts:removeManagedActivity:",
     "sessions/activity-storage.ts:removeManagedActivityOwners:",
     "sessions/activity-storage.ts:saveManagedActivity:",
+    "sessions/session-scope-registry.ts:advanceGeneration:",
+    "sessions/session-scope-registry.ts:registerInTransaction:",
+    "sessions/session-scope-registry.ts:revokeInTransaction:",
     // These migrations run before the stores start serving a new boot.
     "store-migrations.ts:migrateSharedSchema:",
     "store-migrations.ts:normalizeLegacyWorkspaceTimestamps:",

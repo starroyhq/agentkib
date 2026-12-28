@@ -8,6 +8,7 @@
     "./migration": "./src/migration.ts",
     "./catalog-aliases": "./src/sessions/catalog-aliases.ts",
     "./session-store": "./src/session-store.ts",
+    "./session-scope-registry": "./src/sessions/session-scope-registry.ts",
     "./sql": "./src/sql.ts",
     "./codex-sessions": "./src/agents/codex/codex-sessions.ts",
     "./claude-sessions": "./src/agents/claude/claude-sessions.ts",

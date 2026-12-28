@@ -35,6 +35,19 @@ const ids = (items: { session: ConversationSessionSummary }[]) =>
   items.map(({ session }) => session.id);
 
 describe("homeSessionGroups", () => {
+  it("does not promote a worker child to an independent home row", () => {
+    const lead = session("lead", { orchestration: { role: "lead", workers: 1, paused: false } });
+    const worker = session("worker", {
+      orchestration: { role: "worker", leadId: lead.id, name: "api" },
+    });
+
+    const groups = homeSessionGroups([lead, worker]);
+
+    expect(groups.recent.map(({ id }) => id)).toEqual([lead.id]);
+    expect(groups.running).toEqual([]);
+    expect(groups.needsYou).toEqual([]);
+  });
+
   it("keeps unconfirmed outcomes out of needs you, with each group newest first", () => {
     const groups = homeSessionGroups([
       session("approval", { continuation: { status: "awaiting-approval" } }),

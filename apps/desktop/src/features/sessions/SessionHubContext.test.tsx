@@ -126,6 +126,20 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("desktop authoritative session directory", () => {
+  it("keeps the directory on the authoritative controlled catalog when it is ready", () => {
+    mocks.indexed = [session("unverified-index-row")];
+    mocks.controlled = [session("owned-row")];
+
+    render(
+      <SessionHubProvider>
+        <Directory />
+      </SessionHubProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "owned-row" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "unverified-index-row" })).toBeNull();
+  });
+
   it("keeps the detail and route while list filters hide its row", () => {
     mocks.search = { sessionId: "unmanaged" };
     mocks.controlled = [{ ...session("unmanaged"), origin: "execution" }];

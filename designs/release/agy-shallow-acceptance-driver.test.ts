@@ -933,7 +933,7 @@ describe("AGY shallow acceptance production driver", () => {
           ),
           "if (origin) {",
           "if (false && origin) {",
-          "refuses continuation when the production origin binding is removed",
+          "production continuation when the durable origin native identity changes",
           evidenceDir,
         ),
         runMutation(

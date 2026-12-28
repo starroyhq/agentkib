@@ -64,7 +64,6 @@ import {
   validateAntigravityControl,
   validateAntigravitySettings,
 } from "../../sessions/validate/antigravity";
-import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { ANTIGRAVITY_ACP_DISABLED, antigravityAcpEnabled } from "./acp-enabled";
 import * as shallowSupport from "../../sessions/antigravity-shallow-support";
 import { AcpUndispatchedError } from "./antigravity-acp";
@@ -104,7 +103,6 @@ import {
   recheckColdAntigravityWorker,
   type AntigravityWorkerRecheckArguments,
 } from "./cold-worker-recovery";
-import { recordAntigravityPromptTerminal } from "./prompt-terminal";
 import {
   AntigravityTargets,
   currentRunner,
@@ -115,8 +113,8 @@ import {
   type LookupTarget,
 } from "./session-target";
 import * as observedHistory from "./observed-history";
-import { observeD4History } from "../../d4/receipt-observer";
 import { antigravityLiveRead } from "./antigravity-live-read";
+import * as historyObserver from "./observed-history-observer";
 import { isRecord as isObject } from "./antigravity-frame-value";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
@@ -393,13 +391,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           create: true,
           shared,
           config,
-          observeSession: (event) => {
-            this.host.observeD4Session?.({
-              ...event,
-              ...(created ? { sessionId: created } : {}),
-              workspaceId: request.workspaceId,
-            });
-          },
+          observeSession: historyObserver.observeAntigravitySession(
+            this.host.observeD4Session,
+            () => created ?? undefined,
+            request.workspaceId,
+          ),
           observeD4Write: this.host.observeD4Write,
           confirmSettings: true,
           canRetireForLogin: (current) =>
@@ -622,22 +618,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   snapshotHistoryVersion = (id: string, live: Record<string, unknown>, generation: bigint) =>
     this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
-  observedHistory = (id: string, live: Record<string, unknown>) => {
-    const record = this.#attachments.get(id);
-    const observation =
-      record &&
-      observedHistory.providerObservedRecord(record, live, this.host.runtimeBootId, () =>
-        this.#targets.verifyObservedSharedHistory(id, record, this.#shared),
-      );
-    observeD4History(
-      observation,
-      record?.runner.policyActiveTurn,
+  observedHistory = (id: string, live: Record<string, unknown>) =>
+    historyObserver.observeAntigravityHistory(
+      this.#attachments,
       id,
-      record?.nativeId,
+      live,
       this.host.runtimeBootId,
+      (sessionId, record) =>
+        this.#targets.verifyObservedSharedHistory(sessionId, record, this.#shared),
     );
-    return observation;
-  };
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
@@ -1039,9 +1028,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         shared: shared ? this.#shared.connection(executable, binding) : undefined,
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
-        observeSession: (event) => {
-          this.host.observeD4Session?.({ ...event, sessionId, workspaceId: target.workspaceId });
-        },
+        observeSession: historyObserver.observeAntigravitySession(
+          this.host.observeD4Session,
+          () => sessionId,
+          target.workspaceId,
+        ),
         observeD4Write: this.host.observeD4Write,
         confirmSettings: true,
         deferAttachmentEvents: unbound || !!repair,
@@ -1327,18 +1318,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             requestId: request.requestId,
             accepted: sendAccepted,
             queued,
-            onNativeTerminal: (terminal) =>
-              recordAntigravityPromptTerminal(
-                this.host.dataDir,
-                { ...identity, evidence: JSON.stringify(identity.evidence) },
-                record,
-                terminal,
-              ),
-            onNativeUserMessage: (id) =>
-              anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {
-                type: "native-message",
-                id,
-              }),
+            onNativeTerminal: historyObserver.antigravityPromptTerminalHandler(
+              this.host.dataDir,
+              identity,
+              record,
+            ),
+            onNativeUserMessage: historyObserver.antigravityNativeMessageHandler(
+              this.host.dataDir,
+              request.sessionId,
+              request.requestId,
+            ),
           },
         );
         void this.#dispatchStore.observeDispatch(record);

@@ -80,6 +80,20 @@ describe("HomeSessions", () => {
   beforeAll(() => initializeI18n("en-US"));
   afterEach(cleanup);
 
+  it("filters worker children only from the desktop home rows", () => {
+    const lead = session("lead", "Lead session", {
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = session("worker", "Worker session", {
+      orchestration: { role: "worker", leadId: lead.id, name: "api" },
+    });
+
+    renderSessions([lead, worker]);
+
+    expect(screen.getByRole("button", { name: /Lead session/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Worker session/ })).toBeNull();
+  });
+
   it("shows a pin-only menu beside a pinned recent row without opening the session", () => {
     const props = renderSessions([
       session("newer", "Newest unpinned", { updated_at: "2026-11-10T00:00:00Z" }),

@@ -100,8 +100,19 @@ function readTrajectory(
   id: string,
   cursor: string | null,
   limit: number,
+  expectedFileId?: string,
+  slot?: string,
+  expectedSlotId?: string,
 ): ConversationEventPage {
   const before = lstatSync(file, { bigint: true });
+  const fileId = `${before.dev}:${before.ino}`;
+  if (expectedFileId && fileId !== expectedFileId)
+    throw new Error("session-history-source-changed");
+  if (slot && expectedSlotId) {
+    const currentSlot = lstatSync(slot, { bigint: true });
+    if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
+      throw new Error("session-history-source-changed");
+  }
   const db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, {
     readOnly: true,
     timeout: 100,
@@ -150,6 +161,11 @@ function readTrajectory(
       before.mtimeNs !== after.mtimeNs
     )
       throw new Error("session-history-source-changed");
+    if (slot && expectedSlotId) {
+      const currentSlot = lstatSync(slot, { bigint: true });
+      if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
+        throw new Error("session-history-source-changed");
+    }
     return {
       events,
       next_cursor: next,
@@ -206,14 +222,32 @@ export class AntigravitySharedLocalHistory {
     limit: number,
     workspace: string,
   ): ConversationEventPage {
-    this.#local.proveSharedWorkspace(nativeId, workspace);
-    return readTrajectory(safeTrajectoryFile(this.#slot, nativeId), nativeId, cursor, limit);
+    const version = this.#local.proveSharedWorkspace(nativeId, workspace);
+    const slotStat = lstatSync(this.#slot, { bigint: true });
+    return readTrajectory(
+      safeTrajectoryFile(this.#slot, nativeId),
+      nativeId,
+      cursor,
+      limit,
+      version.cliDatabaseIdentity ?? undefined,
+      this.#slot,
+      `${slotStat.dev}:${slotStat.ino}`,
+    );
   }
 
   async document(nativeId: string, source: DocumentSource, workspace: string) {
-    this.#local.proveSharedWorkspace(nativeId, workspace);
+    const version = this.#local.proveSharedWorkspace(nativeId, workspace);
+    const slotStat = lstatSync(this.#slot, { bigint: true });
     return readEventDocument(source, async (cursor, count) =>
-      readTrajectory(safeTrajectoryFile(this.#slot, nativeId), nativeId, cursor, count),
+      readTrajectory(
+        safeTrajectoryFile(this.#slot, nativeId),
+        nativeId,
+        cursor,
+        count,
+        version.cliDatabaseIdentity ?? undefined,
+        this.#slot,
+        `${slotStat.dev}:${slotStat.ino}`,
+      ),
     );
   }
 }

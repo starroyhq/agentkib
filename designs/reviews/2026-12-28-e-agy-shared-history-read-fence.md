@@ -100,3 +100,19 @@ write_after_kill_native_frame_count=0
 | WAL/SHM 变化 | `safeTrajectoryFile` 物理源检查 | `session-history-source-changing`，无 owner/ACP 帧 | 无 sidecar 时继续只读事务 |
 
 上述红绿对照均来自真实入口或其生产读取器回归，不是直接调用内部解析 helper。完整证据目录在 `designs/release/agy-shallow-acceptance-evidence/`。
+
+## #1282 修轮复现与修复
+
+审查首跑逐字失败为 `history-reader.ts` 在 `lease.state !== "retired"`、`supports() === false` 时调用 `shared().events/document`。该路径进入 `shared-history.ts` 的 ACP `session/load`/`session/close` 回放。已改为：
+
+- active lease 仅保留已有 live owner 的实时回放。
+- retired lease 才允许独立本地读。
+- closing、intent、缺 lease、缺 `steps`、WAL/SHM/journal 不稳定、物理身份不一致均直接返回 `control-outcome-unconfirmed` 或来源错误，零 ACP fallback。
+
+新增生产宿主回归 `apps/desktop/test/antigravity-shared-worker-host.test.ts`，从 `SessionReaders.events` 驱动退休槽缺 `steps` 格，断言无新增帧、无新 owner。局部输出为：
+
+```text
+Tests 6 passed
+```
+
+物理身份 token 现在由 `proveSharedWorkspace()` 返回并传入最终 `readTrajectory()`。轨迹文件和 shared-slot 根在读取前后均复核 `dev:ino` 与 stat，替换槽或目标库会返回 `session-history-source-changed`。

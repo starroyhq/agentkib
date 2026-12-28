@@ -8325,6 +8325,14 @@ it.each([
   if (cold) expect(f.confirmExit()).toBe(true);
   const start = f.writes.length;
   const launches = f.launches();
+  if (cold) {
+    await expect(f.readers.events({ sessionId: target, limit: 10 })).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(f.launches() - launches).toBe(0);
+    expect(f.writes.length).toBe(start);
+    return;
+  }
   await expect(f.readers.events({ sessionId: target, limit: 10 })).resolves.toMatchObject({
     events: [{ kind: "agent-message", content: "Stored shared reply" }],
   });
@@ -8525,6 +8533,26 @@ async function sendSharedFixture(web: WebReadRequests, sessionId: string) {
     text: "Independent synthetic turn",
   });
 }
+
+it.each(["retired-no-steps"] as const)(
+  "does not fall back to ACP for an unverifiable shared history (%s)",
+  async (state) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    const beforeFrames = f.writes.length;
+    if (state === "retired-no-steps") {
+      expect(f.confirmExit()).toBe(true);
+      if (f.readSlotLease()?.state === "active") f.retireSlotLease();
+    }
+    await expect(f.readers.events({ sessionId: created.sessionId, limit: 10 })).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(f.writes.length).toBe(beforeFrames);
+    expect(f.launches()).toBe(1);
+  },
+);
 
 function seedReleasedSharedQueue(
   data: string,

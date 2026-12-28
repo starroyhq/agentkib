@@ -34,7 +34,8 @@ export function createAntigravityHistoryReader(
     if (!lease) throw new Error("control-outcome-unconfirmed");
     if (lease.slotId !== read.binding.slotId || lease.bindingHostId !== read.binding.hostId)
       throw new Error("control-outcome-unconfirmed");
-    if (lease.state !== "retired") return undefined;
+    if (lease.state === "active") return undefined;
+    if (lease.state !== "retired") throw new Error("control-outcome-unconfirmed");
     return new AntigravitySharedLocalHistory(
       providerEnvironment!.environment,
       providerEnvironment!.dataDir,
@@ -54,10 +55,16 @@ export function createAntigravityHistoryReader(
     events: ({ native, workspace, offset, count }) => {
       const binding = source(store.id("antigravity", native.native_ref));
       if (!binding) return antigravity.readEvents(native.native_ref, offset, count, workspace);
-      const local = sharedLocal(native.native_ref, workspace);
-      if (local && !local.supports(native.native_ref))
+      const authBase = canonicalize(
+        path.join(userHome(providerEnvironment!.environment), ".gemini"),
+      );
+      const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
+      if (lease?.state === "active")
         return shared().events(native.native_ref, offset, count, workspace);
-      if (!local) return shared().events(native.native_ref, offset, count, workspace);
+      if (!lease) throw new Error("control-outcome-unconfirmed");
+      const local = sharedLocal(native.native_ref, workspace);
+      if (!local || !local.supports(native.native_ref))
+        throw new Error("control-outcome-unconfirmed");
       return local.events(native.native_ref, offset, count, workspace);
     },
     document: ({ native, summary, workspace }) => {
@@ -68,11 +75,16 @@ export function createAntigravityHistoryReader(
           { ...summary, agent: native.agent },
           workspace,
         );
+      const authBase = canonicalize(
+        path.join(userHome(providerEnvironment!.environment), ".gemini"),
+      );
+      const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
+      if (lease?.state === "active")
+        return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
+      if (!lease) throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
-      if (local && !local.supports(native.native_ref))
-        return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
-      if (!local)
-        return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
+      if (!local || !local.supports(native.native_ref))
+        throw new Error("control-outcome-unconfirmed");
       return local.document(native.native_ref, { ...summary, agent: native.agent }, workspace);
     },
   };

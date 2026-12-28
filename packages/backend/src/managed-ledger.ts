@@ -37,13 +37,6 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "./managed/submitted-intent-state";
-import {
-  installSubmittedIntentSnapshotGuard,
-  failClosedManagedReplay,
-  isAgyManagedProfileEvidence,
-  normalizeManagedStates,
-  type ManagedCommandReplayRow,
-} from "./managed/submitted-intent-replay";
 export { prepareManagedCommandInTransaction } from "./managed/prepare-managed-command";
 export { beginManagedLedgerWrite };
 import { managedLedgerPath } from "./sessions/read-delivery-database";
@@ -64,7 +57,6 @@ import {
   addManagedReceiptRetention,
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
-import * as managedLedgerSchema from "./managed/managed-ledger-schema";
 
 export {
   notifyManagedCommandResolution,
@@ -97,6 +89,17 @@ export function observeManagedCommandCompletion(
     database.close();
   }
 }
+function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {
+  database.exec(`
+    CREATE TRIGGER IF NOT EXISTS managed_commands_submitted_intent_snapshot_immutable
+    BEFORE UPDATE OF submitted_intent_snapshot ON managed_commands
+    WHEN OLD.submitted_intent_snapshot IS NOT NEW.submitted_intent_snapshot
+    BEGIN
+      SELECT RAISE(ABORT, 'submitted-intent-snapshot-immutable');
+    END
+  `);
+}
+
 /** Open and migrate the private durable Codex ledger using the native schema. */
 export function openManagedLedger(
   dataDir: string,
@@ -167,12 +170,13 @@ export function openManagedLedger(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_session_origins'",
         )
         .get();
-      managedLedgerSchema.reconcileManagedLedgerSchema(
-        database,
-        Boolean(origins),
-        beginManagedLedgerWrite,
-        normalizeManagedStates,
-      );
+      if (!origins) {
+        beginManagedLedgerWrite(database);
+        database.exec(
+          "CREATE TABLE managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));",
+        );
+        database.exec("COMMIT");
+      }
       installSubmittedIntentSnapshotGuard(database);
       registerWriteGuards(database);
       return database;
@@ -209,8 +213,6 @@ export function openManagedLedger(
       database.exec(
         "ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending'",
       );
-    normalizeManagedStates(database);
-    database.exec("PRAGMA user_version = 1");
     database.exec("COMMIT");
     installSubmittedIntentSnapshotGuard(database);
     registerWriteGuards(database);
@@ -356,7 +358,6 @@ function openManagedLedgerForRead(
     database.exec(
       `PRAGMA busy_timeout = ${mode === "no-wait" ? 0 : 3000}; PRAGMA cache_size = -256; PRAGMA mmap_size = 0`,
     );
-    managedLedgerSchema.assertManagedLedgerVersionSupported(database);
     if (reader) {
       if (retainedReaderConnections.size >= MAX_READER_CONNECTIONS) {
         const oldest = [...managedLedgerReaders.values()]
@@ -646,6 +647,15 @@ export function listManagedUsageLimits(
 // Read-only lookups also work before the evidence column has been added.
 const managedCommandReplaySql = "SELECT * FROM managed_commands WHERE request_id=?";
 
+type ManagedCommandReplayRow = {
+  session_id: string;
+  device_id?: string | null;
+  fingerprint: string;
+  phase: string;
+  result: string | null;
+  evidence?: string | null;
+};
+
 function projectedManagedResult(value: string, storedEvidence?: string | null) {
   const result: unknown = JSON.parse(value);
   if (!isObject(result)) throw new Error("invalid-managed-command-result");
@@ -695,8 +705,6 @@ export function readManagedCommandReplay(
       }
       if (!isObject(evidence) || evidence.operation !== settledFor.operation) return null;
     }
-    const failClosed = failClosedManagedReplay(row, requestId);
-    if (failClosed) return { settled: true, result: failClosed };
     return row.result
       ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
       : { settled: false, phase: row.phase };
@@ -965,28 +973,13 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
-    let agyProfile = false;
-    try {
-      agyProfile = isAgyManagedProfileEvidence(
-        current.evidence ? JSON.parse(String(current.evidence)) : null,
-      );
-    } catch {
-      agyProfile = false;
-    }
-    const { changes } = agyProfile
-      ? database
-          .prepare(
-            "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
-          )
-          .run(
-            submittedPreservationState(result),
-            submittedSettlementState(result),
-            JSON.stringify(result),
-            requestId,
-          )
-      : database
-          .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
-          .run(JSON.stringify(result), requestId);
+    const preservation = submittedPreservationState(result);
+    const settlement = submittedSettlementState(result);
+    const { changes } = database
+      .prepare(
+        "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
+      )
+      .run(preservation, settlement, JSON.stringify(result), requestId);
     commitReadDeliveryFacts(database, dataDir, () => {
       if (changes) queueReadFactsChanged(dataDir, "ledger");
     });

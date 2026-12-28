@@ -26,6 +26,7 @@ import { HistorySearchWorker } from "../../../packages/backend/src/history-searc
 import { Commands } from "../../../packages/backend/src/commands";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { sessionScopeNativeIdentityHash } from "../../../packages/backend/src/sessions/session-scope-registry";
 
 // These cases start real workers and reopen SQLite caches; Windows CI can spend
 // several seconds in that setup before reaching the ownership assertions.
@@ -145,35 +146,68 @@ it("indexes only positively owned sessions when catalog scope is enabled", async
     agent: "hermes",
     scope: "owned",
     evidence: "created",
-    nativeIdentityHash: "sha256:hermes-owned",
+    nativeIdentityHash: sessionScopeNativeIdentityHash("hermes", f.store.sessions.nativeRefHint(ownedId!)!),
     sourceHostId: null,
     recordedAt: "2026-10-08T00:00:00Z",
     revokedAt: null,
   });
 
-  await indexOwnershipSources(f.index, [ownedId!]);
+  await indexOwnershipSources(f.index);
   const result = await f.query();
   expect(result.hits).toHaveLength(1);
   expect(result.hits[0]?.location.sessionId).toBe(ownedId);
 });
 
-async function indexOwnershipSources(index: HistorySearch, sourceIds: string[]) {
-  const pending = new Set(sourceIds);
+it("does not index an owned row with a mismatched native identity", async () => {
+  const f = await seedOwnershipFixture();
+  f.environment.AGENTKIB_CATALOG_SCOPE = "owned";
+  const [ownedId] = f.hermesIds;
+  f.store.sessions.scopeRegistry.register({
+    sessionId: ownedId!,
+    workspaceId: "registered",
+    agent: "hermes",
+    scope: "owned",
+    evidence: "created",
+    nativeIdentityHash: sessionScopeNativeIdentityHash("hermes", "other-native-ref"),
+    sourceHostId: null,
+    recordedAt: "2026-10-08T00:00:00Z",
+    revokedAt: null,
+  });
+
+  await indexOwnershipSources(f.index);
+  expect((await f.query()).hits).toEqual([]);
+});
+
+async function indexOwnershipSources(index: HistorySearch) {
+  const pending = new Set<string>();
+  let pruned = false;
   const committed = Promise.withResolvers<void>();
+  const settle = () => {
+    if (pruned && pending.size === 0) committed.resolve();
+  };
   const request = HistorySearchWorker.prototype.request;
   const observer = vi.spyOn(HistorySearchWorker.prototype, "request").mockImplementation(function <
     T,
   >(this: HistorySearchWorker, operation: string, input: unknown, options = {}) {
     const result = request.call(this, operation, input, options) as Promise<T>;
+    if (operation === "prune") {
+      const owners = ((input as { owners?: Array<{ sessionId: string }> }).owners ?? []).map(
+        ({ sessionId }) => sessionId,
+      );
+      void result.then(() => {
+        pending.clear();
+        for (const sessionId of owners) pending.add(sessionId);
+        pruned = true;
+        settle();
+      }, committed.reject);
+    }
     if (operation === "index") {
       const { session } = input as { session: { sessionId: string } };
-      if (pending.has(session.sessionId)) {
-        // The writer replies after the SQLite index generation has committed.
-        void result.then(() => {
-          pending.delete(session.sessionId);
-          if (pending.size === 0) committed.resolve();
-        }, committed.reject);
-      }
+      // The writer replies after the SQLite index generation has committed.
+      void result.then(() => {
+        pending.delete(session.sessionId);
+        settle();
+      }, committed.reject);
     }
     return result;
   });
@@ -288,7 +322,7 @@ it("indexes Claude history again when a catalog update fences an in-flight snaps
 
 async function ownershipFixture() {
   const f = await seedOwnershipFixture();
-  await indexOwnershipSources(f.index, f.hermesIds);
+  await indexOwnershipSources(f.index);
   const result = await f.query();
   expect(result.status.coverage.ready).toBe(2);
   return {
@@ -492,10 +526,7 @@ async function cursorCliReadFixture() {
   const listing = new CursorSessions(f.environment).list(f.project).sessions;
   expect(listing).toHaveLength(2);
   f.store.sessions.sync("registered", "cursor", listing);
-  await indexOwnershipSources(f.index, [
-    ...f.hermesIds,
-    ...listing.map(({ native_ref }) => f.store.sessions.id("cursor", native_ref)),
-  ]);
+  await indexOwnershipSources(f.index);
   expect(tracked.workers).toHaveLength(2);
   const result = await f.query();
   expect(result.status.coverage).toMatchObject({ ready: 2, partial: 2 });
@@ -1008,6 +1039,7 @@ it.each([methods.status, methods.query])(
 /** One DeepSeek Harness session. Each read of it by the index counts in `state`. */
 async function dshFixture(
   pacing: { passIntervalMs?: number; retryWaitMs?: number; limitBytes?: number } = {},
+  catalogScope = false,
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "history-lifecycle-dsh-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -1039,6 +1071,24 @@ async function dshFixture(
     },
   ]);
   const id = store.sessions.id("deepseek-harness", "session-dsh");
+  const environment = {
+    HOME: root,
+    USERPROFILE: root,
+    PATH: root,
+    ...(catalogScope ? { AGENTKIB_CATALOG_SCOPE: "owned" } : {}),
+  };
+  if (catalogScope)
+    store.sessions.scopeRegistry.register({
+      sessionId: id,
+      workspaceId: "fixture",
+      agent: "deepseek-harness",
+      scope: "owned",
+      evidence: "created",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("deepseek-harness", "session-dsh"),
+      sourceHostId: null,
+      recordedAt: timestamp,
+      revokedAt: null,
+    });
   await writeFile(
     path.join(root, "preferences.json"),
     JSON.stringify({ session_content_search_enabled: true }),
@@ -1075,7 +1125,7 @@ async function dshFixture(
   const index = new HistorySearch(
     store,
     root,
-    { HOME: root, USERPROFILE: root, PATH: root },
+    environment,
     { profiles: () => [] },
     {
       workerFilename: path.resolve("dist-electron/backend-history-search.cjs"),
@@ -1088,7 +1138,7 @@ async function dshFixture(
   cleanups.push(() => index.close());
   const hits = async (query: string) =>
     ((await index.request(methods.query, { query })) as HistorySearchResult).hits;
-  return { index, id, state, hits, root };
+  return { index, id, state, hits, root, store };
 }
 it("indexes DeepSeek Harness sessions read from the running DSH, after each turn", async () => {
   const { index, id, state, hits } = await dshFixture();
@@ -1167,5 +1217,29 @@ it("reads a session that keeps changing again only after its wait, then catches 
   expect(state.reads).toBe(1);
   // No further event arrives; the index returns on its own for the pending change.
   await waitForIndexing(async () => expect(await hits("dsh-search-marker-second")).toHaveLength(1));
+  expect(state.reads).toBe(2);
+});
+it("rebuilds an owned DSH index after a registry generation change", async () => {
+  const { index, state, hits, store } = await dshFixture({}, true);
+  index.refresh();
+  await waitForIndexing(async () => expect(await hits("dsh-search-marker-first")).toHaveLength(1));
+  expect(state.reads).toBe(1);
+
+  store.sessions.scopeRegistry.register({
+    sessionId: "unrelated-session",
+    workspaceId: "fixture",
+    agent: "deepseek-harness",
+    scope: "owned",
+    evidence: "created",
+    nativeIdentityHash: sessionScopeNativeIdentityHash("deepseek-harness", "unrelated-native"),
+    sourceHostId: null,
+    recordedAt: "2026-10-08T00:00:00Z",
+    revokedAt: null,
+  });
+  state.marker = "dsh-search-marker-after-registry-change";
+  index.refresh();
+  await waitForIndexing(async () =>
+    expect(await hits("dsh-search-marker-after-registry-change")).toHaveLength(1),
+  );
   expect(state.reads).toBe(2);
 });

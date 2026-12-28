@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { createHash } from "node:crypto";
 import type { Sql, Row } from "../sql";
 
 export const SESSION_SCOPE_REGISTRY_TABLE = "session_scope_registry";
@@ -9,6 +10,11 @@ export const sessionScopeEvidenceSchema = z.enum(["created", "explicit-import"])
 
 export type SessionScope = z.infer<typeof sessionScopeSchema>;
 export type SessionScopeEvidence = z.infer<typeof sessionScopeEvidenceSchema>;
+
+/** Stable, non-reversible identity evidence shared by registration and read verification. */
+export function sessionScopeNativeIdentityHash(agent: string, nativeRef: string): string {
+  return `sha256:${createHash("sha256").update(agent).update("\0").update(nativeRef).digest("hex")}`;
+}
 
 const nonempty = z.string().trim().min(1).max(512);
 

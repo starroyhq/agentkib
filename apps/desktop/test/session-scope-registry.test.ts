@@ -232,6 +232,7 @@ describe("SessionScopeRegistry", () => {
       ),
     ).toThrow("session-scope-conflict");
     expect(store.list("workspace-1").find(({ id }) => id === sessionId)?.message_count).toBe(1);
+    expect(registry.generation()).toBe(2n);
   });
 
   it("leaves a revocation tombstone and refuses silent re-registration", () => {

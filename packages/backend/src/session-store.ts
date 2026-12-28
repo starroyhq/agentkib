@@ -12,7 +12,11 @@ import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import type { IndexedCodexCandidate } from "./agents/codex/indexed-scope-change";
 import { agentSchema, parameters, type AGENTS } from "./rpc";
 import { canRetrySessionSource, parseSessionSourceReasons } from "./session-source-reasons";
-import { SessionScopeRegistry, type SessionScopeRecord } from "./sessions/session-scope-registry";
+import {
+  SessionScopeConflictError,
+  SessionScopeRegistry,
+  type SessionScopeRecord,
+} from "./sessions/session-scope-registry";
 import { Sql, positive, type Row } from "./sql";
 import { canonicalize, isDirectory, pathIdentity } from "./paths";
 import { exists, withinLexical } from "./files";
@@ -783,18 +787,24 @@ export class SessionStore {
     operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
     touched: DeleteProtectionIndexWrite,
   ): void {
-    const { changed } = this.sql.transaction(
-      () => {
-        const inspectIndex = beginDeleteProtectionIndexWrite(this, this.dataDir, touched);
-        const result = operation();
-        const publishIndex = inspectIndex?.();
-        return { ...result, publishIndex };
-      },
-      ({ afterCommit, publishIndex }) => {
-        publishIndex?.();
-        afterCommit();
-      },
-    );
+    let changed: boolean | (() => boolean);
+    try {
+      ({ changed } = this.sql.transaction(
+        () => {
+          const inspectIndex = beginDeleteProtectionIndexWrite(this, this.dataDir, touched);
+          const result = operation();
+          const publishIndex = inspectIndex?.();
+          return { ...result, publishIndex };
+        },
+        ({ afterCommit, publishIndex }) => {
+          publishIndex?.();
+          afterCommit();
+        },
+      ));
+    } catch (error) {
+      if (error instanceof SessionScopeConflictError) this.scopeRegistry.recordConflict();
+      throw error;
+    }
     if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(

@@ -58,7 +58,7 @@ export interface SessionScopeRegistryLookup extends SessionScopeRecord {
   registryGeneration: bigint;
 }
 
-class SessionScopeConflictError extends Error {
+export class SessionScopeConflictError extends Error {
   constructor(message: "session-scope-conflict" | "session-scope-revoked") {
     super(message);
     this.name = "SessionScopeConflictError";
@@ -242,6 +242,11 @@ export class SessionScopeRegistry {
 
   revoke(sessionId: string, revokedAt: string): SessionScopeRegistryLookup {
     return this.sql.transaction(() => this.revokeInTransaction(sessionId, revokedAt));
+  }
+
+  /** Persist a conflict observation after the transaction that rejected it rolled back. */
+  recordConflict(): bigint {
+    return this.sql.transaction(() => this.#advanceGeneration());
   }
 
   /** Call only inside an existing Sql.transaction. Revocation leaves a tombstone. */

@@ -7,12 +7,20 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
     withManagedLedgerReader(
       dataDir,
       (database) => {
+        const binding = database
+          .prepare("SELECT native_id AS nativeId FROM managed_bindings WHERE session_id=?")
+          .get(sessionId) as { nativeId?: string } | undefined;
         const rows = database
           .prepare(
             `SELECT request_id,session_id,phase,result,evidence FROM managed_commands
-           WHERE session_id=? AND (phase IN ('prepared','dispatched') OR phase='resolved')`,
+           WHERE (
+             session_id=? OR
+             json_extract(result,'$.sessionId')=? OR
+             json_extract(evidence,'$.agyCreateSessionId')=? OR
+             json_extract(evidence,'$.nativeId')=?
+           ) AND (phase IN ('prepared','dispatched') OR phase='resolved')`,
           )
-          .all(sessionId) as Array<{
+          .all(sessionId, sessionId, sessionId, binding?.nativeId ?? null) as Array<{
           request_id: string;
           session_id: string;
           phase: string;
@@ -29,6 +37,70 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
               proof.reason === "control-outcome-unconfirmed"
             )
               return true;
+            if (receipt.accepted === true && receipt.completed !== true) return true;
+            const explicitNotDispatched =
+              receipt.accepted === false &&
+              receipt.completed === false &&
+              receipt.controlOutcome === "not-dispatched" &&
+              receipt.requestId === request_id &&
+              receipt.sessionId === session_id &&
+              typeof receipt.runtimeBootId === "string" &&
+              receipt.runtimeBootId === proof.runtimeBootId &&
+              typeof receipt.deviceId === "string" &&
+              receipt.deviceId.length > 0 &&
+              receipt.workspaceId === proof.workspaceId &&
+              proof.agyFirstPromptWritten === false &&
+              !Object.hasOwn(receipt, "nativeMessageId") &&
+              !Object.hasOwn(proof, "nativeMessageId") &&
+              !Object.hasOwn(receipt, "nativeRequestId") &&
+              !Object.hasOwn(proof, "nativeRequestId") &&
+              proof.agyPromptTerminal === undefined;
+            if (explicitNotDispatched) return false;
+            if (proof.operation === "create" && session_id.startsWith("antigravity-create:")) {
+              const syntheticSession = `antigravity-create:${request_id}`;
+              const origin = proof.agyCreateSessionId;
+              const lease = proof.agyLease;
+              const identityComplete =
+                session_id === syntheticSession &&
+                origin === sessionId &&
+                typeof proof.runtimeBootId === "string" &&
+                proof.runtimeBootId.length > 0 &&
+                receipt.requestId === request_id &&
+                receipt.runtimeBootId === proof.runtimeBootId &&
+                typeof receipt.deviceId === "string" &&
+                receipt.deviceId.length > 0 &&
+                receipt.workspaceId === proof.workspaceId &&
+                typeof receipt.workspaceId === "string" &&
+                typeof proof.cliDatabaseIdentity === "string" &&
+                proof.cliDatabaseIdentity.length > 0 &&
+                typeof proof.nativeId === "string" &&
+                receipt.nativeId === proof.nativeId &&
+                lease !== null &&
+                typeof lease === "object" &&
+                typeof (lease as Record<string, unknown>).slotId === "string" &&
+                typeof (lease as Record<string, unknown>).bindingHostId === "string" &&
+                typeof (lease as Record<string, unknown>).bindingCreatedAt === "number" &&
+                Number.isSafeInteger((lease as Record<string, unknown>).leaseEpoch) &&
+                typeof (lease as Record<string, unknown>).hostInstanceId === "string";
+              const completed =
+                identityComplete &&
+                receipt.accepted === true &&
+                receipt.completed === true &&
+                (receipt.controlOutcome === undefined || receipt.controlOutcome === "accepted") &&
+                proof.agyFirstPromptWritten !== false &&
+                proof.agyPromptTerminal !== undefined;
+              const notDispatched =
+                identityComplete &&
+                receipt.accepted === false &&
+                receipt.completed === false &&
+                receipt.controlOutcome === "not-dispatched" &&
+                receipt.sessionId == null &&
+                proof.agyFirstPromptWritten === false &&
+                proof.agyPromptTerminal === undefined &&
+                !Object.hasOwn(receipt, "nativeMessageId") &&
+                !Object.hasOwn(proof, "nativeMessageId");
+              return !(completed || notDispatched);
+            }
             const observation = observeAttempt(
               receipt,
               proof,

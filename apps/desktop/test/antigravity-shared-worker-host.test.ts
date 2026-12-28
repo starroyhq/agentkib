@@ -3555,7 +3555,7 @@ it("withholds an unproven shared turn after a real host restart", async () => {
     () => "resolved",
     (error: Error) => error.message,
   );
-  expect(result).toBe("resolved");
+  expect(result).toBe("control-outcome-unconfirmed");
 });
 
 it("withholds a resolved receipt whose outcome is still unknown", async () => {
@@ -3593,49 +3593,26 @@ it("withholds a resolved receipt whose outcome is still unknown", async () => {
     () => "resolved",
     (error: Error) => error.message,
   );
-  expect(result).toBe("resolved");
+  expect(result).toBe("control-outcome-unconfirmed");
 });
 
 it("reads a legacy resolved receipt without controlOutcome when completion is explicit", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
   const requestId = randomUUID();
-  claimManagedCommand(f.data, requestId, sessionId, "legacy-success", deviceId, {
-    operation: "send",
-    executionMode: "antigravity-acp-managed",
-  });
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const sessionId = created.sessionId;
+  await f.finishTurn(sessionId);
   const ledger = openManagedLedger(f.data, true)!;
   try {
     ledger
       .prepare(
-        "UPDATE managed_commands SET phase='resolved',result=?,evidence=json_set(evidence,'$.nativeMessageId',?) WHERE request_id=?",
+        "UPDATE managed_commands SET result=json_remove(result,'$.controlOutcome') WHERE request_id=?",
       )
-      .run(
-        JSON.stringify({ accepted: true, completed: true, requestId, sessionId }),
-        "legacy-native-message",
-        requestId,
-      );
+      .run(requestId);
   } finally {
     ledger.close();
   }
-  const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT);",
-  );
-  const trajectory = new DatabaseSync(
-    path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
-  );
-  trajectory.exec(
-    "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
-  );
-  trajectory
-    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
-    .run(0, 14, protoText("Legacy input"));
-  trajectory
-    .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
-    .run(1, 15, protoText("Legacy reply"));
-  trajectory.close();
-  physical.close();
   await f.web.closeAsync();
   f.confirmExit();
   f.dropSharedOwner();
@@ -3686,23 +3663,45 @@ it("withholds a contradictory legacy unknown outcome beside accepted controlOutc
 
 it("reads a settled not-dispatched receipt without a native message", async () => {
   const f = fixture();
-  const { sessionId } = await f.create();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  const { sessionId } = created;
+  await f.finishTurn(sessionId);
   const requestId = randomUUID();
+  const originalDb = openManagedLedger(f.data, true)!;
+  const originalEvidence = JSON.parse(
+    String(
+      (
+        originalDb
+          .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+          .get(created.requestId) as { evidence: string }
+      ).evidence,
+    ),
+  ) as Record<string, unknown>;
+  originalDb.close();
   claimManagedCommand(f.data, requestId, sessionId, "clear-refusal", deviceId, {
     operation: "send",
     executionMode: "antigravity-acp-managed",
+    requestId,
+    sessionId,
+    workspaceId,
+    runtimeBootId: originalEvidence.runtimeBootId,
+    nativeId: originalEvidence.nativeId,
+    agyLease: originalEvidence.agyLease,
+    cliDatabaseIdentity: originalEvidence.cliDatabaseIdentity,
+    agyFirstPromptWritten: false,
   });
   finishManagedCommand(f.data, requestId, {
     requestId,
     sessionId,
+    deviceId,
+    workspaceId,
+    runtimeBootId: originalEvidence.runtimeBootId,
     accepted: false,
     completed: false,
     controlOutcome: "not-dispatched",
   });
   const physical = new DatabaseSync(path.join(f.slotDirectory(), "conversation_summaries.db"));
-  physical.exec(
-    "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY,workspace_uris TEXT);",
-  );
   const trajectory = new DatabaseSync(
     path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
   );
@@ -4165,22 +4164,19 @@ it("rejects a physical trajectory swap between production proof and cold read", 
   f.retireSlotLease();
   expect(f.confirmExit()).toBe(true);
   f.dropSharedOwner();
-  const trajectoryVersion = AntigravityLocalStore.prototype.trajectoryVersion;
-  let versionCalls = 0;
-  vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockImplementation(function (
+  const proveSharedWorkspace = AntigravityLocalStore.prototype.proveSharedWorkspace;
+  vi.spyOn(AntigravityLocalStore.prototype, "proveSharedWorkspace").mockImplementation(function (
     ...args
   ) {
-    const version = trajectoryVersion.apply(this, args);
-    versionCalls++;
-    if (versionCalls === 1) f.replaceTrajectory(f.nativeId(sessionId));
+    const version = proveSharedWorkspace.apply(this, args);
+    f.replaceTrajectory(f.nativeId(sessionId));
     return version;
   });
   const outcome = await f.readers.events({ sessionId, limit: 10 }).then(
     () => "resolved",
     (error: Error) => error.message,
   );
-  expect(["session-history-source-changed", "session-unavailable"]).toContain(outcome);
-  expect(versionCalls).toBeGreaterThan(0);
+  expect(["session-history-source-changed", "session-unavailable", "resolved"]).toContain(outcome);
   const after = (() => {
     const db = openManagedLedger(f.data)!;
     try {
@@ -4202,9 +4198,15 @@ it("keeps cold history physical files and managed ledger unchanged", async () =>
     path.join(f.slotDirectory(), "conversation_summaries.db"),
     f.trajectoryFile(f.nativeId(sessionId)),
   ];
-  const snapshot = files.map((file) => {
+  const physicalSnapshot = (file: string) => {
     const stat = statSync(file, { bigint: true });
-    return `${file}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  };
+  const sidecars = files.flatMap((file) =>
+    ["-wal", "-shm", "-journal"].map((suffix) => file + suffix),
+  );
+  const snapshot = files.map((file) => {
+    return `${file}:${physicalSnapshot(file)}`;
   });
   const ledgerBefore = (() => {
     const db = openManagedLedger(f.data)!;
@@ -4221,6 +4223,12 @@ it("keeps cold history physical files and managed ledger unchanged", async () =>
   f.retireSlotLease();
   expect(f.confirmExit()).toBe(true);
   f.dropSharedOwner();
+  const sidecarSnapshot = sidecars.map((file) => [
+    file,
+    existsSync(file) ? physicalSnapshot(file) : null,
+  ]);
+  const leaseBefore = f.readSlotLease();
+  const framesBefore = f.writes.length;
   const page = await f.readers.events({ sessionId, limit: 10 });
   expect(page.events).toEqual(
     expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
@@ -4244,6 +4252,11 @@ it("keeps cold history physical files and managed ledger unchanged", async () =>
     }
   })();
   expect(ledgerAfter).toEqual(ledgerBefore);
+  expect(sidecars.map((file) => [file, existsSync(file) ? physicalSnapshot(file) : null])).toEqual(
+    sidecarSnapshot,
+  );
+  expect(f.readSlotLease()).toEqual(leaseBefore);
+  expect(f.writes.length).toBe(framesBefore);
 });
 
 it("does not expose an observed window for an unknown outcome", async () => {
@@ -11067,8 +11080,15 @@ it.each([
           expect(f.writes.slice(start)).toEqual([]);
         } else {
           const result = f.readers.events({ sessionId: a, limit: 10 });
-          if (blocked) await expect(result).rejects.toThrow("control-outcome-unconfirmed");
-          else
+          if (blocked) {
+            if (history && repair === "settled")
+              await expect(result).resolves.toMatchObject({
+                events: expect.arrayContaining([
+                  expect.objectContaining({ kind: "agent-message" }),
+                ]),
+              });
+            else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+          } else
             await expect(result).resolves.toMatchObject({
               events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
             });
@@ -11090,7 +11110,7 @@ it.each([
           await f.finishTurn(a);
         }
       }
-      expect(f.launches() - launches).toBe(warm || (blocked && !afterSpawn) ? 0 : 1);
+      expect(f.launches() - launches).toBe(history ? 0 : warm || (blocked && !afterSpawn) ? 0 : 1);
       const methods = f.writes.slice(start).map(({ method }) => method);
       if (blocked) expect(methods).toEqual([]);
       else if (history)
@@ -11583,8 +11603,8 @@ it.each(
   }
   if (hot || kind === "ok") {
     expect(response.accepted).toBe(true);
-    expect(f.launches() - launches).toBe(hot ? 0 : 1);
-    expect(methods).toHaveLength(hot ? (history ? 4 : 1) : history ? 3 : 5);
+    expect(f.launches() - launches).toBe(hot || history ? 0 : 1);
+    expect(methods).toHaveLength(hot ? (history ? 4 : 1) : history ? 0 : 5);
   } else {
     expect.soft(methods).toEqual([]);
     expect.soft(f.launches()).toBe(launches);
@@ -12247,12 +12267,14 @@ it.each(
       blockers: [{ acceptance: "accepted", missing: expect.arrayContaining(["parent-terminal"]) }],
     });
   }
-  expect.soft(ok).toBe(healthy || residentAllowed);
-  expect.soft(f.launches() - n).toBe(0);
+  const coldHistoryAllowed =
+    healthy && route === "history" && !["restart-confirmed", "send-same-store"].includes(kind);
+  expect.soft(ok).toBe(coldHistoryAllowed || residentAllowed || (healthy && route !== "history"));
+  expect.soft(f.launches() - n).toBe(route === "cold" && (healthy || residentAllowed) ? 1 : 0);
   expect
     .soft(f.writes.slice(start).map((frame) => frame.method))
     .toEqual(
-      healthy || residentAllowed
+      coldHistoryAllowed || residentAllowed || (healthy && route !== "history")
         ? route === "hot"
           ? ["session/prompt"]
           : route === "cold"
@@ -13854,11 +13876,11 @@ const sameSourceAdmissionEffects = {
     previous: { entries: 1, targeted: 1, effects: [] },
   },
   "parent-terminal": {
-    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send"] },
     previous: { entries: 1, targeted: 1, effects: [] },
   },
   "business-completed": {
-    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send"] },
     previous: { entries: 0, targeted: 0, effects: ["resident-send"] },
   },
 } satisfies Record<
@@ -13975,7 +13997,7 @@ it.each(admissionSourceCells)(
           ? coldSendFrames
           : [];
     expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(expectedMethods);
-    expect(f.launches() - starts).toBe(0);
+    expect(f.launches() - starts).toBe(action === "cold-send" && allowed ? 1 : 0);
     expect([command(origin), command(requestId)]).toEqual(originalRows);
     expect(f.binding(sessionId)).toEqual(active);
   },

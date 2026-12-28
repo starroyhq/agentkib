@@ -84,7 +84,7 @@ import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
-import { projectAntigravityCatalogContinuation } from "./shallow-catalog";
+import { projectAntigravityContinuationForProvider } from "./shallow-catalog";
 import { assertAntigravityShallowContinuation } from "./continuation-eligibility";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import {
@@ -118,6 +118,7 @@ import * as observedHistory from "./observed-history";
 import { observeD4History } from "../../d4/receipt-observer";
 import { antigravityLiveRead } from "./antigravity-live-read";
 import { isRecord as isObject } from "./antigravity-frame-value";
+import { readAntigravityWorkerEvents } from "./worker-events";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
@@ -569,7 +570,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   async #request(request: SessionProviderRequest): Promise<unknown> {
     shallowSupport.assertAntigravityShallowOperation(
-      this.supportTier,
+      this.supportTier ?? "",
       request.operation,
       request.operation === "send" && request.allowQueue === true,
     );
@@ -773,20 +774,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       scope,
     );
   }
-  async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
-    try {
-      return await this.#targets.read(sessionId, true, (target) => {
-        const runner = readableRunner(
-          target.residentRead ?? this.#attachments.get(sessionId),
-          target,
-        );
-        const replies = runner?.recentWorkerReplies(limit);
-        return replies?.length ? replies : null;
-      });
-    } catch {
-      return null;
-    }
-  }
+  workerEvents = (sessionId: string, limit: number) =>
+    readAntigravityWorkerEvents(this.#targets, sessionId, limit, this.#attachments.get(sessionId));
   async #runner(
     sessionId: string,
     operation: AntigravityControl["operation"],
@@ -1495,13 +1484,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     }
   }
-  continuation<T extends { id: string }>(session: T): T {
-    return projectAntigravityCatalogContinuation(session, {
-      supportTier: this.supportTier,
-      dataDir: this.host.dataDir,
-      store: this.host.store,
-      record: this.#attachments.get(session.id),
-      dispatchStore: this.#dispatchStore,
-    });
-  }
+  continuation = <T extends { id: string }>(session: T): T =>
+    projectAntigravityContinuationForProvider(
+      session,
+      this.supportTier ?? "",
+      this.host.dataDir,
+      this.host.store,
+      this.#attachments.get(session.id),
+      this.#dispatchStore,
+    );
 }

@@ -12,10 +12,11 @@ import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
-import { readActiveAntigravitySlotBindings } from "./shared-binding";
-import { managedSessionHasUnprovenCommands } from "../../sessions/managed-ledger-unproven";
 import { AntigravitySharedLocalHistory } from "./shared-local-history";
 import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
+import { readActiveAntigravitySlotBindings } from "./shared-binding";
+import { readAntigravityUpgradeBlockers } from "./upgrade-blocker-evidence";
+import { managedSessionHasUnprovenCommands } from "../../sessions/managed-ledger-unproven";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -129,12 +130,27 @@ export function sharedAntigravityHistory(
     const initial = source(nativeId, workspace);
     assertNoPendingAntigravityRepair(dataDir, initial.binding.sessionId);
     const lease = readSharedSlotLease(dataDir, authBase);
-    if (!lease || lease.state !== "retired" || lease.slotId !== initial.binding.slotId)
+    if (!lease || lease.state !== "retired" || lease.slotId !== initial.binding.slotId) {
+      throw new Error("control-outcome-unconfirmed");
+    }
+    for (const neighbor of readActiveAntigravitySlotBindings(dataDir, initial.binding)) {
+      if (neighbor.sessionId === initial.binding.sessionId) continue;
+      if (neighbor.storageScope !== "shared-slot") throw new Error("control-outcome-unconfirmed");
+      assertNoPendingAntigravityRepair(dataDir, neighbor.sessionId);
+    }
+    const boot = runtimeBootId();
+    if (!boot) throw new Error("control-outcome-unconfirmed");
+    const blockers = readAntigravityUpgradeBlockers(
+      { dataDir, runtimeBootId: boot },
+      initial.binding,
+    );
+    if (blockers.status !== "readable" || blockers.blockers.length > 0)
       throw new Error("control-outcome-unconfirmed");
     if (managedSessionHasUnprovenCommands(dataDir, initial.binding.sessionId))
       throw new Error("control-outcome-unconfirmed");
     const local = new AntigravitySharedLocalHistory(environment, dataDir, initial.binding.slotId!);
-    if (!local.supports(nativeId)) throw new Error("control-outcome-unconfirmed");
+    const supported = local.supports(nativeId);
+    if (!supported) throw new Error("control-outcome-unconfirmed");
     return local.events(nativeId, cursor, limit, workspace);
   };
   const paging = new AntigravityPaging({
@@ -144,6 +160,12 @@ export function sharedAntigravityHistory(
     replay,
   });
   return {
+    coldEvents,
+    coldDocument(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
+      return readEventDocument(summary, (cursor, limit) =>
+        coldEvents(id, cursor, limit, workspace),
+      );
+    },
     async events(nativeId: string, cursor: string | null, limit: number, workspace?: string) {
       // A new host has no in-memory owner. Read the already committed slot index directly,
       // keeping this path read-only and avoiding ACP initialize/load/close frames.

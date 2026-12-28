@@ -1756,13 +1756,9 @@ it("withholds control settlement when the real ledger row disappears before upda
         false,
         { delegated: true, beforeWorkerDispatch: () => {} },
       ),
-    ).resolves.toMatchObject({ accepted: true, requestId });
-    expect(f.receipt(requestId)).toEqual({ found: false, requestId });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "unknown-withheld", requestId, status: "unknown-withheld" },
-      ]),
-    );
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "unknown", requestId });
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
+    expect(observations).toEqual([]);
     expect(
       observations.some(
         ({ requestId: observed, status }) => observed === requestId && status === "committed",
@@ -4325,6 +4321,20 @@ it("persists a submitted AGY intent snapshot before the native prompt", async ()
   const live = await f.live(created.sessionId);
   const requestId = randomUUID();
   const text = "snapshot input";
+  let snapshotBeforeFirstFrame: Record<string, unknown> | undefined;
+  f.onFirstPrompt(() => {
+    const frameDb = openManagedLedger(f.data, true)!;
+    try {
+      const frameRow = frameDb
+        .prepare("SELECT submitted_intent_snapshot FROM managed_commands WHERE request_id=?")
+        .get(requestId) as { submitted_intent_snapshot: string | null } | undefined;
+      snapshotBeforeFirstFrame = frameRow?.submitted_intent_snapshot
+        ? (JSON.parse(frameRow.submitted_intent_snapshot) as Record<string, unknown>)
+        : undefined;
+    } finally {
+      frameDb.close();
+    }
+  });
   await expect(
     f.web.managedControl({
       operation: "send",
@@ -4338,6 +4348,11 @@ it("persists a submitted AGY intent snapshot before the native prompt", async ()
       model: "synthetic",
     }),
   ).resolves.toMatchObject({ accepted: true });
+  expect(snapshotBeforeFirstFrame).toMatchObject({
+    requestId,
+    sessionId: created.sessionId,
+    text,
+  });
   const db = openManagedLedger(f.data, true)!;
   try {
     const row = db
@@ -4366,6 +4381,9 @@ it("persists a submitted AGY intent snapshot before the native prompt", async ()
         .prepare("UPDATE managed_commands SET submitted_intent_snapshot=? WHERE request_id=?")
         .run("{}", requestId),
     ).toThrow("submitted-intent-snapshot-immutable");
+    expect(() =>
+      db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(requestId),
+    ).toThrow("submitted-intent-snapshot-delete-forbidden");
 
     const createRow = db
       .prepare(
@@ -9267,6 +9285,7 @@ it.each([
             .run(permit.requestId).changes,
         ).toBe(1);
       } else if (fault === "missing claim") {
+        db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_delete");
         expect(
           db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(permit.requestId)
             .changes,
@@ -11811,7 +11830,7 @@ it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (k
     if (kind === "beforeList") {
       expect(item.requestId).not.toBe(fields.requestId);
       expect(phase(fields.requestId)).toBe("resolved");
-      expect(receipt(fields.requestId)).toMatchObject({ status: "not-dispatched" });
+      expect(receipt(fields.requestId)).toMatchObject({ status: "unknown" });
     } else {
       expect(item.requestId).toBe(fields.requestId);
       expect(receipt(fields.requestId)).toMatchObject({ found: false });

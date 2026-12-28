@@ -92,6 +92,24 @@ export function refuseAntigravityCompactingControl(
   }
 }
 
+function submittedResourceRefs(input: unknown): unknown {
+  if (!Array.isArray(input)) return null;
+  return input.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const value = entry as Record<string, unknown>;
+    if (typeof value.kind !== "string" || value.kind.length === 0) return [];
+    const result: Record<string, string> = { kind: value.kind };
+    for (const key of ["id", "relativePath"])
+      if (
+        typeof value[key] === "string" &&
+        !value[key].includes("\0") &&
+        !value[key].includes("..")
+      )
+        result[key] = value[key];
+    return [result];
+  });
+}
+
 function submittedInputSnapshot(input: unknown[] | undefined): unknown {
   if (!input?.length) return null;
   return input.map((part) => {
@@ -135,7 +153,7 @@ export function claimAntigravityControl(
     input: submittedInputSnapshot(request.input),
     historyReferences: request.historyReferences ?? null,
     historyInputHash: request.historyInputHash ?? null,
-    resourceRefs: request.resourceRefs ?? null,
+    resourceRefs: submittedResourceRefs(request.resourceRefs),
     options: {
       model: request.model ?? null,
       effort: request.effort ?? null,

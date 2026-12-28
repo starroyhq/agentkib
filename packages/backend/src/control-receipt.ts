@@ -26,6 +26,10 @@ type ReceiptRow = {
   evidence: string | null;
   device_id: string;
   claim_version: number;
+  submitted_intent_snapshot: string | null;
+  ledger_row_state: string | null;
+  preservation_state: string | null;
+  settlement_state: string | null;
 };
 
 const legacyPrepared = (requestId: string) => ({
@@ -133,7 +137,9 @@ export function acceptNativeControlReceipt(
       if (decision.effect !== "allow-control-receipt-commit")
         throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
       const changes = database
-        .prepare(`UPDATE managed_commands SET phase='resolved',result=? WHERE ${target}`)
+        .prepare(
+          `UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed',result=? WHERE ${target}`,
+        )
         .run(JSON.stringify(result), ...args).changes;
       if (changes !== 1) throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
       consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
@@ -247,6 +253,19 @@ function projectControlAck(
   return result;
 }
 
+function receiptNeedsIntentSnapshot(evidence: Record<string, unknown>): boolean {
+  return evidence.executionMode === "antigravity-acp-managed" && evidence.operation === "send";
+}
+
+function receiptEvidenceIsProven(row: ReceiptRow): boolean {
+  return (
+    !!row.submitted_intent_snapshot &&
+    row.ledger_row_state !== null &&
+    row.preservation_state !== null &&
+    row.settlement_state !== null
+  );
+}
+
 function projectReceipt(
   row: ReceiptRow,
   requestId: string,
@@ -295,13 +314,23 @@ export function observeControlReceipt(database: DatabaseSync, requestId: string,
     return { receipt: { found: false as const, requestId }, hasClaim: false };
   const row = database
     .prepare(
-      "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
+      "SELECT session_id,phase,result,evidence,device_id,claim_version,submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
     )
     .get(requestId) as ReceiptRow | undefined;
   if (!row || row.device_id !== deviceId)
     return { receipt: { found: false as const, requestId }, hasClaim: row !== undefined };
   const evidence: unknown = row.evidence === null ? null : JSON.parse(row.evidence);
   const ack: unknown = row.result === null ? null : JSON.parse(row.result);
+  if (object(evidence) && receiptNeedsIntentSnapshot(evidence) && !receiptEvidenceIsProven(row))
+    return {
+      receipt: {
+        found: true as const,
+        requestId,
+        status: REMOTE_CONTROL_OUTCOMES.unknown,
+        reason: "submitted-intent-unproven",
+      },
+      hasClaim: true,
+    };
   return {
     receipt: projectReceipt(row, requestId, ack, object(evidence) ? evidence : {}),
     hasClaim: true,
@@ -318,7 +347,7 @@ export function readControlReceipt(dataDir: string, value: unknown) {
 
     const row = database
       .prepare(
-        "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
+        "SELECT session_id,phase,result,evidence,device_id,claim_version,submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=? AND (device_id=? OR (device_id='' AND claim_version=0))",
       )
       .get(requestId, deviceId) as ReceiptRow | undefined;
     if (!row) {
@@ -361,6 +390,13 @@ export function readControlReceipt(dataDir: string, value: unknown) {
       return { found: false, requestId };
     }
     database.exec("COMMIT");
+    if (receiptNeedsIntentSnapshot(evidenceRecord) && !receiptEvidenceIsProven(row))
+      return {
+        found: true,
+        requestId,
+        status: REMOTE_CONTROL_OUTCOMES.unknown,
+        reason: "submitted-intent-unproven",
+      };
     const receipt = projectReceipt(row, requestId, ack, evidenceRecord);
     notifyD4ReceiptObserver({
       source: "control-receipt",

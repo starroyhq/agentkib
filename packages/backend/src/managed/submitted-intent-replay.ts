@@ -103,8 +103,16 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
   } catch {
     result = null;
   }
-  const explicitNotDispatched = result?.controlOutcome === "not-dispatched";
-  if (explicitNotDispatched) return undefined;
+  const operation = typeof result?.operation === "string" ? result.operation : "";
+  const explicitTerminal =
+    result?.controlOutcome === "not-dispatched" ||
+    (result?.controlOutcome === "accepted" && result?.completed === true) ||
+    (result?.controlOutcome === "accepted" && operation === "settings") ||
+    (result?.accepted === false && result?.controlOutcome === "unknown") ||
+    (result?.accepted === true &&
+      result?.completed === false &&
+      (result?.controlOutcome === undefined || result?.controlOutcome === "accepted"));
+  if (explicitTerminal) return undefined;
   if (
     !submittedIntentSnapshotIsProven(parsedSnapshot) ||
     !ledger ||

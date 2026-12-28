@@ -17,6 +17,7 @@ import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { readActiveAntigravitySlotBindings } from "./shared-binding";
 import { readAntigravityUpgradeBlockers } from "./upgrade-blocker-evidence";
 import { managedSessionHasUnprovenCommands } from "../../sessions/managed-ledger-unproven";
+import { withManagedLedgerReader } from "../../managed-ledger";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -148,6 +149,41 @@ export function sharedAntigravityHistory(
       throw new Error("control-outcome-unconfirmed");
     if (managedSessionHasUnprovenCommands(dataDir, initial.binding.sessionId))
       throw new Error("control-outcome-unconfirmed");
+    const originPresent =
+      withManagedLedgerReader(
+        dataDir,
+        (database) => {
+          const row = database
+            .prepare(
+              `SELECT session_id, native_id, device_id, workspace_id, runtime_boot_id,
+                    cli_database_identity, origin_state
+               FROM managed_session_origins WHERE session_id=?`,
+            )
+            .get(initial.binding.sessionId) as
+            | {
+                session_id: string;
+                native_id: string;
+                device_id: string;
+                workspace_id: string;
+                runtime_boot_id: string;
+                cli_database_identity: string;
+                origin_state: string;
+              }
+            | undefined;
+          return (
+            !!row &&
+            row.session_id === initial.binding.sessionId &&
+            row.native_id === initial.binding.nativeId &&
+            row.device_id.length > 0 &&
+            row.workspace_id === initial.binding.workspaceId &&
+            row.runtime_boot_id.length > 0 &&
+            row.cli_database_identity === initial.version.cliDatabaseIdentity &&
+            row.origin_state === "accepted-completed"
+          );
+        },
+        "no-wait",
+      ) ?? false;
+    if (!originPresent) throw new Error("control-outcome-unconfirmed");
     const local = new AntigravitySharedLocalHistory(environment, dataDir, initial.binding.slotId!);
     const supported = local.supports(nativeId);
     if (!supported) throw new Error("control-outcome-unconfirmed");

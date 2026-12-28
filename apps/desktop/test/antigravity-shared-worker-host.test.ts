@@ -1352,6 +1352,32 @@ it("refuses continuation when the production origin binding is removed", async (
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
 });
 
+it("refuses retired cold history when the production origin binding is removed", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database
+      .prepare("DELETE FROM managed_session_origins WHERE session_id=?")
+      .run(created.sessionId);
+  } finally {
+    database.close();
+  }
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+  await expect(
+    restarted.readers.events({ sessionId: created.sessionId, limit: 10 }),
+  ).rejects.toThrow("control-outcome-unconfirmed");
+});
+
 it("refuses production continuation when the durable origin native identity changes", async () => {
   const f = fixture();
   const created = await f.create();
@@ -4176,7 +4202,11 @@ it("rejects a physical trajectory swap between production proof and cold read", 
     () => "resolved",
     (error: Error) => error.message,
   );
-  expect(["session-history-source-changed", "session-unavailable", "resolved"]).toContain(outcome);
+  expect([
+    "session-history-source-changed",
+    "session-unavailable",
+    "control-outcome-unconfirmed",
+  ]).toContain(outcome);
   const after = (() => {
     const db = openManagedLedger(f.data)!;
     try {
@@ -10112,9 +10142,9 @@ it.each([
     const start = f.writes.length;
     const launches = f.launches();
     if (scenario === "unlocated history") {
-      await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
-        events: expect.any(Array),
-      });
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        "control-outcome-unconfirmed",
+      );
     } else if (scenario === "unlocated settings") {
       expect(
         await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),

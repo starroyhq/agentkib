@@ -53,6 +53,12 @@ export function assertAntigravityShallowContinuation(
 function latestResolvedDevice(dataDir: string, sessionId: string) {
   return (
     withManagedLedgerReader(dataDir, (database) => {
+      const origin = database
+        .prepare(
+          "SELECT device_id AS deviceId FROM managed_session_origins WHERE session_id=? AND origin_state='accepted-completed'",
+        )
+        .get(sessionId) as { deviceId?: string } | undefined;
+      if (origin?.deviceId) return origin.deviceId;
       const row = database
         .prepare(
           `SELECT device_id AS deviceId FROM managed_commands

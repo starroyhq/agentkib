@@ -147,6 +147,7 @@ export function openManagedLedger(
     beginManagedLedgerWrite(database);
     database.exec(
       "CREATE TABLE IF NOT EXISTS managed_sessions(id TEXT PRIMARY KEY, record TEXT NOT NULL);" +
+        "CREATE TABLE IF NOT EXISTS managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));" +
         "CREATE TABLE IF NOT EXISTS managed_commands(request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, fingerprint TEXT NOT NULL, phase TEXT NOT NULL, result TEXT);" +
         "CREATE TABLE IF NOT EXISTS managed_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, event_id TEXT NOT NULL, event TEXT NOT NULL, UNIQUE(session_id,event_id));",
     );

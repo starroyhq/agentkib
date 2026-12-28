@@ -294,6 +294,42 @@ function settleAntigravityCreate(
           result: JSON.stringify(outcome),
           ...(association && { association: JSON.stringify(association) }),
         });
+      if (database.isTransaction && outcome.accepted === true && record) {
+        const result = outcome;
+        const evidence = JSON.parse(String(claim.evidence)) as Record<string, unknown>;
+        const sessionId = typeof result.sessionId === "string" ? result.sessionId : "";
+        const nativeId = typeof result.nativeId === "string" ? result.nativeId : "";
+        const workspaceId =
+          typeof evidence.workspaceId === "string" ? evidence.workspaceId : record.workspaceId;
+        const runtimeBootId = typeof result.runtimeBootId === "string" ? result.runtimeBootId : "";
+        const cliDatabaseIdentity =
+          typeof evidence.cliDatabaseIdentity === "string" ? evidence.cliDatabaseIdentity : "";
+        if (
+          !sessionId ||
+          nativeId !== record.nativeId ||
+          !workspaceId ||
+          !runtimeBootId ||
+          !cliDatabaseIdentity
+        )
+          throw new Error("create-origin-incomplete");
+        database
+          .prepare(`INSERT INTO managed_session_origins(session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,cli_database_identity,request_fingerprint,claim_id,created_at,origin_state)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(session_id) DO UPDATE SET create_request_id=excluded.create_request_id,native_id=excluded.native_id,device_id=excluded.device_id,workspace_id=excluded.workspace_id,runtime_boot_id=excluded.runtime_boot_id,cli_database_identity=excluded.cli_database_identity,request_fingerprint=excluded.request_fingerprint,claim_id=excluded.claim_id,origin_state=excluded.origin_state`)
+          .run(
+            sessionId,
+            key.requestId,
+            nativeId,
+            key.deviceId,
+            workspaceId,
+            runtimeBootId,
+            cliDatabaseIdentity,
+            key.fingerprint,
+            key.claimId,
+            Date.now(),
+            "accepted-completed",
+          );
+      }
       if (database.isTransaction) database.exec("COMMIT");
       if (changes === 1) {
         notifyManagedCommandResolution(dataDir, key.requestId);

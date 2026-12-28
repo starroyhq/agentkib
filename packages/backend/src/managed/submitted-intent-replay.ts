@@ -20,6 +20,8 @@ export function normalizeManagedStates(database: DatabaseSync): void {
         preservation_state=CASE WHEN phase='resolved' THEN 'unknown-unproven' ELSE 'not-applicable' END,
         settlement_state=CASE WHEN phase='resolved' THEN 'withheld' ELSE 'pending' END
     WHERE submitted_intent_snapshot IS NULL
+      AND json_valid(evidence)
+      AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
       AND (ledger_row_state='prepared' OR preservation_state='not-applicable' OR settlement_state='pending')
   `);
 }

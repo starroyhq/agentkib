@@ -112,7 +112,7 @@ interface CatalogReadVersion {
   activity: number;
   revision: number;
   scope?: ScopeStamp;
-  index?: bigint;
+  index?: bigint | string;
 }
 
 interface CatalogReadOptions {
@@ -142,7 +142,7 @@ export class SessionCatalogRead {
 
   constructor(
     private readonly scopeStamp?: () => ScopeStamp,
-    private readonly indexGeneration?: () => bigint | undefined,
+    private readonly indexGeneration?: () => bigint | string | undefined,
   ) {}
 
   #version(): CatalogReadVersion {

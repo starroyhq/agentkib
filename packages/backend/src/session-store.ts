@@ -15,6 +15,7 @@ import { canRetrySessionSource, parseSessionSourceReasons } from "./session-sour
 import {
   SessionScopeConflictError,
   SessionScopeRegistry,
+  type SessionScope,
   type SessionScopeRecord,
 } from "./sessions/session-scope-registry";
 import { Sql, positive, type Row } from "./sql";
@@ -202,6 +203,40 @@ export class SessionStore {
           id,
         );
     return rows.map(sessionRow);
+  }
+  /** Catalog-only source read. Scope filtering is opt-in and does not change SessionStore.list. */
+  listCatalog(id: string, scope: SessionScope = "owned") {
+    const table = sessionTable(id);
+    return this.sql
+      .rows(
+        `SELECT session.* FROM ${table} session
+         JOIN session_scope_registry scope
+           ON scope.session_id=session.id AND scope.scope=? AND scope.revoked_at IS NULL
+         WHERE session.workspace_id=? AND ${visibleClassification("session")}
+         ORDER BY COALESCE(session.updated_at,session.created_at) DESC,session.id DESC`,
+        scope,
+        id,
+      )
+      .map(sessionRow);
+  }
+  filterCatalogRows<T extends { id: string }>(rows: readonly T[], scope: SessionScope = "owned") {
+    if (!rows.length) return [] as T[];
+    const allowed = new Set(
+      this.sql
+        .rows(
+          `SELECT session_id FROM session_scope_registry
+           WHERE scope=? AND revoked_at IS NULL AND session_id IN (SELECT value FROM json_each(?))`,
+          scope,
+          JSON.stringify(rows.map(({ id }) => id)),
+        )
+        .map(({ session_id }) => String(session_id)),
+    );
+    return rows.filter(({ id }) => allowed.has(id));
+  }
+  scopeRows<T extends { id: string }>(rows: readonly T[], environment: NodeJS.ProcessEnv) {
+    return environment.AGENTKIB_CATALOG_SCOPE === "owned"
+      ? this.filterCatalogRows(rows, "owned")
+      : [...rows];
   }
   indexedSessionIds(workspaceId: string, agent: Agent): string[] {
     const table = sessionTable(workspaceId);

@@ -340,7 +340,7 @@ export class TypeScriptBackend {
   #dshLeads?: DshLeadWatch;
   #roleSource = () => this.#orchestration;
   #catalogScope = () => this.#scope.stamp();
-  #catalogIndex = () => this.#sessionIndex?.generation();
+  #catalogIndex = () => this.#sessionIndex?.catalogGeneration();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
   #catalogChanged(reason: CatalogInvalidationReason, full = true, activity = false) {
@@ -3369,9 +3369,10 @@ export class TypeScriptBackend {
         (row, id) =>
           row.agent === "deepseek-harness" ? projectDshCatalogRow(this.#dshBridge, id, row) : row,
       );
+      const scoped = this.#store!.sessions.scopeRows(merged, this.environment);
       const projectionStartedAt = startCatalogReadStage();
       const { sessions: withRoles, ...orchestration } = projectCatalogRoles(
-        merged,
+        scoped,
         this.#orchestration,
         selection && new Map(),
       );

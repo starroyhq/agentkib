@@ -134,6 +134,8 @@ export class SessionIndex {
     /** Coalesced directory invalidation after each committed provider result. */
     readonly sourceChanged: () => void = () => {},
     readonly metadataChanged: () => void = sourceChanged,
+    readonly catalogScopeEnabled: () => boolean = () =>
+      process.env.AGENTKIB_CATALOG_SCOPE === "owned",
   ) {
     this.#sweepAgents = new Set(readers.catalogSweepAgents?.());
     readers.reconcileCatalog?.(store);
@@ -184,6 +186,12 @@ export class SessionIndex {
   generation(): bigint {
     return this.#epoch;
   }
+  catalogGeneration(): string {
+    return JSON.stringify([
+      this.#epoch.toString(),
+      this.store.scopeRegistry.generation().toString(),
+    ]);
+  }
   close(): void {
     this.#closed = true;
     this.invalidate();
@@ -209,7 +217,11 @@ export class SessionIndex {
     if (this.#closed) return Promise.reject(new Error(REMOTE_ERROR_CODES.sessionIndexStaleDetail));
     // SQL already hides unverified Codex classifications. Show the remaining
     // trusted cache now; schedule only classification work after this response.
-    const rows = this.enabled() ? this.store.list(workspaceId) : [];
+    const rows = this.enabled()
+      ? this.catalogScopeEnabled()
+        ? this.store.listCatalog(workspaceId, "owned")
+        : this.store.list(workspaceId)
+      : [];
     if (
       !this.#closed &&
       this.enabled() &&

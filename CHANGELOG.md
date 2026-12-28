@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.42.0
+
+### English
+
+- **Antigravity shallow support**: the strict private path has verified launch, session creation, continuation, refusal, preservation, and evidence-proof stages. Physical identity mismatches are refused before a native prompt is written.
+- **Unknown send outcomes**: when AgentKib cannot prove whether a send was accepted, it keeps the original draft, request context, and receipt evidence for review instead of retrying automatically. Incomplete or mismatched receipts do not settle the request.
+- **Retired shared history**: verified persisted Antigravity history can be read after a shared owner retires, while unverifiable history fails closed.
+- **Queue and receipt protection**: receipt identity and runtime generation stay bound to the original request, preventing stale results from settling another attempt.
+- **Companion mobile client**: this release carries no mobile changes; the mobile client ships separately.
+
+### Known limitations
+
+- The strict private proof was run with the external Antigravity app not holding the same owner. That evidence does not prove shared coexistence. Shared-owner behavior must be judged from its separate acceptance evidence.
+- The real CLI cold-attach version window remains unproven. A changing CLI database/WAL or an existing external owner can leave attach unavailable, and this release does not claim that every such window can attach.
+
+### 简体中文
+
+- **Antigravity 浅支持**：严格私有路径已完成启动、建会话、续聊、拒绝、保全和证据证明六阶段验收。物理身份不匹配会在写入原生 prompt 前被拒绝。
+- **发送结果未知时保全**：AgentKib 无法证明发送是否受理时，会保留原稿、请求上下文和回执证据供复核，不会自动重发。不完整或错配的回执不会结清请求。
+- **共享 owner 退出后的历史**：共享 owner 退出后，已核实的持久化 Antigravity 历史仍可读取，无法核实的历史会保持拒绝并安全收束。
+- **队列与回执保护**：回执身份和运行代次继续绑定原请求，过期结果不会结清另一笔尝试。
+- **手机伴随客户端**：本版无手机端变更，手机客户端单独发布。
+
+### 已知限制
+
+- 严格私有 proof 在外部 Antigravity App 未占用同一 owner 时完成。这份证据不等于共享共存已证实；共享 owner 行为仍须以独立验收证据判定。
+- 真实 CLI 冷接回的版本窗口仍未证明。CLI 数据库/WAL 在核验期间变化，或已有外部 owner 占用时，冷接回可能不可用，本版不宣称这些窗口都能成功接回。
+
+### 繁體中文
+
+- **Antigravity 淺支援**：嚴格私有路徑已完成啟動、建立對話、續聊、拒絕、保全與證據證明六階段驗收。實體身分不符會在寫入原生 prompt 前被拒絕。
+- **傳送結果未知時保全**：AgentKib 無法證明傳送是否受理時，會保留原稿、請求上下文與回執證據供複核，不會自動重送。不完整或錯配的回執不會結清請求。
+- **共享 owner 退出後的歷史**：共享 owner 退出後，已核實的持久化 Antigravity 歷史仍可讀取，無法核實的歷史會拒絕並安全收束。
+- **佇列與回執保護**：回執身分與執行代次繼續綁定原請求，過期結果不會結清另一筆嘗試。
+- **手機伴隨用戶端**：本版沒有手機端變更，手機用戶端另行發佈。
+
+### 已知限制
+
+- 嚴格私有 proof 在外部 Antigravity App 未佔用同一 owner 時完成。這份證據不等於共享共存已證實；共享 owner 行為仍須以獨立驗收證據判定。
+- 真實 CLI 冷接回的版本窗口仍未證明。CLI 資料庫/WAL 在核驗期間變化，或已有外部 owner 佔用時，冷接回可能不可用，本版不宣稱這些窗口都能成功接回。
+
+### 日本語
+
+- **Antigravity の浅いサポート**：厳格なプライベート経路で、起動、セッション作成、継続、拒否、保全、証拠確認の6段階を検証しました。物理 ID が一致しない場合は、ネイティブ prompt を書き込む前に拒否します。
+- **送信結果が不明な場合の保全**：送信が受理されたか確認できない場合、AgentKib は元の下書き、リクエストの文脈、レシートの証拠を保持し、自動再送しません。不完全または不一致のレシートは要求を確定しません。
+- **共有 owner 終了後の履歴**：共有 owner の終了後も、検証済みの永続化された Antigravity 履歴を読み取れます。検証できない履歴は fail-closed で扱います。
+- **キューとレシートの保護**：レシートの ID と実行世代を元のリクエストに結び付け、古い結果が別の試行を確定しないようにします。
+- **Companion モバイルクライアント**：本リリースにモバイル側の変更はありません。モバイルクライアントは個別に公開されます。
+
+### 既知の制限
+
+- 厳格なプライベート proof は、外部 Antigravity アプリが同じ owner を保持していない状態で実施しました。この証拠は共有共存の証明ではありません。共有 owner の挙動は別の受入れ証拠で判断します。
+- 実 CLI のコールド attach のバージョン窓は未検証です。検証中に CLI の DB/WAL が変化した場合や外部 owner が存在する場合、attach が利用できないことがあります。本リリースはそのすべての窓での attach を保証しません。
+
 ## 0.41.1
 
 ### English

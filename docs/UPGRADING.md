@@ -18,6 +18,16 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+<a id="updating-to-0420"></a>
+
+### Updating to 0.42.0
+
+Use the normal desktop update path from 0.41.1. The persistence round-trip acceptance run verified that existing queues, drafts, and workspace state remain readable after the upgrade. This evidence covers the stored AgentKib state and does not by itself prove every vendor-library cold attach or external-owner handoff.
+
+When a send result is unknown, AgentKib keeps the original draft and request evidence for review and does not automatically resend it. Check the original conversation or receipt before issuing a new instruction.
+
+The strict private Antigravity path was accepted with the external Antigravity app not holding the same owner. Shared coexistence is a separate acceptance path and is not implied by the private proof. A real CLI cold attach whose database or WAL changes during verification remains an unproven window. If an external owner is present, wait for that owner to release the source or use the separately accepted shared path.
+
 For a Claude Code turn managed by AgentKib, the running desktop version prepares continuation before quit or update. It can continue a long session when it verifies the interrupted turn and the transcript. If the process stopped but AgentKib cannot verify continuation, Home offers to open the session and the Project Agent receives the interruption result. When upgrading from a version without this check, let active turns finish before installing the update.
 
 After a file-backed Codex login changes, AgentKib replaces the old managed process once its turn and native queue finish. Reopen the session settings to load the new account’s models. The next send uses the same written thread.
@@ -340,6 +350,16 @@ If an update fails, record the installed version, target version, operating syst
 <a id="简体中文"></a>
 
 ## 简体中文
+
+<a id="更新至-0420"></a>
+
+### 更新至 0.42.0
+
+从 0.41.1 按常规桌面更新路径升级。持久化往返验收已确认，升级后原有队列、草稿和工作区状态仍可读取。这项证据覆盖 AgentKib 自身的持久化状态，不等于所有厂商库的冷接回或外部 owner 交接都已证明。
+
+发送结果未知时，AgentKib 会保留原稿和请求证据供复核，不会自动重发。请先检查原会话或回执，再发出新的指令。
+
+严格私有 Antigravity 路径是在外部 Antigravity App 未占用同一 owner 时完成验收的。共享共存是独立验收路径，不能由私有 proof 推出。真实 CLI 在核验期间发生数据库或 WAL 变化时，冷接回窗口仍未证明。若已有外部 owner，请等待它释放来源，或使用已独立验收的共享路径。
 
 请始终从[官方 Releases 页面](https://github.com/starroyhq/agentkib/releases)下载 AgentKib，并在安装前核对对应的 `.sha256` 校验值。
 

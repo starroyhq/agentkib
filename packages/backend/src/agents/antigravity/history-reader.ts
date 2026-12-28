@@ -64,7 +64,7 @@ export function createAntigravityHistoryReader(
       if (!lease) throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))
-        return shared().events(native.native_ref, offset, count, workspace);
+        throw new Error("control-outcome-unconfirmed");
       return local.events(native.native_ref, offset, count, workspace);
     },
     document: ({ native, summary, workspace }) => {
@@ -84,7 +84,7 @@ export function createAntigravityHistoryReader(
       if (!lease) throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))
-        return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
+        throw new Error("control-outcome-unconfirmed");
       return local.document(native.native_ref, { ...summary, agent: native.agent }, workspace);
     },
   };

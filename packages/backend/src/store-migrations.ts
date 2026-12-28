@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { installOpenCodeImportAuthority } from "./sessions/opencode-import-authority";
-import { sessionScopeRegistrySql } from "./session-scope-registry";
+import { sessionScopeRegistrySql } from "./sessions/session-scope-registry";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { timestamp } from "./timestamps";
 

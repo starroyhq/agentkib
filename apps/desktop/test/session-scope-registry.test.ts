@@ -5,7 +5,8 @@ import { migrateSharedSchema } from "../../../packages/backend/src/store-migrati
 import {
   SessionScopeRegistry,
   type SessionScopeRecord,
-} from "../../../packages/backend/src/session-scope-registry";
+} from "../../../packages/backend/src/sessions/session-scope-registry";
+import { SessionStore, type NativeSession } from "../../../packages/backend/src/session-store";
 import { Sql } from "../../../packages/backend/src/sql";
 
 const databases: DatabaseSync[] = [];
@@ -97,6 +98,20 @@ describe("SessionScopeRegistry", () => {
     expect(() => registry.register(owned({ workspaceId: "other-workspace" }))).toThrow(
       "session-scope-conflict",
     );
+    expect(registry.generation()).toBe(2n);
+
+    const claim = {
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      agent: "codex",
+      scope: "owned" as const,
+      nativeIdentityHash: "sha256:native-1",
+      sourceHostId: null,
+    };
+    expect(registry.allows({ ...claim, workspaceId: "other-workspace" })).toBe(false);
+    expect(registry.allows({ ...claim, agent: "claude-code" })).toBe(false);
+    expect(registry.allows({ ...claim, scope: "imported" })).toBe(false);
+    expect(registry.allows({ ...claim, sourceHostId: "paired-host-2" })).toBe(false);
   });
 
   it("accepts explicit imports without treating them as created ownership", () => {
@@ -156,6 +171,69 @@ describe("SessionScopeRegistry", () => {
     expect(registry.generation()).toBe(1n);
   });
 
+  it("publishes ownership through the production SessionStore.sync path", () => {
+    const { sql, registry } = fixture();
+    sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,?,?)",
+      "workspace-1",
+      "/fixture/project",
+      "Project",
+      "healthy",
+      "2026-12-28T00:00:00.000Z",
+    );
+    const store = new SessionStore(sql, () => "/fixture/project");
+    const native: NativeSession = {
+      native_ref: "native-1",
+      agent: "codex",
+      title: "Created",
+      created_at: "2026-12-28T00:00:00.000Z",
+      updated_at: "2026-12-28T00:00:00.000Z",
+      message_count: 1,
+      git_branch: null,
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      origin: "interactive",
+    };
+    const sessionId = store.id(native.agent, native.native_ref);
+    store.sync(
+      "workspace-1",
+      "codex",
+      [native],
+      true,
+      undefined,
+      [],
+      undefined,
+      undefined,
+      owned({ sessionId, workspaceId: "workspace-1" }),
+    );
+    expect(
+      registry.allows({
+        sessionId,
+        workspaceId: "workspace-1",
+        agent: "codex",
+        scope: "owned",
+        nativeIdentityHash: "sha256:native-1",
+        sourceHostId: null,
+      }),
+    ).toBe(true);
+    expect(store.list("workspace-1").some(({ id }) => id === sessionId)).toBe(true);
+    expect(() =>
+      store.sync(
+        "workspace-1",
+        "codex",
+        [{ ...native, message_count: 2 }],
+        true,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        owned({ sessionId, workspaceId: "workspace-1", nativeIdentityHash: "sha256:other" }),
+      ),
+    ).toThrow("session-scope-conflict");
+    expect(store.list("workspace-1").find(({ id }) => id === sessionId)?.message_count).toBe(1);
+  });
+
   it("leaves a revocation tombstone and refuses silent re-registration", () => {
     const { registry } = fixture();
     registry.register(owned());
@@ -166,5 +244,16 @@ describe("SessionScopeRegistry", () => {
     expect(registry.get("session-1")?.revokedAt).toBe("2026-12-28T01:00:00.000Z");
     expect(registry.revoke("session-1", "2026-12-28T02:00:00.000Z").registryGeneration).toBe(2n);
     expect(() => registry.register(owned())).toThrow("session-scope-revoked");
+    expect(registry.generation()).toBe(3n);
+    expect(
+      registry.allows({
+        sessionId: "session-1",
+        workspaceId: "workspace-1",
+        agent: "codex",
+        scope: "owned",
+        nativeIdentityHash: "sha256:native-1",
+        sourceHostId: null,
+      }),
+    ).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Sql, Row } from "./sql";
+import type { Sql, Row } from "../sql";
 
 export const SESSION_SCOPE_REGISTRY_TABLE = "session_scope_registry";
 export const SESSION_SCOPE_REGISTRY_META_TABLE = "session_scope_registry_meta";
@@ -56,6 +56,13 @@ export type SessionScopeClaim = z.infer<typeof sessionScopeClaimSchema>;
 
 export interface SessionScopeRegistryLookup extends SessionScopeRecord {
   registryGeneration: bigint;
+}
+
+class SessionScopeConflictError extends Error {
+  constructor(message: "session-scope-conflict" | "session-scope-revoked") {
+    super(message);
+    this.name = "SessionScopeConflictError";
+  }
 }
 
 export function sessionScopeRegistrySql(): string {
@@ -170,7 +177,13 @@ export class SessionScopeRegistry {
   }
 
   register(record: SessionScopeRecord): SessionScopeRegistryLookup {
-    return this.sql.transaction(() => this.registerInTransaction(record));
+    try {
+      return this.sql.transaction(() => this.registerInTransaction(record));
+    } catch (error) {
+      if (error instanceof SessionScopeConflictError)
+        this.sql.transaction(() => this.#advanceGeneration());
+      throw error;
+    }
   }
 
   /** Call only inside an existing Sql.transaction. */
@@ -183,7 +196,7 @@ export class SessionScopeRegistry {
     );
     if (current) {
       const existing = rowRecord(current);
-      if (existing.revokedAt) throw new Error("session-scope-revoked");
+      if (existing.revokedAt) throw new SessionScopeConflictError("session-scope-revoked");
       if (
         existing.workspaceId !== record.workspaceId ||
         existing.agent !== record.agent ||
@@ -192,7 +205,7 @@ export class SessionScopeRegistry {
         existing.nativeIdentityHash !== record.nativeIdentityHash ||
         existing.sourceHostId !== record.sourceHostId
       )
-        throw new Error("session-scope-conflict");
+        throw new SessionScopeConflictError("session-scope-conflict");
       return { ...existing, registryGeneration: this.generation() };
     }
     this.sql.run(
@@ -215,10 +228,16 @@ export class SessionScopeRegistry {
 
   /** Atomically register positive evidence and publish the associated index fact. */
   registerAndPublish<T>(record: SessionScopeRecord, publish: () => T): T {
-    return this.sql.transaction(() => {
-      this.registerInTransaction(record);
-      return publish();
-    });
+    try {
+      return this.sql.transaction(() => {
+        this.registerInTransaction(record);
+        return publish();
+      });
+    } catch (error) {
+      if (error instanceof SessionScopeConflictError)
+        this.sql.transaction(() => this.#advanceGeneration());
+      throw error;
+    }
   }
 
   revoke(sessionId: string, revokedAt: string): SessionScopeRegistryLookup {

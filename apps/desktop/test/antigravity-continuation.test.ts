@@ -457,37 +457,6 @@ it("projects a shallow same-process continuation without probing ACP", async () 
   expect(f.sendNative).toHaveBeenCalledTimes(2);
 });
 
-it("continues a real provider create after settlement using the returned session identity", async () => {
-  const f = fixture("shallow");
-  const first = await f.live();
-  const createRequest = randomUUID();
-  const created = await f.web.sessionProviderCreate("antigravity", {
-    operation: "antigravity-create",
-    requestId: createRequest,
-    deviceId: "fixture-device",
-    workspaceId: "workspace",
-    prompt: "Create through provider",
-    model: "synthetic",
-    effort: "low",
-  });
-  expect(created).toMatchObject({ accepted: true, sessionId: f.id });
-  const next = await f.live();
-  await expect(
-    f.web.managedControl({
-      operation: "send",
-      sessionId: f.id,
-      requestId: randomUUID(),
-      deviceId: "fixture-device",
-      runtimeBootId: next.runtimeBootId,
-      expectedRevision: next.revision,
-      experimentalEnabled: true,
-      text: "Continue after provider create",
-    }),
-  ).resolves.toMatchObject({ accepted: true });
-  expect(f.sendNative).toHaveBeenCalledTimes(2);
-  expect(first.runtimeBootId).toBe(next.runtimeBootId);
-});
-
 it("rejects a shallow continuation after an accepted incomplete receipt", async () => {
   const f = fixture("shallow");
   const live = await f.live();

@@ -39,12 +39,13 @@ export function planSessionScopeMigration(
 ): ScopeMigrationPlan {
   const candidates = sessions.map((session) => {
     const nativeIdentityHash = session.nativeIdentityHash ?? null;
-    const registration = registrations.find(
-      (record) =>
-        record.workspaceId === session.workspace_id &&
-        record.agent === session.agent &&
-        record.nativeIdentityHash === nativeIdentityHash,
-    );
+    // sessionId is the registry's primary key. Other sessions may legitimately
+    // share workspace/agent/native identity, so a partial-key find is ambiguous.
+    // Duplicate in-memory rows are malformed and fail closed instead of selecting
+    // an arbitrary first row. registryGeneration is a global invalidation stamp,
+    // not a per-row version and therefore cannot resolve this ambiguity.
+    const matches = registrations.filter((record) => record.sessionId === session.id);
+    const registration = matches.length === 1 ? matches[0] : undefined;
     return {
       sessionId: session.id,
       workspaceId: session.workspace_id,

@@ -80,4 +80,38 @@ describe("session scope migration plan", () => {
       expect(plan.candidates[0]?.disposition, mismatch).toBe("unregistered");
     }
   });
+
+  it("selects the target session when other registrations share a partial identity", () => {
+    const target = registration("session-1", "owned");
+    const other = registration("other-session", "owned");
+    const plan = planSessionScopeMigration(
+      [
+        {
+          id: "session-1",
+          workspace_id: "workspace",
+          agent: "codex",
+          nativeIdentityHash: "sha256:fixture",
+        },
+      ],
+      [other, target],
+    );
+    expect(plan.candidates[0]?.disposition).toBe("owned");
+  });
+
+  it("fails closed when the input contains duplicate registrations for one session", () => {
+    const first = registration("session-1", "owned");
+    const second = { ...first, recordedAt: "2026-12-28T00:01:00Z" };
+    const plan = planSessionScopeMigration(
+      [
+        {
+          id: "session-1",
+          workspace_id: "workspace",
+          agent: "codex",
+          nativeIdentityHash: "sha256:fixture",
+        },
+      ],
+      [first, second],
+    );
+    expect(plan.candidates[0]?.disposition).toBe("unregistered");
+  });
 });

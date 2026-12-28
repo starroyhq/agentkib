@@ -7,6 +7,7 @@
 ## Tracked branches
 
 | `packages/backend/src/agents/antigravity/antigravity-live-read.ts` | `compatibility` | 观察窗口的 live 读取沿用 ACP 握手能力，旧单会话与共享会话均按同一能力投影读取附件支持。 | 受支持的托管 AGY ACP 会话。 | 所有支持的宿主统一走能力投影并完成混版往返后移除适配。 |
+| `packages/backend/src/agents/antigravity/shared-local-history.ts` | `Compatibility: retired shared-slot steps trajectory reader` | 退役共享槽在无 ACP owner 时从受证明的 `steps` 轨迹做物理只读历史投影。缺表、活动 lease、未知回执或 sidecar 均拒绝，不回退启动 ACP。 | 仍支持包含 `steps(idx,step_type,step_payload)` 的 AGY 共享槽。 | 所有受支持槽均通过统一持久历史投影并完成跨进程往返验证后移除。 |
 | `packages/backend/src/agents/antigravity/acp-enabled.ts` | `Compatibility: AGENTKIB_ANTIGRAVITY_SUPPORT=shallow` | 首批浅支持只开放单会话、单受管 ACP 进程和同宿主代直接会话。队列、Worker、接回、撤回、附件和设置写入在能力投影、请求路由和原生写闸保持关闭，未知状态保号保稿。 | 0.41.0 浅支持候选及其混版宿主。 | 共享槽、跨代恢复和危险动作均有独立证据、变异回归和兼容往返，且浅支持 profile 可安全并入完整能力声明后再移除。 |
 | `packages/backend/src/sessions/managed-command-completion.ts` | `Compatibility: Claude/DSH legacy receipts may omit request IDs.` | Claude 和 DSH 的旧终止回执可能没有宿主请求号。仅在单一原生轮次、运行代和会话证据唯一匹配时补结算，证据不唯一或缺失保持 unknown。AGY 不使用该兼容分支。 | 仍支持缺请求号的 Claude/DSH 旧桥接回执。 | 所有受支持桥接均持久化请求号并完成旧回执往返核验后，移除兼容分支及唯一性回归。 |
 | `packages/backend/src/managed/d4-claim-observer.ts` | `Keep the diagnostic observation safe if a legacy row is malformed.` | D4 观察挂点读取已提交 claim。旧账本证据 JSON 损坏时只省略诊断观察，不补造身份，也不影响已提交的生产 claim。 | 仍可读取旧 managed ledger 的受支持宿主。 | D4 P1 观察挂点和旧账本兼容读取退役，且不再需要保留损坏旧行的诊断分支后移除。 |

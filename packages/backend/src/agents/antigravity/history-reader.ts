@@ -59,8 +59,9 @@ export function createAntigravityHistoryReader(
         path.join(userHome(providerEnvironment!.environment), ".gemini"),
       );
       const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
-      if (lease?.state === "active")
+      if (lease?.state === "active") {
         return shared().events(native.native_ref, offset, count, workspace);
+      }
       if (!lease || lease.state !== "retired") throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))
@@ -79,8 +80,9 @@ export function createAntigravityHistoryReader(
         path.join(userHome(providerEnvironment!.environment), ".gemini"),
       );
       const lease = readSharedSlotLease(providerEnvironment!.dataDir, authBase);
-      if (lease?.state === "active")
+      if (lease?.state === "active") {
         return shared().document(native.native_ref, { ...summary, agent: native.agent }, workspace);
+      }
       if (!lease || lease.state !== "retired") throw new Error("control-outcome-unconfirmed");
       const local = sharedLocal(native.native_ref, workspace);
       if (!local || !local.supports(native.native_ref))

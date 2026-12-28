@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { readEventDocument, type DocumentSource } from "../../session-document-providers";
@@ -95,6 +96,32 @@ function safeTrajectoryFile(slot: string, id: string): string {
   return file;
 }
 
+type ReadPhysicalSnapshot = {
+  trajectory: string;
+  slot: string;
+  summary: string;
+  sidecars: string[];
+};
+function physicalSnapshot(slot: string, id: string): ReadPhysicalSnapshot {
+  const trajectory = safeTrajectoryFile(slot, id);
+  const names = ["conversation_summaries.db", `${id.toLowerCase()}.db`];
+  const stat = (file: string) => {
+    const value = lstatSync(file, { bigint: true });
+    return `${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
+  };
+  const sidecars: string[] = [];
+  for (const base of [path.join(slot, names[0]!), trajectory]) {
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      try {
+        sidecars.push(`${base}${suffix}:${stat(`${base}${suffix}`)}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  }
+  return { trajectory, slot: stat(slot), summary: stat(`${slot}/${names[0]}`), sidecars };
+}
+
 function readTrajectory(
   file: string,
   id: string,
@@ -103,6 +130,7 @@ function readTrajectory(
   expectedFileId?: string,
   slot?: string,
   expectedSlotId?: string,
+  expectedSnapshot?: ReadPhysicalSnapshot,
 ): ConversationEventPage {
   const before = lstatSync(file, { bigint: true });
   const fileId = `${before.dev}:${before.ino}`;
@@ -111,6 +139,16 @@ function readTrajectory(
   if (slot && expectedSlotId) {
     const currentSlot = lstatSync(slot, { bigint: true });
     if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
+      throw new Error("session-history-source-changed");
+  }
+  if (expectedSnapshot) {
+    const current = physicalSnapshot(slot!, id);
+    if (
+      current.slot !== expectedSnapshot.slot ||
+      current.summary !== expectedSnapshot.summary ||
+      current.trajectory !== expectedSnapshot.trajectory ||
+      current.sidecars.join("|") !== expectedSnapshot.sidecars.join("|")
+    )
       throw new Error("session-history-source-changed");
   }
   const db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, {
@@ -164,6 +202,16 @@ function readTrajectory(
     if (slot && expectedSlotId) {
       const currentSlot = lstatSync(slot, { bigint: true });
       if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
+        throw new Error("session-history-source-changed");
+    }
+    if (expectedSnapshot) {
+      const current = physicalSnapshot(slot!, id);
+      if (
+        current.slot !== expectedSnapshot.slot ||
+        current.summary !== expectedSnapshot.summary ||
+        current.trajectory !== expectedSnapshot.trajectory ||
+        current.sidecars.join("|") !== expectedSnapshot.sidecars.join("|")
+      )
         throw new Error("session-history-source-changed");
     }
     return {
@@ -222,8 +270,18 @@ export class AntigravitySharedLocalHistory {
     limit: number,
     workspace: string,
   ): ConversationEventPage {
+    const initialSnapshot = physicalSnapshot(this.#slot, nativeId);
     const version = this.#local.proveSharedWorkspace(nativeId, workspace);
+    const provenSnapshot = physicalSnapshot(this.#slot, nativeId);
+    if (
+      provenSnapshot.slot !== initialSnapshot.slot ||
+      provenSnapshot.summary !== initialSnapshot.summary ||
+      provenSnapshot.trajectory !== initialSnapshot.trajectory ||
+      provenSnapshot.sidecars.join("|") !== initialSnapshot.sidecars.join("|")
+    )
+      throw new Error("session-history-source-changed");
     const slotStat = lstatSync(this.#slot, { bigint: true });
+    const snapshot = initialSnapshot;
     return readTrajectory(
       safeTrajectoryFile(this.#slot, nativeId),
       nativeId,
@@ -232,12 +290,23 @@ export class AntigravitySharedLocalHistory {
       version.cliDatabaseIdentity ?? undefined,
       this.#slot,
       `${slotStat.dev}:${slotStat.ino}`,
+      snapshot,
     );
   }
 
   async document(nativeId: string, source: DocumentSource, workspace: string) {
+    const initialSnapshot = physicalSnapshot(this.#slot, nativeId);
     const version = this.#local.proveSharedWorkspace(nativeId, workspace);
+    const provenSnapshot = physicalSnapshot(this.#slot, nativeId);
+    if (
+      provenSnapshot.slot !== initialSnapshot.slot ||
+      provenSnapshot.summary !== initialSnapshot.summary ||
+      provenSnapshot.trajectory !== initialSnapshot.trajectory ||
+      provenSnapshot.sidecars.join("|") !== initialSnapshot.sidecars.join("|")
+    )
+      throw new Error("session-history-source-changed");
     const slotStat = lstatSync(this.#slot, { bigint: true });
+    const snapshot = initialSnapshot;
     return readEventDocument(source, async (cursor, count) =>
       readTrajectory(
         safeTrajectoryFile(this.#slot, nativeId),
@@ -247,6 +316,7 @@ export class AntigravitySharedLocalHistory {
         version.cliDatabaseIdentity ?? undefined,
         this.#slot,
         `${slotStat.dev}:${slotStat.ino}`,
+        snapshot,
       ),
     );
   }

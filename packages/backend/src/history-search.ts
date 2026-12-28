@@ -120,8 +120,7 @@ export class HistorySearch {
       record.revokedAt === null &&
       record.workspaceId === workspaceId &&
       record.agent === agent &&
-      record.nativeIdentityHash ===
-        sessionScopeNativeIdentityHash(agent, nativeRef)
+      record.nativeIdentityHash === sessionScopeNativeIdentityHash(agent, nativeRef)
     );
   }
   #catalogScopeCurrent(entry: Entry): boolean {
@@ -216,8 +215,7 @@ export class HistorySearch {
               ? [this.store.sessions.scopeRegistry.generation().toString()]
               : []),
           ]),
-        ) ===
-        entry.session.ownerKey
+        ) === entry.session.ownerKey
       );
     } catch {
       return false;

@@ -97,6 +97,14 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
   } catch {
     parsedSnapshot = null;
   }
+  let result: Record<string, unknown> | null = null;
+  try {
+    result = row.result ? JSON.parse(row.result) : null;
+  } catch {
+    result = null;
+  }
+  const explicitNotDispatched = result?.controlOutcome === "not-dispatched";
+  if (explicitNotDispatched) return undefined;
   if (
     !submittedIntentSnapshotIsProven(parsedSnapshot) ||
     !ledger ||

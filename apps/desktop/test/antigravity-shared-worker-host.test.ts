@@ -11863,7 +11863,7 @@ it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (k
     if (kind === "beforeList") {
       expect(item.requestId).not.toBe(fields.requestId);
       expect(phase(fields.requestId)).toBe("resolved");
-      expect(receipt(fields.requestId)).toMatchObject({ status: "unknown" });
+      expect(receipt(fields.requestId)).toMatchObject({ status: "not-dispatched" });
     } else {
       expect(item.requestId).toBe(fields.requestId);
       expect(receipt(fields.requestId)).toMatchObject({ found: false });

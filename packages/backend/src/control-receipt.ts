@@ -267,6 +267,15 @@ function receiptNeedsIntentSnapshot(evidence: Record<string, unknown>): boolean 
   return evidence.executionMode === "antigravity-acp-managed" && evidence.operation === "send";
 }
 
+function receiptIsExplicitNotDispatched(row: ReceiptRow): boolean {
+  try {
+    const result = row.result ? JSON.parse(row.result) : null;
+    return result?.controlOutcome === "not-dispatched";
+  } catch {
+    return false;
+  }
+}
+
 function receiptEvidenceIsProven(row: ReceiptRow): boolean {
   let snapshot: unknown;
   try {
@@ -406,7 +415,11 @@ export function readControlReceipt(dataDir: string, value: unknown) {
       return { found: false, requestId };
     }
     database.exec("COMMIT");
-    if (receiptNeedsIntentSnapshot(evidenceRecord) && !receiptEvidenceIsProven(row))
+    if (
+      receiptNeedsIntentSnapshot(evidenceRecord) &&
+      !receiptIsExplicitNotDispatched(row) &&
+      !receiptEvidenceIsProven(row)
+    )
       return {
         found: true,
         requestId,

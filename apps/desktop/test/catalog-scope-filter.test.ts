@@ -150,6 +150,18 @@ describe("catalog scope rollout", () => {
       () => true,
     );
     expect(await index.read("workspace-1")).toEqual([]);
+    expect(
+      store.scopeRows(
+        [
+          {
+            id: store.id("codex", session.native_ref),
+            workspace_id: "workspace-1",
+            agent: "codex",
+          },
+        ],
+        { AGENTKIB_CATALOG_SCOPE: "owned" },
+      ),
+    ).toEqual([]);
   });
 
   it("does not reuse a completed projection across scope or registry generations", async () => {

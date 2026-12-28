@@ -135,6 +135,28 @@ async function seedOwnershipFixture() {
   };
 }
 
+it("indexes only positively owned sessions when catalog scope is enabled", async () => {
+  const f = await seedOwnershipFixture();
+  f.environment.AGENTKIB_CATALOG_SCOPE = "owned";
+  const [ownedId] = f.hermesIds;
+  f.store.sessions.scopeRegistry.register({
+    sessionId: ownedId!,
+    workspaceId: "registered",
+    agent: "hermes",
+    scope: "owned",
+    evidence: "created",
+    nativeIdentityHash: "sha256:hermes-owned",
+    sourceHostId: null,
+    recordedAt: "2026-10-08T00:00:00Z",
+    revokedAt: null,
+  });
+
+  await indexOwnershipSources(f.index, [ownedId!]);
+  const result = await f.query();
+  expect(result.hits).toHaveLength(1);
+  expect(result.hits[0]?.location.sessionId).toBe(ownedId);
+});
+
 async function indexOwnershipSources(index: HistorySearch, sourceIds: string[]) {
   const pending = new Set(sourceIds);
   const committed = Promise.withResolvers<void>();

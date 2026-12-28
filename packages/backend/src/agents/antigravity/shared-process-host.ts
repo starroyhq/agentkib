@@ -175,12 +175,6 @@ export function antigravitySharedProcess(
   return owner;
 }
 
-/** Read-only inspection used to keep active-owner history on its existing live path. */
-export function antigravitySharedProcessIsLive(authBase: string, dataDir: string): boolean {
-  const owner = owners.get(authBase);
-  return !!owner && owner.options.dataDir === canonicalize(dataDir) && owner.hasProcess;
-}
-
 /** Includes shared connections opened for history before a control provider was created. */
 export async function closeAntigravitySharedProcesses(dataDir: string) {
   if (!owners.size) return;

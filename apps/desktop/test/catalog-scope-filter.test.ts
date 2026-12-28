@@ -165,6 +165,62 @@ describe("catalog scope rollout", () => {
     ).toEqual([]);
   });
 
+  it("rejects each independently mismatched scope identity through production reads", async () => {
+    const cases = [
+      "sessionId",
+      "workspaceId",
+      "agent",
+      "scope",
+      "nativeIdentityHash",
+      "revokedAt",
+    ] as const;
+    for (const mismatch of cases) {
+      const { store } = fixture();
+      const session = native(`matrix-${mismatch}`);
+      store.sync("workspace-1", "codex", [session]);
+      const sessionId = store.id("codex", session.native_ref);
+      const record = {
+        sessionId,
+        workspaceId: "workspace-1",
+        agent: "codex",
+        scope: "owned" as const,
+        evidence: "created" as const,
+        nativeIdentityHash: sessionScopeNativeIdentityHash("codex", session.native_ref),
+        sourceHostId: null,
+        recordedAt: "2026-12-28T00:00:00.000Z",
+        revokedAt: null as string | null,
+      };
+      if (mismatch === "sessionId") record.sessionId = store.id("codex", "other");
+      if (mismatch === "workspaceId") record.workspaceId = "other-workspace";
+      if (mismatch === "agent") record.agent = "devin";
+      if (mismatch === "scope") {
+        record.scope = "imported";
+        record.evidence = "explicit-import";
+      }
+      if (mismatch === "nativeIdentityHash")
+        record.nativeIdentityHash = sessionScopeNativeIdentityHash("codex", "other");
+      if (mismatch === "revokedAt") record.revokedAt = "2026-12-28T01:00:00.000Z";
+      store.scopeRegistry.register(record);
+      const index = new SessionIndex(
+        store,
+        { list: async () => [] },
+        () => true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => true,
+      );
+      expect(await index.read("workspace-1"), mismatch).toEqual([]);
+      expect(
+        store.scopeRows([{ id: sessionId, workspace_id: "workspace-1", agent: "codex" }], {
+          AGENTKIB_CATALOG_SCOPE: "owned",
+        }),
+      ).toEqual([]);
+      index.close();
+    }
+  });
+
   it("does not reuse a completed projection across scope or registry generations", async () => {
     let scope = "all";
     let generation = 1n;

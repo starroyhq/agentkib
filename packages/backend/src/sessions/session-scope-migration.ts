@@ -37,10 +37,14 @@ export function planSessionScopeMigration(
   sessions: readonly ScopeMigrationSession[],
   registrations: readonly SessionScopeRegistryLookup[],
 ): ScopeMigrationPlan {
-  const byId = new Map(registrations.map((record) => [record.sessionId, record]));
   const candidates = sessions.map((session) => {
-    const registration = byId.get(session.id);
     const nativeIdentityHash = session.nativeIdentityHash ?? null;
+    const registration = registrations.find(
+      (record) =>
+        record.workspaceId === session.workspace_id &&
+        record.agent === session.agent &&
+        record.nativeIdentityHash === nativeIdentityHash,
+    );
     return {
       sessionId: session.id,
       workspaceId: session.workspace_id,

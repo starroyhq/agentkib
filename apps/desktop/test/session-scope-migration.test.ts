@@ -60,4 +60,24 @@ describe("session scope migration plan", () => {
       ["revoked", "unregistered"],
     ]);
   });
+
+  it("rejects each independently mismatched identity dimension", () => {
+    const cases = ["sessionId", "workspaceId", "agent", "nativeIdentityHash", "revokedAt"] as const;
+    for (const mismatch of cases) {
+      const session = {
+        id: "session-1",
+        workspace_id: "workspace",
+        agent: "codex",
+        nativeIdentityHash: "sha256:fixture",
+      };
+      const record = registration("session-1", "owned");
+      if (mismatch === "sessionId") record.sessionId = "other-session";
+      if (mismatch === "workspaceId") record.workspaceId = "other-workspace";
+      if (mismatch === "agent") record.agent = "devin";
+      if (mismatch === "nativeIdentityHash") record.nativeIdentityHash = "sha256:other";
+      if (mismatch === "revokedAt") record.revokedAt = "2026-12-28T01:00:00Z";
+      const plan = planSessionScopeMigration([session], [record]);
+      expect(plan.candidates[0]?.disposition, mismatch).toBe("unregistered");
+    }
+  });
 });

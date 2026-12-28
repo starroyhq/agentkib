@@ -115,12 +115,13 @@ export class HistorySearch {
   #catalogScopeClaimed(sessionId: string, workspaceId: string, agent: string): boolean {
     if (!this.#catalogScopeEnabled()) return true;
     const nativeRef = this.store.sessions.nativeRefHint(sessionId);
+    const nativeIdentityHash = nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null;
     return matchesSessionScope(this.store.sessions.scopeRegistry.get(sessionId), {
       sessionId,
       workspaceId,
       agent,
       scope: "owned",
-      nativeIdentityHash: nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null,
+      nativeIdentityHash,
     });
   }
   #catalogScopeCurrent(entry: Entry): boolean {

@@ -146,7 +146,10 @@ it("indexes only positively owned sessions when catalog scope is enabled", async
     agent: "hermes",
     scope: "owned",
     evidence: "created",
-    nativeIdentityHash: sessionScopeNativeIdentityHash("hermes", f.store.sessions.nativeRefHint(ownedId!)!),
+    nativeIdentityHash: sessionScopeNativeIdentityHash(
+      "hermes",
+      f.store.sessions.nativeRefHint(ownedId!)!,
+    ),
     sourceHostId: null,
     recordedAt: "2026-10-08T00:00:00Z",
     revokedAt: null,
@@ -176,6 +179,49 @@ it("does not index an owned row with a mismatched native identity", async () => 
 
   await indexOwnershipSources(f.index);
   expect((await f.query()).hits).toEqual([]);
+});
+
+it("rejects each independently mismatched identity dimension through history indexing", async () => {
+  const cases = [
+    "sessionId",
+    "workspaceId",
+    "agent",
+    "scope",
+    "nativeIdentityHash",
+    "revokedAt",
+  ] as const;
+  for (const mismatch of cases) {
+    const f = await seedOwnershipFixture();
+    f.environment.AGENTKIB_CATALOG_SCOPE = "owned";
+    const [ownedId] = f.hermesIds;
+    const record = {
+      sessionId: ownedId!,
+      workspaceId: "registered",
+      agent: "hermes",
+      scope: "owned" as const,
+      evidence: "created" as const,
+      nativeIdentityHash: sessionScopeNativeIdentityHash(
+        "hermes",
+        f.store.sessions.nativeRefHint(ownedId!)!,
+      ),
+      sourceHostId: null,
+      recordedAt: "2026-10-08T00:00:00Z",
+      revokedAt: null as string | null,
+    };
+    if (mismatch === "sessionId") record.sessionId = f.store.sessions.id("hermes", "other");
+    if (mismatch === "workspaceId") record.workspaceId = "other-workspace";
+    if (mismatch === "agent") record.agent = "codex";
+    if (mismatch === "scope") {
+      record.scope = "imported";
+      record.evidence = "explicit-import";
+    }
+    if (mismatch === "nativeIdentityHash")
+      record.nativeIdentityHash = sessionScopeNativeIdentityHash("hermes", "other-native-ref");
+    if (mismatch === "revokedAt") record.revokedAt = "2026-10-08T01:00:00Z";
+    f.store.sessions.scopeRegistry.register(record);
+    await indexOwnershipSources(f.index);
+    expect((await f.query()).hits, mismatch).toEqual([]);
+  }
 });
 
 async function indexOwnershipSources(index: HistorySearch) {

@@ -212,12 +212,8 @@ export class SessionStore {
     return this.sql
       .rows(
         `SELECT session.* FROM ${table} session
-         JOIN session_scope_registry scope
-           ON scope.session_id=session.id AND scope.workspace_id=session.workspace_id
-           AND scope.agent=session.agent AND scope.scope=? AND scope.revoked_at IS NULL
          WHERE session.workspace_id=? AND ${visibleClassification("session")}
          ORDER BY COALESCE(session.updated_at,session.created_at) DESC,session.id DESC`,
-        scope,
         id,
       )
       .map(sessionRow)
@@ -244,12 +240,13 @@ export class SessionStore {
   }
   #matchesCatalogScope(sessionId: string, workspaceId: string, agent: string, scope: SessionScope) {
     const nativeRef = this.nativeRefHint(sessionId);
+    const nativeIdentityHash = nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null;
     return matchesSessionScope(this.scopeRegistry.get(sessionId), {
       sessionId,
       workspaceId,
       agent,
       scope,
-      nativeIdentityHash: nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null,
+      nativeIdentityHash,
     });
   }
   indexedSessionIds(workspaceId: string, agent: Agent): string[] {

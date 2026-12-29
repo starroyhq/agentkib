@@ -64,7 +64,7 @@ import {
   addManagedReceiptRetention,
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
-import { reconcileManagedLedgerSchema } from "./managed/managed-ledger-schema";
+import * as managedLedgerSchema from "./managed/managed-ledger-schema";
 
 export {
   notifyManagedCommandResolution,
@@ -167,7 +167,7 @@ export function openManagedLedger(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_session_origins'",
         )
         .get();
-      reconcileManagedLedgerSchema(
+      managedLedgerSchema.reconcileManagedLedgerSchema(
         database,
         Boolean(origins),
         beginManagedLedgerWrite,
@@ -356,6 +356,7 @@ function openManagedLedgerForRead(
     database.exec(
       `PRAGMA busy_timeout = ${mode === "no-wait" ? 0 : 3000}; PRAGMA cache_size = -256; PRAGMA mmap_size = 0`,
     );
+    managedLedgerSchema.assertManagedLedgerVersionSupported(database);
     if (reader) {
       if (retainedReaderConnections.size >= MAX_READER_CONNECTIONS) {
         const oldest = [...managedLedgerReaders.values()]

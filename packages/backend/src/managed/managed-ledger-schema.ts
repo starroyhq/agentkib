@@ -9,13 +9,6 @@ export function readManagedLedgerSchemaVersion(database: DatabaseSync): number |
   return (database.prepare("PRAGMA user_version").get() as { user_version?: number }).user_version;
 }
 
-export function assertManagedLedgerVersionSupported(database: DatabaseSync): number | undefined {
-  const version = readManagedLedgerSchemaVersion(database);
-  if (version !== undefined && version > MANAGED_LEDGER_SCHEMA_VERSION)
-    throw new Error("unsupported-managed-ledger-version");
-  return version;
-}
-
 export function markManagedLedgerSchemaVersion(database: DatabaseSync): void {
   database.exec(`PRAGMA user_version = ${MANAGED_LEDGER_SCHEMA_VERSION}`);
 }
@@ -34,7 +27,7 @@ export function reconcileManagedLedgerSchema(
     normalize(database);
     markManagedLedgerSchemaVersion(database);
     database.exec("COMMIT");
-  } else if (assertManagedLedgerVersionSupported(database) !== MANAGED_LEDGER_SCHEMA_VERSION) {
+  } else if (readManagedLedgerSchemaVersion(database) !== MANAGED_LEDGER_SCHEMA_VERSION) {
     beginWrite(database);
     normalize(database);
     markManagedLedgerSchemaVersion(database);

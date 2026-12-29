@@ -64,6 +64,7 @@ import {
   addManagedReceiptRetention,
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
+import { reconcileManagedLedgerSchema } from "./managed/managed-ledger-schema";
 
 export {
   notifyManagedCommandResolution,
@@ -166,13 +167,12 @@ export function openManagedLedger(
           "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_session_origins'",
         )
         .get();
-      if (!origins) {
-        beginManagedLedgerWrite(database);
-        database.exec(
-          "CREATE TABLE managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));",
-        );
-        database.exec("COMMIT");
-      }
+      reconcileManagedLedgerSchema(
+        database,
+        Boolean(origins),
+        beginManagedLedgerWrite,
+        normalizeManagedStates,
+      );
       installSubmittedIntentSnapshotGuard(database);
       registerWriteGuards(database);
       return database;
@@ -209,9 +209,10 @@ export function openManagedLedger(
       database.exec(
         "ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending'",
       );
+    normalizeManagedStates(database);
+    database.exec("PRAGMA user_version = 1");
     database.exec("COMMIT");
     installSubmittedIntentSnapshotGuard(database);
-    normalizeManagedStates(database);
     registerWriteGuards(database);
     return database;
   } catch (error) {

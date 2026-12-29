@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beginSqliteWrite } from "../sqlite-lock-timing";
 import { installManagedWriteEpoch } from "./managed-write-epoch";
+import { assertManagedLedgerVersionSupported } from "./managed-ledger-schema";
 
 export function beginManagedLedgerWrite(database: DatabaseSync): void {
   guardLedgerWrites(database);
@@ -8,6 +9,7 @@ export function beginManagedLedgerWrite(database: DatabaseSync): void {
 }
 
 export function guardLedgerWrites(database: DatabaseSync): void {
+  assertManagedLedgerVersionSupported(database);
   installManagedWriteEpoch(database, () => registerManagedRecordGuard(database));
 }
 

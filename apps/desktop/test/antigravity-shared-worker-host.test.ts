@@ -1756,13 +1756,9 @@ it("withholds control settlement when the real ledger row disappears before upda
         false,
         { delegated: true, beforeWorkerDispatch: () => {} },
       ),
-    ).resolves.toMatchObject({ accepted: true, requestId });
-    expect(f.receipt(requestId)).toEqual({ found: false, requestId });
-    expect(observations).toEqual(
-      expect.arrayContaining([
-        { source: "unknown-withheld", requestId, status: "unknown-withheld" },
-      ]),
-    );
+    ).resolves.toMatchObject({ accepted: false, controlOutcome: "unknown", requestId });
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
+    expect(observations).toEqual([]);
     expect(
       observations.some(
         ({ requestId: observed, status }) => observed === requestId && status === "committed",
@@ -1836,15 +1832,17 @@ it("keeps a real claim receipt mismatched after production requestId mutation", 
   const realClaimManagedCommand = managedLedger.claimManagedCommand;
   const claim = vi
     .spyOn(managedLedger, "claimManagedCommand")
-    .mockImplementation((dataDir, requestId, sessionId, fingerprint, deviceId, evidence) =>
-      realClaimManagedCommand(
-        dataDir,
-        requestId === originalRequestId ? replacementRequestId : requestId,
-        sessionId,
-        fingerprint,
-        deviceId,
-        evidence,
-      ),
+    .mockImplementation(
+      (dataDir, requestId, sessionId, fingerprint, deviceId, evidence, submittedIntentSnapshot) =>
+        realClaimManagedCommand(
+          dataDir,
+          requestId === originalRequestId ? replacementRequestId : requestId,
+          sessionId,
+          fingerprint,
+          deviceId,
+          evidence,
+          submittedIntentSnapshot,
+        ),
     );
   try {
     await expect(f.create(originalRequestId)).resolves.toMatchObject({
@@ -1858,6 +1856,7 @@ it("keeps a real claim receipt mismatched after production requestId mutation", 
       expect.any(String),
       deviceId,
       expect.objectContaining({ operation: "create" }),
+      expect.objectContaining({ requestId: originalRequestId }),
     );
     expect(f.receipt(originalRequestId)).toEqual({ found: false, requestId: originalRequestId });
     expect(f.receipt(replacementRequestId)).toMatchObject({
@@ -1999,7 +1998,11 @@ it("keeps an earlier same-session request fenced when production settlement is r
     ).resolves.toMatchObject({ accepted: true, requestId: secondRequestId });
     await f.finishTurn(first.sessionId);
     expect(finish).toHaveBeenCalled();
-    expect(f.receipt(firstRequestId)).toMatchObject({ found: true, status: "accepted" });
+    expect(f.receipt(firstRequestId)).toMatchObject({
+      found: true,
+      status: "unknown",
+      ack: { controlOutcome: "unknown" },
+    });
     expect(f.receipt(secondRequestId)).toMatchObject({
       found: true,
       requestId: secondRequestId,
@@ -4314,6 +4317,133 @@ it("does not expose the prior observed window for an online unknown turn", async
   expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
 });
 
+it("persists a submitted AGY intent snapshot before the native prompt", async () => {
+  const f = fixture();
+  const createRequestId = randomUUID();
+  const created = await f.create(createRequestId);
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  const text = "snapshot input";
+  let snapshotBeforeFirstFrame: Record<string, unknown> | undefined;
+  f.onFirstPrompt(() => {
+    const frameDb = openManagedLedger(f.data, true)!;
+    try {
+      const frameRow = frameDb
+        .prepare("SELECT submitted_intent_snapshot FROM managed_commands WHERE request_id=?")
+        .get(requestId) as { submitted_intent_snapshot: string | null } | undefined;
+      snapshotBeforeFirstFrame = frameRow?.submitted_intent_snapshot
+        ? (JSON.parse(frameRow.submitted_intent_snapshot) as Record<string, unknown>)
+        : undefined;
+    } finally {
+      frameDb.close();
+    }
+  });
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text,
+      model: "synthetic",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(snapshotBeforeFirstFrame).toMatchObject({
+    requestId,
+    sessionId: created.sessionId,
+    text,
+  });
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    const row = db
+      .prepare(
+        "SELECT submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(requestId) as Record<string, unknown>;
+    const snapshot = JSON.parse(String(row.submitted_intent_snapshot)) as Record<string, unknown>;
+    expect(snapshot).toMatchObject({
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      sessionId: created.sessionId,
+      productionEntry: "session-provider.control",
+      text,
+      targetIdentity: {
+        nativeId: expect.any(String),
+        physicalLibraryIdentity: expect.any(String),
+      },
+    });
+    expect(row.ledger_row_state).toBe("resolved");
+    expect(row.preservation_state).toBe("unknown-unproven");
+    expect(row.settlement_state).toBe("withheld");
+    expect(() =>
+      db
+        .prepare("UPDATE managed_commands SET submitted_intent_snapshot=? WHERE request_id=?")
+        .run("{}", requestId),
+    ).toThrow("submitted-intent-snapshot-immutable");
+    expect(() =>
+      db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(requestId),
+    ).toThrow("submitted-intent-snapshot-delete-forbidden");
+
+    const createRow = db
+      .prepare(
+        "SELECT submitted_intent_snapshot,ledger_row_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(createRequestId) as Record<string, unknown>;
+    const createSnapshot = JSON.parse(String(createRow.submitted_intent_snapshot)) as Record<
+      string,
+      unknown
+    >;
+    expect(createSnapshot).toMatchObject({
+      operation: "create",
+      intentId: createRequestId,
+      requestId: createRequestId,
+      sessionId: "antigravity-create:" + createRequestId,
+      text: "Synthetic first turn",
+    });
+    expect(createRow.ledger_row_state).toBe("resolved");
+  } finally {
+    db.close();
+  }
+});
+
+it("rejects an AGY replay whose snapshot or state proof is missing", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "replay proof",
+  });
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_immutable");
+    db.prepare("UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?").run(
+      requestId,
+    );
+    const read = readControlReceipt(f.data, { requestId, deviceId });
+    expect(read).toMatchObject({
+      found: true,
+      status: "unknown",
+      reason: "submitted-intent-unproven",
+    });
+  } finally {
+    db.close();
+  }
+});
+
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -4475,7 +4605,14 @@ it("observes verified AGY history and only clears a stale read after all old com
   const send = () =>
     f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: () => {} });
   expect(await send()).toMatchObject({ accepted: true });
-  expect(await send()).toMatchObject({ accepted: true });
+  expect(await send()).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    requestId: request.requestId,
+    sessionId,
+    runtimeBootId: recovered?.runtimeBootId,
+  });
   expect(
     f.writes.slice(before.length).filter(({ method }) => method === "session/prompt"),
   ).toMatchObject([{ params: { sessionId: id } }]);
@@ -6728,7 +6865,14 @@ it.each(["main database", "WAL only"] as const)(
       expect(accepted).toMatchObject({ accepted: true, requestId: send.requestId });
       await f.finishTurn(sessionId);
       const end = f.writes.length;
-      expect(await f.web.managedControl(send)).toEqual(accepted);
+      expect(await f.web.managedControl(send)).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+        requestId: send.requestId,
+        sessionId,
+        runtimeBootId: live.runtimeBootId,
+      });
       expect(f.writes).toHaveLength(end);
       const frames = f.writes.slice(start);
       expect(frames.map(({ method }) => method)).toEqual([
@@ -9192,6 +9336,7 @@ it.each([
             .run(permit.requestId).changes,
         ).toBe(1);
       } else if (fault === "missing claim") {
+        db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_delete");
         expect(
           db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(permit.requestId)
             .changes,
@@ -9999,7 +10144,14 @@ it("records an observed shared prompt terminal without rewriting the create or s
     evidence: { agyPromptTerminal: { outcome: "refusal", rpcId: expect.any(String) } },
     result: sendReceipt,
   });
-  expect(await provider.control(request)).toEqual(accepted);
+  expect(await provider.control(request)).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    requestId: request.requestId,
+    sessionId,
+    runtimeBootId: live.runtimeBootId,
+  });
 });
 
 it.each([

@@ -21,6 +21,10 @@ import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { isDeepStrictEqual } from "node:util";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "../../managed/submitted-intent-state";
 
 export function observeAntigravityPromptSource(
   requestId: string,
@@ -88,6 +92,46 @@ export function refuseAntigravityCompactingControl(
   }
 }
 
+function submittedResourceRefs(input: unknown): unknown {
+  if (input === undefined) return null;
+  if (!Array.isArray(input)) throw new Error("invalid-resource-reference");
+  return input.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+      throw new Error("invalid-resource-reference");
+    const value = entry as Record<string, unknown>;
+    if (typeof value.kind !== "string" || !value.kind.trim())
+      throw new Error("invalid-resource-reference");
+    const result: Record<string, string> = { kind: value.kind };
+    for (const key of ["id", "relativePath"]) {
+      if (value[key] === undefined) continue;
+      if (typeof value[key] !== "string" || !value[key].trim())
+        throw new Error("invalid-resource-reference");
+      if (key === "relativePath") {
+        const relative = value[key];
+        if (
+          relative.startsWith("/") ||
+          relative.startsWith("\\") ||
+          /^[A-Za-z]:[\\/]/.test(relative) ||
+          relative.split("/").some((part) => part === "." || part === "..")
+        )
+          throw new Error("invalid-resource-reference");
+      }
+      result[key] = value[key];
+    }
+    return result;
+  });
+}
+
+function submittedInputSnapshot(input: unknown[] | undefined): unknown {
+  if (!input?.length) return null;
+  return input.map((part) => {
+    if (!part || typeof part !== "object" || Array.isArray(part)) return null;
+    const value = part as Record<string, unknown>;
+    const keys = ["type", "text", "id", "name", "mime", "size", "version"];
+    return Object.fromEntries(keys.flatMap((key) => (key in value ? [[key, value[key]]] : [])));
+  });
+}
+
 export function claimAntigravityControl(
   host: AntigravitySessionHost,
   request: AntigravityControl,
@@ -96,6 +140,40 @@ export function claimAntigravityControl(
 ) {
   const { requestId, sessionId } = request;
   const deviceId = request.deviceId ?? null;
+  const submittedIntentSnapshot = {
+    version: 1,
+    operation: request.operation,
+    intentId: request.requestId,
+    requestId,
+    attemptId: request.requestId,
+    sessionId,
+    workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
+    deviceId,
+    runtimeBootId: host.runtimeBootId,
+    targetIdentity: {
+      sessionId,
+      workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
+      deviceId,
+      runtimeBootId: host.runtimeBootId,
+      nativeId: record.nativeId,
+      physicalLibraryIdentity: record.idleCliVersion.cliDatabaseIdentity,
+    },
+    source: "antigravity-managed-control",
+    productionEntry: "session-provider.control",
+    observedAt: Date.now(),
+    text: request.text ?? null,
+    input: submittedInputSnapshot(request.input),
+    historyReferences: request.historyReferences ?? null,
+    historyInputHash: request.historyInputHash ?? null,
+    resourceRefs: submittedResourceRefs(request.resourceRefs),
+    options: {
+      model: request.model ?? null,
+      effort: request.effort ?? null,
+      serviceTier: request.serviceTier ?? null,
+      mode: request.mode ?? null,
+      permissionMode: request.permissionMode ?? null,
+    },
+  };
   const evidence = {
     operation: request.operation,
     workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
@@ -112,9 +190,20 @@ export function claimAntigravityControl(
     ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
   };
   const previous = traceAntigravityCommandClaim(() =>
-    claimManagedCommand(host.dataDir, requestId, sessionId, fingerprint, deviceId, evidence),
+    claimManagedCommand(
+      host.dataDir,
+      requestId,
+      sessionId,
+      fingerprint,
+      deviceId,
+      evidence,
+      submittedIntentSnapshot,
+    ),
   );
-  return { previous, identity: { requestId, sessionId, fingerprint, deviceId, evidence } };
+  return {
+    previous,
+    identity: { requestId, sessionId, fingerprint, deviceId, evidence, submittedIntentSnapshot },
+  };
 }
 
 export type AntigravityControlClaim = {
@@ -123,6 +212,7 @@ export type AntigravityControlClaim = {
   fingerprint: string;
   deviceId: string | null;
   evidence: Record<string, unknown>;
+  submittedIntentSnapshot?: Record<string, unknown>;
 };
 const claimKey =
   "request_id=? AND session_id=? AND fingerprint=? AND device_id=? AND claim_version=1 AND evidence=?";
@@ -179,9 +269,15 @@ export function settleAntigravityControlRefusal(
         result,
       ]);
       const { changes } = database
-        .prepare(`UPDATE managed_commands SET phase='resolved',result=?
+        .prepare(`UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=?
         WHERE ${claimKey} AND phase=? AND result IS NULL`)
-        .run(JSON.stringify(result), ...identity, phase);
+        .run(
+          submittedPreservationState(result),
+          submittedSettlementState(result),
+          JSON.stringify(result),
+          ...identity,
+          phase,
+        );
       if (changes === 1) {
         if (result.controlOutcome !== "unknown")
           notifyManagedCommandResolution(dataDir, claim.requestId);

@@ -202,9 +202,11 @@ export function retireWorkerRestartLease(
     if (lease.phase !== "resolved")
       database
         .prepare(
-          "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND device_id=?",
+          "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=CASE WHEN ?='unknown' THEN 'unknown-unproven' ELSE 'not-applicable' END,settlement_state=CASE WHEN ?='unknown' THEN 'withheld' ELSE 'rejected' END,result=? WHERE request_id=? AND session_id=? AND device_id=?",
         )
         .run(
+          prepared ? "not-dispatched" : "unknown",
+          prepared ? "not-dispatched" : "unknown",
           JSON.stringify({
             accepted: false,
             completed: false,

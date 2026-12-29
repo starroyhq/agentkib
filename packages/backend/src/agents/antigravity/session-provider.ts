@@ -359,7 +359,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
     if (useShared && this.#shared.hasUnconfirmedWorkspaceWork(request.workspaceId))
       return result("not-dispatched", { reason: "control-outcome-unconfirmed" });
-    const claim = claimAntigravityCreate(this.host, request, fingerprint);
+    const claim = claimAntigravityCreate(this.host, request, fingerprint, request);
     if (claim.previous) return claim.previous;
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;

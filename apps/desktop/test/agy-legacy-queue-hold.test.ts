@@ -63,6 +63,8 @@ async function fixture(
   } finally {
     database.close();
   }
+  // Exercise the real legacy-ledger migration before the first queue read.
+  openManagedLedger(directory, true)?.close();
   const boot = () =>
     initializeProviderWork(
       directory,

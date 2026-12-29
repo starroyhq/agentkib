@@ -14,6 +14,10 @@ import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from 
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
 import type { UpgradeCommandRow } from "./upgrade-command-candidates";
 import { notifyD4SettlementObserver, settlementStatus } from "../../d4/settlement-observer";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "../../managed/submitted-intent-state";
 
 const activeCreates = new Map<CreateClaimKey, string>();
 
@@ -69,6 +73,7 @@ export function claimAntigravityCreate(
   host: { dataDir: string; runtimeBootId: string },
   request: { requestId: string; deviceId: string; workspaceId: string },
   fingerprint: string,
+  intent?: { prompt?: string; model?: string; effort?: string; permissionMode?: string },
 ) {
   const { requestId, deviceId, workspaceId } = request;
   const claimId = `antigravity-create:${requestId}`;
@@ -79,6 +84,36 @@ export function claimAntigravityCreate(
     executionMode: ANTIGRAVITY_EXECUTION_MODE,
     claimedAt: Date.now(),
   };
+  const submittedIntentSnapshot = {
+    version: 1,
+    operation: "create",
+    intentId: request.requestId,
+    requestId,
+    attemptId: request.requestId,
+    sessionId: claimId,
+    workspaceId,
+    deviceId,
+    runtimeBootId: host.runtimeBootId,
+    targetIdentity: {
+      sessionId: claimId,
+      workspaceId,
+      deviceId,
+      runtimeBootId: host.runtimeBootId,
+      nativeId: null,
+      physicalLibraryIdentity: null,
+    },
+    source: "antigravity-managed-create",
+    productionEntry: "session-provider.create",
+    observedAt: Date.now(),
+    text: intent?.prompt ?? null,
+    input: null,
+    historyReferences: null,
+    options: {
+      model: intent?.model ?? null,
+      effort: intent?.effort ?? null,
+      permissionMode: intent?.permissionMode ?? null,
+    },
+  };
   const previous = claimManagedCommand(
     host.dataDir,
     requestId,
@@ -86,6 +121,7 @@ export function claimAntigravityCreate(
     fingerprint,
     deviceId,
     evidence,
+    submittedIntentSnapshot,
   );
   const key = { requestId, claimId, deviceId, fingerprint, evidence: JSON.stringify(evidence) };
   if (!previous) activeCreates.set(key, host.dataDir);
@@ -93,6 +129,7 @@ export function claimAntigravityCreate(
   return {
     previous,
     release: () => activeCreates.delete(key),
+    submittedIntentSnapshot,
     dispatch(record: AntigravityRunnerRecord) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(
@@ -241,7 +278,7 @@ function dispatchAntigravityFirstWrite(
     if (typeof current?.request_id !== "string") throw refuse();
     authorizeQueueEvidenceWrite("dispatch", key.requestId, current.request_id, [key, association]);
     const updated = database
-      .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$association)
+      .prepare(`UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched', evidence=json_patch(evidence,$association)
         WHERE ${claimMatch} AND phase='prepared' AND result IS NULL
         RETURNING evidence`)
       .get({ ...key, association });
@@ -312,13 +349,15 @@ function settleAntigravityCreate(
         association,
       ]);
       const { changes } = database
-        .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
+        .prepare(`UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=$preservation,settlement_state=$settlement,result=$result
         ${association ? ",evidence=json_patch(evidence,$association)" : ""}
         WHERE ${claimMatch} AND phase=$phase AND result IS NULL`)
         .run({
           ...key,
           phase,
           result: JSON.stringify(outcome),
+          preservation: submittedPreservationState(outcome),
+          settlement: submittedSettlementState(outcome),
           ...(association && { association: JSON.stringify(association) }),
         });
       if (database.isTransaction && outcome.accepted === true && record) {

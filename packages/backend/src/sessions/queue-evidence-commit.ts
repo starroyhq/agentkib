@@ -7,6 +7,11 @@ import {
   type TransitionIntent,
 } from "./transition-authority";
 import { assertPersistedScheduledControlOwnership } from "./scheduled-control-ownership";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "../managed/submitted-intent-state";
+import { isAgyManagedProfileEvidence } from "../managed/submitted-intent-replay";
 
 type EvidenceWrite = Extract<TransitionIntent, { kind: "queue-evidence-write" }>["write"];
 
@@ -45,7 +50,7 @@ export function dispatchManagedCommandInTransaction(
   authorizeQueueEvidenceWrite("dispatch", requestId, String(prepared.request_id), [prepared]);
   const changed = database
     .prepare(
-      "UPDATE managed_commands SET phase='dispatched' WHERE request_id=? AND phase='prepared'",
+      "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched' WHERE request_id=? AND phase='prepared'",
     )
     .run(requestId).changes;
   if (changed !== 1) throw new Error("control-ledger-not-prepared");
@@ -69,10 +74,30 @@ export function resolvePreparedManagedCommand(
     throw new Error("control-ledger-not-prepared");
   if (replayQueueEffectReceipt(current, result)) return;
   authorizeQueueEvidenceWrite("settle", sessionId, current.session_id, [current, result]);
-  const changed = database
-    .prepare(
-      "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared'",
-    )
-    .run(JSON.stringify(result), requestId, sessionId).changes;
+  let agyProfile = false;
+  try {
+    agyProfile = isAgyManagedProfileEvidence(
+      current.evidence ? JSON.parse(String(current.evidence)) : null,
+    );
+  } catch {
+    agyProfile = false;
+  }
+  const changed = agyProfile
+    ? database
+        .prepare(
+          "UPDATE managed_commands SET phase='resolved',result=?,ledger_row_state='resolved',preservation_state=?,settlement_state=? WHERE request_id=? AND session_id=? AND phase='prepared'",
+        )
+        .run(
+          JSON.stringify(result),
+          submittedPreservationState(result),
+          submittedSettlementState(result),
+          requestId,
+          sessionId,
+        ).changes
+    : database
+        .prepare(
+          "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND phase='prepared'",
+        )
+        .run(JSON.stringify(result), requestId, sessionId).changes;
   if (changed !== 1) throw new Error("control-ledger-not-prepared");
 }

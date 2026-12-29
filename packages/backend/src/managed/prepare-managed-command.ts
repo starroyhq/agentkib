@@ -13,6 +13,7 @@ export function prepareManagedCommandInTransaction(
   fingerprint: string,
   deviceId: string | null,
   evidence: Record<string, unknown>,
+  submittedIntentSnapshot?: Record<string, unknown>,
 ): void {
   assertScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence);
   observeControlClaimPreparation(requestId);
@@ -26,7 +27,7 @@ export function prepareManagedCommandInTransaction(
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
   database
     .prepare(
-      "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'prepared',NULL,?,?,1)",
+      "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version,submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state) VALUES(?,?,?,'prepared',NULL,?,?,1,?,'prepared','not-applicable','pending')",
     )
     .run(
       requestId,
@@ -36,5 +37,6 @@ export function prepareManagedCommandInTransaction(
       JSON.stringify(
         leadCreatedAt ? { ...evidence, projectAgentLeadCreatedAt: leadCreatedAt } : evidence,
       ),
+      submittedIntentSnapshot ? JSON.stringify(submittedIntentSnapshot) : null,
     );
 }

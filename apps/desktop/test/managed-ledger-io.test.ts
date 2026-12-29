@@ -66,6 +66,103 @@ describe("managed command receipt retention", () => {
     live: { streamText: large },
   };
 
+  it("reconciles an unversioned full-schema ledger before the fast read path", () => {
+    const { dir, file } = fixture();
+    const id = ids[0]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      nativeId: "native-a",
+      workspaceId: "workspace-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId: id,
+    });
+    const unversioned = new DatabaseSync(file);
+    try {
+      unversioned
+        .prepare(
+          `UPDATE managed_commands
+           SET submitted_intent_snapshot=NULL,
+               ledger_row_state='prepared',
+               preservation_state='not-applicable',
+               settlement_state='pending'
+           WHERE request_id=?`,
+        )
+        .run(id);
+      unversioned.exec("PRAGMA user_version=0");
+    } finally {
+      unversioned.close();
+    }
+
+    const reopened = openManagedLedger(dir)!;
+    try {
+      expect(
+        reopened
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id),
+      ).toEqual({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+      expect(reopened.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("rejects a future ledger version without rewriting its state", () => {
+    const { dir, file } = fixture();
+    const id = ids[1]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      nativeId: "native-future",
+      workspaceId: "workspace-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId: id,
+    });
+    const future = new DatabaseSync(file);
+    const before = future
+      .prepare(
+        "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(id);
+    future.exec("PRAGMA user_version=2");
+    future.close();
+
+    expect(() => openManagedLedger(dir)).toThrow("unsupported-managed-ledger-version");
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(read.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+      expect(
+        read
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id),
+      ).toEqual(before);
+    } finally {
+      read.close();
+    }
+    expect(() => withManagedLedgerReader(dir, () => true)).toThrow(
+      "unsupported-managed-ledger-version",
+    );
+  });
+
   it("compacts only old settled receipts and permanently replays their original verdict", () => {
     const { dir, file } = fixture();
     const [send, rejected, fresh, prepared, dispatched, unknown, recent] = ids;

@@ -6,6 +6,9 @@
 
 ## Tracked branches
 
+| `apps/desktop/test/agy-legacy-queue-hold.test.ts` | `legacy` | v0.40.5 AGY queue fixtures are upgraded to the current private ledger column shape while retaining their queue-proof semantics. | v0.40.5 fixture data. | Remove after legacy fixture migration is retired. |
+| `packages/backend/src/managed/submitted-intent-replay.ts` | `legacyTerminalEvidence` | Legacy AGY terminal evidence is accepted only as a read-only completion witness and never grants write or replay authority without the remaining binding facts. | Supported older AGY ledgers with terminal observation evidence. | Remove after all supported ledgers carry submitted intent snapshots and terminal witness fields. |
+
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: Legacy ordinary Antigravity receipts remain readable without a create origin.` | 新的 AGY 创会续聊只接受 `managed_session_origins` 的完整正本绑定。没有该表或没有正本的旧创会回执不得借 synthetic create JSON 获得续聊写权，普通非创会回执仍沿用旧设备核验。 | 尚未写入 origin 正本的旧内部回执。 | 严格浅档从未进入正式发布版本（0.41.1 及以前标签不含 shallow support），且存量彩排数据不作用户迁移来源。所有支持的生产创会均已双写正本并完成持久往返后，再复核是否可移除旧普通回执分支。 |
 
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: legacyDevice / readLegacyResolvedDevice` | 旧普通 AGY 回执没有创会正本时，仅按同一 session 的已结清设备证据允许兼容续聊。缺设备或证据不完整保持拒绝。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持的升级起点均已写入 `managed_session_origins` 或等价设备证明，并完成旧回执往返核验后移除。 |
@@ -54,6 +57,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/backend/src/agents/antigravity/managed-activity.ts` | `compatibleOperation` | AGY activity proof compares tool operation identity before treating a status transition as approval progress. Older activity records lack this comparison and remain read-only evidence. | Managed AGY activity records from supported 0.39.x hosts. | Remove after all supported records have source-bound operation evidence and the activity migration is retired. |
 | `packages/backend/src/agents/antigravity/antigravity-acp.ts` | `compatibility` | 选项探测从现有 ACP 握手读取附件能力，共享进程和旧单会话客户端使用同一判定。 | 托管 AGY 的既有单会话及共享会话。 | 旧单会话探测入口停用后，与共享能力视图一并复核。 |
 | `packages/backend/src/agents/antigravity/shared-process.ts` | `compatibility` | 共享进程的引用沿用既有运行器能力接口，将同一 ACP 握手结果提供给每个会话。 | 托管 AGY 的既有运行器。 | 运行器均改为按能力查询时，删除此视图及登记。 |
+| `packages/backend/src/managed/prepare-managed-command.ts` | `Compatibility: Older managed ledgers lack submitted intent snapshot columns.` | 旧 managed_commands 账本在首次打开时迁移私有快照和三层状态列。缺列时只使用 fail-closed 默认状态，不从当前输入框补造原始意图。 | 迁移自快照字段引入前创建的受支持本机账本。 | 所有受支持升级起点均已完成往返迁移且缺快照行保持拒读后，复核移除迁移分支。 |
+| `packages/backend/src/managed/submitted-intent-replay.ts` | `Compatibility: legacy managed ledger state normalization` | 旧 AGY managed_commands 行缺少提交意图快照时统一进入 unknown-unproven/withheld，不能从默认列状态推导成功。 | 快照字段引入前创建且仍受支持的本机账本。 | 所有受支持升级起点完成往返迁移并确认缺证旧行不再存在后复核移除。 |
 | `packages/backend/src/sessions/catalog-link-scope.ts` | `Compatibility: Catalogs without scoped report evidence cannot give a report count.` | 没有汇总证明时从可见目录行重算 Worker 人数。待报数标为未知，计数占位兼容仍需要数值的客户端。 | 无作用域汇总的 0.38.0 及以前共享运行时，以及当前不带汇总证明的目录出口。 | 所有受支持的共享运行时及相关出口都能提供按授权重算的汇总后，移除旧目录兜底，并继续守住单次证明丢失时的未知状态。 |
 | `packages/backend/src/history-search-source-types.ts` | `Compatibility: Retire v3 search data before exposing projected dispatch refusals.` | 搜索投影从 v3 升至 v4。首次查询或定位前隔离旧命中、范围与引用，随后按原生来源重建。原始历史和机器回执保留。 | 含 v3 及以前的旧检索缓存。 | 支持范围内没有 v3 及以前的索引时再复核。 |
 | `packages/session-ui/src/message-render-boundary.tsx` | `Plaintext fallback for a failed message render.` | 单条消息渲染失败时显示可见正文的纯文本或本地化提示，保留同一会话的其他消息和操作。 | 使用此共享会话渲染器的桌面与 Web 版本。 | 共享会话渲染器提供替代的单消息错误隔离，并在桌面与 Web 验证故障消息降级、相邻消息可操作和诊断仅记录一次后移除此分支。 |

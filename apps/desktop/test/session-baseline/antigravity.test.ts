@@ -800,6 +800,10 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       requestId,
       runtimeBootId: state.runtimeBootId,
     };
+    const observedAcknowledgement =
+      operation === "send"
+        ? { ...acknowledgement, accepted: false, controlOutcome: "unknown" }
+        : acknowledgement;
     expect(response).toEqual({ status: 200, body: acknowledgement });
     expect(host.calls).toContainEqual({
       method: "session.request",
@@ -826,8 +830,8 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         runtimeBootId: state.runtimeBootId,
         expectedRevision: state.revision,
         turnId: fields.turnId ?? null,
-        status: "accepted",
-        ack: acknowledgement,
+        status: operation === "send" ? "unknown" : "accepted",
+        ack: observedAcknowledgement,
         completionObserved: false,
       },
     });

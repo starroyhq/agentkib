@@ -32,6 +32,16 @@ export function managedSessionHasUnprovenCommands(dataDir: string, sessionId: st
           try {
             const receipt = JSON.parse(result) as Record<string, unknown>;
             const proof = JSON.parse(evidence) as Record<string, unknown>;
+            const directAgyManaged =
+              proof.executionMode === "antigravity-acp-managed" &&
+              ["send", "settings", "create", "antigravity-create"].includes(
+                String(proof.operation),
+              ) &&
+              !Object.hasOwn(proof, "serialQueueBound") &&
+              !Object.hasOwn(proof, "queueProofV1") &&
+              !Object.hasOwn(proof, "queueTailV1") &&
+              !Object.hasOwn(proof, "queuedWithdrawal");
+            if (!directAgyManaged && proof.operation !== "worker-restart") return false;
             if (
               receipt.reason === "control-outcome-unconfirmed" ||
               proof.reason === "control-outcome-unconfirmed"

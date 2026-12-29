@@ -6,6 +6,7 @@ import {
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravityRunnerRecord } from "./session-target";
+import { isAgyManagedProfileEvidence } from "../../managed/submitted-intent-replay";
 
 type ContinuationHost = { dataDir: string; launchRevision?(): number | undefined };
 type ContinuationRequest = { sessionId: string; deviceId?: string; runtimeBootId?: string };
@@ -50,13 +51,13 @@ export function assertAntigravityShallowContinuation(
     if (error instanceof AcpUndispatchedError) throw error;
     throw new AcpUndispatchedError("session-open-elsewhere");
   }
-  if (
-    managedSessionHasPendingCommands(host.dataDir, request.sessionId) ||
-    managedSessionHasUnknownCommands(host.dataDir, request.sessionId) ||
-    hasResolvedUnknown(host.dataDir, request.sessionId) ||
-    hasIncompleteAccepted(host.dataDir, request.sessionId)
-  )
+  const pending = managedSessionHasPendingCommands(host.dataDir, request.sessionId);
+  const unknown = managedSessionHasUnknownCommands(host.dataDir, request.sessionId);
+  const resolvedUnknown = hasResolvedUnknown(host.dataDir, request.sessionId);
+  const incomplete = hasIncompleteAccepted(host.dataDir, request.sessionId);
+  if (pending || unknown || resolvedUnknown || incomplete) {
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  }
   const origin = readOriginBinding(host.dataDir, request.sessionId);
   if (origin) {
     if (
@@ -156,17 +157,39 @@ function hasIncompleteAccepted(dataDir: string, sessionId: string) {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       const rows = database
-        .prepare(`SELECT result FROM managed_commands WHERE session_id=? AND phase='resolved'`)
-        .all(sessionId) as Array<{ result: string | null }>;
-      return rows.some(({ result }) => {
-        if (!result) return false;
-        try {
-          const value = JSON.parse(result) as Record<string, unknown>;
-          return value.accepted === true && value.completed !== true;
-        } catch {
-          return true;
-        }
-      });
+        .prepare(
+          `SELECT result,evidence,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE session_id=? AND phase='resolved'`,
+        )
+        .all(sessionId) as Array<{
+        result: string | null;
+        evidence: string | null;
+        ledger_row_state?: string | null;
+        preservation_state?: string | null;
+        settlement_state?: string | null;
+      }>;
+      return rows.some(
+        ({ result, evidence, ledger_row_state, preservation_state, settlement_state }) => {
+          let agyManaged = false;
+          try {
+            agyManaged = isAgyManagedProfileEvidence(evidence ? JSON.parse(evidence) : null);
+          } catch {
+            agyManaged = false;
+          }
+          if (agyManaged && ledger_row_state !== "resolved") return true;
+          if (agyManaged && settlement_state === "withheld") return true;
+          if (agyManaged && (preservation_state === null || preservation_state === undefined))
+            return true;
+          if (agyManaged && preservation_state?.startsWith("unknown-")) return true;
+          if (!result) return false;
+          try {
+            const value = JSON.parse(result) as Record<string, unknown>;
+            return value.accepted === true && value.completed !== true;
+          } catch {
+            return true;
+          }
+        },
+      );
     }) ?? true
   );
 }

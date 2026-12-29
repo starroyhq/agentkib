@@ -98,6 +98,7 @@ import {
   assertAntigravityOrdinaryAttachment,
   assertAntigravityUpgradeAdmission,
 } from "./upgrade-work";
+import { assertSharedRunnerResumeAdmission } from "./shared-runner-admission";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import {
   recheckColdAntigravityWorker,
@@ -842,7 +843,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         (cached.leadUrl !== leadUrl ||
           cached.reloadBeforeNextTurn ||
           (operation === "send" && cached.launchRevision !== this.host.launchRevision?.()));
-      if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
+      if (binding?.storageScope === "shared-slot") {
+        assertSharedRunnerResumeAdmission(
+          this.host,
+          binding,
+          cached.idleCliVersion.cliDatabaseIdentity ?? "",
+          operation === "send" ? "send" : "read",
+        );
+      }
+      if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) {
+        return cached;
+      }
     }
     const pending = this.#attachments.pending(sessionId);
     if (pending && !this.#deletion.active(sessionId))

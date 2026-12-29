@@ -113,6 +113,10 @@ export function observeManagedCommandCompletion(
             deviceId: row.device_id,
           },
         );
+      if (agyManaged && !provenCompletion)
+        process.stderr.write(
+          `observe binding reject ${row.request_id} ${JSON.stringify({ row, result, terminalWitness })}\n`,
+        );
       const held =
         row.phase === "resolved" && object(ack)
           ? {

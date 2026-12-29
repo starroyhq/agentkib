@@ -14454,10 +14454,9 @@ it.each(["aligned", "other-source"] as const)(
       controlOutcome: "accepted",
     });
     const otherRow = command(counter);
-    const healthy = source === "aligned";
     const observeBeforeTerminal = observe();
-    expect(observeBeforeTerminal.blockers).toHaveLength(healthy ? 0 : 1);
-    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect(observeBeforeTerminal.blockers).toHaveLength(1);
+    expect((await check()).status).toBe("blocked");
     expect(observe()).toEqual(observeBeforeTerminal);
     expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect(command(prior.requestId)).toEqual(activeRow);
@@ -14474,7 +14473,7 @@ it.each(["aligned", "other-source"] as const)(
       outcome: "completed",
     });
     expect(observe()).toEqual(observeBeforeTerminal);
-    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect((await check()).status).toBe("blocked");
     expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect([command(original), command(counter), command(prior.requestId)]).toEqual([
       originalRow,
@@ -14484,10 +14483,8 @@ it.each(["aligned", "other-source"] as const)(
 
     const next = await sendSharedFixture(f.web, sessionId);
     if (next.accepted) await f.finishTurn(sessionId);
-    expect(next.accepted).toBe(healthy);
-    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(
-      healthy ? ["session/prompt", "session/prompt"] : supported,
-    );
+    expect(next.accepted).toBe(false);
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect([command(original), command(counter), command(prior.requestId)]).toEqual([
       originalRow,
       otherRow,

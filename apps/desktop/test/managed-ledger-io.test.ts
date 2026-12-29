@@ -30,6 +30,7 @@ import {
   isReleasedWorkerTurn,
   retainReleasedWorkerTasks,
 } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import { reconcileWorkerUnknownStates } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
 
 const cleanups: Array<() => void> = [];
 function fixture() {
@@ -116,6 +117,125 @@ describe("managed command receipt retention", () => {
       expect(reopened.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
     } finally {
       reopened.close();
+    }
+  });
+
+  it("reconciles restart unknowns into one three-layer state and preserves settled terminals", () => {
+    const { dir, file } = fixture();
+    const unknownId = ids[3]!;
+    const completedId = ids[4]!;
+    const rejectedId = ids[5]!;
+    const legacyCompletedId = ids[6]!;
+    for (const id of [unknownId, completedId, rejectedId, legacyCompletedId]) {
+      claimManagedCommand(dir, id, "worker-session", "worker-fingerprint", "worker-device", {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "worker-workspace",
+      });
+    }
+    finishManagedCommand(dir, unknownId, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId: unknownId,
+    });
+    finishManagedCommand(dir, completedId, {
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+      requestId: completedId,
+    });
+    finishManagedCommand(dir, rejectedId, {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-removed",
+      requestId: rejectedId,
+    });
+    finishManagedCommand(dir, legacyCompletedId, {
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+      requestId: legacyCompletedId,
+    });
+    const database = new DatabaseSync(file);
+    try {
+      database.exec(`CREATE TABLE worker_dispatches (
+        request_id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      )`);
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(unknownId, "worker-session", "unknown");
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(legacyCompletedId, "worker-session", "unknown");
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed' WHERE request_id=?",
+        )
+        .run(completedId);
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='rejected' WHERE request_id=?",
+        )
+        .run(rejectedId);
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='pending' WHERE request_id=?",
+        )
+        .run(legacyCompletedId);
+    } finally {
+      database.close();
+    }
+
+    expect(reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toBe(1);
+
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      const rows = read
+        .prepare(
+          "SELECT request_id,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id IN (?,?,?,?) ORDER BY request_id",
+        )
+        .all(unknownId, completedId, rejectedId, legacyCompletedId) as Array<
+        Record<string, unknown>
+      >;
+      const byId = new Map(rows.map((row) => [row.request_id, row]));
+      expect(byId.get(unknownId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+      expect(JSON.parse(String(byId.get(unknownId)?.result))).toMatchObject({
+        controlOutcome: "unknown",
+        ledgerRowState: "resolved",
+        preservationState: "unknown-unproven",
+        settlementState: "withheld",
+      });
+      expect(byId.get(completedId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      expect(byId.get(rejectedId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "rejected",
+      });
+      expect(byId.get(legacyCompletedId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "pending",
+      });
+      expect(JSON.parse(String(byId.get(legacyCompletedId)?.result))).toMatchObject({
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+      });
+    } finally {
+      read.close();
     }
   });
 
@@ -368,12 +488,12 @@ describe("managed command receipt retention", () => {
         )
         .get(id);
       const originalExec = DatabaseSync.prototype.exec;
-      const commitFailure = vi
-        .spyOn(DatabaseSync.prototype, "exec")
-        .mockImplementation(function (sql: string) {
-          if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
-          return originalExec.call(this, sql);
-        });
+      const commitFailure = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        sql: string,
+      ) {
+        if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
+        return originalExec.call(this, sql);
+      });
       try {
         expect(() =>
           observeManagedCommandCompletion(

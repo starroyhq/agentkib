@@ -42,6 +42,50 @@ function unknownResult(current: JsonRecord, reason: string | undefined, now: num
   };
 }
 
+function isSettledTerminal(
+  result: JsonRecord,
+  ledgerRowState: string | null | undefined,
+  settlementState: string | null | undefined,
+): boolean {
+  if (settlementState === "completed" || settlementState === "rejected") return true;
+  if (settlementState === "withheld" || result.controlOutcome === "unknown") return false;
+  if (ledgerRowState !== "resolved") return false;
+  if (
+    result.accepted === true &&
+    result.completed === true &&
+    result.completionObserved !== false &&
+    result.controlOutcome !== "cancelled"
+  )
+    return true;
+  return result.controlOutcome === "not-dispatched" || result.controlOutcome === "cancelled";
+}
+
+function classifyReconciledUnknown(
+  current: JsonRecord,
+  binding: { state: WorkerUnknownState; binding: string | null },
+  sequence: number,
+  now: number,
+): {
+  result: JsonRecord;
+  ledgerRowState: "resolved";
+  preservationState: WorkerUnknownState;
+  settlementState: "withheld";
+} {
+  const result = {
+    ...unknownResult(current, String(current.reason || ""), now),
+    preservationState: binding.state,
+    ledgerRowState: "resolved",
+    settlementState: "withheld",
+    observationSequence: sequence,
+  };
+  return {
+    result,
+    ledgerRowState: "resolved",
+    preservationState: binding.state,
+    settlementState: "withheld",
+  };
+}
+
 /** Keep an existing command row explicitly unknown without adding a table or changing its phase. */
 export function preserveWorkerUnknown(
   dataDir: string,
@@ -195,26 +239,45 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
           "FROM worker_dispatches WHERE status='unknown'",
       )
       .all() as Array<{ requestId: string; workerId: string }>;
-    const readCommand = database.prepare("SELECT result FROM managed_commands WHERE request_id=?");
+    const readCommand = database.prepare(
+      "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+    );
     const readSequence = database.prepare(
       "SELECT COALESCE(MAX(sequence),0) AS sequence FROM managed_events WHERE session_id=?",
     );
-    const update = database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?");
+    const update = database.prepare(
+      "UPDATE managed_commands SET result=?,ledger_row_state=?,preservation_state=?,settlement_state=? " +
+        "WHERE request_id=? AND COALESCE(settlement_state,'pending') NOT IN ('completed','rejected')",
+    );
     let changed = 0;
     for (const row of rows) {
-      const command = readCommand.get(row.requestId) as { result: string | null } | undefined;
+      const command = readCommand.get(row.requestId) as
+        | {
+            result: string | null;
+            ledger_row_state?: string | null;
+            preservation_state?: string | null;
+            settlement_state?: string | null;
+          }
+        | undefined;
       if (!command) continue;
       const current = record(command.result);
-      const unknown = unknownResult(current, String(current.reason || ""), now);
+      if (isSettledTerminal(current, command.ledger_row_state, command.settlement_state)) continue;
       const derived = stateForBinding(database, row.workerId);
       const sequence = Number(readSequence.get(row.workerId)?.sequence ?? 0);
-      const next = {
-        ...unknown,
-        preservationState: derived.state,
-        observationSequence: Number.isSafeInteger(sequence) ? sequence : 0,
-      };
-      update.run(JSON.stringify(next), row.requestId);
-      changed += 1;
+      const classified = classifyReconciledUnknown(
+        current,
+        derived,
+        Number.isSafeInteger(sequence) ? sequence : 0,
+        now,
+      );
+      const outcome = update.run(
+        JSON.stringify(classified.result),
+        classified.ledgerRowState,
+        classified.preservationState,
+        classified.settlementState,
+        row.requestId,
+      );
+      if (outcome.changes > 0) changed += 1;
     }
     database.exec("COMMIT");
     return changed;

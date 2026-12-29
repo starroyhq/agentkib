@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,6 +40,12 @@ import {
   retainReleasedWorkerTasks,
   withdrawReleasedQueueSubmission,
 } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import {
+  activateSharedSlotLease,
+  beginSharedSlotLease,
+  retireSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
 import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
 import { reconcileWorkerUnknownStates } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
@@ -1331,6 +1345,143 @@ describe("managed command receipt retention", () => {
       });
     },
   );
+
+  it("rejects a late completion from a retired shared-slot lease epoch", () => {
+    const { dir, file } = fixture();
+    const leaseInput = {
+      authBase: realpathSync(dir),
+      slotId: "late-completion-slot",
+      bindingHostId: "late-completion-host",
+      hostInstanceId: "old-owner",
+    };
+    const first = beginSharedSlotLease(dir, leaseInput, 1);
+    expect(first.status).toBe("reserved");
+    if (first.status !== "reserved") throw new Error("first lease unavailable");
+    expect(
+      activateSharedSlotLease(dir, first.lease, { pid: 100, pgid: 100, startTime: "old" }, 2),
+    ).toBe(true);
+    expect(
+      registerSharedManagedBinding(
+        dir,
+        {
+          sessionId: "late-session",
+          provider: "antigravity",
+          nativeId: "late-native",
+          slotId: first.lease.slotId,
+          verifiedCwd: dir,
+          workspaceId: "late-workspace",
+          workspaceRoot: dir,
+          hostId: first.lease.bindingHostId,
+          storageScope: "shared-slot",
+          ownershipMode: "agentkib-managed",
+        },
+        first.lease,
+      ),
+    ).toMatchObject({ status: "created" });
+    const id = ids[0]!;
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      requestId: id,
+      sessionId: "late-session",
+      deviceId: "late-device",
+      fingerprint: "late-fingerprint",
+      workspaceId: "late-workspace",
+      runtimeBootId: "late-boot",
+      nativeId: "late-native",
+      cliDatabaseIdentity: "late-library",
+      agyLease: first.lease,
+      agyPromptTerminal: { outcome: "completed", rpcId: "late-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "late-fingerprint",
+      sessionId: "late-session",
+      workspaceId: "late-workspace",
+      deviceId: "late-device",
+      runtimeBootId: "late-boot",
+      targetIdentity: {
+        sessionId: "late-session",
+        workspaceId: "late-workspace",
+        deviceId: "late-device",
+        runtimeBootId: "late-boot",
+        nativeId: "late-native",
+        physicalLibraryIdentity: "late-library",
+        leaseGeneration: first.lease,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    expect(
+      claimManagedCommand(
+        dir,
+        id,
+        "late-session",
+        "late-fingerprint",
+        "late-device",
+        evidence,
+        snapshot,
+      ),
+    ).toBeNull();
+    expect(retireSharedSlotLease(dir, { ...first.lease, state: "active" }, 3)).toBe(true);
+    const second = beginSharedSlotLease(dir, { ...leaseInput, hostInstanceId: "new-owner" }, 4);
+    expect(second.status).toBe("reserved");
+    if (second.status !== "reserved") throw new Error("second lease unavailable");
+    expect(
+      activateSharedSlotLease(dir, second.lease, { pid: 101, pgid: 101, startTime: "new" }, 5),
+    ).toBe(true);
+    expect(
+      finishManagedCommand(dir, id, {
+        requestId: id,
+        sessionId: "late-session",
+        deviceId: "late-device",
+        fingerprint: "late-fingerprint",
+        operation: "send",
+        workspaceId: "late-workspace",
+        runtimeBootId: "late-boot",
+        nativeId: "late-native",
+        cliDatabaseIdentity: "late-library",
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      }),
+    ).toBe(true);
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = database
+        .prepare(
+          "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(id) as {
+        result: string;
+        ledger_row_state: string;
+        preservation_state: string;
+        settlement_state: string;
+      };
+      expect(JSON.parse(row.result)).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+      expect(row).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+      expect(replayManagedCommand(dir, id, "late-fingerprint")).toMatchObject({
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
 
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();

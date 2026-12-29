@@ -13,6 +13,14 @@ export type ManagedCommandReplayRow = {
   settlement_state?: string | null;
 };
 
+type CurrentAgyLease = {
+  state: string;
+  slotId: string;
+  bindingHostId: string;
+  hostInstanceId: string;
+  leaseEpoch: number;
+};
+
 type AgyCompletionOperation =
   | "send"
   | "settings"
@@ -146,6 +154,30 @@ function sameRequiredField(
 
 type AgyResultIdentity = NonNullable<Parameters<typeof isProvenAgySendCompletion>[4]>;
 
+/** Read the live shared-slot generation without creating or migrating anything. */
+export function readCurrentAgyLease(
+  database: DatabaseSync,
+  evidence: unknown,
+): CurrentAgyLease | undefined {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return;
+  const lease = (evidence as Record<string, unknown>).agyLease;
+  if (!lease || typeof lease !== "object" || Array.isArray(lease)) return;
+  const slotId = (lease as Record<string, unknown>).slotId;
+  if (typeof slotId !== "string" || slotId.length === 0) return;
+  const table = database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_shared_slot_leases'")
+    .get();
+  if (!table)
+    return { state: "missing", slotId, bindingHostId: "", hostInstanceId: "", leaseEpoch: 0 };
+  const row = database
+    .prepare(
+      "SELECT state,slot_id AS slotId,binding_host_id AS bindingHostId,host_instance_id AS hostInstanceId,lease_epoch AS leaseEpoch " +
+        "FROM managed_shared_slot_leases WHERE slot_id=? ORDER BY lease_epoch DESC LIMIT 1",
+    )
+    .get(slotId) as CurrentAgyLease | undefined;
+  return row ?? { state: "missing", slotId, bindingHostId: "", hostInstanceId: "", leaseEpoch: 0 };
+}
+
 export function bindAgyResultIdentity(
   result: Record<string, unknown>,
   evidence: Record<string, unknown>,
@@ -199,6 +231,7 @@ export function isProvenAgySendCompletion(
     bindingHostId?: string;
     slotId?: string;
     leaseEpoch?: number;
+    currentLease?: CurrentAgyLease;
   },
 ): boolean {
   if (!isAgyManagedProfileEvidence(evidence)) return true;
@@ -308,17 +341,49 @@ export function isProvenAgySendCompletion(
       ? (target.leaseGeneration as Record<string, unknown>)
       : undefined;
   if (evidenceLease) {
+    if (
+      typeof evidenceLease.bindingHostId !== "string" ||
+      typeof evidenceLease.slotId !== "string" ||
+      typeof evidenceLease.hostInstanceId !== "string" ||
+      !Number.isSafeInteger(evidenceLease.leaseEpoch) ||
+      Number(evidenceLease.leaseEpoch) < 1
+    )
+      return false;
     if (!snapshotLease && operation !== "create" && operation !== "antigravity-create")
       return false;
-    if (snapshotLease)
+    if (snapshotLease) {
       for (const key of ["bindingHostId", "slotId", "leaseEpoch"])
         if (snapshotLease[key] !== evidenceLease[key]) return false;
+      if (
+        typeof snapshotLease.bindingHostId !== "string" ||
+        typeof snapshotLease.slotId !== "string" ||
+        !Number.isSafeInteger(snapshotLease.leaseEpoch) ||
+        Number(snapshotLease.leaseEpoch) < 1
+      )
+        return false;
+    }
+    if (stored.agyLease !== undefined) {
+      if (!stored.agyLease || typeof stored.agyLease !== "object" || Array.isArray(stored.agyLease))
+        return false;
+      for (const key of ["bindingHostId", "slotId", "hostInstanceId", "leaseEpoch"])
+        if ((stored.agyLease as Record<string, unknown>)[key] !== evidenceLease[key]) return false;
+    }
     const leaseForIdentity = snapshotLease ?? evidenceLease;
     if (
       (identity.bindingHostId !== undefined &&
         leaseForIdentity.bindingHostId !== identity.bindingHostId) ||
       (identity.slotId !== undefined && leaseForIdentity.slotId !== identity.slotId) ||
       (identity.leaseEpoch !== undefined && leaseForIdentity.leaseEpoch !== identity.leaseEpoch)
+    )
+      return false;
+    const currentLease = rowIdentity?.currentLease;
+    if (
+      currentLease &&
+      (currentLease.state !== "active" ||
+        currentLease.slotId !== evidenceLease.slotId ||
+        currentLease.bindingHostId !== evidenceLease.bindingHostId ||
+        currentLease.hostInstanceId !== evidenceLease.hostInstanceId ||
+        currentLease.leaseEpoch !== evidenceLease.leaseEpoch)
     )
       return false;
   }
@@ -403,6 +468,7 @@ export function normalizeManagedAgyResult(
 export function normalizeManagedAgyRow(
   result: Record<string, unknown>,
   row: Record<string, unknown>,
+  database?: DatabaseSync,
 ): { profile: boolean; result: Record<string, unknown> } {
   let evidence: unknown = null;
   let snapshot: unknown = null;
@@ -417,6 +483,7 @@ export function normalizeManagedAgyRow(
   }
   const profile = isAgyManagedProfileEvidence(evidence);
   if (!profile) return { profile, result };
+  const currentLease = database ? readCurrentAgyLease(database, evidence) : undefined;
   const record = evidence as Record<string, unknown>;
   const lease =
     record.agyLease && typeof record.agyLease === "object" && !Array.isArray(record.agyLease)
@@ -436,6 +503,7 @@ export function normalizeManagedAgyRow(
     bindingHostId: typeof lease?.bindingHostId === "string" ? lease.bindingHostId : undefined,
     slotId: typeof lease?.slotId === "string" ? lease.slotId : undefined,
     leaseEpoch: typeof lease?.leaseEpoch === "number" ? lease.leaseEpoch : undefined,
+    currentLease,
   } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
   const boundResult = bindAgyResultIdentity(result, record, identity) ?? result;
   return {

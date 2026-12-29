@@ -11,6 +11,7 @@ import {
   isAgyManagedProfileEvidence,
   bindAgyResultIdentity,
   isProvenAgySendCompletion,
+  readCurrentAgyLease,
 } from "../managed/submitted-intent-replay";
 
 export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
@@ -118,6 +119,7 @@ export function observeManagedCommandCompletion(
         runtimeBootId: stringField(parsedEvidence, "runtimeBootId"),
         nativeId: stringField(parsedEvidence, "nativeId"),
         physicalLibraryIdentity: stringField(parsedEvidence, "cliDatabaseIdentity"),
+        currentLease: readCurrentAgyLease(database, parsedEvidence),
       } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
       const proofResult =
         agyManaged && object(parsedEvidence)

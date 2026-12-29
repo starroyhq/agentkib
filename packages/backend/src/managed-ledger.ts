@@ -967,7 +967,7 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
-    const normalized = normalizeManagedAgyRow(result, current);
+    const normalized = normalizeManagedAgyRow(result, current, database);
     const { profile: agyProfile, result: storedResult } = normalized;
     const { changes } = agyProfile
       ? database

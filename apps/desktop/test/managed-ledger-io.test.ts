@@ -126,8 +126,8 @@ describe("managed command receipt retention", () => {
     const unknownId = ids[3]!;
     const completedId = ids[4]!;
     const rejectedId = ids[5]!;
-    const legacyCompletedId = ids[6]!;
-    for (const id of [unknownId, completedId, rejectedId, legacyCompletedId]) {
+    const completedWithoutObservationId = ids[6]!;
+    for (const id of [unknownId, completedId, rejectedId, completedWithoutObservationId]) {
       claimManagedCommand(dir, id, "worker-session", "worker-fingerprint", "worker-device", {
         operation: "send",
         executionMode: "claude-managed",
@@ -154,11 +154,11 @@ describe("managed command receipt retention", () => {
       reason: "worker-removed",
       requestId: rejectedId,
     });
-    finishManagedCommand(dir, legacyCompletedId, {
+    finishManagedCommand(dir, completedWithoutObservationId, {
       accepted: true,
       completed: true,
       controlOutcome: "accepted",
-      requestId: legacyCompletedId,
+      requestId: completedWithoutObservationId,
     });
     const database = new DatabaseSync(file);
     try {
@@ -172,7 +172,7 @@ describe("managed command receipt retention", () => {
         .run(unknownId, "worker-session", "unknown");
       database
         .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
-        .run(legacyCompletedId, "worker-session", "unknown");
+        .run(completedWithoutObservationId, "worker-session", "unknown");
       database
         .prepare(
           "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed' WHERE request_id=?",
@@ -187,7 +187,7 @@ describe("managed command receipt retention", () => {
         .prepare(
           "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='pending' WHERE request_id=?",
         )
-        .run(legacyCompletedId);
+        .run(completedWithoutObservationId);
     } finally {
       database.close();
     }
@@ -200,7 +200,7 @@ describe("managed command receipt retention", () => {
         .prepare(
           "SELECT request_id,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id IN (?,?,?,?) ORDER BY request_id",
         )
-        .all(unknownId, completedId, rejectedId, legacyCompletedId) as Array<
+        .all(unknownId, completedId, rejectedId, completedWithoutObservationId) as Array<
         Record<string, unknown>
       >;
       const byId = new Map(rows.map((row) => [row.request_id, row]));
@@ -225,12 +225,12 @@ describe("managed command receipt retention", () => {
         preservation_state: "not-applicable",
         settlement_state: "rejected",
       });
-      expect(byId.get(legacyCompletedId)).toMatchObject({
+      expect(byId.get(completedWithoutObservationId)).toMatchObject({
         ledger_row_state: "resolved",
         preservation_state: "not-applicable",
         settlement_state: "pending",
       });
-      expect(JSON.parse(String(byId.get(legacyCompletedId)?.result))).toMatchObject({
+      expect(JSON.parse(String(byId.get(completedWithoutObservationId)?.result))).toMatchObject({
         accepted: true,
         completed: true,
         controlOutcome: "accepted",

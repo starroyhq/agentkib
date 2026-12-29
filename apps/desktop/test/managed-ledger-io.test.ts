@@ -119,6 +119,50 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("rejects a future ledger version without rewriting its state", () => {
+    const { dir, file } = fixture();
+    const id = ids[1]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      nativeId: "native-future",
+      workspaceId: "workspace-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId: id,
+    });
+    const future = new DatabaseSync(file);
+    const before = future
+      .prepare(
+        "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(id);
+    future.exec("PRAGMA user_version=2");
+    future.close();
+
+    expect(() => openManagedLedger(dir)).toThrow("unsupported-managed-ledger-version");
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(read.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+      expect(
+        read
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id),
+      ).toEqual(before);
+    } finally {
+      read.close();
+    }
+    expect(() => withManagedLedgerReader(dir, () => true)).toThrow(
+      "unsupported-managed-ledger-version",
+    );
+  });
+
   it("compacts only old settled receipts and permanently replays their original verdict", () => {
     const { dir, file } = fixture();
     const [send, rejected, fresh, prepared, dispatched, unknown, recent] = ids;

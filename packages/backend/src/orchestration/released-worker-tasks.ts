@@ -4,6 +4,7 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
+import { isAgyManagedProfileEvidence } from "../managed/submitted-intent-replay";
 import { TASK_TERMINAL_PREFIX } from "../orchestration-worker-task-recovery";
 
 const MAX_RELEASED_TASKS_PER_SESSION = 200;
@@ -120,6 +121,15 @@ export function withdrawReleasedQueueSubmission(
       .get(sessionId, requestId)
   )
     return false;
+  const command = db
+    .prepare("SELECT evidence FROM managed_commands WHERE session_id=? AND request_id=?")
+    .get(sessionId, requestId) as { evidence: string | null } | undefined;
+  try {
+    if (command?.evidence && isAgyManagedProfileEvidence(JSON.parse(command.evidence)))
+      return false;
+  } catch {
+    return false;
+  }
   return (
     db
       .prepare(`UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?)

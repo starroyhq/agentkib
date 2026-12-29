@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  beginManagedLedgerWrite,
   claimManagedCommand,
   createManagedSnapshotWriter,
   dispatchManagedCommand,
@@ -29,7 +30,9 @@ import {
   bindReleasedWorkerTurn,
   isReleasedWorkerTurn,
   retainReleasedWorkerTasks,
+  withdrawReleasedQueueSubmission,
 } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
 import { reconcileWorkerUnknownStates } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 
@@ -333,6 +336,89 @@ describe("managed command receipt retention", () => {
           )
           .get(requestId),
       ).toEqual(before);
+    } finally {
+      read.close();
+    }
+  });
+
+  it("rejects an AGY profile at the generic control receipt writer", () => {
+    const { dir, file } = fixture();
+    saveManagedRecord(dir, { id: "seed" });
+    const database = openManagedLedger(dir)!;
+    beginManagedLedgerWrite(database);
+    try {
+      expect(() =>
+        finishControlReceiptInTransaction(database, {
+          requestId: ids[0]!,
+          sessionId: "agy-session",
+          fingerprint: "agy-fingerprint",
+          deviceId: "agy-device",
+          evidence: {
+            operation: "send",
+            executionMode: "antigravity-acp-managed",
+            workspaceId: "agy-workspace",
+            runtimeBootId: "agy-boot",
+            nativeId: "agy-native",
+          },
+          result: {
+            accepted: true,
+            completed: false,
+            controlOutcome: "accepted",
+          },
+        }),
+      ).toThrow("control-outcome-unconfirmed");
+      database.exec("ROLLBACK");
+    } finally {
+      database.close();
+    }
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(read.prepare("SELECT 1 FROM managed_commands").get()).toBeUndefined();
+    } finally {
+      read.close();
+    }
+  });
+
+  it("rejects an AGY profile at the released-worker result-only writer", () => {
+    const { dir, file } = fixture();
+    claimManagedCommand(dir, ids[1]!, "agy-session", "agy-fingerprint", "agy-device", {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "agy-workspace",
+      runtimeBootId: "agy-boot",
+      nativeId: "agy-native",
+    });
+    const database = openManagedLedger(dir)!;
+    beginManagedLedgerWrite(database);
+    database.exec(`CREATE TABLE orchestration_released_worker_tasks (
+      session_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      turn_id TEXT,
+      aliases TEXT NOT NULL,
+      released_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, request_id)
+    ) WITHOUT ROWID`);
+    database
+      .prepare(
+        "INSERT INTO orchestration_released_worker_tasks(session_id,request_id,turn_id,aliases,released_at) VALUES(?,?,?,?,?)",
+      )
+      .run("agy-session", ids[1]!, null, "[]", 1);
+    const before = database
+      .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+      .get(ids[1]!);
+    expect(withdrawReleasedQueueSubmission(database, "agy-session", ids[1]!, "agy-device")).toBe(
+      false,
+    );
+    expect(
+      database.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(ids[1]!),
+    ).toEqual(before);
+    database.exec("ROLLBACK");
+    database.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(ids[1]!),
+      ).toEqual({ phase: "prepared", result: null });
     } finally {
       read.close();
     }

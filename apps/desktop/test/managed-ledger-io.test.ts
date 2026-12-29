@@ -348,6 +348,49 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
+    const { dir, file } = fixture();
+    const id = ids[6]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+      nativeId: "native-second-update",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    const database = new DatabaseSync(file);
+    try {
+      const before = database
+        .prepare(
+          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(id);
+      database.exec(`CREATE TRIGGER fail_second_agy_update BEFORE UPDATE OF ledger_row_state ON managed_commands
+        WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT, 'second AGY lifecycle update failed'); END`);
+      expect(() =>
+        observeManagedCommandCompletion(
+          dir,
+          "session",
+          { permitMissingRequestId: false },
+          facts,
+          { accepted: true, completed: true, completionObserved: true, requestId: id },
+          (db) => db.exec("BEGIN"),
+        ),
+      ).toThrow("second AGY lifecycle update failed");
+      expect(
+        database
+          .prepare(
+            "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id),
+      ).toEqual(before);
+    } finally {
+      database.close();
+    }
+  });
+
   it("withholds a failed native completion and preserves the three-layer fence", () => {
     const { dir, file } = fixture();
     const id = ids[2]!;

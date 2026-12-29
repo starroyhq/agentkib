@@ -26,6 +26,8 @@ Use the normal desktop update path from 0.41.1. The persistence round-trip accep
 
 On first opening an existing ledger after upgrading, AgentKib adds the new private managed-command columns automatically. Older rows without a submitted-intent snapshot remain fail-closed and are not reconstructed from the current composer or replayed automatically.
 
+Terminal outcomes now require matching completion evidence. If a managed process exits before that evidence is available, or cancellation has an unresolved successor, the result remains withheld for review instead of being reported as completed or cancelled; the result, receipt, and ledger settlement states are updated together.
+
 When a send result is unknown, AgentKib keeps the original draft and request evidence for review and does not automatically resend it. Check the original conversation or receipt before issuing a new instruction.
 
 The strict private Antigravity path was accepted with the external Antigravity app not holding the same owner. Shared coexistence is a separate acceptance path and is not implied by the private proof. A real CLI cold attach whose database or WAL changes during verification remains an unproven window. If an external owner is present, wait for that owner to release the source or use the separately accepted shared path.
@@ -360,6 +362,8 @@ If an update fails, record the installed version, target version, operating syst
 从 0.41.1 按常规桌面更新路径升级。持久化往返验收已确认，升级后原有队列、草稿和工作区状态仍可读取。这项证据覆盖 AgentKib 自身的持久化状态，不等于所有厂商库的冷接回或外部 owner 交接都已证明。
 
 升级后首次打开现有账本时，AgentKib 会自动补齐新的私有托管命令列。缺少提交意图快照的旧行会保持 fail-closed，不会从当前输入区补造，也不会自动重放。
+
+终态现在必须有匹配的完成证据。托管进程在证据到齐前退出，或取消仍有未决后继时，结果会保留并等待复核，不会误报为已完成或已取消；结果、回执和账本结算状态会一起更新。
 
 发送结果未知时，AgentKib 会保留原稿和请求证据供复核，不会自动重发。请先检查原会话或回执，再发出新的指令。
 

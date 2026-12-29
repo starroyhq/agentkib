@@ -246,10 +246,9 @@ describe("managed command receipt retention", () => {
     const workerId = "worker-session";
     claimManagedCommand(dir, requestId, workerId, "worker-fingerprint", "worker-device", {
       operation: "send",
-      executionMode: "antigravity-acp-managed",
+      executionMode: "claude-managed",
       workspaceId: "worker-workspace",
       runtimeBootId: "worker-boot",
-      nativeId: "worker-native",
     });
     finishManagedCommand(dir, requestId, {
       accepted: true,

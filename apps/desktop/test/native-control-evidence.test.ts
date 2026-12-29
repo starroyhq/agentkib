@@ -417,6 +417,35 @@ it("consumes the real completion permit once and rejects a second consume withou
   }
 });
 
+it("keeps an AGY stop-shaped receipt out of the Codex completion updater", () => {
+  const { dataDir } = fixture();
+  const requestId = randomUUID();
+  const deviceId = "device-a";
+  const sessionId = "agy-session";
+  const turnId = "agy-turn";
+  const evidence = {
+    operation: "stop",
+    workspaceId: "workspace-a",
+    executionMode: "antigravity-acp-managed",
+    turnId,
+  };
+  const accepted = { accepted: true, completed: false, runtimeBootId: randomUUID() };
+  claimManagedCommand(dataDir, requestId, sessionId, "fingerprint", deviceId, evidence);
+  dispatchManagedCommand(dataDir, requestId);
+  finishManagedCommand(dataDir, requestId, accepted);
+  const candidate = readControlReceipt(dataDir, { requestId, deviceId });
+  if (!isAcceptedStopAwaitingCompletion(candidate)) throw new Error("expected an accepted stop");
+
+  expect(completeAcceptedStopReceipt(dataDir, deviceId, candidate)).toMatchObject({
+    completionObserved: false,
+    ack: accepted,
+  });
+  expect(readControlReceipt(dataDir, { requestId, deviceId })).toMatchObject({
+    completionObserved: false,
+    ack: accepted,
+  });
+});
+
 it.each([
   ["sessionId", "other-session"],
   ["workspaceId", "other-workspace"],

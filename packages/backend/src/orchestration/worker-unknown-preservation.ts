@@ -62,26 +62,57 @@ function isSettledTerminal(
 
 function classifyReconciledUnknown(
   current: JsonRecord,
+  lifecycle: {
+    phase: string | null | undefined;
+    ledgerRowState: string | null | undefined;
+    preservationState: string | null | undefined;
+    settlementState: string | null | undefined;
+  },
   binding: { state: WorkerUnknownState; binding: string | null },
   sequence: number,
   now: number,
 ): {
   result: JsonRecord;
-  ledgerRowState: "resolved";
+  phase: string;
+  ledgerRowState: string;
   preservationState: WorkerUnknownState;
   settlementState: "withheld";
 } {
+  // F05/F08 are already fenced debts. Reconciliation is a retryable read, not
+  // a lifecycle transition. In particular, never turn a dispatched row into
+  // resolved while the late-terminal fence is still withheld.
+  const fenced =
+    lifecycle.preservationState === "unknown-fenced" && lifecycle.settlementState === "withheld";
+  const phase =
+    lifecycle.phase === "prepared" ||
+    lifecycle.phase === "dispatched" ||
+    lifecycle.phase === "resolved"
+      ? lifecycle.phase
+      : lifecycle.ledgerRowState === "prepared" ||
+          lifecycle.ledgerRowState === "dispatched" ||
+          lifecycle.ledgerRowState === "resolved"
+        ? lifecycle.ledgerRowState
+        : "resolved";
+  const ledgerRowState = fenced
+    ? lifecycle.ledgerRowState === "prepared" ||
+      lifecycle.ledgerRowState === "dispatched" ||
+      lifecycle.ledgerRowState === "resolved"
+      ? lifecycle.ledgerRowState
+      : phase
+    : phase;
+  const preservationState = fenced ? "unknown-fenced" : binding.state;
   const result = {
     ...unknownResult(current, String(current.reason || ""), now),
-    preservationState: binding.state,
-    ledgerRowState: "resolved",
+    preservationState,
+    ledgerRowState,
     settlementState: "withheld",
     observationSequence: sequence,
   };
   return {
     result,
-    ledgerRowState: "resolved",
-    preservationState: binding.state,
+    phase,
+    ledgerRowState,
+    preservationState,
     settlementState: "withheld",
   };
 }
@@ -240,19 +271,21 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
       )
       .all() as Array<{ requestId: string; workerId: string }>;
     const readCommand = database.prepare(
-      "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      "SELECT phase,result,ledger_row_state,preservation_state,settlement_state " +
+        "FROM managed_commands WHERE request_id=?",
     );
     const readSequence = database.prepare(
       "SELECT COALESCE(MAX(sequence),0) AS sequence FROM managed_events WHERE session_id=?",
     );
     const update = database.prepare(
-      "UPDATE managed_commands SET result=?,ledger_row_state=?,preservation_state=?,settlement_state=? " +
+      "UPDATE managed_commands SET phase=?,result=?,ledger_row_state=?,preservation_state=?,settlement_state=? " +
         "WHERE request_id=? AND COALESCE(settlement_state,'pending') NOT IN ('completed','rejected')",
     );
     let changed = 0;
     for (const row of rows) {
       const command = readCommand.get(row.requestId) as
         | {
+            phase: string | null;
             result: string | null;
             ledger_row_state?: string | null;
             preservation_state?: string | null;
@@ -266,11 +299,18 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
       const sequence = Number(readSequence.get(row.workerId)?.sequence ?? 0);
       const classified = classifyReconciledUnknown(
         current,
+        {
+          phase: command.phase,
+          ledgerRowState: command.ledger_row_state,
+          preservationState: command.preservation_state,
+          settlementState: command.settlement_state,
+        },
         derived,
         Number.isSafeInteger(sequence) ? sequence : 0,
         now,
       );
       const outcome = update.run(
+        classified.phase,
         JSON.stringify(classified.result),
         classified.ledgerRowState,
         classified.preservationState,

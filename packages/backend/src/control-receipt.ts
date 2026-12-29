@@ -193,6 +193,11 @@ export function completeAcceptedStopReceipt(
   receipt: AcceptedStopReceipt,
 ) {
   const { requestId, sessionId, workspaceId, executionMode, turnId } = receipt;
+  // This completion helper is Codex-only. AGY stop-shaped evidence must stay
+  // on its provider-specific terminal path and cannot use this result-only
+  // updater as a settlement bypass.
+  if (executionMode === "antigravity-acp-managed")
+    return readControlReceipt(dataDir, { requestId, deviceId });
   const database = openManagedLedger(dataDir);
   if (!database) return receipt;
   try {

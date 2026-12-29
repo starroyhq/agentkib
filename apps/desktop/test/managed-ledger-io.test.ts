@@ -31,6 +31,7 @@ import {
   retainReleasedWorkerTasks,
 } from "../../../packages/backend/src/orchestration/released-worker-tasks";
 import { reconcileWorkerUnknownStates } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 
 const cleanups: Array<() => void> = [];
 function fixture() {
@@ -238,6 +239,175 @@ describe("managed command receipt retention", () => {
       read.close();
     }
   });
+
+  it("reconciles through the production WorkerDispatchLedger restart entry", () => {
+    const { dir, file } = fixture();
+    const requestId = ids[0]!;
+    const workerId = "worker-session";
+    claimManagedCommand(dir, requestId, workerId, "worker-fingerprint", "worker-device", {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "worker-workspace",
+      runtimeBootId: "worker-boot",
+      nativeId: "worker-native",
+    });
+    finishManagedCommand(dir, requestId, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId,
+    });
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    database
+      .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+      .run(requestId, workerId, "unknown");
+    database.close();
+
+    const dispatchLedger = new WorkerDispatchLedger(new LeadRegistry(dir, "restart-entry"));
+    dispatchLedger.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId),
+      ).toEqual({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+    } finally {
+      read.close();
+    }
+  });
+
+  it("keeps a cancelled terminal out of restart unknown reconciliation", () => {
+    const { dir, file } = fixture();
+    const requestId = ids[1]!;
+    const workerId = "cancelled-worker";
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "worker-workspace",
+      runtimeBootId: "worker-boot",
+      nativeId: "cancelled-native",
+    };
+    claimManagedCommand(dir, requestId, workerId, "cancelled-fingerprint", "worker-device", facts);
+    finishManagedCommand(dir, requestId, {
+      accepted: false,
+      completed: false,
+      controlOutcome: "cancelled",
+      requestId,
+    });
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    database
+      .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+      .run(requestId, workerId, "unknown");
+    const before = database
+      .prepare(
+        "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(requestId);
+    database.close();
+
+    expect(reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toBe(0);
+
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read
+          .prepare(
+            "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId),
+      ).toEqual(before);
+    } finally {
+      read.close();
+    }
+  });
+
+  it.each(["update", "commit"] as const)(
+    "rolls back reconcile %s failures without a partial three-layer write",
+    (failure) => {
+      const { dir, file } = fixture();
+      const requestId = ids[2]!;
+      const workerId = "rollback-worker";
+      claimManagedCommand(dir, requestId, workerId, "rollback-fingerprint", "worker-device", {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "worker-workspace",
+        runtimeBootId: "worker-boot",
+        nativeId: "rollback-native",
+      });
+      finishManagedCommand(dir, requestId, {
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId,
+      });
+      const database = new DatabaseSync(file);
+      database.exec(`CREATE TABLE worker_dispatches (
+        request_id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      )`);
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(requestId, workerId, "unknown");
+      if (failure === "update") {
+        database.exec(`CREATE TRIGGER fail_reconcile_update
+          BEFORE UPDATE OF phase ON managed_commands
+          WHEN NEW.request_id='${requestId}'
+          BEGIN SELECT RAISE(ABORT, 'reconcile update failure'); END`);
+      }
+      const before = database
+        .prepare(
+          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(requestId);
+      database.close();
+      const originalExec = DatabaseSync.prototype.exec;
+      const commitFailure =
+        failure === "commit"
+          ? vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql: string) {
+              if (sql.trim() === "COMMIT") throw new Error("reconcile commit failure");
+              return originalExec.call(this, sql);
+            })
+          : undefined;
+      try {
+        expect(() => reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toThrow(
+          `reconcile ${failure} failure`,
+        );
+      } finally {
+        commitFailure?.mockRestore();
+      }
+      const read = new DatabaseSync(file, { readOnly: true });
+      try {
+        expect(
+          read
+            .prepare(
+              "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+            )
+            .get(requestId),
+        ).toEqual(before);
+      } finally {
+        read.close();
+      }
+    },
+  );
 
   it("rejects a future ledger version without rewriting its state", () => {
     const { dir, file } = fixture();

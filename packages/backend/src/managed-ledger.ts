@@ -174,7 +174,6 @@ export function openManagedLedger(
         database.exec("COMMIT");
       }
       installSubmittedIntentSnapshotGuard(database);
-      normalizeManagedStates(database);
       registerWriteGuards(database);
       return database;
     }

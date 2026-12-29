@@ -1323,6 +1323,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               this.host.dataDir,
               identity,
               record,
+              this.host.runtimeBootId,
             ),
             onNativeUserMessage: historyObserver.antigravityNativeMessageHandler(
               this.host.dataDir,

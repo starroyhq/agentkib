@@ -69,6 +69,7 @@ export function antigravityPromptTerminalHandler(
   dataDir: string,
   identity: PromptTerminalIdentity,
   record: PromptTerminalRecord,
+  currentRuntimeBootId?: string,
 ) {
   return (terminal: PromptTerminal) =>
     recordAntigravityPromptTerminal(
@@ -76,6 +77,7 @@ export function antigravityPromptTerminalHandler(
       { ...identity, evidence: JSON.stringify(identity.evidence) },
       record,
       terminal,
+      currentRuntimeBootId,
     );
 }
 

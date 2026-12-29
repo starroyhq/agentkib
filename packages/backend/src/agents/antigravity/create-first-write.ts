@@ -196,6 +196,7 @@ export function claimAntigravityCreate(
           },
           record,
           terminal,
+          host.runtimeBootId,
         );
     },
   };

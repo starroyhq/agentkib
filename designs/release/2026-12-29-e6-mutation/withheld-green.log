@@ -1,0 +1,10 @@
+
+ RUN  v5.0.5 /Users/kouzen/Documents/data/agentkib/apps/desktop
+
+------·--------------------
+
+ Test Files  1 passed (1)
+      Tests  1 passed | 26 skipped (27)
+   Start at  21:05:13
+   Duration  287ms (import 52%, transform 39%, tests 5%, setup 4%, worker 1%)
+

@@ -91,6 +91,7 @@ import {
   defaultLeadScope,
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import {
   bindWorkerReportMessage,
   rememberWorkerReport,
@@ -10158,6 +10159,131 @@ it("settles a successful shared prompt terminal into its receipt and ledger stat
   });
 });
 
+it.each(["late-audit-first", "reconcile-first"] as const)(
+  "keeps a dispatched AGY command withheld through a real late terminal and %s interleave",
+  async (order) => {
+    const f = fixture();
+    const created = await f.create();
+    await f.finishTurn(created.sessionId);
+    const live = await f.live(created.sessionId);
+    const requestId = randomUUID();
+    const request = {
+      operation: "send" as const,
+      sessionId: created.sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "late terminal production-chain turn",
+    };
+    const hold = f.holdNextPrompt();
+    const control = f.web.managedControl(request);
+    await hold.started;
+
+    const registry = new LeadRegistry(f.data, `late-terminal-${order}`);
+    const lead = registry.create({
+      sessionId: `late-terminal-lead-${order}`,
+      deviceId,
+      createdAt: "2026-12-30T00:00:00.000Z",
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope([workspaceId]),
+    });
+    const worker = {
+      id: `late-terminal-worker-${order}`,
+      name: "AGY late terminal",
+      sessionId: created.sessionId,
+      agent: "antigravity" as const,
+      workspaceId,
+      policyId: null,
+      title: null,
+      reportedTurns: [],
+      lastReport: null,
+      createdAt: "2026-12-30T00:00:00.000Z",
+    };
+    registry.registerWorkers(lead.sessionId, () => [worker], null);
+    const dispatchLedger = new WorkerDispatchLedger(registry);
+    const task = { requestId, operation: "send" as const, text: request.text };
+    dispatchLedger.registerTask(lead, worker, task, undefined, task.text.length, undefined)!();
+    dispatchLedger.initial(task, { controlOutcome: "unknown" }, undefined);
+    onTestFinished(() => dispatchLedger.close());
+
+    const observations: D4ReceiptObservation[] = [];
+    const restoreReceiptObserver = installD4ReceiptObserver((observation) =>
+      observations.push(observation),
+    );
+    onTestFinished(restoreReceiptObserver);
+
+    // The transport stays open only to deliver the already-dispatched terminal
+    // after the persisted lease is retired. This is the trusted death simulation
+    // used to preserve the real provider callback path without a synthetic spy.
+    expect(f.retireSlotLease()).toBeUndefined();
+    f.dropSharedOwner();
+    const restarted = f.restartProcess();
+    onTestFinished(async () => {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    });
+    expect(restarted.web.antigravitySessionProvider().host.runtimeBootId).not.toBe(
+      live.runtimeBootId,
+    );
+
+    if (order === "reconcile-first") {
+      // This constructor invokes the production reconcileWorkerUnknownStates path
+      // before the real terminal event arrives.
+      const beforeLate = new WorkerDispatchLedger(registry);
+      beforeLate.close();
+    }
+    await hold.release();
+    await f.finishTurn(created.sessionId);
+    await control;
+    if (order === "late-audit-first") {
+      // The second construction runs reconcile after the production late audit.
+      const afterLate = new WorkerDispatchLedger(registry);
+      afterLate.close();
+    }
+
+    const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      const row = database
+        .prepare(
+          `SELECT phase,result,ledger_row_state,preservation_state,settlement_state,evidence
+             FROM managed_commands WHERE request_id=?`,
+        )
+        .get(requestId) as Record<string, unknown>;
+      expect(row).toMatchObject({
+        phase: "dispatched",
+        ledger_row_state: "dispatched",
+        preservation_state: "unknown-fenced",
+        settlement_state: "withheld",
+      });
+      expect(JSON.parse(String(row.result))).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+        reason: "owner-death-late-terminal",
+      });
+      expect(JSON.parse(String(row.evidence))).toMatchObject({
+        agyLateTerminalObserved: true,
+        agyLateTerminal: { outcome: "completed" },
+      });
+    } finally {
+      database.close();
+    }
+    const lateObservation = observations.find(
+      (observation) => observation.requestId === requestId && observation.status === "audit-only",
+    );
+    expect(lateObservation).toMatchObject({
+      source: "prompt-terminal",
+      requestId,
+      runtimeBootId: live.runtimeBootId,
+    });
+  },
+);
+
 it.each([
   "single cold",
   "first cold",
@@ -12783,7 +12909,7 @@ it.each(
       device_id: dispatch.deviceId,
       phase: "resolved",
     });
-      expect(originalReceipt).toMatchObject({
+    expect(originalReceipt).toMatchObject({
       found: true,
       status: "accepted",
       requestId: dispatch.requestId,

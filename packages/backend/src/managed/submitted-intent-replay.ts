@@ -123,6 +123,15 @@ export function isProvenAgySendCompletion(
   evidence: unknown,
   submittedIntentSnapshot: unknown,
   terminalWitness?: unknown,
+  rowIdentity?: {
+    requestId: string;
+    sessionId: string;
+    deviceId?: string | null;
+    workspaceId?: string;
+    runtimeBootId?: string;
+    nativeId?: string;
+    physicalLibraryIdentity?: string;
+  },
 ): boolean {
   if (!isAgyManagedProfileEvidence(evidence)) return true;
   if (evidence.operation !== "send") return true;
@@ -134,6 +143,35 @@ export function isProvenAgySendCompletion(
     stored.completionObserved !== true ||
     stored.controlOutcome !== "accepted" ||
     !submittedIntentSnapshotIsProven(submittedIntentSnapshot)
+  )
+    return false;
+  const snapshot = submittedIntentSnapshot as Record<string, unknown>;
+  const target = snapshot.targetIdentity as Record<string, unknown>;
+  const identity = rowIdentity ?? {
+    requestId: String(stored.requestId ?? ""),
+    sessionId: String(stored.sessionId ?? ""),
+  };
+  if (
+    snapshot.requestId !== identity.requestId ||
+    snapshot.intentId !== identity.requestId ||
+    snapshot.attemptId !== identity.requestId ||
+    snapshot.sessionId !== identity.sessionId ||
+    (identity.deviceId !== undefined && snapshot.deviceId !== identity.deviceId) ||
+    (identity.workspaceId !== undefined && snapshot.workspaceId !== identity.workspaceId) ||
+    (identity.runtimeBootId !== undefined && snapshot.runtimeBootId !== identity.runtimeBootId)
+  )
+    return false;
+  if (
+    typeof evidence.workspaceId !== "string" ||
+    snapshot.workspaceId !== evidence.workspaceId ||
+    snapshot.runtimeBootId !== evidence.runtimeBootId ||
+    (typeof stored.runtimeBootId === "string" && stored.runtimeBootId !== evidence.runtimeBootId) ||
+    (identity.nativeId !== undefined && target.nativeId !== identity.nativeId) ||
+    (typeof evidence.nativeId === "string" && target.nativeId !== evidence.nativeId) ||
+    (typeof evidence.cliDatabaseIdentity === "string" &&
+      target.physicalLibraryIdentity !== evidence.cliDatabaseIdentity) ||
+    (identity.physicalLibraryIdentity !== undefined &&
+      target.physicalLibraryIdentity !== identity.physicalLibraryIdentity)
   )
     return false;
   const terminal = evidence.agyPromptTerminal ?? terminalWitness;
@@ -148,10 +186,11 @@ export function normalizeAgyCompletionResult(
   result: Record<string, unknown>,
   evidence: unknown,
   submittedIntentSnapshot: unknown,
+  rowIdentity?: Parameters<typeof isProvenAgySendCompletion>[4],
 ): Record<string, unknown> {
   if (
     result.completed !== true ||
-    isProvenAgySendCompletion(result, evidence, submittedIntentSnapshot)
+    isProvenAgySendCompletion(result, evidence, submittedIntentSnapshot, undefined, rowIdentity)
   )
     return result;
   return {
@@ -168,6 +207,7 @@ export function normalizeManagedAgyResult(
   result: Record<string, unknown>,
   evidenceJson: string | null | undefined,
   snapshotJson: string | null | undefined,
+  rowIdentity?: Parameters<typeof isProvenAgySendCompletion>[4],
 ): { profile: boolean; result: Record<string, unknown> } {
   let evidence: unknown = null;
   let snapshot: unknown = null;
@@ -180,8 +220,26 @@ export function normalizeManagedAgyResult(
   const profile = isAgyManagedProfileEvidence(evidence);
   return {
     profile,
-    result: profile ? normalizeAgyCompletionResult(result, evidence, snapshot) : result,
+    result: profile
+      ? normalizeAgyCompletionResult(result, evidence, snapshot, rowIdentity)
+      : result,
   };
+}
+
+export function normalizeManagedAgyRow(
+  result: Record<string, unknown>,
+  row: Record<string, unknown>,
+): { profile: boolean; result: Record<string, unknown> } {
+  return normalizeManagedAgyResult(
+    result,
+    typeof row.evidence === "string" ? row.evidence : null,
+    typeof row.submitted_intent_snapshot === "string" ? row.submitted_intent_snapshot : null,
+    {
+      requestId: String(row.request_id),
+      sessionId: String(row.session_id),
+      deviceId: typeof row.device_id === "string" ? row.device_id : null,
+    },
+  );
 }
 
 export function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {

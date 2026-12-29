@@ -15,6 +15,7 @@ import {
 export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
 type CompletionRow = {
   request_id: string;
+  device_id: string;
   phase: string;
   evidence: string | null;
   result: string | null;
@@ -54,7 +55,7 @@ export function observeManagedCommandCompletion(
     beginWrite(database);
     const rows = database
       .prepare(
-        "SELECT request_id,phase,evidence,result,submitted_intent_snapshot FROM managed_commands WHERE session_id=? " +
+        "SELECT request_id,device_id,phase,evidence,result,submitted_intent_snapshot FROM managed_commands WHERE session_id=? " +
           (requestId === null ? "" : "AND request_id=? ") +
           "AND (phase='dispatched' OR (phase='resolved' AND json_extract(result,'$.accepted')=1 AND json_extract(result,'$.completed') IS NOT 1))",
       )
@@ -106,6 +107,11 @@ export function observeManagedCommandCompletion(
           row.evidence ? JSON.parse(row.evidence) : null,
           submittedIntentSnapshot,
           terminalWitness,
+          {
+            requestId: row.request_id,
+            sessionId,
+            deviceId: row.device_id,
+          },
         );
       const held =
         row.phase === "resolved" && object(ack)

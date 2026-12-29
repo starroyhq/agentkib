@@ -40,7 +40,7 @@ import {
 import {
   installSubmittedIntentSnapshotGuard,
   failClosedManagedReplay,
-  normalizeManagedAgyResult,
+  normalizeManagedAgyRow,
   normalizeManagedStates,
   type ManagedCommandReplayRow,
 } from "./managed/submitted-intent-replay";
@@ -967,13 +967,7 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
-    const normalized = normalizeManagedAgyResult(
-      result,
-      typeof current.evidence === "string" ? current.evidence : null,
-      typeof current.submitted_intent_snapshot === "string"
-        ? current.submitted_intent_snapshot
-        : null,
-    );
+    const normalized = normalizeManagedAgyRow(result, current);
     const { profile: agyProfile, result: storedResult } = normalized;
     const { changes } = agyProfile
       ? database

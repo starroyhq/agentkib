@@ -400,6 +400,11 @@ export function recordAntigravityPromptTerminal(
       evidence,
       submittedIntentSnapshot,
       terminal,
+      {
+        requestId: claim.requestId,
+        sessionId: claim.sessionId,
+        deviceId: claim.deviceId,
+      },
     );
     const storedCompletionResult =
       completionResultValue.completed === true && !provenStoredCompletion

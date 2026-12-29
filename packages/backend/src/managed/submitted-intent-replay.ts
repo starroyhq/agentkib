@@ -133,12 +133,15 @@ export function submittedIntentSnapshotIsProven(value: unknown): boolean {
   );
 }
 
-function sameOptionalField(
+function sameRequiredField(
   left: Record<string, unknown>,
   right: Record<string, unknown>,
   key: string,
 ): boolean {
-  return left[key] === undefined || right[key] === undefined || left[key] === right[key];
+  const leftValue = left[key];
+  const rightValue = right[key];
+  if (leftValue === undefined || rightValue === undefined) return false;
+  return leftValue === rightValue;
 }
 
 /**
@@ -267,15 +270,15 @@ export function isProvenAgySendCompletion(
   for (const key of [
     "operation",
     "fingerprint",
-    "requestId",
-    "sessionId",
+    ...(operation === "send" || operation === "settings"
+      ? ["requestId", "sessionId", "deviceId"]
+      : []),
     "workspaceId",
-    "deviceId",
     "runtimeBootId",
   ])
-    if (!sameOptionalField(snapshot, target, key) || !sameOptionalField(snapshot, evidence, key)) {
-      return false;
-    }
+    if (!sameRequiredField(snapshot, evidence, key)) return false;
+  for (const key of ["sessionId", "workspaceId", "deviceId", "runtimeBootId"])
+    if (!sameRequiredField(snapshot, target, key)) return false;
   if (operation === "worker-restart") return true;
   const terminal = evidence.agyPromptTerminal ?? terminalWitness;
   const terminalRecord =

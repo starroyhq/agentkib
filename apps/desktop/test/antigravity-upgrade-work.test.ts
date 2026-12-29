@@ -75,6 +75,10 @@ function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>
   const requestId = randomUUID();
   const evidence = {
     operation: "send",
+    requestId,
+    sessionId: f.binding.sessionId,
+    deviceId: "device",
+    fingerprint: requestId,
     executionMode: "antigravity-acp-managed",
     runtimeBootId: "old-boot",
     workspaceId: f.binding.workspaceId,

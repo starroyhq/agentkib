@@ -321,6 +321,10 @@ describe("managed command receipt retention", () => {
     });
     const evidence = (requestId: string) => ({
       operation: "send",
+      requestId,
+      sessionId: "agy-session",
+      deviceId: "agy-device",
+      fingerprint: `fingerprint-${requestId}`,
       executionMode: "antigravity-acp-managed",
       workspaceId: "agy-workspace",
       runtimeBootId: "agy-boot",
@@ -417,6 +421,10 @@ describe("managed command receipt retention", () => {
     const workerId = "cancelled-worker";
     const facts = {
       operation: "send",
+      requestId,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
       executionMode: "antigravity-acp-managed",
       workspaceId: "worker-workspace",
       runtimeBootId: "worker-boot",
@@ -619,6 +627,10 @@ describe("managed command receipt retention", () => {
     const id = ids[1]!;
     const facts = {
       operation: "send",
+      requestId: id,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
       executionMode: "antigravity-acp-managed",
       nativeId: "native-future",
       workspaceId: "workspace-a",
@@ -848,11 +860,16 @@ describe("managed command receipt retention", () => {
     const id = ids[1]!;
     const facts = {
       operation: "send",
+      requestId: id,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
       executionMode: "antigravity-acp-managed",
       workspaceId: "workspace-a",
       runtimeBootId: "boot-a",
       nativeId: "native-observe-proof",
     };
+    const factsFor = (requestId: string) => ({ ...facts, requestId });
     const snapshot = {
       version: 1,
       operation: "send",
@@ -876,7 +893,7 @@ describe("managed command receipt retention", () => {
       observedAt: 1,
     };
     const prepare = (requestId: string) => {
-      claimManagedCommand(dir, requestId, "session", "fingerprint", "dev-a", facts, {
+      claimManagedCommand(dir, requestId, "session", "fingerprint", "dev-a", factsFor(requestId), {
         ...snapshot,
         intentId: requestId,
         requestId,
@@ -924,7 +941,7 @@ describe("managed command receipt retention", () => {
         dir,
         "session",
         { permitMissingRequestId: false },
-        facts,
+        factsFor(completedId),
         {
           accepted: true,
           completed: true,
@@ -1064,6 +1081,88 @@ describe("managed command receipt retention", () => {
       completed: false,
       controlOutcome: "unknown",
     });
+  });
+
+  it.each([
+    "missing-evidence-fingerprint",
+    "wrong-request",
+    "wrong-session",
+    "wrong-device",
+  ] as const)("rejects a completed AGY send when the binding field is %s", (variant) => {
+    const { dir, file } = fixture();
+    const id = ids[5]!;
+    const fingerprint = "binding-fingerprint";
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "binding-workspace",
+      runtimeBootId: "binding-boot",
+      nativeId: "binding-native",
+      ...(variant !== "missing-evidence-fingerprint" && { fingerprint }),
+      requestId: variant === "wrong-request" ? "other-request" : id,
+      sessionId: variant === "wrong-session" ? "other-session" : "binding-session",
+      deviceId: variant === "wrong-device" ? "other-device" : "binding-device",
+      agyPromptTerminal: { outcome: "completed", rpcId: "binding-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint,
+      sessionId: "binding-session",
+      workspaceId: "binding-workspace",
+      deviceId: "binding-device",
+      runtimeBootId: "binding-boot",
+      targetIdentity: {
+        sessionId: "binding-session",
+        workspaceId: "binding-workspace",
+        deviceId: "binding-device",
+        runtimeBootId: "binding-boot",
+        nativeId: "binding-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(
+      dir,
+      id,
+      "binding-session",
+      fingerprint,
+      "binding-device",
+      evidence,
+      snapshot,
+    );
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "binding-session",
+      runtimeBootId: "binding-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
   });
 
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {

@@ -81,6 +81,7 @@ export function claimAntigravityCreate(
   const claimId = `antigravity-create:${requestId}`;
   const evidence = {
     operation: "create",
+    fingerprint,
     workspaceId,
     runtimeBootId: host.runtimeBootId,
     executionMode: ANTIGRAVITY_EXECUTION_MODE,

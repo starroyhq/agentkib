@@ -52,11 +52,13 @@ export async function restartSharedAntigravityWorker(
   const fingerprint = controlReceiptFingerprint(stableJson(request));
   const evidence = {
     operation: "worker-restart",
+    fingerprint,
     workspaceId,
     runtimeBootId,
     expectedRevision,
     executionMode: "antigravity-acp-managed",
     ...antigravityRecoveryEvidence(record),
+    cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
   };
   const submittedIntentSnapshot = {
     version: 1,

@@ -185,6 +185,10 @@ export function claimAntigravityControl(
   };
   const evidence = {
     operation: request.operation,
+    requestId,
+    sessionId,
+    deviceId,
+    fingerprint,
     workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
     runtimeBootId: host.runtimeBootId,
     expectedRevision: request.expectedRevision,
@@ -193,6 +197,7 @@ export function claimAntigravityControl(
     executionMode: "antigravity-acp-managed",
     ...(scheduledControlAuthority(requestId) && { serialQueueBound: true }),
     ...antigravityRecoveryEvidence(record),
+    cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
     ...(scheduledControlAuthority(requestId) && {
       cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
     }),

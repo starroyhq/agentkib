@@ -13,6 +13,7 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "../../managed/submitted-intent-state";
+import { isProvenAgySendCompletion } from "../../managed/submitted-intent-replay";
 
 export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
 
@@ -332,7 +333,7 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id,result FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        "SELECT request_id,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
       )
       .get(
         claim.requestId,
@@ -386,7 +387,33 @@ export function recordAntigravityPromptTerminal(
       previousResult,
       cancelledWithPendingDerived,
     );
-    const settleCompletion = completionProven && evidence.operation === "send";
+    let submittedIntentSnapshot: unknown;
+    try {
+      submittedIntentSnapshot = owner.submitted_intent_snapshot
+        ? JSON.parse(String(owner.submitted_intent_snapshot))
+        : null;
+    } catch {
+      submittedIntentSnapshot = null;
+    }
+    const provenStoredCompletion = isProvenAgySendCompletion(
+      completionResultValue,
+      evidence,
+      submittedIntentSnapshot,
+      terminal,
+    );
+    const storedCompletionResult =
+      completionResultValue.completed === true && !provenStoredCompletion
+        ? {
+            ...completionResultValue,
+            accepted: false,
+            completed: false,
+            completionObserved: false,
+            controlOutcome: "unknown",
+            reason: "submitted-intent-unproven",
+          }
+        : completionResultValue;
+    const settleCompletion =
+      storedCompletionResult.completed === true && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [
       current.binding.sessionId,
       claim,
@@ -431,9 +458,9 @@ export function recordAntigravityPromptTerminal(
       .run(
         JSON.stringify(terminal),
         originalDatabase,
-        JSON.stringify(completionResultValue),
-        submittedPreservationState(completionResultValue),
-        submittedSettlementState(completionResultValue),
+        JSON.stringify(storedCompletionResult),
+        submittedPreservationState(storedCompletionResult),
+        submittedSettlementState(storedCompletionResult),
         claim.requestId,
         claim.sessionId,
         claim.deviceId ?? "",

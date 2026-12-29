@@ -1,0 +1,13 @@
+
+ RUN  v5.0.5 /Users/kouzen/Documents/data/agentkib/apps/desktop
+
+-------stderr | test/acp-native-launch.test.ts > ACP launch boundary > forwards D4 write observations through the production shared host
+Antigravity shutdown: shared process retirement unconfirmed
+
+·---·----------------
+
+ Test Files  1 passed (1)
+      Tests  2 passed | 26 skipped (28)
+   Start at  21:05:09
+   Duration  2.93s (tests 89%, transform 6%, import 5%)
+

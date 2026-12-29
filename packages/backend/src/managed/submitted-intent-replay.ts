@@ -122,6 +122,7 @@ export function isProvenAgySendCompletion(
   result: unknown,
   evidence: unknown,
   submittedIntentSnapshot: unknown,
+  terminalWitness?: unknown,
 ): boolean {
   if (!isAgyManagedProfileEvidence(evidence)) return true;
   if (evidence.operation !== "send") return true;
@@ -135,7 +136,7 @@ export function isProvenAgySendCompletion(
     !submittedIntentSnapshotIsProven(submittedIntentSnapshot)
   )
     return false;
-  const terminal = evidence.agyPromptTerminal;
+  const terminal = evidence.agyPromptTerminal ?? terminalWitness;
   const terminalRecord =
     terminal && typeof terminal === "object" && !Array.isArray(terminal)
       ? (terminal as Record<string, unknown>)

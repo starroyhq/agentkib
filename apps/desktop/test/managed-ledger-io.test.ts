@@ -835,6 +835,112 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("requires proof when the production observation writer completes an AGY send", () => {
+    const { dir, file } = fixture();
+    const id = ids[1]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+      nativeId: "native-observe-proof",
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      sessionId: "session",
+      workspaceId: "workspace-a",
+      deviceId: "dev-a",
+      runtimeBootId: "boot-a",
+      targetIdentity: { sessionId: "session", workspaceId: "workspace-a" },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    const prepare = (requestId: string) => {
+      claimManagedCommand(dir, requestId, "session", "fingerprint", "dev-a", facts, {
+        ...snapshot,
+        intentId: requestId,
+        requestId,
+        attemptId: requestId,
+      });
+      finishManagedCommand(dir, requestId, { accepted: true, completed: false, requestId });
+    };
+    prepare(id);
+    const observe = (terminalWitness?: Record<string, unknown>) =>
+      observeManagedCommandCompletion(
+        dir,
+        "session",
+        { permitMissingRequestId: false },
+        facts,
+        {
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+          requestId: id,
+        },
+        terminalWitness,
+      );
+    observe();
+    const held = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            held.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      held.close();
+    }
+    const completedId = ids[2]!;
+    prepare(completedId);
+    const completeWithWitness = () =>
+      observeManagedCommandCompletion(
+        dir,
+        "session",
+        { permitMissingRequestId: false },
+        facts,
+        {
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+          requestId: completedId,
+        },
+        { outcome: "completed", rpcId: "observe-terminal", at: 2 },
+      );
+    completeWithWitness();
+    const completed = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            completed
+              .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+              .get(completedId)?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      });
+    } finally {
+      completed.close();
+    }
+  });
+
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();
     const id = ids[6]!;

@@ -80,6 +80,7 @@ export function observeManagedCommandCompletion(
   capabilities: ManagedCompletionCapabilities,
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
+  terminalWitness?: Record<string, unknown>,
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) return;
@@ -92,6 +93,7 @@ export function observeManagedCommandCompletion(
       expectedEvidence,
       result,
       beginManagedLedgerWrite,
+      terminalWitness,
     );
   } finally {
     database.close();

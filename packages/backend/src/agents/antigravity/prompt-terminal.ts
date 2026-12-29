@@ -290,6 +290,7 @@ export function recordAntigravityPromptTerminal(
           terminalProvesCompletion,
         ),
       },
+      terminal,
     );
     notifyD4ReceiptObserver({
       source: "prompt-terminal",

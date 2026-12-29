@@ -15346,3 +15346,41 @@ it("rolls back repair settlement when an unpermitted lead write fails in its tri
     f.writes.slice(beforeClose).filter(({ params }) => params.sessionId === f.nativeId(sessionId)),
   ).toEqual([]);
 });
+
+it("REVIEW r3 rejects a production terminal when the submitted snapshot is missing", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  const sent = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "r3 missing snapshot production probe",
+  });
+  expect(sent).toMatchObject({ accepted: true, completed: false });
+  const db = openManagedLedger(f.data, true)!;
+  db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_immutable");
+  db.prepare("UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?").run(
+    requestId,
+  );
+  db.close();
+  await f.finishTurn(created.sessionId);
+  const read = openManagedLedger(f.data, false)!;
+  const row = read
+    .prepare(
+      "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+    )
+    .get(requestId) as Record<string, unknown>;
+  read.close();
+  console.log("REVIEW1293_PROD_MISSING_SNAPSHOT", row);
+  expect(JSON.parse(String(row.result))).toMatchObject({
+    completed: false,
+    controlOutcome: "unknown",
+  });
+});

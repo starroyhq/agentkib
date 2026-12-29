@@ -7,7 +7,10 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "../managed/submitted-intent-state";
-import { isAgyManagedProfileEvidence } from "../managed/submitted-intent-replay";
+import {
+  isAgyManagedProfileEvidence,
+  isProvenAgySendCompletion,
+} from "../managed/submitted-intent-replay";
 
 export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
 type CompletionRow = {
@@ -15,6 +18,7 @@ type CompletionRow = {
   phase: string;
   evidence: string | null;
   result: string | null;
+  submitted_intent_snapshot: string | null;
 };
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -41,6 +45,7 @@ export function observeManagedCommandCompletion(
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
   beginWrite: (database: DatabaseSync) => void,
+  terminalWitness?: Record<string, unknown>,
 ): void {
   if (typeof expectedEvidence.executionMode !== "string" || !expectedEvidence.executionMode) return;
   const requestId = requestIdOf(result);
@@ -49,7 +54,7 @@ export function observeManagedCommandCompletion(
     beginWrite(database);
     const rows = database
       .prepare(
-        "SELECT request_id,phase,evidence,result FROM managed_commands WHERE session_id=? " +
+        "SELECT request_id,phase,evidence,result,submitted_intent_snapshot FROM managed_commands WHERE session_id=? " +
           (requestId === null ? "" : "AND request_id=? ") +
           "AND (phase='dispatched' OR (phase='resolved' AND json_extract(result,'$.accepted')=1 AND json_extract(result,'$.completed') IS NOT 1))",
       )
@@ -81,6 +86,14 @@ export function observeManagedCommandCompletion(
         ack = null;
       }
       let agyManaged = false;
+      let submittedIntentSnapshot: unknown;
+      try {
+        submittedIntentSnapshot = row.submitted_intent_snapshot
+          ? JSON.parse(row.submitted_intent_snapshot)
+          : null;
+      } catch {
+        submittedIntentSnapshot = null;
+      }
       try {
         agyManaged = isAgyManagedProfileEvidence(row.evidence ? JSON.parse(row.evidence) : null);
       } catch {
@@ -88,21 +101,14 @@ export function observeManagedCommandCompletion(
       }
       const provenCompletion =
         !agyManaged ||
-        (result.accepted === true &&
-          result.completed === true &&
-          result.completionObserved !== false &&
-          result.controlOutcome !== "unknown");
-      const completed = provenCompletion
-        ? {
-            ...(row.phase === "resolved" && object(ack)
-              ? ack
-              : { ...result, requestId: row.request_id }),
-            accepted: true,
-            completed: true,
-            completionObserved: true,
-            controlOutcome: "accepted",
-          }
-        : row.phase === "resolved" && object(ack)
+        isProvenAgySendCompletion(
+          result,
+          row.evidence ? JSON.parse(row.evidence) : null,
+          submittedIntentSnapshot,
+          terminalWitness,
+        );
+      const held =
+        row.phase === "resolved" && object(ack)
           ? {
               ...ack,
               ...((result.controlOutcome === "unknown" ||
@@ -117,6 +123,26 @@ export function observeManagedCommandCompletion(
               }),
             }
           : { ...result, requestId: row.request_id };
+      const completed = provenCompletion
+        ? {
+            ...(row.phase === "resolved" && object(ack)
+              ? ack
+              : { ...result, requestId: row.request_id }),
+            accepted: true,
+            completed: true,
+            completionObserved: true,
+            controlOutcome: "accepted",
+          }
+        : agyManaged && result.controlOutcome !== "cancelled"
+          ? {
+              ...held,
+              accepted: false,
+              completed: false,
+              completionObserved: false,
+              controlOutcome: "unknown",
+              reason: result.reason ?? "submitted-intent-unproven",
+            }
+          : held;
       if (replayQueueEffectReceipt(row, completed)) continue;
       authorizeQueueEvidenceWrite("settle", row.request_id, row.request_id, [
         sessionId,

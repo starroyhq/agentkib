@@ -291,6 +291,118 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("trusts only complete AGY send evidence during production restart reconciliation", () => {
+    const { dir, file } = fixture();
+    const provenId = ids[0]!;
+    const missingObservationId = ids[1]!;
+    const missingSnapshotId = ids[2]!;
+    const snapshot = (requestId: string) => ({
+      version: 1,
+      operation: "send",
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      sessionId: "agy-session",
+      workspaceId: "agy-workspace",
+      deviceId: "agy-device",
+      runtimeBootId: "agy-boot",
+      targetIdentity: { sessionId: "agy-session", workspaceId: "agy-workspace" },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    });
+    const evidence = (requestId: string) => ({
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "agy-workspace",
+      runtimeBootId: "agy-boot",
+      nativeId: "agy-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: requestId, at: 1 },
+    });
+    for (const [requestId, withSnapshot] of [
+      [provenId, true],
+      [missingObservationId, true],
+      [missingSnapshotId, false],
+    ] as const) {
+      claimManagedCommand(
+        dir,
+        requestId,
+        "agy-session",
+        `fingerprint-${requestId}`,
+        "agy-device",
+        evidence(requestId),
+        withSnapshot ? snapshot(requestId) : undefined,
+      );
+      finishManagedCommand(dir, requestId, {
+        accepted: true,
+        completed: true,
+        ...(requestId !== missingObservationId && { completionObserved: true }),
+        controlOutcome: "accepted",
+        requestId,
+      });
+    }
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    for (const requestId of [provenId, missingObservationId, missingSnapshotId])
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(requestId, "agy-session", "unknown");
+    // Recreate the two older self-reported-complete rows that predate the
+    // proof requirement. The production restart entry must repair them.
+    for (const requestId of [missingObservationId, missingSnapshotId])
+      database
+        .prepare(
+          "UPDATE managed_commands SET phase='resolved',result=?,ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed' WHERE request_id=?",
+        )
+        .run(
+          JSON.stringify({
+            accepted: true,
+            completed: true,
+            ...(requestId === missingSnapshotId && { completionObserved: true }),
+            controlOutcome: "accepted",
+            requestId,
+          }),
+          requestId,
+        );
+    database.close();
+
+    const dispatchLedger = new WorkerDispatchLedger(new LeadRegistry(dir, "proof-restart"));
+    dispatchLedger.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      const rows = read
+        .prepare(
+          "SELECT request_id,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id IN (?,?,?) ORDER BY request_id",
+        )
+        .all(provenId, missingObservationId, missingSnapshotId) as Array<Record<string, unknown>>;
+      const byId = new Map(rows.map((row) => [row.request_id, row]));
+      expect(byId.get(provenId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      for (const requestId of [missingObservationId, missingSnapshotId]) {
+        expect(byId.get(requestId)).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(byId.get(requestId)?.result))).toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          workerUnknownPreserved: true,
+        });
+      }
+    } finally {
+      read.close();
+    }
+  });
+
   it("keeps a cancelled terminal out of restart unknown reconciliation", () => {
     const { dir, file } = fixture();
     const requestId = ids[1]!;

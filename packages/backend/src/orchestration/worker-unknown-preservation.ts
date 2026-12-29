@@ -4,6 +4,7 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
+import { isProvenAgySendCompletion } from "../managed/submitted-intent-replay";
 
 export type WorkerUnknownState = "unknown-unproven" | "unknown-fenced";
 
@@ -44,10 +45,14 @@ function unknownResult(current: JsonRecord, reason: string | undefined, now: num
 
 function isSettledTerminal(
   result: JsonRecord,
+  evidence: JsonRecord,
+  submittedIntentSnapshot: unknown,
   ledgerRowState: string | null | undefined,
   settlementState: string | null | undefined,
 ): boolean {
-  if (settlementState === "completed" || settlementState === "rejected") return true;
+  if (settlementState === "rejected") return true;
+  if (settlementState === "completed")
+    return isProvenAgySendCompletion(result, evidence, submittedIntentSnapshot);
   if (settlementState === "withheld" || result.controlOutcome === "unknown") return false;
   if (ledgerRowState !== "resolved") return false;
   if (
@@ -271,7 +276,7 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
       )
       .all() as Array<{ requestId: string; workerId: string }>;
     const readCommand = database.prepare(
-      "SELECT phase,result,ledger_row_state,preservation_state,settlement_state " +
+      "SELECT phase,result,evidence,submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state " +
         "FROM managed_commands WHERE request_id=?",
     );
     const readSequence = database.prepare(
@@ -279,7 +284,7 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
     );
     const update = database.prepare(
       "UPDATE managed_commands SET phase=?,result=?,ledger_row_state=?,preservation_state=?,settlement_state=? " +
-        "WHERE request_id=? AND COALESCE(settlement_state,'pending') NOT IN ('completed','rejected')",
+        "WHERE request_id=?",
     );
     let changed = 0;
     for (const row of rows) {
@@ -287,6 +292,8 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
         | {
             phase: string | null;
             result: string | null;
+            evidence: string | null;
+            submitted_intent_snapshot: string | null;
             ledger_row_state?: string | null;
             preservation_state?: string | null;
             settlement_state?: string | null;
@@ -294,7 +301,25 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
         | undefined;
       if (!command) continue;
       const current = record(command.result);
-      if (isSettledTerminal(current, command.ledger_row_state, command.settlement_state)) continue;
+      const currentEvidence = record(command.evidence);
+      let submittedIntentSnapshot: unknown;
+      try {
+        submittedIntentSnapshot = command.submitted_intent_snapshot
+          ? JSON.parse(command.submitted_intent_snapshot)
+          : null;
+      } catch {
+        submittedIntentSnapshot = null;
+      }
+      if (
+        isSettledTerminal(
+          current,
+          currentEvidence,
+          submittedIntentSnapshot,
+          command.ledger_row_state,
+          command.settlement_state,
+        )
+      )
+        continue;
       const derived = stateForBinding(database, row.workerId);
       const sequence = Number(readSequence.get(row.workerId)?.sequence ?? 0);
       const classified = classifyReconciledUnknown(

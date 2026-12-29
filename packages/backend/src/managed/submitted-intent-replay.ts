@@ -117,6 +117,72 @@ export function submittedIntentSnapshotIsProven(value: unknown): boolean {
   );
 }
 
+/** A send completion is trusted only with its terminal witness and intent snapshot. */
+export function isProvenAgySendCompletion(
+  result: unknown,
+  evidence: unknown,
+  submittedIntentSnapshot: unknown,
+): boolean {
+  if (!isAgyManagedProfileEvidence(evidence)) return true;
+  if (evidence.operation !== "send") return true;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const stored = result as Record<string, unknown>;
+  if (
+    stored.accepted !== true ||
+    stored.completed !== true ||
+    stored.completionObserved !== true ||
+    stored.controlOutcome !== "accepted" ||
+    !submittedIntentSnapshotIsProven(submittedIntentSnapshot)
+  )
+    return false;
+  const terminal = evidence.agyPromptTerminal;
+  const terminalRecord =
+    terminal && typeof terminal === "object" && !Array.isArray(terminal)
+      ? (terminal as Record<string, unknown>)
+      : undefined;
+  return typeof terminalRecord?.outcome === "string" && terminalRecord.outcome.length > 0;
+}
+
+export function normalizeAgyCompletionResult(
+  result: Record<string, unknown>,
+  evidence: unknown,
+  submittedIntentSnapshot: unknown,
+): Record<string, unknown> {
+  if (
+    result.completed !== true ||
+    isProvenAgySendCompletion(result, evidence, submittedIntentSnapshot)
+  )
+    return result;
+  return {
+    ...result,
+    accepted: false,
+    completed: false,
+    completionObserved: false,
+    controlOutcome: "unknown",
+    reason: "submitted-intent-unproven",
+  };
+}
+
+export function normalizeManagedAgyResult(
+  result: Record<string, unknown>,
+  evidenceJson: string | null | undefined,
+  snapshotJson: string | null | undefined,
+): { profile: boolean; result: Record<string, unknown> } {
+  let evidence: unknown = null;
+  let snapshot: unknown = null;
+  try {
+    evidence = evidenceJson ? JSON.parse(evidenceJson) : null;
+    snapshot = snapshotJson ? JSON.parse(snapshotJson) : null;
+  } catch {
+    return { profile: false, result };
+  }
+  const profile = isAgyManagedProfileEvidence(evidence);
+  return {
+    profile,
+    result: profile ? normalizeAgyCompletionResult(result, evidence, snapshot) : result,
+  };
+}
+
 export function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {
   database.exec(`
     CREATE TRIGGER IF NOT EXISTS managed_commands_submitted_intent_snapshot_immutable

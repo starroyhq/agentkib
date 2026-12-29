@@ -10158,6 +10158,76 @@ it("settles a successful shared prompt terminal into its receipt and ledger stat
   });
 });
 
+it("keeps a dispatched AGY command withheld when its terminal arrives after owner death", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const request = await sendSharedFixture(f.web, created.sessionId);
+  expect(request).toMatchObject({ accepted: true, completed: false });
+
+  const terminalObserved = Promise.withResolvers<void>();
+  const persistTerminal = promptTerminal.recordAntigravityPromptTerminal;
+  let lateArgs: Parameters<typeof promptTerminal.recordAntigravityPromptTerminal> | undefined;
+  const terminalSpy = vi
+    .spyOn(promptTerminal, "recordAntigravityPromptTerminal")
+    .mockImplementation((...args) => {
+      lateArgs = args;
+      terminalObserved.resolve();
+    });
+  await f.finishTurn(created.sessionId);
+  await terminalObserved.promise;
+  terminalSpy.mockRestore();
+  expect(lateArgs).toBeDefined();
+
+  await f.web.closeAsync();
+  f.confirmExit();
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+
+  const lease = f.readSlotLease();
+  if (lease?.state === "active") expect(retireSharedSlotLease(f.data, lease)).toBe(true);
+  lateArgs![4] = restarted.web.antigravitySessionProvider().host.runtimeBootId;
+  expect(lateArgs![4]).toBeTypeOf("string");
+  expect(lateArgs![1].evidence).toContain("runtimeBootId");
+  expect(JSON.parse(lateArgs![1].evidence).runtimeBootId).not.toBe(lateArgs![4]);
+  persistTerminal(...lateArgs!);
+  const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const row = database
+      .prepare(
+        `SELECT phase,result,ledger_row_state,preservation_state,settlement_state,evidence
+           FROM managed_commands WHERE request_id=?`,
+      )
+      .get(request.requestId) as Record<string, unknown>;
+    expect(row).toMatchObject({
+      // The control return may already close the ledger row's lifecycle. Its
+      // business settlement must remain fenced regardless of that lifecycle state.
+      phase: "dispatched",
+      ledger_row_state: "dispatched",
+      preservation_state: "unknown-fenced",
+      settlement_state: "withheld",
+    });
+    expect(JSON.parse(String(row.result))).toMatchObject({
+      accepted: false,
+      completed: false,
+      completionObserved: false,
+      controlOutcome: "unknown",
+      reason: "owner-death-late-terminal",
+    });
+    expect(JSON.parse(String(row.evidence))).toMatchObject({
+      agyLateTerminalObserved: true,
+      agyLateTerminal: { outcome: "completed" },
+    });
+  } finally {
+    database.close();
+  }
+});
+
 it.each([
   "single cold",
   "first cold",
@@ -12783,7 +12853,7 @@ it.each(
       device_id: dispatch.deviceId,
       phase: "resolved",
     });
-      expect(originalReceipt).toMatchObject({
+    expect(originalReceipt).toMatchObject({
       found: true,
       status: "accepted",
       requestId: dispatch.requestId,

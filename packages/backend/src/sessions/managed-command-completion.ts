@@ -16,6 +16,7 @@ export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
 type CompletionRow = {
   request_id: string;
   device_id: string;
+  fingerprint: string;
   phase: string;
   evidence: string | null;
   result: string | null;
@@ -24,6 +25,10 @@ type CompletionRow = {
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(value: unknown, key: string): string | undefined {
+  return object(value) && typeof value[key] === "string" ? value[key] : undefined;
 }
 
 function requestIdOf(result: Record<string, unknown>): string | null | "invalid" {
@@ -55,7 +60,7 @@ export function observeManagedCommandCompletion(
     beginWrite(database);
     const rows = database
       .prepare(
-        "SELECT request_id,device_id,phase,evidence,result,submitted_intent_snapshot FROM managed_commands WHERE session_id=? " +
+        "SELECT request_id,device_id,fingerprint,phase,evidence,result,submitted_intent_snapshot FROM managed_commands WHERE session_id=? " +
           (requestId === null ? "" : "AND request_id=? ") +
           "AND (phase='dispatched' OR (phase='resolved' AND json_extract(result,'$.accepted')=1 AND json_extract(result,'$.completed') IS NOT 1))",
       )
@@ -87,6 +92,7 @@ export function observeManagedCommandCompletion(
         ack = null;
       }
       let agyManaged = false;
+      let parsedEvidence: unknown = null;
       let submittedIntentSnapshot: unknown;
       try {
         submittedIntentSnapshot = row.submitted_intent_snapshot
@@ -96,7 +102,8 @@ export function observeManagedCommandCompletion(
         submittedIntentSnapshot = null;
       }
       try {
-        agyManaged = isAgyManagedProfileEvidence(row.evidence ? JSON.parse(row.evidence) : null);
+        parsedEvidence = row.evidence ? JSON.parse(row.evidence) : null;
+        agyManaged = isAgyManagedProfileEvidence(parsedEvidence);
       } catch {
         agyManaged = false;
       }
@@ -104,13 +111,19 @@ export function observeManagedCommandCompletion(
         !agyManaged ||
         isProvenAgySendCompletion(
           result,
-          row.evidence ? JSON.parse(row.evidence) : null,
+          parsedEvidence,
           submittedIntentSnapshot,
           terminalWitness,
           {
             requestId: row.request_id,
             sessionId,
             deviceId: row.device_id,
+            fingerprint: row.fingerprint,
+            operation: stringField(parsedEvidence, "operation"),
+            workspaceId: stringField(parsedEvidence, "workspaceId"),
+            runtimeBootId: stringField(parsedEvidence, "runtimeBootId"),
+            nativeId: stringField(parsedEvidence, "nativeId"),
+            physicalLibraryIdentity: stringField(parsedEvidence, "cliDatabaseIdentity"),
           },
         );
       const held =

@@ -90,6 +90,8 @@ export function claimAntigravityCreate(
     intentId: request.requestId,
     requestId,
     attemptId: request.requestId,
+    // The current protocol uses requestId as the canonical intent/attempt ID.
+    fingerprint,
     sessionId: claimId,
     workspaceId,
     deviceId,
@@ -101,6 +103,7 @@ export function claimAntigravityCreate(
       runtimeBootId: host.runtimeBootId,
       nativeId: null,
       physicalLibraryIdentity: null,
+      leaseGeneration: null,
     },
     source: "antigravity-managed-create",
     productionEntry: "session-provider.create",

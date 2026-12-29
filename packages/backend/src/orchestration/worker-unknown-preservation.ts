@@ -49,10 +49,17 @@ function isSettledTerminal(
   submittedIntentSnapshot: unknown,
   ledgerRowState: string | null | undefined,
   settlementState: string | null | undefined,
+  rowIdentity?: Parameters<typeof isProvenAgySendCompletion>[4],
 ): boolean {
   if (settlementState === "rejected") return true;
   if (settlementState === "completed")
-    return isProvenAgySendCompletion(result, evidence, submittedIntentSnapshot);
+    return isProvenAgySendCompletion(
+      result,
+      evidence,
+      submittedIntentSnapshot,
+      undefined,
+      rowIdentity,
+    );
   if (settlementState === "withheld" || result.controlOutcome === "unknown") return false;
   if (ledgerRowState !== "resolved") return false;
   if (
@@ -276,7 +283,7 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
       )
       .all() as Array<{ requestId: string; workerId: string }>;
     const readCommand = database.prepare(
-      "SELECT phase,result,evidence,submitted_intent_snapshot,ledger_row_state,preservation_state,settlement_state " +
+      "SELECT phase,result,evidence,submitted_intent_snapshot,fingerprint,session_id,device_id,ledger_row_state,preservation_state,settlement_state " +
         "FROM managed_commands WHERE request_id=?",
     );
     const readSequence = database.prepare(
@@ -294,6 +301,9 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
             result: string | null;
             evidence: string | null;
             submitted_intent_snapshot: string | null;
+            fingerprint: string;
+            session_id: string;
+            device_id: string;
             ledger_row_state?: string | null;
             preservation_state?: string | null;
             settlement_state?: string | null;
@@ -317,6 +327,28 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
           submittedIntentSnapshot,
           command.ledger_row_state,
           command.settlement_state,
+          {
+            requestId: row.requestId,
+            sessionId: command.session_id,
+            deviceId: command.device_id,
+            fingerprint: command.fingerprint,
+            operation:
+              typeof currentEvidence.operation === "string" ? currentEvidence.operation : undefined,
+            workspaceId:
+              typeof currentEvidence.workspaceId === "string"
+                ? currentEvidence.workspaceId
+                : undefined,
+            runtimeBootId:
+              typeof currentEvidence.runtimeBootId === "string"
+                ? currentEvidence.runtimeBootId
+                : undefined,
+            nativeId:
+              typeof currentEvidence.nativeId === "string" ? currentEvidence.nativeId : undefined,
+            physicalLibraryIdentity:
+              typeof currentEvidence.cliDatabaseIdentity === "string"
+                ? currentEvidence.cliDatabaseIdentity
+                : undefined,
+          },
         )
       )
         continue;

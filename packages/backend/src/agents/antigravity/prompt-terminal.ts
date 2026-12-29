@@ -333,7 +333,7 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        "SELECT request_id,fingerprint,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
       )
       .get(
         claim.requestId,
@@ -404,6 +404,16 @@ export function recordAntigravityPromptTerminal(
         requestId: claim.requestId,
         sessionId: claim.sessionId,
         deviceId: claim.deviceId,
+        fingerprint: typeof owner.fingerprint === "string" ? owner.fingerprint : claim.fingerprint,
+        operation: typeof evidence.operation === "string" ? evidence.operation : undefined,
+        workspaceId: typeof evidence.workspaceId === "string" ? evidence.workspaceId : undefined,
+        runtimeBootId:
+          typeof evidence.runtimeBootId === "string" ? evidence.runtimeBootId : undefined,
+        nativeId: typeof evidence.nativeId === "string" ? evidence.nativeId : undefined,
+        physicalLibraryIdentity:
+          typeof evidence.cliDatabaseIdentity === "string"
+            ? evidence.cliDatabaseIdentity
+            : undefined,
       },
     );
     const storedCompletionResult =

@@ -13,7 +13,20 @@ export type ManagedCommandReplayRow = {
   settlement_state?: string | null;
 };
 
-const AGY_OPERATIONS = new Set(["send", "settings", "create", "antigravity-create"]);
+type AgyCompletionOperation =
+  | "send"
+  | "settings"
+  | "create"
+  | "antigravity-create"
+  | "worker-restart";
+
+const AGY_OPERATIONS = new Set<AgyCompletionOperation>([
+  "send",
+  "settings",
+  "create",
+  "antigravity-create",
+  "worker-restart",
+]);
 
 /**
  * The submitted-intent state machine is only for direct AGY managed work.
@@ -26,10 +39,11 @@ export function isAgyManagedProfileEvidence(value: unknown): value is Record<str
   return (
     evidence.executionMode === "antigravity-acp-managed" &&
     typeof evidence.operation === "string" &&
-    AGY_OPERATIONS.has(evidence.operation) &&
+    AGY_OPERATIONS.has(evidence.operation as AgyCompletionOperation) &&
     // Direct AGY entries carry a native/lease identity. Queue and orchestration
     // receipts may share the execution mode while using their own proof chain.
     (evidence.operation === "create" ||
+      evidence.operation === "worker-restart" ||
       typeof evidence.nativeId === "string" ||
       evidence.agyLease !== undefined ||
       typeof evidence.agyCreateSessionId === "string" ||
@@ -67,7 +81,7 @@ export function normalizeManagedStates(database: DatabaseSync): void {
     WHERE submitted_intent_snapshot IS NULL
       AND json_valid(evidence)
       AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
-      AND json_extract(evidence,'$.operation') IN ('send','settings','create','antigravity-create')
+      AND json_extract(evidence,'$.operation') IN ('send','settings','create','antigravity-create','worker-restart')
       AND (
         json_extract(evidence,'$.operation')='create' OR
         json_type(evidence,'$.nativeId')='text' OR
@@ -103,6 +117,8 @@ export function submittedIntentSnapshotIsProven(value: unknown): boolean {
     snapshot.requestId.length > 0 &&
     typeof snapshot.attemptId === "string" &&
     snapshot.attemptId.length > 0 &&
+    typeof snapshot.fingerprint === "string" &&
+    snapshot.fingerprint.length > 0 &&
     typeof snapshot.sessionId === "string" &&
     snapshot.sessionId.length > 0 &&
     typeof snapshot.source === "string" &&
@@ -117,7 +133,26 @@ export function submittedIntentSnapshotIsProven(value: unknown): boolean {
   );
 }
 
-/** A send completion is trusted only with its terminal witness and intent snapshot. */
+function sameOptionalField(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+  key: string,
+): boolean {
+  return left[key] === undefined || right[key] === undefined || left[key] === right[key];
+}
+
+/**
+ * Completion evidence matrix for the AGY managed operations.
+ *
+ * send       = accepted/completed + completionObserved + accepted outcome + prompt terminal
+ * settings   = accepted/completed + completionObserved + accepted outcome + appliesTo=next-turn
+ * create     = accepted/completed + completionObserved + accepted outcome + origin identity
+ * restart    = accepted/completed + completionObserved + accepted outcome + restart identity
+ *
+ * Every row still needs the same claim/snapshot binding. There is deliberately
+ * no non-send fast path: operation-specific evidence is selected here, then
+ * all production writers consume this one gate.
+ */
 export function isProvenAgySendCompletion(
   result: unknown,
   evidence: unknown,
@@ -127,14 +162,19 @@ export function isProvenAgySendCompletion(
     requestId: string;
     sessionId: string;
     deviceId?: string | null;
+    fingerprint?: string;
+    operation?: string;
     workspaceId?: string;
     runtimeBootId?: string;
     nativeId?: string;
     physicalLibraryIdentity?: string;
+    bindingHostId?: string;
+    slotId?: string;
+    leaseEpoch?: number;
   },
 ): boolean {
   if (!isAgyManagedProfileEvidence(evidence)) return true;
-  if (evidence.operation !== "send") return true;
+  const operation = evidence.operation as AgyCompletionOperation;
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
   const stored = result as Record<string, unknown>;
   if (
@@ -152,6 +192,13 @@ export function isProvenAgySendCompletion(
     sessionId: String(stored.sessionId ?? ""),
   };
   if (
+    snapshot.operation !== operation ||
+    (identity.operation !== undefined && identity.operation !== operation) ||
+    (typeof stored.operation === "string" && stored.operation !== operation) ||
+    (identity.fingerprint !== undefined && snapshot.fingerprint !== identity.fingerprint)
+  )
+    return false;
+  if (
     snapshot.requestId !== identity.requestId ||
     snapshot.intentId !== identity.requestId ||
     snapshot.attemptId !== identity.requestId ||
@@ -162,24 +209,87 @@ export function isProvenAgySendCompletion(
   )
     return false;
   if (
+    target.sessionId !== snapshot.sessionId ||
+    target.workspaceId !== snapshot.workspaceId ||
+    target.deviceId !== snapshot.deviceId ||
+    target.runtimeBootId !== snapshot.runtimeBootId
+  )
+    return false;
+  if (
     typeof evidence.workspaceId !== "string" ||
+    typeof evidence.runtimeBootId !== "string" ||
     snapshot.workspaceId !== evidence.workspaceId ||
     snapshot.runtimeBootId !== evidence.runtimeBootId ||
     (typeof stored.runtimeBootId === "string" && stored.runtimeBootId !== evidence.runtimeBootId) ||
-    (identity.nativeId !== undefined && target.nativeId !== identity.nativeId) ||
-    (typeof evidence.nativeId === "string" && target.nativeId !== evidence.nativeId) ||
+    (identity.nativeId !== undefined &&
+      operation !== "create" &&
+      operation !== "antigravity-create" &&
+      target.nativeId !== identity.nativeId) ||
+    (typeof evidence.nativeId === "string" &&
+      operation !== "create" &&
+      operation !== "antigravity-create" &&
+      target.nativeId !== evidence.nativeId) ||
     (typeof evidence.cliDatabaseIdentity === "string" &&
+      operation !== "create" &&
+      operation !== "antigravity-create" &&
       target.physicalLibraryIdentity !== evidence.cliDatabaseIdentity) ||
     (identity.physicalLibraryIdentity !== undefined &&
+      operation !== "create" &&
+      operation !== "antigravity-create" &&
       target.physicalLibraryIdentity !== identity.physicalLibraryIdentity)
   )
     return false;
+  const evidenceLease =
+    evidence.agyLease && typeof evidence.agyLease === "object" && !Array.isArray(evidence.agyLease)
+      ? (evidence.agyLease as Record<string, unknown>)
+      : undefined;
+  const snapshotLease =
+    target.leaseGeneration &&
+    typeof target.leaseGeneration === "object" &&
+    !Array.isArray(target.leaseGeneration)
+      ? (target.leaseGeneration as Record<string, unknown>)
+      : undefined;
+  if (evidenceLease) {
+    if (!snapshotLease && operation !== "create" && operation !== "antigravity-create")
+      return false;
+    if (snapshotLease)
+      for (const key of ["bindingHostId", "slotId", "leaseEpoch"])
+        if (snapshotLease[key] !== evidenceLease[key]) return false;
+    const leaseForIdentity = snapshotLease ?? evidenceLease;
+    if (
+      (identity.bindingHostId !== undefined &&
+        leaseForIdentity.bindingHostId !== identity.bindingHostId) ||
+      (identity.slotId !== undefined && leaseForIdentity.slotId !== identity.slotId) ||
+      (identity.leaseEpoch !== undefined && leaseForIdentity.leaseEpoch !== identity.leaseEpoch)
+    )
+      return false;
+  }
+  for (const key of [
+    "operation",
+    "fingerprint",
+    "requestId",
+    "sessionId",
+    "workspaceId",
+    "deviceId",
+    "runtimeBootId",
+  ])
+    if (!sameOptionalField(snapshot, target, key) || !sameOptionalField(snapshot, evidence, key)) {
+      return false;
+    }
+  if (operation === "worker-restart") return true;
   const terminal = evidence.agyPromptTerminal ?? terminalWitness;
   const terminalRecord =
     terminal && typeof terminal === "object" && !Array.isArray(terminal)
       ? (terminal as Record<string, unknown>)
       : undefined;
-  return typeof terminalRecord?.outcome === "string" && terminalRecord.outcome.length > 0;
+  if (operation === "send")
+    return typeof terminalRecord?.outcome === "string" && terminalRecord.outcome.length > 0;
+  if (operation === "settings") return stored.appliesTo === "next-turn";
+  // create/restart have no prompt terminal. Their successful production call
+  // is the terminal witness, while the common identity gate remains mandatory.
+  return (
+    operation === "create" || operation === "antigravity-create" || operation === "worker-restart"
+  );
 }
 
 export function normalizeAgyCompletionResult(
@@ -230,16 +340,42 @@ export function normalizeManagedAgyRow(
   result: Record<string, unknown>,
   row: Record<string, unknown>,
 ): { profile: boolean; result: Record<string, unknown> } {
-  return normalizeManagedAgyResult(
-    result,
-    typeof row.evidence === "string" ? row.evidence : null,
-    typeof row.submitted_intent_snapshot === "string" ? row.submitted_intent_snapshot : null,
-    {
+  let evidence: unknown = null;
+  let snapshot: unknown = null;
+  try {
+    evidence = typeof row.evidence === "string" ? JSON.parse(row.evidence) : null;
+    snapshot =
+      typeof row.submitted_intent_snapshot === "string"
+        ? JSON.parse(row.submitted_intent_snapshot)
+        : null;
+  } catch {
+    return { profile: false, result };
+  }
+  const profile = isAgyManagedProfileEvidence(evidence);
+  if (!profile) return { profile, result };
+  const record = evidence as Record<string, unknown>;
+  const lease =
+    record.agyLease && typeof record.agyLease === "object" && !Array.isArray(record.agyLease)
+      ? (record.agyLease as Record<string, unknown>)
+      : undefined;
+  return {
+    profile,
+    result: normalizeAgyCompletionResult(result, evidence, snapshot, {
       requestId: String(row.request_id),
       sessionId: String(row.session_id),
       deviceId: typeof row.device_id === "string" ? row.device_id : null,
-    },
-  );
+      fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : undefined,
+      operation: typeof record.operation === "string" ? record.operation : undefined,
+      workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : undefined,
+      runtimeBootId: typeof record.runtimeBootId === "string" ? record.runtimeBootId : undefined,
+      nativeId: typeof record.nativeId === "string" ? record.nativeId : undefined,
+      physicalLibraryIdentity:
+        typeof record.cliDatabaseIdentity === "string" ? record.cliDatabaseIdentity : undefined,
+      bindingHostId: typeof lease?.bindingHostId === "string" ? lease.bindingHostId : undefined,
+      slotId: typeof lease?.slotId === "string" ? lease.slotId : undefined,
+      leaseEpoch: typeof lease?.leaseEpoch === "number" ? lease.leaseEpoch : undefined,
+    }),
+  };
 }
 
 export function installSubmittedIntentSnapshotGuard(database: DatabaseSync): void {

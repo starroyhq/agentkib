@@ -1444,6 +1444,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       const result = {
         accepted: true,
         completed: request.operation === "settings",
+        completionObserved: request.operation === "settings",
+        controlOutcome: "accepted",
         ...(request.operation === "settings" ? { appliesTo: "next-turn" } : {}),
         sessionId: request.sessionId,
         requestId: request.requestId,

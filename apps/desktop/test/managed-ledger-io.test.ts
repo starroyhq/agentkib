@@ -302,11 +302,19 @@ describe("managed command receipt retention", () => {
       intentId: requestId,
       requestId,
       attemptId: requestId,
+      fingerprint: `fingerprint-${requestId}`,
       sessionId: "agy-session",
       workspaceId: "agy-workspace",
       deviceId: "agy-device",
       runtimeBootId: "agy-boot",
-      targetIdentity: { sessionId: "agy-session", workspaceId: "agy-workspace" },
+      targetIdentity: {
+        sessionId: "agy-session",
+        workspaceId: "agy-workspace",
+        deviceId: "agy-device",
+        runtimeBootId: "agy-boot",
+        nativeId: "agy-native",
+        physicalLibraryIdentity: null,
+      },
       source: "antigravity-managed-control",
       productionEntry: "session-provider.control",
       observedAt: 1,
@@ -851,6 +859,7 @@ describe("managed command receipt retention", () => {
       intentId: id,
       requestId: id,
       attemptId: id,
+      fingerprint: "fingerprint",
       sessionId: "session",
       workspaceId: "workspace-a",
       deviceId: "dev-a",
@@ -944,6 +953,46 @@ describe("managed command receipt retention", () => {
       });
     } finally {
       completed.close();
+    }
+  });
+
+  it("does not bypass the completion gate for a settings operation", () => {
+    const { dir, file } = fixture();
+    const id = ids[3]!;
+    claimManagedCommand(dir, id, "settings-session", "settings-fingerprint", "settings-device", {
+      operation: "settings",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "settings-workspace",
+      runtimeBootId: "settings-boot",
+      nativeId: "settings-native",
+    });
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "settings-session",
+      runtimeBootId: "settings-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+      appliesTo: "next-turn",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
     }
   });
 

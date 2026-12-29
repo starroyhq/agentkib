@@ -5,6 +5,7 @@
 ### English
 
 - **Antigravity shallow support**: the strict private path has verified launch, session creation, continuation, refusal, preservation, and evidence-proof stages. Physical identity mismatches are refused before a native prompt is written.
+- **Submitted intent snapshots**: if a managed submission cannot be resolved because its process exits unexpectedly, AgentKib preserves the original submitted intent and keeps it queryable. The intent is not resent automatically.
 - **Unknown send outcomes**: when AgentKib cannot prove whether a send was accepted, it keeps the original draft, request context, and receipt evidence for review instead of retrying automatically. Incomplete or mismatched receipts do not settle the request.
 - **Retired shared history**: verified persisted Antigravity history can be read after a shared owner retires, while unverifiable history fails closed.
 - **Queue and receipt protection**: receipt identity and runtime generation stay bound to the original request, preventing stale results from settling another attempt.
@@ -18,6 +19,7 @@
 ### 简体中文
 
 - **Antigravity 浅支持**：严格私有路径已完成启动、建会话、续聊、拒绝、保全和证据证明六阶段验收。物理身份不匹配会在写入原生 prompt 前被拒绝。
+- **提交意图快照**：托管提交因进程异常退出而无法确认结果时，AgentKib 会保留原始提交意图并支持查询，不会自动重发。
 - **发送结果未知时保全**：AgentKib 无法证明发送是否受理时，会保留原稿、请求上下文和回执证据供复核，不会自动重发。不完整或错配的回执不会结清请求。
 - **共享 owner 退出后的历史**：共享 owner 退出后，已核实的持久化 Antigravity 历史仍可读取，无法核实的历史会保持拒绝并安全收束。
 - **队列与回执保护**：回执身份和运行代次继续绑定原请求，过期结果不会结清另一笔尝试。
@@ -31,6 +33,7 @@
 ### 繁體中文
 
 - **Antigravity 淺支援**：嚴格私有路徑已完成啟動、建立對話、續聊、拒絕、保全與證據證明六階段驗收。實體身分不符會在寫入原生 prompt 前被拒絕。
+- **提交意圖快照**：託管提交因程序異常退出而無法確認結果時，AgentKib 會保留原始提交意圖並支援查詢，不會自動重送。
 - **傳送結果未知時保全**：AgentKib 無法證明傳送是否受理時，會保留原稿、請求上下文與回執證據供複核，不會自動重送。不完整或錯配的回執不會結清請求。
 - **共享 owner 退出後的歷史**：共享 owner 退出後，已核實的持久化 Antigravity 歷史仍可讀取，無法核實的歷史會拒絕並安全收束。
 - **佇列與回執保護**：回執身分與執行代次繼續綁定原請求，過期結果不會結清另一筆嘗試。
@@ -44,6 +47,7 @@
 ### 日本語
 
 - **Antigravity の浅いサポート**：厳格なプライベート経路で、起動、セッション作成、継続、拒否、保全、証拠確認の6段階を検証しました。物理 ID が一致しない場合は、ネイティブ prompt を書き込む前に拒否します。
+- **送信意図スナップショット**：管理対象の送信がプロセスの異常終了によって確定できない場合、AgentKib は元の送信意図を保持して照会できるようにします。意図を自動的に再送信することはありません。
 - **送信結果が不明な場合の保全**：送信が受理されたか確認できない場合、AgentKib は元の下書き、リクエストの文脈、レシートの証拠を保持し、自動再送しません。不完全または不一致のレシートは要求を確定しません。
 - **共有 owner 終了後の履歴**：共有 owner の終了後も、検証済みの永続化された Antigravity 履歴を読み取れます。検証できない履歴は fail-closed で扱います。
 - **キューとレシートの保護**：レシートの ID と実行世代を元のリクエストに結び付け、古い結果が別の試行を確定しないようにします。

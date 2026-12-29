@@ -97,8 +97,8 @@ import {
   assertAntigravityIdleControl,
   assertAntigravityOrdinaryAttachment,
   assertAntigravityUpgradeAdmission,
-  antigravityResumeBlocker,
 } from "./upgrade-work";
+import { assertSharedRunnerResumeAdmission } from "./shared-runner-admission";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import {
   recheckColdAntigravityWorker,
@@ -844,17 +844,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           cached.reloadBeforeNextTurn ||
           (operation === "send" && cached.launchRevision !== this.host.launchRevision?.()));
       if (binding?.storageScope === "shared-slot") {
-        const blocker = antigravityResumeBlocker(
+        assertSharedRunnerResumeAdmission(
           this.host,
           binding,
           cached.idleCliVersion.cliDatabaseIdentity ?? "",
           operation === "send" ? "send" : "read",
         );
-        if (
-          blocker &&
-          ["first-write-unverified", "native-store-unverified"].includes(blocker.reason)
-        )
-          throw new AcpUndispatchedError("control-outcome-unconfirmed");
       }
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) {
         return cached;

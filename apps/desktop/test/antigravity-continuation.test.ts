@@ -265,7 +265,12 @@ describe("Antigravity sessions run by AgentKib", () => {
     const requestId = randomUUID();
     const response = await send(first.runtimeBootId, first.revision, requestId);
     expect(response).toMatchObject({ accepted: true });
-    await expect(send(first.runtimeBootId, first.revision, requestId)).resolves.toEqual(response);
+    await expect(send(first.runtimeBootId, first.revision, requestId)).resolves.toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: "unknown",
+      requestId,
+    });
     expect(f.connect).toHaveBeenCalledOnce();
     const next = await f.live();
     expect(next.revision).toBe(first.revision + 1);

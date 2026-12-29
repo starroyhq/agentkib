@@ -146,6 +146,11 @@ function isAntigravityManagedRow(row: ManagedCommandReplayRow): boolean {
 
 export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId: string) {
   if (!isAntigravityManagedRow(row)) return;
+  // A prepared or dispatched row is still an in-flight admission. The public
+  // receipt keeps its existing accepted/in-progress projection until a
+  // terminal settlement is recorded. Fail-closed replay applies to resolved
+  // rows whose terminal evidence must be proven.
+  if (row.phase !== "resolved") return;
   const snapshot = row.submitted_intent_snapshot;
   const ledger = row.ledger_row_state;
   const preservation = row.preservation_state;

@@ -2899,8 +2899,8 @@ it.each(["authorization", "target writer", "prompt writer", "prompt trajectory"]
     if (refusal === "target writer") {
       writerOccupied = false;
       await expect(send()).resolves.toBe(false);
-      await expect(send()).resolves.toBe(false);
-      expect(receipt(f.root, reportId)).toMatchObject({ status: "accepted" });
+      await expect(send()).rejects.toThrow("control-outcome-unconfirmed");
+      expect(receipt(f.root, reportId)).toMatchObject({ status: "unknown" });
       expect(receipt(f.root, leadReportAttemptId(reportId, 1))).toMatchObject({ found: false });
       expect(lane.prompts().map(promptText)).toEqual(["Report"]);
       lane.finish(lane.prompts()[0]!.id);
@@ -5406,7 +5406,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
       await updated;
       expect(receipt(f.root, result.requestId)).toMatchObject({
-        status: "accepted",
+        status: "unknown",
         expectedRevision: before.revision,
       });
       expect(f.peers).toHaveLength(warm ? 2 : 1);
@@ -5479,7 +5479,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       expect(f.peers).toHaveLength(1);
       const lane = f.peer("test-worker");
       expect(lane.prompts().map(promptText)).toEqual([request.text]);
-      expect(receipt(f.root, request.requestId)).toMatchObject({ status: "accepted" });
+      expect(receipt(f.root, request.requestId)).toMatchObject({ status: "unknown" });
       lane.finish(lane.prompts()[0]!.id);
     },
   );

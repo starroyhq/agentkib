@@ -1,0 +1,36 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export const MANAGED_LEDGER_SCHEMA_VERSION = 1;
+
+type LedgerWrite = (database: DatabaseSync) => void;
+type Normalize = (database: DatabaseSync) => void;
+
+export function readManagedLedgerSchemaVersion(database: DatabaseSync): number | undefined {
+  return (database.prepare("PRAGMA user_version").get() as { user_version?: number }).user_version;
+}
+
+export function markManagedLedgerSchemaVersion(database: DatabaseSync): void {
+  database.exec(`PRAGMA user_version = ${MANAGED_LEDGER_SCHEMA_VERSION}`);
+}
+
+export function reconcileManagedLedgerSchema(
+  database: DatabaseSync,
+  originsPresent: boolean,
+  beginWrite: LedgerWrite,
+  normalize: Normalize,
+): void {
+  if (!originsPresent) {
+    beginWrite(database);
+    database.exec(
+      "CREATE TABLE managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));",
+    );
+    normalize(database);
+    markManagedLedgerSchemaVersion(database);
+    database.exec("COMMIT");
+  } else if (readManagedLedgerSchemaVersion(database) !== MANAGED_LEDGER_SCHEMA_VERSION) {
+    beginWrite(database);
+    normalize(database);
+    markManagedLedgerSchemaVersion(database);
+    database.exec("COMMIT");
+  }
+}

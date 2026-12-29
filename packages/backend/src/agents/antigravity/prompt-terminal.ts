@@ -214,8 +214,11 @@ export function recordAntigravityPromptTerminal(
         .prepare(
           `SELECT 1 FROM managed_commands
              WHERE session_id=? AND request_id<>?
-               AND (json_extract(evidence,'$.queueProofV1.previousRequestId')=?
-                 OR json_extract(evidence,'$.queueProofV1.originRequestId')=?)
+               AND (
+                 json_extract(evidence,'$.queueProofV1.previousRequestId')=?
+                 OR json_extract(evidence,'$.queueProofV1.originRequestId')=?
+                 OR (json_extract(result,'$.accepted')=1 AND json_extract(result,'$.completed') IS NOT 1)
+               )
                AND (phase<>'resolved' OR COALESCE(settlement_state,'pending') IN ('pending','withheld'))
              LIMIT 1`,
         )

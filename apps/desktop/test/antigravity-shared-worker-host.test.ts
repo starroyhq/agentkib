@@ -12718,7 +12718,7 @@ it.each(
   const command = (requestId: string) =>
     ledger
       .prepare(
-        "SELECT session_id,device_id,phase,evidence,result FROM managed_commands WHERE request_id=?",
+        "SELECT session_id,device_id,phase,evidence,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
       )
       .get(requestId);
 
@@ -12874,8 +12874,13 @@ it.each(
         completed: action !== "stop",
         completionObserved: action !== "stop",
       });
+      if (action === "stop") {
+        expect(settled.ledger_row_state).toBe("resolved");
+        expect(["unknown-unproven", "unknown-fenced"]).toContain(settled.preservation_state);
+        expect(settled.settlement_state).toBe("withheld");
+      }
       expect(dispatchReceipt()).toMatchObject({
-        status: "accepted",
+        status: action === "stop" ? "unknown" : "accepted",
         completionObserved: action !== "stop",
       });
     }

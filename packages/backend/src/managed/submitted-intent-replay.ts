@@ -271,6 +271,14 @@ export function isProvenAgySendCompletion(
     snapshot.workspaceId !== evidence.workspaceId ||
     snapshot.runtimeBootId !== evidence.runtimeBootId ||
     (typeof stored.runtimeBootId === "string" && stored.runtimeBootId !== evidence.runtimeBootId) ||
+    (operation !== "create" &&
+      operation !== "antigravity-create" &&
+      typeof evidence.nativeId === "string" &&
+      stored.nativeId !== evidence.nativeId) ||
+    (operation !== "create" &&
+      operation !== "antigravity-create" &&
+      typeof evidence.cliDatabaseIdentity === "string" &&
+      stored.cliDatabaseIdentity !== evidence.cliDatabaseIdentity) ||
     (identity.nativeId !== undefined &&
       operation !== "create" &&
       operation !== "antigravity-create" &&

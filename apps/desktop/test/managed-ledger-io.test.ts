@@ -1234,6 +1234,104 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it.each(["nativeId", "cliDatabaseIdentity"] as const)(
+    "rejects a completed AGY result whose %s disagrees with the evidence",
+    (field) => {
+      const { dir, file } = fixture();
+      const id = ids[0]!;
+      const evidence = {
+        operation: "send",
+        requestId: id,
+        sessionId: "artifact-session",
+        deviceId: "artifact-device",
+        fingerprint: "artifact-fingerprint",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "artifact-workspace",
+        runtimeBootId: "artifact-boot",
+        nativeId: "artifact-native",
+        cliDatabaseIdentity: "artifact-library",
+        agyPromptTerminal: { outcome: "completed", rpcId: "artifact-terminal", at: 1 },
+      };
+      const snapshot = {
+        version: 1,
+        operation: "send",
+        intentId: id,
+        requestId: id,
+        attemptId: id,
+        fingerprint: "artifact-fingerprint",
+        sessionId: "artifact-session",
+        workspaceId: "artifact-workspace",
+        deviceId: "artifact-device",
+        runtimeBootId: "artifact-boot",
+        targetIdentity: {
+          sessionId: "artifact-session",
+          workspaceId: "artifact-workspace",
+          deviceId: "artifact-device",
+          runtimeBootId: "artifact-boot",
+          nativeId: "artifact-native",
+          physicalLibraryIdentity: "artifact-library",
+        },
+        source: "antigravity-managed-control",
+        productionEntry: "session-provider.control",
+        observedAt: 1,
+      };
+      claimManagedCommand(
+        dir,
+        id,
+        "artifact-session",
+        "artifact-fingerprint",
+        "artifact-device",
+        evidence,
+        snapshot,
+      );
+      finishManagedCommand(dir, id, {
+        requestId: id,
+        sessionId: "artifact-session",
+        deviceId: "artifact-device",
+        fingerprint: "artifact-fingerprint",
+        operation: "send",
+        workspaceId: "artifact-workspace",
+        runtimeBootId: "artifact-boot",
+        [field]: "wrong-artifact",
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      });
+      const database = new DatabaseSync(file, { readOnly: true });
+      try {
+        const row = database
+          .prepare(
+            "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id) as {
+          result: string;
+          ledger_row_state: string;
+          preservation_state: string;
+          settlement_state: string;
+        };
+        expect(JSON.parse(row.result)).toMatchObject({
+          accepted: false,
+          completed: false,
+          completionObserved: false,
+          controlOutcome: "unknown",
+        });
+        expect(row).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+      } finally {
+        database.close();
+      }
+      expect(replayManagedCommand(dir, id, "artifact-fingerprint")).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    },
+  );
+
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();
     const id = ids[6]!;

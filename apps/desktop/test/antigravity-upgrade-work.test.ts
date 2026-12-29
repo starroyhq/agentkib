@@ -87,7 +87,37 @@ function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>
       }),
   };
   expect(
-    claimManagedCommand(f.dataDir, requestId, f.binding.sessionId, requestId, "device", evidence),
+    claimManagedCommand(
+      f.dataDir,
+      requestId,
+      f.binding.sessionId,
+      requestId,
+      "device",
+      evidence,
+      result?.accepted === true && result.completed === true
+        ? {
+            version: 1,
+            operation: "send",
+            intentId: requestId,
+            requestId,
+            attemptId: requestId,
+            sessionId: f.binding.sessionId,
+            workspaceId: f.binding.workspaceId,
+            deviceId: "device",
+            runtimeBootId: evidence.runtimeBootId,
+            targetIdentity: {
+              sessionId: f.binding.sessionId,
+              workspaceId: f.binding.workspaceId,
+              deviceId: "device",
+              runtimeBootId: evidence.runtimeBootId,
+              nativeId: f.binding.nativeId,
+            },
+            source: "antigravity-managed-control",
+            productionEntry: "session-provider.control",
+            observedAt: 100,
+          }
+        : undefined,
+    ),
   ).toBeNull();
   dispatchManagedCommand(f.dataDir, requestId);
   if (result)
@@ -95,6 +125,7 @@ function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>
       requestId,
       sessionId: f.binding.sessionId,
       runtimeBootId: evidence.runtimeBootId,
+      ...(result.accepted === true && result.completed === true && { completionObserved: true }),
       ...result,
     });
   return requestId;

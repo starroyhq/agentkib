@@ -60,17 +60,6 @@ async function fixture(
     database.exec(
       readFileSync(new URL(`./fixtures/agy-v0405-queue/${kind}.sql`, import.meta.url), "utf8"),
     );
-    // v0.40.5 fixtures predate the private AGY state columns. Add the
-    // production schema shape before the first observation so the migration
-    // cannot make the before/after snapshots differ merely by opening a
-    // ledger. Queue receipts remain on their legacy semantics because their
-    // queue proof is outside the direct AGY managed profile.
-    database.exec(`
-      ALTER TABLE managed_commands ADD COLUMN submitted_intent_snapshot TEXT;
-      ALTER TABLE managed_commands ADD COLUMN ledger_row_state TEXT NOT NULL DEFAULT 'prepared';
-      ALTER TABLE managed_commands ADD COLUMN preservation_state TEXT NOT NULL DEFAULT 'not-applicable';
-      ALTER TABLE managed_commands ADD COLUMN settlement_state TEXT NOT NULL DEFAULT 'pending';
-    `);
   } finally {
     database.close();
   }

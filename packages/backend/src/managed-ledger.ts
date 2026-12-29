@@ -40,6 +40,7 @@ import {
 import {
   installSubmittedIntentSnapshotGuard,
   failClosedManagedReplay,
+  isAgyManagedProfileEvidence,
   normalizeManagedStates,
   type ManagedCommandReplayRow,
 } from "./managed/submitted-intent-replay";
@@ -173,6 +174,7 @@ export function openManagedLedger(
         database.exec("COMMIT");
       }
       installSubmittedIntentSnapshotGuard(database);
+      normalizeManagedStates(database);
       registerWriteGuards(database);
       return database;
     }
@@ -210,6 +212,7 @@ export function openManagedLedger(
       );
     database.exec("COMMIT");
     installSubmittedIntentSnapshotGuard(database);
+    normalizeManagedStates(database);
     registerWriteGuards(database);
     return database;
   } catch (error) {
@@ -692,7 +695,7 @@ export function readManagedCommandReplay(
       if (!isObject(evidence) || evidence.operation !== settledFor.operation) return null;
     }
     const failClosed = failClosedManagedReplay(row, requestId);
-    if (failClosed && row.result) return { settled: true, result: failClosed };
+    if (failClosed) return { settled: true, result: failClosed };
     return row.result
       ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
       : { settled: false, phase: row.phase };
@@ -961,13 +964,28 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
-    const preservation = submittedPreservationState(result);
-    const settlement = submittedSettlementState(result);
-    const { changes } = database
-      .prepare(
-        "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
-      )
-      .run(preservation, settlement, JSON.stringify(result), requestId);
+    let agyProfile = false;
+    try {
+      agyProfile = isAgyManagedProfileEvidence(
+        current.evidence ? JSON.parse(String(current.evidence)) : null,
+      );
+    } catch {
+      agyProfile = false;
+    }
+    const { changes } = agyProfile
+      ? database
+          .prepare(
+            "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
+          )
+          .run(
+            submittedPreservationState(result),
+            submittedSettlementState(result),
+            JSON.stringify(result),
+            requestId,
+          )
+      : database
+          .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
+          .run(JSON.stringify(result), requestId);
     commitReadDeliveryFacts(database, dataDir, () => {
       if (changes) queueReadFactsChanged(dataDir, "ledger");
     });

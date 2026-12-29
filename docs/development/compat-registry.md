@@ -6,6 +6,8 @@
 
 ## Tracked branches
 
+| `apps/desktop/test/agy-legacy-queue-hold.test.ts` | `legacy` | v0.40.5 AGY queue fixtures are upgraded to the current private ledger column shape while retaining their queue-proof semantics. | v0.40.5 fixture data. | Remove after legacy fixture migration is retired. |
+
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: Legacy ordinary Antigravity receipts remain readable without a create origin.` | 新的 AGY 创会续聊只接受 `managed_session_origins` 的完整正本绑定。没有该表或没有正本的旧创会回执不得借 synthetic create JSON 获得续聊写权，普通非创会回执仍沿用旧设备核验。 | 尚未写入 origin 正本的旧内部回执。 | 严格浅档从未进入正式发布版本（0.41.1 及以前标签不含 shallow support），且存量彩排数据不作用户迁移来源。所有支持的生产创会均已双写正本并完成持久往返后，再复核是否可移除旧普通回执分支。 |
 
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: legacyDevice / readLegacyResolvedDevice` | 旧普通 AGY 回执没有创会正本时，仅按同一 session 的已结清设备证据允许兼容续聊。缺设备或证据不完整保持拒绝。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持的升级起点均已写入 `managed_session_origins` 或等价设备证明，并完成旧回执往返核验后移除。 |

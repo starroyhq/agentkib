@@ -417,10 +417,6 @@ export function recordAntigravityPromptTerminal(
             reason: "submitted-intent-unproven",
           }
         : completionResultValue;
-    if (completionResultValue.completed === true && !provenStoredCompletion)
-      process.stderr.write(
-        `prompt binding reject ${claim.requestId} ${JSON.stringify({ claim, evidence, submittedIntentSnapshot, completionResultValue })}\n`,
-      );
     const settleCompletion =
       storedCompletionResult.completed === true && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [

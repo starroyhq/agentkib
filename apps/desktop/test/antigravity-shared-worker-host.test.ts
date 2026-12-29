@@ -14270,6 +14270,28 @@ it.each(admissionSourceCells)(
             agyPromptTerminal: { rpcId: "81", outcome: "completed", at: binding.createdAt + 1 },
           }),
     };
+    const submittedIntentSnapshot = {
+      version: 1,
+      operation: "send",
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      sessionId,
+      workspaceId,
+      deviceId,
+      runtimeBootId: recordedBoot,
+      targetIdentity: {
+        sessionId,
+        workspaceId,
+        deviceId,
+        runtimeBootId: recordedBoot,
+        nativeId,
+        physicalLibraryIdentity: cliDatabaseIdentity,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: binding.createdAt,
+    };
     expect(
       claimManagedCommand(
         f.data,
@@ -14278,6 +14300,7 @@ it.each(admissionSourceCells)(
         "synthetic previous dispatch",
         deviceId,
         evidence,
+        submittedIntentSnapshot,
       ),
     ).toBeNull();
     dispatchManagedCommand(f.data, requestId);
@@ -14287,6 +14310,7 @@ it.each(admissionSourceCells)(
       runtimeBootId: recordedBoot,
       accepted: true,
       completed: phase === "business-completed",
+      ...(phase === "business-completed" && { completionObserved: true }),
       controlOutcome: "accepted",
     });
     if (action !== "resident-send") expect(f.confirmExit()).toBe(true);
@@ -14386,6 +14410,28 @@ it.each(["aligned", "other-source"] as const)(
         source === "other-source" ? "another-physical-source" : createRecord.cliDatabaseIdentity,
       agyPromptTerminal: { rpcId: "121", at: binding.createdAt + 1, outcome: "completed" },
     };
+    const otherSnapshot = {
+      version: 1,
+      operation: "send",
+      intentId: counter,
+      requestId: counter,
+      attemptId: counter,
+      sessionId,
+      workspaceId,
+      deviceId,
+      runtimeBootId: host.runtimeBootId,
+      targetIdentity: {
+        sessionId,
+        workspaceId,
+        deviceId,
+        runtimeBootId: host.runtimeBootId,
+        nativeId: binding.nativeId,
+        physicalLibraryIdentity: existingEvidence.cliDatabaseIdentity,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: binding.createdAt,
+    };
     expect(
       claimManagedCommand(
         f.data,
@@ -14394,6 +14440,7 @@ it.each(["aligned", "other-source"] as const)(
         "additional receipt",
         deviceId,
         otherEvidence,
+        otherSnapshot,
       ),
     ).toBeNull();
     dispatchManagedCommand(f.data, counter);
@@ -14403,6 +14450,7 @@ it.each(["aligned", "other-source"] as const)(
       runtimeBootId: host.runtimeBootId,
       accepted: true,
       completed: true,
+      completionObserved: true,
       controlOutcome: "accepted",
     });
     const otherRow = command(counter);

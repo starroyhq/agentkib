@@ -16,7 +16,10 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "./managed/submitted-intent-state";
-import { submittedIntentSnapshotIsProven } from "./managed/submitted-intent-replay";
+import {
+  isAgyManagedProfileEvidence,
+  submittedIntentSnapshotIsProven,
+} from "./managed/submitted-intent-replay";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -141,16 +144,28 @@ export function acceptNativeControlReceipt(
       });
       if (decision.effect !== "allow-control-receipt-commit")
         throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
-      const changes = database
-        .prepare(
-          `UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE ${target}`,
-        )
-        .run(
-          submittedPreservationState(result),
-          submittedSettlementState(result),
-          JSON.stringify(result),
-          ...args,
-        ).changes;
+      let agyProfile = false;
+      try {
+        agyProfile = isAgyManagedProfileEvidence(
+          current.evidence ? JSON.parse(String(current.evidence)) : null,
+        );
+      } catch {
+        agyProfile = false;
+      }
+      const changes = agyProfile
+        ? database
+            .prepare(
+              `UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE ${target}`,
+            )
+            .run(
+              submittedPreservationState(result),
+              submittedSettlementState(result),
+              JSON.stringify(result),
+              ...args,
+            ).changes
+        : database
+            .prepare(`UPDATE managed_commands SET phase='resolved',result=? WHERE ${target}`)
+            .run(JSON.stringify(result), ...args).changes;
       if (changes !== 1) throw new Error(REMOTE_CONTROL_OUTCOMES.unknown);
       consumeTransitionPermit(decision.permit, "settle", subject, ["command:receipt"]);
       commitReadDeliveryFacts(database, dataDir, () =>
@@ -264,7 +279,7 @@ function projectControlAck(
 }
 
 function receiptNeedsIntentSnapshot(evidence: Record<string, unknown>): boolean {
-  return evidence.executionMode === "antigravity-acp-managed" && evidence.operation === "send";
+  return isAgyManagedProfileEvidence(evidence);
 }
 
 function receiptIsExplicitNotDispatched(row: ReceiptRow): boolean {
@@ -273,6 +288,20 @@ function receiptIsExplicitNotDispatched(row: ReceiptRow): boolean {
     return result?.controlOutcome === "not-dispatched";
   } catch {
     return false;
+  }
+}
+
+function receiptNeedsProtectedRead(row: ReceiptRow): boolean {
+  try {
+    const result = row.result ? JSON.parse(row.result) : null;
+    if (!result || typeof result !== "object") return true;
+    return (
+      result?.controlOutcome === "unknown" ||
+      result?.accepted === false ||
+      (result?.accepted === true && result?.completed !== true)
+    );
+  } catch {
+    return true;
   }
 }
 
@@ -346,7 +375,12 @@ export function observeControlReceipt(database: DatabaseSync, requestId: string,
     return { receipt: { found: false as const, requestId }, hasClaim: row !== undefined };
   const evidence: unknown = row.evidence === null ? null : JSON.parse(row.evidence);
   const ack: unknown = row.result === null ? null : JSON.parse(row.result);
-  if (object(evidence) && receiptNeedsIntentSnapshot(evidence) && !receiptEvidenceIsProven(row))
+  if (
+    object(evidence) &&
+    receiptNeedsProtectedRead(row) &&
+    receiptNeedsIntentSnapshot(evidence) &&
+    !receiptEvidenceIsProven(row)
+  )
     return {
       receipt: {
         found: true as const,
@@ -416,6 +450,7 @@ export function readControlReceipt(dataDir: string, value: unknown) {
     }
     database.exec("COMMIT");
     if (
+      receiptNeedsProtectedRead(row) &&
       receiptNeedsIntentSnapshot(evidenceRecord) &&
       !receiptIsExplicitNotDispatched(row) &&
       !receiptEvidenceIsProven(row)

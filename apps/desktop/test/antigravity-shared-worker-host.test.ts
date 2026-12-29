@@ -4601,7 +4601,14 @@ it("observes verified AGY history and only clears a stale read after all old com
   const send = () =>
     f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: () => {} });
   expect(await send()).toMatchObject({ accepted: true });
-  expect(await send()).toMatchObject({ accepted: true });
+  expect(await send()).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    requestId: request.requestId,
+    sessionId,
+    runtimeBootId: recovered?.runtimeBootId,
+  });
   expect(
     f.writes.slice(before.length).filter(({ method }) => method === "session/prompt"),
   ).toMatchObject([{ params: { sessionId: id } }]);
@@ -6854,7 +6861,14 @@ it.each(["main database", "WAL only"] as const)(
       expect(accepted).toMatchObject({ accepted: true, requestId: send.requestId });
       await f.finishTurn(sessionId);
       const end = f.writes.length;
-      expect(await f.web.managedControl(send)).toEqual(accepted);
+      expect(await f.web.managedControl(send)).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+        requestId: send.requestId,
+        sessionId,
+        runtimeBootId: live.runtimeBootId,
+      });
       expect(f.writes).toHaveLength(end);
       const frames = f.writes.slice(start);
       expect(frames.map(({ method }) => method)).toEqual([
@@ -10126,7 +10140,14 @@ it("records an observed shared prompt terminal without rewriting the create or s
     evidence: { agyPromptTerminal: { outcome: "refusal", rpcId: expect.any(String) } },
     result: sendReceipt,
   });
-  expect(await provider.control(request)).toEqual(accepted);
+  expect(await provider.control(request)).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    requestId: request.requestId,
+    sessionId,
+    runtimeBootId: live.runtimeBootId,
+  });
 });
 
 it.each([

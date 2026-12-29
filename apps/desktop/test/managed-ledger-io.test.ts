@@ -367,18 +367,26 @@ describe("managed command receipt retention", () => {
           "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
         )
         .get(id);
-      database.exec(`CREATE TRIGGER fail_second_agy_update BEFORE UPDATE OF ledger_row_state ON managed_commands
-        WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT, 'second AGY lifecycle update failed'); END`);
-      expect(() =>
-        observeManagedCommandCompletion(
-          dir,
-          "session",
-          { permitMissingRequestId: false },
-          facts,
-          { accepted: true, completed: true, completionObserved: true, requestId: id },
-          (db) => db.exec("BEGIN"),
-        ),
-      ).toThrow("second AGY lifecycle update failed");
+      const originalExec = DatabaseSync.prototype.exec;
+      const commitFailure = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (sql: string) {
+          if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
+          return originalExec.call(this, sql);
+        });
+      try {
+        expect(() =>
+          observeManagedCommandCompletion(
+            dir,
+            "session",
+            { permitMissingRequestId: false },
+            facts,
+            { accepted: true, completed: true, completionObserved: true, requestId: id },
+          ),
+        ).toThrow("AGY commit failure");
+      } finally {
+        commitFailure.mockRestore();
+      }
       expect(
         database
           .prepare(

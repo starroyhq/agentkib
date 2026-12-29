@@ -10098,7 +10098,7 @@ it.each(["hot", "cold", "history"] as const)(
   },
 );
 
-it("records an observed shared prompt terminal without rewriting the create or send receipt", async () => {
+it("settles a successful shared prompt terminal into its receipt and ledger state", async () => {
   const f = fixture();
   const createId = randomUUID();
   const { sessionId } = await f.create(createId);
@@ -10139,18 +10139,21 @@ it("records an observed shared prompt terminal without rewriting the create or s
   expect(accepted).toMatchObject({ accepted: true, completed: false });
   const sendReceipt = read(request.requestId).result;
   expect(read(request.requestId).evidence.agyPromptTerminal).toBeUndefined();
-  await f.finishTurn(sessionId, "refusal");
+  await f.finishTurn(sessionId);
   expect(read(request.requestId)).toMatchObject({
-    evidence: { agyPromptTerminal: { outcome: "refusal", rpcId: expect.any(String) } },
-    result: sendReceipt,
+    evidence: { agyPromptTerminal: { outcome: "completed", rpcId: expect.any(String) } },
+    result: {
+      ...sendReceipt,
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    },
   });
-  expect(await provider.control(request)).toMatchObject({
-    accepted: false,
-    completed: false,
-    controlOutcome: "unknown",
-    requestId: request.requestId,
-    sessionId,
-    runtimeBootId: live.runtimeBootId,
+  expect(readControlReceipt(f.data, { requestId: request.requestId, deviceId })).toMatchObject({
+    status: "accepted",
+    completionObserved: true,
+    ack: { accepted: true, completed: true, completionObserved: true },
   });
 });
 

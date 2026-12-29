@@ -3,6 +3,11 @@ import { authorizeQueueEvidenceWrite } from "./queue-evidence-commit";
 import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import { queueReadFactsChanged } from "./queue-read-world";
 import { commitReadDeliveryFacts } from "./read-delivery-write";
+import {
+  submittedPreservationState,
+  submittedSettlementState,
+} from "../managed/submitted-intent-state";
+import { isAgyManagedProfileEvidence } from "../managed/submitted-intent-replay";
 
 export type ManagedCompletionCapabilities = { permitMissingRequestId: boolean };
 type CompletionRow = {
@@ -75,13 +80,40 @@ export function observeManagedCommandCompletion(
       } catch {
         ack = null;
       }
-      const completed = {
-        ...(row.phase === "resolved" && object(ack)
-          ? ack
-          : { ...result, requestId: row.request_id }),
-        completed: true,
-        completionObserved: true,
-      };
+      let agyManaged = false;
+      try {
+        agyManaged = isAgyManagedProfileEvidence(row.evidence ? JSON.parse(row.evidence) : null);
+      } catch {
+        agyManaged = false;
+      }
+      const provenCompletion =
+        !agyManaged ||
+        (result.accepted === true &&
+          result.completed === true &&
+          result.completionObserved !== false &&
+          result.controlOutcome !== "unknown");
+      const completed = provenCompletion
+        ? {
+            ...(row.phase === "resolved" && object(ack)
+              ? ack
+              : { ...result, requestId: row.request_id }),
+            accepted: true,
+            completed: true,
+            completionObserved: true,
+            controlOutcome: "accepted",
+          }
+        : row.phase === "resolved" && object(ack)
+          ? {
+              ...ack,
+              ...(result.controlOutcome === "unknown" && {
+                accepted: false,
+                completed: false,
+                completionObserved: false,
+                controlOutcome: "unknown",
+                reason: result.reason ?? "control-outcome-unconfirmed",
+              }),
+            }
+          : { ...result, requestId: row.request_id };
       if (replayQueueEffectReceipt(row, completed)) continue;
       authorizeQueueEvidenceWrite("settle", row.request_id, row.request_id, [
         sessionId,
@@ -92,6 +124,16 @@ export function observeManagedCommandCompletion(
       database
         .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
         .run(JSON.stringify(completed), row.request_id);
+      if (agyManaged)
+        database
+          .prepare(
+            "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=? WHERE request_id=?",
+          )
+          .run(
+            submittedPreservationState(completed),
+            submittedSettlementState(completed),
+            row.request_id,
+          );
     }
     commitReadDeliveryFacts(database, dataDir, () =>
       queueReadFactsChanged(dataDir, "ledger", [sessionId]),

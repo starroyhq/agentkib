@@ -327,14 +327,64 @@ describe("managed command receipt retention", () => {
     const database = new DatabaseSync(file);
     try {
       const receipt = database
-        .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
-        .get(id) as { phase: string; result: string };
+        .prepare(
+          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(id) as {
+        phase: string;
+        result: string;
+        ledger_row_state: string;
+        preservation_state: string;
+        settlement_state: string;
+      };
       expect(receipt.phase).toBe("resolved");
       expect(JSON.parse(receipt.result)).toMatchObject({
         accepted: true,
         completed: true,
         requestId: id,
       });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("withholds a failed native completion and preserves the three-layer fence", () => {
+    const { dir, file } = fixture();
+    const id = ids[2]!;
+    const facts = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      nativeId: "native-failed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+    };
+    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
+    finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
+    observeManagedCommandCompletion(dir, "session", { permitMissingRequestId: false }, facts, {
+      accepted: false,
+      completed: false,
+      completionObserved: false,
+      controlOutcome: "unknown",
+      reason: "process-exit",
+      requestId: id,
+    });
+    const database = new DatabaseSync(file);
+    try {
+      const receipt = database
+        .prepare(
+          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(id) as Record<string, unknown>;
+      expect(receipt.phase).toBe("resolved");
+      expect(JSON.parse(String(receipt.result))).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+      expect(receipt.ledger_row_state).toBe("resolved");
+      expect(receipt.preservation_state).toBe("unknown-unproven");
+      expect(receipt.settlement_state).toBe("withheld");
     } finally {
       database.close();
     }

@@ -37,16 +37,25 @@ function provesTerminalCompletion(
   );
 }
 
-function completionResult(claim: Claim, runtimeBootId: string | undefined, proven: boolean) {
+function completionResult(
+  claim: Claim,
+  runtimeBootId: string | undefined,
+  terminal: AntigravityPromptTerminal,
+  proven: boolean,
+  previous: Record<string, unknown> = {},
+) {
+  const cancelled = terminal.outcome === "cancelled";
   return {
+    requestId: typeof previous.requestId === "string" ? previous.requestId : claim.requestId,
+    sessionId: typeof previous.sessionId === "string" ? previous.sessionId : claim.sessionId,
+    runtimeBootId:
+      typeof previous.runtimeBootId === "string" ? previous.runtimeBootId : runtimeBootId,
+    ...previous,
     accepted: true,
     completed: proven,
     completionObserved: proven,
-    controlOutcome: proven ? "accepted" : "unknown",
-    ...(proven ? {} : { reason: "control-outcome-unconfirmed" }),
-    requestId: claim.requestId,
-    sessionId: claim.sessionId,
-    runtimeBootId,
+    controlOutcome: proven ? "accepted" : cancelled ? "cancelled" : "unknown",
+    ...(!proven && !cancelled ? { reason: "control-outcome-unconfirmed" } : {}),
   };
 }
 
@@ -115,6 +124,7 @@ export function recordAntigravityPromptTerminal(
         ...completionResult(
           claim,
           evidence.runtimeBootId as string | undefined,
+          terminal,
           terminalProvesCompletion,
         ),
       },
@@ -159,7 +169,7 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        "SELECT request_id,result FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
       )
       .get(
         claim.requestId,
@@ -169,6 +179,14 @@ export function recordAntigravityPromptTerminal(
         claim.evidence,
       );
     if (typeof owner?.request_id !== "string") return;
+    let previousResult: Record<string, unknown> = {};
+    try {
+      const parsed = owner.result === null ? null : JSON.parse(String(owner.result));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+        previousResult = parsed as Record<string, unknown>;
+    } catch {
+      // The failed terminal will remain fenced below.
+    }
     let evidence: Record<string, unknown>;
     try {
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
@@ -185,7 +203,9 @@ export function recordAntigravityPromptTerminal(
     const completionResultValue = completionResult(
       claim,
       evidence.runtimeBootId as string | undefined,
+      terminal,
       completionProven,
+      previousResult,
     );
     const settleCompletion = completionProven && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [
@@ -215,6 +235,7 @@ export function recordAntigravityPromptTerminal(
          AND json_extract(result,'$.sessionId')=?
          AND json_extract(result,'$.runtimeBootId')=json_extract(evidence,'$.runtimeBootId')`
           : `UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?),'$.cliDatabaseIdentity',?)
+             ,result=?,ledger_row_state='resolved',preservation_state=?,settlement_state=?
        WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=?
          AND claim_version=1 AND phase='resolved' AND evidence=?
          AND json_extract(evidence,'$.workspaceId')=?
@@ -231,13 +252,9 @@ export function recordAntigravityPromptTerminal(
       .run(
         JSON.stringify(terminal),
         originalDatabase,
-        ...(settleCompletion
-          ? [
-              JSON.stringify(completionResultValue),
-              submittedPreservationState(completionResultValue),
-              submittedSettlementState(completionResultValue),
-            ]
-          : []),
+        JSON.stringify(completionResultValue),
+        submittedPreservationState(completionResultValue),
+        submittedSettlementState(completionResultValue),
         claim.requestId,
         claim.sessionId,
         claim.deviceId ?? "",

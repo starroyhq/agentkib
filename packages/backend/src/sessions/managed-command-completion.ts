@@ -105,12 +105,15 @@ export function observeManagedCommandCompletion(
         : row.phase === "resolved" && object(ack)
           ? {
               ...ack,
-              ...(result.controlOutcome === "unknown" && {
-                accepted: false,
+              ...((result.controlOutcome === "unknown" ||
+                result.controlOutcome === "cancelled") && {
+                accepted: result.controlOutcome === "cancelled",
                 completed: false,
                 completionObserved: false,
-                controlOutcome: "unknown",
-                reason: result.reason ?? "control-outcome-unconfirmed",
+                controlOutcome: result.controlOutcome,
+                ...(result.controlOutcome === "unknown" && {
+                  reason: result.reason ?? "control-outcome-unconfirmed",
+                }),
               }),
             }
           : { ...result, requestId: row.request_id };

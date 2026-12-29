@@ -12014,22 +12014,11 @@ it.each([
   if (kind !== "normal") {
     const damaged = { attribution: "unverified", acceptance: "possibly-dispatched" };
     if (kind === "reopened") {
+      // A completed parent does not prove the reopened derived work.
       expect(block).toEqual({
-        reason: "old-outcome-unconfirmed",
-        blockingRequestId: preceding.requestId,
+        reason: "derived-work-unverified",
       });
-      expect(diag.blockers).toMatchObject([
-        { acceptance: "accepted", receiptRequestId: preceding.requestId },
-        damaged,
-      ]);
-      expect(
-        readAntigravityUpgradeBlockers(
-          host,
-          active.binding,
-          { receiptDeviceId: deviceId },
-          { requestId: preceding.requestId },
-        ).blockers[0]?.missing,
-      ).not.toContain("parent-terminal");
+      expect(diag.blockers).toMatchObject([damaged]);
     } else {
       expect(block).toMatchObject({ reason: "derived-work-unverified" });
       expect(diag.blockers).toMatchObject([damaged]);
@@ -12354,11 +12343,12 @@ it.each(
             "claim-device",
             "claim-fingerprint",
             "claim-released",
-            "send-previous-host",
             "send-unknown-status",
             "send-other-mode",
           ].includes(kind)
-        ? "old-outcome-unconfirmed"
+        ? kind === "send-previous-host"
+          ? "first-write-unverified"
+          : "old-outcome-unconfirmed"
         : kind === "send-wrong" || kind === "send-unknown"
           ? "old-outcome-unconfirmed"
           : "first-write-unverified";
@@ -12382,7 +12372,7 @@ it.each(
   if (route === "reopened")
     expect(JSON.parse(String(get(terminalRequestId!).result))).toMatchObject({
       accepted: true,
-      completed: false,
+      completed: true,
       runtimeBootId: e.runtimeBootId,
     });
   const healthy =
@@ -12404,9 +12394,17 @@ it.each(
       "send-other-store",
     ].includes(kind)
   ) {
-    expect.soft(block?.reason).toBe(expectedReason);
-    expect.soft(gate?.reason).toBe(expectedReason);
-    expect.soft(diag).toMatchObject({ status: "readable", blockers: [expect.any(Object)] });
+    if (kind === "send-previous-host") {
+      // The changed physical/runtime source fences the old send on every
+      // route. The upgrade report need not invent a blocker for that row.
+      expect(block).toBeNull();
+      expect(gate?.reason).toBe("first-write-unverified");
+      expect(diag).toMatchObject({ status: "readable", blockers: [] });
+    } else {
+      expect.soft(block?.reason).toBe(expectedReason);
+      expect.soft(gate?.reason).toBe(expectedReason);
+      expect.soft(diag).toMatchObject({ status: "readable", blockers: [expect.any(Object)] });
+    }
     const report = readAntigravityUpgradeBlockers(
       host,
       b,
@@ -12418,7 +12416,7 @@ it.each(
       },
     );
     expect.soft(report.blockers).toEqual(diag.blockers);
-    if (terminalRequestId) {
+    if (terminalRequestId && kind !== "send-previous-host") {
       expect.soft(report.blockers[0]).toMatchObject({
         acceptance:
           kind === "send-unknown-status" || kind === "send-other-mode"
@@ -12469,7 +12467,7 @@ it.each(
             : []
         : [],
     );
-  if (!resident) {
+  if (!resident && kind !== "send-previous-host") {
     expect.soft(Boolean(block)).toBe(!healthy);
     expect.soft(Boolean(gate)).toBe(!healthy);
     expect(diag.blockers.length > 0).toBe(!healthy);
@@ -12779,6 +12777,7 @@ it.each(
     readControlReceipt(f.data, { requestId: dispatch.requestId, deviceId: dispatch.deviceId });
   const originalReceipt = dispatchReceipt();
   if (dispatch) {
+    const dispatchCompletedBeforeControl = scenario === "new turn after queue head";
     expect(command(dispatch.requestId)).toMatchObject({
       session_id: sessionId,
       device_id: dispatch.deviceId,
@@ -12791,8 +12790,13 @@ it.each(
       sessionId,
       operation: "send",
       runtimeBootId: dispatch.runtimeBootId,
-      completionObserved: false,
-      ack: { accepted: true, completed: false, requestId: dispatch.requestId, sessionId },
+      completionObserved: dispatchCompletedBeforeControl,
+      ack: {
+        accepted: true,
+        completed: dispatchCompletedBeforeControl,
+        requestId: dispatch.requestId,
+        sessionId,
+      },
     });
   }
   if (originalId) {
@@ -12880,11 +12884,19 @@ it.each(
 
   if (scenario.endsWith("then new turn")) {
     const next = f.writes.length;
-    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
-    expect(f.writes.slice(next)).toMatchObject([
-      { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
-    ]);
-    await f.finishTurn(sessionId);
+    const nextSend = await sendSharedFixture(f.web, sessionId);
+    if (scenario === "controlled queue head then new turn" && action === "stop") {
+      // The cancelled parent is withheld, so a successor cannot auto-resume
+      // from the old queue head without a fresh explicit intent.
+      expect(nextSend).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(f.writes.slice(next)).toEqual([]);
+    } else {
+      expect(nextSend).toMatchObject({ accepted: true });
+      expect(f.writes.slice(next)).toMatchObject([
+        { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+      ]);
+      await f.finishTurn(sessionId);
+    }
   }
   expect(f.launches()).toBe(launches);
 });
@@ -14075,7 +14087,9 @@ const sameSourceAdmissionEffects = {
   },
   "business-completed": {
     current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send"] },
-    previous: { entries: 0, targeted: 0, effects: ["resident-send"] },
+    // A completed old generation remains readable history, but cannot grant
+    // the replacement runtime a new send permit.
+    previous: { entries: 0, targeted: 0, effects: [] },
   },
 } satisfies Record<
   (typeof admissionSourceCells)[number]["phase"],

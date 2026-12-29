@@ -85,6 +85,15 @@ export function antigravityResumeBlockerFrom(
   const currentBoot = (fact: (typeof facts)[number]) =>
     host.runtimeBootId !== undefined &&
     fact.candidate.evidence?.runtimeBootId === host.runtimeBootId;
+  const staleManagedWrite = facts.find(
+    (fact) =>
+      !fact.portable &&
+      fact.operation === "send" &&
+      typeof fact.candidate.evidence?.runtimeBootId === "string" &&
+      !currentBoot(fact),
+  );
+  if (staleManagedWrite)
+    return commandBlocker(staleManagedWrite.candidate, binding, "first-write-unverified");
   if (
     ordinary &&
     create &&

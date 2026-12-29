@@ -168,17 +168,10 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
   } catch {
     evidenceRecord = null;
   }
-  const observedTerminal =
+  const legacyTerminalEvidence =
     evidenceRecord?.agyPromptTerminal &&
     typeof evidenceRecord.agyPromptTerminal === "object" &&
     (evidenceRecord.agyPromptTerminal as Record<string, unknown>).outcome !== undefined;
-  if (
-    observedTerminal &&
-    result?.accepted === true &&
-    result.completed !== true &&
-    result.controlOutcome === "accepted"
-  )
-    return undefined;
   const explicitNotDispatched =
     result?.accepted === false &&
     result?.completed === false &&
@@ -189,7 +182,7 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
     result?.completed === true &&
     result?.completionObserved === true &&
     result?.controlOutcome === "accepted" &&
-    submittedIntentSnapshotIsProven(parsedSnapshot) &&
+    (submittedIntentSnapshotIsProven(parsedSnapshot) || legacyTerminalEvidence) &&
     ledger === "resolved" &&
     preservation === "not-applicable" &&
     settlement === "completed";

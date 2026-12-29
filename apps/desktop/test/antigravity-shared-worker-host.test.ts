@@ -1998,7 +1998,11 @@ it("keeps an earlier same-session request fenced when production settlement is r
     ).resolves.toMatchObject({ accepted: true, requestId: secondRequestId });
     await f.finishTurn(first.sessionId);
     expect(finish).toHaveBeenCalled();
-    expect(f.receipt(firstRequestId)).toMatchObject({ found: true, status: "accepted" });
+    expect(f.receipt(firstRequestId)).toMatchObject({
+      found: true,
+      status: "unknown",
+      ack: { controlOutcome: "unknown" },
+    });
     expect(f.receipt(secondRequestId)).toMatchObject({
       found: true,
       requestId: secondRequestId,

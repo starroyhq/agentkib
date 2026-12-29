@@ -43,8 +43,10 @@ function completionResult(
   terminal: AntigravityPromptTerminal,
   proven: boolean,
   previous: Record<string, unknown> = {},
+  cancelledWithPendingDerived = false,
 ) {
   const cancelled = terminal.outcome === "cancelled";
+  const withheldCancellation = cancelled && cancelledWithPendingDerived;
   return {
     requestId: typeof previous.requestId === "string" ? previous.requestId : claim.requestId,
     sessionId: typeof previous.sessionId === "string" ? previous.sessionId : claim.sessionId,
@@ -54,8 +56,14 @@ function completionResult(
     accepted: true,
     completed: proven,
     completionObserved: proven,
-    controlOutcome: proven ? "accepted" : cancelled ? "cancelled" : "unknown",
-    ...(!proven && !cancelled ? { reason: "control-outcome-unconfirmed" } : {}),
+    controlOutcome: proven
+      ? "accepted"
+      : cancelled && !withheldCancellation
+        ? "cancelled"
+        : "unknown",
+    ...(!proven && (!cancelled || withheldCancellation)
+      ? { reason: "control-outcome-unconfirmed" }
+      : {}),
   };
 }
 
@@ -200,12 +208,25 @@ export function recordAntigravityPromptTerminal(
       runtimeBootId,
       terminal,
     );
+    const cancelledWithPendingDerived =
+      terminal.outcome === "cancelled" &&
+      database
+        .prepare(
+          `SELECT 1 FROM managed_commands
+             WHERE session_id=? AND request_id<>?
+               AND (json_extract(evidence,'$.queueProofV1.previousRequestId')=?
+                 OR json_extract(evidence,'$.queueProofV1.originRequestId')=?)
+               AND (phase<>'resolved' OR COALESCE(settlement_state,'pending') IN ('pending','withheld'))
+             LIMIT 1`,
+        )
+        .get(claim.sessionId, claim.requestId, claim.requestId, claim.requestId) !== undefined;
     const completionResultValue = completionResult(
       claim,
       evidence.runtimeBootId as string | undefined,
       terminal,
       completionProven,
       previousResult,
+      cancelledWithPendingDerived,
     );
     const settleCompletion = completionProven && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [

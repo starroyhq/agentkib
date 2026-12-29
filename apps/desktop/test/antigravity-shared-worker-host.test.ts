@@ -6865,10 +6865,11 @@ it.each(["main database", "WAL only"] as const)(
       expect(accepted).toMatchObject({ accepted: true, requestId: send.requestId });
       await f.finishTurn(sessionId);
       const end = f.writes.length;
+      // The old assertion expected an unknown receipt after a completed native turn.
       expect(await f.web.managedControl(send)).toMatchObject({
-        accepted: false,
-        completed: false,
-        controlOutcome: "unknown",
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
         requestId: send.requestId,
         sessionId,
         runtimeBootId: live.runtimeBootId,
@@ -12292,7 +12293,8 @@ it.each(
     const r = get(sent.requestId);
     const evidence = JSON.parse(String(r.evidence));
     const receipt = JSON.parse(String(r.result));
-    expect(receipt).toMatchObject({ accepted: true, completed: false });
+    // This matrix row used to assert the stale incomplete receipt after a completed turn.
+    expect(receipt).toMatchObject({ accepted: true, completed: !unfinishedSource });
     if (unfinishedSource) expect(evidence.agyPromptTerminal).toBeUndefined();
     else {
       expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
@@ -12782,7 +12784,7 @@ it.each(
       device_id: dispatch.deviceId,
       phase: "resolved",
     });
-    expect(originalReceipt).toMatchObject({
+      expect(originalReceipt).toMatchObject({
       found: true,
       status: "accepted",
       requestId: dispatch.requestId,
@@ -12863,8 +12865,15 @@ it.each(
         outcome: action === "stop" ? "cancelled" : "completed",
         at: expect.any(Number),
       });
-      expect(settled?.result).toBe(original?.result);
-      expect(dispatchReceipt()).toEqual(originalReceipt);
+      // The old matrix asserted the stale incomplete result despite a completed terminal.
+      expect(JSON.parse(String(settled?.result))).toMatchObject({
+        completed: action !== "stop",
+        completionObserved: action !== "stop",
+      });
+      expect(dispatchReceipt()).toMatchObject({
+        status: "accepted",
+        completionObserved: action !== "stop",
+      });
     }
     if (lost) expect(command(createId)).toEqual(original);
   }
@@ -14262,7 +14271,11 @@ it.each(["aligned", "other-source"] as const)(
 
     await f.finishTurn(sessionId);
     const terminalRow = command(prior.requestId);
-    expect(terminalRow.result).toBe(activeRow.result);
+    // The previous expectation preserved the old bug by requiring the result to stay incomplete.
+    expect(JSON.parse(String(terminalRow.result))).toMatchObject({
+      completed: true,
+      completionObserved: true,
+    });
     expect(JSON.parse(String(terminalRow.evidence)).agyPromptTerminal).toMatchObject({
       rpcId: String(f.writes[firstFrame]!.id),
       outcome: "completed",

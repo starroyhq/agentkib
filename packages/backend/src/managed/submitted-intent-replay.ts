@@ -144,6 +144,31 @@ function sameRequiredField(
   return leftValue === rightValue;
 }
 
+type AgyResultIdentity = NonNullable<Parameters<typeof isProvenAgySendCompletion>[4]>;
+
+export function bindAgyResultIdentity(
+  result: Record<string, unknown>,
+  evidence: Record<string, unknown>,
+  identity: AgyResultIdentity,
+): Record<string, unknown> | undefined {
+  const expected: Record<string, unknown> = {
+    requestId: identity.requestId,
+    deviceId: identity.deviceId,
+    fingerprint: identity.fingerprint,
+    operation: identity.operation ?? evidence.operation,
+    workspaceId: identity.workspaceId ?? evidence.workspaceId,
+    runtimeBootId: identity.runtimeBootId ?? evidence.runtimeBootId,
+  };
+  if (expected.operation !== "create" && expected.operation !== "antigravity-create")
+    expected.sessionId = identity.sessionId;
+  if (typeof evidence.nativeId === "string") expected.nativeId = evidence.nativeId;
+  if (typeof evidence.cliDatabaseIdentity === "string")
+    expected.cliDatabaseIdentity = evidence.cliDatabaseIdentity;
+  for (const [key, value] of Object.entries(expected))
+    if (result[key] !== undefined && result[key] !== value) return;
+  return { ...result, ...expected };
+}
+
 /**
  * Completion evidence matrix for the AGY managed operations.
  *
@@ -188,12 +213,34 @@ export function isProvenAgySendCompletion(
     !submittedIntentSnapshotIsProven(submittedIntentSnapshot)
   )
     return false;
+  for (const key of [
+    "requestId",
+    "sessionId",
+    "deviceId",
+    "fingerprint",
+    "operation",
+    "workspaceId",
+    "runtimeBootId",
+  ])
+    if (stored[key] === undefined) return false;
   const snapshot = submittedIntentSnapshot as Record<string, unknown>;
   const target = snapshot.targetIdentity as Record<string, unknown>;
   const identity = rowIdentity ?? {
     requestId: String(stored.requestId ?? ""),
     sessionId: String(stored.sessionId ?? ""),
   };
+  if (
+    stored.requestId !== identity.requestId ||
+    (operation !== "create" && operation !== "antigravity-create"
+      ? stored.sessionId !== identity.sessionId
+      : typeof stored.sessionId !== "string" || stored.sessionId.length === 0) ||
+    stored.deviceId !== identity.deviceId ||
+    stored.fingerprint !== identity.fingerprint ||
+    stored.operation !== operation ||
+    stored.workspaceId !== evidence.workspaceId ||
+    stored.runtimeBootId !== evidence.runtimeBootId
+  )
+    return false;
   if (
     snapshot.operation !== operation ||
     (identity.operation !== undefined && identity.operation !== operation) ||
@@ -331,11 +378,17 @@ export function normalizeManagedAgyResult(
     return { profile: false, result };
   }
   const profile = isAgyManagedProfileEvidence(evidence);
+  const bound =
+    profile &&
+    rowIdentity &&
+    typeof evidence === "object" &&
+    evidence !== null &&
+    !Array.isArray(evidence)
+      ? (bindAgyResultIdentity(result, evidence as Record<string, unknown>, rowIdentity) ?? result)
+      : result;
   return {
     profile,
-    result: profile
-      ? normalizeAgyCompletionResult(result, evidence, snapshot, rowIdentity)
-      : result,
+    result: profile ? normalizeAgyCompletionResult(bound, evidence, snapshot, rowIdentity) : result,
   };
 }
 
@@ -361,23 +414,25 @@ export function normalizeManagedAgyRow(
     record.agyLease && typeof record.agyLease === "object" && !Array.isArray(record.agyLease)
       ? (record.agyLease as Record<string, unknown>)
       : undefined;
+  const identity = {
+    requestId: String(row.request_id),
+    sessionId: String(row.session_id),
+    deviceId: typeof row.device_id === "string" ? row.device_id : null,
+    fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : undefined,
+    operation: typeof record.operation === "string" ? record.operation : undefined,
+    workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : undefined,
+    runtimeBootId: typeof record.runtimeBootId === "string" ? record.runtimeBootId : undefined,
+    nativeId: typeof record.nativeId === "string" ? record.nativeId : undefined,
+    physicalLibraryIdentity:
+      typeof record.cliDatabaseIdentity === "string" ? record.cliDatabaseIdentity : undefined,
+    bindingHostId: typeof lease?.bindingHostId === "string" ? lease.bindingHostId : undefined,
+    slotId: typeof lease?.slotId === "string" ? lease.slotId : undefined,
+    leaseEpoch: typeof lease?.leaseEpoch === "number" ? lease.leaseEpoch : undefined,
+  } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
+  const boundResult = bindAgyResultIdentity(result, record, identity) ?? result;
   return {
     profile,
-    result: normalizeAgyCompletionResult(result, evidence, snapshot, {
-      requestId: String(row.request_id),
-      sessionId: String(row.session_id),
-      deviceId: typeof row.device_id === "string" ? row.device_id : null,
-      fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : undefined,
-      operation: typeof record.operation === "string" ? record.operation : undefined,
-      workspaceId: typeof record.workspaceId === "string" ? record.workspaceId : undefined,
-      runtimeBootId: typeof record.runtimeBootId === "string" ? record.runtimeBootId : undefined,
-      nativeId: typeof record.nativeId === "string" ? record.nativeId : undefined,
-      physicalLibraryIdentity:
-        typeof record.cliDatabaseIdentity === "string" ? record.cliDatabaseIdentity : undefined,
-      bindingHostId: typeof lease?.bindingHostId === "string" ? lease.bindingHostId : undefined,
-      slotId: typeof lease?.slotId === "string" ? lease.slotId : undefined,
-      leaseEpoch: typeof lease?.leaseEpoch === "number" ? lease.leaseEpoch : undefined,
-    }),
+    result: normalizeAgyCompletionResult(boundResult, evidence, snapshot, identity),
   };
 }
 

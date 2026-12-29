@@ -13,7 +13,10 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "../../managed/submitted-intent-state";
-import { isProvenAgySendCompletion } from "../../managed/submitted-intent-replay";
+import {
+  bindAgyResultIdentity,
+  isProvenAgySendCompletion,
+} from "../../managed/submitted-intent-replay";
 
 export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
 
@@ -395,38 +398,40 @@ export function recordAntigravityPromptTerminal(
     } catch {
       submittedIntentSnapshot = null;
     }
+    const terminalIdentity = {
+      requestId: claim.requestId,
+      sessionId: claim.sessionId,
+      deviceId: claim.deviceId,
+      fingerprint: typeof owner.fingerprint === "string" ? owner.fingerprint : claim.fingerprint,
+      operation: typeof evidence.operation === "string" ? evidence.operation : undefined,
+      workspaceId: typeof evidence.workspaceId === "string" ? evidence.workspaceId : undefined,
+      runtimeBootId:
+        typeof evidence.runtimeBootId === "string" ? evidence.runtimeBootId : undefined,
+      nativeId: typeof evidence.nativeId === "string" ? evidence.nativeId : undefined,
+      physicalLibraryIdentity:
+        typeof evidence.cliDatabaseIdentity === "string" ? evidence.cliDatabaseIdentity : undefined,
+    } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
+    const terminalResult =
+      bindAgyResultIdentity(completionResultValue, evidence, terminalIdentity) ??
+      completionResultValue;
     const provenStoredCompletion = isProvenAgySendCompletion(
-      completionResultValue,
+      terminalResult,
       evidence,
       submittedIntentSnapshot,
       terminal,
-      {
-        requestId: claim.requestId,
-        sessionId: claim.sessionId,
-        deviceId: claim.deviceId,
-        fingerprint: typeof owner.fingerprint === "string" ? owner.fingerprint : claim.fingerprint,
-        operation: typeof evidence.operation === "string" ? evidence.operation : undefined,
-        workspaceId: typeof evidence.workspaceId === "string" ? evidence.workspaceId : undefined,
-        runtimeBootId:
-          typeof evidence.runtimeBootId === "string" ? evidence.runtimeBootId : undefined,
-        nativeId: typeof evidence.nativeId === "string" ? evidence.nativeId : undefined,
-        physicalLibraryIdentity:
-          typeof evidence.cliDatabaseIdentity === "string"
-            ? evidence.cliDatabaseIdentity
-            : undefined,
-      },
+      terminalIdentity,
     );
     const storedCompletionResult =
-      completionResultValue.completed === true && !provenStoredCompletion
+      terminalResult.completed === true && !provenStoredCompletion
         ? {
-            ...completionResultValue,
+            ...terminalResult,
             accepted: false,
             completed: false,
             completionObserved: false,
             controlOutcome: "unknown",
             reason: "submitted-intent-unproven",
           }
-        : completionResultValue;
+        : terminalResult;
     const settleCompletion =
       storedCompletionResult.completed === true && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [

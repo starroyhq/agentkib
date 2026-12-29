@@ -9,6 +9,7 @@ import {
 } from "../managed/submitted-intent-state";
 import {
   isAgyManagedProfileEvidence,
+  bindAgyResultIdentity,
   isProvenAgySendCompletion,
 } from "../managed/submitted-intent-replay";
 
@@ -107,24 +108,29 @@ export function observeManagedCommandCompletion(
       } catch {
         agyManaged = false;
       }
+      const identity = {
+        requestId: row.request_id,
+        sessionId,
+        deviceId: row.device_id,
+        fingerprint: row.fingerprint,
+        operation: stringField(parsedEvidence, "operation"),
+        workspaceId: stringField(parsedEvidence, "workspaceId"),
+        runtimeBootId: stringField(parsedEvidence, "runtimeBootId"),
+        nativeId: stringField(parsedEvidence, "nativeId"),
+        physicalLibraryIdentity: stringField(parsedEvidence, "cliDatabaseIdentity"),
+      } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
+      const proofResult =
+        agyManaged && object(parsedEvidence)
+          ? (bindAgyResultIdentity(result, parsedEvidence, identity) ?? result)
+          : result;
       const provenCompletion =
         !agyManaged ||
         isProvenAgySendCompletion(
-          result,
+          proofResult,
           parsedEvidence,
           submittedIntentSnapshot,
           terminalWitness,
-          {
-            requestId: row.request_id,
-            sessionId,
-            deviceId: row.device_id,
-            fingerprint: row.fingerprint,
-            operation: stringField(parsedEvidence, "operation"),
-            workspaceId: stringField(parsedEvidence, "workspaceId"),
-            runtimeBootId: stringField(parsedEvidence, "runtimeBootId"),
-            nativeId: stringField(parsedEvidence, "nativeId"),
-            physicalLibraryIdentity: stringField(parsedEvidence, "cliDatabaseIdentity"),
-          },
+          identity,
         );
       const held =
         row.phase === "resolved" && object(ack)
@@ -146,7 +152,7 @@ export function observeManagedCommandCompletion(
         ? {
             ...(row.phase === "resolved" && object(ack)
               ? ack
-              : { ...result, requestId: row.request_id }),
+              : { ...proofResult, requestId: row.request_id }),
             accepted: true,
             completed: true,
             completionObserved: true,

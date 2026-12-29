@@ -1165,6 +1165,75 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("rejects a completed result whose fingerprint disagrees with the row", () => {
+    const { dir, file } = fixture();
+    const id = ids[6]!;
+    const evidence = {
+      operation: "send",
+      requestId: id,
+      sessionId: "result-session",
+      deviceId: "result-device",
+      fingerprint: "row-fp",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "result-workspace",
+      runtimeBootId: "result-boot",
+      nativeId: "result-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: "result-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "row-fp",
+      sessionId: "result-session",
+      workspaceId: "result-workspace",
+      deviceId: "result-device",
+      runtimeBootId: "result-boot",
+      targetIdentity: {
+        sessionId: "result-session",
+        workspaceId: "result-workspace",
+        deviceId: "result-device",
+        runtimeBootId: "result-boot",
+        nativeId: "result-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(dir, id, "result-session", "row-fp", "result-device", evidence, snapshot);
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "result-session",
+      runtimeBootId: "result-boot",
+      fingerprint: "other-fp",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();
     const id = ids[6]!;

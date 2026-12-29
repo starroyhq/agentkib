@@ -996,6 +996,76 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("replay rechecks a completed AGY row against its current identity", () => {
+    const { dir, file } = fixture();
+    const id = ids[4]!;
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "replay-workspace",
+      runtimeBootId: "replay-boot",
+      nativeId: "replay-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: "replay-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "replay-fingerprint",
+      sessionId: "replay-session",
+      workspaceId: "replay-workspace",
+      deviceId: "replay-device",
+      runtimeBootId: "replay-boot",
+      targetIdentity: {
+        sessionId: "replay-session",
+        workspaceId: "replay-workspace",
+        deviceId: "replay-device",
+        runtimeBootId: "replay-boot",
+        nativeId: "replay-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(
+      dir,
+      id,
+      "replay-session",
+      "replay-fingerprint",
+      "replay-device",
+      evidence,
+      snapshot,
+    );
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "replay-session",
+      runtimeBootId: "replay-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file);
+    try {
+      database.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+      database
+        .prepare(
+          "UPDATE managed_commands SET submitted_intent_snapshot=json_set(submitted_intent_snapshot,'$.sessionId','other-session') WHERE request_id=?",
+        )
+        .run(id);
+    } finally {
+      database.close();
+    }
+    expect(replayManagedCommand(dir, id, "replay-fingerprint")).toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: "unknown",
+    });
+  });
+
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();
     const id = ids[6]!;

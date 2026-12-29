@@ -434,26 +434,46 @@ export function failClosedManagedReplay(row: ManagedCommandReplayRow, requestId:
   } catch {
     evidenceRecord = null;
   }
-  const legacyTerminalEvidence =
-    evidenceRecord?.agyPromptTerminal &&
-    typeof evidenceRecord.agyPromptTerminal === "object" &&
-    (evidenceRecord.agyPromptTerminal as Record<string, unknown>).outcome !== undefined;
   const explicitNotDispatched =
     result?.accepted === false &&
     result?.completed === false &&
     result?.controlOutcome === "not-dispatched";
   if (explicitNotDispatched) return undefined;
+  const replayIdentity = {
+    requestId,
+    sessionId: row.session_id,
+    deviceId: row.device_id,
+    fingerprint: row.fingerprint,
+    operation: typeof evidenceRecord?.operation === "string" ? evidenceRecord.operation : undefined,
+    workspaceId:
+      typeof evidenceRecord?.workspaceId === "string" ? evidenceRecord.workspaceId : undefined,
+    runtimeBootId:
+      typeof evidenceRecord?.runtimeBootId === "string" ? evidenceRecord.runtimeBootId : undefined,
+    nativeId: typeof evidenceRecord?.nativeId === "string" ? evidenceRecord.nativeId : undefined,
+    physicalLibraryIdentity:
+      typeof evidenceRecord?.cliDatabaseIdentity === "string"
+        ? evidenceRecord.cliDatabaseIdentity
+        : undefined,
+  } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
+  const provenReplayCompletion = isProvenAgySendCompletion(
+    result,
+    evidenceRecord,
+    parsedSnapshot,
+    undefined,
+    replayIdentity,
+  );
   const explicitComplete =
     result?.accepted === true &&
     result?.completed === true &&
     result?.completionObserved === true &&
     result?.controlOutcome === "accepted" &&
-    (submittedIntentSnapshotIsProven(parsedSnapshot) || legacyTerminalEvidence) &&
+    provenReplayCompletion &&
     ledger === "resolved" &&
     preservation === "not-applicable" &&
     settlement === "completed";
   if (explicitComplete) return undefined;
   if (
+    !provenReplayCompletion ||
     !submittedIntentSnapshotIsProven(parsedSnapshot) ||
     !ledger ||
     !preservation ||

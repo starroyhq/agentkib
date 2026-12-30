@@ -3,6 +3,7 @@ import { AgentIcon } from "@/features/agents/AgentIcon";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import type { InsightsStatus } from "@/core/types";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
+import { agentHasNativeTokenMetrics } from "./insights";
 
 export function ProviderRow({
   provider,
@@ -10,15 +11,18 @@ export function ProviderRow({
   provider: NonNullable<InsightsStatus["providers"]>[number];
 }) {
   const { localizeMessage, tr } = useI18n();
+  const lacksTokenBreakdown = !agentHasNativeTokenMetrics(provider.agent) && !provider.available;
   const summary = provider.coverage_from
     ? `${provider.coverage_from} — ${provider.coverage_to}`
     : provider.error_key
       ? localizeMessage({ key: provider.error_key, params: provider.error_params })
       : provider.error
         ? tr("insights.providerUnavailable")
-        : provider.available
-          ? undefined
-          : tr("insights.noData");
+        : lacksTokenBreakdown
+          ? `— · ${tr("insights.noTokenBreakdown")}`
+          : provider.available
+            ? undefined
+            : tr("insights.noData");
   return (
     <div className="flex items-start gap-3 px-4 py-3">
       <AgentIcon agent={provider.agent} />

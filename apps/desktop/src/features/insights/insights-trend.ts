@@ -1,4 +1,5 @@
 import type { HeatmapPoint } from "@/core/types";
+import { dateSpan, shiftCalendarDate } from "./insights-range";
 import type { HeatmapMetric } from "./InsightsTypes";
 
 export type TrendGranularity = "day" | "week" | "month";
@@ -10,6 +11,28 @@ export interface TrendPoint {
 export interface TrendCoordinate {
   x: number;
   y: number;
+}
+export interface TrendBucketInfo {
+  dayCount: number;
+  expectedDays: number;
+  isPartial: boolean;
+  isLeadingPartial: boolean;
+  isTrailingPartial: boolean;
+  isStartsAtBoundary: boolean;
+  isEndsAtBoundary: boolean;
+}
+export interface TrendYAxisScale {
+  max: number;
+  ticks: number[];
+}
+export interface TrendAverage14 {
+  dailyAverage: number | null;
+  scaledBaseline: number | null;
+  referenceEndDate: string | null;
+  referenceDayCount: number;
+  rollingValues: Array<number | null>;
+  /** Per-bucket 14-day baseline scaled to each bucket's natural calendar length (1 / 7 / 28-31 days). */
+  baselineValues: Array<number | null>;
 }
 
 function localDay(value: string): Date | null {
@@ -36,6 +59,12 @@ function bucketKey(date: Date, granularity: TrendGranularity): string {
   const monday = new Date(date);
   monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
   return dateKey(monday);
+}
+
+function calendarDaysInMonth(date: string): number {
+  const [year, month] = date.split("-").map(Number);
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return 30;
+  return new Date(year, month, 0).getDate();
 }
 
 /** Missing dates invalidate their bucket; recorded zeroes remain meaningful zeroes. */
@@ -78,6 +107,148 @@ export function buildTrendSeries(
     current.setDate(current.getDate() + 1);
   }
   return result;
+}
+
+export function inspectTrendBucket(
+  point: TrendPoint,
+  granularity: TrendGranularity,
+  index: number,
+  total: number,
+): TrendBucketInfo {
+  const dayCount = Math.max(1, dateSpan({ from: point.date, to: point.endDate }));
+  const expectedDays =
+    granularity === "day" ? 1 : granularity === "week" ? 7 : calendarDaysInMonth(point.date);
+  const startDay = localDay(point.date);
+  const endDay = localDay(point.endDate);
+  const isStartsAtBoundary =
+    granularity === "day"
+      ? true
+      : granularity === "week"
+        ? startDay?.getDay() === 1
+        : point.date.endsWith("-01");
+  const isEndsAtBoundary =
+    granularity === "day"
+      ? true
+      : granularity === "week"
+        ? endDay?.getDay() === 0
+        : endDay?.getDate() === expectedDays;
+  const isPartial = granularity !== "day" && dayCount < expectedDays;
+  return {
+    dayCount,
+    expectedDays,
+    isPartial,
+    isLeadingPartial: isPartial && index === 0 && !isStartsAtBoundary,
+    isTrailingPartial: isPartial && index === total - 1 && !isEndsAtBoundary,
+    isStartsAtBoundary,
+    isEndsAtBoundary,
+  };
+}
+
+/** Computes 4 clean top-to-bottom Y-axis tick values (niceMax .. 0). */
+export function computeYAxisScale(maxValue: number): TrendYAxisScale {
+  const safeMax = Number.isFinite(maxValue) && maxValue > 0 ? maxValue : 0;
+  if (safeMax <= 3) {
+    return { max: 3, ticks: [3, 2, 1, 0] };
+  }
+  const segments = 3;
+  const rawStep = safeMax / segments;
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const normalized = rawStep / magnitude;
+  const niceNormalized =
+    normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 2.5 ? 2.5 : normalized <= 5 ? 5 : 10;
+  const step = niceNormalized * magnitude;
+  const max = step * segments;
+  return {
+    max,
+    ticks: [max, step * 2, step, 0],
+  };
+}
+
+/** Computes a calendar-anchored 14-day daily average, scaled granularity baseline, and daily rolling 14d curve. */
+export function computeTrendAverage14(
+  points: HeatmapPoint[],
+  metric: HeatmapMetric,
+  granularity: TrendGranularity,
+  series: TrendPoint[],
+): TrendAverage14 {
+  const dailyMap = new Map<string, number>();
+  for (const point of points) {
+    if (!localDay(point.date)) continue;
+    const value = point[metric];
+    if (Number.isFinite(value) && value >= 0) {
+      dailyMap.set(point.date, value);
+    }
+  }
+  const sortedDates = [...dailyMap.keys()].sort();
+  if (sortedDates.length < 2) {
+    return {
+      dailyAverage: null,
+      scaledBaseline: null,
+      referenceEndDate: null,
+      referenceDayCount: 0,
+      rollingValues: series.map(() => null),
+      baselineValues: series.map(() => null),
+    };
+  }
+  const referenceEndDate = sortedDates.at(-1)!;
+  const trailingStart = shiftCalendarDate(referenceEndDate, -13);
+  const trailingCalendarDates = sortedDates.filter(
+    (day) => day >= trailingStart && day <= referenceEndDate,
+  );
+  const dailyAverage = trailingCalendarDates.length
+    ? trailingCalendarDates.reduce((sum, day) => sum + (dailyMap.get(day) ?? 0), 0) /
+      trailingCalendarDates.length
+    : 0;
+
+  const rollingValues = series.map((bucket) => {
+    if (granularity !== "day" || bucket.value === null) return null;
+    const anchor = localDay(bucket.endDate);
+    if (!anchor) return null;
+    let sum = 0;
+    let count = 0;
+    const cursor = new Date(anchor);
+    for (let offset = 0; offset < 14; offset++) {
+      const value = dailyMap.get(dateKey(cursor));
+      if (value !== undefined) {
+        sum += value;
+        count++;
+      }
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return count > 0 ? sum / count : null;
+  });
+
+  const hasPositiveRolling = rollingValues.some((value) => value !== null && value > 0);
+  const baselineValues: Array<number | null> =
+    granularity === "day"
+      ? hasPositiveRolling
+        ? rollingValues
+        : series.map(() => null)
+      : dailyAverage <= 0
+        ? series.map(() => null)
+        : series.map(
+            (bucket, index) =>
+              dailyAverage *
+              inspectTrendBucket(bucket, granularity, index, series.length).expectedDays,
+          );
+
+  const scaledBaseline =
+    dailyAverage <= 0
+      ? null
+      : granularity === "day"
+        ? dailyAverage
+        : granularity === "week"
+          ? dailyAverage * 7
+          : (baselineValues.at(-1) ?? dailyAverage * 30);
+
+  return {
+    dailyAverage: dailyAverage > 0 ? dailyAverage : null,
+    scaledBaseline,
+    referenceEndDate,
+    referenceDayCount: trailingCalendarDates.length,
+    rollingValues,
+    baselineValues,
+  };
 }
 
 /** C1 cubic interpolation whose control points stay inside each pair's value bounds. */

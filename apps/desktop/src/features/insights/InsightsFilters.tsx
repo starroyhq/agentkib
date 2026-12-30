@@ -11,7 +11,7 @@ import {
 } from "@agentkib/ui/select";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
-import { validCustomDates, type InsightsDates } from "./insights-range";
+import { insightsRangeLabelKey, validCustomDates, type InsightsDates } from "./insights-range";
 import { Tabs, TabsList, TabsTrigger } from "@agentkib/ui/tabs";
 import { insightsAgentKinds } from "@/features/insights/insights";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
@@ -26,6 +26,8 @@ import type {
 export function InsightsFilters({
   section,
   workspaces,
+  availableAgents,
+  hasQuotaWeek = false,
   metric,
   onMetricChange,
   agent,
@@ -42,6 +44,8 @@ export function InsightsFilters({
 }: {
   section: InsightsSection;
   workspaces: WorkspaceSummary[];
+  availableAgents?: AgentKind[];
+  hasQuotaWeek?: boolean;
   metric: HeatmapMetric;
   onMetricChange: Dispatch<SetStateAction<HeatmapMetric>>;
   agent: InsightsAgentFilter;
@@ -61,23 +65,30 @@ export function InsightsFilters({
     tokens: tr("insights.tokens"),
     sessions: tr("common.sessions"),
   };
-  const rangeLabels = {
-    "7d": tr("insights.range7d"),
-    "30d": tr("insights.range30d"),
-    "90d": tr("insights.range90d"),
-    "52w": tr("insights.range52w"),
-    year: tr("insights.rangeYear"),
-    custom: tr("insights.rangeCustom"),
-  };
+  const visibleRanges: InsightsRange[] = [
+    "today",
+    ...(hasQuotaWeek || range === "quota-week" ? (["quota-week"] as const) : []),
+    "7d",
+    "30d",
+    "90d",
+    "year",
+    "52w",
+    "all",
+    "custom",
+  ];
+  const listedAgents = availableAgents ?? insightsAgentKinds;
   const agentItems = [
     { label: tr("workspace.allAgents"), value: "all" },
-    ...insightsAgentKinds.map((value) => ({ label: agentLabels[value], value })),
+    ...listedAgents.map((value) => ({ label: agentLabels[value], value })),
   ];
   const workspaceItems = [
     { label: tr("workspace.all"), value: "all" },
     ...workspaces.map((value) => ({ label: value.name, value: value.id })),
   ];
-  const rangeItems = Object.entries(rangeLabels).map(([value, label]) => ({ value, label }));
+  const rangeItems = visibleRanges.map((value) => ({
+    value,
+    label: tr(insightsRangeLabelKey(value)),
+  }));
   const showTokenFilters = section === "overview" || section === "tokens";
   const showRange = !["milestones", "sources"].includes(section);
   const showMetricTabs = section === "overview";

@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.42.2
+
+### English
+
+- **More reliable Antigravity continuation**: continuation keeps the session origin and binding facts aligned with the original session, reducing false unavailable results for supported sessions.
+- **Safer session and Worker controls**: workspace identity, report ordering, stop admission, interruption handoff, and session registration now fail closed with clearer state instead of targeting the wrong session or leaving controls blocked by unrelated reads.
+- **Better history and refusal feedback**: proven fenced Antigravity history remains readable without an owner, while OpenCode snapshot failures preserve an actionable refusal reason.
+- **Cleaner session and Insights surfaces**: repeated status text is removed while activity labels and accessibility feedback remain, the right-side Markdown panel uses the shared two-tier layout, and Insights refresh/model availability information is restored.
+- **Model evidence and login consistency**: Devin model evidence, model-availability responses, and desktop Agent login management now preserve the information needed to explain choices and limits.
+
+### 简体中文
+
+- **Antigravity 续聊更可靠**：续聊继续沿用原会话的来源和绑定事实，减少受支持会话被误判为不可接回的情况。
+- **会话与 Worker 控制更安全**：工作区身份、汇报顺序、停止准入、中断交接和会话登记按同一条归属链收敛，错配时安全拒绝，减少误投目标或被无关读取卡住控制按钮。
+- **历史与拒因更清楚**：已证明的 fenced Antigravity 历史在无 owner 时仍可读取；OpenCode 快照失败会保留可行动的目标拒因。
+- **会话和 Insights 更清爽**：移除重复状态文字，同时保留活动标签和无障碍反馈；右栏 Markdown 使用统一的双层排版；Insights 刷新和模型可用性信息恢复。
+- **模型证据与登录更一致**：Devin 模型证据、模型可用性响应和桌面 Agent 登录管理保留解释选项与边界所需的信息。
+
+### 繁體中文
+
+- **Antigravity 續聊更可靠**：續聊繼續沿用原對話的來源與綁定事實，減少受支援對話被誤判為無法接回的情況。
+- **對話與 Worker 控制更安全**：工作區身分、回報順序、停止准入、中斷交接與對話登記沿同一條歸屬鏈收斂，錯配時安全拒絕，減少誤投目標或被無關讀取卡住控制按鈕。
+- **歷史與拒因更清楚**：已證明的 fenced Antigravity 歷史在沒有 owner 時仍可讀取；OpenCode 快照失敗會保留可行動的目標拒因。
+- **對話與 Insights 更清爽**：移除重複狀態文字，同時保留活動標籤與無障礙回饋；右欄 Markdown 使用統一的雙層排版；Insights 刷新與模型可用性資訊恢復。
+- **模型證據與登入更一致**：Devin 模型證據、模型可用性回應與桌面 Agent 登入管理保留解釋選項與限制所需的資訊。
+
+### 日本語
+
+- **Antigravity の継続を安定化**：継続時に元のセッションの起点とバインディングを引き継ぎ、対応済みセッションが利用不可と誤判定されにくくなりました。
+- **セッションと Worker の制御を安全化**：ワークスペース ID、レポート順序、停止許可、中断引き継ぎ、セッション登録を同じ所属チェーンで検証し、誤った対象への送信を防ぎます。
+- **履歴と拒否理由を改善**：検証済みの fenced Antigravity 履歴は owner がなくても読め、OpenCode のスナップショット失敗では確認可能な拒否理由を保持します。
+- **セッションと Insights を整理**：重複する状態テキストを減らしつつ活動ラベルとアクセシビリティ通知を維持し、Markdown 右パネルと Insights の更新・モデル可用性表示を整えました。
+- **モデル証拠とログイン情報を統一**：Devin のモデル証拠、モデル可用性応答、デスクトップ Agent ログイン管理で選択肢と制限を説明できる情報を保持します。
+
 ## 0.42.1
 
 ### English

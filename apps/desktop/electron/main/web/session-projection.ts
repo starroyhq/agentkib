@@ -230,10 +230,12 @@ function contextLimit(value: unknown) {
 function modelRows(value: unknown, extendedCatalog: boolean): unknown[] {
   return Array.isArray(value)
     ? value.slice(0, extendedCatalog ? MODEL_CATALOG_LIMIT : 64).map((row) => {
-        if (!optionRecord(row) || !Array.isArray(optionRecord(row)?.variants)) return row;
+        const record = optionRecord(row);
+        if (!record || !Array.isArray(record.variants)) return row;
+        const variants = record.variants as unknown[];
         return {
-          ...optionRecord(row),
-          variants: optionRecord(row)!.variants!.slice(0, MODEL_VARIANT_LIMIT),
+          ...record,
+          variants: variants.slice(0, MODEL_VARIANT_LIMIT),
         };
       })
     : [];

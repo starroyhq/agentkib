@@ -16,11 +16,9 @@ export function ComposerSendStatusBar({
   const delayedVisible = controlledDelayedVisible ?? internalDelayedVisible;
   const visible = presentation.showBar && (!presentation.delayed || delayedVisible);
   const blockedNotice = presentation.state === "blocked" && presentation.label.trim().length > 0;
-  const hideDraftQueueLabel = presentation.substate === "queue-draft-unsupported";
 
-  // Queue and progress states are communicated by the primary control itself.
-  // A blocked control may keep a compact explanation; the full detail stays in
-  // the button tooltip instead of taking over the composer.
+  // This slot is icon-only. State text remains available through the semantic label and
+  // the primary control tooltip, but no status copy occupies the composer area.
   if (!visible || !blockedNotice) return null;
 
   return (
@@ -32,8 +30,8 @@ export function ComposerSendStatusBar({
       aria-live="polite"
       aria-atomic="true"
       aria-busy={presentation.showSpinner || undefined}
-      aria-label={hideDraftQueueLabel ? presentation.label : undefined}
-      title={hideDraftQueueLabel ? presentation.label : undefined}
+      aria-label={presentation.label}
+      title={presentation.label}
       className="flex min-h-6 items-center justify-between gap-2 px-3 pt-0.5 text-xs leading-4"
     >
       <div className="flex min-w-0 items-center gap-1.5">
@@ -51,21 +49,7 @@ export function ComposerSendStatusBar({
             className="size-[6px] shrink-0 rounded-full"
           />
         ) : null}
-        <span
-          className={hideDraftQueueLabel ? "sr-only" : "max-w-[6ch] min-w-0 truncate"}
-          title={hideDraftQueueLabel ? undefined : presentation.label}
-        >
-          {presentation.label}
-        </span>
       </div>
-      {presentation.hint && (
-        <span
-          data-slot="composer-send-state-hint"
-          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] leading-none font-normal"
-        >
-          {presentation.hint}
-        </span>
-      )}
     </div>
   );
 }

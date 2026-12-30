@@ -2080,7 +2080,8 @@ describe("composer send four-state presentation", () => {
         const { form, statusBar, primaryButton, primaryShell } = renderComposer("被阻塞的草稿");
         expectMountedState(form, "blocked", expectedSubstate);
         expect(statusBar()).toHaveAttribute("data-tone", expectedTone);
-        expect(statusBar()).toHaveTextContent(expectedCopy);
+        expect(statusBar()).toHaveAttribute("aria-label", expectedCopy);
+        expect(statusBar()?.textContent).toBe("");
         expect(primaryButton()).toBeDisabled();
         expect(primaryShell()).toHaveAttribute("title", expectedCopy);
       },
@@ -2111,10 +2112,11 @@ describe("composer send four-state presentation", () => {
       };
       const providerView = renderComposer("停用提供方");
       expectMountedState(providerView.form, "blocked", "provider-disabled");
-      expect(providerView.statusBar()).toHaveTextContent(
+      expect(providerView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedProviderDisabled,
       );
-      expect(providerView.statusBar()).not.toHaveTextContent("session_unavailable");
+      expect(providerView.statusBar()).not.toHaveAttribute("aria-label", "session_unavailable");
       cleanup();
 
       // 3. external-owner
@@ -2129,7 +2131,8 @@ describe("composer send four-state presentation", () => {
       };
       const externalView = renderComposer("外部占用草稿");
       expectMountedState(externalView.form, "blocked", "external-owner");
-      expect(externalView.statusBar()).toHaveTextContent(
+      expect(externalView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedExternalOwner,
       );
       cleanup();
@@ -2147,7 +2150,8 @@ describe("composer send four-state presentation", () => {
       const waitView = renderComposer("");
       expectMountedState(waitView.form, "blocked", "waiting-interaction");
       expect(waitView.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(waitView.statusBar()).toHaveTextContent(
+      expect(waitView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedWaitingInteraction,
       );
       cleanup();
@@ -2173,7 +2177,8 @@ describe("composer send four-state presentation", () => {
       };
       const compactView = renderComposer("压缩期无队列");
       expectMountedState(compactView.form, "blocked", "compacting-no-queue");
-      expect(compactView.statusBar()).toHaveTextContent(
+      expect(compactView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedCompacting,
       );
       cleanup();
@@ -2202,7 +2207,8 @@ describe("composer send four-state presentation", () => {
       };
       const runningView = renderComposer("不能排队的运行态");
       expectMountedState(runningView.form, "blocked", "running-no-queue");
-      expect(runningView.statusBar()).toHaveTextContent(
+      expect(runningView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
       );
       expect(runningView.primaryButton()).toHaveAttribute("data-kind", "stop");
@@ -2253,12 +2259,14 @@ describe("composer send four-state presentation", () => {
       await flushMicrotasks();
       expectMountedState(unsupportedQueue.form, "blocked", "queue-draft-unsupported");
       expect(unsupportedQueue.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(unsupportedQueue.statusBar()).toHaveTextContent(
+      expect(unsupportedQueue.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported,
       );
+      expect(unsupportedQueue.statusBar()?.textContent).toBe("");
       expect(
-        screen.getByText(composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported),
-      ).toHaveClass("sr-only");
+        screen.queryByText(composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported),
+      ).toBeNull();
       cleanup();
 
       // 8. queue-unavailable (Devin serial backlog exists while queue-add is unavailable)
@@ -2299,7 +2307,8 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(unavailableQueue.form, "blocked", "queue-unavailable");
-      expect(unavailableQueue.statusBar()).toHaveTextContent(
+      expect(unavailableQueue.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedQueueUnavailable,
       );
       cleanup();
@@ -2314,7 +2323,8 @@ describe("composer send four-state presentation", () => {
       };
       const accessView = renderComposer("");
       expectMountedState(accessView.form, "blocked", "access-denied");
-      expect(accessView.statusBar()).toHaveTextContent(
+      expect(accessView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedAccessNoSend,
       );
       cleanup();
@@ -2331,7 +2341,8 @@ describe("composer send four-state presentation", () => {
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(busyView.statusBar()).toHaveTextContent(
+      expect(busyView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedOtherBusy,
       );
       vi.useRealTimers();
@@ -2348,8 +2359,12 @@ describe("composer send four-state presentation", () => {
       };
       const unknownReasonView = renderComposer("");
       expectMountedState(unknownReasonView.form, "blocked", "read-only");
-      expect(unknownReasonView.statusBar()).toHaveTextContent(sessionCopy["zh-CN"].unavailable);
-      expect(unknownReasonView.statusBar()).not.toHaveTextContent(
+      expect(unknownReasonView.statusBar()).toHaveAttribute(
+        "aria-label",
+        sessionCopy["zh-CN"].unavailable,
+      );
+      expect(unknownReasonView.statusBar()).not.toHaveAttribute(
+        "aria-label",
         "internal-unregistered-reason-xyz",
       );
       cleanup();
@@ -2361,7 +2376,8 @@ describe("composer send four-state presentation", () => {
       };
       const genericReadOnly = renderComposer("");
       expectMountedState(genericReadOnly.form, "blocked", "read-only");
-      expect(genericReadOnly.statusBar()).toHaveTextContent(
+      expect(genericReadOnly.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedReadOnly,
       );
     });
@@ -2408,8 +2424,12 @@ describe("composer send four-state presentation", () => {
 
           const { form, statusBar, primaryButton } = renderComposer(draft);
           expectMountedState(form, "blocked", "access-denied");
-          expect(statusBar()).toHaveTextContent(composerSendStateCopy["zh-CN"].blockedAccessNoSend);
-          expect(statusBar()).not.toHaveTextContent(
+          expect(statusBar()).toHaveAttribute(
+            "aria-label",
+            composerSendStateCopy["zh-CN"].blockedAccessNoSend,
+          );
+          expect(statusBar()).not.toHaveAttribute(
+            "aria-label",
             composerSendStateCopy["zh-CN"].blockedRunningNoQueue,
           );
           expect(primaryButton()).toBeDisabled();
@@ -2430,7 +2450,8 @@ describe("composer send four-state presentation", () => {
       fireEvent.change(view16k.input, { target: { value: over16k } });
       expectMountedState(view16k.form, "blocked", "draft-too-long");
       expect(view16k.statusBar()).toHaveAttribute("data-tone", "red");
-      expect(view16k.statusBar()).toHaveTextContent(
+      expect(view16k.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedDraftTooLong,
       );
       expect(view16k.input).toHaveValue(over16k);
@@ -2464,7 +2485,8 @@ describe("composer send four-state presentation", () => {
       const invalidHistoryRefView = renderComposer("引用了不可引用历史");
       expectMountedState(invalidHistoryRefView.form, "blocked", "draft-resource-invalid");
       expect(invalidHistoryRefView.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(invalidHistoryRefView.statusBar()).toHaveTextContent(
+      expect(invalidHistoryRefView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedResourceInvalid,
       );
       cleanup();
@@ -2505,7 +2527,8 @@ describe("composer send four-state presentation", () => {
       await flushMicrotasks();
       expectMountedState(failedView.form, "blocked", "draft-attachment-failed");
       expect(failedView.statusBar()).toHaveAttribute("data-tone", "red");
-      expect(failedView.statusBar()).toHaveTextContent(
+      expect(failedView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedAttachmentFailed,
       );
       cleanup();
@@ -2571,7 +2594,8 @@ describe("composer send four-state presentation", () => {
       expect(bound).toBe(true);
       const occupiedView = renderComposer(occupiedText);
       expectMountedState(occupiedView.form, "blocked", "draft-occupied");
-      expect(occupiedView.statusBar()).toHaveTextContent(
+      expect(occupiedView.statusBar()).toHaveAttribute(
+        "aria-label",
         composerSendStateCopy["zh-CN"].blockedDraftOccupied,
       );
       claim!.finish();
@@ -3117,7 +3141,7 @@ describe("composer send four-state presentation", () => {
         doubles.session.canSend = false;
         doubles.session.sendAdmissionPhase = "workspace";
         const wsView = renderComposer("draft");
-        expect(wsView.statusBar()).toHaveTextContent(workspaceMatch);
+        expect(wsView.statusBar()?.getAttribute("aria-label")).toMatch(workspaceMatch);
         cleanup();
 
         // 2. Idle paused queue empty draft (P31) rendered in SessionComposer

@@ -54,7 +54,7 @@ interface Syntax {
 
 function writesTrackedTable(node: Syntax, leadingStatusTarget: boolean): boolean {
   const sql =
-    node.type === "Literal" && typeof node.value === "string"
+    (node.type === "Literal" || node.type === "StringLiteral") && typeof node.value === "string"
       ? node.value
       : node.type === "TemplateLiteral"
         ? node.quasis?.map(({ value }) => value.cooked).join(interpolation)

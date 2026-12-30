@@ -12777,10 +12777,31 @@ describe("orchestration service", () => {
       const row = db
         .prepare("SELECT result FROM managed_commands WHERE request_id=?")
         .get(first.requestId) as { result: string };
-      expect(JSON.parse(row.result)).toMatchObject({
+      const preserved = JSON.parse(row.result) as Record<string, unknown>;
+      expect(preserved).toMatchObject({
         controlOutcome: "unknown",
         workerUnknownPreserved: true,
         unknownSince: expect.any(Number),
+        workerUnknownScope: {
+          leadId: LEAD,
+          laneId: expect.any(String),
+          workerId: WORKER,
+          workspaceId: "w1",
+          deviceId: DEVICE,
+          runtimeBootId: "boot",
+        },
+      });
+      const dispatch = db
+        .prepare(
+          "SELECT lead_id,lane_id,worker_id,workspace_id,device_id FROM worker_dispatches WHERE request_id=?",
+        )
+        .get(first.requestId);
+      expect(dispatch).toMatchObject({
+        lead_id: LEAD,
+        lane_id: (preserved.workerUnknownScope as Record<string, unknown>).laneId,
+        worker_id: WORKER,
+        workspace_id: "w1",
+        device_id: DEVICE,
       });
 
       finishManagedCommand(root, first.requestId, {
@@ -12822,6 +12843,51 @@ describe("orchestration service", () => {
       });
     } finally {
       restartedDb.close();
+    }
+  });
+
+  it("does not preserve an unknown worker_send after its durable lane changes", async () => {
+    const root = directory();
+    const { lanes } = host({
+      control: async (request) => {
+        const requestId = String(request.requestId);
+        claimManagedCommand(root, requestId, WORKER, "worker-input", DEVICE, {
+          operation: "send",
+          executionMode: "codex-managed",
+          workspaceId: "w1",
+          runtimeBootId: "boot",
+        });
+        const database = openManagedLedger(root)!;
+        try {
+          database
+            .prepare("UPDATE worker_dispatches SET lane_id=? WHERE request_id=?")
+            .run("reassigned-lane", requestId);
+        } finally {
+          database.close();
+        }
+        return { accepted: false, controlOutcome: "unknown" };
+      },
+    });
+    const orchestration = service(lanes, root);
+    orchestration.designate({ sessionId: LEAD, deviceId: DEVICE, workspaceId: "w1" });
+    await assignWorker(orchestration);
+
+    const result = parse(
+      await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "wrong lane" }),
+    );
+    expect(result).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+    const database = openManagedLedger(root)!;
+    try {
+      const row = database
+        .prepare(
+          "SELECT result,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(result.requestId) as Record<string, unknown>;
+      expect(row.preservation_state).toBe("not-applicable");
+      expect(row.settlement_state).toBe("pending");
+      expect(row.result).toBeNull();
+    } finally {
+      database.close();
     }
   });
 

@@ -8,6 +8,16 @@ import { isProvenAgySendCompletion } from "../managed/submitted-intent-replay";
 
 export type WorkerUnknownState = "unknown-unproven" | "unknown-fenced";
 
+/** The assignment identity required before an unknown result may be preserved. */
+export type WorkerUnknownScope = Readonly<{
+  leadId: string;
+  laneId: string;
+  workerId: string;
+  workspaceId: string;
+  deviceId: string;
+  runtimeBootId?: string;
+}>;
+
 type JsonRecord = Record<string, unknown>;
 
 function record(value: string | null): JsonRecord {
@@ -30,7 +40,12 @@ function workerUnknownSince(current: JsonRecord, now: number): number {
   return timestamp(current.unknownSince, now);
 }
 
-function unknownResult(current: JsonRecord, reason: string | undefined, now: number): JsonRecord {
+function unknownResult(
+  current: JsonRecord,
+  reason: string | undefined,
+  now: number,
+  scope?: WorkerUnknownScope,
+): JsonRecord {
   return {
     ...current,
     accepted: false,
@@ -40,7 +55,53 @@ function unknownResult(current: JsonRecord, reason: string | undefined, now: num
     reason: reason || "control-outcome-unconfirmed",
     unknownSince: workerUnknownSince(current, now),
     workerUnknownPreserved: true,
+    ...(scope && { workerUnknownScope: { ...scope } }),
   };
+}
+
+function validScope(scope: WorkerUnknownScope | undefined): scope is WorkerUnknownScope {
+  return (
+    scope !== undefined &&
+    [scope.leadId, scope.laneId, scope.workerId, scope.workspaceId, scope.deviceId].every(
+      (value) => typeof value === "string" && value.length > 0,
+    ) &&
+    (scope.runtimeBootId === undefined || scope.runtimeBootId.length > 0)
+  );
+}
+
+function dispatchMatchesScope(
+  database: DatabaseSync,
+  requestId: string,
+  scope: WorkerUnknownScope,
+): boolean {
+  const table = database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+    .get();
+  if (!table) return false;
+  const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+    name?: unknown;
+  }>;
+  if (!columns.some(({ name }) => name === "lane_id")) return false;
+  const row = database
+    .prepare(
+      "SELECT lead_id,lane_id,worker_id,workspace_id,device_id FROM worker_dispatches WHERE request_id=?",
+    )
+    .get(requestId) as
+    | {
+        lead_id?: unknown;
+        lane_id?: unknown;
+        worker_id?: unknown;
+        workspace_id?: unknown;
+        device_id?: unknown;
+      }
+    | undefined;
+  return (
+    row?.lead_id === scope.leadId &&
+    row.lane_id === scope.laneId &&
+    row.worker_id === scope.workerId &&
+    row.workspace_id === scope.workspaceId &&
+    row.device_id === scope.deviceId
+  );
 }
 
 function isSettledTerminal(
@@ -135,7 +196,9 @@ export function preserveWorkerUnknown(
   requestId: string,
   reason?: string,
   now = Date.now(),
+  scope?: WorkerUnknownScope,
 ): { unknownSince: number } | undefined {
+  if (scope !== undefined && !validScope(scope)) return;
   const database = openManagedLedger(dataDir, false, 0);
   if (!database) return;
   try {
@@ -147,7 +210,14 @@ export function preserveWorkerUnknown(
       database.exec("COMMIT");
       return;
     }
-    const next = unknownResult(record(row.result), reason, now);
+    // A production worker_send must prove the durable assignment before its
+    // unknown result can be written back. Request-only writes could preserve a
+    // result from a different lane after reassignment.
+    if (scope && !dispatchMatchesScope(database, requestId, scope)) {
+      database.exec("COMMIT");
+      return;
+    }
+    const next = unknownResult(record(row.result), reason, now, scope);
     database
       .prepare(
         "UPDATE managed_commands SET phase=CASE WHEN phase='dispatched' THEN 'resolved' ELSE phase END, ledger_row_state='resolved', preservation_state='unknown-unproven', settlement_state='withheld', result=? WHERE request_id=?",
@@ -168,19 +238,32 @@ export function hasUnknownWorkerDispatch(
   dataDir: string,
   leadId: string,
   workerId: string,
+  laneId?: string,
 ): boolean {
   return (
     withManagedLedgerReader(
       dataDir,
-      (database) =>
-        database
-          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
-          .get() !== undefined &&
-        database
-          .prepare(
-            "SELECT 1 FROM worker_dispatches WHERE lead_id=? AND worker_id=? AND status='unknown' LIMIT 1",
-          )
-          .get(leadId, workerId) !== undefined,
+      (database) => {
+        if (
+          database
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+            .get() === undefined
+        )
+          return false;
+        const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+          name?: unknown;
+        }>;
+        if (laneId && !columns.some(({ name }) => name === "lane_id")) return false;
+        const lane = laneId ? " AND lane_id=?" : "";
+        const args = laneId ? [leadId, workerId, laneId] : [leadId, workerId];
+        return (
+          database
+            .prepare(
+              `SELECT 1 FROM worker_dispatches WHERE lead_id=? AND worker_id=?${lane} AND status='unknown' LIMIT 1`,
+            )
+            .get(...args) !== undefined
+        );
+      },
       "no-wait",
     ) ?? false
   );

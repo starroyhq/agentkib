@@ -1483,6 +1483,38 @@ describe("Antigravity Worker assignment", () => {
       const sent = await run.invoke("worker_send", { ...worker, text: "incomplete identity" });
       expect(sent).toMatchObject({ accepted: false, requestId: expect.any(String) });
       expect(claim).toHaveBeenCalledTimes(1);
+      const database = openManagedLedger(f.root)!;
+      try {
+        const command = database
+          .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+          .get(sent.requestId) as { result: string };
+        const preserved = JSON.parse(command.result) as Record<string, unknown>;
+        expect(preserved).toMatchObject({
+          workerUnknownPreserved: true,
+          workerUnknownScope: {
+            leadId: f.leadId,
+            laneId: expect.any(String),
+            workerId: f.workerId,
+            workspaceId,
+            deviceId,
+            runtimeBootId: expect.any(String),
+          },
+        });
+        const dispatch = database
+          .prepare(
+            "SELECT lead_id,lane_id,worker_id,workspace_id,device_id FROM worker_dispatches WHERE request_id=?",
+          )
+          .get(sent.requestId);
+        expect(dispatch).toMatchObject({
+          lead_id: f.leadId,
+          lane_id: (preserved.workerUnknownScope as Record<string, unknown>).laneId,
+          worker_id: f.workerId,
+          workspace_id: workspaceId,
+          device_id: deviceId,
+        });
+      } finally {
+        database.close();
+      }
       expect(
         await run.invoke("worker_read", { ...worker, requestId: sent.requestId }),
       ).toMatchObject({

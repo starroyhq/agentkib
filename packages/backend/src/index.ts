@@ -106,7 +106,11 @@ import {
   ClaudeHostControlPreflightError,
   ClaudeManagedReadOwner,
 } from "./agents/claude/claude-managed-read";
-import { ProjectAgentCommandRefusal, projectAgentRpcRefusal } from "./project-agent-refusal";
+import {
+  ProjectAgentCommandRefusal,
+  projectAgentRpcRefusal,
+  terminalReportPauseNeedsConfirmation,
+} from "./project-agent-refusal";
 import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
@@ -2502,9 +2506,11 @@ export class TypeScriptBackend {
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
     if (
-      operation === "lead-pause" &&
-      params.terminalReportPauseVersion !== 1 &&
-      this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
+      terminalReportPauseNeedsConfirmation(
+        operation,
+        params.terminalReportPauseVersion,
+        this.#claudeBridge?.terminalReportPause(sessionId),
+      )
     )
       throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
     return readProjectAgentOverview(orchestration, scope, workspaceId, params);

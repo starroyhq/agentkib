@@ -580,6 +580,7 @@ export function useSessionLive({
         if (
           checkpoint &&
           active() &&
+          !controlReconciliationPending.current &&
           (controlRequest === 0 || replayed) &&
           admission &&
           !stopPermit(admission) &&

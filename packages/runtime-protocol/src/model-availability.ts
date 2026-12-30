@@ -15,6 +15,7 @@ export interface BlockedModelSelection {
 
 const maxBlockedSelections = 128;
 export const MODEL_CATALOG_LIMIT = 256;
+export const MODEL_INDEPENDENT_LIMIT = 64;
 export const MODEL_VARIANT_LIMIT = 128;
 const unverified = (): ModelAvailability => ({ available: false, reason: "model-unverified" });
 const reason = (value: unknown): ModelAvailabilityReason =>
@@ -98,10 +99,13 @@ export function projectModelChoiceAvailability(
     : availability;
 }
 
-export function projectModelCatalogRows(value: unknown): Record<string, unknown>[] {
+export function projectModelCatalogRows(
+  value: unknown,
+  limit = MODEL_CATALOG_LIMIT,
+): Record<string, unknown>[] {
   return Array.isArray(value)
     ? value
-        .slice(0, MODEL_CATALOG_LIMIT)
+        .slice(0, limit)
         .filter((row): row is Record<string, unknown> => !!record(row))
         .map((row) => ({
           ...row,

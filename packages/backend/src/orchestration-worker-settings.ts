@@ -6,6 +6,8 @@ import {
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   projectModelCatalogRows,
+  MODEL_CATALOG_LIMIT,
+  MODEL_INDEPENDENT_LIMIT,
 } from "@agentkib/runtime-protocol";
 
 type RecordValue = Record<string, unknown>;
@@ -76,6 +78,8 @@ export function projectWorkerSettings(
 ) {
   const capability = sessionProviderDeclaration(agent);
   const modelControls = sessionProviderCapabilities(agent)?.models;
+  const modelLimit =
+    modelControls?.selection === "variants" ? MODEL_CATALOG_LIMIT : MODEL_INDEPENDENT_LIMIT;
   const tiersSupported = capability?.projectAgent?.workerServiceTiers === true;
   const state = record(raw);
   const snapshot = record(live?.settings);
@@ -89,9 +93,9 @@ export function projectWorkerSettings(
   const sourceModels = state.models ?? record(state.options).models;
   const sourceModelRows = records(sourceModels);
   const catalogTruncated =
-    sourceModelRows.length > 256 ||
+    sourceModelRows.length > modelLimit ||
     sourceModelRows.some((row) => Array.isArray(row.variants) && row.variants.length > 128);
-  const rawModels = projectModelCatalogRows(sourceModels);
+  const rawModels = projectModelCatalogRows(sourceModels, modelLimit);
   for (const row of rawModels) {
     const model = option(row);
     if (!model) continue;

@@ -951,6 +951,11 @@ export class MessageLeadReports {
     verifyAgy: boolean,
     appendAfter?: { requestId: string; reason: string },
   ): Promise<boolean> {
+    const reportLaneIds = canSend?.queueRouting?.sourceLaneIds?.length
+      ? [...new Set(canSend.queueRouting.sourceLaneIds)]
+      : undefined;
+    const expectedReportLanes =
+      verifyAgy || canSend?.queueRouting?.sourceLaneIds ? (reportLaneIds ?? null) : undefined;
     const preControlFailure = (reason: string, cause?: unknown) =>
       appendAfter
         ? new LeadReportNotDispatched(reason, { cause })
@@ -1186,6 +1191,7 @@ export class MessageLeadReports {
             waiting.text,
             options?.reportIds ?? [reportId],
             joined,
+            expectedReportLanes,
           );
         const updated = await control(
           live,
@@ -1230,6 +1236,7 @@ export class MessageLeadReports {
         { type: "request", id: requestId },
         options?.reportIds ?? [reportId],
         text,
+        expectedReportLanes,
       );
       if (verifyAgy && !bound) throw preControlFailure("control-outcome-unconfirmed");
     }

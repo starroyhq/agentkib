@@ -9,16 +9,44 @@ const MAX_ITEMS = 50;
 const dispatchContext = /(?:Project Agent notice:|Worker role: |Task from your Project Agent:)/;
 const privateEnvelope = /\[AgentKib report\]/;
 
+/** Read the durable current assignment generation for a Worker session. */
+export function currentAssignmentLaneId(dataDir: string, sessionId: string): string | undefined {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) => {
+          const rows = db
+            .prepare(`SELECT json_extract(lane.value,'$.id') AS lane_id
+              FROM orchestration_leads lead, json_each(lead.record,'$.lanes') lane
+              WHERE lane.type='object' AND json_extract(lane.value,'$.sessionId')=? LIMIT 2`)
+            .all(sessionId) as Array<{ lane_id?: unknown }>;
+          return rows.length === 1 && typeof rows[0]?.lane_id === "string"
+            ? rows[0].lane_id
+            : undefined;
+        },
+        "no-wait",
+      ) ?? undefined
+    );
+  } catch {
+    return;
+  }
+}
+
 /** The dispatch ledger's exact input proof isolates the task from the host-added context. */
 export function observedAntigravityInput(
   dataDir: string,
   sessionId: string,
   requestId: string,
   text?: string,
+  laneId?: string,
 ) {
   if (text === undefined) return;
+  if (laneId && currentAssignmentLaneId(dataDir, sessionId) !== laneId)
+    return { content: undefined };
   if (!dispatchContext.test(text)) return { content: text };
   try {
+    if (!laneId) return { content: undefined };
     const fingerprint = createHash("sha256")
       .update(text.replaceAll("\r\n", "\n").trim())
       .digest("hex");
@@ -27,14 +55,18 @@ export function observedAntigravityInput(
       (db) =>
         db
           .prepare(
-            "SELECT body_start,body_fingerprint FROM worker_dispatches WHERE request_id=? AND worker_id=?",
+            "SELECT body_start,body_fingerprint,lane_id FROM worker_dispatches WHERE request_id=? AND worker_id=? AND lane_id=?",
           )
-          .get(requestId, sessionId),
+          .get(requestId, sessionId, laneId) as
+          | { body_start?: number; body_fingerprint?: string; lane_id?: unknown }
+          | undefined,
       "no-wait",
     );
     const start = row?.body_start;
     if (
-      row?.body_fingerprint === fingerprint &&
+      typeof row?.lane_id === "string" &&
+      row.lane_id &&
+      row.body_fingerprint === fingerprint &&
       typeof start === "number" &&
       Number.isSafeInteger(start) &&
       start >= 0 &&
@@ -46,18 +78,20 @@ export function observedAntigravityInput(
   }
   return { content: undefined };
 }
-export const observedInput = (d: string, s: string) => (r: string, t: string) =>
-  observedAntigravityInput(d, s, r, t)?.content;
+export const observedInput = (d: string, s: string, laneId?: string) => (r: string, t: string) =>
+  observedAntigravityInput(d, s, r, t, laneId)?.content;
 export const configureObservedInput = (
   runner: { setObservedInput(input: (id: string, text: string) => string | undefined): void },
   dataDir: string,
   sessionId: string,
-) => runner.setObservedInput(observedInput(dataDir, sessionId));
+  laneId?: string,
+) => runner.setObservedInput(observedInput(dataDir, sessionId, laneId));
 export const configureInput = (
   r: { setObservedInput(i: (id: string, text: string) => string | undefined): void },
   d: string,
   s: string,
-) => r.setObservedInput(observedInput(d, s));
+  laneId?: string,
+) => r.setObservedInput(observedInput(d, s, laneId));
 
 export function createObservedHistoryReader(
   attachments: { get(id: string): any },
@@ -167,7 +201,13 @@ export function observedInputFor(
   text?: string,
 ) {
   return storageScope === "shared-slot"
-    ? observedAntigravityInput(dataDir, sessionId, requestId, text)
+    ? observedAntigravityInput(
+        dataDir,
+        sessionId,
+        requestId,
+        text,
+        currentAssignmentLaneId(dataDir, sessionId),
+      )
     : undefined;
 }
 

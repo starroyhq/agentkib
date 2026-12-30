@@ -803,6 +803,12 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
     const deleteBindings = hasLedgerTable(database, "worker_report_messages")
       ? database.prepare("DELETE FROM worker_report_messages WHERE session_id=?")
       : undefined;
+    const deleteReportLanes = hasLedgerTable(database, "worker_report_lane_bindings")
+      ? database.prepare("DELETE FROM worker_report_lane_bindings WHERE session_id=?")
+      : undefined;
+    const deleteMessageLanes = hasLedgerTable(database, "worker_report_message_lanes")
+      ? database.prepare("DELETE FROM worker_report_message_lanes WHERE session_id=?")
+      : undefined;
     for (const id of new Set(ids)) {
       const deleted = database
         .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
@@ -818,6 +824,8 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       database.prepare("DELETE FROM managed_events WHERE session_id=?").run(id);
       deleteReports?.run(id);
       deleteBindings?.run(id);
+      deleteReportLanes?.run(id);
+      deleteMessageLanes?.run(id);
     }
     commitReadDeliveryFacts(database, dataDir, () => {
       for (const changed of publish) changed();

@@ -44,6 +44,7 @@ function readQueueOrigins(
   db: DatabaseSync,
   binding: Binding,
   leadId: string,
+  laneId: string,
   attempts: readonly Attempt[],
 ) {
   const query = db.prepare(`
@@ -66,6 +67,7 @@ function readQueueOrigins(
       AND link.steer_request_id IS NULL
     JOIN worker_dispatches dispatch ON dispatch.request_id=queue.origin AND dispatch.lead_id=?
       AND dispatch.worker_id=link.worker_id AND dispatch.workspace_id=?
+      AND dispatch.lane_id=?
       AND dispatch.device_id=queue.originDevice AND dispatch.operation='queue-add'
     JOIN managed_commands command ON command.request_id=queue.origin
       AND command.session_id=link.worker_id AND command.device_id=queue.originDevice
@@ -88,7 +90,14 @@ function readQueueOrigins(
   const queueKey = antigravityQueueEvidenceKey(binding);
   return new Map(
     query
-      .all(queueKey, binding.sessionId, leadId, binding.workspaceId, JSON.stringify(attempts))
+      .all(
+        queueKey,
+        binding.sessionId,
+        leadId,
+        binding.workspaceId,
+        laneId,
+        JSON.stringify(attempts),
+      )
       .flatMap(({ execution, origin }) =>
         typeof execution === "string" && typeof origin === "string" ? [[execution, origin]] : [],
       ),
@@ -99,13 +108,22 @@ function readParts(
   db: DatabaseSync,
   binding: Binding,
   leadId: string,
+  laneId: string,
   attempts: readonly Attempt[],
 ) {
   // An incomplete scan could hide a conflicting report. Keep its conclusion unknown.
   return db
     .prepare(`
     WITH scoped AS MATERIALIZED (
-      SELECT view FROM worker_report_deliveries WHERE session_id=? LIMIT ?
+      SELECT delivery.report_id, delivery.view FROM worker_report_deliveries delivery
+      WHERE delivery.session_id=?
+        AND EXISTS (
+          SELECT 1 FROM worker_report_lane_bindings binding
+          WHERE binding.session_id=delivery.session_id
+            AND binding.report_id=delivery.report_id
+            AND binding.lane_id=?
+        )
+      LIMIT ?
     )
     SELECT json_extract(part.value,'$.eventId') AS eventId,
            json_extract(part.value,'$.workerTurnId') AS execution,
@@ -127,6 +145,7 @@ function readParts(
   `)
     .all(
       leadId,
+      laneId,
       REPORT_SCAN_LIMIT + 1,
       REPORT_SCAN_LIMIT,
       binding.sessionId,
@@ -159,10 +178,15 @@ export function readAntigravityBlockerHostObservations(
     !assignedAntigravityBlockerTarget(db, binding, assignment)
   )
     return;
-  const direct = tables.has("worker_dispatches")
+  const dispatchLaneReady =
+    tables.has("worker_dispatches") &&
+    (db.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{ name?: unknown }>).some(
+      (column) => column.name === "lane_id",
+    );
+  const direct = dispatchLaneReady
     ? db.prepare(`
     SELECT 1 FROM worker_dispatches
-    WHERE request_id=? AND lead_id=? AND worker_id=? AND workspace_id=?
+    WHERE request_id=? AND lead_id=? AND lane_id=? AND worker_id=? AND workspace_id=?
       AND device_id=? AND operation='send'
   `)
     : undefined;
@@ -171,7 +195,7 @@ export function readAntigravityBlockerHostObservations(
     ["claude_host_states", "worker_dispatch_queue_items", "managed_commands"].every((table) =>
       tables.has(table),
     )
-      ? readQueueOrigins(db, binding, leadId, attempts)
+      ? readQueueOrigins(db, binding, leadId, laneId, attempts)
       : undefined;
   const reportKey =
     tables.has("orchestration_worker_tasks") && tables.has("orchestration_report_keys")
@@ -183,14 +207,16 @@ export function readAntigravityBlockerHostObservations(
         AND task.source IN ('worker-send','host-forwarded')
     `)
       : undefined;
-  const parts = tables.has("worker_report_deliveries")
-    ? readParts(db, binding, leadId, attempts)
-    : [];
+  const parts =
+    tables.has("worker_report_deliveries") && tables.has("worker_report_lane_bindings")
+      ? readParts(db, binding, leadId, laneId, attempts)
+      : [];
   const observations = new Map<string, Observation>();
   for (const attempt of attempts) {
     const { requestId, deviceId } = attempt;
     const isDirect = Boolean(
-      deviceId && direct?.get(requestId, leadId, binding.sessionId, binding.workspaceId, deviceId),
+      deviceId &&
+      direct?.get(requestId, leadId, laneId, binding.sessionId, binding.workspaceId, deviceId),
     );
     const origin = deviceId ? queueOrigins?.get(requestId) : undefined;
     const attributed = isDirect !== Boolean(origin);

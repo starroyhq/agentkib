@@ -1306,7 +1306,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? await prepare(record.runner.client.compatibility?.promptAttachments)
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
-        observedHistory.configureInput(record.runner, this.host.dataDir, request.sessionId);
+        observedHistory.configureInput(
+          record.runner,
+          this.host.dataDir,
+          request.sessionId,
+          observedHistory.currentAssignmentLaneId(this.host.dataDir, request.sessionId),
+        );
         await record.runner.send(
           prompt,
           writeRevision(),

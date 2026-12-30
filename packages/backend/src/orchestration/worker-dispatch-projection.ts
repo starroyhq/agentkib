@@ -112,11 +112,17 @@ function projectItems(
           `SELECT dispatch.worker_id,dispatch.label,dispatch.role,dispatch.title,dispatch.status,
              dispatch.reason,dispatch.operation,command.result AS managed_result
            FROM worker_dispatches AS dispatch
+           JOIN orchestration_leads AS lead ON lead.session_id=dispatch.lead_id
+           JOIN json_each(lead.record,'$.lanes') AS lane
+             ON lane.type='object'
+            AND json_extract(lane.value,'$.id')=dispatch.lane_id
+            AND json_extract(lane.value,'$.sessionId')=dispatch.worker_id
            LEFT JOIN managed_commands AS command
              ON command.request_id=dispatch.request_id
             AND command.session_id=dispatch.worker_id
             AND command.device_id=dispatch.device_id
-           WHERE dispatch.request_id=? AND dispatch.lead_id=? AND dispatch.source='worker-send'`,
+           WHERE dispatch.request_id=? AND dispatch.lead_id=? AND dispatch.lane_id IS NOT NULL
+             AND dispatch.source='worker-send'`,
         );
         for (const id of wanted) {
           const row = lookup.get(id, sessionId);

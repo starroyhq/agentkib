@@ -4361,6 +4361,57 @@ it("fails closed when the real Worker dispatch fingerprint changes", async () =>
   );
 });
 
+it("fences an observed Worker request after the production assignment is replaced", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const firstDispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Generation-positive observed task",
+  });
+  const firstReceipt = JSON.parse(firstDispatch.text) as { requestId?: string };
+  expect(firstReceipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply"));
+  await f.finishTurn(sessionId);
+  const positive = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(
+    positive?.items.find(
+      (row) =>
+        row.kind === "user-message" && row.worker_report_request_id === firstReceipt.requestId,
+    ),
+  ).toMatchObject({ content: "Generation-positive observed task" });
+
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Generation-fenced observed task",
+  });
+  const receipt = JSON.parse(dispatch.text) as { requestId?: string };
+  expect(receipt.requestId).toEqual(expect.any(String));
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Production reply 2"));
+  const before = fleet.orchestration.registry.leadOfLane(sessionId);
+  expect(before).toBeDefined();
+  await fleet.orchestration.release(lead);
+  await fleet.orchestration.assignWorkers({
+    sessionId: lead,
+    deviceId,
+    workspaceId,
+    workers: [sessionId],
+  });
+  const after = fleet.orchestration.registry.leadOfLane(sessionId);
+  expect(after?.lane.id).toBeDefined();
+  expect(after?.lane.id).not.toBe(before!.lane.id);
+  await f.finishTurn(sessionId);
+  const observed = fleet.provider.observedHistory(sessionId, await f.live(sessionId));
+  expect(
+    observed?.items.some(
+      (row) => row.kind === "user-message" && row.worker_report_request_id === receipt.requestId,
+    ),
+  ).toBe(false);
+});
+
 it("invalidates observed history when the shared source changes", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);

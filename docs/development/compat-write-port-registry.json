@@ -176,9 +176,9 @@
         "symbol": "writeQueuedUploadEvidence"
       },
       "physicalWitness": {
-        "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-        "anchor": "writes queued upload evidence through the registered physical write root",
-        "entry": "writeQueuedUploadEvidence"
+        "file": "apps/desktop/test/serial-session-queue.test.ts",
+        "anchor": "consumes the attachment association permit on the real dispatch path",
+        "entry": "f.queue.schedule"
       }
     },
     {

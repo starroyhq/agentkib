@@ -2,6 +2,10 @@ import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import { within } from "../../files";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
+import {
+  canonicalWorkerWorkspaceIdentity,
+  sameWorkerWorkspaceIdentity,
+} from "../../orchestration/worker-workspace-identity";
 import type { SessionReaders } from "../../session-readers";
 import {
   managedBindingHostId,
@@ -403,14 +407,24 @@ export class AntigravityTargets {
       const workspace = lexicalPathIdentity(target.workspace);
       if (binding) {
         const registered = workspaces.scopeRegistration(binding.workspaceId);
+        if (!registered) throw new AcpUndispatchedError("session-unavailable");
+        const identity = canonicalWorkerWorkspaceIdentity({
+          sessionId,
+          workspaceId: binding.workspaceId,
+          registeredPath: registered,
+          nativeCwd: binding.verifiedCwd,
+        });
+        const targetIdentity = canonicalWorkerWorkspaceIdentity({
+          sessionId,
+          workspaceId: target.workspaceId,
+          registeredPath: target.registeredWorkspace,
+          nativeCwd: target.workspace,
+        });
         if (
-          !registered ||
-          lexicalPathIdentity(canonicalize(registered)) !==
-            lexicalPathIdentity(target.registeredWorkspace) ||
+          !sameWorkerWorkspaceIdentity(identity, targetIdentity) ||
           (binding.workspaceRoot !== null &&
             lexicalPathIdentity(binding.workspaceRoot) !==
-              lexicalPathIdentity(target.registeredWorkspace)) ||
-          lexicalPathIdentity(binding.verifiedCwd) !== workspace
+              lexicalPathIdentity(target.registeredWorkspace))
         )
           throw new AcpUndispatchedError("session-unavailable");
       }

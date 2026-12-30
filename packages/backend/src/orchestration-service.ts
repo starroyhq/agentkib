@@ -196,6 +196,10 @@ import {
   matchesAssignedWorkspace,
   WorkerAdmissionObservation,
 } from "./orchestration/worker-admission-observation";
+import {
+  workerWorkspaceFacts,
+  workerWorkspaceMismatchForLaneHost,
+} from "./orchestration/worker-workspace-refusal";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -320,6 +324,7 @@ export class OrchestrationService {
   #missingTerminalSamples = new Map<string, number>();
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<string, LeadUsageHold>();
+  #workspaceRefusal: ReturnType<typeof workerWorkspaceMismatchForLaneHost>;
   constructor(
     dataDir: string,
     bootId: string,
@@ -346,6 +351,7 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#workspaceRefusal = workerWorkspaceMismatchForLaneHost(lanes, bootId);
     this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes, () => {
       void (this.#catchingUp ?? Promise.resolve())
         .finally(() => this.catchUp())
@@ -1103,7 +1109,14 @@ export class OrchestrationService {
     }
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
-        ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
+        ? await lateWorkerTurn(
+            this.lanes,
+            this.registry,
+            owner.lead.sessionId,
+            owner.lane,
+            turnId,
+            this.#workspaceRefusal,
+          )
         : undefined;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(
@@ -1264,6 +1277,9 @@ export class OrchestrationService {
         maybeAutoAdoptTerminalLead: (lead, observations) =>
           this.#maybeAutoAdoptTerminalLead(lead, observations),
         kickReports: (id, at) => this.#kickReports(id, at),
+        workspaceFacts: (lane, live) =>
+          workerWorkspaceFacts(this.lanes, lane, live, this.registry.bootId),
+        workspaceRefusal: this.#workspaceRefusal,
       },
       previousSamples,
       now,

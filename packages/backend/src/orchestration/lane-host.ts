@@ -155,6 +155,9 @@ export type LaneHost = {
   observe?(sessionId: string): Promise<Record<string, unknown>>;
   /** Immediate hint from the provider's resident, current native prompt. */
   workerTurnCurrent?(sessionId: string, requestId: string): boolean;
+  /** Canonical path facts used by background worker-scan refusal diagnostics. */
+  workspacePath?(workspaceId: string): string | undefined;
+  workerNativeCwd?(sessionId: string): string | undefined;
   /** The provider must recheck delegation before committing a verified terminal handover. */
   autoAdoptTerminalLead?(sessionId: string, canAdopt: () => boolean): Promise<boolean>;
   /** A managed Claude lead's own queue holds its reports. Read its limit only for attention. */
@@ -182,7 +185,7 @@ export type LaneHost = {
    * ones no live observer reported, as when the Codex app ran the lane, are reported late
    * (`catchUp`). A turn whose start is not known has a null `startedAt`.
    */
-  endedTurns?(sessionId: string): Promise<LaneEndedTurn[]>;
+  endedTurns?(sessionId: string, intent?: "supervision"): Promise<LaneEndedTurn[]>;
   /** Existing host evidence only. These readers must not contact or start an Agent. */
   workerEvidenceEvents?(sessionId: string, limit: number): Promise<readonly WorkerEvidenceEvent[]>;
   continuationResult?(sessionId: string): Promise<ConversationReadState | undefined>;

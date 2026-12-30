@@ -23,6 +23,7 @@ import {
 } from "../orchestration-worker-task-recovery";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import type { WorkerQuotaReports } from "./worker-quota-reports";
+import type { WorkerWorkspaceIdentity } from "./worker-workspace-identity";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -69,7 +70,32 @@ type WorkerScan = {
   checkReportRecovery(id: string): Promise<void>;
   maybeAutoAdoptTerminalLead(lead: Lead, observations: readonly WorkerObservation[]): Promise<void>;
   kickReports(id: string, now: number): void;
+  workspaceFacts?(lane: Lane, live?: WorkerLive): WorkerWorkspaceIdentity | undefined;
+  workspaceRefusal?: {
+    shouldRead(lane: Lane): boolean;
+    refused(lane: Lane): void;
+    resolved(lane: Lane): void;
+  };
 };
+
+type WorkspaceRefusalGate = NonNullable<WorkerScan["workspaceRefusal"]>;
+
+export async function readWorkerEndedTurns(
+  lanes: LaneHost,
+  lane: Lane,
+  gate?: WorkspaceRefusalGate,
+  purpose?: "supervision",
+): Promise<LaneEndedTurn[]> {
+  if (gate && !gate.shouldRead(lane)) return [];
+  try {
+    const turns = (await lanes.endedTurns?.(lane.sessionId, purpose)) ?? [];
+    gate?.resolved(lane);
+    return turns;
+  } catch (error) {
+    if (workerToolReason(error) === "session-workspace-mismatch") gate?.refused(lane);
+    throw error;
+  }
+}
 
 export async function lateWorkerTurn(
   lanes: LaneHost,
@@ -77,10 +103,11 @@ export async function lateWorkerTurn(
   leadId: string,
   lane: Lane,
   turnId: string,
+  gate?: WorkspaceRefusalGate,
 ): Promise<LaneEndedTurn | undefined> {
   const started = performance.now();
   try {
-    const turns = (await lanes.endedTurns?.(lane.sessionId)) ?? [];
+    const turns = await readWorkerEndedTurns(lanes, lane, gate);
     return registry
       .workerReportHistory(leadId, lane, turns)
       .find((turn) => turn.turnId === turnId || turn.reportTurnIds?.includes(turnId));
@@ -153,34 +180,41 @@ export async function scanWorkers(
         let turns: LaneEndedTurn[];
         let reported: Set<string>;
         const started = performance.now();
+        const skipHistory = scan.workspaceRefusal?.shouldRead(lane) === false;
         try {
           const tasks =
-            workerStatus(live) === "idle" && scan.lanes.endedTurns
+            !skipHistory && workerStatus(live) === "idle" && scan.lanes.endedTurns
               ? scan.registry.unreportedStartedTasks(lead.sessionId, lane.id)
               : [];
-          turns = scan.registry.workerReportHistory(
-            lead.sessionId,
-            lane,
-            (await scan.lanes.endedTurns?.(lane.sessionId)) ?? [],
-          );
-          reported = scan.registry.reportedKeys(
-            lead,
-            lane,
-            turns.flatMap(({ turnId, reportTurnIds }) =>
-              [turnId, ...(reportTurnIds ?? [])].flatMap((id) => [id, workerQuotaTurnKey(id)]),
-            ),
-          );
+          turns = skipHistory
+            ? []
+            : scan.registry.workerReportHistory(
+                lead.sessionId,
+                lane,
+                await readWorkerEndedTurns(scan.lanes, lane, scan.workspaceRefusal, "supervision"),
+              );
+          if (skipHistory) {
+            reported = new Set();
+          } else {
+            reported = scan.registry.reportedKeys(
+              lead,
+              lane,
+              turns.flatMap(({ turnId, reportTurnIds }) =>
+                [turnId, ...(reportTurnIds ?? [])].flatMap((id) => [id, workerQuotaTurnKey(id)]),
+              ),
+            );
+          }
           if (tasks.length) {
             const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
             const missing = interruptedTaskReports(lane, tasks, seen, now);
             if (missing.length) recoveries.push({ lane, reports: missing });
           }
+          if (!skipHistory) scan.workspaceRefusal?.resolved(lane);
         } catch (error) {
-          traceWorkerFailure(
-            "worker-turn-scan",
-            started,
-            workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
-          );
+          const reason = workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed;
+          if (reason === "session-workspace-mismatch" && scan.workspaceRefusal) continue;
+          const facts = scan.workspaceFacts?.(lane, live);
+          traceWorkerFailure("worker-turn-scan", started, reason, facts);
           continue;
         }
         const joined = Date.parse(lane.createdAt);

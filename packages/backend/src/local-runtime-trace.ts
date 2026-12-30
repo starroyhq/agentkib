@@ -80,6 +80,11 @@ export interface LocalRuntimeTraceContext {
   lane?: "read" | "batch";
   operation?: string;
   session?: string;
+  workspaceId?: string;
+  registeredPathIdentity?: string | null;
+  nativeCwdIdentity?: string | null;
+  launchRevision?: number | null;
+  runtimeBootId?: string | null;
 }
 
 const traceStages = [
@@ -419,6 +424,12 @@ export type AntigravityAdmissionResult = {
   check?: AntigravityAdmissionCheck;
   sourceGeneration?: number;
   sourceReason?: "antigravity-acp-list" | "writer-refused" | "source-partial" | "not-scanned";
+  sessionId?: string;
+  workspaceId?: string;
+  registeredPathIdentity?: string | null;
+  nativeCwdIdentity?: string | null;
+  launchRevision?: number | null;
+  runtimeBootId?: string | null;
 };
 
 export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {

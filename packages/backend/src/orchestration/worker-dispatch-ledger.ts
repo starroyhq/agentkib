@@ -57,6 +57,7 @@ type DispatchReceipt = {
   operation: DispatchOperation | "queue-steer";
   result: string | null;
   worker_id: string;
+  lane_id: string | null;
   lead_id: string;
   device_id: string;
   work_id: string | null;
@@ -65,7 +66,8 @@ type DispatchReceipt = {
 
 const TABLE = `
   CREATE TABLE IF NOT EXISTS worker_dispatches (
-    request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, worker_id TEXT NOT NULL,
+    request_id TEXT PRIMARY KEY, lead_id TEXT NOT NULL, lane_id TEXT,
+    worker_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL, device_id TEXT NOT NULL, operation TEXT NOT NULL,
     source TEXT NOT NULL, label TEXT NOT NULL, role TEXT, title TEXT,
     body_start INTEGER NOT NULL, body_fingerprint TEXT NOT NULL, status TEXT NOT NULL,
@@ -90,11 +92,31 @@ function hasQueueItems(db: DatabaseSync): boolean {
   );
 }
 
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>).some(
+    (entry) => entry.name === column,
+  );
+}
+
+/** New dispatches must carry a durable lane generation. Existing rows remain fenced until they
+ * acquire an explicit lane id through a future, uniquely provable migration. */
+function ensureWorkerDispatchTable(db: DatabaseSync): boolean {
+  db.exec(TABLE);
+  if (hasColumn(db, "worker_dispatches", "lane_id")) return true;
+  try {
+    db.exec("ALTER TABLE worker_dispatches ADD COLUMN lane_id TEXT");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function receiptQuery(queueItems: boolean): string {
   const steer = queueItems ? "item.steer_request_id" : "NULL";
   const operation = `CASE WHEN ${steer} IS NULL THEN dispatch.operation ELSE 'queue-steer' END`;
   return `
   SELECT dispatch.request_id, dispatch.worker_id, dispatch.lead_id, dispatch.device_id,
+    dispatch.lane_id,
     ${operation} AS operation, command.result,
     ${queueItems ? "item.work_id" : "NULL"} AS work_id, ${steer} AS steer_request_id
   FROM worker_dispatches AS dispatch
@@ -116,6 +138,7 @@ type RecordedWorkerDispatch = DispatchEvidence & {
   source: unknown;
   taskSource: string | null;
   device_id: string;
+  lane_id: string;
   observed_receipt: number;
 };
 type StoredWorkerDispatch = RecordedWorkerDispatch & {
@@ -155,6 +178,7 @@ export function matchesWorkerControlReceipt(
     operations.includes(receipt.operation) &&
     (!scope.source || !dispatch || dispatch.source === scope.source) &&
     (!dispatch || dispatch.taskSource === null || dispatch.taskSource === dispatch.source) &&
+    (!dispatch || dispatch.lane_id === scope.laneId) &&
     (scope.agent && readWorkerReceiptOperation(receipt.operation)
       ? !!dispatch &&
         dispatch.operation === receipt.operation &&
@@ -343,7 +367,7 @@ export function workerDispatchCounterevidence(
 export function readRecordedWorkerDispatch(
   dataDir: string,
   lead: { sessionId?: string; deviceId: string },
-  lane: Pick<Lane, "sessionId" | "workspaceId"> & { id?: string },
+  lane: Pick<Lane, "id" | "sessionId" | "workspaceId">,
   requestId: string,
   snapshot?: DatabaseSync,
 ): RecordedWorkerDispatch | null | undefined {
@@ -354,18 +378,21 @@ export function readRecordedWorkerDispatch(
         .get()
     )
       return { dispatch: null };
+    if (!hasColumn(db, "worker_dispatches", "lane_id")) return {};
     const row = db
-      .prepare(`SELECT operation, source, status, observed_receipt, lead_id, worker_id, workspace_id, device_id
+      .prepare(`SELECT operation, source, status, observed_receipt, lead_id, lane_id, worker_id, workspace_id, device_id
         FROM worker_dispatches WHERE request_id=?`)
       .get(requestId) as StoredWorkerDispatch | undefined;
     if (!row) return { dispatch: null };
     if (
       (lead.sessionId !== undefined && row.lead_id !== lead.sessionId) ||
+      row.lane_id !== lane.id ||
       row.worker_id !== lane.sessionId ||
       row.workspace_id !== lane.workspaceId ||
       row.device_id !== lead.deviceId
     )
       return {};
+    if (typeof row.lane_id !== "string" || !row.lane_id) return {};
     const item = hasQueueItems(db)
       ? db
           .prepare("SELECT worker_id,work_id FROM worker_dispatch_queue_items WHERE dispatch_id=?")
@@ -395,6 +422,7 @@ export function readRecordedWorkerDispatch(
       dispatch: {
         operation: row.operation,
         source: row.source,
+        lane_id: row.lane_id,
         status: row.status,
         device_id: row.device_id,
         observed_receipt: row.observed_receipt,
@@ -439,6 +467,7 @@ export function observeWorkerControlReceipt(
       (db) => {
         db.exec("BEGIN");
         try {
+          if (typeof scope.laneId !== "string" || !scope.laneId) return undefined;
           const observation = observeControlReceipt(db, scope.requestId, scope.deviceId);
           const dispatch = readRecordedWorkerDispatch(
             dataDir,
@@ -499,14 +528,11 @@ export function bindWorkerDispatchQueueItem(
   dispatchId: string,
   workId: string,
 ): boolean {
-  if (
-    !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'").get()
-  )
-    return false;
+  if (!ensureWorkerDispatchTable(db)) return false;
   const card = db
     .prepare(
       `SELECT request_id FROM worker_dispatches
-       WHERE request_id=? AND worker_id=? AND device_id=? AND operation='queue-add'`,
+       WHERE request_id=? AND lane_id IS NOT NULL AND worker_id=? AND device_id=? AND operation='queue-add'`,
     )
     .get(dispatchId, workerId, deviceId);
   if (!card) return false;
@@ -586,6 +612,7 @@ type QueueOrigin = {
   deviceId: string;
   workspaceId: string;
   leadId: string;
+  laneId: string;
   source: string;
   admission: string;
   migration?: Readonly<{ key: string; requestId: string; witness: string }>;
@@ -597,18 +624,22 @@ function dispatchQueueRegistration(
   workerId: string,
   workspaceId: string,
   deviceId: string,
-): Pick<QueueOrigin, "leadId" | "source"> | undefined {
+): Pick<QueueOrigin, "leadId" | "laneId" | "source"> | undefined {
   const registrations = db
-    .prepare(`SELECT lead_id,source FROM orchestration_worker_tasks
+    .prepare(`SELECT lead_id,lane_id,source FROM orchestration_worker_tasks
     WHERE request_id=? AND source IN ('worker-send','host-forwarded') LIMIT 2`)
     .all(requestId);
   const row = registrations[0];
-  if (registrations.length)
-    return registrations.length === 1 &&
-      typeof row?.lead_id === "string" &&
-      typeof row.source === "string"
-      ? { leadId: row.lead_id, source: row.source }
-      : undefined;
+  if (registrations.length) {
+    if (
+      registrations.length !== 1 ||
+      typeof row?.lead_id !== "string" ||
+      typeof row?.lane_id !== "string" ||
+      typeof row.source !== "string"
+    )
+      return;
+    return { leadId: row.lead_id, laneId: row.lane_id, source: row.source };
+  }
   // Revocation can remove the pending registration before a known unsent
   // task is retired. Its original card and still-unique durable lane bind the lead.
   const lanes = db
@@ -619,15 +650,17 @@ function dispatchQueueRegistration(
   if (lanes.length !== 1 || typeof lanes[0]?.lead_id !== "string") return;
   const leadId = lanes[0].lead_id;
   const retained = db
-    .prepare(`SELECT dispatch.source FROM worker_dispatches dispatch
+    .prepare(`SELECT dispatch.source,dispatch.lane_id FROM worker_dispatches dispatch
     JOIN orchestration_leads lead ON lead.session_id=dispatch.lead_id
     JOIN json_each(lead.record,'$.lanes') lane ON lane.type='object'
     WHERE dispatch.request_id=? AND dispatch.worker_id=? AND dispatch.device_id=?
       AND dispatch.workspace_id=? AND dispatch.lead_id=? AND dispatch.source='worker-send'
+      AND dispatch.lane_id=json_extract(lane.value,'$.id')
       AND json_extract(lead.record,'$.deviceId')=?
       AND json_extract(lane.value,'$.sessionId')=? AND json_extract(lane.value,'$.workspaceId')=?`)
     .get(requestId, workerId, deviceId, workspaceId, leadId, deviceId, workerId, workspaceId);
-  if (retained?.source === "worker-send") return { leadId, source: retained.source };
+  if (retained?.source === "worker-send" && typeof retained.lane_id === "string")
+    return { leadId, laneId: retained.lane_id, source: retained.source };
 }
 
 function readProjectionWork(db: DatabaseSync, workerId: string, workId: string) {
@@ -867,7 +900,7 @@ function readDispatchQueueOrigin(
 
 function readProjectionCard(
   db: DatabaseSync,
-  { requestId, deviceId, workspaceId, leadId, source }: QueueOrigin,
+  { requestId, deviceId, workspaceId, leadId, laneId, source }: QueueOrigin,
   workerId: string,
   workId: string,
   steerRequestId: string | null,
@@ -876,7 +909,7 @@ function readProjectionCard(
     .prepare(`SELECT dispatch.* FROM worker_dispatches dispatch
     JOIN worker_dispatch_queue_items item ON item.dispatch_id=dispatch.request_id
     WHERE dispatch.request_id=? AND dispatch.worker_id=? AND dispatch.device_id=?
-      AND dispatch.workspace_id=? AND dispatch.lead_id=? AND dispatch.source=?
+      AND dispatch.workspace_id=? AND dispatch.lead_id=? AND dispatch.lane_id=? AND dispatch.source=?
       AND dispatch.operation='queue-add' AND item.worker_id=? AND item.work_id=?
       AND item.steer_request_id IS ?`)
     .get(
@@ -885,6 +918,7 @@ function readProjectionCard(
       deviceId,
       workspaceId,
       leadId,
+      laneId,
       source,
       workerId,
       workId,
@@ -997,6 +1031,7 @@ function projectionStillOwnsCard(
         origin.migration.witness
       : contenders.length === 1) &&
     registration?.leadId === origin.leadId &&
+    registration.laneId === origin.laneId &&
     registration.source === origin.source &&
     (!steerRequestId ||
       stableJson(commandForProjection(db, steerRequestId)) === stableJson(steer)) &&
@@ -1054,7 +1089,7 @@ export function commitWorkerDispatchQueueSettlement(
     ]);
     const settled = db
       .prepare(`UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1
-      WHERE request_id=? AND worker_id=? AND device_id=? AND workspace_id=? AND lead_id=?
+      WHERE request_id=? AND worker_id=? AND lane_id=? AND device_id=? AND workspace_id=? AND lead_id=?
         AND operation='queue-add' AND source=? AND status=? AND reason IS ? AND observed_receipt=?
         AND EXISTS (SELECT 1 FROM worker_dispatch_queue_items WHERE dispatch_id=? AND worker_id=?
           AND work_id=? AND steer_request_id IS ?)`)
@@ -1063,6 +1098,7 @@ export function commitWorkerDispatchQueueSettlement(
         reason,
         origin.requestId,
         plan.workerId,
+        origin.laneId,
         origin.deviceId,
         origin.workspaceId,
         origin.leadId,
@@ -1175,53 +1211,66 @@ export class WorkerDispatchLedger {
     title: string | undefined,
     bodyLength: number,
     source: "worker-send" | "host-forwarded",
-  ): void {
-    this.#write((db) => {
-      beginManagedLedgerWrite(db);
-      try {
-        db.exec(TABLE);
-        db.prepare(
-          `INSERT INTO worker_dispatches(
-            request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
+  ): boolean {
+    return (
+      this.#write((db) => {
+        beginManagedLedgerWrite(db);
+        try {
+          if (!ensureWorkerDispatchTable(db))
+            throw new Error("worker-dispatch-lane-schema-missing");
+          const inserted = db
+            .prepare(
+              `INSERT INTO worker_dispatches(
+            request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
             body_start,body_fingerprint,status
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')
-          ON CONFLICT(request_id) DO UPDATE SET device_id=excluded.device_id,
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'unknown')
+          ON CONFLICT(request_id) DO UPDATE SET lane_id=excluded.lane_id, device_id=excluded.device_id,
             operation=excluded.operation, body_start=excluded.body_start,
             body_fingerprint=excluded.body_fingerprint, status='unknown', reason=NULL,
             observed_receipt=0
           WHERE worker_dispatches.source='host-forwarded' AND excluded.source='host-forwarded'
             AND worker_dispatches.status='not-dispatched' AND worker_dispatches.lead_id=excluded.lead_id
+            AND worker_dispatches.lane_id=excluded.lane_id
             AND worker_dispatches.worker_id=excluded.worker_id AND worker_dispatches.workspace_id=excluded.workspace_id`,
-        ).run(
-          request.requestId,
-          lead.sessionId,
-          worker.sessionId,
-          worker.workspaceId,
-          lead.deviceId,
-          request.operation,
-          source,
-          worker.name,
-          worker.role?.label ?? null,
-          title ?? null,
-          request.text.length - bodyLength,
-          createHash("sha256").update(request.text.replaceAll("\r\n", "\n").trim()).digest("hex"),
-        );
-        // This table's rowid orders inserts even when several dispatches share a clock tick.
-        const pruned = db
-          .prepare(
-            `DELETE FROM worker_dispatches WHERE rowid IN (
+            )
+            .run(
+              request.requestId,
+              lead.sessionId,
+              worker.id,
+              worker.sessionId,
+              worker.workspaceId,
+              lead.deviceId,
+              request.operation,
+              source,
+              worker.name,
+              worker.role?.label ?? null,
+              title ?? null,
+              request.text.length - bodyLength,
+              createHash("sha256")
+                .update(request.text.replaceAll("\r\n", "\n").trim())
+                .digest("hex"),
+            );
+          if (inserted.changes !== 1) throw new Error("worker-dispatch-lane-mismatch");
+          // This table's rowid orders inserts even when several dispatches share a clock tick.
+          const pruned = db
+            .prepare(
+              `DELETE FROM worker_dispatches WHERE rowid IN (
               SELECT rowid FROM worker_dispatches WHERE lead_id=? AND status<>'unknown'
               ORDER BY rowid DESC LIMIT -1 OFFSET ?
             )`,
-          )
-          .run(lead.sessionId, MAX_DISPATCHES_PER_LEAD);
-        db.exec("COMMIT");
-        if (pruned.changes) return { lead_id: lead.sessionId };
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    }, true);
+            )
+            .run(lead.sessionId, MAX_DISPATCHES_PER_LEAD);
+          db.exec("COMMIT");
+          return {
+            ok: true,
+            ...(pruned.changes > 0 && { lead_id: lead.sessionId }),
+          };
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      }, true) !== undefined
+    );
   }
 
   initial(
@@ -1252,6 +1301,8 @@ export class WorkerDispatchLedger {
   }
 
   started(workerId: string, requestId: string, workId?: string): void {
+    const owner = this.registry.leadOfLane(workerId);
+    if (!owner) return;
     if (workId) {
       this.#write((db) =>
         this.#projectQueue(
@@ -1271,11 +1322,13 @@ export class WorkerDispatchLedger {
         db
           .prepare(
             `UPDATE worker_dispatches SET status='sent',reason=NULL
-        WHERE request_id=? AND worker_id=? AND status IN ('queued','unknown')
+        WHERE request_id=? AND lead_id=? AND lane_id=? AND worker_id=? AND status IN ('queued','unknown')
           AND NOT (status='unknown' AND observed_receipt=1)
         RETURNING lead_id`,
           )
-          .get(requestId, workerId) as { lead_id: string } | undefined,
+          .get(requestId, owner.lead.sessionId, owner.lane.id, workerId) as
+          | { lead_id: string }
+          | undefined,
     );
   }
 
@@ -1378,7 +1431,8 @@ export class WorkerDispatchLedger {
       db
         .prepare(
           `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
-        WHERE request_id=? AND status IN ('queued','unknown')
+        WHERE request_id=? AND lane_id IS NOT NULL
+          AND (? IS NULL OR lane_id=?) AND status IN ('queued','unknown')
           AND (?=1 OR observed_receipt=0)
           AND NOT (status='unknown' AND observed_receipt=1)
           AND (status<>? OR reason IS NOT ? OR observed_receipt<?)
@@ -1389,6 +1443,8 @@ export class WorkerDispatchLedger {
           reason ?? null,
           observedReceipt,
           requestId,
+          receipt?.lane_id ?? null,
+          receipt?.lane_id ?? null,
           observedReceipt,
           status,
           reason ?? null,
@@ -1410,12 +1466,14 @@ export class WorkerDispatchLedger {
                 sessionId: receipt.worker_id,
                 deviceId: receipt.device_id,
                 leadId: receipt.lead_id,
+                laneId: receipt.lane_id ?? undefined,
               })
             : undefined;
         const valid =
           current?.result === receipt.result &&
           current.operation === receipt.operation &&
           current.worker_id === receipt.worker_id &&
+          current.lane_id === receipt.lane_id &&
           current.lead_id === receipt.lead_id &&
           current.device_id === receipt.device_id &&
           current.work_id === receipt.work_id &&
@@ -1448,17 +1506,18 @@ export class WorkerDispatchLedger {
     });
   }
 
-  #write(action: (db: DatabaseSync) => { lead_id: string } | void, create = false): void {
+  #write<T>(action: (db: DatabaseSync) => T, create = false): T | undefined {
     try {
       const db = openManagedLedger(this.registry.dataDir, create, 100);
       if (!db) return;
-      let updated: { lead_id: string } | void;
+      let updated: T;
       try {
         updated = action(db);
       } finally {
         db.close();
       }
-      if (updated) this.changed?.(updated.lead_id);
+      if (isObject(updated) && typeof updated.lead_id === "string") this.changed?.(updated.lead_id);
+      return updated;
     } catch {
       // The provider's control and raw history stay available if the projection cannot be saved.
     }

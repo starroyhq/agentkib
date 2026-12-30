@@ -158,6 +158,7 @@ export function isLaneAgent(value: unknown): value is LaneAgent {
 }
 
 export type Lane = {
+  /** Durable assignment-generation identity. A removed/reassigned lane never reuses this value. */
   id: string;
   name: string;
   /** The session AgentKib runs for it. */

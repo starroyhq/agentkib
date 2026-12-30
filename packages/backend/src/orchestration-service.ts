@@ -1885,7 +1885,12 @@ export class OrchestrationService {
           attemptedReport = attempt.report;
           currentReport = attemptedReport;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
-          rememberWorkerReport(this.registry.dataDir, leadId, attemptedReport);
+          rememberWorkerReport(
+            this.registry.dataDir,
+            leadId,
+            attemptedReport,
+            attemptedReport.sourceLaneIds,
+          );
           const boundary = reportDeliveryBoundary(
             this.registry,
             lead,

@@ -9,6 +9,7 @@ import {
   bindWorkerReportMessage,
   projectWorkerReports,
   rememberWorkerReport,
+  workerReportAttemptProof,
   workerReportProjectionVersion,
 } from "../../../packages/backend/src/worker-report-ledger";
 
@@ -70,6 +71,39 @@ describe("Worker report delivery projection", () => {
       first,
     );
     expect(workerReportProjectionVersion(dataDir, lead)).not.toBe(afterDelivery);
+  });
+
+  it("requires the persisted lane generation for a scoped report proof", () => {
+    const reportId = "lane-report";
+    const text = "[AgentKib report] lane scoped";
+    const report = { reportId, text, sourceLaneIds: ["lane-generation"] };
+    expect(rememberWorkerReport(dataDir, lead, report)).toBe(true);
+    expect(
+      bindWorkerReportMessage(
+        dataDir,
+        lead,
+        { type: "request", id: "lane-request" },
+        [reportId],
+        text,
+        ["other-generation"],
+      ),
+    ).toBe(false);
+    expect(
+      bindWorkerReportMessage(
+        dataDir,
+        lead,
+        { type: "request", id: "lane-request" },
+        [reportId],
+        text,
+        ["lane-generation"],
+      ),
+    ).toBe(true);
+    const database = openManagedLedger(dataDir)!;
+    try {
+      expect(workerReportAttemptProof(database, lead, "lane-request", report)).toBe("matches");
+    } finally {
+      database.close();
+    }
   });
 
   it("requires both the native message identity and matching delivered content in the same lead", () => {

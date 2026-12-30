@@ -24,13 +24,70 @@ const TABLES = `
     session_id TEXT NOT NULL, proof_type TEXT NOT NULL, proof_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL, report_ids TEXT NOT NULL,
     PRIMARY KEY(session_id, proof_type, proof_id, fingerprint)
+  );
+  CREATE TABLE IF NOT EXISTS worker_report_lane_bindings (
+    session_id TEXT NOT NULL, report_id TEXT NOT NULL, lane_id TEXT NOT NULL,
+    PRIMARY KEY(session_id, report_id, lane_id)
+  );
+  CREATE TABLE IF NOT EXISTS worker_report_message_lanes (
+    session_id TEXT NOT NULL, proof_type TEXT NOT NULL, proof_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, lane_id TEXT NOT NULL,
+    PRIMARY KEY(session_id, proof_type, proof_id, fingerprint, lane_id)
   );`;
+
+function laneIdsFromDelivery(delivery: Pick<ReportDelivery, "sourceLaneIds">): string[] {
+  const ids = [...new Set(delivery.sourceLaneIds ?? [])];
+  return ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+function reportLaneIds(
+  database: DatabaseSync,
+  sessionId: string,
+  reportIds: readonly string[],
+): string[] | null | undefined {
+  if (!reportIds.length) return [];
+  const rows = database
+    .prepare(
+      `SELECT lane_id FROM worker_report_lane_bindings
+       WHERE session_id=? AND report_id IN (${reportIds.map(() => "?").join(",")})`,
+    )
+    .all(sessionId, ...reportIds) as Array<{ lane_id?: unknown }>;
+  if (!rows.length) return null;
+  if (rows.some(({ lane_id }) => typeof lane_id !== "string" || !lane_id)) return;
+  return [...new Set(rows.map(({ lane_id }) => String(lane_id)))];
+}
+
+function bindReportLanes(
+  database: DatabaseSync,
+  sessionId: string,
+  reportId: string,
+  laneIds: readonly string[],
+): boolean {
+  if (!laneIds.length || laneIds.some((id) => !id)) return false;
+  try {
+    const insert = database.prepare(
+      "INSERT OR IGNORE INTO worker_report_lane_bindings(session_id,report_id,lane_id) VALUES(?,?,?)",
+    );
+    for (const laneId of laneIds) insert.run(sessionId, reportId, laneId);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const fingerprint = (text: string) =>
   createHash("sha256").update(text.replaceAll("\r\n", "\n").trim()).digest("hex");
 
 const item = (value: unknown): value is Item =>
   !!value && typeof value === "object" && !Array.isArray(value);
+
+function viewHasWorkerPart(value: unknown): boolean {
+  return (
+    item(value) &&
+    Array.isArray(value.parts) &&
+    value.parts.some((part: unknown) => item(part) && typeof part.workerSessionId === "string")
+  );
+}
 
 function write<T>(dataDir: string, operation: (database: DatabaseSync) => T): T | undefined {
   // Cards are a projection. Failing to save a card must never lose or repeat delivery.
@@ -50,7 +107,8 @@ export function rememberWorkerReport(
   dataDir: string,
   sessionId: string,
   delivery: ReportDelivery,
-): void {
+  laneIds = laneIdsFromDelivery(delivery),
+): boolean {
   const parts = delivery.parts?.every(({ meta }) => meta) ? delivery.parts : undefined;
   // The request proof is needed for transfer even when there is no structured report card.
   const view: WorkerReportView = {
@@ -61,13 +119,18 @@ export function rememberWorkerReport(
       ? { omittedDetails: true }
       : {}),
   };
-  write(dataDir, (database) => {
+  const saved = write(dataDir, (database) => {
     database.exec(TABLES);
+    if (delivery.sourceLaneIds?.length && !laneIds.length) return false;
     authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [delivery.reportId, view]);
     database
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
       .run(sessionId, delivery.reportId, JSON.stringify(view));
+    if (laneIds.length && !bindReportLanes(database, sessionId, delivery.reportId, laneIds))
+      return false;
+    return true;
   });
+  return saved === true;
 }
 
 /**
@@ -85,14 +148,19 @@ export function workerReportProjectionVersion(dataDir: string, sessionId: string
         (
           database
             .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('worker_report_deliveries','worker_report_messages')",
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('worker_report_deliveries','worker_report_messages','worker_report_lane_bindings','worker_report_message_lanes')",
             )
             .all() as Array<{ name: string }>
         ).map(({ name }) => name),
       );
       if (!tables.size) return null;
       const parts: string[] = [];
-      for (const table of ["worker_report_deliveries", "worker_report_messages"]) {
+      for (const table of [
+        "worker_report_deliveries",
+        "worker_report_messages",
+        "worker_report_lane_bindings",
+        "worker_report_message_lanes",
+      ]) {
         if (!tables.has(table)) continue;
         const row = database
           .prepare(
@@ -171,6 +239,7 @@ export function bindWorkerReportMessageInTransaction(
   proof: WorkerReportProof,
   reportIds: readonly string[],
   text: string,
+  laneIds?: readonly string[] | null,
 ): boolean {
   // Empty means a report with no reliable card. Its request still needs
   // queue authorization, but must never resolve to another delivery's view.
@@ -178,6 +247,22 @@ export function bindWorkerReportMessageInTransaction(
   if (!proof.id || reportIds.some((id) => !id) || new Set(reportIds).size !== reportIds.length)
     return false;
   try {
+    database.exec(TABLES);
+    const boundLanes = reportIds.length
+      ? reportLaneIds(database, sessionId, reportIds)
+      : laneIds?.length
+        ? [...laneIds]
+        : [];
+    if (
+      laneIds !== undefined &&
+      (!laneIds?.length ||
+        boundLanes === null ||
+        boundLanes === undefined ||
+        [...new Set(laneIds)].some((id) => !boundLanes.includes(id)))
+    ) {
+      return false;
+    }
+    if (boundLanes === undefined) return false;
     const count = database.prepare(
       "SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
     );
@@ -190,6 +275,14 @@ export function bindWorkerReportMessageInTransaction(
     database
       .prepare("INSERT OR IGNORE INTO worker_report_messages VALUES(?,?,?,?,?)")
       .run(sessionId, proof.type, proof.id, fingerprint(text), JSON.stringify(reportIds));
+    const messageLanes = laneIds?.length ? [...new Set(laneIds)] : boundLanes;
+    if (messageLanes?.length) {
+      const insertLane = database.prepare(
+        "INSERT OR IGNORE INTO worker_report_message_lanes VALUES(?,?,?,?,?)",
+      );
+      for (const boundLane of messageLanes)
+        insertLane.run(sessionId, proof.type, proof.id, fingerprint(text), boundLane);
+    }
     return true;
   } catch {
     // Old or unrecorded deliveries have no structured fields to bind.
@@ -203,10 +296,11 @@ export function bindWorkerReportMessage(
   proof: WorkerReportProof,
   reportIds: readonly string[],
   text: string,
+  laneIds?: readonly string[] | null,
 ): boolean {
   return (
     write(dataDir, (database) =>
-      bindWorkerReportMessageInTransaction(database, sessionId, proof, reportIds, text),
+      bindWorkerReportMessageInTransaction(database, sessionId, proof, reportIds, text, laneIds),
     ) ?? false
   );
 }
@@ -232,6 +326,13 @@ export function copyWorkerReportRequestProofInTransaction(
          WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?`,
       )
       .run(targetRequestId, sessionId, sourceRequestId, fingerprint(text));
+    database
+      .prepare(
+        `INSERT OR IGNORE INTO worker_report_message_lanes
+         SELECT session_id,proof_type,?,fingerprint,lane_id FROM worker_report_message_lanes
+         WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?`,
+      )
+      .run(targetRequestId, sessionId, sourceRequestId, fingerprint(text));
   } catch {
     // Missing projection data must not prevent a queued message from being sent.
   }
@@ -246,6 +347,7 @@ export function appendWorkerReportMessage(
   previous: string,
   reportIds: readonly string[],
   text: string,
+  laneIds?: readonly string[] | null,
 ): void {
   write(dataDir, (database) => {
     const row = database
@@ -255,6 +357,11 @@ export function appendWorkerReportMessage(
       .get(sessionId, requestId, fingerprint(previous)) as { report_ids: string } | undefined;
     if (!row) return;
     const ids = JSON.parse(row.report_ids) as string[];
+    const lanes = database
+      .prepare(
+        "SELECT lane_id FROM worker_report_message_lanes WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+      )
+      .all(sessionId, requestId, fingerprint(previous)) as Array<{ lane_id?: unknown }>;
     bindWorkerReportMessageInTransaction(
       database,
       sessionId,
@@ -262,6 +369,11 @@ export function appendWorkerReportMessage(
       // A partial card would hide the unverified portion of the message.
       ids.length && reportIds.length ? [...ids, ...reportIds] : [],
       text,
+      laneIds !== undefined
+        ? laneIds
+        : lanes.length
+          ? lanes.flatMap(({ lane_id }) => (typeof lane_id === "string" ? [lane_id] : []))
+          : undefined,
     );
   });
 }
@@ -288,11 +400,17 @@ export function anchorWorkerReportMessage(
   return Boolean(
     write(dataDir, (database) => {
       authorizeQueueEvidenceWrite("retain", sessionId, sessionId, [proof, requestId]);
-      return database
+      const inserted = database
         .prepare(
           "INSERT OR IGNORE INTO worker_report_messages SELECT session_id,?,?,fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
         )
         .run(proof.type, proof.id, sessionId, requestId).changes;
+      database
+        .prepare(
+          "INSERT OR IGNORE INTO worker_report_message_lanes SELECT session_id,?,?,fingerprint,lane_id FROM worker_report_message_lanes WHERE session_id=? AND proof_type='request' AND proof_id=?",
+        )
+        .run(proof.type, proof.id, sessionId, requestId);
+      return inserted;
     }),
   );
 }
@@ -326,12 +444,18 @@ export function hasWorkerReportRequest(
 
 /** Compare an activation attempt to its original report body inside the same ledger snapshot. */
 export function hasStagedReportView(database: DatabaseSync, sessionId: string, reportId: string) {
-  return (
-    !!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_deliveries'").get() &&
-    !!database
-      .prepare("SELECT 1 FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
-      .get(sessionId, reportId)
-  );
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_report_deliveries'").get())
+    return false;
+  const row = database
+    .prepare("SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+    .get(sessionId, reportId) as { view?: unknown } | undefined;
+  if (typeof row?.view !== "string") return false;
+  try {
+    const view = JSON.parse(row.view);
+    return !viewHasWorkerPart(view) || reportLaneIds(database, sessionId, [reportId]) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 export function workerReportAttemptProof(
@@ -345,6 +469,7 @@ export function workerReportAttemptProof(
   const exact = database.prepare(
     "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
   );
+  const expectedLanes = laneIdsFromDelivery(report);
   const key = [sessionId, requestId] as const;
   try {
     if (
@@ -357,6 +482,19 @@ export function workerReportAttemptProof(
     )
       return "conflict";
     const row = exact.get(...key, fingerprint(report.text));
+    const lanes = database
+      .prepare(
+        "SELECT lane_id FROM worker_report_message_lanes WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+      )
+      .all(...key, fingerprint(report.text)) as Array<{ lane_id?: unknown }>;
+    const storedLanes = lanes.map(({ lane_id }) => lane_id);
+    if (
+      expectedLanes.length &&
+      (storedLanes.length !== expectedLanes.length ||
+        expectedLanes.some((id) => !storedLanes.includes(id)))
+    )
+      return "conflict";
+    if (storedLanes.some((laneId) => typeof laneId !== "string")) return "conflict";
     const ids: unknown = typeof row?.report_ids === "string" && JSON.parse(row.report_ids);
     if (Array.isArray(ids)) {
       const expected = report.verifyTarget?.reportIds ?? [report.reportId];
@@ -481,6 +619,8 @@ export function transferWorkerReportViews(
     });
     authorizeQueueEvidenceWrite("retain", target, target, [id, requestId, empty]);
     emptyView.run(target, id, empty);
+    const laneIds = reportLaneIds(database, source, [id]);
+    if (laneIds?.length) bindReportLanes(database, target, id, laneIds);
   }
   bindWorkerReportMessageInTransaction(
     database,
@@ -655,6 +795,7 @@ function collectView(
     const row = select.get(sessionId, id) as { view: string } | undefined;
     if (!row) return;
     const view = JSON.parse(row.view) as WorkerReportView;
+    if (viewHasWorkerPart(view) && reportLaneIds(database, sessionId, [id]) === undefined) return;
     // A partial card would hide the unverified remainder of a merged message.
     if (!view.parts.length) return;
     for (const part of view.parts) {

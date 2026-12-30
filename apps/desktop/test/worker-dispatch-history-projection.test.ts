@@ -9,10 +9,14 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import {
+  readRecordedWorkerDispatch,
+  WorkerDispatchLedger,
+} from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
 import {
@@ -75,6 +79,27 @@ function result(
     },
   };
 }
+
+it("fences a retained dispatch when its lane generation is missing", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-lane-fence-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  try {
+    const request = { requestId: randomUUID(), operation: "send" as const, text: "generation" };
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    const database = openManagedLedger(dataDir, true)!;
+    try {
+      database
+        .prepare("UPDATE worker_dispatches SET lane_id=NULL WHERE request_id=?")
+        .run(request.requestId);
+    } finally {
+      database.close();
+    }
+    expect(readRecordedWorkerDispatch(dataDir, lead, lane, request.requestId)).toBeUndefined();
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
 
 it("reads the durable status from the sending lead and strips unverified cards", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-"));

@@ -17,7 +17,7 @@ function fixture() {
   db.exec(`
     CREATE TABLE orchestration_leads(session_id TEXT PRIMARY KEY, record TEXT);
     CREATE TABLE worker_dispatches(
-      request_id TEXT PRIMARY KEY, lead_id TEXT, worker_id TEXT, workspace_id TEXT,
+      request_id TEXT PRIMARY KEY, lead_id TEXT, lane_id TEXT, worker_id TEXT, workspace_id TEXT,
       device_id TEXT, operation TEXT, status TEXT
     );
     CREATE TABLE worker_dispatch_queue_items(
@@ -33,6 +33,7 @@ function fixture() {
     );
     CREATE TABLE orchestration_report_keys(lead_id TEXT, lane_id TEXT, event_key TEXT);
     CREATE TABLE worker_report_deliveries(session_id TEXT, report_id TEXT, view TEXT);
+    CREATE TABLE worker_report_lane_bindings(session_id TEXT, report_id TEXT, lane_id TEXT);
   `);
   const lane = { id: assignment.laneId, ...binding };
   db.prepare("INSERT INTO orchestration_leads VALUES(?,?)").run(
@@ -40,9 +41,10 @@ function fixture() {
     JSON.stringify({ lanes: [lane] }),
   );
   function dispatch(requestId = "actual", operation = "send", deviceId = attempt.deviceId) {
-    db.prepare("INSERT INTO worker_dispatches VALUES(?,?,?,?,?,?,?)").run(
+    db.prepare("INSERT INTO worker_dispatches VALUES(?,?,?,?,?,?,?,?)").run(
       requestId,
       assignment.leadId,
+      assignment.laneId,
       binding.sessionId,
       binding.workspaceId,
       deviceId,
@@ -111,6 +113,11 @@ function fixture() {
           },
         ],
       }),
+    );
+    db.prepare("INSERT INTO worker_report_lane_bindings VALUES(?,?,?)").run(
+      leadId,
+      "delivery",
+      assignment.laneId,
     );
   }
   function taskKey(source = "actual", execution = "actual") {

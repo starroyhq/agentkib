@@ -25,6 +25,20 @@ export function workerQueueEvidence(
   executionId?: string,
 ): WorkerQueueEvidence {
   const result: WorkerQueueEvidence = { complete: true, original: [], conflicts: [] };
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatches'").get()) {
+    const columns = db.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+      name?: unknown;
+    }>;
+    if (!columns.some((column) => column.name === "lane_id")) result.complete = false;
+    else if (
+      db
+        .prepare(
+          "SELECT 1 FROM worker_dispatches WHERE request_id=? AND worker_id=? AND lane_id IS NULL LIMIT 1",
+        )
+        .get(requestId, sessionId)
+    )
+      result.complete = false;
+  }
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get())
     return result;
   const prefix = `${serialQueuePrefix}${sessionId}:`;

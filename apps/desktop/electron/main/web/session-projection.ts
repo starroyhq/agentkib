@@ -228,17 +228,23 @@ function contextLimit(value: unknown) {
 }
 
 function modelRows(value: unknown, extendedCatalog: boolean): unknown[] {
-  return Array.isArray(value)
-    ? value.slice(0, extendedCatalog ? MODEL_CATALOG_LIMIT : 64).map((row) => {
-        const record = optionRecord(row);
-        if (!record || !Array.isArray(record.variants)) return row;
-        const variants = record.variants as unknown[];
-        return {
-          ...record,
-          variants: variants.slice(0, MODEL_VARIANT_LIMIT),
-        };
-      })
-    : [];
+  if (!Array.isArray(value)) return [];
+  const limit = extendedCatalog ? MODEL_CATALOG_LIMIT : 64;
+  const catalogTruncated = value.length > limit;
+  return value.slice(0, limit).map((row) => {
+    const record = optionRecord(row);
+    if (!record) return row;
+    if (!Array.isArray(record.variants)) {
+      return catalogTruncated ? { ...record, catalogTruncated: true as const } : row;
+    }
+    const variants = record.variants as unknown[];
+    return {
+      ...record,
+      ...(catalogTruncated ? { catalogTruncated: true as const } : {}),
+      ...(variants.length > MODEL_VARIANT_LIMIT ? { catalogTruncated: true as const } : {}),
+      variants: variants.slice(0, MODEL_VARIANT_LIMIT),
+    };
+  });
 }
 
 function optionIds(value: unknown, tierObjects = false): string[] {
@@ -305,6 +311,7 @@ function projectModelRows(
       includeVariants && Array.isArray(model.variants)
         ? model.variants.slice(0, 128).flatMap(projectModelVariant)
         : undefined;
+    const catalogTruncated = model.catalogTruncated === true;
     return [
       {
         id,
@@ -321,6 +328,7 @@ function projectModelRows(
           efforts,
           serviceTierIds,
           retainedVariants: variants?.length ?? 0,
+          ...(catalogTruncated ? { catalogTruncated: true as const } : {}),
         }),
       },
     ];

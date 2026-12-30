@@ -55,7 +55,8 @@ const allowed = ${strictConfig} ? {
   speed: ["standard"],
 } : null;
 const options = () => Object.entries(config).map(([id, currentValue]) => ({
-  id, type: "select", currentValue, options: (allowed?.[id] ?? []).map((value) => ({ value, name: value })),
+  id, type: "select", currentValue,
+  ...(allowed?.[id] !== undefined && { options: allowed[id].map((value) => ({ value, name: value })) }),
 }));
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 let prompt = null, permission = null, nextId = 1000;

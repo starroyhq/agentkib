@@ -1,3 +1,4 @@
+import type { LocalAgentAccountRequest } from "@agentkib/backend/local-runtime-ipc";
 import type { QuitWorkDecision } from "@agentkib/runtime-protocol";
 import type { NativeMemoryQuery } from "@agentkib/runtime-protocol";
 import type {
@@ -92,6 +93,7 @@ export const api = {
   runtime: () => desktopApi().home.runtime(),
   exportDiagnostics: () => desktopApi().diagnostics.exportReport(),
   agentTools: (force = false) => desktopApi().home.agentTools(force),
+  agentAccount: (request: LocalAgentAccountRequest) => desktopApi().home.agentAccount(request),
   executeAgentTool: (agent: AgentKind, actionId: string): Promise<AgentToolExecutionResult> =>
     desktopApi().home.executeAgentTool(agent, actionId),
   updateOnboarding: (event: OnboardingEvent) => desktopApi().home.updateOnboarding(event),

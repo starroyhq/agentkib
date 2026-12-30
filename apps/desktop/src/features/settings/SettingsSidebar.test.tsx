@@ -112,6 +112,16 @@ describe("SettingsSidebar v9 navigation", () => {
     expect(onSelect).toHaveBeenCalledWith("sessions", "sessions-quit-resume");
   });
 
+  it("finds Agent sign-in under Tools & updates", () => {
+    const onSelect = vi.fn();
+    render(<SettingsSidebar active="general" onSelect={onSelect} />);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search settings…" }), {
+      target: { value: "Agent sign-in" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agent sign-in" }));
+    expect(onSelect).toHaveBeenCalledWith("tools", "tools-accounts");
+  });
+
   it("scrolls to an already-active search result every time it is selected", () => {
     const onSelect = vi.fn();
     const view = render(

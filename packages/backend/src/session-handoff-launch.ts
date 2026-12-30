@@ -29,6 +29,7 @@ import {
   type InteractiveCommand,
   type Terminal,
 } from "./sessions/interactive-terminal";
+import type { AccountLoginIntent } from "./sessions/account-blocking";
 
 export { dshHandoffMessage } from "./agents/dsh/handoff-provider";
 
@@ -366,14 +367,21 @@ export async function launchDevinTerminal(
   cwd: string,
   commands: Commands,
   env: NodeJS.ProcessEnv,
+  loginIntent?: AccountLoginIntent,
 ): Promise<{ terminal: string }> {
-  return launchAccountTerminal(commands, env, () => ({
-    executable,
-    arguments: action === "login" ? ["auth", "login"] : [],
-    cwd,
-    // A CLI under an ACP host ignores its own login; this terminal has no such host.
-    environment: { ACP_BACKEND: null },
-  }));
+  return launchAccountTerminal(
+    commands,
+    env,
+    () => ({
+      executable,
+      arguments: action === "login" ? ["auth", "login"] : [],
+      cwd,
+      // A CLI under an ACP host ignores its own login; this terminal has no such host.
+      environment: { ACP_BACKEND: null },
+    }),
+    undefined,
+    loginIntent,
+  );
 }
 
 /** Starts the official login for the configuration directory selected by the host. */
@@ -384,14 +392,21 @@ export async function launchClaudeLoginTerminal(
   commands: Commands,
   env: NodeJS.ProcessEnv,
   check?: () => void,
+  loginIntent?: AccountLoginIntent,
 ): Promise<{ terminal: string }> {
-  return launchAccountTerminal(commands, env, () => {
-    check?.();
-    return {
-      executable,
-      arguments: ["auth", "login"],
-      cwd,
-      environment: { CLAUDE_CONFIG_DIR: configDirectory },
-    };
-  });
+  return launchAccountTerminal(
+    commands,
+    env,
+    () => {
+      check?.();
+      return {
+        executable,
+        arguments: ["auth", "login"],
+        cwd,
+        environment: { CLAUDE_CONFIG_DIR: configDirectory },
+      };
+    },
+    undefined,
+    loginIntent,
+  );
 }

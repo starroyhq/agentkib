@@ -293,7 +293,7 @@ type ReportRefusal = {
   unclaimed: boolean;
 };
 
-function syncLeadReportSubmitGate(
+export function syncLeadReportSubmitGate(
   database: DatabaseSync,
   sessionId: string,
   lead: Lead | null,

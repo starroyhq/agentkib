@@ -393,3 +393,25 @@ it("closes the same gate when the provider policy parks a lead directly in SQLit
     writer.close();
   }
 });
+
+it("keeps an unrelated lead gate unchanged during direct provider parking", () => {
+  const f = fixture();
+  f.audit();
+  f.registry.create({ ...f.lead, sessionId: "other-lead" });
+  const otherBefore = f.ledger.state("other-lead")!;
+  const writer = openManagedLedger(f.dir)!;
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    parkProviderWork(writer, "antigravity", (id) =>
+      id === "lead" ? { agent: "antigravity", title: null, workspace_id: "workspace" } : null,
+    );
+    writer.exec("COMMIT");
+    expect(f.ledger.state("other-lead")).toMatchObject({
+      generation: otherBefore.generation,
+      pauseId: null,
+      confirmed: otherBefore.confirmed,
+    });
+  } finally {
+    writer.close();
+  }
+});

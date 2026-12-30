@@ -5,6 +5,7 @@ import path from "node:path";
 import spawn from "cross-spawn";
 import { resolveCommand } from "../command-resolution";
 import type { Commands } from "../commands";
+import type { AccountLoginIntent } from "./account-blocking";
 
 export interface InteractiveCommand {
   executable: string;
@@ -13,7 +14,7 @@ export interface InteractiveCommand {
   env?: NodeJS.ProcessEnv;
   environment?: Record<string, string | null>;
   check?: { executable: string; arguments: string[] };
-  lease?: { file: string; pending: string };
+  lease?: { file: string; pending: string; completion?: string; lock?: boolean };
 }
 export type Terminal =
   | { kind: "macos"; executable: string }
@@ -47,7 +48,11 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
   if (process.platform === "win32") {
     const needsCall = [".cmd", ".bat"].includes(path.extname(command.executable).toLowerCase());
     const invocation = `${needsCall ? "call " : ""}${[command.executable, ...command.arguments].map(batchQuote).join(" ")}`;
-    return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${environment}cd /d ${batchQuote(command.cwd)} || exit /b 1\r\n${invocation}\r\ndel "%~f0" >nul 2>&1\r\nrmdir ${batchQuote(folder)} >nul 2>&1\r\n`;
+    const completion = command.lease?.completion;
+    const cleanup = completion
+      ? `if exist ${batchQuote(completion)} del /q ${batchQuote(completion)} >nul 2>&1\r\n`
+      : "";
+    return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${environment}cd /d ${batchQuote(command.cwd)} || exit /b 1\r\n${invocation}\r\nset "exitCode=%errorlevel%"\r\n${cleanup}del "%~f0" >nul 2>&1\r\nrmdir ${batchQuote(folder)} >nul 2>&1\r\nexit /b %exitCode%\r\n`;
   }
   // Validate external words separately. The lockf child receives one command
   // line, with separators supplied only by this fixed sequence of steps.
@@ -57,10 +62,16 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
     steps.push(
       `${[command.check.executable, ...command.check.arguments].map(shellQuote).join(" ")} || exit 1`,
     );
-  steps.push(`exec ${[command.executable, ...command.arguments].map(shellQuote).join(" ")}`);
-  const run = command.lease
-    ? `exec /usr/bin/lockf -ksn -t 5 ${shellQuote(command.lease.file)} /bin/sh -c ${shellQuote(steps.join("; "))}`
-    : steps.join("\n");
+  const invocation = [command.executable, ...command.arguments].map(shellQuote).join(" ");
+  if (command.lease?.completion) {
+    const cleanup = `rm -f -- ${shellQuote(command.lease.completion)}`;
+    steps.unshift(`trap ${shellQuote(cleanup)} EXIT`);
+    steps.push(`set +e; ${invocation}; exit $?`);
+  } else steps.push(`exec ${invocation}`);
+  const run =
+    command.lease && command.lease.lock !== false
+      ? `exec /usr/bin/lockf -ksn -t 5 ${shellQuote(command.lease.file)} /bin/sh -c ${shellQuote(steps.join("; "))}`
+      : steps.join("\n");
   return `#!/bin/sh\nlauncher=$0\nrm -f -- "$launcher"\nrmdir -- ${shellQuote(folder)} 2>/dev/null || true\n${environment}cd -- ${shellQuote(command.cwd)} || exit 1\n${run}\n`;
 }
 
@@ -142,7 +153,9 @@ export async function openTerminal(
           else
             reject(
               new Error(
-                command.lease ? "account_unavailable" : "Terminal.app could not open the launcher",
+                command.lease?.lock !== false
+                  ? "account_unavailable"
+                  : "Terminal.app could not open the launcher",
               ),
             );
         });
@@ -164,10 +177,20 @@ export async function launchAccountTerminal(
   env: NodeJS.ProcessEnv,
   prepare: () => InteractiveCommand | Promise<InteractiveCommand>,
   protect?: (handoff: () => Promise<{ terminal: string }>) => Promise<{ terminal: string }>,
+  loginIntent?: AccountLoginIntent,
 ): Promise<{ terminal: string }> {
   const terminal = await resolveTerminal(commands, env);
   const handoff = async () => {
-    const command = await prepare();
+    const prepared = await prepare();
+    const intentLease = loginIntent?.lease();
+    const command = intentLease
+      ? {
+          ...prepared,
+          lease: prepared.lease
+            ? { ...prepared.lease, completion: intentLease.completion }
+            : intentLease,
+        }
+      : prepared;
     if (terminal.kind === "windows" && command.check) throw new Error("platform-unsupported");
     await openTerminal(
       terminal,
@@ -181,6 +204,7 @@ export async function launchAccountTerminal(
       },
       env,
     );
+    loginIntent?.adopt();
     return { terminal: terminalName(terminal) };
   };
   return protect ? protect(handoff) : handoff();

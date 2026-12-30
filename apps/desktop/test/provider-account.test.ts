@@ -88,6 +88,25 @@ it("starts Codex login in the host's scope and leaves the terminal interaction t
   expect(spawn.mock.calls[0]?.[2]).toMatchObject({ stdio: "ignore" });
 });
 
+it("keeps the provider login lock after the terminal launcher returns", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context, home } = fixture();
+  const script = captureTerminalScript();
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, context),
+  ).resolves.toEqual({ started: "terminal" });
+
+  // `/usr/bin/open -a Terminal.app` has returned, but the terminal command has
+  // not run yet. A second window must still see the host-side intent lease.
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, context),
+  ).rejects.toThrow("login-in-progress");
+
+  // The launcher clears the lease only when its command exits.
+  const result = spawnSync("/bin/sh", [script()], { cwd: home, encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+});
+
 it("refuses a Codex login without an account evidence reader", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const { context } = fixture();

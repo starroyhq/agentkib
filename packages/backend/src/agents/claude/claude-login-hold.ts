@@ -3,6 +3,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { Commands } from "../../commands";
 import { userHome } from "../../mcp-config-read";
 import { launchClaudeLoginTerminal } from "../../session-handoff-launch";
+import type { AccountLoginIntent } from "../../sessions/account-blocking";
 import { isClaudeConfigDirSet } from "./claude-config";
 import type { ClaudeHostState, ClaudeHostStateStore } from "./claude-host-state";
 import { claudeLoginContinuationId, isClaudeLoginContinuation } from "./claude-login-work";
@@ -159,6 +160,7 @@ export class ClaudeLoginGate {
     scope: string | undefined,
     executable: () => Promise<string>,
     check?: () => void,
+    loginIntent?: AccountLoginIntent,
   ) {
     if (scope !== undefined && scope !== this.scope(home))
       throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
@@ -172,6 +174,7 @@ export class ClaudeLoginGate {
       commands,
       environment,
       check,
+      loginIntent,
     );
     this.recheck();
     return launch;

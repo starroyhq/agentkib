@@ -36,6 +36,7 @@ import {
 } from "./claude-missing-history";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
 import { ClaudeLoginGate } from "./claude-login-hold";
+import type { AccountLoginIntent } from "../../sessions/account-blocking";
 import {
   finishClaudeManagedTurn,
   observeClaudeManagedAuthFailure,
@@ -571,8 +572,14 @@ export class ClaudeManagedReadOwner {
     void this.shutdown().catch(() => undefined);
   }
 
-  launchLogin(scope?: string, check?: () => void) {
-    return this.#login.launch(this.#home(), scope, () => this.#installationExecutable(), check);
+  launchLogin(scope?: string, check?: () => void, loginIntent?: AccountLoginIntent) {
+    return this.#login.launch(
+      this.#home(),
+      scope,
+      () => this.#installationExecutable(),
+      check,
+      loginIntent,
+    );
   }
 
   async applyLoginRecovery(scope: string, generation: string, id: string): Promise<boolean> {

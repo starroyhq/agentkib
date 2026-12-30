@@ -11,6 +11,7 @@ import {
   accountBlocking,
   AccountLoginBlocked,
   type AccountRuntime,
+  type AccountLoginIntent,
   withAccountHandoff,
   withAccountLaunch,
 } from "./account-blocking";
@@ -184,7 +185,8 @@ type AccountContext = {
   environment: NodeJS.ProcessEnv;
   policy: Pick<ProviderPolicy, "dataDir" | "isEnabled" | "launchRevision">;
   runtime: AccountRuntime;
-  launchClaude(check: () => void): Promise<unknown>;
+  launchClaude(check: () => void, loginIntent?: AccountLoginIntent): Promise<unknown>;
+  loginIntent?: AccountLoginIntent;
 };
 type AccountAdapter = {
   status(context: AccountContext): LocalAgentAccountStatus | Promise<LocalAgentAccountStatus>;
@@ -203,7 +205,7 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
         loginAvailable: executable !== null && !!runtime.accountBlock,
       };
     },
-    login: ({ commands, environment, runtime }, assertEnabled) =>
+    login: ({ commands, environment, runtime, loginIntent }, assertEnabled) =>
       launchAccountTerminal(
         commands,
         environment,
@@ -224,6 +226,7 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
           };
         },
         (handoff) => withAccountHandoff(runtime, handoff),
+        loginIntent,
       ),
   },
   "claude-code": {
@@ -244,7 +247,7 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       );
       return { state, loginAvailable: true };
     },
-    login: ({ launchClaude }, check) => launchClaude(check),
+    login: ({ launchClaude, loginIntent }, check) => launchClaude(check, loginIntent),
   },
   devin: {
     async status({ environment }) {
@@ -256,31 +259,38 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
         loginAvailable: executable !== null,
       };
     },
-    login: ({ commands, environment }, assertEnabled) =>
-      launchAccountTerminal(commands, environment, () => {
-        assertEnabled();
-        const executable = devinExecutable(environment);
-        if (!executable) throw new Error("account_unavailable");
-        return {
-          executable,
-          arguments: ["auth", "login"],
-          cwd: userHome(environment),
-          environment: { ACP_BACKEND: null },
-        };
-      }),
+    login: ({ commands, environment, loginIntent }, assertEnabled) =>
+      launchAccountTerminal(
+        commands,
+        environment,
+        () => {
+          assertEnabled();
+          const executable = devinExecutable(environment);
+          if (!executable) throw new Error("account_unavailable");
+          return {
+            executable,
+            arguments: ["auth", "login"],
+            cwd: userHome(environment),
+            environment: { ACP_BACKEND: null },
+          };
+        },
+        undefined,
+        loginIntent,
+      ),
   },
   antigravity: {
     status: ({ commands, environment, policy }) =>
       antigravityAccountStatus(commands, environment, policy.dataDir, () =>
         policy.launchRevision("antigravity"),
       ),
-    login: ({ commands, environment, policy }, check) =>
+    login: ({ commands, environment, policy, loginIntent }, check) =>
       launchAntigravityAccountLogin(
         commands,
         environment,
         policy.dataDir,
         () => policy.launchRevision("antigravity"),
         check,
+        loginIntent,
       ),
   },
   "deepseek-harness": {
@@ -325,7 +335,12 @@ export async function requestProviderAccount(
     }
     return blocking ? { ...status, loginAvailable: false, blocking } : status;
   }
-  await withAccountLaunch(runtime, enabled, (check) => adapter.login(context, check));
+  await withAccountLaunch(
+    runtime,
+    enabled,
+    (check, loginIntent) => adapter.login({ ...context, loginIntent }, check),
+    request.agent,
+  );
   return { started: adapter.launcher ?? "terminal" };
 }
 
@@ -335,7 +350,11 @@ export function requestHostProviderAccount(
   input: LocalAgentAccountRequest,
   host: {
     environment: NodeJS.ProcessEnv;
-    launchClaudeLogin(scope: undefined, check: () => void): Promise<unknown>;
+    launchClaudeLogin(
+      scope: undefined,
+      check: () => void,
+      loginIntent?: AccountLoginIntent,
+    ): Promise<unknown>;
   },
   policy: AccountContext["policy"] | undefined,
   runtime: AccountRuntime | undefined,
@@ -351,7 +370,7 @@ export function requestHostProviderAccount(
     environment: { ...process.env, ...host.environment },
     policy,
     runtime,
-    launchClaude: (check) => host.launchClaudeLogin(undefined, check),
+    launchClaude: (check, loginIntent) => host.launchClaudeLogin(undefined, check, loginIntent),
   });
 }
 

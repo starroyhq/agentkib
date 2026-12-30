@@ -123,10 +123,14 @@ async function assignmentOptions(
   };
 }
 
-function candidateReasonOf(candidate: Candidate | undefined): string | null {
+function candidateReasonOf(
+  candidate: Candidate | undefined,
+  requireLiveEligibility = false,
+): string | null {
   if (!candidate || candidate.assigned) return null;
   const eligibilityReason = projectAgentWorkerEligibilityReason(candidate.eligibility);
   if (candidate.eligibility) return eligibilityReason ?? null;
+  if (requireLiveEligibility && candidate.reason == null) return "session-unavailable";
   return candidate.reason ?? null;
 }
 
@@ -401,6 +405,9 @@ function WorkerAssignmentDialog({
       : undefined;
   const result = currentResponse?.value;
   const options = result ?? (previous?.sessionId === optionsLeadId ? previous : undefined);
+  const requiresLiveEligibility = Boolean(result?.eligibility);
+  const reasonForCandidate = (candidate: Candidate | undefined) =>
+    candidateReasonOf(candidate, requiresLiveEligibility);
   const readFailure = result === null ? currentResponse?.failure : undefined;
   const readFailed = result === null;
   const initialLoading = result === undefined && !options;
@@ -831,7 +838,7 @@ function WorkerAssignmentDialog({
     );
   }, [actualLeadId, candidates, readFailed]);
   const resumeCandidates = candidates.filter(({ candidate }) =>
-    isWorkspaceResumeRefusal(candidateReasonOf(candidate)),
+    isWorkspaceResumeRefusal(reasonForCandidate(candidate)),
   );
   const eligible = new Set(
     candidates
@@ -840,7 +847,8 @@ function WorkerAssignmentDialog({
           candidate &&
           !removalBlocked &&
           !candidate.assigned &&
-          (!candidateReasonOf(candidate) || isWorkspaceResumeRefusal(candidateReasonOf(candidate))),
+          (!reasonForCandidate(candidate) ||
+            isWorkspaceResumeRefusal(reasonForCandidate(candidate))),
       )
       .map(({ row }) => row.id),
   );
@@ -870,7 +878,7 @@ function WorkerAssignmentDialog({
       ? candidates.filter(
           ({ row, candidate }) =>
             actionFailure.attemptedWorkers.includes(row.id) &&
-            isUntrustedWorkspace(candidateReasonOf(candidate)),
+            isUntrustedWorkspace(reasonForCandidate(candidate)),
         )
       : [];
   // Only attribute a submit-time workspace trust failure to a specific Worker when fresh host
@@ -1093,7 +1101,7 @@ function WorkerAssignmentDialog({
   if (leadLoginAgent) unresolvedLoginAgents.add(leadLoginAgent);
   for (const { row, candidate } of displayedCandidates) {
     if (candidate?.assigned) continue;
-    const reason = candidateReasonOf(candidate);
+    const reason = reasonForCandidate(candidate);
     if (isAgentAccountProvider(row.agent) && isPendingLoginReturnReason(row.agent, reason)) {
       unresolvedLoginAgents.add(row.agent);
     }
@@ -1223,7 +1231,7 @@ function WorkerAssignmentDialog({
                   {displayedCandidates.map(({ row, candidate, removalBlocked }) => {
                     const title = displaySessionTitle(row.title, tr);
                     const checked = candidate?.assigned === true || workers.includes(row.id);
-                    const candidateReason = candidateReasonOf(candidate);
+                    const candidateReason = reasonForCandidate(candidate);
                     const rowBlocked =
                       !candidate?.assigned &&
                       ((!!candidateReason && !isWorkspaceResumeRefusal(candidateReason)) ||

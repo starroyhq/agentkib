@@ -647,7 +647,15 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
             executionSide: "agentkib",
             toolsReady: true,
           },
-          candidates: candidateIds.map((sessionId) => ({ sessionId, reason: null })),
+          candidates: candidateIds.map((sessionId) => ({
+            sessionId,
+            reason: null,
+            eligibility: {
+              availability: { available: true },
+              executionSide: "agentkib",
+              actions: { send: true },
+            },
+          })),
         };
       }
       if (params.operation === "lead-assign-workers") {

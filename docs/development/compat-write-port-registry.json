@@ -231,8 +231,8 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
-          "anchor": "evicts a dispatch card and its mapping without removing the queued work",
-          "entry": "ledger.registerTask",
+          "anchor": "routes a queue dispatch outcome through the registered settlement root",
+          "entry": "ledger.started",
           "operation": "commitWorkerDispatchQueueSettlement",
           "callPoint": {
             "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",

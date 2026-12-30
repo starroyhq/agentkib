@@ -186,7 +186,11 @@ export function useNewSession({
     return () => {
       stop();
       for (const entry of targets.values())
-        void cache.invalidateQueries({ queryKey: entry.queryKey, exact: true, refetchType: "none" });
+        void cache.invalidateQueries({
+          queryKey: entry.queryKey,
+          exact: true,
+          refetchType: "none",
+        });
       targets.clear();
     };
   }, [cache]);

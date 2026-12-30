@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareOpenCodeTargetIntent } from "../../../packages/backend/src/agents/opencode/target-intent";
 import {
   OpenCodeTargetProvider,
+  assertOpenCodeTargetAction,
   type OpenCodeImportEffectGate,
   type OpenCodePrivilegedTargetLease,
   type OpenCodeSnapshotSource,
@@ -104,6 +105,13 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === "win32")("OpenCode B2 provider edge witnesses", () => {
+  it.each(["send", "queue", "stop", "restart"])(
+    "fails closed for managed %s actions",
+    (action) => {
+      expect(() => assertOpenCodeTargetAction(action)).toThrow("physical-target-unverified");
+    },
+  );
+
   const mismatches = [
     ["terminal state", { state: "unconfirmed" }],
     ["lease", { leaseId: "earlier-lease" }],

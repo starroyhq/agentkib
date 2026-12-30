@@ -145,6 +145,11 @@ function unverified(): never {
   throw new OpenCodeTargetError("physical-target-unverified");
 }
 
+/** OpenCode remains a reviewed import target. Managed send/queue/stop actions are out of scope. */
+export function assertOpenCodeTargetAction(action: string): asserts action is OpenCodeImportAction {
+  if (action !== "import" && action !== "verify") unverified();
+}
+
 function safePath(value: string): boolean {
   return (
     value.length <= 4096 &&
@@ -182,6 +187,7 @@ function copyClaim(claim: OpenCodeTargetClaim): OpenCodeTargetClaim {
     authority,
     database: { parent, file },
   } = claim;
+  assertOpenCodeTargetAction(claim.action);
   if (
     !validToken(claim.realmId) ||
     !validToken(claim.providerEpoch) ||
@@ -193,7 +199,6 @@ function copyClaim(claim: OpenCodeTargetClaim): OpenCodeTargetClaim {
     !epoch.test(authority.scopeEpoch) ||
     !digest.test(authority.scopeDigest) ||
     !["database", "data-root"].includes(authority.targetKind) ||
-    !["import", "verify"].includes(claim.action) ||
     !validPhysical(parent, "directory") ||
     !validPhysical(file, "file") ||
     path.dirname(file.path) !== parent.path ||

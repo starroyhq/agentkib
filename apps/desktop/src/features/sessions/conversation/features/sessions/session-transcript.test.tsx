@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import { CodexFollowerStream } from "../../../../../../../../packages/backend/src/agents/codex/codex-follower-stream";
-import { SessionTranscript } from "@agentkib/session-ui";
+import { SessionDetailComposerNotices, SessionTranscript } from "@agentkib/session-ui";
 
 const props = {
   labels: {
@@ -219,6 +219,38 @@ describe("production transcript identity", () => {
       expect(view.container.querySelector('[data-event-id="active-tool"]')).toBe(row);
     },
   );
+
+  it("demotes a completed historical process while a newer turn owns the active status", () => {
+    const prompt = { ...event("old-prompt", "user-message", "old-turn"), content: "Old prompt" };
+    const terminal = {
+      ...event("turn-end:old-turn", "agent-message", "old-turn"),
+      content: undefined,
+      attachment_count: 0,
+      turn_meta: { outcome: "completed" as const },
+    };
+
+    render(<SessionTranscript {...props} events={[prompt, terminal]} activeTurnId="new-turn" />);
+
+    expect(screen.getByText("Completed")).toHaveClass("sr-only");
+  });
+
+  it("demotes an accepted queue confirmation while the current turn is active", () => {
+    render(
+      <SessionDetailComposerNotices
+        live={{ status: "running", approvals: [], questions: [] }}
+        notice="accepted"
+        noticeSource="queue-add"
+        noticeText="Queued"
+        interactions={null}
+        hasSeparateBanner={false}
+      />,
+    );
+
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("Queued");
+    expect(status).toHaveClass("sr-only");
+    expect(status).toHaveAttribute("data-status-priority", "background");
+  });
 
   it("keeps an expanded process and existing rows mounted when another item arrives", () => {
     const tool = { ...event("first"), tool_status: undefined };

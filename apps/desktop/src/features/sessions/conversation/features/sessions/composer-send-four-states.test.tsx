@@ -2256,6 +2256,9 @@ describe("composer send four-state presentation", () => {
       expect(unsupportedQueue.statusBar()).toHaveTextContent(
         composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported,
       );
+      expect(
+        screen.getByText(composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported),
+      ).toHaveClass("sr-only");
       cleanup();
 
       // 8. queue-unavailable (Devin serial backlog exists while queue-add is unavailable)

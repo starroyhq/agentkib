@@ -320,7 +320,11 @@ export function InsightsPage({
   }, [range, displayDates.from, displayDates.to, undatedAgentsInScope, agent, tr]);
 
   const selectedNoNativeTokens =
-    agent !== "all" && !agentHasNativeTokenMetrics(agent) && (summary?.total_tokens ?? 0) === 0;
+    agent !== "all" &&
+    !agentHasNativeTokenMetrics(agent) &&
+    !agents.some(
+      (row) => row.agent === agent && ((row.total_tokens ?? 0) > 0 || (row.cache_tokens ?? 0) > 0),
+    );
   const selectedNoDailyBreakdown =
     agent !== "all" && agentHasNativeTokenMetrics(agent) && !agentHasDailyTokenBreakdown(agent);
   const chartUnavailableText = selectedNoNativeTokens
@@ -571,7 +575,9 @@ export function InsightsPage({
                       </span>
                       <div className="grid justify-items-end">
                         <strong className="text-sm tabular-nums">
-                          {lacksTokenBreakdown ? "—" : formatCompactNumber(value.total_tokens)}
+                          {lacksTokenBreakdown || value.total_tokens <= 0
+                            ? "—"
+                            : formatCompactNumber(value.total_tokens)}
                         </strong>
                         <small className="text-xs text-muted-foreground">
                           {lacksTokenBreakdown
@@ -602,7 +608,7 @@ export function InsightsPage({
                   count: value.session_count,
                   value: formatNumber(value.session_count),
                 }),
-                value: value.total_tokens,
+                value: value.total_tokens > 0 ? value.total_tokens : null,
               }))}
             />
             <BreakdownPanel
@@ -614,7 +620,7 @@ export function InsightsPage({
                   count: value.session_count,
                   value: formatNumber(value.session_count),
                 }),
-                value: value.total_tokens,
+                value: value.total_tokens > 0 ? value.total_tokens : null,
               }))}
             />
           </div>

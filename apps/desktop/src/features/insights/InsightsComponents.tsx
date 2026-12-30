@@ -377,7 +377,7 @@ export function BreakdownPanel({
   values,
 }: {
   title: string;
-  values: Array<{ key: string; label: string; detail: string; value: number }>;
+  values: Array<{ key: string; label: string; detail: string; value: number | null }>;
 }) {
   const { formatCompactNumber, tr } = useI18n();
   return (
@@ -395,7 +395,9 @@ export function BreakdownPanel({
                 </strong>
                 <small className="text-xs text-muted-foreground">{item.detail}</small>
               </span>
-              <strong className="text-sm tabular-nums">{formatCompactNumber(item.value)}</strong>
+              <strong className="text-sm tabular-nums">
+                {item.value === null ? "—" : formatCompactNumber(item.value)}
+              </strong>
             </div>
           ))}
           <RankingLimit shown={10} total={values.length} />

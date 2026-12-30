@@ -125,7 +125,6 @@ describe("insights KPI math", () => {
       today: "2026-12-16",
       range: "30d",
       baselineAgent: "codex",
-      baselineAgent: "codex",
     });
 
     // Codex exact: effective = 1920M - 1810M = 110M, total = 1920M.
@@ -246,7 +245,6 @@ describe("insights KPI math", () => {
       agentFilter: "claude-code",
       today: "2026-12-16",
       range: "30d",
-      baselineAgent: "codex",
       baselineAgent: "codex",
     });
 

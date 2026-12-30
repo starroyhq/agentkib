@@ -320,6 +320,28 @@ test("requires every witness to bind its operation and production call point", (
   );
 });
 
+test("requires physical witnesses and rejects duplicate witness anchors", () => {
+  const missing = structuredClone(registry);
+  delete missing.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness;
+  assert.match(
+    validateCompatWriteRegistry(missing, root).join("\n"),
+    /physicalWrite requires physicalWitness/,
+  );
+
+  const wrongFile = structuredClone(registry);
+  wrongFile.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness.file =
+    wrongFile.writePorts[0].allow.witness.file;
+  assert.match(
+    validateCompatWriteRegistry(wrongFile, root).join("\n"),
+    /physicalWitness: anchor drift|witness file missing/,
+  );
+
+  const duplicate = structuredClone(registry);
+  duplicate.writePorts[1].allow.witness.anchor = duplicate.writePorts[0].allow.witness.anchor;
+  duplicate.writePorts[1].allow.witness.file = duplicate.writePorts[0].allow.witness.file;
+  assert.match(validateCompatWriteRegistry(duplicate, root).join("\n"), /duplicate witness anchor/);
+});
+
 test("rejects a test-only call point", () => {
   const bad = structuredClone(registry);
   bad.writePorts[0].callPoint.file = bad.writePorts[0].allow.witness.file;

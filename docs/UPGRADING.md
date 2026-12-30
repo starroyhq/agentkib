@@ -18,6 +18,12 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+<a id="updating-to-0421"></a>
+
+### Updating to 0.42.1
+
+Use the normal desktop update path from 0.42.0. No data migration is required. This patch changes only scan scheduling: sources whose session scan failed once now retry automatically with bounded backoff, so a transient failure no longer leaves the session catalog permanently incomplete. No scan behavior, read fence, or settlement semantics are otherwise affected.
+
 <a id="updating-to-0420"></a>
 
 ### Updating to 0.42.0
@@ -362,6 +368,12 @@ If an update fails, record the installed version, target version, operating syst
 <a id="简体中文"></a>
 
 ## 简体中文
+
+<a id="更新至-0421"></a>
+
+### 更新至 0.42.1
+
+从 0.42.0 使用正常的桌面更新路径。无需数据迁移。本补丁只改变扫描调度：扫描失败过一次的来源现在会按有界退避自动重试，瞬时失败不再让会话目录永久不完整。除此之外，扫描行为、读围栏与结算语义均无变化。
 
 <a id="更新至-0420"></a>
 

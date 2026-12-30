@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.42.1
+
+### English
+
+- **Session-source scan recovery**: a failed source scan now retries with bounded exponential backoff instead of remaining permanently incomplete. Previously, one transient failure (such as a scan interrupted during an app restart) left the session catalog stuck on "could not be fully read" even though the underlying vendor CLI was healthy. Scans of the same source across workspaces are serialized so recovery cannot stampede vendor CLI processes, and catalog reads never trigger scans directly.
+
+### 简体中文
+
+- **会话来源扫描恢复**：失败的来源扫描现在按有界指数退避重试，不再永久停留为不完整。此前一次瞬时失败（例如应用重启期间被打断的扫描）会让会话目录一直停在「未能完整读取」，即使底层厂商 CLI 实际健康。同一来源跨工作区的扫描串行进行，恢复机制不会惊群厂商 CLI 进程；目录普通读取也不会直接触发扫描。
+
+### 繁體中文
+
+- **對話來源掃描復原**：失敗的來源掃描現在以有界指數退避重試，不再永久停留在不完整狀態。先前一次暫時性失敗（例如應用程式重啟期間被中斷的掃描）會讓對話目錄一直停在「未能完整讀取」，即使底層廠商 CLI 實際正常。同一來源跨工作區的掃描改為串行，復原機制不會對廠商 CLI 行程造成驚群；目錄一般讀取也不會直接觸發掃描。
+
+### 日本語
+
+- **セッションソーススキャンの回復**：失敗したソーススキャンは、有界な指数バックオフで再試行されるようになり、永久に不完全なまま残らなくなりました。これまで一度の一時的な失敗（アプリ再起動中に中断されたスキャンなど）で、ベンダー CLI が正常でもセッションカタログが「完全に読み取れませんでした」のままになっていました。同一ソースのワークスペース間スキャンは直列化され、回復処理がベンダー CLI プロセスを殺到させず、カタログの通常読み取りがスキャンを直接起動することもありません。
+
 ## 0.42.0
 
 ### English

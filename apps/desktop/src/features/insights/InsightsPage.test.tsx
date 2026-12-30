@@ -25,12 +25,10 @@ vi.mock("./insights-kpis", async () => {
   const actual = await vi.importActual<typeof import("./insights-kpis")>("./insights-kpis");
   return {
     ...actual,
-    computeInsightsKpis: vi.fn(
-      (options: Parameters<typeof actual.computeInsightsKpis>[0]) => {
-        state.kpiCalls.push(options);
-        return actual.computeInsightsKpis(options);
-      },
-    ),
+    computeInsightsKpis: vi.fn((options: Parameters<typeof actual.computeInsightsKpis>[0]) => {
+      state.kpiCalls.push(options);
+      return actual.computeInsightsKpis(options);
+    }),
   };
 });
 
@@ -470,11 +468,7 @@ describe("InsightsPage", () => {
     };
     const user = userEvent.setup();
     render(
-      <InsightsPage
-        section="overview"
-        workspaces={[]}
-        baselinePoints={days("2026-12-02", 15)}
-      />,
+      <InsightsPage section="overview" workspaces={[]} baselinePoints={days("2026-12-02", 15)} />,
     );
 
     await user.click(screen.getByRole("combobox", { name: tr("insights.agentFilter") }));

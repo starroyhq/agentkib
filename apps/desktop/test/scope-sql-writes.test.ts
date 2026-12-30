@@ -165,7 +165,7 @@ function inspectSqlWrites(file: string, source: string) {
         !callee.computed &&
         callee.property?.type === "Identifier" &&
         callee.property.name === "prepare" &&
-        first?.type === "StringLiteral";
+        (first?.type === "StringLiteral" || first?.type === "Literal");
       if (storeCall || directActivityWrite) {
         inspect(first, { ...location, sqlArg: first });
         inspect(rest, location);

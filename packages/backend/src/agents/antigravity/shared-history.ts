@@ -176,7 +176,7 @@ export function sharedAntigravityHistory(
             row.native_id === initial.binding.nativeId &&
             row.device_id.length > 0 &&
             row.workspace_id === initial.binding.workspaceId &&
-            row.runtime_boot_id.length > 0 &&
+            row.runtime_boot_id === boot &&
             row.cli_database_identity === initial.version.cliDatabaseIdentity &&
             row.origin_state === "accepted-completed"
           );

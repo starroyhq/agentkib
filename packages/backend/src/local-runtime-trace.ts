@@ -419,6 +419,8 @@ export type AntigravityAdmissionResult = {
   check?: AntigravityAdmissionCheck;
   sourceGeneration?: number;
   sourceReason?: "antigravity-acp-list" | "writer-refused" | "source-partial" | "not-scanned";
+  /** Redacted names of binding facts that prevented admission. */
+  failureFields?: string[];
 };
 
 export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
@@ -794,6 +796,14 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
             ["antigravity-acp-list", "writer-refused", "source-partial", "not-scanned"].includes(
               value.sourceReason,
             ) && { sourceReason: value.sourceReason }),
+          ...(Array.isArray(value.failureFields) && {
+            failureFields: value.failureFields
+              .filter(
+                (field): field is string =>
+                  typeof field === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(field),
+              )
+              .slice(0, 16),
+          }),
           ...(check && { check }),
         } as AntigravityAdmissionTrace;
       break;

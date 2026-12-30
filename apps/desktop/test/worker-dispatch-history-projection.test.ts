@@ -252,6 +252,13 @@ it("routes a queue dispatch outcome through the registered settlement root", () 
     expect(workId).toEqual(expect.any(String));
     ledger.started(worker.sessionId, requestId, workId);
     expect(ledger.hasUnknown(leadId, lane.sessionId)).toBe(false);
+    const projected = projectWorkerDispatches(dataDir, leadId, {
+      events: [result(requestId)],
+    }).events[0] as Record<string, unknown>;
+    expect(projected.worker_dispatch).toMatchObject({
+      dispatchId: requestId,
+      status: "sent",
+    });
   } finally {
     ledger.close();
     rmSync(dataDir, { recursive: true, force: true });

@@ -297,6 +297,29 @@ test("rejects a witness operation bound to an unrelated production entry", () =>
   assert.match(errors, /anchor drift/);
 });
 
+test("requires every witness to bind its operation and production call point", () => {
+  const operationMissing = structuredClone(registry);
+  delete operationMissing.writePorts[0].allow.witness.operation;
+  assert.match(
+    validateCompatWriteRegistry(operationMissing, root).join("\n"),
+    /allow: witness requires operation/,
+  );
+
+  const callPointMissing = structuredClone(registry);
+  delete callPointMissing.writePorts[0].allow.witness.callPoint;
+  assert.match(
+    validateCompatWriteRegistry(callPointMissing, root).join("\n"),
+    /allow: witness requires callPoint\.file and callPoint\.symbol/,
+  );
+
+  const callPointDrift = structuredClone(registry);
+  callPointDrift.writePorts[0].allow.witness.callPoint.symbol = "otherWritePoint";
+  assert.match(
+    validateCompatWriteRegistry(callPointDrift, root).join("\n"),
+    /allow: witness callPoint must match write-point callPoint/,
+  );
+});
+
 test("rejects a test-only call point", () => {
   const bad = structuredClone(registry);
   bad.writePorts[0].callPoint.file = bad.writePorts[0].allow.witness.file;

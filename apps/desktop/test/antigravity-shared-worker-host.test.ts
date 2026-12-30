@@ -1355,6 +1355,34 @@ it("refuses continuation when the production origin binding is removed", async (
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
 });
 
+it("refuses continuation when origin and synthetic create evidence are both absent", async () => {
+  const f = fixture(false, false, undefined, true);
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  database.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(created.sessionId);
+  database
+    .prepare(
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.operation') WHERE session_id=?",
+    )
+    .run(`antigravity-create:${created.requestId}`);
+  database.close();
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "missing origin",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
+
 it("refuses retired cold history when the production origin binding is removed", async () => {
   const f = fixture();
   const created = await f.create();
@@ -9232,6 +9260,33 @@ it.each(
     await f.finishTurn(sessionId);
   },
 );
+
+it("refuses production continuation when the durable origin result CLI identity changes", async () => {
+  const f = fixture(false, false, undefined, true);
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  database
+    .prepare(
+      "UPDATE managed_commands SET result=json_set(result,'$.cliDatabaseIdentity',?) WHERE request_id=?",
+    )
+    .run("result-mismatch", created.requestId);
+  database.close();
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "result cli identity changed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
 
 it.each([
   "other dispatch",

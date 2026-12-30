@@ -109,11 +109,7 @@ export function assertAntigravityShallowContinuation(
     }
     return;
   }
-  if (hasSyntheticCreateClaim(host.dataDir, request.sessionId))
-    throw refuse("session-unavailable", ["originBinding"]);
-  const legacyDevice = readLegacyResolvedDevice(host.dataDir, request.sessionId);
-  if (!request.deviceId || !legacyDevice || request.deviceId !== legacyDevice)
-    throw refuse("session-unavailable", ["legacyDevice"]);
+  throw refuse("session-unavailable", ["originBinding"]);
 }
 
 function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | undefined {
@@ -196,6 +192,8 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
             if (result.requestFingerprint !== origin.requestFingerprint)
               claimFailureFields.push("requestFingerprint");
             if (result.nativeId !== origin.nativeId) claimFailureFields.push("nativeId");
+            if (result.cliDatabaseIdentity !== origin.cliDatabaseIdentity)
+              claimFailureFields.push("cliDatabaseIdentity");
           }
         }
       }

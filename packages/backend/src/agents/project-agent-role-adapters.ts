@@ -29,7 +29,16 @@ export interface ProviderRoleFacts {
   canStopCurrentTurn?: boolean;
   /** Local evidence only. Recheck synchronously after any lead preparation. */
   verifyAssignment?: () => void;
+  refreshAssignment?: () => Promise<AntigravityWorkerQualificationFacts | undefined>;
+  bindAssignment?: (
+    deviceId: string,
+    laneId: string,
+  ) => AntigravityWorkerQualificationFacts | undefined;
   identityFacts?: AntigravityWorkerQualificationFacts;
+  /** Field-level, redacted reasons for a failed AGY qualification probe. */
+  failureFields?: string[];
+  /** The production live probe completed. This is distinct from an ACP declaration. */
+  liveProbeVerified?: boolean;
 }
 
 const openedWorker = z.strictObject({
@@ -215,14 +224,25 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           const observedRefusal =
             purpose === "observe" ? provider.observedWorkerRefusal(id, live) : undefined;
-          const { reason, verifyAssignment, identityFacts } =
+          const {
+            reason,
+            verifyAssignment,
+            refreshAssignment,
+            bindAssignment,
+            identityFacts,
+            failureFields,
+          } =
             purpose === "assign"
               ? await provider.workerAssignment(id)
               : { reason: observedRefusal ?? (await owner.antigravityWorkerRefusal(id, live)) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
+            refreshAssignment,
+            bindAssignment,
             identityFacts,
+            failureFields,
+            liveProbeVerified: purpose === "assign" && !!identityFacts,
             canStopCurrentTurn:
               purpose !== "assign" &&
               reason === codes.antigravityAcpDisabled &&

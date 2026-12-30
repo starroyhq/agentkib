@@ -15704,6 +15704,7 @@ it("records the AGY joint worker identity from the production assignment probe",
   const created = await f.create();
   expect(created.accepted).toBe(true);
   await f.finishTurn(created.sessionId);
+  const writesBeforeRole = f.writes.length;
   const role = projectAgentRoleAdapters({
     session: (id) =>
       id === created.sessionId
@@ -15729,6 +15730,15 @@ it("records the AGY joint worker identity from the production assignment probe",
     writerOwnership: "agentkib-managed",
     controlState: "idle",
   });
+  expect(facts.liveProbeVerified).toBe(true);
+  expect(facts.bindAssignment?.(deviceId, "lane-generation-1")).toMatchObject({
+    deviceId,
+    laneId: "lane-generation-1",
+    assignmentGeneration: "lane-generation-1",
+  });
+  expect(
+    f.writes.slice(writesBeforeRole).filter((frame) => frame.method === "session/prompt"),
+  ).toHaveLength(0);
 });
 
 it.each(["physical library", "runtime boot", "unknown state"] as const)(
@@ -15767,9 +15777,55 @@ it.each(["physical library", "runtime boot", "unknown state"] as const)(
     try {
       const facts = await role(created.sessionId, "worker", undefined, "assign");
       expect(facts.reason).toBeDefined();
+      expect(facts.failureFields).toEqual(expect.arrayContaining([expect.any(String)]));
       expect(facts.identityFacts).toBeUndefined();
     } finally {
       version.mockRestore();
     }
+  },
+);
+
+it.each(["nativeId", "workspaceRoot", "writerGuard"] as const)(
+  "rejects a production AGY assignment when %s is mutated without a business frame",
+  async (mutation) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    if (mutation === "writerGuard") {
+      vi.spyOn(f.readers.antigravityWriter, "sharedRefusal").mockResolvedValue(
+        "session-open-elsewhere",
+      );
+    } else {
+      const db = openManagedLedger(f.data, true)!;
+      try {
+        if (mutation === "nativeId")
+          db.prepare("UPDATE managed_bindings SET native_id=? WHERE session_id=?").run(
+            "wrong-native-id",
+            created.sessionId,
+          );
+        else
+          db.prepare("UPDATE managed_bindings SET workspace_root=? WHERE session_id=?").run(
+            path.join(path.dirname(f.store.workspacePath(workspaceId)), "outside-workspace"),
+            created.sessionId,
+          );
+      } finally {
+        db.close();
+      }
+    }
+    const before = f.writes.length;
+    const role = projectAgentRoleAdapters({
+      session: (id) =>
+        id === created.sessionId
+          ? { workspaceId, agent: "antigravity", title: null }
+          : { workspaceId, agent: "codex", title: null },
+      antigravityEnabled: true,
+      web: async (read) => read(f.web),
+    });
+    const facts = await role(created.sessionId, "worker", undefined, "assign");
+    expect(facts.reason).toBeDefined();
+    expect(facts.failureFields).toEqual(expect.arrayContaining([expect.any(String)]));
+    expect(facts.identityFacts).toBeUndefined();
+    expect(f.writes.slice(before).filter((frame) => frame.method === "session/prompt")).toEqual([]);
   },
 );

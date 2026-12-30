@@ -568,7 +568,14 @@ export class OrchestrationService {
         const summary = this.#workerSession(id);
         const role = await readWorkerRole(this.lanes, id, summary.agent, "assign");
         if (role.reason) throw new Error(role.reason);
-        return { ...summary, id, verifyAssignment: role.verifyAssignment };
+        return {
+          ...summary,
+          id,
+          verifyAssignment: role.verifyAssignment,
+          refreshAssignment: role.refreshAssignment,
+          bindAssignment: role.bindAssignment,
+          identityFacts: role.identityFacts,
+        };
       }),
     );
     admission?.throwIfAborted();
@@ -582,6 +589,12 @@ export class OrchestrationService {
         throw new Error(REMOTE_ERROR_CODES.invalidLeadWorkspaces);
     };
     requireRegistered(authorizedWorkspaceIds ? requireScope(this.registry.get(sessionId)) : []);
+    await Promise.all(
+      candidates.map(async (worker) => {
+        const refreshed = await worker.refreshAssignment?.();
+        if (refreshed) worker.identityFacts = refreshed;
+      }),
+    );
     const register = () => {
       admission?.throwIfAborted();
       verifyProject();
@@ -598,10 +611,18 @@ export class OrchestrationService {
             const current = this.#workerSession(worker.id);
             if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
               throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
-            worker.verifyAssignment?.();
+            const refreshedIdentity = worker.verifyAssignment?.();
+            if (refreshedIdentity) worker.identityFacts = refreshedIdentity;
             while (names.has(`worker-${number}`)) number++;
             const name = `worker-${number++}`;
-            return this.#newLane(name, worker.id, worker.workspaceId, worker.agent);
+            const lane = this.#newLane(name, worker.id, worker.workspaceId, worker.agent);
+            if (worker.identityFacts) {
+              const bound = worker.bindAssignment?.(deviceId, lane.id);
+              if (worker.bindAssignment && !bound)
+                throw new Error(REMOTE_ERROR_CODES.workerProbeFailed);
+              worker.identityFacts = bound ?? worker.identityFacts;
+            }
+            return lane;
           });
           // The owner who assigns the sessions authorizes the expanded scope.
           lead.deviceId = deviceId;

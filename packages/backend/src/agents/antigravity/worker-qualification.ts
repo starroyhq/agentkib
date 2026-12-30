@@ -3,6 +3,7 @@ import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import type { AntigravityTarget } from "./session-target";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
+import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import type { AntigravityTargets } from "./session-target";
 
 export type AntigravityWorkerQualificationFacts = {
@@ -17,6 +18,10 @@ export type AntigravityWorkerQualificationFacts = {
   bindingCreatedAt: number;
   writerOwnership: "agentkib-managed";
   controlState: "idle" | "running" | "waiting-approval";
+  /** Filled by assignWorkers from the durable Lane and request device. */
+  deviceId?: string;
+  laneId?: string;
+  assignmentGeneration?: string;
 };
 
 type QualificationInput = {
@@ -30,7 +35,7 @@ type QualificationInput = {
   launchRevision: number | undefined;
   binding: ManagedBinding | undefined;
   writerRefused: string | null | undefined;
-  live: Record<string, unknown>;
+  live: Record<string, unknown> | undefined;
 };
 
 export type AntigravityWorkerQualification =
@@ -55,47 +60,36 @@ export function qualifyAntigravityAssignment(
     launchRevision: host.launchRevision?.(),
     binding: target.binding,
     writerRefused,
-    live: live ?? { status: "idle" },
+    live,
   });
 }
 
-export function antigravityWorkerAssignment(
+export function antigravityWorkerAssignmentProbe(
   targets: AntigravityTargets,
-  writer: (shared: boolean) => Promise<string | null>,
-  enabled: () => boolean,
-  disabledReason: string,
-  host: { runtimeBootId: string; launchRevision?(): number | undefined },
-) {
-  return (
-    id: string,
-    readLive: (capture: (target: AntigravityTarget) => void) => Promise<Record<string, unknown>>,
-  ) => {
-    if (!enabled()) return Promise.resolve({ reason: disabledReason });
-    let live: Record<string, unknown> | undefined;
-    let writerRefused: string | null | undefined;
-    return targets.workerAssignment(id, async (capture) => {
-      live = await readLive(capture);
-      return targets.workerRefusal(id, live, async (shared) => {
-        writerRefused = await writer(shared);
-        return writerRefused;
-      });
-    });
-  };
-}
-
-export function antigravityWorkerAssignmentForProvider(
   id: string,
-  targets: AntigravityTargets,
-  readLive: (capture: (target: AntigravityTarget) => void) => Promise<Record<string, unknown>>,
-  writer: (shared: boolean) => Promise<string | null>,
-  enabled: () => boolean,
-  disabledReason: string,
-  host: { runtimeBootId: string; launchRevision?(): number | undefined },
+  enabled: boolean,
+  readLive: (
+    sessionId: string,
+    supervision: boolean,
+    attachments: boolean,
+    capture: (target: AntigravityTarget) => void,
+  ) => Promise<Record<string, unknown>>,
+  writer: (fresh: boolean, shared: boolean, check: "eligibility") => Promise<string | null>,
 ) {
-  return antigravityWorkerAssignment(targets, writer, enabled, disabledReason, host)(id, readLive);
+  if (!enabled)
+    return Promise.resolve({ reason: ANTIGRAVITY_ACP_DISABLED, failureFields: ["acp"] });
+  return targets.workerAssignment(id, async (capture) => {
+    const live = await readLive(id, false, false, capture);
+    let writerRefused: string | null | undefined;
+    const reason = await targets.workerRefusal(id, live, async (shared) => {
+      writerRefused = await writer(false, shared, "eligibility");
+      return writerRefused;
+    });
+    return { reason, live, writerRefused };
+  });
 }
 
-export async function antigravityWorkerRefusal(
+export async function antigravityWorkerRefusalProbe(
   targets: AntigravityTargets,
   id: string,
   snapshot: Record<string, unknown> | undefined,
@@ -103,27 +97,9 @@ export async function antigravityWorkerRefusal(
   readLive: () => Promise<Record<string, unknown>>,
   writer: (shared: boolean) => Promise<string | null>,
 ) {
-  if (!enabled) return "antigravity-acp-disabled";
+  if (!enabled) return Promise.resolve(ANTIGRAVITY_ACP_DISABLED);
   return targets.workerRefusal(id, snapshot ?? (await readLive()), writer);
 }
-
-export function antigravityWorkerRefusalFactory(
-  targets: AntigravityTargets,
-  enabled: () => boolean,
-  readLive: (id: string) => Promise<Record<string, unknown>>,
-  writer: (shared: boolean) => Promise<string | null>,
-) {
-  return (id: string, snapshot?: Record<string, unknown>) =>
-    antigravityWorkerRefusal(targets, id, snapshot, enabled(), () => readLive(id), writer);
-}
-
-export const antigravityCanStopUnboundTurn = (
-  targets: AntigravityTargets,
-  id: string,
-  live: Record<string, unknown>,
-  runtimeBootId: string,
-  deleting: boolean,
-) => live.runtimeBootId === runtimeBootId && !deleting && targets.canStopUnboundTurn(id, live);
 
 /**
  * M2's joint identity is deliberately derived from the same assignment probe.
@@ -154,14 +130,14 @@ export function qualifyAntigravityWorker(
       failureFields.push("binding.ownershipMode");
     if (!Number.isSafeInteger(input.binding.createdAt)) failureFields.push("binding.createdAt");
   }
-  if (input.writerRefused) failureFields.push("writerOwnership");
+  if (input.writerRefused !== null) failureFields.push("writerOwnership");
 
-  const status = input.live.status;
+  const status = input.live?.status;
   const unknown =
     status === "outcome-unknown" ||
-    input.live.reason === "control-outcome-unconfirmed" ||
-    input.live.preservationState === "unknown-unproven" ||
-    input.live.settlementState === "withheld";
+    input.live?.reason === "control-outcome-unconfirmed" ||
+    input.live?.preservationState === "unknown-unproven" ||
+    input.live?.settlementState === "withheld";
   if (unknown) failureFields.push("controlState");
   if (status !== "idle" && status !== "running" && status !== "waiting-approval")
     failureFields.push("controlState");

@@ -118,6 +118,10 @@ import { antigravityLiveRead } from "./antigravity-live-read";
 import * as historyObserver from "./observed-history-observer";
 import { isRecord as isObject } from "./antigravity-frame-value";
 import { readAntigravityWorkerEvents } from "./worker-events";
+import {
+  antigravityWorkerAssignmentProbe as workerProbe,
+  antigravityWorkerRefusalProbe as refusalProbe,
+} from "./worker-qualification";
 const assertShallowInput = shallowSupport.assertAntigravityShallowInput;
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
@@ -725,22 +729,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       beforeDispatch();
     });
   }
-  workerAssignment(id: string) {
-    return this.#targets.workerAssignment(id, async (capture) =>
-      this.workerRefusal(id, await this.#live(id, false, false, capture)),
-    );
-  }
+  // oxfmt-ignore
+  workerAssignment = (id: string) => workerProbe(this.#targets, id, this.acpEnabled, this.#live.bind(this), this.#writerRefusal.bind(this));
   canStopUnboundTurn(id: string, live: Record<string, unknown>) {
     if (live.runtimeBootId !== this.host.runtimeBootId || this.#deletion.active(id)) return false;
     return this.#targets.canStopUnboundTurn(id, live);
   }
-  async workerRefusal(id: string, snapshot?: Record<string, unknown>) {
-    if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
-    const live = snapshot ?? (await this.live(id));
-    return this.#targets.workerRefusal(id, live, (shared) =>
-      this.#writerRefusal(false, shared, "eligibility"),
-    );
-  }
+  // oxfmt-ignore
+  workerRefusal = (id: string, snapshot?: Record<string, unknown>) => refusalProbe(this.#targets, id, snapshot, this.acpEnabled, () => this.live(id), (shared) => this.#writerRefusal(false, shared, "eligibility"));
   workerReadSnapshot(sessionId: string, workspaceId: string, limit: number) {
     return readAntigravityWorkerState(this.host, sessionId, workspaceId, limit, {
       enabled: () => this.acpEnabled,

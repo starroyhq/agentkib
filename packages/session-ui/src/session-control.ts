@@ -907,7 +907,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
     const context = detachInput ? takeContext?.() : undefined;
     const restoreUnconfirmedDraft = () => {
       if (g !== generation.current || selection.current !== id) return;
-      if (context && !context.restore()) return;
+      if (context) {
+        if (registeredDraft) registeredDraft.restore(context);
+        else if (!context.restore()) return;
+      }
       if (!messageValue.current) setDraftText(submittedMessage);
       if (!historyReferencesValue.current.length && historyReferences.length)
         setHistoryReferences(historyReferences);

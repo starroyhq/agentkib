@@ -228,6 +228,22 @@ it("reads the durable status from the sending lead and strips unverified cards",
   }
 });
 
+it("routes a queue dispatch outcome through the registered settlement root", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-settlement-"));
+  const { lead, ledger } = dispatchFixture(dataDir);
+  try {
+    const request = { requestId, operation: "queue-add" as const, text: "Settle projection" };
+    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+    ledger.reconcile();
+    ledger.started(lane.sessionId, requestId, requestId);
+    expect(ledger.hasUnknown(leadId, lane.sessionId)).toBe(false);
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it("keeps the original send card off subsequent refusals in history and live updates", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-"));
   const { lead, ledger } = dispatchFixture(dataDir);

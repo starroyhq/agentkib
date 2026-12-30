@@ -502,7 +502,6 @@ describe("insights KPI math", () => {
     expect(incompleteKpis.cacheHitRate).toBeNull();
     expect(incompleteKpis.totalTokens).toBeNull();
 
-    // Mixed Codex + Claude Code keeps the headline unavailable and never sums raw totals.
     const claudeRow: AgentUsageBreakdown = {
       agent: "claude-code",
       total_tokens: 200_000,

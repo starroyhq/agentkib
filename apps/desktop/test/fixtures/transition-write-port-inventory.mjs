@@ -198,8 +198,25 @@ export function findTransitionWritePorts(file, source) {
         : literal?.type === "TemplateLiteral"
           ? literal.quasis.map((part) => part.value.cooked).join(" ")
           : "";
-    const protectedSql =
-      /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:dsh_queue_migrations|claude_host_states|orchestration_leads)\b/iu;
+    const sqlIdentifier =
+      '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
+    const protectedName =
+      "(?:dsh_queue_migrations|claude_host_states|orchestration_leads|managed_commands)";
+    const protectedNameForms =
+      "(?:" +
+      protectedName +
+      '|"' +
+      protectedName +
+      '"|`' +
+      protectedName +
+      "`|\\[" +
+      protectedName +
+      "\\])";
+    const protectedSql = new RegExp(
+      `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedNameForms}(?:\\b|\\s|$)` +
+        `|\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${sqlIdentifier}\\s*\\.\\s*${protectedNameForms}(?:\\b|\\s|$)`,
+      "iu",
+    );
     const workerDispatchSql =
       /\bUPDATE\s+worker_dispatches\b[\s\S]+\bworker_dispatch_queue_items\b/iu;
     const reportProjectionSql =

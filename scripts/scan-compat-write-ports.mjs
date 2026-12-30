@@ -12,10 +12,32 @@ const declarationPatterns = [
 ];
 const effectPattern =
   /(?:\.run\s*\(|\.exec\s*\(|\.write\s*\(|\.send\s*\(|\.set\s*\(|\.commit\s*\(|\b(?:INSERT|UPDATE|DELETE|REPLACE)\b|\b(?:authorize|consume|commit|record|persist|migrate|settle|bind|queue|dispatch|withdraw|transfer|review)\w*\s*\()/i;
-const sqlWritePattern =
-  /\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_][\w]*)/gi;
+const sqlIdentifier = '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
+const sqlWritePattern = new RegExp(
+  String.raw`\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+(` +
+    sqlIdentifier +
+    String.raw`(?:\s*\.\s*` +
+    sqlIdentifier +
+    String.raw`)?)`,
+  "gi",
+);
 const protectedTable =
   /^(?:managed_|worker_|orchestration_|claude_|codex_|queue_|dsh_|antigravity_|lead_)/;
+
+function normalizeSqlIdentifier(value) {
+  const trimmed = value.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"'))
+    return trimmed.slice(1, -1).replace(/""/g, '"');
+  if (trimmed.startsWith("`") && trimmed.endsWith("`"))
+    return trimmed.slice(1, -1).replace(/``/g, "`");
+  if (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    return trimmed.slice(1, -1).replace(/\]\]/g, "]");
+  return trimmed;
+}
+
+function sqlTableName(value) {
+  return normalizeSqlIdentifier(value.split(".").at(-1));
+}
 
 function filesUnder(root, directory) {
   const absolute = join(root, directory);
@@ -123,12 +145,12 @@ export function scanPhysicalWritePorts(root = process.cwd()) {
     sqlWritePattern.lastIndex = 0;
     let match;
     while ((match = sqlWritePattern.exec(source))) {
-      if (!protectedTable.test(match[2])) continue;
+      if (!protectedTable.test(sqlTableName(match[2]))) continue;
       rows.push({
         file: relativeFile,
         owner: nearestOwner(source, match.index),
         operation: match[1].replace(/\s+/g, " "),
-        table: match[2],
+        table: sqlTableName(match[2]),
         line: source.slice(0, match.index).split("\n").length,
         expression: match[0],
         source: "sql",

@@ -1440,7 +1440,6 @@ export class AntigravityAcp {
     } else if (!this.#child) this.options.afterExit?.();
   }
 }
-
 /** Read only the handshake. Callers verify their native identity and close the probe client. */
 export async function initializeAcpProbe(
   client: AntigravityAcp,

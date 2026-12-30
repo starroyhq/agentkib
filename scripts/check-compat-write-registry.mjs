@@ -23,8 +23,12 @@ function hasExactToken(source, token) {
   return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(source);
 }
 
-function testWitness(source, witness) {
-  if (new Set(["const", "let", "var", "function", "class", "return"]).has(witness.entry))
+function testWitness(source, witness, callPoint) {
+  if (
+    new Set(["const", "let", "var", "function", "class", "return", "expect", "assert"]).has(
+      witness.entry,
+    )
+  )
     return false;
   const escaped = witness.anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const title = new RegExp(
@@ -47,8 +51,18 @@ function testWitness(source, witness) {
       const localFunction = new RegExp(
         `(?:function\\s+${escapedRoot}\\s*\\(|(?:const|let|var)\\s+${escapedRoot}\\s*=\\s*(?:async\\s*)?\\()`,
       );
+      const operationPattern = witness.operation
+        ? new RegExp(
+            `\\b${escapedEntry}\\s*\\(\\s*["']${witness.operation.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}["']`,
+          )
+        : null;
+      const boundCallPoint = witness.callPoint;
       return (
         entryPattern.test(body) &&
+        (!witness.operation || operationPattern?.test(body)) &&
+        (!boundCallPoint ||
+          (boundCallPoint.file === callPoint?.file &&
+            boundCallPoint.symbol === callPoint?.symbol)) &&
         !localFunction.test(body) &&
         /\b(?:expect|assert)\s*\(/.test(body)
       );
@@ -408,7 +422,7 @@ export function validateCompatWriteRegistry(
         errors.push(`${prefix}.${kind}: witness must be a desktop test`);
       const source = text(root, witness.file);
       if (source === null) errors.push(`${prefix}.${kind}: witness file missing ${witness.file}`);
-      else if (!testWitness(source, witness))
+      else if (!testWitness(source, witness, port.callPoint))
         errors.push(`${prefix}.${kind}: anchor drift in ${witness.file}`);
     }
   }

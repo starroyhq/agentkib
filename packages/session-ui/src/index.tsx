@@ -893,6 +893,7 @@ export {
   projectAgentReasonPhrase,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
+  projectAgentWorkerEligibilityReason,
   projectAgentWorkerUnavailableText,
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,

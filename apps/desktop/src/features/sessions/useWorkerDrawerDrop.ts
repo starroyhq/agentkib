@@ -4,6 +4,7 @@ import {
   isWorkspaceResumeRefusal,
   projectAgentCopy,
   projectAgentReasonPhrase,
+  projectAgentWorkerEligibilityReason,
 } from "@agentkib/session-ui";
 import type {
   ProjectAgentLeadEligibility,
@@ -69,13 +70,14 @@ type CachedAssignCheck = {
 
 const COLLAPSED_HOVER_EXPAND_MS = 350;
 
-function candidateReasonOf(candidate: AssignmentOptionCandidate | undefined): string | null {
+function candidateReasonOf(
+  candidate: AssignmentOptionCandidate | undefined,
+  requireLiveEligibility = false,
+): string | null {
   if (!candidate || candidate.assigned) return null;
-  if (candidate.eligibility) {
-    return candidate.eligibility.availability.available
-      ? null
-      : candidate.eligibility.availability.reason;
-  }
+  const eligibilityReason = projectAgentWorkerEligibilityReason(candidate.eligibility);
+  if (candidate.eligibility) return eligibilityReason ?? null;
+  if (requireLiveEligibility && candidate.reason == null) return "session-unavailable";
   return candidate.reason ?? null;
 }
 
@@ -106,7 +108,7 @@ function evaluateOptions(
   if (!candidate || candidate.assigned) {
     return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
   }
-  const reason = candidateReasonOf(candidate);
+  const reason = candidateReasonOf(candidate, Boolean(result.eligibility));
   const needsCandidateResume = isWorkspaceResumeRefusal(reason);
   if (reason && !needsCandidateResume) {
     return { allowed: false, needsCandidateResume: false, needsLeadResume: false, refusal: reason };

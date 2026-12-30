@@ -597,13 +597,19 @@ const claudeWorkerRefusals = [
       codes.sessionManagedByAnotherRuntime,
       codes.unverifiedSessionIdentity,
       codes.claudeSessionFingerprintChanged,
-      codes.nativeSessionWorkspaceMismatch,
       codes.sessionUnavailable,
     ],
     "zh-CN": "未连接",
     "zh-Hant": "未連線",
     "en-US": "Disconnected",
     "ja-JP": "未接続",
+  },
+  {
+    reasons: [codes.nativeSessionWorkspaceMismatch],
+    "zh-CN": "工作区不匹配",
+    "zh-Hant": "工作區不符",
+    "en-US": "Workspace mismatch",
+    "ja-JP": "ワークスペース不一致",
   },
   {
     reasons: [codes.claudeTerminalHandoverNotResumed],
@@ -684,6 +690,45 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
         (chip) => chip.textContent,
       ),
     ).toEqual(refusals.map(({ label }) => label));
+  },
+);
+
+it.each([
+  { platform: "desktop", read: request, panel: <DesktopPanel /> },
+  { platform: "paired Web", read: projectAgent, panel: <WebPanel device={full} /> },
+])(
+  "keeps every live Worker refusal visible and non-actionable in $platform",
+  async ({ read, panel }) => {
+    const cases = [
+      ["unsupported", "worker-agent-unsupported", "Role unavailable"],
+      ["elsewhere", "session-open-elsewhere", "In use"],
+      ["workspace", "session-workspace-mismatch", "Workspace mismatch"],
+      ["missing", "session-unavailable", "Disconnected"],
+      ["unknown", "control-outcome-unconfirmed", "Outcome unconfirmed"],
+    ] as const;
+    read.mockResolvedValueOnce(
+      agent({
+        workers: cases.map(([id, reason]) => ({
+          sessionId: `worker-${id}`,
+          name: `Worker ${id}`,
+          status: "unavailable",
+          stopEnabled: false,
+          eligibility: {
+            executionSide: "agentkib",
+            actions: { send: false, stop: false },
+            availability: { available: false, reason },
+          },
+        })),
+      }),
+    );
+    const { container } = render(panel);
+    await screen.findByText("Worker unsupported");
+    for (const [id, , label] of cases) {
+      const row = container.querySelector<HTMLElement>(`[data-worker-row="worker-${id}"]`);
+      expect(row).not.toBeNull();
+      expect(within(row!).getByText(label)).toBeVisible();
+      expect(within(row!).queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    }
   },
 );
 

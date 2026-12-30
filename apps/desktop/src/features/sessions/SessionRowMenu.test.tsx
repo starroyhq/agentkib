@@ -2475,7 +2475,17 @@ describe("a session row's menu on the desktop", () => {
           availability: { available: true },
           toolsReady: true,
         },
-        candidates: [{ sessionId: devinWorkerInB.id, reason: null }],
+        candidates: [
+          {
+            sessionId: devinWorkerInB.id,
+            reason: null,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: true },
+              availability: { available: true },
+            },
+          },
+        ],
       });
       await opts1.promise;
     });
@@ -2505,7 +2515,17 @@ describe("a session row's menu on the desktop", () => {
           availability: { available: true },
           toolsReady: true,
         },
-        candidates: [{ sessionId: devinWorkerInB.id, reason: null }],
+        candidates: [
+          {
+            sessionId: devinWorkerInB.id,
+            reason: null,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: true },
+              availability: { available: true },
+            },
+          },
+        ],
       });
       await reloadAmbiguous.promise;
     });
@@ -2555,7 +2575,17 @@ describe("a session row's menu on the desktop", () => {
           availability: { available: true },
           toolsReady: true,
         },
-        candidates: [{ sessionId: devinWorkerInB.id, reason: null }],
+        candidates: [
+          {
+            sessionId: devinWorkerInB.id,
+            reason: null,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: true },
+              availability: { available: true },
+            },
+          },
+        ],
       });
       await opts2.promise;
     });
@@ -2638,7 +2668,17 @@ describe("a session row's menu on the desktop", () => {
         availability: { available: true },
         toolsReady: true,
       },
-      candidates: [{ sessionId: workerId, reason: null }],
+      candidates: [
+        {
+          sessionId: workerId,
+          reason: null,
+          eligibility: {
+            executionSide: "agentkib",
+            actions: { send: true },
+            availability: { available: true },
+          },
+        },
+      ],
     });
     const workerUntrustedOptions = (workerId: string) => ({
       capable: true,
@@ -2954,6 +2994,8 @@ describe("a session row's menu on the desktop", () => {
       { ...summary("devin"), id: "w-devin", title: "Devin Worker" },
       { ...summary("codex"), id: "w-busy", title: "Busy Codex" },
       { ...summary("antigravity"), id: "w-off", title: "Disabled AG" },
+      { ...summary("codex"), id: "w-unsupported", title: "Unsupported Worker" },
+      { ...summary("codex"), id: "w-outcome", title: "Unconfirmed Worker" },
       { ...summary("codex"), id: "w-ok", title: "Ready Codex" },
     ];
     claudeRequest
@@ -3000,6 +3042,24 @@ describe("a session row's menu on the desktop", () => {
               executionSide: null,
               actions: {},
               availability: { available: false, reason: "antigravity-acp-disabled" },
+            },
+          },
+          {
+            sessionId: "w-unsupported",
+            reason: "worker-agent-unsupported",
+            eligibility: {
+              executionSide: null,
+              actions: {},
+              availability: { available: false, reason: "worker-agent-unsupported" },
+            },
+          },
+          {
+            sessionId: "w-outcome",
+            reason: "control-outcome-unconfirmed",
+            eligibility: {
+              executionSide: "agentkib",
+              actions: {},
+              availability: { available: false, reason: "control-outcome-unconfirmed" },
             },
           },
           {
@@ -3051,6 +3111,26 @@ describe("a session row's menu on the desktop", () => {
     expect(
       within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("View only"),
     ).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("button", { name: "Unsupported Worker" })).getByText(
+        "Role unavailable",
+      ),
+    ).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("button", { name: "Unconfirmed Worker" })).getByText(
+        "Outcome unconfirmed",
+      ),
+    ).toBeVisible();
+    for (const name of [
+      "Terminal Claude",
+      "Devin Worker",
+      "Busy Codex",
+      "Disabled AG",
+      "Unsupported Worker",
+      "Unconfirmed Worker",
+    ]) {
+      expect(within(dialog).getByRole("button", { name })).toBeDisabled();
+    }
 
     await user.click(within(dialog).getByRole("button", { name: "Ready Codex" }));
     await user.click(within(dialog).getByRole("button", { name: "Assign" }));
@@ -3061,6 +3141,37 @@ describe("a session row's menu on the desktop", () => {
     await user.click(within(dialog).getByRole("button", { name: "Ready Codex" }));
     await user.click(within(dialog).getByRole("button", { name: "Assign" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Action did not complete");
+  });
+
+  it("does not authorize a candidate when the live eligibility projection is missing", async () => {
+    const session = { ...summary("codex"), id: "lead", title: "Codex Lead" };
+    const worker = { ...summary("codex"), id: "worker", title: "Unproven Worker" };
+    claudeRequest.mockResolvedValueOnce({
+      capable: true,
+      remaining: 1,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      // A static Worker declaration and a null legacy reason are not live proof.
+      candidates: [{ sessionId: worker.id, reason: null }],
+    });
+
+    render(
+      <AppDialogProvider>
+        <SessionWorkerAssignmentDialog
+          session={session}
+          sessions={[session, worker]}
+          onClose={() => {}}
+        />
+      </AppDialogProvider>,
+    );
+    const dialog = await screen.findByRole("dialog");
+    const candidate = await within(dialog).findByRole("button", { name: worker.title });
+    expect(candidate).toBeDisabled();
+    expect(within(candidate).getByText("Disconnected")).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Assign" })).toBeDisabled();
   });
 
   it("requests eligibility once in Strict Mode and uses updated directory titles locally", async () => {
@@ -3375,7 +3486,15 @@ describe("a session row's menu on the desktop", () => {
           },
           candidates: [
             { sessionId: "c02-lead", reason: "session-is-a-project-agent" },
-            { sessionId: "free-worker", reason: null },
+            {
+              sessionId: "free-worker",
+              reason: null,
+              eligibility: {
+                executionSide: "agentkib",
+                actions: { send: true },
+                availability: { available: true },
+              },
+            },
           ],
         })
         .mockRejectedValueOnce(new Error("AgentKib command failed: session-is-a-worker"))
@@ -3434,7 +3553,17 @@ describe("a session row's menu on the desktop", () => {
       .mockResolvedValueOnce({
         capable: true,
         remaining: 5,
-        candidates: [{ sessionId: "cand-1", reason: null }],
+        candidates: [
+          {
+            sessionId: "cand-1",
+            reason: null,
+            eligibility: {
+              executionSide: "agentkib",
+              actions: { send: true },
+              availability: { available: true },
+            },
+          },
+        ],
       })
       .mockRejectedValueOnce(new Error("AgentKib command failed: session-is-a-worker"))
       .mockResolvedValueOnce({
@@ -3494,8 +3623,28 @@ describe("a session row's menu on the desktop", () => {
         toolsReady: null,
       },
       candidates: [
-        { sessionId: "w-1", reason },
-        { sessionId: "w-2", reason: null },
+        {
+          sessionId: "w-1",
+          reason,
+          ...(reason === null
+            ? {
+                eligibility: {
+                  executionSide: "agentkib" as const,
+                  actions: { send: true },
+                  availability: { available: true },
+                },
+              }
+            : {}),
+        },
+        {
+          sessionId: "w-2",
+          reason: null,
+          eligibility: {
+            executionSide: "agentkib" as const,
+            actions: { send: true },
+            availability: { available: true },
+          },
+        },
       ],
     });
     claudeRequest.mockResolvedValue(reply("session-in-use"));
@@ -3570,7 +3719,15 @@ describe("a session row's menu on the desktop", () => {
         availability: { available: true },
         toolsReady: null,
       },
-      candidates: (params.candidateIds ?? []).map((sessionId) => ({ sessionId, reason: null })),
+      candidates: (params.candidateIds ?? []).map((sessionId) => ({
+        sessionId,
+        reason: null,
+        eligibility: {
+          executionSide: "agentkib" as const,
+          actions: { send: true },
+          availability: { available: true },
+        },
+      })),
     }));
     const reads = () =>
       claudeRequest.mock.calls.filter(

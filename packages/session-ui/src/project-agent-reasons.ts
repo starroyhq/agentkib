@@ -7,6 +7,7 @@ import {
   type RemoteErrorCode,
   type RemoteErrorRetry,
   type ProjectAgentState,
+  type ProjectAgentWorkerEligibility,
 } from "@agentkib/web-client";
 
 export type ProjectAgentLocale = "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
@@ -102,7 +103,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-managed-by-another-runtime": "未连接",
     "unverified-session-identity": "未连接",
     "claude-session-fingerprint-changed": "未连接",
-    "session-workspace-mismatch": "未连接",
+    "session-workspace-mismatch": "工作区不匹配",
     "session-unavailable": "未连接",
     "claude-cli-unavailable": "未安装",
     "claude-cli-too-old": "版本过低",
@@ -193,7 +194,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-managed-by-another-runtime": "未連線",
     "unverified-session-identity": "未連線",
     "claude-session-fingerprint-changed": "未連線",
-    "session-workspace-mismatch": "未連線",
+    "session-workspace-mismatch": "工作區不符",
     "session-unavailable": "未連線",
     "claude-cli-unavailable": "未安裝",
     "claude-cli-too-old": "版本過低",
@@ -284,7 +285,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-managed-by-another-runtime": "Disconnected",
     "unverified-session-identity": "Disconnected",
     "claude-session-fingerprint-changed": "Disconnected",
-    "session-workspace-mismatch": "Disconnected",
+    "session-workspace-mismatch": "Workspace mismatch",
     "session-unavailable": "Disconnected",
     "claude-cli-unavailable": "Not installed",
     "claude-cli-too-old": "Version too old",
@@ -375,7 +376,7 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
     "session-managed-by-another-runtime": "未接続",
     "unverified-session-identity": "未接続",
     "claude-session-fingerprint-changed": "未接続",
-    "session-workspace-mismatch": "未接続",
+    "session-workspace-mismatch": "ワークスペース不一致",
     "session-unavailable": "未接続",
     "claude-cli-unavailable": "未インストール",
     "claude-cli-too-old": "バージョンが古い",
@@ -447,9 +448,17 @@ const phrases: Record<ProjectAgentLocale, Record<string, string>> = {
 const knownReasonTokens = [...new Set([...contractRetry.keys(), ...Object.keys(phrases["zh-CN"])])]
   .filter((code) => code !== "unknown")
   .sort((a, b) => b.length - a.length);
+const wireReasonAliases: Record<string, string> = {
+  workerAgentUnsupported: "worker-agent-unsupported",
+  sessionOpenElsewhere: "session-open-elsewhere",
+  sessionWorkspaceMismatch: "session-workspace-mismatch",
+  sessionUnavailable: "session-unavailable",
+  controlOutcomeUnconfirmed: "control-outcome-unconfirmed",
+};
 
 function normalizeReasonKey(code: string | undefined): string | undefined {
   if (!code) return undefined;
+  code = wireReasonAliases[code] ?? code;
   if (code.startsWith("native-policy-")) return "native-policy-mismatch";
   if (
     code === "claude-handover-initialize-unconfirmed" ||
@@ -457,6 +466,14 @@ function normalizeReasonKey(code: string | undefined): string | undefined {
   )
     return "claude-terminal-handover-permission-unconfirmed";
   return code;
+}
+
+/** Reads the host's live worker eligibility without deriving a second policy in the UI. */
+export function projectAgentWorkerEligibilityReason(
+  eligibility: ProjectAgentWorkerEligibility | undefined,
+): string | undefined {
+  if (!eligibility) return undefined;
+  return eligibility.availability.available ? undefined : eligibility.availability.reason;
 }
 
 export function projectAgentReasonPhrase(
@@ -480,8 +497,8 @@ export function projectAgentWorkerUnavailableText(
 export function projectAgentWorkerUnavailableReason(
   worker?: Pick<ProjectAgentState["workers"][number], "status" | "stateReason" | "eligibility">,
 ) {
-  const availability = worker?.eligibility?.availability;
-  if (availability?.available === false) return availability.reason;
+  const eligibilityReason = projectAgentWorkerEligibilityReason(worker?.eligibility);
+  if (eligibilityReason) return eligibilityReason;
   if (worker?.status === "unavailable") return worker.stateReason;
 }
 

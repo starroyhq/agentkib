@@ -1306,7 +1306,6 @@ it("persists the real session origin from the production create settlement", asy
     database.close();
   }
   await f.finishTurn(created.sessionId);
-  f.setSupportTier("shallow");
   const live = await f.live(created.sessionId);
   const before = f.writes.filter(({ method }) => method === "session/prompt").length;
   const continuation = await f.web.managedControl({
@@ -1319,6 +1318,7 @@ it("persists the real session origin from the production create settlement", asy
     experimentalEnabled: true,
     text: "continue from durable origin",
   });
+  console.log("CONT_RESULT", JSON.stringify(continuation));
   expect(continuation).toMatchObject({ accepted: true });
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before + 1);
   await f.finishTurn(created.sessionId);

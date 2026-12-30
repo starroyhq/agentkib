@@ -18,7 +18,7 @@ import {
   type PendingStopEntry,
   type StopAdmissionTicket,
   type StopObservation,
-} from "./session-stop-admission";
+} from "./session-send-admission";
 
 export function useDeferredSessionRefresh(
   generation: RefObject<number>,

@@ -47,6 +47,8 @@ import {
   matchesQueueAppendState,
   queueAppendEvidence,
   receiptRefusalReason,
+  controllerDisplayFields,
+  useTerminalFormInvalidation,
   reconcileControlReceipt,
   reconciledSettingsFeedback,
   refreshQueueAppendRevision,
@@ -107,10 +109,7 @@ import {
   hasIdleSendProjection,
   useSessionForegroundRefresh,
 } from "./use-session-foreground-refresh";
-import {
-  useSessionLiveProjection,
-  useTerminalFormInvalidation,
-} from "./use-session-live-projection";
+import { useSessionLiveProjection } from "./use-session-live-projection";
 import {
   useDeferredSessionRefresh,
   useSessionRefreshRecovery,
@@ -135,7 +134,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
-import * as stopAdmissionModel from "./session-stop-admission";
+import * as stopAdmissionModel from "./session-send-admission";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import {
   classifyArchiveDiscardError,
@@ -223,7 +222,6 @@ import {
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
 import type { SessionDegradationDraft } from "../../agents/session-degradation";
 import * as turnControls from "../../agents/session-turn-controls";
-import { controllerDisplayFields } from "./session-controller-display";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
   useInteractionOutcomes,
@@ -241,6 +239,7 @@ import type {
   SettingsNotice,
 } from "./session-controller-types";
 export type { SessionOptions, SettingsNotice } from "./session-controller-types";
+
 export function useSessionController<Words extends ControllerWords>(
   {
     origin: legacyOrigin = "",

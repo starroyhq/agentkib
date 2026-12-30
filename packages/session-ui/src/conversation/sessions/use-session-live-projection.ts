@@ -1,33 +1,8 @@
-import { useCallback, useEffect, useRef, type SetStateAction } from "react";
+import { useCallback, useRef, type SetStateAction } from "react";
 import type { Live, WebClient } from "@agentkib/web-client";
 import type { createSessionImageScope } from "./session-image-scope";
 import type { watchForPendingApproval } from "../../session-read-retry";
 import type { LiveAdmissionObservation } from "./session-send-admission";
-
-export function useTerminalFormInvalidation(
-  live: Live | undefined,
-  selected: string,
-  online: boolean,
-  setModal: (value: undefined) => void,
-  setHistorySearchOpen: (value: boolean) => void,
-) {
-  const binding = useRef<{ sessionId: string; mode?: string; generation?: string }>(undefined);
-  const present = !!live;
-  const mode = live?.executionMode;
-  const generation = live?.connectionGeneration;
-  useEffect(() => {
-    const previous = binding.current;
-    binding.current = present ? { sessionId: selected, mode, generation } : undefined;
-    const changed =
-      previous?.sessionId === selected &&
-      (previous.mode === "claude-follower" || mode === "claude-follower") &&
-      (previous.mode !== mode || previous.generation !== generation);
-    if (!changed && !(mode === "claude-follower" && !online)) return;
-    // A replaced executor invalidates its open forms. Draft quotes are revalidated on send.
-    setModal(undefined);
-    setHistorySearchOpen(false);
-  }, [selected, present, mode, generation, online, setModal, setHistorySearchOpen]);
-}
 
 export function useSessionLiveProjection(
   observeLive: (

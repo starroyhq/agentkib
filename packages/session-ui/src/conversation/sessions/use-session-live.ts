@@ -3,7 +3,7 @@ import {
   type LiveAdmissionObservation,
   type SendAdmission,
 } from "./session-send-admission";
-import { stopPermit } from "./session-stop-admission";
+import { stopPermit } from "./session-send-admission";
 import { useEffect, useState, type Dispatch, type SetStateAction, type RefObject } from "react";
 import {
   ApiError,

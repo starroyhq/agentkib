@@ -14,7 +14,7 @@ import {
   stopTarget,
   stopVisible,
   type StopObservation,
-} from "../../../../../packages/session-ui/src/conversation/sessions/session-stop-admission";
+} from "../../../../../packages/session-ui/src/conversation/sessions/session-send-admission";
 
 const start = { version: 0 };
 const active = {

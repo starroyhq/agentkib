@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useState,
   useLayoutEffect,
   useSyncExternalStore,
@@ -41,6 +42,7 @@ import {
 } from "../../session-continuation-drafts";
 import type { NotDispatchedReason, OutcomeDraftItems } from "../../session-control";
 import { isSessionInputControl, type PendingControl } from "./pending-controls";
+import type { InteractionLocale as Locale } from "../../interaction-model";
 
 export type ControlNotice =
   | "accepted"

@@ -1,5 +1,5 @@
 import type { ControlEvidenceCheck } from "./conversation/sessions/session-send-admission";
-import type { SessionStopAdmission } from "./conversation/sessions/session-stop-admission";
+import type { SessionStopAdmission } from "./conversation/sessions/session-send-admission";
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,

@@ -15,7 +15,7 @@ export type WorkerUnknownScope = Readonly<{
   workerId: string;
   workspaceId: string;
   deviceId: string;
-  runtimeBootId?: string;
+  runtimeBootId: string;
 }>;
 
 type JsonRecord = Record<string, unknown>;
@@ -65,7 +65,7 @@ function validScope(scope: WorkerUnknownScope | undefined): scope is WorkerUnkno
     [scope.leadId, scope.laneId, scope.workerId, scope.workspaceId, scope.deviceId].every(
       (value) => typeof value === "string" && value.length > 0,
     ) &&
-    (scope.runtimeBootId === undefined || scope.runtimeBootId.length > 0)
+    scope.runtimeBootId.length > 0
   );
 }
 
@@ -95,13 +95,20 @@ function dispatchMatchesScope(
         device_id?: unknown;
       }
     | undefined;
-  return (
-    row?.lead_id === scope.leadId &&
-    row.lane_id === scope.laneId &&
-    row.worker_id === scope.workerId &&
-    row.workspace_id === scope.workspaceId &&
-    row.device_id === scope.deviceId
-  );
+  if (
+    !(
+      row?.lead_id === scope.leadId &&
+      row.lane_id === scope.laneId &&
+      row.worker_id === scope.workerId &&
+      row.workspace_id === scope.workspaceId &&
+      row.device_id === scope.deviceId
+    )
+  )
+    return false;
+  const command = database
+    .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+    .get(requestId) as { evidence?: string | null } | undefined;
+  return record(command?.evidence ?? null).runtimeBootId === scope.runtimeBootId;
 }
 
 function isSettledTerminal(
@@ -270,7 +277,11 @@ export function hasUnknownWorkerDispatch(
 }
 
 /** Unknown worker debt remains visible even after another writer resolves the command phase. */
-export function hasUnknownWorkerCommand(dataDir: string, sessionId: string): boolean {
+export function hasUnknownWorkerCommand(
+  dataDir: string,
+  sessionId: string,
+  laneId?: string,
+): boolean {
   return (
     withManagedLedgerReader(
       dataDir,
@@ -279,24 +290,30 @@ export function hasUnknownWorkerCommand(dataDir: string, sessionId: string): boo
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_commands'")
           .get();
         if (commandTable) {
-          const command = database
+          const commands = database
             .prepare(
-              "SELECT 1 FROM managed_commands WHERE session_id=? AND json_valid(result) AND json_extract(result,'$.workerUnknownPreserved')=1 LIMIT 1",
+              "SELECT result FROM managed_commands WHERE session_id=? AND json_valid(result) AND json_extract(result,'$.workerUnknownPreserved')=1",
             )
-            .get(sessionId);
-          if (command) return true;
+            .all(sessionId) as Array<{ result?: string | null }>;
+          for (const command of commands) {
+            if (!laneId) return true;
+            const scope = record(command.result ?? null).workerUnknownScope;
+            if (!scope || typeof scope !== "object" || Array.isArray(scope)) return true;
+            if ((scope as JsonRecord).laneId === laneId) return true;
+          }
         }
         const dispatchTable = database
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
           .get();
-        return (
-          !!dispatchTable &&
-          database
-            .prepare(
-              "SELECT 1 FROM worker_dispatches WHERE worker_id=? AND status='unknown' LIMIT 1",
-            )
-            .get(sessionId) !== undefined
-        );
+        if (!dispatchTable) return false;
+        const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+          name?: unknown;
+        }>;
+        if (!columns.some(({ name }) => name === "lane_id")) return true;
+        const rows = database
+          .prepare("SELECT lane_id FROM worker_dispatches WHERE worker_id=? AND status='unknown'")
+          .all(sessionId) as Array<{ lane_id?: unknown }>;
+        return rows.some(({ lane_id }) => !lane_id || !laneId || lane_id === laneId);
       },
       "no-wait",
     ) ?? false

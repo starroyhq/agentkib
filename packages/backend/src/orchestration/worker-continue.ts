@@ -195,7 +195,7 @@ export async function dispatchContinuation(
     !workspaceMatches(lane, live)
   )
     return unavailable;
-  if (hasUnknownWorkerCommand(registry.dataDir, worker)) return unknown;
+  if (hasUnknownWorkerCommand(registry.dataDir, worker, lane.id)) return unknown;
   const request = {
     operation: "send",
     sessionId: worker,

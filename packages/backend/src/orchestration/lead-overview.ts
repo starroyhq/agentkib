@@ -89,7 +89,7 @@ export async function leadOverview(
           ...(eligibility && { eligibility }),
           ...(enabled &&
             lanes.personSend && {
-              continuation: hasUnknownWorkerCommand(registry.dataDir, lane.sessionId)
+              continuation: hasUnknownWorkerCommand(registry.dataDir, lane.sessionId, lane.id)
                 ? null
                 : await workerContinuation(registry, lanes, lead, lane, live).catch(() => null),
             }),

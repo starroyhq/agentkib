@@ -2580,7 +2580,7 @@ export class OrchestrationService {
           workerId: assigned.sessionId,
           workspaceId: assigned.workspaceId,
           deviceId: lead.deviceId,
-          ...(typeof live.runtimeBootId === "string" && { runtimeBootId: live.runtimeBootId }),
+          runtimeBootId: typeof live.runtimeBootId === "string" ? live.runtimeBootId : "",
         },
       );
       result = {

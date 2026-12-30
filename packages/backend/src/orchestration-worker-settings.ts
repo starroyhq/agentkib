@@ -1,8 +1,13 @@
 import {
+  projectModelAvailability,
+  projectModelChoiceAvailability,
   REMOTE_ERROR_CODES,
   sessionModelCatalogPolicy,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
+  projectModelCatalogRows,
+  MODEL_CATALOG_LIMIT,
+  MODEL_INDEPENDENT_LIMIT,
 } from "@agentkib/runtime-protocol";
 
 type RecordValue = Record<string, unknown>;
@@ -13,7 +18,7 @@ type ModelOption = SettingOption & {
   defaultEffort?: string;
   defaultServiceTier?: string;
   resolvedModel?: string;
-};
+} & ReturnType<typeof projectModelChoiceAvailability>;
 
 function record(value: unknown): RecordValue {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as RecordValue) : {};
@@ -69,9 +74,12 @@ export function projectWorkerSettings(
   live: RecordValue | null,
   raw: unknown,
   status: string,
+  surface?: "worker-settings",
 ) {
   const capability = sessionProviderDeclaration(agent);
   const modelControls = sessionProviderCapabilities(agent)?.models;
+  const modelLimit =
+    modelControls?.selection === "variants" ? MODEL_CATALOG_LIMIT : MODEL_INDEPENDENT_LIMIT;
   const tiersSupported = capability?.projectAgent?.workerServiceTiers === true;
   const state = record(raw);
   const snapshot = record(live?.settings);
@@ -82,7 +90,13 @@ export function projectWorkerSettings(
     const tier = option(row);
     if (tiersSupported && tier) tiers.set(tier.id, tier);
   }
-  for (const row of records(state.models ?? record(state.options).models)) {
+  const sourceModels = state.models ?? record(state.options).models;
+  const sourceModelRows = records(sourceModels);
+  const catalogTruncated =
+    sourceModelRows.length > modelLimit ||
+    sourceModelRows.some((row) => Array.isArray(row.variants) && row.variants.length > 128);
+  const rawModels = projectModelCatalogRows(sourceModels, modelLimit);
+  for (const row of rawModels) {
     const model = option(row);
     if (!model) continue;
     const serviceTiers: SettingOption[] = [];
@@ -96,15 +110,23 @@ export function projectWorkerSettings(
         serviceTiers.push(display);
       }
     }
+    const efforts = Array.isArray(row.efforts)
+      ? row.efforts.flatMap((entry) => string(entry) ?? [])
+      : [];
     models.push({
       ...model,
-      efforts: Array.isArray(row.efforts)
-        ? row.efforts.flatMap((entry) => string(entry) ?? [])
-        : [],
+      efforts,
       serviceTiers,
       defaultEffort: string(row.defaultEffort),
       defaultServiceTier: string(row.defaultServiceTier),
       resolvedModel: string(row.resolvedModel),
+      ...(surface === "worker-settings" &&
+        projectModelChoiceAvailability(row, {
+          efforts,
+          serviceTierIds: serviceTiers.map(({ id }) => id),
+          flattenVariants: true,
+          ...(catalogTruncated ? { catalogTruncated: true as const } : {}),
+        })),
     });
   }
   const current = record(state.current ?? settings.current ?? snapshot.current ?? live);
@@ -113,7 +135,7 @@ export function projectWorkerSettings(
   const modelOf = (row: RecordValue) => string(row.model ?? row.modelId);
   const running = workerSettingsRunning(live, status);
   const effective = running ? current : selected;
-  const providerDefault = records(state.models).find((row) => row.isDefault === true);
+  const providerDefault = rawModels.find((row) => row.isDefault === true);
   const modelId =
     modelOf(effective) ?? modelOf(current) ?? modelOf(defaults) ?? string(providerDefault?.id);
   const policy = sessionModelCatalogPolicy(agent);
@@ -182,6 +204,10 @@ export function projectWorkerSettings(
     state.available === true &&
     Object.values(canEdit).some(Boolean);
   const reason = running ? "worker-running" : !editable ? "worker-settings-unavailable" : undefined;
+  const nextTurnModelAvailability =
+    surface === "worker-settings"
+      ? projectModelAvailability(state.nextTurnModelAvailability)
+      : undefined;
   return {
     settings: {
       model: modelId ? { id: modelId, label: matchingModel?.label ?? modelId } : null,
@@ -189,16 +215,30 @@ export function projectWorkerSettings(
       speed,
       editable,
       ...(reason ? { reason } : {}),
+      ...(nextTurnModelAvailability && { nextTurnModelAvailability }),
     },
     options: {
-      models: models.map(({ id, label, efforts, serviceTiers, resolvedModel, defaultEffort }) => ({
-        id,
-        label,
-        efforts,
-        serviceTiers,
-        resolvedModel,
-        defaultEffort,
-      })),
+      models: models.map(
+        ({
+          id,
+          label,
+          efforts,
+          serviceTiers,
+          resolvedModel,
+          defaultEffort,
+          availability,
+          blockedSelections,
+        }) => ({
+          id,
+          label,
+          efforts,
+          serviceTiers,
+          resolvedModel,
+          defaultEffort,
+          ...(availability && { availability }),
+          ...(blockedSelections && { blockedSelections }),
+        }),
+      ),
       serviceTiers: tiers.size ? [{ id: null, label: "Standard" }, ...tiers.values()] : [],
     },
     findModel,

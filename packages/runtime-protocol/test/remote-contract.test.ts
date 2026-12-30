@@ -16,6 +16,7 @@ import {
   REMOTE_FEATURE_VERSIONS,
   REMOTE_LEGACY_CODEX,
   REMOTE_MANAGED_ACTION_OPERATIONS,
+  REMOTE_MODEL_AVAILABILITY_CONTRACT,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
@@ -74,11 +75,13 @@ import type {
   Access,
   ControlReceipt,
   Live,
+  ManagedOptions,
   ProjectAgentState,
   SessionCapabilities,
   SessionActionBody,
   SessionActionResult,
   SessionQueue,
+  SessionSettings,
   UploadedAttachment,
 } from "../../web-client/src/index.ts";
 import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
@@ -1352,6 +1355,112 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.equal(receipt.sessionId, wire.optedInSend.sessionId);
   assert.equal(receipt.requestId, wire.optedInSend.requestId);
   assert.deepEqual(receipt.ack, wire.queuedAck);
+});
+
+test("model availability is optional in settings, creation options and Worker settings", () => {
+  const { fields, optional, reasons, verification } = REMOTE_MODEL_AVAILABILITY_CONTRACT;
+  assert.equal(optional, true);
+  assert.deepEqual(fields, {
+    option: "availability",
+    blockedSelections: "blockedSelections",
+    nextTurn: "nextTurnModelAvailability",
+    default: "modelAvailability",
+  });
+  assert.deepEqual(verification, ["prechecked", "on-use"]);
+  assert.deepEqual(reasons, [
+    "managed-mode-unsupported",
+    "account-restricted",
+    "model-not-offered",
+    "model-ambiguous",
+    "combination-unsupported",
+    "native-rejected",
+    "model-unverified",
+  ]);
+
+  type CreationModel = NonNullable<ManagedOptions["models"]>[number];
+  type SettingsModel = SessionSettings["options"]["models"][number];
+  const modelWithoutAvailability = {
+    id: "fixture-family",
+    efforts: ["medium", "max"],
+    serviceTierIds: ["priority"],
+    variants: [{ id: "fixture-family-medium", effort: "medium" }],
+  } satisfies CreationModel & SettingsModel;
+  const creation = {
+    models: [
+      {
+        ...modelWithoutAvailability,
+        availability: { available: true, verification: "prechecked" },
+        blockedSelections: [
+          { effort: "max", serviceTierId: "priority", reason: "combination-unsupported" },
+        ],
+        variants: [
+          {
+            ...modelWithoutAvailability.variants[0],
+            availability: { available: false, reason: "managed-mode-unsupported" },
+          },
+        ],
+      },
+    ],
+    defaults: {
+      model: "fixture-family",
+      modelAvailability: { available: true, verification: "on-use" },
+    },
+  } satisfies Pick<ManagedOptions, "models" | "defaults">;
+  const settings = {
+    options: { models: creation.models, policies: [], serviceTiers: [] },
+    nextTurnModelAvailability: { available: false, reason: "model-ambiguous" },
+  } satisfies Pick<SessionSettings, "options" | "nextTurnModelAvailability">;
+  const { variants: _variants, ...workerModel } = creation.models[0];
+  const workerSettings = {
+    options: { models: [workerModel] },
+    settings: { nextTurnModelAvailability: settings.nextTurnModelAvailability },
+  };
+  const { variants: _unusedVariants, ...workerModelWithoutAvailability } = modelWithoutAvailability;
+  const withoutAvailability = {
+    creation: {
+      models: [modelWithoutAvailability],
+      defaults: { model: modelWithoutAvailability.id },
+    },
+    settings: { options: { ...settings.options, models: [modelWithoutAvailability] } },
+    workerSettings: { options: { models: [workerModelWithoutAvailability] }, settings: {} },
+  };
+
+  const wire = JSON.parse(
+    JSON.stringify({ withoutAvailability, creation, settings, workerSettings }),
+  );
+  assert.equal(Object.hasOwn(wire.withoutAvailability.creation.models[0], fields.option), false);
+  assert.equal(
+    Object.hasOwn(wire.withoutAvailability.creation.models[0], fields.blockedSelections),
+    false,
+  );
+  assert.equal(
+    Object.hasOwn(wire.withoutAvailability.creation.models[0].variants[0], fields.option),
+    false,
+  );
+  assert.equal(Object.hasOwn(wire.withoutAvailability.creation.defaults, fields.default), false);
+  assert.equal(Object.hasOwn(wire.withoutAvailability.settings, fields.nextTurn), false);
+  assert.equal(
+    Object.hasOwn(wire.withoutAvailability.workerSettings.settings, fields.nextTurn),
+    false,
+  );
+
+  assert.deepEqual(wire.creation.models[0][fields.option], creation.models[0].availability);
+  assert.deepEqual(
+    wire.creation.models[0][fields.blockedSelections],
+    creation.models[0].blockedSelections,
+  );
+  assert.deepEqual(
+    wire.creation.models[0].variants[0][fields.option],
+    creation.models[0].variants[0].availability,
+  );
+  assert.deepEqual(wire.creation.defaults[fields.default], creation.defaults.modelAvailability);
+  assert.deepEqual(wire.settings.options.models[0], creation.models[0]);
+  assert.deepEqual(wire.workerSettings.options.models[0], workerModel);
+  assert.deepEqual(wire.settings[fields.nextTurn], settings.nextTurnModelAvailability);
+  assert.deepEqual(
+    wire.workerSettings.settings[fields.nextTurn],
+    settings.nextTurnModelAvailability,
+  );
 });
 
 test("send scope is optional, strict, and limited to send and queue-add", () => {

@@ -18,6 +18,28 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+<a id="updating-to-0420"></a>
+
+### Updating to 0.42.0
+
+Use the normal desktop update path from 0.41.1. The persistence round-trip acceptance run verified that existing queues, drafts, and workspace state remain readable after the upgrade. This evidence covers the stored AgentKib state and does not by itself prove every vendor-library cold attach or external-owner handoff.
+
+On first opening an existing ledger after upgrading, AgentKib adds the new private managed-command columns automatically. Older rows without a submitted-intent snapshot remain fail-closed and are not reconstructed from the current composer or replayed automatically.
+
+Terminal outcomes now require matching completion evidence. If a managed process exits before that evidence is available, or cancellation has an unresolved successor, the result remains withheld for review instead of being reported as completed or cancelled; the result, receipt, and ledger settlement states are updated together.
+
+A completed ledger row is protected from later reconciliation only when its completion observation, terminal witness, submitted-intent snapshot, and result identity are all present and agree. The row, result/receipt, terminal evidence, snapshot, and current binding are cross-checked. Missing or mismatched fields remain withheld.
+
+For shared slots, a completion must also match the current active lease epoch, slot, binding host, and host instance. A late terminal from a retired owner cannot settle a later owner’s turn. Already verified historical receipts remain readable after a later lease retirement.
+
+### Final review status
+
+The final review confirms honest completion and interruption preservation, closure of the seventeen previously identified false-completion paths, and seven core protections covering ownership, identity, evidence, operation witnesses, atomic settlement, preservation, and restart reconciliation. The strict-private proof does not create a shared-slot lease; shared coexistence remains a separate acceptance path. Six remaining proof-depth items are scheduled for 0.42.x: an independent old-endpoint response probe, explicit strict-private lease applicability, a field-level `completionObserved=false` witness, complete WAL/SHM/lock/database-version read snapshots, mutation provenance bound to the final candidate head, and unified wording for the post-death local-terminal boundary. These are evidence and documentation gaps, not observed product-risk findings.
+
+When a send result is unknown, AgentKib keeps the original draft and request evidence for review and does not automatically resend it. Check the original conversation or receipt before issuing a new instruction.
+
+The strict private Antigravity path was accepted with the external Antigravity app not holding the same owner. Shared coexistence is a separate acceptance path and is not implied by the private proof. A real CLI cold attach whose database or WAL changes during verification remains an unproven window. If an external owner is present, wait for that owner to release the source or use the separately accepted shared path.
+
 For a Claude Code turn managed by AgentKib, the running desktop version prepares continuation before quit or update. It can continue a long session when it verifies the interrupted turn and the transcript. If the process stopped but AgentKib cannot verify continuation, Home offers to open the session and the Project Agent receives the interruption result. When upgrading from a version without this check, let active turns finish before installing the update.
 
 After a file-backed Codex login changes, AgentKib replaces the old managed process once its turn and native queue finish. Reopen the session settings to load the new account’s models. The next send uses the same written thread.
@@ -340,6 +362,28 @@ If an update fails, record the installed version, target version, operating syst
 <a id="简体中文"></a>
 
 ## 简体中文
+
+<a id="更新至-0420"></a>
+
+### 更新至 0.42.0
+
+从 0.41.1 按常规桌面更新路径升级。持久化往返验收已确认，升级后原有队列、草稿和工作区状态仍可读取。这项证据覆盖 AgentKib 自身的持久化状态，不等于所有厂商库的冷接回或外部 owner 交接都已证明。
+
+升级后首次打开现有账本时，AgentKib 会自动补齐新的私有托管命令列。缺少提交意图快照的旧行会保持 fail-closed，不会从当前输入区补造，也不会自动重放。
+
+终态现在必须有匹配的完成证据。托管进程在证据到齐前退出，或取消仍有未决后继时，结果会保留并等待复核，不会误报为已完成或已取消；结果、回执和账本结算状态会一起更新。
+
+账本已完成行只有在完成观察、终态见证、提交意图快照和结果身份全部存在且一致时，才会免于后续重核降级。账本行、结果/回执、终态证据、快照和当前绑定会交叉核对，字段缺失或错配时继续保留待核。
+
+共享槽的完成还必须匹配当前有效的租约代次、槽位、绑定主机和宿主实例。已退租 owner 的迟到终态不能结算后续 owner 的轮次，已经核实的历史回执在后续租约退租后仍可读取。
+
+### 终审状态
+
+终审确认完成结果会如实报告，中断后会如实保全；此前发现的十七条“假完成”路径已封死，归属、身份、证据、操作见证、原子结算、结果保全和重启重核七项核心保护均已闭合。本版采用严格私有证明，不创建共享槽租约；共享共存仍是独立验收路径。0.42.x 继续补六项取证深度缺口：旧端点独立响应探针、严格私有租约适用性声明、`completionObserved=false` 字段见证、完整 WAL/SHM/锁/数据库版本读快照、绑定最终候选头的变异来源，以及统一“进程死亡后本地终端”边界的文案。这些是证据和文档缺口，不是已观察到的产品风险。
+
+发送结果未知时，AgentKib 会保留原稿和请求证据供复核，不会自动重发。请先检查原会话或回执，再发出新的指令。
+
+严格私有 Antigravity 路径是在外部 Antigravity App 未占用同一 owner 时完成验收的。共享共存是独立验收路径，不能由私有 proof 推出。真实 CLI 在核验期间发生数据库或 WAL 变化时，冷接回窗口仍未证明。若已有外部 owner，请等待它释放来源，或使用已独立验收的共享路径。
 
 请始终从[官方 Releases 页面](https://github.com/starroyhq/agentkib/releases)下载 AgentKib，并在安装前核对对应的 `.sha256` 校验值。
 

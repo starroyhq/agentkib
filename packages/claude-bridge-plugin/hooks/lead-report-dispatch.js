@@ -73,19 +73,28 @@ export async function dispatchOutbox($, state, controls) {
   let nativeInvoked = false;
   try {
     if (item.reportReceiptKey) {
+      const protectedAttempt = typeof item.submitAttemptId === "string";
       const receipt = await $.store.get(item.reportReceiptKey);
       if (receipt === "delivered") {
         await loadReportMessageId(state, item, (key) => $.store.get(key));
         acknowledgeReport(state, item);
         return;
       }
-      if (receipt != null && receipt !== "ready") {
+      if (
+        receipt != null &&
+        receipt !== "ready" &&
+        !(receipt === "submitting" && !protectedAttempt && item.reportNotSubmitted)
+      ) {
         markOutboxUnknown(state, item, pending);
         return;
       }
-      // The host's durable grant owns any possible write. A local prep record
-      // cannot claim a write before the bridge has even accepted the request.
-      await $.store.set(item.reportReceiptKey, "ready");
+      // Compatibility: New hosts reserve the write through the grant. Legacy hosts retain the
+      // submitting marker that lets reload recovery inspect native history.
+      if (protectedAttempt) await $.store.set(item.reportReceiptKey, "ready");
+      else {
+        item.reportNotSubmitted = true;
+        await $.store.set(item.reportReceiptKey, "submitting");
+      }
       if (
         state.connection !== connection ||
         state.revision !== pending.expectedRevision ||
@@ -98,33 +107,35 @@ export async function dispatchOutbox($, state, controls) {
         item.status = "pending";
         return;
       }
+      if (!protectedAttempt) item.reportNotSubmitted = false;
     }
     const invoke = () => {
       nativeInvoked = true;
       return $.prompt.submit({ text: pending.text, asUser: true });
     };
-    const submitted = item.leadReport
-      ? await submitProtectedReport(
-          state,
-          item,
-          () =>
-            state.connection === connection &&
-            !state.needsReconnect &&
-            !state.closed &&
-            state.pendingSend === pending &&
-            !pending.competing &&
-            state.revision === pending.expectedRevision &&
-            writable(state) &&
-            !waitingState(state) &&
-            !terminalReportHeld(state, item) &&
-            !state.currentTurnId &&
-            state.activityVerified &&
-            state.nativeWorking === false &&
-            state.outbox.includes(item),
-          submitRequest,
-          invoke,
-        )
-      : await invoke();
+    const submitted =
+      item.leadReport && item.submitAttemptId
+        ? await submitProtectedReport(
+            state,
+            item,
+            () =>
+              state.connection === connection &&
+              !state.needsReconnect &&
+              !state.closed &&
+              state.pendingSend === pending &&
+              !pending.competing &&
+              state.revision === pending.expectedRevision &&
+              writable(state) &&
+              !waitingState(state) &&
+              !terminalReportHeld(state, item) &&
+              !state.currentTurnId &&
+              state.activityVerified &&
+              state.nativeWorking === false &&
+              state.outbox.includes(item),
+            submitRequest,
+            invoke,
+          )
+        : await invoke();
     if (!nativeInvoked) {
       state.outbox = state.outbox.filter((entry) => entry !== item);
       state.takenReports.delete(item.id);

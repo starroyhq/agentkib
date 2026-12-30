@@ -25,6 +25,7 @@ import {
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
 import { registerManagedRecordGuard } from "./managed/transition-write-sink";
+import { writeLeadReportSubmitGate } from "./orchestration/lead-report-submit-ledger";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -292,6 +293,27 @@ type ReportRefusal = {
   unclaimed: boolean;
 };
 
+function syncLeadReportSubmitGate(
+  database: DatabaseSync,
+  sessionId: string,
+  lead: Lead | null,
+): void {
+  writeLeadReportSubmitGate(
+    database,
+    sessionId,
+    lead
+      ? {
+          version: 1,
+          createdAt: lead.createdAt,
+          bootId: lead.bootId,
+          deviceId: lead.deviceId,
+          paused: lead.paused === true,
+          reason: lead.reason ?? null,
+        }
+      : null,
+  );
+}
+
 type ReportAttemptCommit = {
   afterCommit?: () => void;
   commitUnknown?: () => void;
@@ -401,6 +423,7 @@ export class LeadRegistry {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
           saveLeadWithReportCommit(database, sessionId, row.record, null, stored!.lead, "release");
+          syncLeadReportSubmitGate(database, sessionId, null);
         }
       } else {
         compactLeadReportDraft(lead, MAX_PENDING_REPORTS);
@@ -440,6 +463,7 @@ export class LeadRegistry {
           },
           lead,
         );
+        syncLeadReportSubmitGate(database, sessionId, lead);
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       const publishReadRoles = prepareRoleReadPublication(
@@ -965,6 +989,7 @@ export class LeadRegistry {
       },
       lead,
     );
+    syncLeadReportSubmitGate(database, sessionId, lead);
     return true;
   }
 

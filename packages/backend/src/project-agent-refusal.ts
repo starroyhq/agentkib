@@ -91,11 +91,3 @@ export function projectAgentRpcRefusal(error: unknown, operation: string): RpcFa
     },
   );
 }
-
-export function terminalReportPauseNeedsConfirmation(
-  operation: string,
-  version: unknown,
-  state: string | undefined,
-): boolean {
-  return operation === "lead-pause" && version !== 1 && state === "checking";
-}

@@ -1134,7 +1134,8 @@ export class MessageLeadReports {
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
     const busy = sessionTurnInProgress(live.status);
-    const independent = options?.independent || !!canSend?.queueRouting?.quitLaneId;
+    const independent =
+      options?.independent || options?.standalone || !!canSend?.queueRouting?.quitLaneId;
     // Reading an idle Codex queue can start a separate process and acquire the writer lease.
     // Its guarded send checks both queues on the authorized connection instead.
     const codexAdmission =

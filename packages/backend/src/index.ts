@@ -106,11 +106,7 @@ import {
   ClaudeHostControlPreflightError,
   ClaudeManagedReadOwner,
 } from "./agents/claude/claude-managed-read";
-import {
-  ProjectAgentCommandRefusal,
-  projectAgentRpcRefusal,
-  terminalReportPauseNeedsConfirmation,
-} from "./project-agent-refusal";
+import { ProjectAgentCommandRefusal, projectAgentRpcRefusal } from "./project-agent-refusal";
 import {
   observeOpenedWorker,
   projectAgentRoleAdapters,
@@ -306,7 +302,6 @@ import {
 } from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 const directMethodSignal = new AbortController().signal;
-
 export { quitWorkDecisionSchema };
 
 export class TypeScriptBackend {
@@ -2506,11 +2501,9 @@ export class TypeScriptBackend {
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
     if (
-      terminalReportPauseNeedsConfirmation(
-        operation,
-        params.terminalReportPauseVersion,
-        this.#claudeBridge?.terminalReportPause(sessionId),
-      )
+      operation === "lead-pause" &&
+      params.terminalReportPauseVersion !== 1 &&
+      this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
     )
       throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
     return readProjectAgentOverview(orchestration, scope, workspaceId, params);

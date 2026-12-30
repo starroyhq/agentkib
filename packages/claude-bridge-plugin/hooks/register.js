@@ -59,6 +59,7 @@ import {
 } from "./native-input-receipts.js";
 import {
   canAcceptReportAttempt,
+  protectedReports,
   reportSubmitAttempt,
   flushProtectedReportEvidence,
   leadReportSubmitPath,
@@ -567,8 +568,11 @@ async function applyLead($, state, lead, connection, previousPause) {
   if (state.connection !== connection) return;
   const durable = leadReportAcks(state);
   for (const report of Array.isArray(lead.reports) ? lead.reports : []) {
+    const protectedMode = protectedReports(connection);
     const submitAttemptId = reportSubmitAttempt(connection, report);
-    if (!submitAttemptId || !canAcceptReportAttempt(state, submitAttemptId)) continue;
+    if (protectedMode && (!submitAttemptId || !canAcceptReportAttempt(state, submitAttemptId)))
+      continue;
+    if (!protectedMode && !leadReportAcks(state)) continue;
     if (typeof report?.id !== "string") continue;
     const existing = state.outbox.find((item) => item.id === report.id);
     if (

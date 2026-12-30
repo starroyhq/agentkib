@@ -6,6 +6,7 @@ import {
   appendReportPart,
   canAppendReportPart,
   reportPart,
+  orderReportForFirstAttempt,
   sealReportBatch,
 } from "../orchestration/report-batch";
 import {
@@ -431,12 +432,14 @@ function reportDraftDeltaAllowed(
   const added = next.filter(({ reportId }) => !oldIds.has(reportId));
   if (nextReports.size !== next.length) return false;
   switch (action) {
-    case "attempt":
-      return (
-        !added.length &&
-        changed.length === 1 &&
-        same(nextReports.get(changed[0]!.reportId), { ...changed[0], attempted: true })
-      );
+    case "attempt": {
+      if (added.length || changed.length !== 1) return false;
+      const prior = changed[0]!;
+      const attempted = nextReports.get(prior.reportId);
+      if (same(attempted, { ...prior, attempted: true })) return true;
+      const ordered = orderReportForFirstAttempt(prior);
+      return !!ordered && same(attempted, { ...ordered, attempted: true });
+    }
     case "retry": {
       if (added.length || changed.length !== 1) return false;
       const { attempts: _attempts, retryAt: _retryAt, failure: _failure, ...item } = changed[0]!;

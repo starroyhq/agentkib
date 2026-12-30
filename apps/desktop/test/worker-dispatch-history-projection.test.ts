@@ -295,7 +295,6 @@ it("routes a queue dispatch outcome through the registered settlement root", () 
     ledger.initial(withheldRequest, { controlOutcome: "unknown" }, undefined);
     const withheldWorkId = store.peek(worker.sessionId)?.work.at(-1)?.id;
     expect(withheldWorkId).toEqual(expect.any(String));
-    ledger.started(worker.sessionId, withheldId, withheldWorkId);
     const withheldProjected = projectWorkerDispatches(dataDir, leadId, {
       events: [
         result(withheldId, {

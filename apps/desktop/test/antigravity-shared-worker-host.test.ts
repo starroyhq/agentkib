@@ -3353,6 +3353,31 @@ it("refuses the first prompt when the slot identifies a different workspace", as
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
 });
 
+it("records a prompt terminal through the registered production observer", async () => {
+  const f = fixture(false);
+  const created = await f.create();
+  expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+  const prompt = f.writes.findLast(({ method }) => method === "session/prompt");
+  const binding = f.binding(created.sessionId);
+  if (binding.status !== "active" || !prompt) throw new Error("missing fixture binding");
+  const claim = f.command(created.requestId);
+  if (!claim) throw new Error("missing create claim");
+  promptTerminal.recordAntigravityPromptTerminal(
+    f.data,
+    {
+      requestId: created.requestId,
+      sessionId: created.sessionId,
+      deviceId,
+      fingerprint: String(claim.fingerprint),
+      evidence: String(claim.evidence),
+    },
+    binding,
+    { rpcId: String(prompt.id), outcome: "completed", at: Date.now() },
+    f.web.antigravitySessionProvider().host.runtimeBootId,
+  );
+  expect(f.command(created.requestId)).toBeDefined();
+});
+
 it("reads the idle session through the shared transport while leaving the running neighbor alone", async () => {
   const f = fixture(false, true);
   const a = await f.create();

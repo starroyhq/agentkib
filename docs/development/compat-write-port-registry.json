@@ -248,8 +248,8 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
-          "anchor": "refuses the first prompt when the slot identifies a different workspace",
-          "entry": "f.create"
+          "anchor": "records a prompt terminal through the registered production observer",
+          "entry": "promptTerminal.recordAntigravityPromptTerminal"
         }
       },
       "retirement": "Retire terminal compatibility only after late, duplicate and unknown ACP terminal frames are all bound to their original request.",

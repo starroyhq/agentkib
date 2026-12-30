@@ -7,8 +7,12 @@ import {
 import { recordInputMessage } from "./native-input-receipts.js";
 
 /** Submits the next waiting message once the terminal is verified idle: steers, then the queue. */
+async function identity(state, controls) {
+  return controls.identity.refresh(state);
+}
+
 export async function dispatchOutbox($, state, controls) {
-  const { identity, writable, waitingState, terminalReportHeld, submitRequest } = controls;
+  const { writable, waitingState, terminalReportHeld, submitRequest } = controls;
   if (
     state.dispatching ||
     state.pendingSend ||
@@ -35,7 +39,7 @@ export async function dispatchOutbox($, state, controls) {
   if (!item || (item.leadReport && state.takenReports.has(item.id))) return;
   const connection = state.connection;
   try {
-    await identity($, state);
+    await identity(state, controls);
   } catch {
     return;
   }

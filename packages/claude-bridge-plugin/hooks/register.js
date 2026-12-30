@@ -2709,7 +2709,7 @@ async function startBridge($, state) {
   // A native submit waits for the turn ending in its hook, so dispatch outside that hook.
   $.clock.every(250, () =>
     dispatchOutbox($, state, {
-      identity,
+      identity: { refresh: (currentState) => identity($, currentState) },
       writable,
       waitingState,
       terminalReportHeld,

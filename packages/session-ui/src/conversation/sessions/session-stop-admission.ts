@@ -67,24 +67,6 @@ export function observeStopAfterHistoryFailure(
     observe(state, started, false, "read", false, stopVerified, false);
 }
 
-export function stopAdmissionReady(
-  admission: SessionStopAdmission,
-  live: Live | undefined,
-  entries: readonly PendingStopEntry[],
-  blocked: boolean,
-): boolean {
-  return !blocked && !!admission.capture(live, entries);
-}
-
-export function stopReadVerified(
-  current: boolean,
-  contention: number,
-  version: number,
-  blocked: boolean,
-): boolean {
-  return current && contention === version && !blocked;
-}
-
 export function stopVisible(
   live: Live | undefined,
   streamReconnecting: boolean,

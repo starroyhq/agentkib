@@ -76,6 +76,24 @@ export type SessionControlNotice = {
   source?: PendingControl["kind"];
 };
 
+export function useSessionControlNotice(
+  setConnectionNotice: Dispatch<SetStateAction<SessionControlNotice>>,
+  retryAction: { clear(): void },
+) {
+  return useCallback(
+    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
+      if (notice !== "notDispatched") retryAction.clear();
+      setConnectionNotice((value) => ({
+        ...value,
+        notice,
+        reason: notice === "notDispatched" ? reason : undefined,
+        source: notice ? source : undefined,
+      }));
+    },
+    [retryAction, setConnectionNotice],
+  );
+}
+
 export type SessionWriteRefusal = {
   requestId: string;
   reason: DegradedWriteRefusal;

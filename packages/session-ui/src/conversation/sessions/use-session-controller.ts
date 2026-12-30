@@ -65,6 +65,7 @@ import {
   acceptSessionDegradationScope,
   clearSessionDegradationScope,
   sessionDegradationMemory,
+  useSessionControlNotice,
   useSessionDegradationEvidence,
   prepareSessionActionInput,
 } from "./session-control-notice";
@@ -100,16 +101,16 @@ import {
   rememberPending,
   type PendingControl,
 } from "./pending-controls";
-import {
-  useAcceptedControlNotice,
-  usePendingSessionOutcomes,
-} from "./use-pending-session-outcomes";
+import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import {
   hasIdleSendProjection,
   useSessionForegroundRefresh,
 } from "./use-session-foreground-refresh";
-import { useSessionLiveProjection } from "./use-session-live-projection";
+import {
+  useSessionLiveProjection,
+  useTerminalFormInvalidation,
+} from "./use-session-live-projection";
 import {
   useDeferredSessionRefresh,
   useSessionRefreshRecovery,
@@ -465,18 +466,7 @@ export function useSessionController<Words extends ControllerWords>(
     retention,
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const setNotice = useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
-      if (notice !== "notDispatched") retryAction.clear();
-      setConnectionNotice((value) => ({
-        ...value,
-        notice,
-        reason: notice === "notDispatched" ? reason : undefined,
-        source: notice ? source : undefined,
-      }));
-    },
-    [retryAction],
-  );
+  const setNotice = useSessionControlNotice(setConnectionNotice, retryAction);
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
@@ -1308,6 +1298,9 @@ export function useSessionController<Words extends ControllerWords>(
             selection.current === id &&
             historyCacheEpoch === nativeCoverage.current.historyCacheEpoch &&
             workspaceAtRead === workspaceEpoch.current;
+          const uncontended = () => contention === readContention.current.version;
+          const stopVerified = () =>
+            currentRefresh() && uncontended() && !controlReconciliationPending.current;
           const fenceRead = () => {
             if (currentRead()) invalidateControlEvidence();
           };
@@ -1346,18 +1339,12 @@ export function useSessionController<Words extends ControllerWords>(
               setLive(state, undefined, false, {
                 source: "read",
                 started,
-                stopVerified: stopAdmissionModel.stopReadVerified(
-                  currentRefresh(),
-                  contention,
-                  readContention.current.version,
-                  !!controlReconciliationPending.current,
-                ),
-                publish: !!(
+                stopVerified: stopVerified(),
+                publish:
                   flight.presentationOnly &&
                   streamReady.current &&
                   currentRefresh() &&
-                  contention === readContention.current.version
-                ),
+                  uncontended(),
               });
             }
             return state;
@@ -1379,22 +1366,12 @@ export function useSessionController<Words extends ControllerWords>(
               state,
               observeLive,
               started,
-              stopAdmissionModel.stopReadVerified(
-                currentRefresh(),
-                contention,
-                readContention.current.version,
-                !!controlReconciliationPending.current,
-              ),
+              stopVerified(),
             );
             if (!approvalTrigger) {
               approvalRetry.current = watchForPendingApproval(state, id, (trigger) => {
                 approvalRetry.current = undefined;
-                if (
-                  currentRead() &&
-                  currentRefresh() &&
-                  contention === readContention.current.version &&
-                  refreshRequired.current
-                )
+                if (currentRead() && currentRefresh() && uncontended() && refreshRequired.current)
                   void refreshCurrent(false, true, false, signal, { approvalTrigger: trigger });
               });
               if (approvalRetry.current) approvalRetry.current(controlProjection.current);
@@ -2119,27 +2096,7 @@ export function useSessionController<Words extends ControllerWords>(
     setPendingSessions,
     setNotice,
   });
-  useAcceptedControlNotice(receipt, live, selected, notice, setNotice);
-  const terminalBinding = useRef<
-    { sessionId: string; mode?: string; generation?: string } | undefined
-  >(undefined);
-  const terminalPresent = !!live;
-  const terminalMode = live?.executionMode;
-  const terminalGeneration = live?.connectionGeneration;
-  useEffect(() => {
-    const previous = terminalBinding.current;
-    terminalBinding.current = terminalPresent
-      ? { sessionId: selected, mode: terminalMode, generation: terminalGeneration }
-      : undefined;
-    const changed =
-      previous?.sessionId === selected &&
-      (previous.mode === "claude-follower" || terminalMode === "claude-follower") &&
-      (previous.mode !== terminalMode || previous.generation !== terminalGeneration);
-    if (!changed && !(terminalMode === "claude-follower" && !online)) return;
-    // A replaced executor invalidates its open forms. Draft quotes are revalidated on send.
-    setModal(undefined);
-    setHistorySearchOpen(false);
-  }, [selected, terminalPresent, terminalMode, terminalGeneration, online]);
+  useTerminalFormInvalidation(live, selected, online, setModal, setHistorySearchOpen);
   useHistoryReferenceRevalidation(
     client,
     access?.historySearchScope,
@@ -2807,15 +2764,15 @@ export function useSessionController<Words extends ControllerWords>(
     }
   }
   const currentWorkspace = workspaces?.find((w) => w.id === current?.workspace_id);
-  const currentTitle = displaySessionTitle(current?.title, t.untitled);
-  const formatCatalogTime = (value?: string | null) =>
-    value && Number.isFinite(Date.parse(value))
-      ? new Date(value).toLocaleString(locale)
-      : c.unknown;
-  const sourceTitle = (id: string) => {
-    const source = sessions.find((s) => s.id === id);
-    return source ? displaySessionTitle(source.title, t.untitled) : desktop ? id : undefined;
-  };
+  const { currentTitle, formatCatalogTime, sourceTitle } = controllerDisplayFields({
+    current,
+    sessions,
+    locale,
+    desktop,
+    untitled: t.untitled,
+    unknown: c.unknown,
+    displaySessionTitle,
+  });
   const dshStatus =
     current?.agent === "deepseek-harness" && live?.sessionId === selected
       ? dshNativeStatusDisplay(live, locale)

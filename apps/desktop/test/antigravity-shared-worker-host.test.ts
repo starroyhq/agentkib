@@ -12392,7 +12392,7 @@ it.each(
     if (unfinishedSource) {
       const evidence = JSON.parse(String(get(sent.requestId).evidence));
       expect(evidence.agyPromptTerminal).toBeUndefined();
-      expect(evidence.cliDatabaseIdentity).toBeUndefined();
+      expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
       const identity =
         kind === "send-in-flight-same-store" ? e.cliDatabaseIdentity : "different-fixture-database";
       expect(
@@ -12409,10 +12409,17 @@ it.each(
     const r = get(sent.requestId);
     const evidence = JSON.parse(String(r.evidence));
     const receipt = JSON.parse(String(r.result));
+    const sameStoreInFlight = kind === "send-in-flight-same-store";
     // This matrix row used to assert the stale incomplete receipt after a completed turn.
-    expect(receipt).toMatchObject({ accepted: true, completed: !unfinishedSource });
-    if (unfinishedSource) expect(evidence.agyPromptTerminal).toBeUndefined();
-    else {
+    expect(receipt).toMatchObject({
+      accepted: true,
+      completed: sameStoreInFlight || !unfinishedSource,
+    });
+    if (unfinishedSource && !sameStoreInFlight) expect(evidence.agyPromptTerminal).toBeUndefined();
+    else if (sameStoreInFlight) {
+      expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
+      expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
+    } else {
       expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
       expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
     }
@@ -12481,11 +12488,7 @@ it.each(
           : "first-write-unverified";
   expect
     .soft(strict?.reason)
-    .toBe(
-      kind === "send-without-terminal" || kind === "send-in-flight-same-store"
-        ? "old-outcome-unconfirmed"
-        : expectedReason,
-    );
+    .toBe(kind === "send-without-terminal" ? "old-outcome-unconfirmed" : expectedReason);
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
   const ok =
@@ -12504,7 +12507,9 @@ it.each(
     });
   const healthy =
     ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(kind) ||
-    ["restart-confirmed", "claim-current", "send-same-store"].includes(kind);
+    ["restart-confirmed", "claim-current", "send-same-store", "send-in-flight-same-store"].includes(
+      kind,
+    );
   if (
     [
       "restart-lost",
@@ -12558,7 +12563,7 @@ it.each(
     if (kind === "restart-lost")
       expect.soft(report.blockers[0]?.acceptance).toBe("possibly-dispatched");
   }
-  const resident = kind === "send-without-terminal" || kind === "send-in-flight-same-store";
+  const resident = kind === "send-without-terminal";
   const residentAllowed = resident && route === "hot";
   if (resident) {
     expect(block).toBeNull();
@@ -12580,7 +12585,9 @@ it.each(
     });
   }
   const coldHistoryAllowed =
-    healthy && route === "history" && !["restart-confirmed", "send-same-store"].includes(kind);
+    healthy &&
+    route === "history" &&
+    !["restart-confirmed", "send-same-store", "send-in-flight-same-store"].includes(kind);
   expect.soft(ok).toBe(coldHistoryAllowed || residentAllowed || (healthy && route !== "history"));
   expect.soft(f.launches() - n).toBe(route === "cold" && (healthy || residentAllowed) ? 1 : 0);
   expect
@@ -14160,6 +14167,10 @@ it.each(["requestId", "sessionId", "matching"] as const)(
     const requestId = randomUUID();
     const evidence = {
       operation: "send",
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint: "synthetic previous dispatch",
       workspaceId,
       executionMode: "antigravity-acp-managed",
       runtimeBootId: host.runtimeBootId,
@@ -14259,6 +14270,10 @@ it.each(admissionSourceCells)(
     const recordedBoot = generation === "current" ? runtimeBootId : randomUUID();
     const evidence = {
       operation: "send",
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint: "synthetic previous dispatch",
       workspaceId,
       executionMode: "antigravity-acp-managed",
       runtimeBootId: recordedBoot,

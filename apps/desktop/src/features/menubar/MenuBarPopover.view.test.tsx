@@ -1643,4 +1643,58 @@ describe("menu bar popover P13 user todos", () => {
       }),
     ).not.toHaveAttribute("aria-expanded");
   });
+
+  it("groups remote status and overflow menu into a continuous header capsule, colors only the status word on review rows, and uses solid primary button tokens", () => {
+    state.material = "glass";
+    state.remote = remoteStatus({}, "ready");
+    state.sessions = [
+      {
+        id: "review-1",
+        workspace_id: "workspace",
+        agent: "claude-code",
+        title: "Read repository structure",
+        updated_at: "2026-10-01T10:00:00.000Z",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+        readState: {
+          source: "agentkib",
+          status: "unread",
+          freshness: "current",
+          version: "1",
+          firstUnread: { type: "result", resultId: "r-1", turnId: "t-1" },
+          latestResult: {
+            id: "r-1",
+            turnId: "t-1",
+            itemId: null,
+            outcome: "completed",
+            completedAt: null,
+          },
+        },
+      },
+    ];
+    renderPopover();
+
+    const main = screen.getByRole("main");
+    expect(main).toHaveAttribute("data-material", "glass");
+    const headerCapsule = main.querySelector('[data-menubar-capsule="overflow"]');
+    expect(headerCapsule).not.toBeNull();
+    const remoteBtn = screen.getByRole("button", { name: /Remote access/ });
+    const moreBtn = screen.getByRole("button", { name: tr("common.moreActions") });
+    expect(headerCapsule).toContainElement(remoteBtn);
+    expect(headerCapsule).toContainElement(moreBtn);
+
+    const completedSpan = screen.getByText("Completed");
+    expect(completedSpan).toHaveClass("text-[var(--mb-success)]");
+    expect(completedSpan.textContent).toBe("Completed");
+    expect(completedSpan.parentElement?.textContent).toMatch(/^northstar-api · Completed · /);
+
+    const rowBtn = screen.getByRole("button", { name: /Read repository structure/ });
+    const agentTile = rowBtn.querySelector("span[aria-hidden='true']");
+    expect(agentTile?.className).toContain("bg-[var(--mb-code-bg)]");
+
+    const newBtn = screen.getByRole("button", { name: tr("menubar.new") });
+    expect(newBtn).toHaveClass("menubar-primary-button", "disabled:opacity-100");
+    expect(newBtn.className).not.toMatch(/hover:opacity-|disabled:opacity-(?:45|50)/);
+  });
 });

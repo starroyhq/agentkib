@@ -120,7 +120,7 @@ export function MenuBarTodoItem({
       >
         <span
           aria-hidden="true"
-          className="grid size-8 place-items-center rounded-[9px] border border-[var(--mb-tile-border)] bg-[var(--mb-pill-bg)]"
+          className="grid size-8 place-items-center rounded-[9px] border border-[var(--mb-tile-border)] bg-[var(--mb-code-bg)]"
         >
           {source ? (
             <AgentMark agent={source.agent} size={18} />

@@ -216,3 +216,42 @@ describe("desktop conversation preload", () => {
     expect(electron.invoke).toHaveBeenCalledOnce();
   });
 });
+
+describe("desktop liquid glass and native action menu preload", () => {
+  it("forwards liquidGlass, setLiquidGlass, popupActionMenu, and onLiquidGlassChanged IPC channels", async () => {
+    const state = { supported: true, enabled: true, active: true };
+    electron.invoke.mockResolvedValueOnce(state);
+    expect(await desktop.shell.liquidGlass!()).toEqual(state);
+
+    const disabledState = { supported: true, enabled: false, active: false };
+    electron.invoke.mockResolvedValueOnce(disabledState);
+    expect(await desktop.shell.setLiquidGlass!(false)).toEqual(disabledState);
+
+    electron.invoke.mockResolvedValueOnce("item-1");
+    expect(
+      await desktop.shell.popupActionMenu!({
+        x: 40,
+        y: 64,
+        items: [{ id: "item-1", label: "复制链接地址" }],
+      }),
+    ).toBe("item-1");
+
+    expect(electron.invoke.mock.calls).toEqual([
+      ["agentkib:shell:liquid-glass"],
+      ["agentkib:shell:set-liquid-glass", false],
+      [
+        "agentkib:shell:popup-action-menu",
+        { x: 40, y: 64, items: [{ id: "item-1", label: "复制链接地址" }] },
+      ],
+    ]);
+
+    const listener = vi.fn();
+    const stop = desktop.events.onLiquidGlassChanged!(listener);
+    const [channel, receive] = electron.on.mock.calls[0];
+    expect(channel).toBe("agentkib:liquid-glass-changed");
+    receive({}, disabledState);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(disabledState);
+    stop();
+    expect(electron.removeListener).toHaveBeenCalledExactlyOnceWith(channel, receive);
+  });
+});

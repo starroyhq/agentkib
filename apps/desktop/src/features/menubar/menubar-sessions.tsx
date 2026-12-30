@@ -240,7 +240,7 @@ export function MenuBarSessions({
   const visibleReview = filteredReview.slice(0, MAX_POPOVER_REVIEW_ITEMS);
 
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-3 pb-2 pt-0.5">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-2 px-[var(--mb-pad-x)] pb-2 pt-0.5">
       {priorityRowCount > 0 && (
         <Group title={priorityTitle} count={priorityBadgeCount} badgeTone="waiting">
           <ul className="grid gap-1.5">
@@ -507,10 +507,8 @@ function Row({
           {status ? (
             <>
               {meta && `${meta} · `}
-              <span className={TONES[tone]}>
-                {status}
-                {after && ` · ${after}`}
-              </span>
+              <span className={TONES[tone]}>{status}</span>
+              {after && ` · ${after}`}
             </>
           ) : (
             [meta, after].filter(Boolean).join(" · ")
@@ -526,7 +524,7 @@ function AgentTile({ agent }: { agent: Session["agent"] }) {
   return (
     <span
       aria-hidden="true"
-      className="grid size-8 place-items-center rounded-[9px] border border-[var(--mb-tile-border)] bg-[var(--mb-pill-bg)]"
+      className="grid size-8 place-items-center rounded-[9px] border border-[var(--mb-tile-border)] bg-[var(--mb-code-bg)]"
     >
       <AgentMark agent={agent} size={18} />
     </span>

@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ReactNode } from "react";
+import { createRef, type ReactNode } from "react";
 import type { ArtifactEntry } from "@agentkib/web-client";
 import {
   ArtifactWorkspace,
   SessionArtifactBrowser,
+  SessionDetail,
   SessionPlatformProvider,
   type SessionArtifactBrowserProps,
 } from "@agentkib/session-ui";
@@ -210,5 +211,159 @@ describe("Desktop right panel (files & artifacts)", () => {
     const dialog = await screen.findByRole("dialog", { name: "文件与产物" });
     expect(dialog.className).toContain("top-[var(--window-toolbar-height,0px)]");
     expect(dialog.className).toContain("bottom-0");
+  });
+
+  it("mounts the transient dual-layer SVG droplet filter only during the 260ms panel split/merge when Liquid Glass is active", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    document.documentElement.dataset.liquidGlass = "true";
+    try {
+      const request = vi.fn(async (path: string) => {
+        if (path === "files/workspaces")
+          return { workspaces: [{ id: "ws-main", name: "MainRepo" }] };
+        if (path.startsWith("artifacts?")) return { artifacts: [] };
+        throw new Error(`unexpected ${path}`);
+      });
+      const session = {
+        client: { request },
+        access: { device: { files: true } },
+        current: { id: "s-1", workspace_id: "ws-main" },
+        selected: "s-1",
+        locale: "zh-CN",
+      } as unknown as SessionArtifactBrowserProps["session"];
+
+      const view = render(
+        <DesktopHarness session={session}>
+          <ArtifactWorkspace
+            browser={<SessionArtifactBrowser session={session} open={false} showTrigger={false} />}
+          >
+            <div>Main thread</div>
+          </ArtifactWorkspace>
+        </DesktopHarness>,
+      );
+
+      view.rerender(
+        <DesktopHarness session={session}>
+          <ArtifactWorkspace
+            browser={<SessionArtifactBrowser session={session} open showTrigger={false} />}
+          >
+            <div>Main thread</div>
+          </ArtifactWorkspace>
+        </DesktopHarness>,
+      );
+
+      const controls = view.container.querySelector("[data-artifact-mode-controls]");
+      expect(controls).toHaveAttribute("data-droplet-morphing", "true");
+      expect(view.container.querySelector("[data-droplet-backing]")).not.toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(310);
+      });
+
+      expect(controls).not.toHaveAttribute("data-droplet-morphing");
+      expect(view.container.querySelector("[data-droplet-backing]")).toBeNull();
+    } finally {
+      delete document.documentElement.dataset.liquidGlass;
+      vi.useRealTimers();
+    }
+  });
+
+  it("transitions ScrollToBottomButton out over 150ms as a pure circular button and cuts immediately under prefers-reduced-motion", () => {
+    vi.useFakeTimers();
+    try {
+      const viewportRef = createRef<HTMLElement>();
+
+      const detailLabels = {
+        user: "用户",
+        assistant: "助手",
+        system: "系统",
+        thinking: "思考中",
+        toolSummary: "工具",
+        unknownTool: "工具",
+        loading: "加载中",
+        warnings: "提示",
+        earlier: "更早消息",
+      };
+
+      const view = render(
+        <SessionDetail
+          layout="desktop"
+          sessionId="s-scroll"
+          locale="zh-CN"
+          labels={detailLabels as never}
+          jumpLabel="回到底部"
+          viewportRef={viewportRef}
+          history={{
+            page: {
+              events: [
+                {
+                  id: "e1",
+                  turn_id: "t1",
+                  kind: "agent-message",
+                  content: "Hello",
+                  created_at: "2026-12-30T00:00:00Z",
+                } as never,
+              ],
+              warnings: [],
+            },
+          }}
+          composer={<textarea aria-label="输入消息" />}
+        />,
+      );
+
+      const viewport = view.container.querySelector<HTMLElement>(".reader-scroll")!;
+      let scrollTop = 800;
+      Object.defineProperty(viewport, "clientHeight", { configurable: true, get: () => 400 });
+      Object.defineProperty(viewport, "scrollHeight", { configurable: true, get: () => 1200 });
+      Object.defineProperty(viewport, "scrollTop", {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = value;
+        },
+      });
+      act(() => {
+        vi.advanceTimersByTime(32);
+      });
+
+      scrollTop = 200;
+      fireEvent.scroll(viewport);
+      const jumpBtn = screen.getByRole("button", { name: "回到底部" });
+      expect(jumpBtn).toHaveClass("rounded-full");
+      expect(view.container.querySelector("[data-scroll-to-bottom-state]")).toHaveAttribute(
+        "data-scroll-to-bottom-state",
+        "open",
+      );
+
+      scrollTop = 800;
+      fireEvent.scroll(viewport);
+      expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+      const exitingWrap = view.container.querySelector("[data-scroll-to-bottom-state]");
+      expect(exitingWrap).toHaveAttribute("data-scroll-to-bottom-state", "exiting");
+      expect(exitingWrap).toHaveAttribute("aria-hidden", "true");
+
+      act(() => {
+        vi.advanceTimersByTime(160);
+      });
+      expect(view.container.querySelector("[data-scroll-to-bottom-state]")).toBeNull();
+
+      // Under prefers-reduced-motion: reduce, exiting unmounts in 0ms without lingering.
+      vi.stubGlobal(
+        "matchMedia",
+        vi.fn((query: string) => ({
+          matches: query === "(prefers-reduced-motion: reduce)",
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      );
+      scrollTop = 200;
+      fireEvent.scroll(viewport);
+      expect(screen.getByRole("button", { name: "回到底部" })).toBeInTheDocument();
+
+      scrollTop = 800;
+      fireEvent.scroll(viewport);
+      expect(view.container.querySelector("[data-scroll-to-bottom-state]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

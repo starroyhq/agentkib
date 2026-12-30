@@ -12,10 +12,61 @@ export interface UiCloseLabelSource {
   getSnapshot: () => string;
 }
 
+export interface UiNativeActionMenuEntry {
+  type?: "normal" | "separator" | "checkbox" | "submenu";
+  id?: string;
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  accelerator?: string;
+  symbol?: string;
+  iconDataUrl?: string;
+  submenu?: UiNativeActionMenuEntry[];
+}
+
+export interface UiNativeActionMenuRequest {
+  items: UiNativeActionMenuEntry[];
+  x?: number;
+  y?: number;
+  positioningItem?: number;
+}
+
+export interface UiNativeActionMenuSource {
+  subscribe?: (listener: () => void) => () => void;
+  isActive: () => boolean;
+  popup: (request: UiNativeActionMenuRequest) => Promise<string | null>;
+}
+
 const UiContext = React.createContext<UiConfig>({});
 
 let defaultCloseLabelSource: UiCloseLabelSource | null = null;
 const sourceListeners = new Set<() => void>();
+
+let defaultNativeMenuSource: UiNativeActionMenuSource | null = null;
+const nativeMenuListeners = new Set<() => void>();
+
+function subscribeDefaultNativeMenu(listener: () => void) {
+  let innerUnsubscribe = defaultNativeMenuSource?.subscribe?.(listener);
+  const rebind = () => {
+    innerUnsubscribe?.();
+    innerUnsubscribe = defaultNativeMenuSource?.subscribe?.(listener);
+    listener();
+  };
+  nativeMenuListeners.add(rebind);
+  return () => {
+    innerUnsubscribe?.();
+    nativeMenuListeners.delete(rebind);
+  };
+}
+
+function getDefaultNativeMenuActive(): boolean {
+  return defaultNativeMenuSource?.isActive() ?? false;
+}
+
+export function setUiDefaultNativeActionMenuSource(source: UiNativeActionMenuSource | null) {
+  defaultNativeMenuSource = source;
+  for (const listener of nativeMenuListeners) listener();
+}
 
 function subscribeDefaultCloseLabel(listener: () => void) {
   sourceListeners.add(listener);
@@ -71,4 +122,17 @@ export function useUiCloseLabel(explicit?: string): string {
     getDefaultCloseLabel,
   );
   return explicit ?? config.closeLabel ?? registered;
+}
+
+export function useUiNativeActionMenu(
+  explicitSurface?: UiSurface,
+): UiNativeActionMenuSource | undefined {
+  const surface = useUiSurface(explicitSurface);
+  const active = React.useSyncExternalStore(
+    subscribeDefaultNativeMenu,
+    getDefaultNativeMenuActive,
+    () => false,
+  );
+  if (surface === "web" || !active || !defaultNativeMenuSource) return undefined;
+  return defaultNativeMenuSource;
 }

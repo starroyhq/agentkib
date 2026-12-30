@@ -379,8 +379,8 @@ export function MenuBarPopover() {
       data-material={material}
       className="menubar-popover relative flex h-screen flex-col overflow-hidden"
     >
-      <div ref={top} className="flex flex-col gap-2 pb-1 pt-2.5">
-        <header className="flex items-center gap-1.5 px-3">
+      <div ref={top} className="flex flex-col gap-2 pb-1 pt-[var(--mb-pad-y)]">
+        <header className="flex items-center gap-1.5 px-[var(--mb-pad-x)]">
           <h1 className="mr-auto truncate text-[14px] font-semibold tracking-[-0.01em]">
             AgentKib
           </h1>
@@ -399,36 +399,64 @@ export function MenuBarPopover() {
               }}
             />
           ))}
-          {remote.configured && (
-            <div ref={remotePillRef} className="shrink-0">
+          {remote.configured ? (
+            <div
+              ref={remotePillRef}
+              data-menubar-capsule="overflow"
+              className={cn(
+                "menubar-header-capsule inline-flex h-7 shrink-0 items-center overflow-hidden rounded-full",
+                menuOpen && "is-open",
+              )}
+            >
               <MenuBarRemotePill
                 remote={remote}
+                segmented
                 onClick={() => {
                   setQuotaOpen({ opened, id: undefined });
                   setMenuOpen(!menuOpen);
                 }}
               />
+              <span
+                aria-hidden="true"
+                className="menubar-header-capsule-divider h-3.5 w-px shrink-0"
+              />
+              <Button
+                ref={menuTriggerRef}
+                variant="bare"
+                size="content"
+                aria-label={tr("common.moreActions")}
+                aria-expanded={menuOpen}
+                aria-haspopup="menu"
+                className="menubar-header-capsule-segment grid h-full w-7 shrink-0 place-items-center rounded-none text-[var(--mb-ink-muted)] outline-none hover:text-[var(--mb-ink)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+                onClick={() => {
+                  setQuotaOpen({ opened, id: undefined });
+                  setMenuOpen(!menuOpen);
+                }}
+              >
+                <MoreHorizontal aria-hidden="true" className="size-4" />
+              </Button>
             </div>
+          ) : (
+            <Button
+              ref={menuTriggerRef}
+              variant="bare"
+              size="content"
+              aria-label={tr("common.moreActions")}
+              aria-expanded={menuOpen}
+              aria-haspopup="menu"
+              className={cn(
+                "menubar-pill grid size-7 shrink-0 place-items-center rounded-full text-[var(--mb-ink-muted)] outline-none hover:text-[var(--mb-ink)] focus-visible:ring-2 focus-visible:ring-ring/60",
+                menuOpen &&
+                  "border-[var(--mb-ink)]/35 bg-[var(--mb-pill-hover)] text-[var(--mb-ink)]",
+              )}
+              onClick={() => {
+                setQuotaOpen({ opened, id: undefined });
+                setMenuOpen(!menuOpen);
+              }}
+            >
+              <MoreHorizontal aria-hidden="true" className="size-4" />
+            </Button>
           )}
-          <Button
-            ref={menuTriggerRef}
-            variant="bare"
-            size="content"
-            aria-label={tr("common.moreActions")}
-            aria-expanded={menuOpen}
-            aria-haspopup="menu"
-            className={cn(
-              "menubar-pill grid size-7 shrink-0 place-items-center rounded-full text-[var(--mb-ink-muted)] outline-none hover:text-[var(--mb-ink)] focus-visible:ring-2 focus-visible:ring-ring/60",
-              menuOpen &&
-                "border-[var(--mb-ink)]/35 bg-[var(--mb-pill-hover)] text-[var(--mb-ink)]",
-            )}
-            onClick={() => {
-              setQuotaOpen({ opened, id: undefined });
-              setMenuOpen(!menuOpen);
-            }}
-          >
-            <MoreHorizontal aria-hidden="true" className="size-4" />
-          </Button>
         </header>
         {quotaProvider && snapshot && (
           <QuotaPanel
@@ -455,7 +483,7 @@ export function MenuBarPopover() {
           ref={menuRef}
           role="menu"
           aria-label={tr("common.moreActions")}
-          className="menubar-menu absolute right-3 top-11 z-30 w-60 rounded-xl p-1"
+          className="menubar-menu absolute right-[var(--mb-pad-x)] top-[calc(var(--mb-pad-y)+34px)] z-30 w-60 rounded-xl p-1"
         >
           {remote.configured && (
             <>
@@ -504,7 +532,10 @@ export function MenuBarPopover() {
         <div ref={list}>{content}</div>
       </div>
 
-      <footer ref={bottom} className="menubar-footer flex items-center gap-2 px-3 pb-2.5 pt-1">
+      <footer
+        ref={bottom}
+        className="menubar-footer flex items-center gap-2 px-[var(--mb-pad-x)] pb-[var(--mb-pad-y)] pt-1"
+      >
         <Button
           variant="bare"
           size="content"
@@ -520,7 +551,7 @@ export function MenuBarPopover() {
           variant="bare"
           size="content"
           disabled={!canCreateNewSession}
-          className="inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-full bg-primary px-4 text-[13px] font-semibold text-primary-foreground outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-45"
+          className="menubar-primary-button inline-flex h-[34px] shrink-0 items-center justify-center gap-1 rounded-full px-4 text-[13px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:opacity-100"
           onClick={() => openMain({ page: "home", configure_popover: false })}
         >
           <Plus aria-hidden="true" className="size-4 shrink-0" strokeWidth={2.25} />
@@ -567,7 +598,7 @@ function Notice({ text }: { text: string }) {
 /** Rows standing in while the first catalog read is on its way; never a "loading" card. */
 function Placeholder() {
   return (
-    <div aria-busy="true" className="grid gap-2 px-3 py-2">
+    <div aria-busy="true" className="grid gap-2 px-[var(--mb-pad-x)] py-2">
       <div className="menubar-tile grid gap-2 p-2.5">
         {[0, 1].map((row) => (
           <div key={row} className="flex items-center gap-2.5 py-1">

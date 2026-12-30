@@ -1,0 +1,158 @@
+/* Solid toolbar capsule grouping and high-contrast borders for desktop window navigation and session actions. */
+
+.app-window-navigation-controls {
+  gap: 0.375rem;
+}
+
+.app-nav-circle {
+  display: inline-grid;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  color: color-mix(in srgb, var(--foreground) 72%, var(--card));
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-nav-circle:enabled:hover {
+  background-color: var(--muted);
+  color: var(--foreground);
+}
+
+.app-nav-circle:enabled:active {
+  transform: scale(0.95);
+}
+
+.app-nav-circle:disabled {
+  background-color: var(--card);
+  color: color-mix(in srgb, var(--foreground) 32%, var(--card));
+  opacity: 1;
+}
+
+.app-history-capsule {
+  display: inline-flex;
+  height: 30px;
+  flex-shrink: 0;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background-color: var(--card);
+}
+
+.app-history-capsule .app-history-button {
+  display: inline-grid;
+  width: 28px;
+  height: 100%;
+  place-items: center;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: color-mix(in srgb, var(--foreground) 72%, var(--card));
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-history-capsule .app-history-button + .app-history-button {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.app-history-capsule .app-history-button:enabled:hover {
+  background-color: var(--muted);
+  color: var(--foreground);
+}
+
+.app-history-capsule .app-history-button:disabled {
+  color: color-mix(in srgb, var(--foreground) 30%, var(--card));
+  opacity: 1;
+}
+
+.session-toolbar-circle {
+  width: 32px !important;
+  height: 32px !important;
+  min-height: 32px !important;
+  min-width: 32px !important;
+  border-radius: 9999px !important;
+  border: 1px solid var(--border) !important;
+  background-color: var(--card) !important;
+  padding: 0 !important;
+}
+
+.session-toolbar-circle:enabled:hover {
+  background-color: var(--muted) !important;
+}
+
+.session-toolbar-circle[aria-expanded="true"] {
+  background-color: var(--secondary) !important;
+  color: var(--foreground) !important;
+}
+
+.session-toolbar-capsule {
+  display: inline-flex;
+  height: 32px;
+  min-width: 32px;
+  flex-shrink: 0;
+  align-items: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background-color: var(--card);
+}
+
+.session-toolbar-capsule:not(:has(button)) {
+  display: none;
+}
+
+.session-toolbar-capsule :is(.app-toolbar-more, button) {
+  height: 30px !important;
+  min-height: 30px !important;
+  min-width: 32px;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.session-toolbar-capsule :is(.app-toolbar-more, button):enabled:hover {
+  background-color: var(--muted) !important;
+  color: var(--foreground);
+}
+
+.session-toolbar-capsule :is(.app-toolbar-more, button)[aria-expanded="true"] {
+  background-color: var(--secondary) !important;
+  color: var(--foreground);
+}
+
+.session-toolbar-capsule > :not(:empty) + :not(:empty) {
+  border-left: 1px solid var(--border-subtle);
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .app-nav-circle,
+  .app-history-capsule,
+  .session-toolbar-circle,
+  .session-toolbar-capsule {
+    border-width: 1.5px !important;
+    border-color: var(--border) !important;
+  }
+
+  .app-history-capsule .app-history-button + .app-history-button,
+  .session-toolbar-capsule > :not(:empty) + :not(:empty) {
+    border-left-width: 1.5px;
+    border-left-color: var(--border);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-nav-circle,
+  .app-history-capsule .app-history-button {
+    transition: none;
+  }
+}

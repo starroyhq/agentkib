@@ -163,7 +163,7 @@ export function QuotaPanel({
   return (
     <section
       aria-label={provider.name}
-      className="menubar-tile mx-3 grid grid-cols-[minmax(0,1fr)] gap-2.5 px-3 py-2.5"
+      className="menubar-tile mx-[var(--mb-pad-x)] grid grid-cols-[minmax(0,1fr)] gap-2.5 px-3 py-2.5"
     >
       <div className="flex items-center gap-2">
         {agent && <AgentMark agent={agent} size={15} />}

@@ -41,6 +41,111 @@ type SessionDetailLabels = SessionTranscriptProps["labels"] & {
 
 const MAIN_COMPOSER_TEXTAREA_SELECTOR =
   '[data-slot="session-composer"] > textarea[data-slot="textarea"]';
+const SCROLL_BUTTON_TRANSITION_MS = 150;
+const SCROLL_BUTTON_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+  );
+}
+
+function ScrollToBottomButton({
+  visible,
+  desktop,
+  jumpLabel,
+  onResume,
+}: {
+  visible: boolean;
+  desktop: boolean;
+  jumpLabel: string;
+  onResume: () => void;
+}) {
+  const [linger, setLinger] = useState(false);
+  const wasVisibleRef = useRef(false);
+  const mountedOpenRef = useRef(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+
+  if (visible && linger) {
+    setLinger(false);
+  }
+
+  useLayoutEffect(() => {
+    const reduced = prefersReducedMotion();
+    if (visible) {
+      const enteringFresh = !wasVisibleRef.current && !mountedOpenRef.current;
+      wasVisibleRef.current = true;
+      mountedOpenRef.current = true;
+      if (enteringFresh && !reduced) {
+        buttonRef.current?.animate?.(
+          [
+            { opacity: 0, transform: "translateY(6px) scale(0.92)" },
+            { opacity: 1, transform: "translateY(0) scale(1)" },
+          ],
+          { duration: SCROLL_BUTTON_TRANSITION_MS, easing: SCROLL_BUTTON_EASING },
+        );
+      }
+      return;
+    }
+
+    if (wasVisibleRef.current) {
+      wasVisibleRef.current = false;
+      if (reduced) {
+        mountedOpenRef.current = false;
+        setLinger(false);
+        return;
+      }
+      setLinger(true);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!linger || visible) return;
+    const timer = window.setTimeout(() => {
+      mountedOpenRef.current = false;
+      setLinger(false);
+    }, SCROLL_BUTTON_TRANSITION_MS);
+    return () => window.clearTimeout(timer);
+  }, [linger, visible]);
+
+  const rendered = visible || (linger && !prefersReducedMotion());
+  if (!rendered) return null;
+
+  const exiting = !visible;
+  return (
+    <div
+      role={!exiting && !desktop ? "status" : undefined}
+      aria-hidden={exiting ? "true" : undefined}
+      data-scroll-to-bottom-state={exiting ? "exiting" : "open"}
+      className="pointer-events-none absolute -top-12 inset-x-0 flex justify-center"
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-label={jumpLabel}
+        title={jumpLabel}
+        disabled={exiting}
+        tabIndex={exiting ? -1 : undefined}
+        data-scroll-to-bottom-button=""
+        className={`flex size-10 items-center justify-center rounded-full border border-border bg-background p-0 text-muted-foreground shadow-sm transition-[opacity,transform,background-color,color] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          exiting
+            ? "pointer-events-none translate-y-1.5 scale-[0.92] opacity-0"
+            : "pointer-events-auto translate-y-0 scale-100 opacity-100 hover:bg-muted hover:text-foreground"
+        }`}
+        onTransitionEnd={(event) => {
+          if (exiting && event.target === event.currentTarget) {
+            mountedOpenRef.current = false;
+            setLinger(false);
+          }
+        }}
+        onClick={onResume}
+      >
+        <ArrowDown size={20} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
 
 export interface SessionDetailProps {
   layout: "desktop" | "web";
@@ -386,22 +491,13 @@ export function SessionDetail({
         }
       }}
     >
-      {awayFromBottom && (
-        <div
-          role={desktop ? undefined : "status"}
-          className="pointer-events-none absolute -top-12 inset-x-0 flex justify-center"
-        >
-          <button
-            type="button"
-            aria-label={jumpLabel}
-            title={jumpLabel}
-            className="pointer-events-auto flex size-10 items-center justify-center rounded-full border border-border bg-background p-0 text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={resume}
-          >
-            <ArrowDown size={20} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+      <ScrollToBottomButton
+        key={sessionId}
+        visible={awayFromBottom}
+        desktop={desktop}
+        jumpLabel={jumpLabel}
+        onResume={resume}
+      />
       <div className="flex flex-col gap-2">{composer}</div>
     </div>
   );

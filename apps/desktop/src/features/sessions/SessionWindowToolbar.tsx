@@ -105,6 +105,7 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
           <Button
             variant="outline"
             size="icon"
+            className="session-toolbar-circle"
             aria-label={tr("sessions.newConversation")}
             title={tr("sessions.newConversation")}
             aria-keyshortcuts={ariaShortcut(getShortcutDefinition("new-session"))}
@@ -121,80 +122,90 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
           </Button>
         )}
       </div>
-      {interactive && (
-        <div data-session-window-pending-slot className="flex shrink-0 items-center empty:hidden" />
-      )}
-      <div className="session-window-menu block shrink-0">
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            className={navigationStyles.appToolbarMore}
-            aria-label={tr("common.moreActions")}
-            data-dialog-return-focus="true"
-            disabled={!primaryActions && !interactive}
-          >
-            <MoreHorizontal size={18} />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-56">
-            {primaryActions && (
-              <DropdownMenuGroup>
-                {(canContinue || checking) && (
-                  <DropdownMenuItem disabled={checking} onClick={continueSession}>
-                    {showContinuationSpinner ? (
-                      <LoaderCircle
-                        className="size-[15px] animate-spin motion-reduce:animate-none"
-                        aria-hidden
-                      />
-                    ) : (
-                      <ArrowUpRight size={15} aria-hidden />
-                    )}
-                    {tr("handoff.create")}
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuGroup>
-            )}
-            {interactive && (
-              <>
-                {primaryActions && <DropdownMenuSeparator />}
+      <div data-toolbar-action-capsule="conversation" className="session-toolbar-capsule">
+        {interactive && (
+          <div
+            data-session-window-pending-slot
+            className="flex shrink-0 items-center empty:hidden"
+          />
+        )}
+        <div className="session-window-menu flex shrink-0 items-center">
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              className={navigationStyles.appToolbarMore}
+              aria-label={tr("common.moreActions")}
+              data-dialog-return-focus="true"
+              disabled={!primaryActions && !interactive}
+            >
+              <MoreHorizontal size={18} />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-56">
+              {primaryActions && (
                 <DropdownMenuGroup>
-                  {terminal && (
-                    <DropdownMenuItem
-                      disabled={!!terminal.disabledReason}
-                      onClick={() => {
-                        const entry = useSessionViewStore.getState().terminalEntry;
-                        if (
-                          entry === terminal &&
-                          entry.sessionId === selected.id &&
-                          !entry.disabledReason
-                        )
-                          entry.open();
-                      }}
-                    >
-                      <Terminal size={15} />
-                      {terminal.title}…
+                  {(canContinue || checking) && (
+                    <DropdownMenuItem disabled={checking} onClick={continueSession}>
+                      {showContinuationSpinner ? (
+                        <LoaderCircle
+                          className="size-[15px] animate-spin motion-reduce:animate-none"
+                          aria-hidden
+                        />
+                      ) : (
+                        <ArrowUpRight size={15} aria-hidden />
+                      )}
+                      {tr("handoff.create")}
                     </DropdownMenuItem>
                   )}
-                  <DropdownMenuItem
-                    onClick={() =>
-                      useSessionViewStore.getState().requestPanel(selected.id, "actions")
-                    }
-                  >
-                    <SlidersHorizontal size={15} />
-                    {tr("sessions.conversationActions")}…
-                  </DropdownMenuItem>
                 </DropdownMenuGroup>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+              )}
+              {interactive && (
+                <>
+                  {primaryActions && <DropdownMenuSeparator />}
+                  <DropdownMenuGroup>
+                    {terminal && (
+                      <DropdownMenuItem
+                        disabled={!!terminal.disabledReason}
+                        onClick={() => {
+                          const entry = useSessionViewStore.getState().terminalEntry;
+                          if (
+                            entry === terminal &&
+                            entry.sessionId === selected.id &&
+                            !entry.disabledReason
+                          )
+                            entry.open();
+                        }}
+                      >
+                        <Terminal size={15} />
+                        {terminal.title}…
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem
+                      onClick={() =>
+                        useSessionViewStore.getState().requestPanel(selected.id, "actions")
+                      }
+                    >
+                      <SlidersHorizontal size={15} />
+                      {tr("sessions.conversationActions")}…
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        {interactive ? (
+          <div
+            data-session-window-activity-slot
+            className="flex shrink-0 items-center empty:hidden"
+          />
+        ) : (
+          <SessionActivityButton
+            sessionId={selected.id}
+            locale={locale}
+            Button={Button}
+            variant="ghost"
+          />
+        )}
       </div>
-      {interactive ? (
-        <div
-          data-session-window-activity-slot
-          className="flex shrink-0 items-center empty:hidden"
-        />
-      ) : (
-        <SessionActivityButton sessionId={selected.id} locale={locale} Button={Button} />
-      )}
       {interactive && <SessionPanelToolbarEnd />}
     </div>
   );

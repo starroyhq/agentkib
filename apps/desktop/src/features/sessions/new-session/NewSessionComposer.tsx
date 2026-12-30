@@ -572,7 +572,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
               onSelect={selectWorkspace}
               onAdd={() => void addWorkspace()}
             />
-            <DropdownMenu>
+            <DropdownMenu nativeMenu={false}>
               <DropdownMenuTrigger
                 render={<Button variant="ghost" className={chip} disabled={locked} />}
                 aria-label={`${copy.agent}: ${AGENT_LABELS[agent]}`}
@@ -611,7 +611,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
           </>
         )}
         {showPresets && presets.length > 0 && (
-          <DropdownMenu>
+          <DropdownMenu nativeMenu={false}>
             <DropdownMenuTrigger
               render={<Button variant="ghost" className={chip} disabled={locked} />}
             >

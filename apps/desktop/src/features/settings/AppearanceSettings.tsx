@@ -1,10 +1,13 @@
 import { cn } from "cn";
 import { useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, CircleAlert, Monitor, Moon, Sun } from "lucide-react";
+import { Check, CircleAlert, Info, Monitor, Moon, Sun } from "lucide-react";
 
 import { api } from "@/core/api";
+import { setLiquidGlassPreference, useLiquidGlass } from "@/core/liquid-glass";
 import { Button } from "@agentkib/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   ACCENT_THEME_IDS,
   accentThemePreference,
@@ -21,9 +24,12 @@ import { localizeMessage } from "@/core/i18n";
 import { withAsyncCleanup } from "@/lib/utils";
 
 import {
+  SettingsAnchor,
+  SettingsCopy,
   SettingsNotice,
   SettingsPage,
   SettingsPageHeader,
+  SettingsRow,
   SettingsSection,
 } from "./components/SettingsLayout";
 
@@ -256,7 +262,9 @@ function AccentThemePreview({ theme, mode }: { theme: AccentThemeId; mode: Effec
 export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsProps) {
   const { t: tr } = useTranslation();
   const [busy, setBusy] = useState(false);
+  const [updatingGlass, setUpdatingGlass] = useState(false);
   const [error, setError] = useState("");
+  const liquidGlass = useLiquidGlass();
   const selectedMode = runtime?.theme_preference ?? "system";
   const selectedAccent = runtime
     ? resolveRuntimeAccentTheme(runtime.accent_theme_preference)
@@ -303,6 +311,22 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
         finishAccentUpdate();
         setBusy(false);
       },
+    );
+  };
+
+  const toggleLiquidGlass = async (checked: boolean) => {
+    if (!liquidGlass.supported || updatingGlass || checked === liquidGlass.enabled) return;
+    setUpdatingGlass(true);
+    setError("");
+    await withAsyncCleanup(
+      async () => {
+        try {
+          await setLiquidGlassPreference(checked);
+        } catch (reason) {
+          setError(localizeMessage(reason));
+        }
+      },
+      () => setUpdatingGlass(false),
     );
   };
 
@@ -365,6 +389,40 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
           })}
         </div>
       </SettingsSection>
+
+      <SettingsAnchor target="appearance-liquid-glass">
+        <div className="overflow-hidden rounded-xl border border-border/70 bg-card text-card-foreground">
+          <SettingsRow border={false}>
+            <SettingsCopy>
+              <span className="inline-flex items-center gap-1.5">
+                <strong>{tr("settings.liquidGlass.label")}</strong>
+                <TooltipProvider delay={100}>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label={tr("settings.liquidGlass.tooltip")}
+                          className="inline-flex size-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        />
+                      }
+                    >
+                      <Info size={14} aria-hidden="true" />
+                    </TooltipTrigger>
+                    <TooltipContent side="top">{tr("settings.liquidGlass.tooltip")}</TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              </span>
+            </SettingsCopy>
+            <Switch
+              aria-label={tr("settings.liquidGlass.label")}
+              checked={liquidGlass.supported ? liquidGlass.enabled : false}
+              disabled={!liquidGlass.supported || updatingGlass}
+              onCheckedChange={(checked) => void toggleLiquidGlass(checked)}
+            />
+          </SettingsRow>
+        </div>
+      </SettingsAnchor>
 
       {error && (
         <SettingsNotice tone="error" role="alert">

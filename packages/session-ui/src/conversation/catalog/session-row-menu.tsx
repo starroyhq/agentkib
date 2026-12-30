@@ -305,6 +305,7 @@ export type SessionManagementRowMenuProps = {
   RenameDialog?: SessionPlatform["components"]["SessionDialog"];
   RenameFooter?: ComponentType<{ children: ReactNode }>;
   DeleteDialog?: SessionPlatform["components"]["SessionDialog"];
+  prewarmOnHover?: boolean;
   errorMessage(action: SessionManagementAction, code: string): string;
   onArchiveError?(message: string): void | Promise<void>;
   onChanged?(): void;
@@ -336,6 +337,7 @@ export function SessionManagementRowMenu({
   RenameDialog = components.SessionDialog,
   RenameFooter,
   DeleteDialog = components.SessionDialog,
+  prewarmOnHover = false,
   errorMessage,
   onArchiveError,
   onChanged,
@@ -364,6 +366,7 @@ export function SessionManagementRowMenu({
   const open = workerMenu?.open ?? rowOpen;
   const setOpen = workerMenu?.onOpenChange ?? setRowOpen;
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
+  const [prewarmKey, setPrewarmKey] = useState<string>();
   const cacheHost = readStateMark?.cacheHost ?? client;
   const cacheScopeKey = readStateMark?.scopeKey ?? "";
   const latestScopeKey = useRef(readStateMark?.scopeKey);
@@ -518,9 +521,12 @@ export function SessionManagementRowMenu({
     if (currentFeatures) effectiveCache.setFeatures(capKey, currentFeatures);
   }, [effectiveCache, capKey, currentFeatures]);
 
+  const warming = open || (prewarmOnHover && prewarmKey === capKey);
+
   useEffect(() => {
-    if (!open || !canManage || !managementAllowed || currentFeatures) return;
+    if (!warming || !canManage || !managementAllowed || currentFeatures) return;
     const cached = effectiveCache.get(capKey)?.features;
+    if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
     const requestAbort = new AbortController();
     const onClose = () => requestAbort.abort();
@@ -553,6 +559,7 @@ export function SessionManagementRowMenu({
     };
   }, [
     open,
+    warming,
     canManage,
     managementAllowed,
     currentFeatures,
@@ -565,8 +572,9 @@ export function SessionManagementRowMenu({
   ]);
 
   useEffect(() => {
-    if (!open || !loadResume || !hasClipboard) return;
+    if (!warming || !loadResume || !hasClipboard) return;
     const cached = effectiveCache.get(capKey)?.resumeCommand;
+    if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
     const requestAbort = new AbortController();
     const onClose = () => requestAbort.abort();
@@ -598,7 +606,22 @@ export function SessionManagementRowMenu({
       clearTimeout(timer);
       closeAbort.abort();
     };
-  }, [open, loadResume, hasClipboard, client, id, capKey, effectiveCache, resumeRetry]);
+  }, [open, warming, loadResume, hasClipboard, client, id, capKey, effectiveCache, resumeRetry]);
+
+  useEffect(() => {
+    if (!prewarmOnHover) return;
+    const button = trigger.current;
+    const row = button?.closest<HTMLElement>("[data-session-menu-row]");
+    const warm = () => setPrewarmKey(capKey);
+    row?.addEventListener("pointerenter", warm, { passive: true });
+    button?.addEventListener("pointerenter", warm, { passive: true });
+    button?.addEventListener("focus", warm, { passive: true });
+    return () => {
+      row?.removeEventListener("pointerenter", warm);
+      button?.removeEventListener("pointerenter", warm);
+      button?.removeEventListener("focus", warm);
+    };
+  }, [prewarmOnHover, capKey]);
 
   useEffect(() => {
     const row = trigger.current?.closest<HTMLElement>("[data-session-menu-row]");

@@ -149,6 +149,7 @@ export function ConversationWindowTools({
             <Button
               variant={filesOpen ? "secondary" : "outline"}
               size="icon"
+              className="session-toolbar-circle"
               aria-label={copy.files}
               title={copy.files}
               aria-expanded={filesOpen}
@@ -213,7 +214,12 @@ export function ConversationWindowTools({
         : null}
       {slots.activity &&
         createPortal(
-          <SessionActivityButton sessionId={selected} locale={locale} Button={Button} />,
+          <SessionActivityButton
+            sessionId={selected}
+            locale={locale}
+            Button={Button}
+            variant="ghost"
+          />,
           slots.activity,
         )}
     </>

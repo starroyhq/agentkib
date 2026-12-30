@@ -34,6 +34,8 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
 }
 
 .menubar-popover {
+  --mb-pad-x: 12px;
+  --mb-pad-y: 10px;
   --mb-radius: 12px;
   --mb-tile-radius: 11px;
   --mb-shell-bg: rgba(255, 255, 255, 0.28);
@@ -142,44 +144,46 @@ html[data-surface="menubar"][data-theme="dark"][data-popover-material="solid"]:n
   --mb-primary-hover: color-mix(in srgb, var(--primary) 86%, #ffffff);
 }
 
-/* Tier 1 macOS 26 native Liquid Glass: clear outer tint + elevated floating sub-tiles (U48 / U99). */
+/* Tier 1 macOS 26 native Liquid Glass: single native NSGlassEffectView outer lens + quiet matte inset platters (WWDC25 HIG: no glass-on-glass). */
 html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
 .menubar-popover[data-material="glass"] {
   --mb-radius: var(--mb-glass-radius, 24px);
 }
 
 .menubar-popover[data-material="glass"] {
-  --mb-tile-radius: 14px;
-  --mb-shell-bg: rgba(255, 255, 255, 0.26);
-  --mb-shell-border: rgba(255, 255, 255, 0.56);
+  --mb-pad-x: 14px;
+  --mb-pad-y: 12px;
+  --mb-tile-radius: 13px;
+  --mb-shell-bg: transparent;
+  --mb-shell-border: transparent;
   --mb-tile-bg: rgba(255, 255, 255, 0.88);
   --mb-tile-hover: rgba(255, 255, 255, 0.96);
-  --mb-tile-border: rgba(15, 23, 42, 0.08);
-  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(15, 23, 42, 0.06);
+  --mb-tile-border: rgba(15, 23, 42, 0.06);
+  --mb-tile-shadow: none;
   --mb-pill-bg: rgba(255, 255, 255, 0.72);
   --mb-pill-hover: rgba(255, 255, 255, 0.88);
-  --mb-pill-border: rgba(255, 255, 255, 0.54);
+  --mb-pill-border: rgba(15, 23, 42, 0.07);
   --mb-menu-bg: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  box-shadow: none;
 }
 
 .menubar-popover[data-material="glass"] header h1,
 .menubar-popover[data-material="glass"] section > h2 {
-  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.45);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.35);
 }
 
 :root[data-theme="dark"] .menubar-popover[data-material="glass"] {
-  --mb-shell-bg: rgba(22, 24, 29, 0.4);
-  --mb-shell-border: rgba(255, 255, 255, 0.18);
+  --mb-shell-bg: transparent;
+  --mb-shell-border: transparent;
   --mb-tile-bg: rgba(28, 31, 38, 0.86);
   --mb-tile-hover: rgba(42, 46, 56, 0.92);
-  --mb-tile-border: rgba(255, 255, 255, 0.14);
-  --mb-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.28);
-  --mb-pill-bg: rgba(38, 41, 50, 0.28);
-  --mb-pill-hover: rgba(54, 58, 70, 0.44);
-  --mb-pill-border: rgba(255, 255, 255, 0.18);
+  --mb-tile-border: rgba(255, 255, 255, 0.08);
+  --mb-tile-shadow: none;
+  --mb-pill-bg: rgba(38, 41, 50, 0.52);
+  --mb-pill-hover: rgba(54, 58, 70, 0.66);
+  --mb-pill-border: rgba(255, 255, 255, 0.08);
   --mb-menu-bg: #1e2128;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: none;
 }
 
 :root[data-theme="dark"] .menubar-popover[data-material="glass"] header h1,
@@ -392,6 +396,70 @@ html[data-surface="menubar"][data-popover-glass-window="true"] .menubar-popover,
   background: var(--mb-danger-bg);
   border-color: var(--mb-danger-border);
   color: var(--mb-danger-fg);
+}
+
+.menubar-header-capsule {
+  background: var(--mb-pill-bg);
+  border: 1px solid var(--mb-pill-border);
+  color: var(--mb-ink);
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.menubar-header-capsule.is-open {
+  border-color: color-mix(in srgb, var(--mb-ink) 35%, transparent);
+}
+
+.menubar-header-capsule-divider {
+  background: var(--mb-divider);
+}
+
+.menubar-header-capsule-segment {
+  background: transparent;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.menubar-header-capsule-segment:hover:not(:disabled) {
+  background: var(--mb-pill-hover);
+}
+
+.menubar-header-capsule.is-open .menubar-header-capsule-segment:not(.menubar-pill-warning) {
+  background: var(--mb-pill-hover);
+  color: var(--mb-ink);
+}
+
+.menubar-header-capsule-segment.menubar-pill-warning {
+  background: var(--mb-waiting-bg);
+  color: var(--mb-waiting-fg);
+}
+
+.menubar-header-capsule-segment.menubar-pill-warning:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mb-waiting-bg) 88%, var(--mb-waiting-border));
+}
+
+.menubar-primary-button {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border: 1px solid transparent;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.menubar-primary-button:hover:not(:disabled) {
+  background: var(--mb-primary-hover);
+}
+
+.menubar-primary-button:disabled {
+  background: var(--mb-disabled-bg);
+  color: var(--mb-disabled-fg);
+  border-color: var(--mb-disabled-border);
+  cursor: not-allowed;
+  opacity: 1;
 }
 
 .menubar-menu {

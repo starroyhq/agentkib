@@ -5,18 +5,186 @@ import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 
 import { cn } from "cn";
 import { ChevronRightIcon, CheckIcon } from "lucide-react";
-import { useUiSurface, type UiSurface } from "./config";
+import {
+  useUiNativeActionMenu,
+  useUiSurface,
+  type UiNativeActionMenuSource,
+  type UiSurface,
+} from "./config";
+import { collectStagedNativeMenuItems } from "./native-menu-staging";
 
-function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
-  return <MenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
+const CAPABILITY_SNAPSHOT_WAIT_MS = 120;
+
+interface NativeMenuSessionContextValue {
+  source: UiNativeActionMenuSource;
+  isOpen: boolean;
+  triggerRef: React.MutableRefObject<HTMLElement | null>;
+  registerAction: (id: string, handler: () => void) => () => void;
+  getAction: (id: string) => (() => void) | undefined;
+  closeMenu: () => void;
+}
+
+const NativeMenuSessionContext = React.createContext<NativeMenuSessionContextValue | null>(null);
+const NativeMenuStagingContext = React.createContext(false);
+const NativeRadioGroupContext = React.createContext<{
+  value?: unknown;
+  onValueChange?: (value: never, eventDetails: never) => void;
+} | null>(null);
+
+function assignRef<T>(ref: React.Ref<T> | undefined, value: T | null): void {
+  if (!ref) return;
+  if (typeof ref === "function") ref(value);
+  else (ref as React.MutableRefObject<T | null>).current = value;
+}
+
+function resolveAnchorCoordinates(
+  anchor: MenuPrimitive.Positioner.Props["anchor"],
+  triggerEl: HTMLElement | null,
+  side: MenuPrimitive.Positioner.Props["side"],
+): { x?: number; y?: number } {
+  let rect: Pick<DOMRectReadOnly, "left" | "top" | "bottom" | "width" | "height"> | undefined;
+  const candidate =
+    typeof anchor === "function"
+      ? anchor()
+      : anchor && typeof anchor === "object" && "current" in anchor
+        ? anchor.current
+        : anchor;
+  if (candidate && typeof candidate === "object" && "getBoundingClientRect" in candidate) {
+    rect = candidate.getBoundingClientRect();
+  } else if (triggerEl) {
+    rect = triggerEl.getBoundingClientRect();
+  }
+  if (!rect) return {};
+  if (rect.width === 0 && rect.height === 0) {
+    return { x: Math.round(rect.left), y: Math.round(rect.top) };
+  }
+  return {
+    x: Math.round(rect.left),
+    y: Math.round(side === "top" ? rect.top - 4 : rect.bottom + 4),
+  };
+}
+
+function DropdownMenu({
+  open,
+  defaultOpen,
+  onOpenChange,
+  nativeMenu = true,
+  ...props
+}: MenuPrimitive.Root.Props & {
+  /** Set to false on rich custom pickers that must stay in-DOM even when macOS 26 NSMenu is active. */
+  nativeMenu?: boolean;
+}) {
+  const nativeSource = useUiNativeActionMenu();
+  const useNative = nativeMenu !== false && nativeSource !== undefined;
+  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(Boolean(defaultOpen));
+  const triggerRef = React.useRef<HTMLElement | null>(null);
+  const actionsRef = React.useRef(new Map<string, () => void>());
+
+  const isControlled = open !== undefined;
+  const isOpen = isControlled ? Boolean(open) : uncontrolledOpen;
+
+  const setNativeOpen = React.useCallback(
+    (
+      next: boolean,
+      eventDetails?: Parameters<NonNullable<MenuPrimitive.Root.Props["onOpenChange"]>>[1],
+    ) => {
+      if (!isControlled) setUncontrolledOpen(next);
+      onOpenChange?.(
+        next,
+        (eventDetails ?? {
+          reason: "none",
+          event: new Event("change"),
+          cancel: () => undefined,
+          allowPropagation: () => undefined,
+          isCanceled: false,
+          isPropagationAllowed: false,
+        }) as never,
+      );
+    },
+    [isControlled, onOpenChange],
+  );
+
+  const registerAction = React.useCallback((id: string, handler: () => void) => {
+    actionsRef.current.set(id, handler);
+    return () => {
+      if (actionsRef.current.get(id) === handler) {
+        actionsRef.current.delete(id);
+      }
+    };
+  }, []);
+
+  const getAction = React.useCallback((id: string) => actionsRef.current.get(id), []);
+  const closeMenu = React.useCallback(() => setNativeOpen(false), [setNativeOpen]);
+
+  const sessionValue = React.useMemo<NativeMenuSessionContextValue | null>(
+    () =>
+      useNative && nativeSource
+        ? {
+            source: nativeSource,
+            isOpen,
+            triggerRef,
+            registerAction,
+            getAction,
+            closeMenu,
+          }
+        : null,
+    [useNative, nativeSource, isOpen, registerAction, getAction, closeMenu],
+  );
+
+  if (!useNative) {
+    return (
+      <NativeMenuSessionContext value={null}>
+        <MenuPrimitive.Root
+          data-slot="dropdown-menu"
+          open={open}
+          defaultOpen={defaultOpen}
+          onOpenChange={onOpenChange}
+          {...props}
+        />
+      </NativeMenuSessionContext>
+    );
+  }
+
+  return (
+    <NativeMenuSessionContext value={sessionValue}>
+      <MenuPrimitive.Root
+        data-slot="dropdown-menu"
+        open={false}
+        onOpenChange={(next, details) => {
+          if (next) setNativeOpen(true, details);
+        }}
+        {...props}
+      />
+    </NativeMenuSessionContext>
+  );
 }
 
 function DropdownMenuPortal({ ...props }: MenuPrimitive.Portal.Props) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) return <>{props.children}</>;
   return <MenuPrimitive.Portal data-slot="dropdown-menu-portal" {...props} />;
 }
 
-function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
-  return <MenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
+function DropdownMenuTrigger({
+  ref,
+  ...props
+}: MenuPrimitive.Trigger.Props & { ref?: React.Ref<HTMLButtonElement> }) {
+  const nativeSession = React.useContext(NativeMenuSessionContext);
+  const mergedRef = React.useCallback(
+    (node: HTMLButtonElement | null) => {
+      assignRef(ref, node);
+      if (nativeSession) nativeSession.triggerRef.current = node;
+    },
+    [ref, nativeSession],
+  );
+  return (
+    <MenuPrimitive.Trigger
+      ref={mergedRef}
+      data-slot="dropdown-menu-trigger"
+      aria-expanded={nativeSession ? nativeSession.isOpen : undefined}
+      {...props}
+    />
+  );
 }
 
 function DropdownMenuContent({
@@ -28,6 +196,8 @@ function DropdownMenuContent({
   className,
   positionerClassName,
   surface,
+  finalFocus,
+  children,
   ...props
 }: MenuPrimitive.Popup.Props &
   Pick<
@@ -38,6 +208,126 @@ function DropdownMenuContent({
     surface?: UiSurface;
   }) {
   const resolvedSurface = useUiSurface(surface);
+  const nativeSession = React.useContext(NativeMenuSessionContext);
+  const inStaging = React.useContext(NativeMenuStagingContext);
+  const stagingRef = React.useRef<HTMLDivElement | null>(null);
+  const popupActiveRef = React.useRef(false);
+  const anchorRef = React.useRef(anchor);
+  anchorRef.current = anchor;
+  const sideRef = React.useRef(side);
+  sideRef.current = side;
+  const finalFocusRef = React.useRef(finalFocus);
+  finalFocusRef.current = finalFocus;
+
+  React.useEffect(() => {
+    if (!nativeSession || !nativeSession.isOpen || inStaging) return;
+    if (popupActiveRef.current) return;
+    const container = stagingRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+    popupActiveRef.current = true;
+
+    const waitIfBusy = (): Promise<void> => {
+      if (!container.querySelector('[data-busy="true"]')) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          observer.disconnect();
+          resolve();
+        };
+        const observer = new MutationObserver(() => {
+          if (!container.querySelector('[data-busy="true"]')) finish();
+        });
+        observer.observe(container, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["data-busy", "data-disabled"],
+        });
+        const timer = setTimeout(finish, CAPABILITY_SNAPSHOT_WAIT_MS);
+      });
+    };
+
+    void (async () => {
+      await waitIfBusy();
+      if (cancelled || !stagingRef.current) {
+        popupActiveRef.current = false;
+        return;
+      }
+      const { items } = await collectStagedNativeMenuItems(stagingRef.current);
+      if (cancelled) {
+        popupActiveRef.current = false;
+        return;
+      }
+      if (items.length === 0) {
+        popupActiveRef.current = false;
+        nativeSession.closeMenu();
+        return;
+      }
+      const coords = resolveAnchorCoordinates(
+        anchorRef.current,
+        nativeSession.triggerRef.current,
+        sideRef.current,
+      );
+      let selectedId: string | null = null;
+      try {
+        selectedId = await nativeSession.source.popup({
+          items,
+          ...coords,
+        });
+      } catch {
+        selectedId = null;
+      }
+      popupActiveRef.current = false;
+      if (cancelled) return;
+      if (selectedId) {
+        nativeSession.getAction(selectedId)?.();
+      }
+      nativeSession.closeMenu();
+      queueMicrotask(() => {
+        const focusProp = finalFocusRef.current;
+        if (typeof focusProp === "function") {
+          const target = focusProp("menu" as never);
+          if (target instanceof HTMLElement) {
+            target.focus({ preventScroll: true });
+          } else if (
+            target === true &&
+            selectedId === null &&
+            document.activeElement === document.body
+          ) {
+            nativeSession.triggerRef.current?.focus({ preventScroll: true });
+          }
+        } else if (focusProp && typeof focusProp === "object" && "current" in focusProp) {
+          focusProp.current?.focus({ preventScroll: true });
+        }
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      popupActiveRef.current = false;
+    };
+  }, [nativeSession, nativeSession?.isOpen, inStaging]);
+
+  if (inStaging) {
+    return <div data-native-menu="sub-content">{children}</div>;
+  }
+
+  if (nativeSession && resolvedSurface !== "web") {
+    if (!nativeSession.isOpen) return null;
+    return (
+      <NativeMenuStagingContext value={true}>
+        <div ref={stagingRef} hidden aria-hidden="true" data-native-menu-staging="">
+          {children}
+        </div>
+      </NativeMenuStagingContext>
+    );
+  }
+
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner
@@ -50,6 +340,7 @@ function DropdownMenuContent({
       >
         <MenuPrimitive.Popup
           data-slot="dropdown-menu-content"
+          finalFocus={finalFocus}
           className={cn(
             resolvedSurface === "web"
               ? "z-50 max-h-(--available-height) w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95"
@@ -57,13 +348,17 @@ function DropdownMenuContent({
             className,
           )}
           {...props}
-        />
+        >
+          {children}
+        </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
   );
 }
 
 function DropdownMenuGroup({ ...props }: MenuPrimitive.Group.Props) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) return <div>{props.children}</div>;
   return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />;
 }
 
@@ -74,6 +369,10 @@ function DropdownMenuLabel({
 }: MenuPrimitive.GroupLabel.Props & {
   inset?: boolean;
 }) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) {
+    return <div data-native-menu="label">{props.children}</div>;
+  }
   return (
     <MenuPrimitive.GroupLabel
       data-slot="dropdown-menu-label"
@@ -91,41 +390,99 @@ function DropdownMenuItem({
   className,
   inset,
   variant = "default",
+  disabled,
+  onClick,
+  children,
   ...props
 }: MenuPrimitive.Item.Props & {
   inset?: boolean;
   variant?: "default" | "destructive";
 }) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  const nativeSession = React.useContext(NativeMenuSessionContext);
+  const itemId = React.useId();
+  const onClickRef = React.useRef(onClick);
+  onClickRef.current = onClick;
+  const disabledRef = React.useRef(disabled);
+  disabledRef.current = disabled;
+
+  React.useEffect(() => {
+    if (!staging || !nativeSession) return;
+    return nativeSession.registerAction(itemId, () => {
+      if (disabledRef.current) return;
+      const syntheticEvent = {
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+        defaultPrevented: false,
+        currentTarget: nativeSession.triggerRef.current,
+        target: nativeSession.triggerRef.current,
+      };
+      onClickRef.current?.(syntheticEvent as never);
+    });
+  }, [staging, nativeSession, itemId]);
+
+  if (staging) {
+    const busy = Boolean((props as { "aria-busy"?: boolean })["aria-busy"]);
+    const shortcut = (props as { "data-shortcut"?: string })["data-shortcut"];
+    return (
+      <div
+        data-native-menu="item"
+        data-item-id={itemId}
+        data-disabled={disabled ? "true" : undefined}
+        data-busy={busy ? "true" : undefined}
+        data-shortcut={shortcut}
+      >
+        {children}
+      </div>
+    );
+  }
+
   return (
     <MenuPrimitive.Item
       data-slot="dropdown-menu-item"
       data-inset={inset}
       data-variant={variant}
+      disabled={disabled}
+      onClick={onClick}
       className={cn(
         "group/dropdown-menu-item relative flex cursor-default items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-inset:pl-7 data-[variant=destructive]:text-destructive-text data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive-text dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 data-[variant=destructive]:*:[svg]:text-destructive-icon",
         className,
       )}
       {...props}
-    />
+    >
+      {children}
+    </MenuPrimitive.Item>
   );
 }
 
 function DropdownMenuSub({ ...props }: MenuPrimitive.SubmenuRoot.Props) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) return <div data-native-menu="submenu">{props.children}</div>;
   return <MenuPrimitive.SubmenuRoot data-slot="dropdown-menu-sub" {...props} />;
 }
 
 function DropdownMenuSubTrigger({
   className,
   inset,
+  disabled,
   children,
   ...props
 }: MenuPrimitive.SubmenuTrigger.Props & {
   inset?: boolean;
 }) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) {
+    return (
+      <div data-native-menu="sub-trigger" data-disabled={disabled ? "true" : undefined}>
+        {children}
+      </div>
+    );
+  }
   return (
     <MenuPrimitive.SubmenuTrigger
       data-slot="dropdown-menu-sub-trigger"
       data-inset={inset}
+      disabled={disabled}
       className={cn(
         "flex cursor-default items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-inset:pl-7 data-popup-open:bg-accent data-popup-open:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,
@@ -146,6 +503,10 @@ function DropdownMenuSubContent({
   className,
   ...props
 }: React.ComponentProps<typeof DropdownMenuContent>) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) {
+    return <div data-native-menu="sub-content">{props.children}</div>;
+  }
   return (
     <DropdownMenuContent
       data-slot="dropdown-menu-sub-content"
@@ -166,15 +527,66 @@ function DropdownMenuCheckboxItem({
   className,
   children,
   checked,
+  disabled,
+  onCheckedChange,
+  onClick,
   inset,
   ...props
 }: MenuPrimitive.CheckboxItem.Props & {
   inset?: boolean;
 }) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  const nativeSession = React.useContext(NativeMenuSessionContext);
+  const itemId = React.useId();
+  const checkedRef = React.useRef(checked);
+  checkedRef.current = checked;
+  const onCheckedChangeRef = React.useRef(onCheckedChange);
+  onCheckedChangeRef.current = onCheckedChange;
+  const onClickRef = React.useRef(onClick);
+  onClickRef.current = onClick;
+  const disabledRef = React.useRef(disabled);
+  disabledRef.current = disabled;
+
+  React.useEffect(() => {
+    if (!staging || !nativeSession) return;
+    return nativeSession.registerAction(itemId, () => {
+      if (disabledRef.current) return;
+      const syntheticEvent = {
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      };
+      onClickRef.current?.(syntheticEvent as never);
+      onCheckedChangeRef.current?.(!checkedRef.current, {
+        reason: "item-press",
+        event: new Event("click"),
+        cancel: () => undefined,
+        allowPropagation: () => undefined,
+        isCanceled: false,
+        isPropagationAllowed: false,
+      } as never);
+    });
+  }, [staging, nativeSession, itemId]);
+
+  if (staging) {
+    return (
+      <div
+        data-native-menu="checkbox"
+        data-item-id={itemId}
+        data-checked={checked ? "true" : undefined}
+        data-disabled={disabled ? "true" : undefined}
+      >
+        {children}
+      </div>
+    );
+  }
+
   return (
     <MenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
       data-inset={inset}
+      disabled={disabled}
+      onCheckedChange={onCheckedChange}
+      onClick={onClick}
       className={cn(
         "relative flex cursor-default items-center gap-1.5 rounded-md py-1 pr-8 pl-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground focus:**:text-accent-foreground data-inset:pl-7 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,
@@ -195,22 +607,104 @@ function DropdownMenuCheckboxItem({
   );
 }
 
-function DropdownMenuRadioGroup({ ...props }: MenuPrimitive.RadioGroup.Props) {
-  return <MenuPrimitive.RadioGroup data-slot="dropdown-menu-radio-group" {...props} />;
+function DropdownMenuRadioGroup({
+  value,
+  onValueChange,
+  children,
+  ...props
+}: MenuPrimitive.RadioGroup.Props) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) {
+    return (
+      <NativeRadioGroupContext
+        value={{
+          value,
+          onValueChange: onValueChange as never,
+        }}
+      >
+        <div>{children}</div>
+      </NativeRadioGroupContext>
+    );
+  }
+  return (
+    <MenuPrimitive.RadioGroup
+      data-slot="dropdown-menu-radio-group"
+      value={value}
+      onValueChange={onValueChange}
+      {...props}
+    >
+      {children}
+    </MenuPrimitive.RadioGroup>
+  );
 }
 
 function DropdownMenuRadioItem({
   className,
   children,
+  value,
+  disabled,
+  onClick,
   inset,
   ...props
 }: MenuPrimitive.RadioItem.Props & {
   inset?: boolean;
 }) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  const nativeSession = React.useContext(NativeMenuSessionContext);
+  const radioGroup = React.useContext(NativeRadioGroupContext);
+  const itemId = React.useId();
+  const radioRef = React.useRef(radioGroup);
+  radioRef.current = radioGroup;
+  const valueRef = React.useRef(value);
+  valueRef.current = value;
+  const onClickRef = React.useRef(onClick);
+  onClickRef.current = onClick;
+  const disabledRef = React.useRef(disabled);
+  disabledRef.current = disabled;
+
+  React.useEffect(() => {
+    if (!staging || !nativeSession) return;
+    return nativeSession.registerAction(itemId, () => {
+      if (disabledRef.current) return;
+      onClickRef.current?.({
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      } as never);
+      radioRef.current?.onValueChange?.(
+        valueRef.current as never,
+        {
+          reason: "item-press",
+          event: new Event("click"),
+          cancel: () => undefined,
+          allowPropagation: () => undefined,
+          isCanceled: false,
+          isPropagationAllowed: false,
+        } as never,
+      );
+    });
+  }, [staging, nativeSession, itemId]);
+
+  if (staging) {
+    const isChecked = radioGroup !== null && radioGroup.value === value;
+    return (
+      <div
+        data-native-menu="checkbox"
+        data-item-id={itemId}
+        data-checked={isChecked ? "true" : undefined}
+        data-disabled={disabled ? "true" : undefined}
+      >
+        {children}
+      </div>
+    );
+  }
+
   return (
     <MenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
       data-inset={inset}
+      value={value}
+      disabled={disabled}
+      onClick={onClick}
       className={cn(
         "relative flex cursor-default items-center gap-1.5 rounded-md py-1 pr-8 pl-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground focus:**:text-accent-foreground data-inset:pl-7 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,
@@ -231,6 +725,8 @@ function DropdownMenuRadioItem({
 }
 
 function DropdownMenuSeparator({ className, ...props }: MenuPrimitive.Separator.Props) {
+  const staging = React.useContext(NativeMenuStagingContext);
+  if (staging) return <div data-native-menu="separator" />;
   return (
     <MenuPrimitive.Separator
       data-slot="dropdown-menu-separator"

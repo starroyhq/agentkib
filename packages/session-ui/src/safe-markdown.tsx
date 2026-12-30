@@ -167,6 +167,41 @@ function WebLink({ url, children }: { url: URL; children: ReactNode }) {
   );
   if (platform?.kind !== "desktop" || !open) return anchor;
   const copy = livePreviewCopy(normalizeLocale(locale));
+  const nativePopup = platform?.desktop?.popupActionMenu;
+  if (nativePopup) {
+    return (
+      <a
+        href={url.href}
+        target="_blank"
+        rel="noreferrer noopener"
+        onClick={click}
+        onAuxClick={click}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          const canCopy = Boolean(navigator.clipboard?.writeText);
+          void nativePopup({
+            x: event.clientX,
+            y: event.clientY,
+            items: [
+              ...(actions?.canPreviewWeb
+                ? [{ id: "panel", label: copy.openInPanel, symbol: "sidebar.right" }]
+                : []),
+              { id: "external", label: copy.external, symbol: "arrow.up.right.square" },
+              ...(canCopy ? [{ id: "copy", label: copy.copyAddress, symbol: "doc.on.doc" }] : []),
+            ],
+          }).then((chosen) => {
+            if (chosen === "panel") open(url, "panel");
+            else if (chosen === "external") open(url, "external");
+            else if (chosen === "copy") {
+              void navigator.clipboard.writeText(url.href).catch(() => undefined);
+            }
+          });
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   const item = "cursor-default rounded px-2 py-1.5 outline-none data-highlighted:bg-accent";
   return (
     <ContextMenu.Root>

@@ -40,6 +40,7 @@ import {
 } from "@agentkib/ui/dropdown-menu";
 import { Input } from "@agentkib/ui/input";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
+import { useLiquidGlass } from "@/core/liquid-glass";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { displaySessionTitle } from "@/features/workspace/session-title";
@@ -138,6 +139,7 @@ export function SessionRowMenu({
   onOpenLeadPanel?: (targetSessionId: string) => void;
 }) {
   const { locale, tr } = useI18n();
+  const liquidGlass = useLiquidGlass();
   const copy = sessionCopy[locale];
   const dialogs = useAppDialogs();
   const windowConversation = useDesktopConversationWindow();
@@ -310,6 +312,7 @@ export function SessionRowMenu({
         RenameDialog={RenameDialog}
         RenameFooter={DialogFooter}
         DeleteDialog={DeleteDialog}
+        prewarmOnHover={liquidGlass.active}
         errorMessage={(_, code) => sessionReason(locale, code).text}
         onArchiveError={(description) => dialogs.notify({ description })}
         onChanged={onChanged}

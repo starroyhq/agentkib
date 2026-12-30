@@ -150,9 +150,11 @@ export function useMenuBarRemote(
 /** Compact header status capsule: green dot + device count when ready, amber pill when interrupted. */
 export function MenuBarRemotePill({
   remote,
+  segmented = false,
   onClick,
 }: {
   remote: MenuBarRemoteState;
+  segmented?: boolean;
   onClick: () => void;
 }) {
   const { tr } = useI18n();
@@ -163,7 +165,9 @@ export function MenuBarRemotePill({
       size="content"
       aria-label={`${tr("menubar.remote")} · ${remote.summaryText}`}
       className={cn(
-        "menubar-pill inline-flex h-7 max-w-[5.5rem] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        segmented
+          ? "menubar-header-capsule-segment inline-flex h-full max-w-[5.5rem] shrink-0 items-center gap-1.5 rounded-none pl-2.5 pr-2 text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+          : "menubar-pill inline-flex h-7 max-w-[5.5rem] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
         remote.interrupted && "menubar-pill-warning",
       )}
       onClick={onClick}

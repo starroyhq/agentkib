@@ -260,6 +260,34 @@ export type PopoverMaterial = "glass" | "vibrancy" | "acrylic" | "solid";
 /** Continuous corner radius shared by macOS 26 NSGlassEffectView and Tier 1 popover CSS. */
 export const POPOVER_GLASS_CORNER_RADIUS = 24;
 
+export interface LiquidGlassSettings {
+  /** True only on macOS Tahoe 26.0+ where native AppKit Liquid Glass is available. */
+  supported: boolean;
+  /** Stored user preference (defaults to true on macOS 26+, false on other systems). */
+  enabled: boolean;
+  /** True when supported, enabled, and not suppressed by OS accessibility or GPU recovery. */
+  active: boolean;
+}
+
+export interface NativeActionMenuItem {
+  type?: "normal" | "separator" | "checkbox" | "submenu";
+  id?: string;
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  accelerator?: string;
+  symbol?: string;
+  iconDataUrl?: string;
+  submenu?: NativeActionMenuItem[];
+}
+
+export interface NativeActionMenuRequest {
+  items: NativeActionMenuItem[];
+  x?: number;
+  y?: number;
+  positioningItem?: number;
+}
+
 export interface DesktopApi {
   paths: { displayContext(): Promise<{ homeDirectory: string }> };
   diagnostics: { exportReport(): Promise<void> };
@@ -289,6 +317,9 @@ export interface DesktopApi {
     onThemeChanged(listener: (theme: EffectiveTheme) => void): DesktopEventUnsubscribe;
     onPopoverMaterialChanged?(
       listener: (material: PopoverMaterial) => void,
+    ): DesktopEventUnsubscribe;
+    onLiquidGlassChanged?(
+      listener: (settings: LiquidGlassSettings) => void,
     ): DesktopEventUnsubscribe;
     onRefreshState(listener: (status: RefreshJobStatus) => void): DesktopEventUnsubscribe;
     onSkillSyncState(
@@ -534,6 +565,12 @@ export interface DesktopApi {
     setPopoverHeight(height: number): Promise<void>;
     /** Current native material mode applied to the menu bar popover window. */
     popoverMaterial?(): Promise<PopoverMaterial>;
+    /** Reads macOS 26+ Liquid Glass (Beta) support, stored preference, and active status. */
+    liquidGlass?(): Promise<LiquidGlassSettings>;
+    /** Updates the user's Liquid Glass (Beta) preference on supported macOS 26+ hosts. */
+    setLiquidGlass?(enabled: boolean): Promise<LiquidGlassSettings>;
+    /** Opens a native OS action menu (macOS NSMenu) and resolves with the chosen item id or null. */
+    popupActionMenu?(request: NativeActionMenuRequest): Promise<string | null>;
     hideWindow(): Promise<void>;
     quit(decision?: QuitWorkDecision): Promise<void>;
     cancelQuit(ticket: string): Promise<void>;

@@ -18,6 +18,7 @@ import {
   type Rectangle,
   type WebContents,
 } from "electron";
+import type { LiquidGlassSettings } from "../api";
 import type { AppMenuCommand, AppNavigationRequest, SupportedLocale } from "../../src/core/types";
 import {
   RUNNING_FRAMES,
@@ -31,12 +32,21 @@ import {
 } from "./tray-icon-images";
 import { translateNativeShell } from "./native-shell-copy";
 import {
-  createMacMenubarGlassBridge,
-  currentSystemVersion,
-  isMacOS26GlassVersion,
   POPOVER_GLASS_CORNER_RADIUS,
-  type MacMenubarGlassBridge,
-} from "./menubar-glass-platform";
+  WINDOWS_ACRYLIC_ENABLED,
+  createLiquidGlassPreferencesStore,
+  createMacWindowGlassBridge,
+  currentSystemVersion,
+  floatingWindowKind,
+  floatingWindowMaterialOptions,
+  isMacOS26GlassVersion,
+  isWindows11AcrylicSupported,
+  resolveFloatingWindowMaterial,
+  type FloatingWindowKind,
+  type FloatingWindowMaterial,
+  type LiquidGlassPreferencesStore,
+  type MacWindowGlassBridge,
+} from "./floating-glass-window";
 import { IDLE_TRAY_STATUS, type TraySessionStatus } from "./tray-sessions";
 
 const POPOVER_WIDTH = 360;
@@ -46,66 +56,15 @@ const POPOVER_DEFAULT_HEIGHT = 320;
 const POPOVER_SOLID_BG_LIGHT = "#ffffff";
 const POPOVER_SOLID_BG_DARK = "#16181d";
 /** Native surface material applied to the menu bar popover window. */
-export type PopoverMaterial = "glass" | "vibrancy" | "acrylic" | "solid";
+export type PopoverMaterial = FloatingWindowMaterial;
 
-type PopoverWindowKind = "glass" | "standard";
+type PopoverWindowKind = FloatingWindowKind;
 
-function popoverWindowKind(material: PopoverMaterial): PopoverWindowKind {
-  return material === "glass" ? "glass" : "standard";
-}
+const popoverWindowKind = floatingWindowKind;
 
-/**
- * Keeps Windows on solid D22 backgrounds until frameless Acrylic is verified on a real
- * Windows 11 22H2+ interactive desktop; flip to `true` after real-machine verification.
- */
-export const WINDOWS_ACRYLIC_ENABLED = false;
+export { WINDOWS_ACRYLIC_ENABLED, isWindows11AcrylicSupported };
 
-/** Windows 11 22H2 (build 22621+) is required for Electron's acrylic backgroundMaterial. */
-export function isWindows11AcrylicSupported(release: string): boolean {
-  const [major = 0, _minor = 0, build = 0] = release
-    .split(".")
-    .map((part) => Number.parseInt(part, 10));
-  return major > 10 || (major === 10 && build >= 22621);
-}
-
-/**
- * Chooses the native material tier for the popover (macOS / Windows only; Linux has no popover),
- * stepping down to solid on GPU process crash, a11y flags, or when Windows Acrylic is gated off.
- */
-export function resolvePopoverMaterial(options: {
-  platform: NodeJS.Platform;
-  osRelease: string;
-  systemVersion?: string;
-  reducedTransparency: boolean;
-  highContrast: boolean;
-  forcedColors: boolean;
-  gpuCrashed?: boolean;
-  glassAvailable?: boolean;
-  windowsAcrylicEnabled?: boolean;
-}): PopoverMaterial {
-  if (
-    options.gpuCrashed ||
-    options.reducedTransparency ||
-    options.highContrast ||
-    options.forcedColors
-  ) {
-    return "solid";
-  }
-  if (options.platform === "darwin") {
-    if (options.glassAvailable && isMacOS26GlassVersion(options.systemVersion ?? "")) {
-      return "glass";
-    }
-    return "vibrancy";
-  }
-  if (
-    options.platform === "win32" &&
-    (options.windowsAcrylicEnabled ?? WINDOWS_ACRYLIC_ENABLED) &&
-    isWindows11AcrylicSupported(options.osRelease)
-  ) {
-    return "acrylic";
-  }
-  return "solid";
-}
+export const resolvePopoverMaterial = resolveFloatingWindowMaterial;
 
 /** Gap between the popover and the macOS menu bar (6 px) or Windows taskbar (8 px). */
 export function popoverGap(platform: NodeJS.Platform): number {
@@ -132,7 +91,9 @@ interface NativeShellOptions {
   /** Overrides `WINDOWS_ACRYLIC_ENABLED` for testing the preserved Windows 11 Acrylic path. */
   windowsAcrylicEnabled?: boolean;
   /** Overrides macOS 26 native Liquid Glass bridge for tests. */
-  menubarGlass?: MacMenubarGlassBridge;
+  menubarGlass?: MacWindowGlassBridge;
+  /** Overrides Liquid Glass preference storage for tests. */
+  liquidGlassPreferences?: LiquidGlassPreferencesStore;
   /** Overrides `process.getSystemVersion()` for tests. */
   systemVersion?: () => string;
 }
@@ -145,7 +106,8 @@ interface TrayImages {
 
 export class ElectronNativeShell {
   readonly #options: NativeShellOptions;
-  readonly #glass: MacMenubarGlassBridge;
+  readonly #glass: MacWindowGlassBridge;
+  readonly #liquidGlassPrefs: LiquidGlassPreferencesStore;
   readonly #systemVersion: () => string;
   #locale: SupportedLocale;
   #tray: Tray | undefined;
@@ -165,11 +127,13 @@ export class ElectronNativeShell {
   #popoverSolidDark: boolean | undefined;
   #glassFailed = false;
   #gpuCrashed = false;
+  #lastLiquidGlassSettings: LiquidGlassSettings | undefined;
   #destroyed = false;
   #listeningNativeTheme = false;
   #listeningChildProcessGone = false;
   readonly #onNativeThemeUpdated = () => {
     this.syncPopoverAppearance();
+    this.#broadcastLiquidGlassSettings();
   };
   readonly #onChildProcessGone = (_event: ElectronEvent, details: Details) => {
     if (details?.type !== "GPU" || this.#gpuCrashed) return;
@@ -177,9 +141,11 @@ export class ElectronNativeShell {
     if (this.#popoverKind === "glass") {
       // A transparent glass window cannot turn opaque in place after a GPU crash.
       this.#destroyPopoverWindow();
+      this.#broadcastLiquidGlassSettings();
       return;
     }
     this.syncPopoverAppearance();
+    this.#broadcastLiquidGlassSettings();
   };
 
   constructor(options: NativeShellOptions) {
@@ -187,10 +153,12 @@ export class ElectronNativeShell {
     this.#locale = options.locale;
     this.#systemVersion = options.systemVersion ?? currentSystemVersion;
     this.#glass =
-      options.menubarGlass ?? createMacMenubarGlassBridge({ systemVersion: this.#systemVersion });
+      options.menubarGlass ?? createMacWindowGlassBridge({ systemVersion: this.#systemVersion });
+    this.#liquidGlassPrefs = options.liquidGlassPreferences ?? createLiquidGlassPreferencesStore();
   }
 
   create(): void {
+    this.#lastLiquidGlassSettings = this.liquidGlassSettings();
     this.#installApplicationMenu();
     this.#createTray();
     if (!this.#listeningNativeTheme && typeof nativeTheme.on === "function") {
@@ -203,13 +171,55 @@ export class ElectronNativeShell {
     }
   }
 
-  popoverMaterial(): PopoverMaterial {
-    const systemVersion = this.#systemVersion();
-    const glassEligible =
+  #isLiquidGlassSupported(): boolean {
+    return (
       process.platform === "darwin" &&
       !this.#glassFailed &&
-      isMacOS26GlassVersion(systemVersion) &&
-      this.#glass.isEligible();
+      isMacOS26GlassVersion(this.#systemVersion()) &&
+      this.#glass.isEligible()
+    );
+  }
+
+  liquidGlassSettings(): LiquidGlassSettings {
+    return this.#liquidGlassPrefs.resolve({
+      supported: this.#isLiquidGlassSupported(),
+      reducedTransparency: Boolean(nativeTheme.prefersReducedTransparency),
+      highContrast: Boolean(nativeTheme.shouldUseHighContrastColors),
+      forcedColors: Boolean(nativeTheme.inForcedColorsMode),
+      gpuCrashed: this.#gpuCrashed,
+    });
+  }
+
+  setLiquidGlassEnabled(enabled: boolean): LiquidGlassSettings {
+    if (this.#isLiquidGlassSupported()) {
+      this.#liquidGlassPrefs.setEnabled(enabled);
+    }
+    this.syncPopoverAppearance();
+    const next = this.liquidGlassSettings();
+    this.#broadcastLiquidGlassSettings(next);
+    return next;
+  }
+
+  #broadcastLiquidGlassSettings(settings = this.liquidGlassSettings()): void {
+    const prev = this.#lastLiquidGlassSettings;
+    if (
+      prev &&
+      prev.supported === settings.supported &&
+      prev.enabled === settings.enabled &&
+      prev.active === settings.active
+    ) {
+      return;
+    }
+    this.#lastLiquidGlassSettings = settings;
+    const main = this.#options.mainWindow();
+    if (main && !main.isDestroyed()) {
+      main.webContents.send("agentkib:liquid-glass-changed", settings);
+    }
+  }
+
+  popoverMaterial(): PopoverMaterial {
+    const systemVersion = this.#systemVersion();
+    const glassEligible = this.#isLiquidGlassSupported();
     return resolvePopoverMaterial({
       platform: process.platform,
       osRelease: os.release(),
@@ -219,6 +229,7 @@ export class ElectronNativeShell {
       forcedColors: Boolean(nativeTheme.inForcedColorsMode),
       gpuCrashed: this.#gpuCrashed,
       glassAvailable: glassEligible,
+      liquidGlassEnabled: this.#liquidGlassPrefs.isEnabled(),
       windowsAcrylicEnabled: this.#options.windowsAcrylicEnabled,
     });
   }
@@ -772,7 +783,6 @@ export class ElectronNativeShell {
 
     const generation = ++this.#popoverGeneration;
     const dark = Boolean(nativeTheme.shouldUseDarkColors);
-    const solidBackground = dark ? POPOVER_SOLID_BG_DARK : POPOVER_SOLID_BG_LIGHT;
     const popover = new BrowserWindow({
       width: POPOVER_WIDTH,
       height: this.#popoverHeight,
@@ -785,20 +795,12 @@ export class ElectronNativeShell {
       alwaysOnTop: true,
       skipTaskbar: true,
       hasShadow: true,
-      ...(kind === "glass"
-        ? {
-            transparent: true,
-            roundedCorners: false,
-            backgroundColor: "#00000000",
-          }
-        : {
-            roundedCorners: true,
-            backgroundColor: material === "solid" ? solidBackground : "#00000000",
-            ...(material === "vibrancy"
-              ? { vibrancy: "popover" as const, visualEffectState: "active" as const }
-              : {}),
-            ...(material === "acrylic" ? { backgroundMaterial: "acrylic" as const } : {}),
-          }),
+      ...floatingWindowMaterialOptions({
+        material,
+        dark,
+        solidLightBackground: POPOVER_SOLID_BG_LIGHT,
+        solidDarkBackground: POPOVER_SOLID_BG_DARK,
+      }),
       webPreferences: {
         preload: this.#options.preloadPath,
         contextIsolation: true,
@@ -868,6 +870,7 @@ export class ElectronNativeShell {
       const attached = this.#glass.attach(popover, POPOVER_GLASS_CORNER_RADIUS);
       if (!attached) {
         this.#glassFailed = true;
+        this.#broadcastLiquidGlassSettings();
         this.#teardownPopoverWindow();
         return this.#ensurePopoverWindow();
       }

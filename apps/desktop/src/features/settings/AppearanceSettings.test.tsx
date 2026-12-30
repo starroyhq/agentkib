@@ -5,6 +5,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { changeLocale, initializeI18n } from "@/core/i18n";
+import { resetLiquidGlassStoreForTests } from "@/core/liquid-glass";
 import { resolveRuntimeAccentTheme } from "@/core/theme";
 import type { RuntimeInfo } from "@/core/types";
 import { deferred } from "@/test/deferred";
@@ -34,10 +35,14 @@ describe("AppearanceSettings", () => {
   beforeAll(() => initializeI18n("en-US"));
   afterEach(async () => {
     cleanup();
+    resetLiquidGlassStoreForTests();
+    delete (window as { agentkibDesktop?: unknown }).agentkibDesktop;
     await changeLocale("en-US");
   });
   beforeEach(() => {
     vi.clearAllMocks();
+    resetLiquidGlassStoreForTests();
+    delete (window as { agentkibDesktop?: unknown }).agentkibDesktop;
     window.localStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.documentElement.removeAttribute("data-accent-theme");
@@ -183,5 +188,54 @@ describe("AppearanceSettings", () => {
     expect(onChanged).not.toHaveBeenCalled();
     expect(document.documentElement.dataset.accentTheme).toBe("vtron");
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("vtron");
+  });
+
+  it("renders Liquid Glass (Beta) unchecked and disabled on non-macOS 26+ hosts with an info.circle tooltip and zero inline prose", async () => {
+    const user = userEvent.setup();
+    await changeLocale("zh-CN");
+    render(<AppearanceSettings runtime={runtime} onChanged={vi.fn()} />);
+
+    const toggle = screen.getByRole("switch", { name: "Liquid Glass (Beta)" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.hasAttribute("disabled") || toggle.getAttribute("aria-disabled") === "true").toBe(
+      true,
+    );
+    expect(screen.queryByText(/适用于 macOS Tahoe 26/)).toBeNull();
+
+    const infoTrigger = screen.getByRole("button", {
+      name: "适用于 macOS Tahoe 26 及以上版本",
+    });
+    expect(infoTrigger).not.toBeNull();
+    await user.hover(infoTrigger);
+    const tip = await screen.findByText("适用于 macOS Tahoe 26 及以上版本");
+    expect(tip).toBeTruthy();
+    expect(tip.textContent?.endsWith("。")).toBe(false);
+  });
+
+  it("enables Liquid Glass (Beta) by default on macOS 26+ and syncs toggle state to document dataset", async () => {
+    const user = userEvent.setup();
+    let current = { supported: true, enabled: true, active: true };
+    const setLiquidGlass = vi.fn(async (enabled: boolean) => {
+      current = { supported: true, enabled, active: enabled };
+      return current;
+    });
+    (window as { agentkibDesktop?: unknown }).agentkibDesktop = {
+      events: { onLiquidGlassChanged: () => () => undefined },
+      shell: {
+        liquidGlass: vi.fn(async () => current),
+        setLiquidGlass,
+      },
+    };
+
+    render(<AppearanceSettings runtime={runtime} onChanged={vi.fn()} />);
+
+    const toggle = screen.getByRole("switch", { name: "Liquid Glass (Beta)" });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(document.documentElement.dataset.liquidGlass).toBe("true");
+
+    await user.click(toggle);
+    await waitFor(() => expect(setLiquidGlass).toHaveBeenCalledExactlyOnceWith(false));
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(document.documentElement.dataset.liquidGlass).toBeUndefined();
   });
 });

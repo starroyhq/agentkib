@@ -271,11 +271,11 @@ export function ArtifactPanel({
   }, [docked, host, open]);
   if (!open && !retained) return null;
   const reservesWidth = layout === "dock" || layout === "center";
-  const canWiden = open && layout === "dock" && !!width && !alternate;
+  const canWiden = (open || retained) && layout === "dock" && !!width && !alternate;
   const widened = geometry?.widthBeforeWiden !== undefined;
   const toggleWiden = () => {
     const node = panel.current;
-    if (!canWiden || !width || !node || !geometry) return;
+    if (!open || !canWiden || !width || !node || !geometry) return;
     const room = dockAvailableWidth(node);
     if (room <= 0) return;
     const previous = width.current.preferred;

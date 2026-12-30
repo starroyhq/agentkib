@@ -155,6 +155,7 @@ export function SessionDirectory({
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selectedId = creating ? undefined : hub.selected?.id;
   const [openWorkspaceMenuId, setOpenWorkspaceMenuId] = useState<string>();
+  const [workspaceMenuAnchor, setWorkspaceMenuAnchor] = useState<{ x: number; y: number }>();
   const sessionsWithLive = useMemo(
     () =>
       selectedLive
@@ -549,6 +550,7 @@ export function SessionDirectory({
                       showGroupMenu
                         ? (event) => {
                             event.preventDefault();
+                            setWorkspaceMenuAnchor({ x: event.clientX, y: event.clientY });
                             setOpenWorkspaceMenuId(group.id);
                           }
                         : undefined
@@ -631,11 +633,15 @@ export function SessionDirectory({
                           canResetOrder ? () => view.setSessionOrder(group.id, []) : undefined
                         }
                         open={openWorkspaceMenuId === group.id}
-                        onOpenChange={(open) =>
+                        pointerAnchor={
+                          openWorkspaceMenuId === group.id ? workspaceMenuAnchor : undefined
+                        }
+                        onOpenChange={(open) => {
+                          if (!open) setWorkspaceMenuAnchor(undefined);
                           setOpenWorkspaceMenuId((current) =>
                             open ? group.id : current === group.id ? undefined : current,
-                          )
-                        }
+                          );
+                        }}
                         onMenuOpenChange={onMenuOpenChange}
                       />
                     )}

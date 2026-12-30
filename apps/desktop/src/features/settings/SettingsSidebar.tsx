@@ -49,6 +49,7 @@ export const settingsTargets = [
   "notifications-quiet-hours",
   "appearance-mode",
   "appearance-theme",
+  "appearance-liquid-glass",
   "shortcuts-list",
   "shortcuts-actions",
   "discovery-status",
@@ -191,6 +192,12 @@ const searchEntries: Array<{
       "settings.accentTheme.ocean-breeze",
       "settings.accentTheme.sakura",
     ],
+  },
+  {
+    section: "appearance",
+    target: "appearance-liquid-glass",
+    label: "settings.liquidGlass.label",
+    keywords: ["settings.liquidGlass.tooltip"],
   },
   {
     section: "shortcuts",

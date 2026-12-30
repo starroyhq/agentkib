@@ -170,7 +170,8 @@ export function SessionDetailComposerNotices({
       noticeReason,
       hasSeparateBanner,
     });
-  const hideQueueConfirmation = notice === "accepted" && noticeSource === "queue-add";
+  const isQueueConfirmation = notice === "accepted" && noticeSource === "queue-add";
+  const visibleNotice = showNotice && !isQueueConfirmation;
   const bannerClass = "mx-auto w-full max-w-3xl px-3 text-xs leading-5 text-muted-foreground";
   return (
     <>
@@ -180,15 +181,10 @@ export function SessionDetailComposerNotices({
         </p>
       )}
       {interactions}
-      {showNotice && (
+      {visibleNotice && (
         <p
           role="status"
-          data-status-priority={hideQueueConfirmation ? "background" : "primary"}
-          className={
-            hideQueueConfirmation
-              ? "sr-only"
-              : "mx-auto w-full max-w-3xl px-5 py-2 text-xs leading-6 text-muted-foreground"
-          }
+          className="mx-auto w-full max-w-3xl px-5 py-2 text-xs leading-6 text-muted-foreground"
         >
           {noticeText}
         </p>

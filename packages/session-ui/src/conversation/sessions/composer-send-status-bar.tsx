@@ -17,8 +17,8 @@ export function ComposerSendStatusBar({
   const visible = presentation.showBar && (!presentation.delayed || delayedVisible);
   const blockedNotice = presentation.state === "blocked" && presentation.label.trim().length > 0;
 
-  // This slot is icon-only. State text remains available through the semantic label and
-  // the primary control tooltip, but no status copy occupies the composer area.
+  // This slot is icon-only. State text remains available through the primary control tooltip,
+  // but no status copy occupies the composer area.
   if (!visible || !blockedNotice) return null;
 
   return (
@@ -30,8 +30,6 @@ export function ComposerSendStatusBar({
       aria-live="polite"
       aria-atomic="true"
       aria-busy={presentation.showSpinner || undefined}
-      aria-label={presentation.label}
-      title={presentation.label}
       className="flex min-h-6 items-center justify-between gap-2 px-3 pt-0.5 text-xs leading-4"
     >
       <div className="flex min-w-0 items-center gap-1.5">

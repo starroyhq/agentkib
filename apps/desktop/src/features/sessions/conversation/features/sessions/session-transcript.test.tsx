@@ -262,7 +262,7 @@ describe("production transcript identity", () => {
     expect(marker).toHaveTextContent("Completed");
   });
 
-  it("demotes an accepted queue confirmation while the current turn is active", () => {
+  it("does not render an accepted queue confirmation in the composer notice slot", () => {
     render(
       <SessionDetailComposerNotices
         live={{ status: "running", approvals: [], questions: [] }}
@@ -274,10 +274,7 @@ describe("production transcript identity", () => {
       />,
     );
 
-    const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("Queued");
-    expect(status).toHaveClass("sr-only");
-    expect(status).toHaveAttribute("data-status-priority", "background");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("keeps an expanded process and existing rows mounted when another item arrives", () => {

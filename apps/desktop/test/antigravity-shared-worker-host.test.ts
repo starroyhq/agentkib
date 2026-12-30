@@ -306,6 +306,11 @@ function fixture(
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
   let closeAfterHistory = false;
+  // The real-writer fixture must exercise the process probe on every CI host.
+  // AntigravityWriter.supported() is Darwin-only in production, while this
+  // fixture supplies the same isolated process evidence on Linux runners.
+  if (realWriter && process.platform !== "darwin")
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
   const choices = [
     {
       id: "model",

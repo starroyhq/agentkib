@@ -59,10 +59,9 @@ function testWitness(source, witness, callPoint) {
       const boundCallPoint = witness.callPoint;
       return (
         entryPattern.test(body) &&
-        (!witness.operation || operationPattern?.test(body)) &&
-        (!boundCallPoint ||
-          (boundCallPoint.file === callPoint?.file &&
-            boundCallPoint.symbol === callPoint?.symbol)) &&
+        (witness.operation === callPoint?.symbol || operationPattern?.test(body) === true) &&
+        boundCallPoint?.file === callPoint?.file &&
+        boundCallPoint?.symbol === callPoint?.symbol &&
         !localFunction.test(body) &&
         /\b(?:expect|assert)\s*\(/.test(body)
       );
@@ -417,6 +416,23 @@ export function validateCompatWriteRegistry(
       ) {
         errors.push(`${prefix}.${kind}: witness requires file, anchor and entry`);
         continue;
+      }
+      if (typeof witness.operation !== "string" || !witness.operation.trim())
+        errors.push(`${prefix}.${kind}: witness requires operation`);
+      const witnessCallPoint = witness.callPoint;
+      if (
+        !witnessCallPoint ||
+        typeof witnessCallPoint.file !== "string" ||
+        !witnessCallPoint.file ||
+        typeof witnessCallPoint.symbol !== "string" ||
+        !witnessCallPoint.symbol
+      ) {
+        errors.push(`${prefix}.${kind}: witness requires callPoint.file and callPoint.symbol`);
+      } else if (
+        witnessCallPoint.file !== call.file ||
+        witnessCallPoint.symbol !== call.symbol
+      ) {
+        errors.push(`${prefix}.${kind}: witness callPoint must match write-point callPoint`);
       }
       if (!witnessPath.test(witness.file))
         errors.push(`${prefix}.${kind}: witness must be a desktop test`);

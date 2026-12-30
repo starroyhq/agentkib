@@ -159,7 +159,14 @@ function inspectSqlWrites(file: string, source: string) {
             callee.property?.type === "Identifier" &&
             callee.property.name === "run" &&
             memberOf(callee.object, "sql", "Identifier");
-      if (storeCall) {
+      const directActivityWrite =
+        file === "sessions/activity-storage.ts" &&
+        callee?.type === "MemberExpression" &&
+        !callee.computed &&
+        callee.property?.type === "Identifier" &&
+        callee.property.name === "prepare" &&
+        first?.type === "StringLiteral";
+      if (storeCall || directActivityWrite) {
         inspect(first, { ...location, sqlArg: first });
         inspect(rest, location);
         return;

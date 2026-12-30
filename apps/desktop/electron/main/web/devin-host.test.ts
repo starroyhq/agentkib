@@ -377,7 +377,9 @@ it.each([
           expect
             .soft(projected[0]?.availability)
             .toEqual(
-              variantCount > 128 ? { available: false, reason: "model-unverified" } : availability,
+              modelCount > modelLimit || variantCount > 128
+                ? { available: false, reason: "model-unverified" }
+                : availability,
             );
         }
         expect(existing.nextTurnModelAvailability).toEqual(unavailable);

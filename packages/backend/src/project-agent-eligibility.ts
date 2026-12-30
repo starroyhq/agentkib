@@ -29,7 +29,13 @@ export function workerEligibility(
   facts: ProviderRoleFacts,
   live?: Record<string, unknown> | null,
 ): ProjectAgentWorkerEligibility {
-  const { reason, executionSide } = facts;
+  const { executionSide } = facts;
+  const requiresLiveProbe = sessionProviderDeclaration(agent)?.connection?.kind === "acp";
+  const reason =
+    facts.reason ??
+    (requiresLiveProbe && live === undefined && !facts.liveProbeVerified
+      ? codes.workerProbeFailed
+      : undefined);
   const supported = sessionProviderDeclaration(agent)?.projectAgentWorkerActions ?? [];
   const actions: ProjectAgentWorkerEligibility["actions"] = {};
   const enabled: Record<ProjectAgentWorkerAction, boolean> = {

@@ -47,7 +47,7 @@ const kinds = {
 } satisfies Record<ActivityEvent["kind"], number>;
 // This private version has one DDL producer. Exact normalized DDL also covers CHECKs,
 // STRICT, WITHOUT ROWID and generated columns that column metadata alone misses.
-const schema = `CREATE TABLE ${table} (
+const schema = `CREATE TABLE managed_session_activity_v1 (
   owner_key BLOB PRIMARY KEY NOT NULL CHECK(length(owner_key)=32),
   activity_ms INTEGER NOT NULL CHECK(activity_ms>0),
   kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 9),
@@ -153,8 +153,7 @@ export function loadManagedActivity(
   const entries = new Map<string, number>();
   const now = Date.now();
   const select = database.prepare(
-    `SELECT lower(hex(owner_key)) AS key,activity_ms,kind,fact_digest,source_seq FROM ${table}
-      WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))`,
+    "SELECT lower(hex(owner_key)) AS key,activity_ms,kind,fact_digest,source_seq FROM managed_session_activity_v1 WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))",
   );
   select.setReadBigInts(true);
   for (const value of select.iterate(JSON.stringify(keys))) {
@@ -192,7 +191,7 @@ export function saveManagedActivity(
   const identity = ownerKey(dataDir, salt, owner);
   const witness = digest(salt, ["agentkib/activity/v1/fact", identity.toString("hex"), key]);
   const select = database.prepare(
-    `SELECT activity_ms,kind,fact_digest,source_seq FROM ${table} WHERE owner_key=?`,
+    "SELECT activity_ms,kind,fact_digest,source_seq FROM managed_session_activity_v1 WHERE owner_key=?",
   );
   select.setReadBigInts(true);
   const stored = select.get(identity);
@@ -210,14 +209,14 @@ export function saveManagedActivity(
   if (!advance) {
     if (sequence !== undefined)
       database
-        .prepare(`UPDATE ${table} SET source_seq=? WHERE owner_key=?`)
+        .prepare("UPDATE managed_session_activity_v1 SET source_seq=? WHERE owner_key=?")
         .run(sequence, identity);
     return false;
   }
   database
-    .prepare(`INSERT INTO ${table} VALUES(?,?,?,?,?) ON CONFLICT(owner_key) DO UPDATE SET
-      activity_ms=excluded.activity_ms,kind=excluded.kind,fact_digest=excluded.fact_digest,
-      source_seq=COALESCE(excluded.source_seq,source_seq)`)
+    .prepare(
+      "INSERT INTO managed_session_activity_v1 VALUES(?,?,?,?,?) ON CONFLICT(owner_key) DO UPDATE SET activity_ms=excluded.activity_ms,kind=excluded.kind,fact_digest=excluded.fact_digest,source_seq=COALESCE(excluded.source_seq,source_seq)",
+    )
     .run(identity, atMs, kinds[fact.event.kind], witness, sequence ?? null);
   return true;
 }
@@ -256,7 +255,9 @@ export function removeManagedActivityOwners(
   if (!owners.length || !ready(database)) return;
   const keys = owners.map((owner) => ownerKey(dataDir, salt, owner).toString("hex"));
   database
-    .prepare(`DELETE FROM ${table} WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))`)
+    .prepare(
+      "DELETE FROM managed_session_activity_v1 WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))",
+    )
     .run(JSON.stringify(keys));
 }
 
@@ -267,5 +268,7 @@ export function removeManagedActivity(
   owner: ManagedActivityOwner,
 ): void {
   if (ready(database))
-    database.prepare(`DELETE FROM ${table} WHERE owner_key=?`).run(ownerKey(dataDir, salt, owner));
+    database
+      .prepare("DELETE FROM managed_session_activity_v1 WHERE owner_key=?")
+      .run(ownerKey(dataDir, salt, owner));
 }

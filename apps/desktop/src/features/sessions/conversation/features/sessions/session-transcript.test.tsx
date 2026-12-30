@@ -262,20 +262,26 @@ describe("production transcript identity", () => {
     expect(marker).toHaveTextContent("Completed");
   });
 
-  it("does not render an accepted queue confirmation in the composer notice slot", () => {
-    render(
-      <SessionDetailComposerNotices
-        live={{ status: "running", approvals: [], questions: [] }}
-        notice="accepted"
-        noticeSource="queue-add"
-        noticeText="Queued"
-        interactions={null}
-        hasSeparateBanner={false}
-      />,
-    );
+  it.each(["idle", "running", "awaiting-approval"] as const)(
+    "keeps an accepted queue confirmation accessible but invisible in %s",
+    (status) => {
+      render(
+        <SessionDetailComposerNotices
+          live={{ status, approvals: [], questions: [] }}
+          notice="accepted"
+          noticeSource="queue-add"
+          noticeText="Queued"
+          interactions={null}
+          hasSeparateBanner={false}
+        />,
+      );
 
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
-  });
+      const confirmation = screen.getByRole("status");
+      expect(confirmation).toHaveTextContent("Queued");
+      expect(confirmation).toHaveClass("sr-only");
+      expect(confirmation).toHaveAttribute("data-status-priority", "background");
+    },
+  );
 
   it("keeps an expanded process and existing rows mounted when another item arrives", () => {
     const tool = { ...event("first"), tool_status: undefined };

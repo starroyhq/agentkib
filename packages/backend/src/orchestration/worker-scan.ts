@@ -78,16 +78,36 @@ type WorkerScan = {
   };
 };
 
+type WorkspaceRefusalGate = NonNullable<WorkerScan["workspaceRefusal"]>;
+
+export async function readWorkerEndedTurns(
+  lanes: LaneHost,
+  lane: Lane,
+  gate?: WorkspaceRefusalGate,
+  purpose?: "supervision",
+): Promise<LaneEndedTurn[]> {
+  if (gate && !gate.shouldRead(lane)) return [];
+  try {
+    const turns = (await lanes.endedTurns?.(lane.sessionId, purpose)) ?? [];
+    gate?.resolved(lane);
+    return turns;
+  } catch (error) {
+    if (workerToolReason(error) === "session-workspace-mismatch") gate?.refused(lane);
+    throw error;
+  }
+}
+
 export async function lateWorkerTurn(
   lanes: LaneHost,
   registry: LeadRegistry,
   leadId: string,
   lane: Lane,
   turnId: string,
+  gate?: WorkspaceRefusalGate,
 ): Promise<LaneEndedTurn | undefined> {
   const started = performance.now();
   try {
-    const turns = (await lanes.endedTurns?.(lane.sessionId)) ?? [];
+    const turns = await readWorkerEndedTurns(lanes, lane, gate);
     return registry
       .workerReportHistory(leadId, lane, turns)
       .find((turn) => turn.turnId === turnId || turn.reportTurnIds?.includes(turnId));
@@ -171,7 +191,7 @@ export async function scanWorkers(
             : scan.registry.workerReportHistory(
                 lead.sessionId,
                 lane,
-                (await scan.lanes.endedTurns?.(lane.sessionId, "supervision")) ?? [],
+                await readWorkerEndedTurns(scan.lanes, lane, scan.workspaceRefusal, "supervision"),
               );
           if (skipHistory) {
             reported = new Set();
@@ -192,10 +212,7 @@ export async function scanWorkers(
           if (!skipHistory) scan.workspaceRefusal?.resolved(lane);
         } catch (error) {
           const reason = workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed;
-          if (reason === "session-workspace-mismatch" && scan.workspaceRefusal) {
-            scan.workspaceRefusal.refused(lane);
-            continue;
-          }
+          if (reason === "session-workspace-mismatch" && scan.workspaceRefusal) continue;
           const facts = scan.workspaceFacts?.(lane, live);
           traceWorkerFailure("worker-turn-scan", started, reason, facts);
           continue;

@@ -53,7 +53,8 @@ export function workerWorkspaceMismatchGate(reader: WorkspaceRefusalReader) {
         states.delete(lane.sessionId);
         return true;
       }
-      return Date.now() >= state.retryAt;
+      const allowed = Date.now() >= state.retryAt;
+      return allowed;
     },
     refused(lane: Pick<Lane, "sessionId" | "workspaceId">): void {
       const facts = factsFor(lane);
@@ -61,7 +62,8 @@ export function workerWorkspaceMismatchGate(reader: WorkspaceRefusalReader) {
       const previous = states.get(lane.sessionId);
       const attempts = previous?.key === key ? previous.attempts + 1 : 1;
       const retryMs = Math.min(MAX_RETRY_MS, INITIAL_RETRY_MS * 2 ** (attempts - 1));
-      states.set(lane.sessionId, { key, attempts, retryAt: Date.now() + retryMs });
+      const retryAt = Date.now() + retryMs;
+      states.set(lane.sessionId, { key, attempts, retryAt });
       if (previous?.key === key) return;
       recordLocalRuntimeTrace({
         kind: "request",

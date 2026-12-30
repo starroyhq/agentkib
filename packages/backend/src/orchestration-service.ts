@@ -1107,7 +1107,14 @@ export class OrchestrationService {
     }
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
-        ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
+        ? await lateWorkerTurn(
+            this.lanes,
+            this.registry,
+            owner.lead.sessionId,
+            owner.lane,
+            turnId,
+            this.#workspaceRefusal,
+          )
         : undefined;
     this.#clearStall(owner.lane.id, turnId, historyTurnId);
     await this.#notifications.prepareReport(

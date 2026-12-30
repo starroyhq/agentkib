@@ -73,6 +73,47 @@ function dataDir() {
   return (dir = mkdtempSync(path.join(tmpdir(), "agentkib-provider-policy-")));
 }
 
+const fixtureLaneId = "fixture-lane";
+function fixtureAgyCanSend() {
+  return Object.assign(() => true, {
+    queueRouting: { sourceLaneIds: [fixtureLaneId] },
+  });
+}
+
+function rememberAgyWorkerReport(
+  root: string,
+  sessionId: string,
+  delivery: Parameters<typeof rememberWorkerReport>[2],
+) {
+  return rememberWorkerReport(root, sessionId, {
+    ...delivery,
+    sourceLaneIds: delivery.sourceLaneIds ?? [fixtureLaneId],
+  });
+}
+
+function addFixtureAgyLane(
+  registry: LeadRegistry,
+  sessionId: string,
+  createdAt = "2026-12-01T00:00:00.000Z",
+) {
+  seedLeadFixture(registry, sessionId, (lead) => {
+    lead.lanes = [
+      {
+        id: fixtureLaneId,
+        name: "Fixture Worker",
+        sessionId: "fixture-worker-session",
+        agent: "antigravity",
+        workspaceId: "ws",
+        policyId: null,
+        title: null,
+        createdAt,
+        reportedTurns: [],
+        lastReport: null,
+      },
+    ];
+  });
+}
+
 function createLeadWithStoredReports(
   registry: LeadRegistry,
   { reportDeliveries, providerParkedReports, ...identity }: Parameters<LeadRegistry["create"]>[0],
@@ -1348,7 +1389,7 @@ it.each(["ordinary", "busy send refused", "first batch"])(
     });
     const reports = [randomUUID(), randomUUID(), randomUUID()];
     for (const [index, id] of reports.entries())
-      rememberWorkerReport(root, sessionId, {
+      rememberAgyWorkerReport(root, sessionId, {
         reportId: id,
         text: ["First", "Second", "Third"][index]!,
       });
@@ -1361,7 +1402,7 @@ it.each(["ordinary", "busy send refused", "first batch"])(
         sessionId,
         deviceId,
         firstText,
-        () => true,
+        fixtureAgyCanSend(),
         first,
         {
           reportIds: firstMembers,
@@ -1373,7 +1414,7 @@ it.each(["ordinary", "busy send refused", "first batch"])(
     const next = batched ? third : second;
     const text = batched ? "Third" : "Second";
     await expect(
-      producer.send(sessionId, deviceId, text, () => true, next, undefined, true),
+      producer.send(sessionId, deviceId, text, fixtureAgyCanSend(), next, undefined, true),
     ).resolves.toBe(false);
     expect(control.mock.calls.map(([request]) => request.operation)).toEqual(
       scenario === "busy send refused"
@@ -1495,7 +1536,7 @@ it.each([
   const reportId = randomUUID();
   const text = "Exact report body";
   const boot = "test-boot";
-  rememberWorkerReport(root, sessionId, { reportId, text });
+  rememberAgyWorkerReport(root, sessionId, { reportId, text });
   const ack = (kind: string, requestId: string) => ({
     requestId,
     sessionId,
@@ -1567,7 +1608,15 @@ it.each([
     control,
     receipt: leadReportReceiptReader(() => root),
   });
-  const result = reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true);
+  const result = reports.send(
+    sessionId,
+    deviceId,
+    text,
+    fixtureAgyCanSend(),
+    reportId,
+    undefined,
+    true,
+  );
   if (test.success) await expect(result).resolves.toBe(false);
   else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
   expect(control).toHaveBeenCalledTimes(test.calls);
@@ -1582,7 +1631,7 @@ it.each(["same-process", "reopen", "guard-reached", "new-body"])(
     const reportId = randomUUID();
     const text = "Report reviewed by the write guard";
     const boot = "test-boot";
-    rememberWorkerReport(root, sessionId, { reportId, text });
+    rememberAgyWorkerReport(root, sessionId, { reportId, text });
     const control = vi.fn(
       async (request: Record<string, unknown>, guard?: { beforeDispatch(): void }) => {
         const requestId = String(request.requestId);
@@ -1624,7 +1673,7 @@ it.each(["same-process", "reopen", "guard-reached", "new-body"])(
       });
     const reports = open();
     await expect(
-      reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
+      reports.send(sessionId, deviceId, text, fixtureAgyCanSend(), reportId, undefined, true),
     ).rejects.toThrow(
       scenario === "guard-reached" ? "control-outcome-unconfirmed" : "synthetic preflight refusal",
     );
@@ -1633,7 +1682,7 @@ it.each(["same-process", "reopen", "guard-reached", "new-body"])(
       sessionId,
       deviceId,
       scenario === "new-body" ? "Replaced body" : text,
-      () => true,
+      fixtureAgyCanSend(),
       reportId,
       undefined,
       true,
@@ -1652,7 +1701,7 @@ it("does not offer the AGY prompt when the staged report proof is lost before th
   const reportId = randomUUID();
   const text = "Report with original proof";
   const prompt = vi.fn();
-  rememberWorkerReport(root, sessionId, { reportId, text });
+  rememberAgyWorkerReport(root, sessionId, { reportId, text });
   const reports = new MessageLeadReports({
     dataDir: () => root,
     live: async () => ({ status: "idle", revision: 4, runtimeBootId: "boot" }),
@@ -1670,7 +1719,7 @@ it("does not offer the AGY prompt when the staged report proof is lost before th
     },
   });
   await expect(
-    reports.send(sessionId, "device-a", text, () => true, reportId, undefined, true),
+    reports.send(sessionId, "device-a", text, fixtureAgyCanSend(), reportId, undefined, true),
   ).rejects.toThrow("control-outcome-unconfirmed");
   expect(prompt).not.toHaveBeenCalled();
 });
@@ -1696,6 +1745,7 @@ it.each([
     const report = {
       reportId: randomUUID(),
       text: "Original legacy body",
+      sourceLaneIds: [fixtureLaneId],
       attempted: true,
     } as const;
     createLeadWithStoredReports(registry, {
@@ -1762,7 +1812,11 @@ it.each(
   const sessionId = "lead";
   const deviceId = "device";
   const boot = "boot";
-  const original = { reportId: randomUUID(), text: "Current report" };
+  const original = {
+    reportId: randomUUID(),
+    text: "Current report",
+    sourceLaneIds: [fixtureLaneId],
+  };
   const duplicate = owner === "unrelated" ? { ...original, reportId: randomUUID() } : original;
   const live = () =>
     Promise.resolve({ status: "idle", revision: 4, runtimeBootId: boot, workspaceId: "ws" });
@@ -1823,7 +1877,7 @@ it.each(
       seedLeadFixture(service.registry, sessionId, (lead) => {
         lead.providerParkedReports = [duplicate];
       });
-    else
+    else {
       createLeadWithStoredReports(service.registry, {
         ...specification,
         sessionId: "other-lead",
@@ -1831,8 +1885,11 @@ it.each(
         reason: "user-paused",
         reportDeliveries: [duplicate],
       });
+      addFixtureAgyLane(service.registry, "other-lead", specification.createdAt);
+    }
   }
   createLeadWithStoredReports(service.registry, specification);
+  addFixtureAgyLane(service.registry, sessionId, specification.createdAt);
   if (point === "before control") placeDuplicate();
   try {
     await service.catchUp();
@@ -2015,8 +2072,9 @@ it.each([
       paused: false,
       reason: null,
       scope: defaultLeadScope(["ws"]),
-      reportDeliveries: [{ reportId, text }],
+      reportDeliveries: [{ reportId, text, sourceLaneIds: [fixtureLaneId] }],
     });
+    addFixtureAgyLane(first.registry, sessionId, createdAt);
     const transferReady = vi.fn();
     const catchUp = first.catchUp();
     if (variant === "stale transfer after conflict") {
@@ -2040,8 +2098,11 @@ it.each([
         paused: true,
         reason: "user-paused",
         scope: defaultLeadScope(["ws"]),
-        reportDeliveries: [{ reportId, text, verifyTarget: source }],
+        reportDeliveries: [
+          { reportId, text, sourceLaneIds: [fixtureLaneId], verifyTarget: source },
+        ],
       });
+      addFixtureAgyLane(first.registry, "next-lead", createdAt);
       const observed = Promise.withResolvers<void>();
       let checkedBefore = false;
       const transfer = new LeadReportTransfers(
@@ -2138,7 +2199,7 @@ it.each(
     const boot = "boot";
     const reportId = randomUUID();
     const text = "Original report";
-    const report = { reportId, text, attempted: true };
+    const report = { reportId, text, sourceLaneIds: [fixtureLaneId], attempted: true };
     const registry = new LeadRegistry(root, boot);
     createLeadWithStoredReports(registry, {
       deviceId,
@@ -2175,8 +2236,8 @@ it.each(
       queue: async () => queue.list(sessionId),
       control,
     });
-    rememberWorkerReport(root, sessionId, report);
-    await producer.send(sessionId, deviceId, text, () => true, reportId, undefined, true);
+    rememberAgyWorkerReport(root, sessionId, report);
+    await producer.send(sessionId, deviceId, text, fixtureAgyCanSend(), reportId, undefined, true);
     const db = new DatabaseSync(managedLedgerPath(root));
     try {
       if (loss === "no queue row") db.prepare("DELETE FROM claude_host_states").run();
@@ -2328,7 +2389,11 @@ it.each(
     const workspaceId = "ws";
     const deviceId = "device-a";
     const boot = "boot";
-    const report = { reportId: randomUUID(), text: "Original report" };
+    const report = {
+      reportId: randomUUID(),
+      text: "Original report",
+      sourceLaneIds: [fixtureLaneId],
+    };
     const registry = new LeadRegistry(root, boot);
     const lead = createLeadWithStoredReports(registry, {
       sessionId,
@@ -2385,13 +2450,13 @@ it.each(
         sessionId,
         deviceId,
         report.text,
-        Object.assign(() => true, guard, { leadCreatedAt: lead.createdAt }),
+        Object.assign(fixtureAgyCanSend(), guard, { leadCreatedAt: lead.createdAt }),
         report.reportId,
         undefined,
         true,
       );
     expect(registry.beginReportAttempt(lead, report)).toMatchObject({ fresh: true });
-    rememberWorkerReport(root, sessionId, report);
+    rememberAgyWorkerReport(root, sessionId, report);
     const originalBoundary = boundary();
     await deliver(open(), originalBoundary);
     running = false;
@@ -2451,7 +2516,7 @@ it("never settles an old AGY queue admission from projection alone", async () =>
     experimentalEnabled: true,
     text,
   };
-  rememberWorkerReport(root, sessionId, { reportId, text });
+  rememberAgyWorkerReport(root, sessionId, { reportId, text });
   expect(
     bindWorkerReportMessage(root, sessionId, { type: "request", id: reportId }, [reportId], text),
   ).toBe(true);
@@ -2535,7 +2600,7 @@ it("never settles an old AGY queue admission from projection alone", async () =>
     control,
   });
   await expect(
-    reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
+    reports.send(sessionId, deviceId, text, fixtureAgyCanSend(), reportId, undefined, true),
   ).rejects.toThrow("control-outcome-unconfirmed");
   expect(queue.list(sessionId).data[0]?.text).toBe(text);
   expect(control).not.toHaveBeenCalled();
@@ -2594,8 +2659,8 @@ it.each([
       queue: async () => queue.list(sessionId),
       control,
     });
-  rememberWorkerReport(root, sessionId, { reportId: first, text: "First" });
-  await open().send(sessionId, deviceId, "First", () => true, first, undefined, true);
+  rememberAgyWorkerReport(root, sessionId, { reportId: first, text: "First" });
+  await open().send(sessionId, deviceId, "First", fixtureAgyCanSend(), first, undefined, true);
   const item = queue.list(sessionId).data[0]!;
   const edited = scenario.startsWith("legacy m") || scenario === "legacy edit";
   const removed = scenario === "legacy withdrawal";
@@ -2666,7 +2731,7 @@ it.each([
     } else finishManagedCommand(root, requestId, result);
   };
   if (scenario === "legacy update refused") {
-    rememberWorkerReport(root, sessionId, { reportId: other, text: "Second" });
+    rememberAgyWorkerReport(root, sessionId, { reportId: other, text: "Second" });
     expect(
       bindWorkerReportMessage(root, sessionId, { type: "request", id: other }, [other], "Second"),
     ).toBe(true);
@@ -2681,7 +2746,7 @@ it.each([
       const original = queue.list(sessionId);
       for (let replay = 0; replay < 2; replay++) {
         await expect(
-          open().send(sessionId, deviceId, "Second", () => true, other, undefined, true),
+          open().send(sessionId, deviceId, "Second", fixtureAgyCanSend(), other, undefined, true),
         ).rejects.toThrow("control-outcome-unconfirmed");
         expect(projection()).toEqual(before);
         expect(queue.list(sessionId)).toEqual(original);
@@ -2697,8 +2762,8 @@ it.each([
   }
   const text = edited ? "First\n\nSecond\n\nThird" : "First";
   if (edited) {
-    rememberWorkerReport(root, sessionId, { reportId: other, text: "Second" });
-    rememberWorkerReport(root, sessionId, { reportId: third, text: "Third" });
+    rememberAgyWorkerReport(root, sessionId, { reportId: other, text: "Second" });
+    rememberAgyWorkerReport(root, sessionId, { reportId: third, text: "Third" });
     if (scenario !== "legacy middle missing") receipt(editId, "queue-update", "First\n\nSecond");
     receipt(lastEdit, "queue-update", text);
     expect(
@@ -2733,7 +2798,7 @@ it.each([
   }
   if (edited) {
     await expect(
-      open().send(sessionId, deviceId, "Third", () => true, lastEdit, undefined, true),
+      open().send(sessionId, deviceId, "Third", fixtureAgyCanSend(), lastEdit, undefined, true),
     ).rejects.toThrow("control-outcome-unconfirmed");
   }
   const target = { sessionId, requestId: first };

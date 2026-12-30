@@ -175,7 +175,9 @@ export function devinModelEntry(
 
 type ModelRefusal = "unsupported-model" | "unsupported-effort" | "unsupported-service-tier";
 
-// Compatibility: A Devin ACP peer may omit model choices while accepting exact IDs.
+// Compatibility: Model selection retains conservative unknown evidence.
+// A Devin ACP peer may omit model choices while accepting exact IDs, but that does not
+// turn an unavailable family or variant into verified availability.
 function allowsUnlistedModelChoices(config: DevinConfig) {
   return (
     (config.model === undefined || config.model.completeness === "missing") &&

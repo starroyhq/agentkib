@@ -2367,6 +2367,47 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
       },
     );
 
+    it("clears old model evidence when a model switch has no configOptions readback", async () => {
+      const f = fixture();
+      offerSwe21(f);
+      writeFixture(f, "model-ack-only");
+      await observe(f);
+
+      const before = (await readSettings(f)) as {
+        models: { id: string; availability?: { available: boolean; verification?: string } }[];
+      };
+      expect(before.models).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "swe-2",
+            availability: { available: true, verification: "prechecked" },
+          }),
+        ]),
+      );
+
+      expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
+        accepted: true,
+      });
+      expect(await f.send("Use max after the model switch")).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "unsupported-effort",
+      });
+
+      const after = (await readSettings(f)) as {
+        models: { id: string; availability?: { available: boolean; reason?: string } }[];
+      };
+      expect(after.models.find(({ id }) => id === "swe-2")).toBeUndefined();
+      expect(after.models).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "swe-2.1",
+            availability: { available: true, verification: "on-use" },
+          }),
+        ]),
+      );
+    });
+
     it.each(["none", "omits", "stays", "returns"] as const)(
       "stops at the first contradictory model readback (%s)",
       async (effect) => {

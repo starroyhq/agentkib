@@ -5428,6 +5428,58 @@ describe("Worker roles", () => {
     expect(personSend).not.toHaveBeenCalled();
   });
 
+  it("does not let an old lane unknown fence block a new lane continuation", async () => {
+    const root = directory();
+    const continuationResult = vi.fn(async () => ({
+      source: "agentkib" as const,
+      freshness: "current" as const,
+      status: "read" as const,
+      version: "native",
+      latestResult: {
+        id: "result",
+        turnId: "new-turn",
+        itemId: null,
+        outcome: "failed" as const,
+        completedAt: "2026-12-03T08:00:00Z",
+      },
+      firstUnread: null,
+    }));
+    const personSend = vi.fn();
+    const { lanes, lives } = host({
+      personSend,
+      continuationResult,
+      control: async (request) => {
+        claimManagedCommand(root, String(request.requestId), WORKER, "worker-input", DEVICE, {
+          operation: "send",
+          executionMode: "codex-managed",
+          workspaceId: "w1",
+          runtimeBootId: "boot",
+        });
+        return { accepted: false, controlOutcome: "unknown" };
+      },
+    });
+    const orchestration = service(lanes, root);
+    await assignWorker(orchestration);
+    lives.set(WORKER, { ...(await lanes.live(WORKER)), workerContinuationSupported: true });
+    const oldLane = orchestration.status(LEAD)!.lanes[0]!;
+    expect(
+      parse(await orchestration.call(LEAD, "worker_send", { worker: oldLane.name, text: "old" })),
+    ).toMatchObject({ controlOutcome: "unknown" });
+
+    orchestration.removeWorker(LEAD, WORKER);
+    await assignWorker(orchestration);
+    const newLane = orchestration.status(LEAD)!.lanes[0]!;
+    const requestId = randomUUID();
+    orchestration.registry.rememberWorkerTask(LEAD, newLane.id, requestId);
+    orchestration.workerTaskStarted(WORKER, requestId, "new-turn");
+
+    expect((await orchestration.overview(LEAD))?.workers).toMatchObject([
+      { continuation: { turnId: "new-turn", runtimeBootId: "boot" } },
+    ]);
+    expect(continuationResult).toHaveBeenCalledWith(newLane.sessionId);
+    expect(personSend).not.toHaveBeenCalled();
+  });
+
   it("offers continuation across a host restart only for the most recent proven native input", async () => {
     let nativeTurn = "old-start";
     const events = vi.fn(async () => [{ kind: "user-message", turn_id: nativeTurn }]);

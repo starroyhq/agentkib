@@ -320,6 +320,45 @@ export function hasUnknownWorkerCommand(
   );
 }
 
+/** Pending send/steer fences are scoped to the durable Worker lane. */
+export function hasPendingWorkerCommandForLane(
+  dataDir: string,
+  sessionId: string,
+  laneId: string,
+): boolean {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (database) => {
+        const rows = database
+          .prepare(
+            "SELECT request_id,evidence FROM managed_commands WHERE session_id=? AND phase IN ('prepared','dispatched')",
+          )
+          .all(sessionId) as Array<{ request_id?: unknown; evidence?: string | null }>;
+        const dispatchTable = database
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_dispatches'")
+          .get();
+        for (const row of rows) {
+          const evidence = record(row.evidence ?? null);
+          if (!row.evidence || !["send", "steer"].includes(String(evidence.operation))) return true;
+          if (!dispatchTable || typeof row.request_id !== "string") return true;
+          const dispatch = database
+            .prepare("SELECT lane_id,worker_id FROM worker_dispatches WHERE request_id=?")
+            .get(row.request_id) as { lane_id?: unknown; worker_id?: unknown } | undefined;
+          if (
+            dispatch?.worker_id !== sessionId ||
+            typeof dispatch.lane_id !== "string" ||
+            dispatch.lane_id === laneId
+          )
+            return true;
+        }
+        return false;
+      },
+      "no-wait",
+    ) ?? false
+  );
+}
+
 function stateForBinding(
   database: DatabaseSync,
   sessionId: string,

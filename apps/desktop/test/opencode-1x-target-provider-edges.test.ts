@@ -8,6 +8,7 @@ import {
   type OpenCodeSnapshotSource,
   type OpenCodeSnapshotWitness,
 } from "../../../packages/backend/src/agents/opencode/target-provider";
+import type { OpenCodeImportAction } from "../../../packages/backend/src/sessions/opencode-import-authority";
 import { createApprovedOpenCodeTargetFixture } from "./fixtures/opencode-1x-approved-target";
 
 type WriterProof = Awaited<ReturnType<OpenCodePrivilegedTargetLease["confirmWriterStopped"]>>;
@@ -104,6 +105,37 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === "win32")("OpenCode B2 provider edge witnesses", () => {
+  it.each(["send", "queue", "stop", "restart"] as const)(
+    "rejects managed %s at the provider acquisition entry",
+    async (action) => {
+      const approved = createApprovedOpenCodeTargetFixture();
+      cleanup.push(() => approved.close());
+      approved.setScope({
+        ...approved.scope,
+        // The production scope cannot grant managed actions. This hostile input
+        // exercises the claim boundary after intent preparation and before custody.
+        actions: [...approved.scope.actions, action] as unknown as OpenCodeImportAction[],
+      });
+      // The real registry rejects this hostile action before intent preparation. Keep
+      // the approval object so this test reaches the provider's copyClaim boundary.
+      vi.spyOn(approved.registry, "read").mockReturnValue(approved.authority);
+      const intent = prepareOpenCodeTargetIntent({
+        ...approved.input,
+        action: action as unknown as OpenCodeImportAction,
+      });
+      const custody = vi.fn();
+      const privileged = {
+        acquireTarget: vi.fn(),
+        reconcileTargetCustody: vi.fn(),
+      };
+      const provider = new OpenCodeTargetProvider(custody, privileged);
+
+      await expect(provider.acquireTarget(intent)).rejects.toThrow("physical-target-unverified");
+      expect(custody).not.toHaveBeenCalled();
+      expect(privileged.acquireTarget).not.toHaveBeenCalled();
+    },
+  );
+
   const mismatches = [
     ["terminal state", { state: "unconfirmed" }],
     ["lease", { leaseId: "earlier-lease" }],

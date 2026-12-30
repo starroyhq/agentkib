@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -125,6 +125,39 @@ it("keeps the provider login lock when the host runtime is rebuilt", async () =>
 
   const result = spawnSync("/bin/sh", [script()], { cwd: home, encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
+});
+
+it("keeps a group marker when the child process is still alive", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context, home } = fixture();
+  const marker = path.join(home, "account-login", "codex.active");
+  mkdirSync(path.dirname(marker), { recursive: true });
+  writeFileSync(marker, "111:222");
+  const kill = vi.spyOn(process, "kill").mockImplementation((pid) => {
+    if (pid === -222) return true;
+    throw Object.assign(new Error("gone"), { code: "ESRCH" });
+  });
+  const runtime = { runningSessionIds: () => [], accountBlock: context.runtime.accountBlock };
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, { ...context, runtime }),
+  ).rejects.toThrow("login-in-progress");
+  expect(kill).toHaveBeenCalledWith(-222, 0);
+});
+
+it("keeps an EPERM marker as unknown and blocks login", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context, home } = fixture();
+  const marker = path.join(home, "account-login", "codex.active");
+  mkdirSync(path.dirname(marker), { recursive: true });
+  writeFileSync(marker, "333:444");
+  const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+    throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+  });
+  const runtime = { runningSessionIds: () => [], accountBlock: context.runtime.accountBlock };
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, { ...context, runtime }),
+  ).rejects.toThrow("login-in-progress");
+  expect(kill).toHaveBeenCalled();
 });
 
 it("refuses a Codex login without an account evidence reader", async () => {

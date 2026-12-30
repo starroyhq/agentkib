@@ -65,8 +65,11 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
   const invocation = [command.executable, ...command.arguments].map(shellQuote).join(" ");
   if (command.lease?.completion) {
     const cleanup = `rm -f -- ${shellQuote(command.lease.completion)}`;
+    const processMarker =
+      `pid=$$; group=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' '); ` +
+      `group=\${group:-\$pid}; printf '%s:%s' "$pid" "$group" > ${shellQuote(command.lease.completion)}`;
     steps.unshift(`trap ${shellQuote(cleanup)} EXIT`);
-    steps.splice(1, 0, `printf '%s' "$$" > ${shellQuote(command.lease.completion)}`);
+    steps.splice(1, 0, processMarker);
     steps.push(`set +e; ${invocation}; exit $?`);
   } else steps.push(`exec ${invocation}`);
   const run =

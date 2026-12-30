@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  rmdirSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -62,17 +70,41 @@ function stableIntentRoot(scope: string) {
 
 function activeCompletion(completion: string): boolean {
   if (!existsSync(completion)) return false;
-  const marker = readFileSync(completion, "utf8").trim();
-  if (/^\d+$/.test(marker)) {
+  let marker: string;
+  try {
+    marker = readFileSync(completion, "utf8").trim();
+  } catch {
+    return true;
+  }
+  const alive = (pid: number) => {
     try {
-      process.kill(Number(marker), 0);
+      process.kill(pid, 0);
       return true;
-    } catch {
-      rmSync(completion, { force: true });
-      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ESRCH";
     }
+  };
+  const match = /^(\d+)(?::(\d+))?$/.exec(marker);
+  if (match) {
+    const pid = Number(match[1]);
+    const group = match[2] ? Number(match[2]) : undefined;
+    if (alive(pid) || (group !== undefined && group > 1 && alive(-group))) return true;
+    rmSync(completion, { force: true });
+    return false;
   }
   return true;
+}
+
+function removeStableIntentFiles(root: string, lease: AccountLoginIntentLease) {
+  rmSync(lease.completion, { force: true });
+  rmSync(lease.pending, { recursive: true, force: true });
+  rmSync(lease.file, { force: true });
+  try {
+    rmdirSync(root);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTEMPTY") throw error;
+  }
 }
 
 function persistentIntentActive(scope: string, agent: string): boolean {
@@ -131,9 +163,7 @@ function createLoginIntent(
       if (stable) {
         if (stableIntents.get(stableIntentKey(scope, agent)) === state)
           stableIntents.delete(stableIntentKey(scope, agent));
-        rmSync(lease.completion, { force: true });
-        rmSync(lease.pending, { recursive: true, force: true });
-        rmSync(lease.file, { force: true });
+        removeStableIntentFiles(root, lease);
       } else {
         if (intentMap(runtime).get(agent) === state) intentMap(runtime).delete(agent);
         rmSync(root, { recursive: true, force: true });

@@ -77,6 +77,25 @@ const wrappers = new Set([
   "TSSatisfiesExpression",
   "ChainExpression",
 ]);
+const protectedSqlIdentifier =
+  '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
+const protectedSqlName =
+  "(?:dsh_queue_migrations|claude_host_states|orchestration_leads|managed_commands)";
+const protectedSqlNameForms =
+  "(?:" +
+  protectedSqlName +
+  '|"' +
+  protectedSqlName +
+  '"|`' +
+  protectedSqlName +
+  "`|\\[" +
+  protectedSqlName +
+  "\\])";
+const protectedSqlPattern = new RegExp(
+  `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedSqlNameForms}(?:\\b|\\s|$)` +
+    `|\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedSqlIdentifier}\\s*\\.\\s*${protectedSqlNameForms}(?:\\b|\\s|$)`,
+  "iu",
+);
 
 function unwrap(node) {
   while (wrappers.has(node?.type)) node = node.expression;
@@ -198,25 +217,6 @@ export function findTransitionWritePorts(file, source) {
         : literal?.type === "TemplateLiteral"
           ? literal.quasis.map((part) => part.value.cooked).join(" ")
           : "";
-    const sqlIdentifier =
-      '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
-    const protectedName =
-      "(?:dsh_queue_migrations|claude_host_states|orchestration_leads|managed_commands)";
-    const protectedNameForms =
-      "(?:" +
-      protectedName +
-      '|"' +
-      protectedName +
-      '"|`' +
-      protectedName +
-      "`|\\[" +
-      protectedName +
-      "\\])";
-    const protectedSql = new RegExp(
-      `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedNameForms}(?:\\b|\\s|$)` +
-        `|\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${sqlIdentifier}\\s*\\.\\s*${protectedNameForms}(?:\\b|\\s|$)`,
-      "iu",
-    );
     const workerDispatchSql =
       /\bUPDATE\s+worker_dispatches\b[\s\S]+\bworker_dispatch_queue_items\b/iu;
     const reportProjectionSql =
@@ -237,7 +237,7 @@ export function findTransitionWritePorts(file, source) {
         (call === "run" && calledSql) ||
         (call === "prepare" && parents.at(-1)?.type !== "VariableDeclarator")) &&
         typeof sql === "string" &&
-        (protectedSql.test(sql) ||
+        (protectedSqlPattern.test(sql) ||
           reportProjectionSql.test(sql) ||
           workerDispatchSql.test(sql) ||
           (restrictedCommandSink && commandSql.test(sql)))) ||

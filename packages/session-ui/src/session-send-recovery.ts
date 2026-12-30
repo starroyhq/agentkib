@@ -1,4 +1,8 @@
 import {
+  ApiError,
+  matchesAcceptedSend,
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
   type ControlReceipt,
   sessionTurnInProgress,
   type Access,
@@ -36,6 +40,32 @@ export type SendDraftRefusal =
   | "send-workspace-unverified"
   | "queue-text-only"
   | "paused-queue-text-only";
+
+export function assertAcceptedSend(
+  result: unknown,
+  state: Pick<Live, "runtimeBootId">,
+  sessionId: string,
+  requestId: string,
+  workspaceId: string | undefined,
+) {
+  if (
+    result &&
+    typeof result === "object" &&
+    !Array.isArray(result) &&
+    !("accepted" in result) &&
+    "status" in result
+  )
+    return;
+  if (
+    !matchesAcceptedSend(result, {
+      requestId,
+      sessionId,
+      workspaceId,
+      runtimeBootId: state.runtimeBootId,
+    })
+  )
+    throw new ApiError(502, REMOTE_ERROR_CODES.outcomeUnknown, REMOTE_CONTROL_OUTCOMES.unknown);
+}
 
 /** Read the queue only to explain whether a structured draft can be added manually. */
 export async function explainRefusedStructuredSend({

@@ -71,6 +71,7 @@ import type {
   useSendDraftRegistration,
 } from "./session-send-drafts";
 import {
+  assertAcceptedSend,
   explainRefusedStructuredSend,
   isHostQueuedSend,
   type SendAcknowledgement,
@@ -92,14 +93,12 @@ export {
   type ControlNotice,
   type InteractionRefusalCardState,
 } from "./conversation/sessions/session-control-notice";
-
 import type {
   ActiveControlReceipt,
   LastControlReceipt,
   SessionControlPending,
 } from "./conversation/sessions/session-controller-types";
 export type { SessionControlPending } from "./conversation/sessions/session-controller-types";
-
 export interface OutcomeDraftItems {
   continuationInput?: SourceSessionInputClaim;
   resourceSelections: readonly symbol[];
@@ -1335,6 +1334,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
         return attempt();
       });
+      if (kind === "send") assertAcceptedSend(result, sentState, id, requestId, sentWorkspaceId);
       if (scope) {
         if (card && scope === durableScope.current && accessRef.current?.bootId === access.bootId)
           recordInteractionOutcome({ ...pending, requestId }, "accepted");
@@ -1388,7 +1388,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, hostQueued ? "queue-add" : kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        if (!continuationInput) removeSubmittedText();
+        if (!continuationInput) clearAcceptedEditor();
       }
       setModal(undefined);
       await refresh();

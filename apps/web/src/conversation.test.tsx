@@ -1040,6 +1040,90 @@ describe("direct send draft", () => {
     expect(view.result.current.message).toBe("");
   });
 
+  it("takes registered attachments at host acceptance before history refresh", async () => {
+    const { client, send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["image"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(take).not.toHaveBeenCalled();
+    await act(async () => response.resolve({ accepted: true }));
+
+    await waitFor(() => expect(take).toHaveBeenCalledOnce());
+    expect(view.result.current.message).toBe("");
+
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await operation!;
+    });
+  });
+
+  it.each([
+    new ApiError(409, "operation_unavailable", "not-dispatched"),
+    new ApiError(504, "outcome_unknown", "unknown"),
+    new Error("transport disconnected"),
+  ])("keeps registered attachments when send is unaccepted: %s", async (failure) => {
+    const { send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(async () => {
+      response.reject(failure);
+      await operation!;
+    });
+
+    expect(take).not.toHaveBeenCalled();
+  });
+
   it("keeps the send preflight when only access advertises admission", async () => {
     const { client, writes, perform, view } = await openIdleSession(1, null);
     const shown = view.result.current.live!;

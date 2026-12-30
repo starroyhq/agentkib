@@ -13,6 +13,12 @@ import {
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
 import { pendingReportSources } from "./orchestration/report-sources";
+import {
+  isQuitReportWindow,
+  quitReportBatchText,
+  quitReportGroup,
+  QUIT_REPORT_WINDOW_MS,
+} from "./orchestration/quit-report-batch";
 import { retainReportTexts } from "./orchestration/retained-report-text";
 export { retainReportTexts } from "./orchestration/retained-report-text";
 import {
@@ -153,7 +159,10 @@ export type LeadReportCanSend = (() => boolean) & {
 };
 
 export type LeadReportOptions = {
+  /** A handover briefing keeps its own entry and can be delivered while delegation is paused. */
   independent?: true;
+  /** Keep a single report entry while applying the normal pause rules. */
+  standalone?: true;
   requestId?: string;
   reportIds?: readonly string[];
 };
@@ -181,6 +190,7 @@ export type ReportDelivery = {
 };
 
 const REPORT_WINDOW_MS = 60_000;
+const MAX_REPORT_BYTES = 16_000;
 
 export class ReportWakeTimers {
   #timers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
@@ -212,8 +222,81 @@ export class ReportWakeTimers {
 
 export function openReportBatch(lead: Lead): ReportDelivery | undefined {
   return lead.reportDeliveries?.find(
-    ({ notBefore, attempted }) => Number.isFinite(notBefore) && !attempted,
+    (report) =>
+      Number.isFinite(report.notBefore) && !report.attempted && !isQuitReportWindow(report),
   );
+}
+
+export function nextReportWindow(lead: Lead): number | undefined {
+  let next = openReportBatch(lead)?.notBefore ?? Infinity;
+  for (const report of lead.reportDeliveries ?? [])
+    if (isQuitReportWindow(report)) next = Math.min(next, report.notBefore!);
+  return Number.isFinite(next) ? next : undefined;
+}
+
+type DueReportSealer = (report: ReportDelivery, quitLaneId?: string) => void;
+
+export function sealDueReportWindows(lead: Lead, now: number, seal?: DueReportSealer): void {
+  const sealOne =
+    seal ??
+    ((report: ReportDelivery, quitLaneId?: string) => {
+      if (quitLaneId) report.quitLaneId = quitLaneId;
+      sealReportBatch(report);
+    });
+  for (const report of lead.reportDeliveries ?? []) {
+    if (!isQuitReportWindow(report) || report.notBefore! > now) continue;
+    const quitLaneId =
+      report.parts?.length === 1 && report.sourceLaneIds?.length === 1
+        ? report.sourceLaneIds[0]
+        : undefined;
+    sealOne(report, quitLaneId);
+  }
+  const ordinary = openReportBatch(lead);
+  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now) sealOne(ordinary);
+}
+
+export function recordQuitReport(
+  lead: Lead,
+  laneId: string,
+  content: Omit<ReportPart, "sourceLaneIds"> & { occurredAt: number },
+): string {
+  const part = { ...content, sourceLaneIds: [laneId] };
+  const deliveries = (lead.reportDeliveries ??= []);
+  const group = quitReportGroup(part);
+  const canWait = !!group && !lead.paused && lead.lanes.length > 1;
+  if (canWait)
+    for (const report of deliveries) {
+      if (
+        !isQuitReportWindow(report) ||
+        report.notBefore! <= part.occurredAt ||
+        report.verifyTarget ||
+        quitReportGroup(report.parts?.[0]) !== group ||
+        report.parts?.some(
+          (previous) => previous.meta?.workerSessionId === part.meta?.workerSessionId,
+        )
+      )
+        continue;
+      const parts = [...(report.parts ?? []), part];
+      const text = quitReportBatchText(parts);
+      if (!text || Buffer.byteLength(text) > MAX_REPORT_BYTES) continue;
+      report.parts = parts;
+      report.text = text;
+      report.occurredAt = parts[0]?.occurredAt;
+      report.sourceLaneIds = [
+        ...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? [])),
+      ];
+      return report.reportId;
+    }
+  const reportId = randomUUID();
+  deliveries.push({
+    reportId,
+    text: part.text,
+    ...(canWait
+      ? { notBefore: part.occurredAt + QUIT_REPORT_WINDOW_MS, sourceLaneIds: [laneId] }
+      : { quitLaneId: laneId }),
+    parts: [part],
+  });
+  return reportId;
 }
 
 export function recordReports(
@@ -454,6 +537,7 @@ export function selectLeadReportForDispatch(
   },
 ) {
   const due = (entry: ReportDelivery) =>
+    !isQuitReportWindow(entry) &&
     awaitsProviderResume(entry) &&
     leadReportPauseAllows(lead, entry, options.regular) &&
     options.enabled(entry) &&

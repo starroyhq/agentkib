@@ -693,6 +693,7 @@ export class ClaudeHostStateStore {
         options?.reportIds ?? (reportId ? [reportId] : []),
         undefined,
         options?.independent,
+        options?.standalone,
       );
       if (requestId && fingerprint)
         finishControlReceiptInTransaction(database, {

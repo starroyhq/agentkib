@@ -134,6 +134,11 @@ export async function leadOverview(
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return withWorkerAdmissionClock({
     sessionId,
+    ...(enabled &&
+      current.paused &&
+      lanes.terminalReportPause && {
+        terminalReportPause: lanes.terminalReportPause(sessionId),
+      }),
     ...(reportWait && { reportWait: { count: reportWait.count, since: reportWait.since } }),
     // Keep dormant assignments accessible for removal from the project panel.
     paused: !enabled || current.paused,

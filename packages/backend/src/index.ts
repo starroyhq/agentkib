@@ -302,7 +302,6 @@ import {
 } from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 const directMethodSignal = new AbortController().signal;
-
 export { quitWorkDecisionSchema };
 
 export class TypeScriptBackend {
@@ -2501,6 +2500,12 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
+    if (
+      operation === "lead-pause" &&
+      params.terminalReportPauseVersion !== 1 &&
+      this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
+    )
+      throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
     return readProjectAgentOverview(orchestration, scope, workspaceId, params);
   }
 

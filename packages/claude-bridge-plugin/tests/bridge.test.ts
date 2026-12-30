@@ -664,7 +664,7 @@ test("reloading the terminal plugin reconciles a claimed report without submitti
   expect([...original.receipts.values()]).toEqual(["delivered", "delivered"]);
 });
 
-test("compaction delays a report and a legacy Runtime keeps the old intake acknowledgment", async () => {
+test("compaction delays a report and an unprotected Runtime keeps it out of the outbox", async () => {
   const fixture = await connectedBridgeFixture(RECEIPT_FEATURES);
   const report = { id: crypto.randomUUID(), text: "Fixture report during compaction" };
   const submitted: string[] = [];
@@ -698,8 +698,8 @@ test("compaction delays a report and a legacy Runtime keeps the old intake ackno
   expect(submitted.length).toBe(1);
   await legacy.poll();
   await legacy.dispatch();
-  expect(submitted.length).toBe(2);
-  expect(legacy.polls.at(-1)?.takenReports).toEqual([report.id]);
+  expect(submitted.length).toBe(1);
+  expect(legacy.polls.at(-1)?.takenReports).toBeUndefined();
   expect(legacy.polls.at(-1)?.reportAckIds).toBeUndefined();
 });
 

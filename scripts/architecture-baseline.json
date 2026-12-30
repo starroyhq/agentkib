@@ -200,7 +200,7 @@
     "packages/backend/src/orchestration-service.ts": 3155,
     "packages/backend/src/skill-manager.ts": 3011,
     "packages/backend/src/skills.ts": 2668,
-    "packages/claude-bridge-plugin/hooks/register.js": 3334,
+    "packages/claude-bridge-plugin/hooks/register.js": 3323,
     "packages/dsh-bridge-plugin/bridge.js": 2155,
     "packages/session-ui/src/conversation/sessions/session-composer-controls.tsx": 1797,
     "packages/session-ui/src/conversation/sessions/use-session-controller.ts": 2964,
@@ -1482,14 +1482,8 @@
       "packages/backend/src/agents/claude/claude-reconciliation-state.ts",
       "packages/backend/src/agents/claude/claude-writer-cleanup.ts"
     ],
-    [
-      "packages/backend/src/cursor-native-import.ts",
-      "packages/backend/src/handoff-read-tasks.ts"
-    ],
-    [
-      "packages/backend/src/mcp-oauth.ts",
-      "packages/backend/src/mcp.ts"
-    ],
+    ["packages/backend/src/cursor-native-import.ts", "packages/backend/src/handoff-read-tasks.ts"],
+    ["packages/backend/src/mcp-oauth.ts", "packages/backend/src/mcp.ts"],
     [
       "packages/backend/src/orchestration-registry.ts",
       "packages/backend/src/orchestration-report-content.ts",

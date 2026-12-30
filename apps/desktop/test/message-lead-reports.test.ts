@@ -16,6 +16,7 @@ import {
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import {
   leadReportAttemptId,
+  leadReportDispatchOptions,
   leadReportWithdrawalId,
 } from "../../../packages/backend/src/orchestration/lead-report-identities";
 
@@ -57,6 +58,62 @@ describe("a Codex Project Agent's reports", () => {
     queue.length = 0;
     expect(await reports.send("lead", "phone", "four")).toBe(false);
     expect(calls.at(-1)).toMatchObject({ operation: "queue-add", text: "four" });
+  });
+
+  it.each([
+    ["ordinary completion", "quota notice"],
+    ["quota notice", "ordinary completion"],
+  ])("queues %s and %s as separate entries", async (first, second) => {
+    const dataDir = mkdtempSync(join(tmpdir(), "agentkib-quota-report-"));
+    try {
+      const reportId = randomUUID();
+      const lead = { sessionId: "lead", createdAt: "2026-12-15T00:00:00Z" };
+      const queue: Record<string, unknown>[] = [];
+      const control = vi.fn(async ({ operation, requestId, text }) => {
+        if (operation === "queue-add")
+          queue.push({ id: String(queue.length), clientUserMessageId: requestId, input: text });
+        return { accepted: true };
+      });
+      const reports = new MessageLeadReports({
+        live: async () => ({ status: "running", executionMode: "codex-managed" }),
+        control,
+        queue: async () => ({ data: queue }),
+        receipt: () => ({ found: false }),
+      });
+      const options = leadReportDispatchOptions(dataDir, lead, {
+        reportId,
+        text: "quota notice",
+        parts: [
+          {
+            text: "quota notice",
+            meta: {
+              kind: "usage-limit",
+              workerSessionId: "worker-session",
+              workerName: "Example",
+              agent: "codex",
+              occurredAt: lead.createdAt,
+              requiresUser: false,
+            },
+          },
+        ],
+      })[0];
+      for (const text of [first, second])
+        await reports.send(
+          lead.sessionId,
+          "phone",
+          text,
+          undefined,
+          undefined,
+          text === "quota notice" ? options : undefined,
+        );
+      expect(control.mock.calls.map(([command]) => command.operation)).toEqual([
+        "queue-add",
+        "queue-add",
+      ]);
+      expect(queue.map(({ input }) => input)).toEqual([first, second]);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it.each([

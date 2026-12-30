@@ -1949,6 +1949,25 @@ test("uses an optional count and eligibility timestamp for blocked Lead reports"
   assert.equal("reportWait" in beforeReportWait.lead, false);
 });
 
+test("separates terminal submission confirmation from the Project Agent pause reason", () => {
+  const { field, requestField, version, optional, value } =
+    REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.terminalReportPause;
+  const { request, checking, confirmed, withoutVerification } =
+    fixture.projectAgentOverview.withTerminalReportPause;
+  assert.equal(request[requestField], version);
+  assert.equal(optional, true);
+  assert.deepEqual(value.enum, [checking.lead[field], confirmed.lead[field]]);
+  assert.deepEqual(
+    [checking, confirmed, withoutVerification].map(({ lead }) => [lead.paused, lead.reason]),
+    [
+      [true, "user-paused"],
+      [true, "user-paused"],
+      [true, "user-paused"],
+    ],
+  );
+  assert.equal(Object.hasOwn(withoutVerification.lead, field), false);
+});
+
 test("projects an optional Worker verification deadline and permits old hosts to omit it", () => {
   const { withAdmissionRetry, beforeAdmissionRetry } = fixture.projectAgentOverview;
   const { workerField, optional, value } = REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT.admissionRetryAt;

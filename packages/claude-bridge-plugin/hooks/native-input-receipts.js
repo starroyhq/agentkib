@@ -1,3 +1,4 @@
+import { protectedReportAppended } from "./lead-report-submit.js";
 import { CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE } from "./compatibility.js";
 import { validNativeMessageId } from "./lead-report-receipts.js";
 
@@ -56,7 +57,10 @@ function observeNativePromptAppend(state, event) {
     // Claude's re-entry guard skips the hook for a self-raised prompt.submit.
     pending.observed = true;
     if (user && validNativeMessageId(event.uuid)) pending.messageId = event.uuid;
-    if (pending.report && user) pending.reportAppended = true;
+    if (pending.report && user) {
+      pending.reportAppended = true;
+      protectedReportAppended(state, pending, event.uuid);
+    }
   } else if (pending) {
     pending.competing = true;
   }

@@ -24,6 +24,8 @@ export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
   toolsReady?: boolean | null;
+  /** A provider-specific live probe completed without relying on a declaration alone. */
+  liveProbeVerified?: boolean;
   /** Independent evidence for stopping an existing turn despite refusal of new work. */
   canStopCurrentTurn?: boolean;
   /** Local evidence only. Recheck synchronously after any lead preparation. */
@@ -220,6 +222,7 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
+            liveProbeVerified: purpose === "assign" && verifyAssignment !== undefined,
             canStopCurrentTurn:
               purpose !== "assign" &&
               reason === codes.antigravityAcpDisabled &&

@@ -1,4 +1,5 @@
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
+import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
@@ -82,6 +83,22 @@ export type LookupTarget = AntigravityTarget & {
   residentRead?: AntigravityRunnerRecord;
   activeRead?: true;
 };
+
+const workerEligibilityReasons = new Set([
+  codes.sessionWorkspaceMismatch,
+  codes.sessionOpenElsewhere,
+  codes.sessionUnavailable,
+  codes.controlOutcomeUnconfirmed,
+  codes.workerNotControllable,
+  codes.workerProbeFailed,
+  "session-read-only",
+  codes.antigravityAcpDisabled,
+]);
+
+function workerEligibilityRefusal(error: unknown): string {
+  const reason = error instanceof Error ? error.message : undefined;
+  return reason && workerEligibilityReasons.has(reason) ? reason : codes.sessionUnavailable;
+}
 
 export function currentRunner(
   cached: AntigravityRunnerRecord | undefined,
@@ -259,8 +276,8 @@ export class AntigravityTargets {
         );
         this.#traceBinding("eligibility", "missing");
       }
-    } catch {
-      return "session-unavailable";
+    } catch (error) {
+      return workerEligibilityRefusal(error);
     }
     const refusal = await writerRefusal(binding?.storageScope === "shared-slot");
     if (refusal || !this.checks.enabled()) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
@@ -301,7 +318,7 @@ export class AntigravityTargets {
       } catch (error) {
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
           ? this.#readOnlyWorker()
-          : "session-unavailable";
+          : workerEligibilityRefusal(error);
       }
     };
     return {
@@ -399,11 +416,12 @@ export class AntigravityTargets {
         current?.agent !== "antigravity" ||
         current.sidechain ||
         current.availability !== "readable" ||
-        current.workspace_id !== target.workspaceId ||
         (hint !== undefined && hint !== target.nativeId) ||
         sessions.id("antigravity", target.nativeId) !== sessionId
       )
         throw new AcpUndispatchedError("session-unavailable");
+      if (current.workspace_id !== target.workspaceId)
+        throw new AcpUndispatchedError("session-workspace-mismatch");
       const workspace = lexicalPathIdentity(target.workspace);
       if (binding) {
         const registered = workspaces.scopeRegistration(binding.workspaceId);
@@ -426,7 +444,7 @@ export class AntigravityTargets {
             lexicalPathIdentity(binding.workspaceRoot) !==
               lexicalPathIdentity(target.registeredWorkspace))
         )
-          throw new AcpUndispatchedError("session-unavailable");
+          throw new AcpUndispatchedError("session-workspace-mismatch");
       }
       if (
         lexicalPathIdentity(canonicalize(this.host.store.workspacePath(target.workspaceId))) ===

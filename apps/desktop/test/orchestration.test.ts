@@ -11026,6 +11026,77 @@ describe("orchestration service", () => {
       expect(calls).toEqual([]);
     });
 
+    it("does not treat a static Worker declaration as a live eligibility probe", async () => {
+      const base = host();
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: (id) =>
+          id === WORKER
+            ? { agent: "antigravity", workspaceId: "w1", title: "Existing" }
+            : base.lanes.session(id),
+        projectAgentRole: async () => ({ executionSide: "agentkib" as const }),
+      });
+      const orchestration = service(lanes);
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [WORKER])).toMatchObject({
+        capable: true,
+        candidates: [
+          {
+            sessionId: WORKER,
+            reason: codes.workerProbeFailed,
+            eligibility: {
+              availability: { available: false, reason: codes.workerProbeFailed },
+            },
+          },
+        ],
+      });
+    });
+
+    it("accepts a Worker only after the provider reports a verified live probe", async () => {
+      const base = host();
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: (id) =>
+          id === WORKER
+            ? { agent: "antigravity", workspaceId: "w1", title: "Existing" }
+            : base.lanes.session(id),
+        projectAgentRole: async () => ({
+          executionSide: "agentkib" as const,
+          liveProbeVerified: true,
+        }),
+      });
+      const orchestration = service(lanes);
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [WORKER])).toMatchObject({
+        capable: true,
+        candidates: [
+          { sessionId: WORKER, reason: null, eligibility: { availability: { available: true } } },
+        ],
+      });
+      await assignWorker(orchestration);
+      expect(orchestration.status(LEAD)?.lanes).toHaveLength(1);
+    });
+
+    it.each([
+      ["shallow", codes.workerAgentUnsupported],
+      ["unauthenticated", codes.sessionUnavailable],
+      ["workspace mismatch", codes.sessionWorkspaceMismatch],
+      ["external writer", codes.sessionOpenElsewhere],
+      ["unknown", codes.controlOutcomeUnconfirmed],
+    ] as const)("keeps the %s Worker refusal distinct", async (_cell, reason) => {
+      const { lanes } = host({
+        projectAgentRole: async () => ({ executionSide: "agentkib" as const, reason }),
+      });
+      const orchestration = service(lanes);
+      expect(await orchestration.assignmentOptions(LEAD, "w1", [WORKER])).toMatchObject({
+        candidates: [
+          {
+            sessionId: WORKER,
+            reason,
+            eligibility: { availability: { available: false, reason } },
+          },
+        ],
+      });
+    });
+
     it("omits remote candidates outside the approved scope before and after eligibility reads", async () => {
       const started = Promise.withResolvers<void>();
       const ready = Promise.withResolvers<boolean>();

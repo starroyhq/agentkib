@@ -1393,6 +1393,19 @@ describe("Antigravity Worker assignment", () => {
     return { f, run, addIde, options };
   }
 
+  it("propagates the real AGY assignment probe into worker eligibility", async () => {
+    const { f, options } = await nativeWorker();
+    expect(await options()).toMatchObject({
+      candidates: [
+        {
+          sessionId: f.workerId,
+          reason: null,
+          eligibility: { availability: { available: true } },
+        },
+      ],
+    });
+  });
+
   it("keeps an unknown worker_send from the production entry after a claim-id mutation", async () => {
     const { f, run } = await nativeWorker();
     registerDefaultWorker(f);

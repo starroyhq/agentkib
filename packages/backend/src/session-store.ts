@@ -15,6 +15,8 @@ import { canRetrySessionSource, parseSessionSourceReasons } from "./session-sour
 import {
   SessionScopeConflictError,
   SessionScopeRegistry,
+  matchesSessionScope,
+  sessionScopeNativeIdentityHash,
   type SessionScope,
   type SessionScopeRecord,
 } from "./sessions/session-scope-registry";
@@ -206,40 +208,24 @@ export class SessionStore {
   }
   /** Catalog-only source read. Scope filtering is opt-in and does not change SessionStore.list. */
   listCatalog(id: string, scope: SessionScope = "owned") {
-    const table = sessionTable(id);
-    return this.sql
-      .rows(
-        `SELECT session.* FROM ${table} session
-         JOIN session_scope_registry scope
-           ON scope.session_id=session.id AND scope.workspace_id=session.workspace_id
-           AND scope.agent=session.agent AND scope.scope=? AND scope.revoked_at IS NULL
-         WHERE session.workspace_id=? AND ${visibleClassification("session")}
-         ORDER BY COALESCE(session.updated_at,session.created_at) DESC,session.id DESC`,
-        scope,
-        id,
-      )
-      .map(sessionRow);
+    return this.filterCatalogRows(this.list(id), scope);
   }
   filterCatalogRows<T extends { id: string; workspace_id: string; agent: string }>(
     rows: readonly T[],
     scope: SessionScope = "owned",
   ) {
     if (!rows.length) return [] as T[];
-    const allowed = new Set(
-      this.sql
-        .rows(
-          `SELECT scope.session_id FROM session_scope_registry scope
-           JOIN json_each(?) candidate
-             ON scope.session_id=json_extract(candidate.value,'$.id')
-            AND scope.workspace_id=json_extract(candidate.value,'$.workspace_id')
-            AND scope.agent=json_extract(candidate.value,'$.agent')
-           WHERE scope.scope=? AND scope.revoked_at IS NULL`,
-          JSON.stringify(rows),
-          scope,
-        )
-        .map(({ session_id }) => String(session_id)),
-    );
-    return rows.filter(({ id }) => allowed.has(id));
+    const registrations = this.scopeRegistry.readForSessions(rows.map(({ id }) => id));
+    return rows.filter(({ id, workspace_id, agent }) => {
+      const nativeRef = this.nativeRefHint(id);
+      return matchesSessionScope(registrations.get(id), {
+        sessionId: id,
+        workspaceId: workspace_id,
+        agent,
+        scope,
+        nativeIdentityHash: nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null,
+      });
+    });
   }
   scopeRows<T extends { id: string; workspace_id: string; agent: string }>(
     rows: readonly T[],

@@ -14,7 +14,10 @@ import type { DshBridge } from "./agents/dsh/dsh-bridge";
 import { resolveWorkspaceIdentity } from "./workspace-identity";
 import { readPreferences, writePreference } from "./preferences";
 import { HistorySearchWorker } from "./history-search-worker";
-import { sessionScopeNativeIdentityHash } from "./sessions/session-scope-registry";
+import {
+  matchesSessionScope,
+  sessionScopeNativeIdentityHash,
+} from "./sessions/session-scope-registry";
 import {
   CONTENT_SEARCH_BUDGET,
   contentHash,
@@ -100,28 +103,21 @@ export class HistorySearch {
     return this.environment.AGENTKIB_CATALOG_SCOPE === "owned";
   }
   #catalogRows(workspaceId: string) {
-    const rows = this.#catalogScopeEnabled()
+    return this.#catalogScopeEnabled()
       ? this.store.sessions.listCatalog(workspaceId, "owned")
       : this.store.sessions.list(workspaceId);
-    return this.#catalogScopeEnabled()
-      ? rows.filter(({ id, workspace_id, agent }) =>
-          this.#catalogScopeClaimed(id, workspace_id, agent),
-        )
-      : rows;
   }
   #catalogScopeClaimed(sessionId: string, workspaceId: string, agent: string): boolean {
     if (!this.#catalogScopeEnabled()) return true;
-    const record = this.store.sessions.scopeRegistry.get(sessionId);
     const nativeRef = this.store.sessions.nativeRefHint(sessionId);
-    return (
-      !!record &&
-      !!nativeRef &&
-      record.scope === "owned" &&
-      record.revokedAt === null &&
-      record.workspaceId === workspaceId &&
-      record.agent === agent &&
-      record.nativeIdentityHash === sessionScopeNativeIdentityHash(agent, nativeRef)
-    );
+    const nativeIdentityHash = nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null;
+    return matchesSessionScope(this.store.sessions.scopeRegistry.get(sessionId), {
+      sessionId,
+      workspaceId,
+      agent,
+      scope: "owned",
+      nativeIdentityHash,
+    });
   }
   #catalogScopeCurrent(entry: Entry): boolean {
     return this.#catalogScopeClaimed(

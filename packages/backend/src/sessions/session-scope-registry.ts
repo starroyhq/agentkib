@@ -64,6 +64,30 @@ export interface SessionScopeRegistryLookup extends SessionScopeRecord {
   registryGeneration: bigint;
 }
 
+export interface SessionScopeIdentityClaim {
+  sessionId: string;
+  workspaceId: string;
+  agent: string;
+  scope: SessionScope;
+  nativeIdentityHash: string | null;
+}
+
+/** Single source of truth for the full active scope identity check. */
+export function matchesSessionScope(
+  record: SessionScopeRecord | undefined,
+  claim: SessionScopeIdentityClaim,
+): boolean {
+  return (
+    !!record &&
+    record.revokedAt === null &&
+    record.sessionId === claim.sessionId &&
+    record.workspaceId === claim.workspaceId &&
+    record.agent === claim.agent &&
+    record.scope === claim.scope &&
+    record.nativeIdentityHash === claim.nativeIdentityHash
+  );
+}
+
 export class SessionScopeConflictError extends Error {
   constructor(message: "session-scope-conflict" | "session-scope-revoked") {
     super(message);
@@ -149,18 +173,24 @@ export class SessionScopeRegistry {
     return { ...rowRecord(record), registryGeneration: this.generation() };
   }
 
+  readForSessions(sessionIds: readonly string[]): Map<string, SessionScopeRecord> {
+    const rows = this.sql.rows(
+      `SELECT session_id,workspace_id,agent,scope,evidence,native_identity_hash,source_host_id,recorded_at,revoked_at
+       FROM ${SESSION_SCOPE_REGISTRY_TABLE} WHERE session_id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(sessionIds),
+    );
+    return new Map(
+      rows.map((row) => {
+        const record = rowRecord(row);
+        return [record.sessionId, record];
+      }),
+    );
+  }
+
   allows(input: SessionScopeClaim): boolean {
     const claim = sessionScopeClaimSchema.parse(input);
     const record = this.get(claim.sessionId);
-    return (
-      !!record &&
-      record.revokedAt === null &&
-      record.workspaceId === claim.workspaceId &&
-      record.agent === claim.agent &&
-      record.scope === claim.scope &&
-      record.nativeIdentityHash === claim.nativeIdentityHash &&
-      record.sourceHostId === claim.sourceHostId
-    );
+    return matchesSessionScope(record, claim) && record?.sourceHostId === claim.sourceHostId;
   }
 
   list(workspaceId: string, scope?: SessionScope): SessionScopeRegistryLookup[] {

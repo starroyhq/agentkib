@@ -3,6 +3,10 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionCatalogRead } from "../../../packages/backend/src/session-catalog-stream";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
+import {
+  sessionScopeNativeIdentityHash,
+  type SessionScopeRecord,
+} from "../../../packages/backend/src/sessions/session-scope-registry";
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import { SessionStore, type NativeSession } from "../../../packages/backend/src/session-store";
 import { Sql } from "../../../packages/backend/src/sql";
@@ -55,7 +59,7 @@ describe("catalog scope rollout", () => {
       agent: "codex",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:owned",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("codex", second.native_ref),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,
@@ -81,7 +85,7 @@ describe("catalog scope rollout", () => {
       agent: "codex",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:owned",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("codex", second.native_ref),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,
@@ -134,7 +138,7 @@ describe("catalog scope rollout", () => {
       agent: "devin",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: "sha256:wrong-owner",
+      nativeIdentityHash: sessionScopeNativeIdentityHash("devin", "wrong-owner"),
       sourceHostId: null,
       recordedAt: "2026-12-28T00:00:00.000Z",
       revokedAt: null,
@@ -162,6 +166,62 @@ describe("catalog scope rollout", () => {
         { AGENTKIB_CATALOG_SCOPE: "owned" },
       ),
     ).toEqual([]);
+  });
+
+  it("rejects each independently mismatched scope identity through production reads", async () => {
+    const cases = [
+      "sessionId",
+      "workspaceId",
+      "agent",
+      "scope",
+      "nativeIdentityHash",
+      "revokedAt",
+    ] as const;
+    for (const mismatch of cases) {
+      const { store } = fixture();
+      const session = native(`matrix-${mismatch}`);
+      store.sync("workspace-1", "codex", [session]);
+      const sessionId = store.id("codex", session.native_ref);
+      const record: SessionScopeRecord = {
+        sessionId,
+        workspaceId: "workspace-1",
+        agent: "codex",
+        scope: "owned",
+        evidence: "created",
+        nativeIdentityHash: sessionScopeNativeIdentityHash("codex", session.native_ref),
+        sourceHostId: null,
+        recordedAt: "2026-12-28T00:00:00.000Z",
+        revokedAt: null,
+      };
+      if (mismatch === "sessionId") record.sessionId = store.id("codex", "other");
+      if (mismatch === "workspaceId") record.workspaceId = "other-workspace";
+      if (mismatch === "agent") record.agent = "devin";
+      if (mismatch === "scope") {
+        record.scope = "imported";
+        record.evidence = "explicit-import";
+      }
+      if (mismatch === "nativeIdentityHash")
+        record.nativeIdentityHash = sessionScopeNativeIdentityHash("codex", "other");
+      if (mismatch === "revokedAt") record.revokedAt = "2026-12-28T01:00:00.000Z";
+      store.scopeRegistry.register(record);
+      const index = new SessionIndex(
+        store,
+        { list: async () => [] },
+        () => true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => true,
+      );
+      expect(await index.read("workspace-1"), mismatch).toEqual([]);
+      expect(
+        store.scopeRows([{ id: sessionId, workspace_id: "workspace-1", agent: "codex" }], {
+          AGENTKIB_CATALOG_SCOPE: "owned",
+        }),
+      ).toEqual([]);
+      index.close();
+    }
   });
 
   it("does not reuse a completed projection across scope or registry generations", async () => {

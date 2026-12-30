@@ -5911,6 +5911,32 @@ describe("Project Agent worker settings", () => {
     expect(f.writeSettings).not.toHaveBeenCalled();
   });
 
+  it("keeps worker_settings model and variant limits aligned with session projections", async () => {
+    const f = await fixture();
+    const read = f.lanes.sessionSettings!;
+    f.lanes.sessionSettings = async (value) => {
+      const raw = (await read(value)) as { models: Array<Record<string, unknown>> };
+      return {
+        ...raw,
+        models: Array.from({ length: 257 }, (_, index) => ({
+          id: `model-${index}`,
+          efforts: [],
+          variants:
+            index === 0
+              ? Array.from({ length: 129 }, (_, variant) => ({ id: `v-${variant}` }))
+              : [],
+        })),
+      };
+    };
+    const result = await f.call("worker_settings");
+    expect(result.options.models).toHaveLength(256);
+    expect(result.options.models[0]).toMatchObject({
+      id: "model-0",
+      availability: { available: false, reason: "model-unverified" },
+    });
+    expect(result.options.models[0]).not.toHaveProperty("variants");
+  });
+
   it("does not expose worker options hidden by the existing tier scope", async () => {
     const f = await fixture("claude-code");
     const read = f.lanes.sessionSettings!;

@@ -5,6 +5,7 @@ import {
   sessionModelCatalogPolicy,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
+  projectModelCatalogRows,
 } from "@agentkib/runtime-protocol";
 
 type RecordValue = Record<string, unknown>;
@@ -85,7 +86,13 @@ export function projectWorkerSettings(
     const tier = option(row);
     if (tiersSupported && tier) tiers.set(tier.id, tier);
   }
-  for (const row of records(state.models ?? record(state.options).models)) {
+  const sourceModels = state.models ?? record(state.options).models;
+  const sourceModelRows = records(sourceModels);
+  const catalogTruncated =
+    sourceModelRows.length > 256 ||
+    sourceModelRows.some((row) => Array.isArray(row.variants) && row.variants.length > 128);
+  const rawModels = projectModelCatalogRows(sourceModels);
+  for (const row of rawModels) {
     const model = option(row);
     if (!model) continue;
     const serviceTiers: SettingOption[] = [];
@@ -114,6 +121,7 @@ export function projectWorkerSettings(
           efforts,
           serviceTierIds: serviceTiers.map(({ id }) => id),
           flattenVariants: true,
+          ...(catalogTruncated ? { catalogTruncated: true as const } : {}),
         })),
     });
   }
@@ -123,7 +131,7 @@ export function projectWorkerSettings(
   const modelOf = (row: RecordValue) => string(row.model ?? row.modelId);
   const running = workerSettingsRunning(live, status);
   const effective = running ? current : selected;
-  const providerDefault = records(state.models).find((row) => row.isDefault === true);
+  const providerDefault = rawModels.find((row) => row.isDefault === true);
   const modelId =
     modelOf(effective) ?? modelOf(current) ?? modelOf(defaults) ?? string(providerDefault?.id);
   const policy = sessionModelCatalogPolicy(agent);

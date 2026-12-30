@@ -18,6 +18,8 @@ import {
   managedAgentOf,
   projectModelAvailability,
   projectModelChoiceAvailability,
+  MODEL_CATALOG_LIMIT,
+  MODEL_VARIANT_LIMIT,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type ManagedAgent,
@@ -226,7 +228,15 @@ function contextLimit(value: unknown) {
 }
 
 function modelRows(value: unknown, extendedCatalog: boolean): unknown[] {
-  return Array.isArray(value) ? value.slice(0, extendedCatalog ? 256 : 64) : [];
+  return Array.isArray(value)
+    ? value.slice(0, extendedCatalog ? MODEL_CATALOG_LIMIT : 64).map((row) => {
+        if (!optionRecord(row) || !Array.isArray(optionRecord(row)?.variants)) return row;
+        return {
+          ...optionRecord(row),
+          variants: optionRecord(row)!.variants!.slice(0, MODEL_VARIANT_LIMIT),
+        };
+      })
+    : [];
 }
 
 function optionIds(value: unknown, tierObjects = false): string[] {

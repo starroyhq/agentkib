@@ -14,6 +14,8 @@ export interface BlockedModelSelection {
 }
 
 const maxBlockedSelections = 128;
+export const MODEL_CATALOG_LIMIT = 256;
+export const MODEL_VARIANT_LIMIT = 128;
 const unverified = (): ModelAvailability => ({ available: false, reason: "model-unverified" });
 const reason = (value: unknown): ModelAvailabilityReason =>
   MODEL_AVAILABILITY_REASONS.find((item) => item === value) ?? "model-unverified";
@@ -51,9 +53,11 @@ export function projectModelChoiceAvailability(
     serviceTierIds: readonly string[];
     retainedVariants?: number;
     flattenVariants?: true;
+    catalogTruncated?: true;
   },
 ): { availability?: ModelAvailability; blockedSelections?: BlockedModelSelection[] } {
   let projected = projectModelAvailability(row.availability);
+  if (scope.catalogTruncated) return { availability: unverified() };
   if (projected?.available === false) return { availability: projected };
   if (
     Array.isArray(row.variants) &&
@@ -92,4 +96,18 @@ export function projectModelChoiceAvailability(
   return blocked.size
     ? { ...availability, blockedSelections: [...blocked.values()] }
     : availability;
+}
+
+export function projectModelCatalogRows(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value
+        .slice(0, MODEL_CATALOG_LIMIT)
+        .filter((row): row is Record<string, unknown> => !!record(row))
+        .map((row) => ({
+          ...row,
+          ...(Array.isArray(row.variants)
+            ? { variants: row.variants.slice(0, MODEL_VARIANT_LIMIT) }
+            : {}),
+        }))
+    : [];
 }

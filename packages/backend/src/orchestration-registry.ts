@@ -117,6 +117,7 @@ import {
 } from "./orchestration/report-sources";
 import {
   awaitsProviderResume,
+  orderReportForFirstAttempt,
   type LeadReportCanSend,
   migrateReportDelivery,
   type ReportDelivery,
@@ -994,7 +995,9 @@ export class LeadRegistry {
       owner,
       report,
       (lead, index, database, commit) => {
-        const entry = lead.reportDeliveries![index]!;
+        const current = lead.reportDeliveries![index]!;
+        const ordered = orderReportForFirstAttempt(current);
+        const entry = ordered ?? current;
         const wasAttempted = entry.attempted === true;
         const fresh = !wasAttempted || this.#refusedReports.has(report.reportId);
         const prior = this.#reportOrigins.get(report.reportId);
@@ -1043,6 +1046,7 @@ export class LeadRegistry {
           this.#reportOrigins.delete(report.reportId);
         };
         mutateLeadReport(lead, "attempt", () => {
+          if (ordered) lead.reportDeliveries![index] = ordered;
           entry.attempted = true;
         });
         return {

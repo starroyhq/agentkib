@@ -24,11 +24,13 @@ import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/l
 import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestration/lead-report-wait";
 import {
   appendReportPart,
+  orderReportForFirstAttempt,
   orderUsageBacklog,
   queueHeldReports,
   sealReportBatch,
   type ReportDelivery,
 } from "../../../packages/backend/src/report-delivery";
+import { workerReportPart } from "../../../packages/backend/src/worker-report-parts";
 import {
   beginManagedLedgerWrite,
   openManagedLedger,
@@ -43,6 +45,16 @@ afterEach(() => {
 const first = { reportId: "first", text: "original first draft", notBefore: 2_000 };
 const second = { reportId: "second", text: "distinct second draft" };
 const parked = { reportId: "parked", text: "retained until explicit restore" };
+
+const completedReportPart = (text: string, occurredAt: number) => ({
+  text,
+  occurredAt,
+  sourceLaneIds: ["lane"],
+  meta: workerReportPart({ sessionId: "worker", name: "worker", agent: "codex" }, occurredAt, {
+    kind: "turn-ended",
+    outcome: "completed",
+  }),
+});
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "agentkib-report-write-"));
@@ -63,6 +75,35 @@ function fixture() {
   const reread = () => new LeadRegistry(root, "boot").get(sessionId)!;
   return { registry, root, sessionId, reread, before: reread() };
 }
+
+it("orders only complete report parts before first delivery", () => {
+  const later = completedReportPart("later", 2_000);
+  const earlier = completedReportPart("earlier", 1_000);
+  const report = {
+    reportId: "ordered",
+    text: "later\n\nearlier",
+    parts: [later, earlier],
+  } satisfies ReportDelivery;
+  expect(orderReportForFirstAttempt(report)?.parts?.map(({ text }) => text)).toEqual([
+    "earlier",
+    "later",
+  ]);
+});
+
+it("does not infer order for unknown or withheld report parts", () => {
+  const later = completedReportPart("later", 2_000);
+  const earlier = {
+    ...completedReportPart("earlier", 1_000),
+    meta: { ...completedReportPart("earlier", 1_000).meta!, requiresUser: true },
+  };
+  const report = {
+    reportId: "unknown",
+    text: "later\n\nearlier",
+    parts: [later, earlier],
+    failure: { phase: "confirmation", code: "outcome-unknown" },
+  } satisfies ReportDelivery;
+  expect(orderReportForFirstAttempt(report)).toBeUndefined();
+});
 
 it.each(["matching", "different", "earlier revision", "same revision after rollback"] as const)(
   "applies a report removal only to its permitted item and transaction (%s)",

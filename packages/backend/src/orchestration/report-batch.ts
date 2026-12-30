@@ -29,6 +29,52 @@ export function appendReportPart(report: ReportDelivery, part: ReportPart) {
   setReportParts(report, parts, parts.map(({ text }) => text).join("\n\n"));
 }
 
+/**
+ * Establish the order once, immediately before the first external delivery.
+ * Only completed turn cards with complete timing facts are eligible. Unknown,
+ * withheld, urgent, or already-attempted reports retain their existing order.
+ */
+export function orderReportForFirstAttempt(report: ReportDelivery): ReportDelivery | undefined {
+  const parts = report.parts;
+  if (
+    !parts ||
+    parts.length < 2 ||
+    report.attempted ||
+    report.kind ||
+    report.quitLaneId ||
+    report.verifyTarget ||
+    report.failure ||
+    report.notBefore !== undefined ||
+    report.attempts !== undefined ||
+    report.retryAt !== undefined ||
+    parts.some(
+      (part) =>
+        part.urgent ||
+        part.meta?.requiresUser ||
+        part.meta?.kind !== "turn-ended" ||
+        !workerTurnCompleted(part.meta.outcome ?? "") ||
+        typeof part.occurredAt !== "number" ||
+        !Number.isFinite(part.occurredAt),
+    ) ||
+    parts.map(({ text }) => text).join("\n\n") !== report.text
+  )
+    return;
+  const ordered = parts
+    .map((part, index) => ({ part, index }))
+    .sort(
+      (left, right) => left.part.occurredAt! - right.part.occurredAt! || left.index - right.index,
+    )
+    .map(({ part }) => part);
+  if (ordered.every((part, index) => part === parts[index])) return;
+  return {
+    ...report,
+    parts: ordered,
+    text: ordered.map(({ text }) => text).join("\n\n"),
+    occurredAt: ordered[0]!.occurredAt,
+    sourceLaneIds: [...new Set(ordered.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))],
+  };
+}
+
 export function mayExtendHeldReport(report: ReportDelivery): boolean {
   return (
     !report.quitLaneId &&

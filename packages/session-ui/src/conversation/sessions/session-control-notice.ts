@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useState,
   useLayoutEffect,
   useSyncExternalStore,
@@ -41,6 +42,7 @@ import {
 } from "../../session-continuation-drafts";
 import type { NotDispatchedReason, OutcomeDraftItems } from "../../session-control";
 import { isSessionInputControl, type PendingControl } from "./pending-controls";
+import type { InteractionLocale as Locale } from "../../interaction-model";
 
 export type ControlNotice =
   | "accepted"
@@ -75,6 +77,24 @@ export type SessionControlNotice = {
   reason?: NotDispatchedReason;
   source?: PendingControl["kind"];
 };
+
+export function useSessionControlNotice(
+  setConnectionNotice: Dispatch<SetStateAction<SessionControlNotice>>,
+  retryAction: { clear(): void },
+) {
+  return useCallback(
+    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
+      if (notice !== "notDispatched") retryAction.clear();
+      setConnectionNotice((value) => ({
+        ...value,
+        notice,
+        reason: notice === "notDispatched" ? reason : undefined,
+        source: notice ? source : undefined,
+      }));
+    },
+    [retryAction, setConnectionNotice],
+  );
+}
 
 export type SessionWriteRefusal = {
   requestId: string;

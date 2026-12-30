@@ -13,6 +13,7 @@ export function BasicSessionComposer({
   busy,
   canSend,
   canStop,
+  stopVisible = canStop,
   onChange,
   onSend,
   onStop,
@@ -35,6 +36,7 @@ export function BasicSessionComposer({
   busy: boolean;
   canSend: boolean;
   canStop: boolean;
+  stopVisible?: boolean;
   onChange: (value: string) => void;
   onSend: () => Promise<unknown>;
   onStop: () => void;
@@ -48,9 +50,9 @@ export function BasicSessionComposer({
   const submitting = useRef(false);
   const submit = (
     <ComposerPrimaryAction
-      label={canStop ? labels.stop : labels.send}
-      kind={canStop ? "stop" : "send"}
-      disabled={!canStop && !canSend}
+      label={stopVisible ? labels.stop : labels.send}
+      kind={stopVisible ? "stop" : "send"}
+      disabled={stopVisible ? !canStop : !canSend}
       onStop={onStop}
     />
   );

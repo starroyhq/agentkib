@@ -1,4 +1,5 @@
 import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
+import { useEffect, useRef } from "react";
 import {
   ApiError,
   isLegacyPreparedReceipt,
@@ -22,6 +23,7 @@ import {
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   type ControlNotice,
+  type NotDispatchedReason,
   type SessionControlPending,
 } from "./session-control";
 import {
@@ -29,6 +31,30 @@ import {
   matchesSourceSessionInputReceipt,
 } from "./session-continuation-drafts";
 import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
+
+export function useTerminalFormInvalidation(
+  live: Live | undefined,
+  selected: string,
+  online: boolean,
+  setModal: (value: undefined) => void,
+  setHistorySearchOpen: (value: boolean) => void,
+) {
+  const binding = useRef<{ sessionId: string; mode?: string; generation?: string }>(undefined);
+  const present = !!live;
+  const mode = live?.executionMode;
+  const generation = live?.connectionGeneration;
+  useEffect(() => {
+    const previous = binding.current;
+    binding.current = present ? { sessionId: selected, mode, generation } : undefined;
+    const changed =
+      previous?.sessionId === selected &&
+      (previous.mode === "claude-follower" || mode === "claude-follower") &&
+      (previous.mode !== mode || previous.generation !== generation);
+    if (!changed && !(mode === "claude-follower" && !online)) return;
+    setModal(undefined);
+    setHistorySearchOpen(false);
+  }, [selected, present, mode, generation, online, setModal, setHistorySearchOpen]);
+}
 import {
   forgetPending,
   isSessionInputControl,
@@ -37,6 +63,49 @@ import {
 } from "./conversation/sessions/pending-controls";
 import type { useInteractionOutcomes } from "./interaction-outcomes";
 import { retryBusyRead } from "./session-read-retry";
+import type { InteractionLocale } from "./interaction-model";
+
+type DisplayTitle = (title: string | null | undefined, untitled: string) => string;
+
+export function controllerDisplayFields({
+  current,
+  sessions,
+  locale,
+  desktop,
+  untitled,
+  unknown,
+  displaySessionTitle,
+}: {
+  current?: ConversationSessionSummary;
+  sessions: readonly ConversationSessionSummary[];
+  locale: InteractionLocale;
+  desktop: boolean;
+  untitled: string;
+  unknown: string;
+  displaySessionTitle: DisplayTitle;
+}) {
+  const currentTitle = displaySessionTitle(current?.title, untitled);
+  const formatCatalogTime = (value?: string | null) =>
+    value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : unknown;
+  const sourceTitle = (id: string) => {
+    const source = sessions.find((session) => session.id === id);
+    return source ? displaySessionTitle(source.title, untitled) : desktop ? id : undefined;
+  };
+  return { currentTitle, formatCatalogTime, sourceTitle };
+}
+
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
+}
 
 export async function abandonControlObservation(
   client: WebClient,

@@ -192,10 +192,17 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
         const targetFile = join(directory, target.file);
         writeFileSync(targetFile, mutateCallPoint(targetFile, target.symbol));
         const affected = [];
-        for (const kind of ["allow", "withhold"]) {
-          const witness = port[kind]?.witness;
+        const witnessRows =
+          target.kind === "physicalWrite"
+            ? [port.physicalWitness]
+            : [port.allow?.witness, port.withhold?.witness];
+        for (const witness of witnessRows) {
           if (!witness) continue;
-          affected.push({ file: witness.file, title: witness.anchor, kind });
+          affected.push({
+            file: witness.file,
+            title: witness.anchor,
+            kind: witness === port.allow?.witness ? "allow" : "withhold",
+          });
         }
         for (const witness of affected) {
           try {

@@ -107,6 +107,7 @@ import {
   leadReportPauseAllows,
   nextReportWindow,
   openReportBatch,
+  sealDueReportWindows,
   selectLeadReportForDispatch,
   queueHeldReports,
   recordQuitReport,
@@ -1781,11 +1782,12 @@ export class OrchestrationService {
         const window = nextReportWindow(lead);
         if (window !== undefined && window <= nowAt) {
           this.registry.updateReports(leadId, (current, keys) => {
-            const batch = openReportBatch(current);
-            if (batch?.notBefore !== undefined && batch.notBefore <= nowAt)
-              sealLeadReportDraft(current, batch, (item) =>
-                this.#appendLiveReportDetails(current, keys, item),
-              );
+            sealDueReportWindows(current, nowAt, (batch, quitLaneId) =>
+              sealLeadReportDraft(current, batch, (item) => {
+                if (quitLaneId) item.quitLaneId = quitLaneId;
+                this.#appendLiveReportDetails(current, keys, item);
+              }),
+            );
           });
           continue;
         }

@@ -9,6 +9,7 @@ import {
   orderReportForFirstAttempt,
   sealReportBatch,
 } from "../orchestration/report-batch";
+import { quitReportGroup } from "../orchestration/quit-report-batch";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -488,6 +489,12 @@ function reportDraftDeltaAllowed(
       )
         return false;
       const expected = { ...original };
+      if (
+        quitReportGroup(original.parts?.[0]) &&
+        original.parts?.length === 1 &&
+        original.sourceLaneIds?.length === 1
+      )
+        expected.quitLaneId = original.sourceLaneIds[0];
       sealReportBatch(expected);
       if (same(expected, sealed)) return true;
       const appended = sealed.parts && appendedReportParts(original, sealed.parts);

@@ -234,16 +234,25 @@ export function nextReportWindow(lead: Lead): number | undefined {
   return Number.isFinite(next) ? next : undefined;
 }
 
-export function sealDueReportWindows(lead: Lead, now: number, seal: SealReport): void {
+type DueReportSealer = (report: ReportDelivery, quitLaneId?: string) => void;
+
+export function sealDueReportWindows(lead: Lead, now: number, seal?: DueReportSealer): void {
+  const sealOne =
+    seal ??
+    ((report: ReportDelivery, quitLaneId?: string) => {
+      if (quitLaneId) report.quitLaneId = quitLaneId;
+      sealReportBatch(report);
+    });
   for (const report of lead.reportDeliveries ?? []) {
     if (!isQuitReportWindow(report) || report.notBefore! > now) continue;
-    if (report.parts?.length === 1 && report.sourceLaneIds?.length === 1)
-      report.quitLaneId = report.sourceLaneIds[0];
-    sealReportBatch(report);
+    const quitLaneId =
+      report.parts?.length === 1 && report.sourceLaneIds?.length === 1
+        ? report.sourceLaneIds[0]
+        : undefined;
+    sealOne(report, quitLaneId);
   }
   const ordinary = openReportBatch(lead);
-  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now)
-    sealReportBatch(ordinary, seal);
+  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now) sealOne(ordinary);
 }
 
 export function recordQuitReport(

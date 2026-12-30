@@ -18,6 +18,14 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+<a id="updating-to-0422"></a>
+
+### Updating to 0.42.2
+
+Use the normal desktop update path from 0.42.1. No manual data migration is required. This fix release improves Antigravity continuation binding, session and Worker ownership checks, stop admission, interruption handoff, fenced history reads, and refusal explanations. It also refreshes the session, Insights, model-availability, login-management, and Markdown-panel surfaces.
+
+AGY Worker verified-tier recovery is not included in this release. Its authentication and production evidence work continues in 0.42.3. Sessions that do not meet the supported private-path checks remain unavailable for Worker actions and continue to show their refusal state.
+
 <a id="updating-to-0421"></a>
 
 ### Updating to 0.42.1
@@ -370,6 +378,14 @@ If an update fails, record the installed version, target version, operating syst
 ## 简体中文
 
 <a id="更新至-0421"></a>
+
+<a id="更新至-0422"></a>
+
+### 更新至 0.42.2
+
+从 0.42.1 使用正常的桌面更新路径，无需手动迁移数据。本修复版本改善 Antigravity 续聊绑定、会话与 Worker 归属核验、停止准入、中断交接、fenced 历史读取和拒因说明，同时更新会话、Insights、模型可用性、登录管理和 Markdown 右栏表面。
+
+AGY Worker verified 档恢复不包含在本版中，相关认证与生产证据工作顺延至 0.42.3。不满足受支持私有路径核验条件的会话继续保持 Worker 动作不可用，并显示相应拒因。
 
 ### 更新至 0.42.1
 

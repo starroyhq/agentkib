@@ -66,6 +66,7 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
   if (command.lease?.completion) {
     const cleanup = `rm -f -- ${shellQuote(command.lease.completion)}`;
     steps.unshift(`trap ${shellQuote(cleanup)} EXIT`);
+    steps.splice(1, 0, `printf '%s' "$$" > ${shellQuote(command.lease.completion)}`);
     steps.push(`set +e; ${invocation}; exit $?`);
   } else steps.push(`exec ${invocation}`);
   const run =

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -35,7 +35,7 @@ export type AccountLoginIntent = {
 // terminal script removes its completion marker or the bounded timeout fires.
 const launching = new WeakSet<AccountRuntime>();
 const intents = new WeakMap<AccountRuntime, Map<string, AccountLoginIntentState>>();
-const LOGIN_INTENT_TIMEOUT_MS = 5 * 60_000;
+const stableIntents = new Map<string, AccountLoginIntentState>();
 
 type AccountLoginIntentState = AccountLoginIntent & {
   active(): boolean;
@@ -52,18 +52,64 @@ function intentMap(runtime: AccountRuntime) {
   return map;
 }
 
-function createLoginIntent(runtime: AccountRuntime, agent: string): AccountLoginIntentState {
-  const root = mkdtempSync(path.join(os.tmpdir(), "agentkib-account-login-"));
+function stableIntentKey(scope: string, agent: string) {
+  return `${path.resolve(scope)}\0${agent}`;
+}
+
+function stableIntentRoot(scope: string) {
+  return path.join(path.resolve(scope), "account-login");
+}
+
+function activeCompletion(completion: string): boolean {
+  if (!existsSync(completion)) return false;
+  const marker = readFileSync(completion, "utf8").trim();
+  if (/^\d+$/.test(marker)) {
+    try {
+      process.kill(Number(marker), 0);
+      return true;
+    } catch {
+      rmSync(completion, { force: true });
+      return false;
+    }
+  }
+  return true;
+}
+
+function persistentIntentActive(scope: string, agent: string): boolean {
+  const key = stableIntentKey(scope, agent);
+  const intent = stableIntents.get(key);
+  if (intent) {
+    if (intent.active()) return true;
+    intent.finish();
+    return false;
+  }
+  const completion = path.join(stableIntentRoot(scope), `${agent}.active`);
+  if (activeCompletion(completion)) return true;
+  rmSync(path.join(stableIntentRoot(scope), `${agent}.pending`), { recursive: true, force: true });
+  return false;
+}
+
+function createLoginIntent(
+  runtime: AccountRuntime,
+  agent: string,
+  scope?: string,
+): AccountLoginIntentState {
+  const stable = scope !== undefined;
+  const root = stable
+    ? stableIntentRoot(scope)
+    : mkdtempSync(path.join(os.tmpdir(), "agentkib-account-login-"));
+  if (stable) mkdirSync(root, { recursive: true, mode: 0o700 });
   const lease = {
-    file: path.join(root, "account.lock"),
-    pending: path.join(root, "pending"),
-    completion: path.join(root, "active"),
+    file: path.join(root, stable ? `${agent}.lock` : "account.lock"),
+    pending: path.join(root, stable ? `${agent}.pending` : "pending"),
+    completion: path.join(root, stable ? `${agent}.active` : "active"),
     lock: false as const,
   };
+  if (stable && persistentIntentActive(scope, agent))
+    throw new AccountLoginBlocked("login-in-progress");
   mkdirSync(lease.pending, { mode: 0o700 });
   writeFileSync(lease.completion, "", { flag: "wx", mode: 0o600 });
   let timer: ReturnType<typeof setInterval> | undefined;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
   let finished = false;
   const state: AccountLoginIntentState = {
     adopted: false,
@@ -73,26 +119,33 @@ function createLoginIntent(runtime: AccountRuntime, agent: string): AccountLogin
       if (finished || state.adopted) return;
       state.adopted = true;
       const finishIfGone = () => {
-        if (!existsSync(lease.completion)) state.finish();
+        if (!activeCompletion(lease.completion)) state.finish();
       };
       timer = setInterval(finishIfGone, 250);
       timer.unref();
-      timeout = setTimeout(state.finish, LOGIN_INTENT_TIMEOUT_MS);
-      timeout.unref();
     },
     finish: () => {
       if (finished) return;
       finished = true;
       if (timer) clearInterval(timer);
-      if (timeout) clearTimeout(timeout);
-      if (intentMap(runtime).get(agent) === state) intentMap(runtime).delete(agent);
-      rmSync(root, { recursive: true, force: true });
+      if (stable) {
+        if (stableIntents.get(stableIntentKey(scope, agent)) === state)
+          stableIntents.delete(stableIntentKey(scope, agent));
+        rmSync(lease.completion, { force: true });
+        rmSync(lease.pending, { recursive: true, force: true });
+        rmSync(lease.file, { force: true });
+      } else {
+        if (intentMap(runtime).get(agent) === state) intentMap(runtime).delete(agent);
+        rmSync(root, { recursive: true, force: true });
+      }
     },
   };
   return state;
 }
 
-function activeIntent(runtime: AccountRuntime, agent?: string) {
+function activeIntent(runtime: AccountRuntime, agent?: string, scope?: string) {
+  if (scope && agent && persistentIntentActive(scope, agent)) return true;
+  if (scope && agent) stableIntents.delete(stableIntentKey(scope, agent));
   const map = intents.get(runtime);
   if (!map) return false;
   const entries = agent ? [[agent, map.get(agent)] as const] : map.entries();
@@ -140,8 +193,9 @@ export function accountBlocking(
   runtime: AccountRuntime,
   ownLaunch = false,
   agent?: LocalAgentAccountProvider,
+  scope?: string,
 ): Block {
-  if (!ownLaunch && (launching.has(runtime) || activeIntent(runtime, agent)))
+  if (!ownLaunch && (launching.has(runtime) || activeIntent(runtime, agent, scope)))
     return { reason: "login-in-progress" };
   const active = new Set<string>();
   for (const id of runtime.runningSessionIds?.((sessionId) => active.add(sessionId)) ?? [])
@@ -154,18 +208,20 @@ export async function withAccountLaunch<T>(
   enabled: () => boolean,
   launch: (check: () => void, intent: AccountLoginIntent) => Promise<T>,
   agent = "*",
+  scope?: string,
 ) {
-  if (launching.has(runtime) || activeIntent(runtime, agent))
+  if (launching.has(runtime) || activeIntent(runtime, agent, scope))
     throw new AccountLoginBlocked("login-in-progress");
   const check = () => {
     if (!enabled()) throw new Error("account_unavailable");
-    const blocked = accountBlocking(runtime, true);
+    const blocked = accountBlocking(runtime, true, undefined, scope);
     if (blocked) throw new AccountLoginBlocked(blocked.reason);
   };
   check();
   launching.add(runtime);
-  const intent = createLoginIntent(runtime, agent);
-  intentMap(runtime).set(agent, intent);
+  const intent = createLoginIntent(runtime, agent, scope);
+  if (scope) stableIntents.set(stableIntentKey(scope, agent), intent);
+  else intentMap(runtime).set(agent, intent);
   try {
     const result = await launch(check, intent);
     if (!intent.adopted) intent.finish();

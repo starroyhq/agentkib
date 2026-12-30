@@ -14,8 +14,7 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
-import type { ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
-import type { AccountLoginIntent } from "./sessions/account-blocking";
+import type { AccountLoginIntent, ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
 import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
 import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";

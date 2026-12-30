@@ -3,7 +3,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { Commands } from "../../commands";
 import { userHome } from "../../mcp-config-read";
 import { launchClaudeLoginTerminal } from "../../session-handoff-launch";
-import type { AccountLoginIntent } from "../../sessions/account-blocking";
+export type AccountLoginIntent = import("../../sessions/account-blocking").AccountLoginIntent;
 import { isClaudeConfigDirSet } from "./claude-config";
 import type { ClaudeHostState, ClaudeHostStateStore } from "./claude-host-state";
 import { claudeLoginContinuationId, isClaudeLoginContinuation } from "./claude-login-work";

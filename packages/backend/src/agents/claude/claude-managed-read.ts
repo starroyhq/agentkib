@@ -35,8 +35,7 @@ import {
   hasClaudeMissingHistoryWork,
 } from "./claude-missing-history";
 import { ClaudeStartupDiscovery } from "./claude-startup-discovery";
-import { ClaudeLoginGate } from "./claude-login-hold";
-import type { AccountLoginIntent } from "../../sessions/account-blocking";
+import { ClaudeLoginGate, type AccountLoginIntent } from "./claude-login-hold";
 import {
   finishClaudeManagedTurn,
   observeClaudeManagedAuthFailure,
@@ -394,10 +393,8 @@ import type {
   ClaudeTerminalExitSource,
   ClaudeTerminalHandoverSource,
 } from "./claude-bridge";
-
 export { ClaudeHostControlPreflightError } from "./claude-host-control-input";
 export { supportsClaudeVersion } from "./claude-version";
-
 const TERMINAL_CONTINUE_TEXT =
   "Continue the unfinished turn from this same session. If you were waiting for an answer or approval, ask for it again without assuming any decision.";
 const isObject = (value: unknown): value is Record<string, any> =>
@@ -407,9 +404,7 @@ const supportsClaudeManagedRunner = () =>
 /** What tells two sets of lead tools apart; undefined for none. */
 const toolKey = (tools: Record<string, unknown> | null | undefined): string | undefined =>
   tools ? JSON.stringify(tools) : undefined;
-
 export type { ClaudeContinuationOptions } from "./claude-continuation-options";
-
 export type ClaudeManagedSessionOperation = (value: Record<string, unknown>) => Promise<unknown>;
 type ClaudeManagedOperation = (value: Record<string, unknown>, sessionId?: string) => unknown;
 type ClaudeControlContext = { quit?: QuitEvidence; scheduled?: ClaudeSchedulePermit };
@@ -417,7 +412,6 @@ type ClaudeManagedOperationScope = {
   value: Record<string, unknown>;
   id: string;
 };
-
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
   #sendAdmissions = new ClaudeSendAdmissions();
@@ -493,7 +487,6 @@ export class ClaudeManagedReadOwner {
   #maintenance?: Promise<void>;
   #shuttingDown = false;
   #idleTimeoutMs: number;
-
   constructor(
     readonly store: BackendStore,
     readonly sessions: SessionReaders,

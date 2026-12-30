@@ -107,6 +107,26 @@ it("keeps the provider login lock after the terminal launcher returns", async ()
   expect(result.status, result.stderr).toBe(0);
 });
 
+it("keeps the provider login lock when the host runtime is rebuilt", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context, home } = fixture();
+  const script = captureTerminalScript();
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, context),
+  ).resolves.toEqual({ started: "terminal" });
+
+  const rebuilt = {
+    ...context,
+    runtime: { runningSessionIds: () => [], accountBlock: context.runtime.accountBlock },
+  };
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, rebuilt),
+  ).rejects.toThrow("login-in-progress");
+
+  const result = spawnSync("/bin/sh", [script()], { cwd: home, encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+});
+
 it("refuses a Codex login without an account evidence reader", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const { context } = fixture();

@@ -323,12 +323,13 @@ export async function requestProviderAccount(
     if (!enabled()) return { state: "unknown", loginAvailable: false };
     const status = await adapter.status(context);
     if (!enabled()) return { state: "unknown", loginAvailable: false };
-    let blocking = status.blocking ?? accountBlocking(runtime);
+    let blocking =
+      status.blocking ?? accountBlocking(runtime, false, request.agent, context.policy.dataDir);
     if (!blocking && status.loginAvailable && runtime.accountBlock) {
       try {
         const native = await runtime.accountBlock();
         if (!enabled()) return { state: "unknown", loginAvailable: false };
-        blocking = accountBlocking(runtime) ?? native;
+        blocking = accountBlocking(runtime, false, request.agent, context.policy.dataDir) ?? native;
       } catch {
         return { state: enabled() ? status.state : "unknown", loginAvailable: false };
       }
@@ -340,6 +341,7 @@ export async function requestProviderAccount(
     enabled,
     (check, loginIntent) => adapter.login({ ...context, loginIntent }, check),
     request.agent,
+    context.policy.dataDir,
   );
   return { started: adapter.launcher ?? "terminal" };
 }

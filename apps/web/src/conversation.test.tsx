@@ -576,17 +576,24 @@ describe("active control receipt ownership", () => {
       expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.page?.events.map((event) => event.content)).toContain(reply);
       expect(view.result.current.canSend).toBe(true);
-      expect(view.result.current.message).toBe("");
+      expect(view.result.current.message).toBe(originalText);
 
       act(() => view.result.current.setMessage("New user message"));
       await act(async () => view.result.current.control("send"));
-      expect(view.result.current.selectedOutcomes).toEqual([original]);
+      expect(view.result.current.selectedOutcomes).toEqual([
+        original,
+        expect.objectContaining({ kind: "send" }),
+      ]);
       act(() => view.result.current.setMessage(originalText));
       confirmed = original.requestId;
       act(() =>
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" })),
       );
-      await waitFor(() => expect(view.result.current.selectedOutcomes).toEqual([]));
+      await waitFor(() =>
+        expect(view.result.current.selectedOutcomes).toEqual([
+          expect.objectContaining({ kind: "send" }),
+        ]),
+      );
       expect(view.result.current.canSend).toBe(true);
       expect(view.result.current.message).toBe(originalText);
       expect(receipts).toHaveBeenCalledWith(original.requestId);
@@ -1038,6 +1045,130 @@ describe("direct send draft", () => {
     );
     expect(writes).toHaveLength(1);
     expect(view.result.current.message).toBe("");
+  });
+
+  it("takes registered attachments at host acceptance before history refresh", async () => {
+    const { client, send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["image"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    vi.spyOn(client, "events").mockReturnValue(history.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(take).not.toHaveBeenCalled();
+    await act(async () => response.resolve({ accepted: true }));
+
+    await waitFor(() => expect(take).toHaveBeenCalledOnce());
+    expect(view.result.current.message).toBe("");
+
+    await act(async () => {
+      history.resolve({ events: [], warnings: [] });
+      await operation!;
+    });
+  });
+
+  it.each([
+    new ApiError(409, "operation_unavailable", "not-dispatched"),
+    new ApiError(504, "outcome_unknown", "unknown"),
+    new Error("transport disconnected"),
+  ])("keeps registered attachments when send is unaccepted: %s", async (failure) => {
+    const { send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const response = deferred<{ accepted: boolean }>();
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["staged"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(response.promise);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(async () => {
+      response.reject(failure);
+      await operation!;
+    });
+
+    expect(take).not.toHaveBeenCalled();
+    expect(view.result.current.message).toBe("First message after takeover");
+  });
+
+  it.each([
+    { status: "unknown" },
+    { status: "not-dispatched" },
+    { status: "error" },
+    { status: "accepted" },
+  ])("keeps a real draft attachment for status-only replies: %j", async (reply) => {
+    const { send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["staged"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(reply as never);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(async () => operation!);
+
+    expect(take).not.toHaveBeenCalled();
+    expect(view.result.current.message).toBe("First message after takeover");
   });
 
   it("keeps the send preflight when only access advertises admission", async () => {
@@ -5805,9 +5936,11 @@ describe("history references through the shared conversation provider", () => {
           await whenRendered(() => screen.queryByRole("dialog", { name: "Add context" })),
         );
         fireEvent.click(add.getByRole("button", { name: "Files and folders" }));
-        fireEvent.click(
-          await whenRendered(() => add.queryByRole("checkbox", { name: /workspace\.md/ })),
+        const checkbox = await whenRendered(() =>
+          add.queryByRole<HTMLInputElement>("checkbox", { name: /workspace\.md/ }),
         );
+        if (checkbox.checked) fireEvent.click(checkbox);
+        fireEvent.click(checkbox);
         fireEvent.click(add.getByRole("button", { name: "Done" }));
       }
       const editorOptions = { name: "Send a message" };
@@ -5876,26 +6009,19 @@ describe("history references through the shared conversation provider", () => {
           attachmentIds: ["attachment-1"],
         }),
       ]);
-      const detached = whenRendered(() => {
-        const input = screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions);
-        return input &&
-          !input.disabled &&
-          !screen.queryByRole("region", { name: "History references" }) &&
-          !screen.queryByRole("button", removeResource) &&
-          !screen.queryByRole("button", previewAttachment)
-          ? true
-          : null;
-      });
       await act(async () => {
         sendResponse.reject(new ApiError(504, "outcome_unknown", "unknown"));
       });
-      await detached;
-      expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+      await whenRendered(() =>
+        screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions)?.value === "Draft A"
+          ? true
+          : null,
+      );
+      if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
 
       fireEvent.change(editor(), { target: { value: "Draft B" } });
       await pickReference();
       await pickResource();
-      await pickAttachment();
       expect(references()).toHaveTextContent("Read-only history");
       expect(screen.getByRole("button", removeResource)).toBeVisible();
 
@@ -5907,8 +6033,7 @@ describe("history references through the shared conversation provider", () => {
         expect(readPending(scope)).toHaveLength(1);
         await refreshCatalog("readable", 4);
         expect(screen.getByRole("button", removeResource)).toBeVisible();
-        expect(screen.queryByRole("button", previewAttachment)).not.toBeInTheDocument();
-        await pickAttachment();
+        if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
       }
       const receiptApplied = deferred<void>();
       const unsubscribe = subscribePending(() => {
@@ -5928,8 +6053,8 @@ describe("history references through the shared conversation provider", () => {
       expect(editor()).toHaveValue("Draft B");
       if (remount) expect(references()).toHaveTextContent(independent.title);
       expect(screen.getByRole("button", removeResource)).toBeVisible();
-      expect(screen.getByRole("button", previewAttachment)).toBeVisible();
-      expect(uploads).toBe(remount ? 3 : 2);
+      if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
+      expect(uploads).toBe(1);
       expect(references()).toHaveTextContent("Read-only history");
       if (remount) {
         const sendB = await whenRendered(() => {

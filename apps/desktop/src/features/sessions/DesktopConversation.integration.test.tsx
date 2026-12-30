@@ -2260,13 +2260,15 @@ describe("desktop embedded conversation", () => {
           await act(async () =>
             fireEvent.click(panel.getByRole("button", { name: "Files and folders" })),
           );
-          fireEvent.click(panel.getByRole("checkbox", { name: /parity\.md/ }));
+          const checkbox = panel.getByRole<HTMLInputElement>("checkbox", { name: /parity\.md/ });
+          if (!checkbox.checked) fireEvent.click(checkbox);
           fireEvent.click(panel.getByRole("button", { name: "Done" }));
         }
         const editor = { name: "Send a message" };
         const preview = { name: "Preview attachment: same.png" };
         const removeResource = { name: /Remove.*parity\.md/ };
         async function attachScreenshot() {
+          if (screen.queryByRole("button", preview)) return;
           const screenshot = Object.assign(new File(["png"], "same.png", { type: "image/png" }), {
             arrayBuffer: async () => new TextEncoder().encode("png").buffer,
           });
@@ -2315,9 +2317,9 @@ describe("desktop embedded conversation", () => {
             body: { error: "outcome_unknown", controlOutcome: "unknown" },
           }),
         );
-        expect(screen.queryByRole("region", { name: "History references" })).toBeNull();
-        expect(screen.queryByRole("button", removeResource)).toBeNull();
-        expect(screen.queryByRole("button", preview)).toBeNull();
+        expect(screen.getByRole("region", { name: "History references" })).toBeVisible();
+        expect(screen.getByRole("button", removeResource)).toBeVisible();
+        expect(screen.getByRole("button", preview)).toBeVisible();
         expect(textbox).toBeEnabled();
         fireEvent.change(textbox, { target: { value: "Draft B" } });
         await pickReference();

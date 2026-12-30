@@ -1,5 +1,7 @@
 export {
   continuationArchiveTool,
+  matchesAcceptedSend,
+  matchesAcceptedSendStrict,
   projectArchiveWorkerReceipts,
   projectPublicHistoryText,
   projectPublicToolOutput,

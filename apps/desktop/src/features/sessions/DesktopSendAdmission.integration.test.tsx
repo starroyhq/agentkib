@@ -170,10 +170,13 @@ async function open(
   const events: ConversationEvent[] = [];
   const calls: string[] = [];
   const writes: {
+    sessionId: string;
     requestId: string;
     expectedRevision: number;
     text: string;
     attachmentIds: string[];
+    runtimeBootId?: string;
+    workspaceId?: string;
   }[] = [];
   const stops: { turnId: string; expectedRevision: number }[] = [];
   const steers: { turnId: string; expectedRevision: number; text: string }[] = [];
@@ -189,7 +192,17 @@ async function open(
         writes.push(write);
         const result = respondToSend(writes.length, write.expectedRevision);
         now = scenario.timeline.at(-1)?.atMs ?? now;
-        return respond(await result);
+        const acknowledgement = await result;
+        return respond({
+          ...acknowledgement,
+          accepted: true,
+          requestId: write.requestId,
+          sessionId: write.sessionId,
+          runtimeBootId: observedLive.runtimeBootId,
+          workspaceId: observedLive.workspaceId,
+          operation: "send",
+          controlOutcome: "accepted",
+        });
       }
       if (operation === "stop") {
         stops.push(body as (typeof stops)[number]);

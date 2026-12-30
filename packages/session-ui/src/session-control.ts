@@ -71,6 +71,7 @@ import type {
   useSendDraftRegistration,
 } from "./session-send-drafts";
 import {
+  assertAcceptedSend,
   explainRefusedStructuredSend,
   isHostQueuedSend,
   type SendAcknowledgement,
@@ -92,14 +93,12 @@ export {
   type ControlNotice,
   type InteractionRefusalCardState,
 } from "./conversation/sessions/session-control-notice";
-
 import type {
   ActiveControlReceipt,
   LastControlReceipt,
   SessionControlPending,
 } from "./conversation/sessions/session-controller-types";
 export type { SessionControlPending } from "./conversation/sessions/session-controller-types";
-
 export interface OutcomeDraftItems {
   continuationInput?: SourceSessionInputClaim;
   resourceSelections: readonly symbol[];
@@ -906,6 +905,16 @@ export function createSessionControl<Pending extends SessionControlPending>({
       removeSubmittedText();
     };
     const context = detachInput ? takeContext?.() : undefined;
+    const restoreUnconfirmedDraft = () => {
+      if (g !== generation.current || selection.current !== id) return;
+      if (context) {
+        if (registeredDraft) registeredDraft.restore(context);
+        else if (!context.restore()) return;
+      }
+      if (!messageValue.current) setDraftText(submittedMessage);
+      if (!historyReferencesValue.current.length && historyReferences.length)
+        setHistoryReferences(historyReferences);
+    };
     const draftSnapshot =
       kind === "send" && !detachInput ? composerAtSend?.draft?.snapshot?.() : undefined;
     if (detachInput) removeSubmittedText();
@@ -1335,6 +1344,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
         return attempt();
       });
+      if (kind === "send") assertAcceptedSend(result, sentState, id, requestId, sentWorkspaceId);
       if (scope) {
         if (card && scope === durableScope.current && accessRef.current?.bootId === access.bootId)
           recordInteractionOutcome({ ...pending, requestId }, "accepted");
@@ -1388,7 +1398,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, hostQueued ? "queue-add" : kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        if (!continuationInput) removeSubmittedText();
+        if (!continuationInput) clearAcceptedEditor();
       }
       setModal(undefined);
       await refresh();
@@ -1459,17 +1469,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
             if (enteredTransport) await recover();
             else void recover().catch((error) => fail(error, g));
           } else {
-            const outcomeUnknown =
-              e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown;
+            restoreUnconfirmedDraft();
             if (!card || !scope) setNotice("uncertain", undefined, kind);
-            if (
-              (!outcomeUnknown || !sessionDegradationEntry(source?.agent)) &&
-              scope &&
-              kind === "send" &&
-              command === undefined &&
-              !detachInput
-            )
-              detachOutcomeDraft(id, requestId);
             await refresh();
           }
         }

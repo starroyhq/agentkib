@@ -259,6 +259,57 @@ it("routes a queue dispatch outcome through the registered settlement root", () 
       dispatchId: requestId,
       status: "sent",
     });
+
+    const withheldId = forwardedId;
+    const withheldRequest = {
+      requestId: withheldId,
+      operation: "queue-add" as const,
+      text: "Withhold projection",
+    };
+    ledger.registerTask(
+      lead,
+      worker,
+      withheldRequest,
+      undefined,
+      withheldRequest.text.length,
+      undefined,
+    )!();
+    const withheldControl = claudeWorkerControlInput({
+      ...withheldRequest,
+      deviceId: lead.deviceId,
+      runtimeBootId: store.bootId,
+      expectedRevision: store.peek(worker.sessionId)?.revision ?? 0,
+    });
+    expect(
+      store.command(worker.sessionId, withheldControl, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(
+          withheldControl,
+          state,
+          database,
+          worker.sessionId,
+          [],
+          () => withheldRequest.text,
+        ),
+      ),
+    ).toMatchObject({ accepted: true });
+    ledger.initial(withheldRequest, { controlOutcome: "unknown" }, undefined);
+    const withheldWorkId = store.peek(worker.sessionId)?.work.at(-1)?.id;
+    expect(withheldWorkId).toEqual(expect.any(String));
+    ledger.started(worker.sessionId, withheldId, withheldWorkId);
+    const withheldProjected = projectWorkerDispatches(dataDir, leadId, {
+      events: [
+        result(withheldId, {
+          accepted: false,
+          controlOutcome: "unknown",
+          requestId: withheldId,
+          operation: "queue-add",
+        }),
+      ],
+    }).events[0] as Record<string, unknown>;
+    expect(withheldProjected.worker_dispatch).toMatchObject({
+      dispatchId: withheldId,
+      status: "unknown",
+    });
   } finally {
     ledger.close();
     rmSync(dataDir, { recursive: true, force: true });

@@ -376,7 +376,7 @@ it("writes queued upload evidence through the registered physical write root", (
         },
         { action: "queue-evidence-write", subject: "fixture", permitId: "fixture" } as never,
       ),
-    ).toThrow();
+    ).toThrow("queued-upload-permit-required");
   } finally {
     if (database.isTransaction) database.exec("ROLLBACK");
     database.close();

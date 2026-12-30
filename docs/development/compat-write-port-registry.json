@@ -149,7 +149,7 @@
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
           "anchor": "writes queued upload evidence through the registered physical write root",
           "entry": "writeQueuedUploadEvidence",
-          "operation": "queuedUploadDispatch",
+          "operation": "writeQueuedUploadEvidence",
           "callPoint": {
             "file": "packages/backend/src/sessions/queued-acp-uploads.ts",
             "symbol": "queuedUploadDispatch"

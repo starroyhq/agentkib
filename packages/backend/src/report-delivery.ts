@@ -222,7 +222,8 @@ export class ReportWakeTimers {
 
 export function openReportBatch(lead: Lead): ReportDelivery | undefined {
   return lead.reportDeliveries?.find(
-    (report) => Number.isFinite(report.notBefore) && !report.attempted && !isQuitReportWindow(report),
+    (report) =>
+      Number.isFinite(report.notBefore) && !report.attempted && !isQuitReportWindow(report),
   );
 }
 
@@ -241,7 +242,8 @@ export function sealDueReportWindows(lead: Lead, now: number, seal: SealReport):
     sealReportBatch(report);
   }
   const ordinary = openReportBatch(lead);
-  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now) sealReportBatch(ordinary, seal);
+  if (ordinary?.notBefore !== undefined && ordinary.notBefore <= now)
+    sealReportBatch(ordinary, seal);
 }
 
 export function recordQuitReport(
@@ -260,7 +262,9 @@ export function recordQuitReport(
         report.notBefore! <= part.occurredAt ||
         report.verifyTarget ||
         quitReportGroup(report.parts?.[0]) !== group ||
-        report.parts?.some((previous) => previous.meta?.workerSessionId === part.meta?.workerSessionId)
+        report.parts?.some(
+          (previous) => previous.meta?.workerSessionId === part.meta?.workerSessionId,
+        )
       )
         continue;
       const parts = [...(report.parts ?? []), part];
@@ -269,7 +273,9 @@ export function recordQuitReport(
       report.parts = parts;
       report.text = text;
       report.occurredAt = parts[0]?.occurredAt;
-      report.sourceLaneIds = [...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? []))];
+      report.sourceLaneIds = [
+        ...new Set(parts.flatMap(({ sourceLaneIds }) => sourceLaneIds ?? [])),
+      ];
       return report.reportId;
     }
   const reportId = randomUUID();

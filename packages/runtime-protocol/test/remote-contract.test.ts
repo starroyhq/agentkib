@@ -1850,7 +1850,11 @@ test("separates terminal submission confirmation from the Project Agent pause re
   assert.deepEqual(value.enum, [checking.lead[field], confirmed.lead[field]]);
   assert.deepEqual(
     [checking, confirmed, withoutVerification].map(({ lead }) => [lead.paused, lead.reason]),
-    [[true, "user-paused"], [true, "user-paused"], [true, "user-paused"]],
+    [
+      [true, "user-paused"],
+      [true, "user-paused"],
+      [true, "user-paused"],
+    ],
   );
   assert.equal(Object.hasOwn(withoutVerification.lead, field), false);
 });

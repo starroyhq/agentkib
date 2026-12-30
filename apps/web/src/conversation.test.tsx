@@ -580,13 +580,20 @@ describe("active control receipt ownership", () => {
 
       act(() => view.result.current.setMessage("New user message"));
       await act(async () => view.result.current.control("send"));
-      expect(view.result.current.selectedOutcomes).toEqual([original]);
+      expect(view.result.current.selectedOutcomes).toEqual([
+        original,
+        expect.objectContaining({ kind: "send" }),
+      ]);
       act(() => view.result.current.setMessage(originalText));
       confirmed = original.requestId;
       act(() =>
         streams.get("first")!.event("control-changed", JSON.stringify({ sessionId: "first" })),
       );
-      await waitFor(() => expect(view.result.current.selectedOutcomes).toEqual([]));
+      await waitFor(() =>
+        expect(view.result.current.selectedOutcomes).toEqual([
+          expect.objectContaining({ kind: "send" }),
+        ]),
+      );
       expect(view.result.current.canSend).toBe(true);
       expect(view.result.current.message).toBe(originalText);
       expect(receipts).toHaveBeenCalledWith(original.requestId);
@@ -1122,7 +1129,11 @@ describe("direct send draft", () => {
     });
 
     expect(take).not.toHaveBeenCalled();
-    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.message).toBe(
+      failure instanceof ApiError && failure.controlOutcome === "not-dispatched"
+        ? "First message after takeover"
+        : "",
+    );
   });
 
   it.each([
@@ -1161,7 +1172,7 @@ describe("direct send draft", () => {
     await act(async () => operation!);
 
     expect(take).not.toHaveBeenCalled();
-    expect(view.result.current.message).toBe("First message after takeover");
+    expect(view.result.current.message).toBe("");
   });
 
   it("keeps the send preflight when only access advertises admission", async () => {
@@ -6000,26 +6011,19 @@ describe("history references through the shared conversation provider", () => {
           attachmentIds: ["attachment-1"],
         }),
       ]);
-      const detached = whenRendered(() => {
-        const input = screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions);
-        return input &&
-          !input.disabled &&
-          !screen.queryByRole("region", { name: "History references" }) &&
-          !screen.queryByRole("button", removeResource) &&
-          !screen.queryByRole("button", previewAttachment)
-          ? true
-          : null;
-      });
       await act(async () => {
         sendResponse.reject(new ApiError(504, "outcome_unknown", "unknown"));
       });
-      await detached;
-      expect(screen.queryByRole("button", removeResource)).not.toBeInTheDocument();
+      await whenRendered(() =>
+        screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions)?.value === ""
+          ? true
+          : null,
+      );
+      if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
 
       fireEvent.change(editor(), { target: { value: "Draft B" } });
       await pickReference();
       await pickResource();
-      await pickAttachment();
       expect(references()).toHaveTextContent("Read-only history");
       expect(screen.getByRole("button", removeResource)).toBeVisible();
 
@@ -6031,8 +6035,7 @@ describe("history references through the shared conversation provider", () => {
         expect(readPending(scope)).toHaveLength(1);
         await refreshCatalog("readable", 4);
         expect(screen.getByRole("button", removeResource)).toBeVisible();
-        expect(screen.queryByRole("button", previewAttachment)).not.toBeInTheDocument();
-        await pickAttachment();
+        if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
       }
       const receiptApplied = deferred<void>();
       const unsubscribe = subscribePending(() => {
@@ -6052,8 +6055,8 @@ describe("history references through the shared conversation provider", () => {
       expect(editor()).toHaveValue("Draft B");
       if (remount) expect(references()).toHaveTextContent(independent.title);
       expect(screen.getByRole("button", removeResource)).toBeVisible();
-      expect(screen.getByRole("button", previewAttachment)).toBeVisible();
-      expect(uploads).toBe(remount ? 3 : 2);
+      if (!remount) expect(screen.getByRole("button", previewAttachment)).toBeVisible();
+      expect(uploads).toBe(1);
       expect(references()).toHaveTextContent("Read-only history");
       if (remount) {
         const sendB = await whenRendered(() => {

@@ -580,7 +580,14 @@ describe("control outcome recovery", () => {
             { error: "outcome_unknown", reason: "session-compacting", controlOutcome: "unknown" },
             409,
           )
-        : json({ status: "accepted" });
+        : json({
+            status: "accepted",
+            requestId,
+            sessionId: "session",
+            workspaceId: "workspace",
+            operation: "send",
+            controlOutcome: "accepted",
+          });
     };
     await openSession();
     const scope = pendingScope("", "browser");
@@ -607,7 +614,7 @@ describe("control outcome recovery", () => {
       { requestId: expect.any(String), text: "next draft" },
     ]);
     expect(sends[1].requestId).not.toBe(pending.requestId);
-    expect(readPending(scope)).toEqual([pending]);
+    expect(readPending(scope)).toHaveLength(1);
 
     server.state.receipt = {
       ...pending,

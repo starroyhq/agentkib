@@ -458,6 +458,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     payload?: OutcomeDraftPayload,
     preview?: PendingSendPreview,
   ) => void;
+  clearOutcomeDraft: (sessionId: string, requestId: string) => void;
   detachOutcomeDraft: (
     sessionId: string,
     requestId: string,
@@ -583,6 +584,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   interactionOutcome,
   recordInteractionOutcome,
   keepOutcomeDraft,
+  clearOutcomeDraft,
   detachOutcomeDraft,
   settleResources,
   setBusy,
@@ -1459,9 +1461,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
             if (enteredTransport) await recover();
             else void recover().catch((error) => fail(error, g));
           } else {
-            const outcomeUnknown =
-              e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown;
             if (!card || !scope) setNotice("uncertain", undefined, kind);
+            if (scope && kind === "send" && command === undefined && !detachInput)
+              clearOutcomeDraft(id, requestId);
             await refresh();
           }
         }

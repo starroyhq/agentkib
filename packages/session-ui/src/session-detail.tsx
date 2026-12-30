@@ -521,6 +521,7 @@ export function SessionDetail({
                       turnId: resultAnchor.turnId,
                       id: result.id,
                       label: readCopy[result.outcome],
+                      hideLabel: result.outcome === "completed",
                     }
                   : undefined
               }

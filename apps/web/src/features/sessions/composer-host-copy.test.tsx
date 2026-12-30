@@ -292,7 +292,11 @@ describe("paired Web commands during compaction", () => {
       expect(writes(f)).toEqual([]);
       expect(draft).toHaveValue(command);
       expect(primary).toBeDisabled();
-      expect(screen.getByText("This panel is unavailable during context compaction")).toBeVisible();
+      expect(screen.queryByText("This panel is unavailable during context compaction")).toBeNull();
+      expect(primary.closest('[data-slot="composer-primary-action-shell"]')).toHaveAttribute(
+        "title",
+        "This panel is unavailable during context compaction",
+      );
     },
   );
 

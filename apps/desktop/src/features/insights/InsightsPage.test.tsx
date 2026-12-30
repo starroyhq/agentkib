@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   view: {} as Record<string, unknown>,
   job: { data: undefined } as Record<string, unknown>,
   queries: [] as unknown[],
+  kpiCalls: [] as unknown[],
 }));
 vi.mock("./insights-query", () => ({
   useInsightsRefreshJob: () => state.job,
@@ -20,6 +21,18 @@ vi.mock("./insights-query", () => ({
     return state.view;
   },
 }));
+vi.mock("./insights-kpis", async () => {
+  const actual = await vi.importActual<typeof import("./insights-kpis")>("./insights-kpis");
+  return {
+    ...actual,
+    computeInsightsKpis: vi.fn(
+      (options: Parameters<typeof actual.computeInsightsKpis>[0]) => {
+        state.kpiCalls.push(options);
+        return actual.computeInsightsKpis(options);
+      },
+    ),
+  };
+});
 
 function point(date: string): HeatmapPoint {
   return {
@@ -60,6 +73,7 @@ describe("InsightsPage", () => {
     initializeI18n("en-US");
     state.job = { data: undefined };
     state.queries = [];
+    state.kpiCalls = [];
   });
   afterEach(() => {
     cleanup();
@@ -429,6 +443,47 @@ describe("InsightsPage", () => {
     expect(state.queries.some((query) => (query as { agent?: string }).agent === undefined)).toBe(
       true,
     );
+  });
+
+  it("passes the selected Agent through the page KPI baseline binding", async () => {
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 500 },
+        status: {
+          running: false,
+          providers: [{ agent: "codex", available: true, quality: "exact", imported_events: 1 }],
+        },
+        agents: [
+          {
+            agent: "codex",
+            total_tokens: 500,
+            input_tokens: 500,
+            output_tokens: 0,
+            cache_tokens: 0,
+            reasoning_tokens: 0,
+            session_count: 1,
+            quality: "exact",
+          },
+        ],
+        heatmap: days("2026-12-10", 7),
+      },
+    };
+    const user = userEvent.setup();
+    render(
+      <InsightsPage
+        section="overview"
+        workspaces={[]}
+        baselinePoints={days("2026-12-02", 15)}
+      />,
+    );
+
+    await user.click(screen.getByRole("combobox", { name: tr("insights.agentFilter") }));
+    await user.click(await screen.findByRole("option", { name: "Codex" }));
+
+    expect(state.kpiCalls.at(-1)).toMatchObject({
+      agentFilter: "codex",
+      baselineAgent: "codex",
+    });
   });
 
   it("annotates downgraded quota-week and suppresses delta while placeholder data is shown", () => {

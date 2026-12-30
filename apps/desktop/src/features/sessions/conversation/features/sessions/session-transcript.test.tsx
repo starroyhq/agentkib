@@ -234,6 +234,34 @@ describe("production transcript identity", () => {
     expect(screen.getByText("Completed")).toHaveClass("sr-only");
   });
 
+  it("keeps the completed read marker semantic while hiding its generic status text", () => {
+    const prompt = { ...event("marker-prompt", "user-message", "marker-turn"), content: "Prompt" };
+    const terminal = {
+      ...event("turn-end:marker-turn", "agent-message", "marker-turn"),
+      content: undefined,
+      attachment_count: 0,
+      turn_meta: { outcome: "completed" as const },
+    };
+
+    const view = render(
+      <SessionTranscript
+        {...props}
+        events={[prompt, terminal]}
+        resultMarker={{
+          id: "terminal",
+          eventId: terminal.id,
+          turnId: "marker-turn",
+          label: "Completed",
+          hideLabel: true,
+        }}
+      />,
+    );
+
+    const marker = view.container.querySelector('[data-read-result="terminal"]');
+    expect(marker).toHaveClass("sr-only");
+    expect(marker).toHaveTextContent("Completed");
+  });
+
   it("demotes an accepted queue confirmation while the current turn is active", () => {
     render(
       <SessionDetailComposerNotices

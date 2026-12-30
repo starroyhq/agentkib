@@ -170,8 +170,7 @@ export function SessionDetailComposerNotices({
       noticeReason,
       hasSeparateBanner,
     });
-  const activeTurn = live?.status !== undefined && live.status !== "idle";
-  const hideQueueConfirmation = activeTurn && notice === "accepted" && noticeSource === "queue-add";
+  const hideQueueConfirmation = notice === "accepted" && noticeSource === "queue-add";
   const bannerClass = "mx-auto w-full max-w-3xl px-3 text-xs leading-5 text-muted-foreground";
   return (
     <>

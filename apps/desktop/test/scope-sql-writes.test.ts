@@ -128,6 +128,15 @@ function inspectSqlWrites(file: string, source: string) {
       source.slice(node.start, node.end).startsWith("`INSERT INTO ${statusTable(workspace)}(");
     if (writesTrackedTable(node, sourceStatusWrite))
       sites.add(`${file}:${owner}:${sqlArg === node ? transaction : ""}`);
+    const directActivityWrite =
+      file === "sessions/activity-storage.ts" &&
+      type === "CallExpression" &&
+      node.callee?.type === "MemberExpression" &&
+      !node.callee.computed &&
+      node.callee.property?.type === "Identifier" &&
+      node.callee.property.name === "prepare" &&
+      (node.arguments?.[0]?.type === "StringLiteral" || node.arguments?.[0]?.type === "Literal");
+    if (directActivityWrite) inspect(node.arguments, { ...location, sqlArg: node.arguments?.[0] });
     if (type === "CallExpression" && writer && className === writer.className) {
       const { callee, arguments: args = [] } = node;
       const [first, ...rest] = args;
@@ -159,14 +168,7 @@ function inspectSqlWrites(file: string, source: string) {
             callee.property?.type === "Identifier" &&
             callee.property.name === "run" &&
             memberOf(callee.object, "sql", "Identifier");
-      const directActivityWrite =
-        file === "sessions/activity-storage.ts" &&
-        callee?.type === "MemberExpression" &&
-        !callee.computed &&
-        callee.property?.type === "Identifier" &&
-        callee.property.name === "prepare" &&
-        (first?.type === "StringLiteral" || first?.type === "Literal");
-      if (storeCall || directActivityWrite) {
+      if (storeCall) {
         inspect(first, { ...location, sqlArg: first });
         inspect(rest, location);
         return;

@@ -69,6 +69,23 @@
 - 厳格なプライベート proof は、外部 Antigravity アプリが同じ owner を保持していない状態で実施しました。この証拠は共有共存の証明ではありません。共有 owner の挙動は別の受入れ証拠で判断します。
 - 実 CLI のコールド attach のバージョン窓は未検証です。検証中に CLI の DB/WAL が変化した場合や外部 owner が存在する場合、attach が利用できないことがあります。本リリースはそのすべての窓での attach を保証しません。
 
+### Final review status / 终审状态 / 最終確認 / 最終レビュー状況
+
+The final review confirms honest completion reporting, honest preservation after interruption, closure of the seventeen previously identified false-completion paths, and the seven core protections for ownership, identity, evidence, operation witnesses, atomic settlement, preservation, and restart reconciliation. The six remaining items below are evidence-depth or wording gaps, not observed product-risk findings. They are scheduled for additional evidence in 0.42.x.
+
+终审确认：完成会如实报告，中断后会如实保全；此前发现的十七条“假完成”路径已封死，归属、身份、证据、操作见证、原子结算、结果保全、重启重核七项核心保护均已闭合。下面六项仍是取证深度或文档口径缺口，不是已观察到的产品风险，承诺在 0.42.x 补证：
+
+1. 旧 owner 或旧端点的独立不可响应探针尚未在最终两组证据中单列。
+2. 本次证明采用严格私有路径，不创建共享槽租约；共享槽共存的租约退役链另行取证。
+3. 未决结果的 `completionObserved=false` 字段还缺最终证据中的逐字段见证。
+4. 只读核验前后的 WAL、SHM、锁和数据库版本快照还未达到最高完整度。
+5. 最终候选头上的生产调用点变异来源还需重新绑定并归档。
+6. “进程死亡后才产生本地终端”的物理真空说明需要统一措辞，避免与杀前保全证据混读。
+
+終審確認：完成結果會如實呈現，中斷後會如實保全；先前識別的十七條「誤報完成」路徑已封閉，歸屬、身分、證據、操作見證、原子結算、結果保全與重啟重核七項核心保護均已閉合。以下六項是取證深度或文件口徑缺口，不是已觀察到的產品風險，承諾在 0.42.x 補證：舊端點獨立探針、嚴格私有與共享租約的車道說明、`completionObserved=false` 欄位見證、WAL/SHM/鎖與資料庫版本快照、最終候選頭的變異來源，以及進程死亡後本地終端真空的統一說法。
+
+最終レビューでは、完了結果の正直な報告、中断後の正直な保全、既知の17種類の誤完了経路の封鎖、所有者・ID・証拠・操作 witness・原子的な決済・保全・再起動照合の7つの中核保護を確認しました。残る6項目は証拠の深さまたは文言の調整であり、観測された製品リスクではありません。旧端点の独立探針、strict-private と共有 lease の適用範囲、`completionObserved=false` の明示、WAL/SHM/ロックと DB バージョンのスナップショット、最終候補の変異 provenance、死亡後ローカル終端の説明を 0.42.x で補います。
+
 ## 0.41.1
 
 ### English

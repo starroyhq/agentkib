@@ -32,6 +32,10 @@ A completed ledger row is protected from later reconciliation only when its comp
 
 For shared slots, a completion must also match the current active lease epoch, slot, binding host, and host instance. A late terminal from a retired owner cannot settle a later owner’s turn. Already verified historical receipts remain readable after a later lease retirement.
 
+### Final review status
+
+The final review confirms honest completion and interruption preservation, closure of the seventeen previously identified false-completion paths, and seven core protections covering ownership, identity, evidence, operation witnesses, atomic settlement, preservation, and restart reconciliation. The strict-private proof does not create a shared-slot lease; shared coexistence remains a separate acceptance path. Six remaining proof-depth items are scheduled for 0.42.x: an independent old-endpoint response probe, explicit strict-private lease applicability, a field-level `completionObserved=false` witness, complete WAL/SHM/lock/database-version read snapshots, mutation provenance bound to the final candidate head, and unified wording for the post-death local-terminal boundary. These are evidence and documentation gaps, not observed product-risk findings.
+
 When a send result is unknown, AgentKib keeps the original draft and request evidence for review and does not automatically resend it. Check the original conversation or receipt before issuing a new instruction.
 
 The strict private Antigravity path was accepted with the external Antigravity app not holding the same owner. Shared coexistence is a separate acceptance path and is not implied by the private proof. A real CLI cold attach whose database or WAL changes during verification remains an unproven window. If an external owner is present, wait for that owner to release the source or use the separately accepted shared path.
@@ -372,6 +376,10 @@ If an update fails, record the installed version, target version, operating syst
 账本已完成行只有在完成观察、终态见证、提交意图快照和结果身份全部存在且一致时，才会免于后续重核降级。账本行、结果/回执、终态证据、快照和当前绑定会交叉核对，字段缺失或错配时继续保留待核。
 
 共享槽的完成还必须匹配当前有效的租约代次、槽位、绑定主机和宿主实例。已退租 owner 的迟到终态不能结算后续 owner 的轮次，已经核实的历史回执在后续租约退租后仍可读取。
+
+### 终审状态
+
+终审确认完成结果会如实报告，中断后会如实保全；此前发现的十七条“假完成”路径已封死，归属、身份、证据、操作见证、原子结算、结果保全和重启重核七项核心保护均已闭合。本版采用严格私有证明，不创建共享槽租约；共享共存仍是独立验收路径。0.42.x 继续补六项取证深度缺口：旧端点独立响应探针、严格私有租约适用性声明、`completionObserved=false` 字段见证、完整 WAL/SHM/锁/数据库版本读快照、绑定最终候选头的变异来源，以及统一“进程死亡后本地终端”边界的文案。这些是证据和文档缺口，不是已观察到的产品风险。
 
 发送结果未知时，AgentKib 会保留原稿和请求证据供复核，不会自动重发。请先检查原会话或回执，再发出新的指令。
 

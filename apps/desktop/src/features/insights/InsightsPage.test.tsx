@@ -402,6 +402,35 @@ describe("InsightsPage", () => {
     expect(screen.queryByText("500K")).toBeNull();
   });
 
+  it("keeps all-agent session-only token views unavailable and binds the baseline agent", () => {
+    initializeI18n("en-US");
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 0 },
+        status: { running: false },
+        agents: [
+          {
+            agent: "claude-code",
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_tokens: 0,
+            reasoning_tokens: 0,
+            session_count: 3,
+            quality: "incomplete",
+          },
+        ],
+        heatmap: days("2026-12-10", 7).map((value) => ({ ...value, tokens: 0, sessions: 1 })),
+      },
+    };
+    render(<InsightsPage section="overview" workspaces={[]} />);
+    expect(screen.getAllByText(`— · ${tr("insights.noTokenBreakdown")}`).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("img", { name: /Token Trend/ })).toBeNull();
+    expect(state.queries.some((query) => (query as { agent?: string }).agent === undefined)).toBe(
+      true,
+    );
+  });
+
   it("annotates downgraded quota-week and suppresses delta while placeholder data is shown", () => {
     initializeI18n("zh-CN");
     vi.useFakeTimers({ toFake: ["Date"] });

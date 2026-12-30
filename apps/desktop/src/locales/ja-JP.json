@@ -1272,7 +1272,7 @@
   "insights.runway.timeElapsed": "経過時間 {{value}}%",
   "insights.runway.timeVsQuota": "時間経過 {{elapsed}}% · 枠使用 {{used}}%",
   "insights.runway.projectedHit": "今枠平均ペースで {{eta}}到達見込み · {{reset}}",
-  "insights.runway.projectedHitPending": "到達見込み時刻を経過・更新して確認 · {{reset}}",
+  "insights.runway.projectedHitPending": "到達見込み時刻を確認中 · {{reset}}",
   "insights.runway.abovePaceUnalerted": "やや速め（警告閾値未満・{{eta}}到達見込み）· {{reset}}",
   "insights.runway.insufficientData": "見積りに必要なデータが不足 · {{reset}}",
   "insights.runway.onTrack": "リセットまで維持見込み · {{reset}}",

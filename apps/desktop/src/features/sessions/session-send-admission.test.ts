@@ -5,12 +5,14 @@ import {
   liveAdmissionEvidence,
   reduceSendAdmission,
   sendAdmissionPhase,
-  type AdmissionEvent,
+  type AdmissionEvent as ControlAdmissionEvent,
   type AdmissionFence,
   type LiveAdmissionEvidence,
   type LiveAdmissionSource,
   type SendAdmission,
 } from "../../../../../packages/session-ui/src/conversation/sessions/session-send-admission";
+
+type AdmissionEvent = Exclude<ControlAdmissionEvent, { type: `stop-${string}` }>;
 
 const fences: AdmissionFence[] = ["busy", "authority", "workspace", "unlisted", "inconsistent"];
 const sources: LiveAdmissionSource[] = ["stream", "read", "retained"];

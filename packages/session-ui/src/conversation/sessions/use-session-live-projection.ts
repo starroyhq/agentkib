@@ -11,7 +11,10 @@ export function useSessionLiveProjection(
     publish: boolean,
     source: NonNullable<LiveAdmissionObservation["source"]>,
     completeSnapshot: boolean,
+    stopVerified: boolean,
+    replayed: boolean,
   ) => boolean,
+  invalidateStopEvidence: () => void,
   client: WebClient,
   sessionImages: ReturnType<typeof createSessionImageScope>,
   publishLive: (live?: Live) => void,
@@ -32,13 +35,16 @@ export function useSessionLiveProjection(
         publish = true,
         source = "stream",
         completeSnapshot = false,
+        stopVerified = false,
+        replayed = false,
       }: LiveAdmissionObservation = {},
     ) => {
       let next = typeof value === "function" ? value(liveValue.current) : value;
       if (
         !observationOnly &&
         next &&
-        (!observeLive(next, started, publish, source, completeSnapshot) || !publish)
+        (!observeLive(next, started, publish, source, completeSnapshot, stopVerified, replayed) ||
+          !publish)
       )
         return false;
       sessionImages.noteSessionImageBoot(client, next?.runtimeBootId, "session");
@@ -58,7 +64,10 @@ export function useSessionLiveProjection(
         )
           next = { ...next, continuationNotice: null };
       }
-      if (!observationOnly) controlProjection.current = next;
+      if (!observationOnly) {
+        controlProjection.current = next;
+        if (!next) invalidateStopEvidence();
+      }
       liveValue.current = next;
       publishLive(next);
       if (!next) approvalRetry.current = undefined;
@@ -66,7 +75,15 @@ export function useSessionLiveProjection(
       retention?.publishLive(canRetainPage() ? (display ?? next) : undefined);
       return true;
     },
-    [canRetainPage, observeLive, client, sessionImages, publishLive, retention],
+    [
+      canRetainPage,
+      observeLive,
+      invalidateStopEvidence,
+      client,
+      sessionImages,
+      publishLive,
+      retention,
+    ],
   );
   return { setLive, liveValue, controlProjection, approvalRetry };
 }

@@ -159,6 +159,10 @@ import { projectSettings } from "../electron/main/web/session-projection";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { managedActionInputHash } from "../electron/main/web/conversation-transport";
 import { WebAccessService } from "../electron/main/web/service";
+import {
+  acquirePortableFileLease,
+  existingFileLeaseBusy,
+} from "../../../packages/backend/src/managed-session-lock";
 
 type Frame = {
   id: bigint;
@@ -3653,6 +3657,124 @@ it("opens the cold slot source read-only", async () => {
   expect(page.events.length).toBeGreaterThan(0);
   expect(writeAttempts.length).toBeGreaterThanOrEqual(2);
   expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
+});
+
+it("rejects cold history when origin runtime evidence is changed without claim evidence", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  database
+    .prepare("UPDATE managed_session_origins SET runtime_boot_id=? WHERE session_id=?")
+    .run("stale-runtime", sessionId);
+  database.close();
+  f.dropSharedOwner();
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+});
+
+it("reads an active shared slot through a fenced local projection when no AgentKib owner is resident", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const frameCount = f.writes.length;
+  const ledgerObservation = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  const snapshot = () => {
+    const dataVersion = Number(ledgerObservation.prepare("PRAGMA data_version").get().data_version);
+    const managedRows = Number(
+      ledgerObservation.prepare("SELECT count(*) AS count FROM managed_commands").get().count,
+    );
+    const files = [
+      path.join(f.slotDirectory(), "conversation_summaries.db"),
+      path.join(f.slotDirectory(), "conversation_summaries.db-wal"),
+      path.join(f.slotDirectory(), "conversation_summaries.db-shm"),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-wal`),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-shm`),
+      path.join(path.dirname(f.slotDirectory()), ".agentkib", "shared-acp.lock"),
+    ];
+    return {
+      lease: f.readSlotLease(),
+      dataVersion,
+      managedRows,
+      files: files.map((file) => {
+        try {
+          const stat = statSync(file);
+          return [file, stat.size, stat.mtimeMs, stat.ino] as const;
+        } catch {
+          return [file, null, null, null] as const;
+        }
+      }),
+    };
+  };
+  const lockDir = path.join(path.dirname(f.slotDirectory()), ".agentkib");
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(lockDir, "shared-acp.lock");
+  const lockRelease = acquirePortableFileLease(lockPath);
+  expect(existingFileLeaseBusy(lockPath)).toBe(true);
+  const beforeRead = snapshot();
+  const ledgerBefore = (() => {
+    const database = openManagedLedger(f.data, true)!;
+    try {
+      return database
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      database.close();
+    }
+  })();
+
+  // The slot remains owned by the external AGY process. AgentKib loses its
+  // in-memory owner, so the production history reader must use the proof-gated
+  // local path without creating an ACP owner or sending a frame.
+  f.dropSharedOwner();
+
+  const page = await f.readers.events({ sessionId, limit: 10 });
+  lockRelease();
+  expect(existingFileLeaseBusy(lockPath)).toBe(false);
+  expect(page.events).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "user-message", content: "Synthetic first turn" }),
+      expect.objectContaining({ kind: "agent-message", content: "Synthetic reply" }),
+    ]),
+  );
+  expect(f.writes).toHaveLength(frameCount);
+  expect(snapshot()).toEqual(beforeRead);
+  ledgerObservation.close();
+  const ledgerAfter = (() => {
+    const database = openManagedLedger(f.data, true)!;
+    try {
+      return database
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      database.close();
+    }
+  })();
+  expect(ledgerAfter).toEqual(ledgerBefore);
+});
+
+it("keeps an active local projection fenced when its origin proof is missing", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(sessionId);
+  } finally {
+    database.close();
+  }
+  f.dropSharedOwner();
+
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+  expect(f.writes).toHaveLength(3);
 });
 
 it("withholds an unproven shared turn after a real host restart", async () => {

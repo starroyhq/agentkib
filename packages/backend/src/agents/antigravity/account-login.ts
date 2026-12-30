@@ -4,7 +4,7 @@ import type { Commands } from "../../commands";
 import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize } from "../../paths";
-import { AccountLoginBlocked } from "../../sessions/account-blocking";
+import { AccountLoginBlocked, type AccountLoginIntent } from "../../sessions/account-blocking";
 import { launchAccountTerminal, resolveTerminal } from "../../sessions/interactive-terminal";
 import { antigravityLoginGate } from "../../sessions/native-login-handoff";
 import { prepareAntigravityTerminalLaunch } from "../acp/native-launch";
@@ -79,24 +79,31 @@ export async function launchAntigravityAccountLogin(
   dataDir: string,
   permit: () => number | undefined,
   check?: () => void,
+  loginIntent?: AccountLoginIntent,
 ) {
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
   const login = antigravityLoginGate(environment);
   const blocked = leaseBlock(inspectRoot(environment, dataDir)) ?? login.gate.blockingReason(login);
   if (blocked) throw new AccountLoginBlocked(blocked);
   await login.gate.launch(login, (pending) =>
-    launchAccountTerminal(commands, environment, async () => {
-      const launch = await prepareAntigravityAccountLogin(environment, permit);
-      check?.();
-      // The gate now holds our own exclusive terminal reservation.
-      const reason = leaseBlock(inspectRoot(environment, dataDir));
-      if (reason) throw new AccountLoginBlocked(reason);
-      return {
-        ...launch,
-        arguments: [],
-        cwd: userHome(environment),
-        lease: { file: login.file, pending },
-      };
-    }),
+    launchAccountTerminal(
+      commands,
+      environment,
+      async () => {
+        const launch = await prepareAntigravityAccountLogin(environment, permit);
+        check?.();
+        // The gate now holds our own exclusive terminal reservation.
+        const reason = leaseBlock(inspectRoot(environment, dataDir));
+        if (reason) throw new AccountLoginBlocked(reason);
+        return {
+          ...launch,
+          arguments: [],
+          cwd: userHome(environment),
+          lease: { file: login.file, pending },
+        };
+      },
+      undefined,
+      loginIntent,
+    ),
   );
 }

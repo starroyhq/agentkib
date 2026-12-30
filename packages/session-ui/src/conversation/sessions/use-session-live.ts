@@ -1,4 +1,9 @@
-import type { LiveAdmissionObservation, SendAdmission } from "./session-send-admission";
+import {
+  liveAdmissionEvidence,
+  type LiveAdmissionObservation,
+  type SendAdmission,
+} from "./session-send-admission";
+import { stopPermit } from "./session-send-admission";
 import { useEffect, useState, type Dispatch, type SetStateAction, type RefObject } from "react";
 import {
   ApiError,
@@ -66,6 +71,7 @@ const nativeRevision = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 export type WarmSessionNavigation = {
   park?: (nextId?: string) => void;
+  verifyStop?: () => void;
   resume?: { generation: number; onCold: () => void; suppressSyntheticOnline?: () => boolean };
 };
 type SettingsWrite = { sessionId: string; generation: number; controlChanged?: boolean };
@@ -568,6 +574,21 @@ export function useSessionLive({
             }
           });
       };
+      const verifyWarmStop = (replayed = false) => {
+        const projection = liveValue.current;
+        const admission = activeAdmission?.();
+        if (
+          checkpoint &&
+          active() &&
+          !controlReconciliationPending.current &&
+          (controlRequest === 0 || replayed) &&
+          admission &&
+          !stopPermit(admission) &&
+          projection &&
+          liveAdmissionEvidence(projection, "retained", true).stop?.target
+        )
+          void reconcileControls(true);
+      };
       if (readSettingsControls) {
         readSettingsControls.current = async (sessionId, accept) => {
           if (sessionId !== id || !active()) return;
@@ -654,6 +675,11 @@ export function useSessionLive({
                 if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
                 streamReady.current = true;
                 noteTransport?.(true);
+                if (checkpoint) {
+                  if (synthetic) warmNavigation.current.verifyStop = () => verifyWarmStop(true);
+                  else if (lease.isReplayingParked()) verifyWarmStop(true);
+                  else verifyWarmStop();
+                }
                 if (!snapshotSeen && !readyReconciled) {
                   readyReconciled = true;
                   setControlReady(false);
@@ -824,6 +850,7 @@ export function useSessionLive({
                   false,
                   {
                     completeSnapshot: event.type === "snapshot",
+                    replayed: lease.isReplayingParked(),
                   },
                 );
                 if (event.type === "snapshot" && accepted !== false) noteTransport?.(true);
@@ -1002,6 +1029,7 @@ export function useSessionLive({
       closed = true;
       setRetryingSession((retrying) => (retrying === id ? undefined : retrying));
       warmNavigation.current.park = undefined;
+      warmNavigation.current.verifyStop = undefined;
       if (readSettingsControls) readSettingsControls.current = undefined;
       window.clearTimeout(historyRetry);
       window.clearTimeout(resetTimer);

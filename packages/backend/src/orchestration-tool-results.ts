@@ -20,6 +20,7 @@ import {
   type LeadRegistry,
 } from "./orchestration-registry";
 import type { EndpointResult } from "./orchestration-endpoint";
+import type { WorkerWorkspaceIdentity } from "./orchestration/worker-workspace-identity";
 import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
@@ -68,6 +69,7 @@ export function traceWorkerFailure(
   stage: "worker-live-read" | "worker-history-read" | "worker-turn-scan" | "worker-bookkeeping",
   started: number,
   reason: RemoteErrorCode,
+  identity?: WorkerWorkspaceIdentity,
 ): void {
   recordLocalRuntimeTrace({
     kind: "request",
@@ -76,6 +78,16 @@ export function traceWorkerFailure(
     stage,
     outcome: "failed",
     reason,
+    ...(identity && {
+      session: identity.sessionId,
+      workspaceId: identity.workspaceId,
+      ...(identity.registeredPath !== undefined && {
+        registeredPathIdentity: identity.registeredPath,
+      }),
+      ...(identity.nativeCwd !== undefined && { nativeCwdIdentity: identity.nativeCwd }),
+      ...(identity.launchRevision !== undefined && { launchRevision: identity.launchRevision }),
+      ...(identity.runtimeBootId !== undefined && { runtimeBootId: identity.runtimeBootId }),
+    }),
   });
 }
 

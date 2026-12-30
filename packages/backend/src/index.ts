@@ -14,7 +14,7 @@ import {
 } from "./cursor-native-import";
 import { CursorBridge } from "./cursor-bridge";
 import { ClaudeBridge, type ClaudeBridgeTarget } from "./agents/claude/claude-bridge";
-import type { ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
+import type { AccountLoginIntent, ClaudeLoginCoordinator } from "./agents/claude/claude-login-hold";
 import { claudeBridgeTranscriptValidator } from "./agents/claude/claude-bridge-input-receipts";
 import { claudeTerminalHandoverCallbacks } from "./agents/claude/claude-lease-recovery";
 import { ClaudeBridgePluginUpdater } from "./agents/claude/claude-bridge-plugin-update";
@@ -133,6 +133,7 @@ import {
 } from "./orchestration-request";
 import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
+import { workerEndedTurns } from "./orchestration/worker-ended-turns";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
 import { readControlReceipt } from "./control-receipt";
@@ -387,9 +388,9 @@ export class TypeScriptBackend {
     readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
-  launchClaudeLogin(scope?: string, check?: () => void) {
+  launchClaudeLogin(scope?: string, check?: () => void, loginIntent?: AccountLoginIntent) {
     if (!this.#claudeManaged) throw new Error("backend-not-ready");
-    return this.#claudeManaged.launchLogin(scope, check);
+    return this.#claudeManaged.launchLogin(scope, check, loginIntent);
   }
   requestAgentAccount = (input: LocalAgentAccountRequest) =>
     this.#withWebRead(({ sessionProviders }) => {
@@ -2660,6 +2661,7 @@ export class TypeScriptBackend {
       },
       session,
       live,
+      workspacePath: (workspaceId) => store.workspacePath(workspaceId),
       watchNetwork: watchMacHostRouteRecovery,
       workerReads: {
         antigravity: (id, workspaceId, limit) =>
@@ -2833,21 +2835,14 @@ export class TypeScriptBackend {
           this.#readStates?.workerEvidenceEvents(id, limit))) ?? [],
       personSend: async (request) =>
         this.#requestWebSession(request, { restrictCodexNativePolicy: true }),
-      endedTurns: async (sessionId) => {
-        const bridge = dsh(sessionId);
-        if (bridge) return bridge.endedTurns(sessionId);
-        switch (session(sessionId)?.agent) {
-          case "claude-code":
-            return (await this.#claudeManaged?.endedTurns(sessionId)) ?? [];
-          case "devin":
-            return this.#withWebRead((owner) => owner.devinEndedTurns(sessionId));
-          case "antigravity":
-            // ACP replay has messages and tool calls, without a persisted turn outcome.
-            return [];
-          default:
-            return this.#withWebRead((owner) => owner.endedTurns(sessionId));
-        }
-      },
+      endedTurns: workerEndedTurns({
+        dsh,
+        isClaude: (id) => session(id)?.agent === "claude-code",
+        isDevin: (id) => session(id)?.agent === "devin",
+        isAntigravity: (id) => session(id)?.agent === "antigravity",
+        claude: this.#claudeManaged,
+        web: (read) => this.#withWebRead(read),
+      }),
       workspaces: () =>
         (store.listWorkspaces() as Array<{ id: string; name?: string; path: string }>).map(
           (workspace) => ({ id: workspace.id, name: workspace.name ?? workspace.path }),

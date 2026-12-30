@@ -117,6 +117,7 @@ import {
 } from "./orchestration/report-sources";
 import {
   awaitsProviderResume,
+  orderReportForFirstAttempt,
   type LeadReportCanSend,
   migrateReportDelivery,
   type ReportDelivery,
@@ -985,6 +986,7 @@ export class LeadRegistry {
   ):
     | (Pick<LeadReportCanSend, "transferredReport"> & {
         fresh: boolean;
+        report: ReportDelivery;
         refusal(error: unknown): ReportRefusal;
       })
     | undefined {
@@ -994,7 +996,9 @@ export class LeadRegistry {
       owner,
       report,
       (lead, index, database, commit) => {
-        const entry = lead.reportDeliveries![index]!;
+        const current = lead.reportDeliveries![index]!;
+        const ordered = orderReportForFirstAttempt(current);
+        const entry = ordered ?? current;
         const wasAttempted = entry.attempted === true;
         const fresh = !wasAttempted || this.#refusedReports.has(report.reportId);
         const prior = this.#reportOrigins.get(report.reportId);
@@ -1035,18 +1039,20 @@ export class LeadRegistry {
         // A rollback leaves the previous handoff and its retry qualification intact.
         const origin = { owner, transferred: requiresHandoff, handoff, unclaimed: false };
         commit.afterCommit = () => {
-          this.#refusedReports.delete(report.reportId);
-          this.#rememberReportOrigin(report, origin);
+          this.#refusedReports.delete(entry.reportId);
+          this.#rememberReportOrigin(entry, origin);
         };
         commit.commitUnknown = () => {
-          this.#refusedReports.delete(report.reportId);
-          this.#reportOrigins.delete(report.reportId);
+          this.#refusedReports.delete(entry.reportId);
+          this.#reportOrigins.delete(entry.reportId);
         };
         mutateLeadReport(lead, "attempt", () => {
+          if (ordered) lead.reportDeliveries![index] = ordered;
           entry.attempted = true;
         });
         return {
           fresh,
+          report: entry,
           refusal: (error) => ({
             ...origin,
             unclaimed: unclaimedRoot && error instanceof LeadReportUnclaimed,

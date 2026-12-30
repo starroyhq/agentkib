@@ -19,6 +19,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 import { offlineState } from "../../../packages/backend/src/orchestration-worker-state";
+import { matchesAssignedWorkspace } from "../../../packages/backend/src/orchestration/worker-admission-observation";
 import {
   bindWorkerDispatchQueueItem,
   WorkerDispatchLedger,
@@ -4870,14 +4871,18 @@ describe("Worker control outcomes", () => {
       [],
       ["original"],
     ]);
-    expect(trace.mock.calls.map(([event]) => event)).toContainEqual({
-      kind: "request",
-      method: "orchestration.worker",
-      stage: "worker-turn-scan",
-      outcome: "failed",
-      reason: "worker-history-read-failed",
-      durationMs: expect.any(Number),
-    });
+    expect(trace.mock.calls.map(([event]) => event)).toContainEqual(
+      expect.objectContaining({
+        kind: "request",
+        method: "orchestration.worker",
+        stage: "worker-turn-scan",
+        outcome: "failed",
+        reason: "worker-history-read-failed",
+        durationMs: expect.any(Number),
+        session: WORKER,
+        workspaceId: "w1",
+      }),
+    );
     failing = false;
     await orchestration.catchUp(startedAt + 62_000);
     await orchestration.catchUp(startedAt + 62_000);
@@ -14364,4 +14369,166 @@ describe("Project Agent user todos", () => {
       await tool(owner, { action: "update", id: proxy.id, revision: 1, leadNote: "My note" }),
     ).toMatchObject({ todo: { revision: 2, body: decision.body, leadNote: "My note" } });
   });
+});
+
+it("records canonical workspace facts when a worker scan refuses a stale source", async () => {
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  cleanups.push(() => trace.mockRestore());
+  const { lanes } = host({
+    workspacePath: () => "/private/tmp",
+    workerNativeCwd: () => "/private/tmp",
+    endedTurns: async () => {
+      throw new Error("session-workspace-mismatch");
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(Date.now() + 62_000);
+  expect(trace.mock.calls.map(([event]) => event)).toContainEqual(
+    expect.objectContaining({
+      kind: "request",
+      method: "orchestration.worker",
+      stage: "worker-turn-scan",
+      outcome: "failed",
+      reason: "session-workspace-mismatch",
+      session: WORKER,
+      workspaceId: "w1",
+      registeredPathIdentity: "/private/tmp",
+      nativeCwdIdentity: "/private/tmp",
+    }),
+  );
+});
+
+it("stops repeated worker history probes and retries after the identity backoff", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let sourceAvailable = false;
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    workspacePath: () => "/private/tmp",
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      if (!sourceAvailable) throw new Error("session-workspace-mismatch");
+      return [];
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(1_062_000);
+  await orchestration.catchUp(1_062_020);
+  expect(endedTurnsCalls).toBe(1);
+
+  sourceAvailable = true;
+  clock.mockReturnValue(1_060_001);
+  await orchestration.catchUp(1_062_040);
+  expect(endedTurnsCalls).toBe(2);
+});
+
+it("applies workspace backoff to event-driven late history reads", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      throw new Error("session-workspace-mismatch");
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.laneTurnEnded(WORKER, "event-turn-1", "completed", null, undefined, null, 1);
+  await orchestration.laneTurnEnded(WORKER, "event-turn-2", "completed", null, undefined, null, 1);
+  expect(endedTurnsCalls).toBe(1);
+});
+
+it("keeps missing native path evidence explicit while scan refusal enters one-shot backoff", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    workerNativeCwd: () => undefined,
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      throw new Error("session-workspace-mismatch");
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  const lane = orchestration.registry.leadOfLane(WORKER)!.lane;
+  expect(matchesAssignedWorkspace(lanes, lane)).toBe(true);
+  await orchestration.catchUp(1_062_000);
+  await orchestration.catchUp(1_062_020);
+  expect(endedTurnsCalls).toBe(1);
+});
+
+it("persists bounded workspace refusal backoff and clears it after recovery", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let sourceAvailable = false;
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      if (!sourceAvailable) throw new Error("session-workspace-mismatch");
+      return [];
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(1_000_000);
+  expect(endedTurnsCalls).toBe(1);
+  for (const retryAt of [1_060_000, 1_180_000, 1_420_000, 1_720_000]) {
+    clock.mockReturnValue(retryAt - 1);
+    await orchestration.catchUp(retryAt - 1);
+    expect(endedTurnsCalls).toBe(
+      retryAt === 1_060_000 ? 1 : retryAt === 1_180_000 ? 2 : retryAt === 1_420_000 ? 3 : 4,
+    );
+    sourceAvailable = false;
+    clock.mockReturnValue(retryAt);
+    await orchestration.catchUp(retryAt);
+    expect(endedTurnsCalls).toBe(
+      retryAt === 1_060_000 ? 2 : retryAt === 1_180_000 ? 3 : retryAt === 1_420_000 ? 4 : 5,
+    );
+  }
+  sourceAvailable = true;
+  clock.mockReturnValue(2_020_000 - 1);
+  await orchestration.catchUp(2_020_000 - 1);
+  expect(endedTurnsCalls).toBe(5);
+  clock.mockReturnValue(2_020_000);
+  await orchestration.catchUp(2_020_000);
+  expect(endedTurnsCalls).toBe(6);
+  await orchestration.catchUp(2_020_001);
+  expect(endedTurnsCalls).toBe(7);
+});
+
+it("reprobes once after workspace identity changes and self-heals after success", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let nativeCwd = "/private/tmp/worker-a";
+  let sourceAvailable = false;
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    workerNativeCwd: () => nativeCwd,
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      if (!sourceAvailable) throw new Error("session-workspace-mismatch");
+      return [];
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(1_000_000);
+  expect(endedTurnsCalls).toBe(1);
+  nativeCwd = "/private/tmp/worker-b";
+  clock.mockReturnValue(1_001_000);
+  await orchestration.catchUp(1_001_000);
+  expect(endedTurnsCalls).toBe(2);
+  await orchestration.catchUp(1_001_001);
+  expect(endedTurnsCalls).toBe(2);
+  sourceAvailable = true;
+  clock.mockReturnValue(1_061_000);
+  await orchestration.catchUp(1_061_000);
+  expect(endedTurnsCalls).toBe(3);
+  await orchestration.catchUp(1_061_001);
+  expect(endedTurnsCalls).toBe(4);
 });

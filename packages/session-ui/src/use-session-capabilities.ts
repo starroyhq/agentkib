@@ -2,12 +2,14 @@ import { retryBusyRead } from "./session-read-retry";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   isLiveSessionAgent,
+  sessionProviderDeclaration,
   type Access,
   type SessionCapabilities,
   type Live,
   type WebClient,
 } from "@agentkib/web-client";
 
+import { stopNeedsVerifiedCapability } from "./agents/session-turn-controls";
 import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
 import {
   nextQueueObservationOrder,
@@ -53,7 +55,7 @@ export function useSessionCapabilities({
   workspaceId?: string | null;
   access: Access | undefined;
   live: Live | undefined;
-  epoch: number;
+  epoch?: number;
   revisionBound?: boolean;
 }) {
   const owner = live?.sessionId === selected ? live.execution?.owner : undefined;
@@ -77,13 +79,22 @@ export function useSessionCapabilities({
       : "";
   const mode = live?.sessionId === selected ? live.executionMode : undefined;
   const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;
+  const [localEpoch, setLocalEpoch] = useState(0);
+  const requestedEpoch = useRef(0);
+  const invalidateCapabilities = useCallback(() => {
+    setLocalEpoch(++requestedEpoch.current);
+  }, []);
+  const stopTurnBound =
+    !!live && stopNeedsVerifiedCapability(live, sessionProviderDeclaration(agent));
   const query = JSON.stringify([
     epoch,
+    localEpoch,
     revisionBound ? live?.revision : undefined,
     live?.status,
     live?.reason,
     live?.sendEnabled,
     live?.stopEnabled,
+    stopTurnBound ? live?.turnId : undefined,
     live?.approvals.some((item) => item.supported),
     live?.questions?.some((item) => item.supported),
   ]);
@@ -175,13 +186,20 @@ export function useSessionCapabilities({
     setSettled(undefined);
   }, []);
   const capabilities = settled?.binding === binding ? settled.value : undefined;
+  const verifiedCapabilities = settled?.key === key ? capabilities : undefined;
   return {
+    invalidateCapabilities,
+    canUseVerifiedStop: () =>
+      !stopTurnBound ||
+      (scope.current.key === key &&
+        localEpoch === requestedEpoch.current &&
+        verifiedCapabilities?.features.stop?.available === true),
     capabilityScope: binding,
     capabilityView: {
       capabilities,
       capabilitiesLoading: !!binding && settled?.binding !== binding,
     },
-    verifiedCapabilities: settled?.key === key ? capabilities : undefined,
+    verifiedCapabilities,
     verifyCapabilities,
     clearCapabilities,
   };

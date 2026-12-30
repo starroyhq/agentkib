@@ -26,7 +26,10 @@ import {
   type OpenCodeBindingInputs,
 } from "../../../packages/backend/src/agents/opencode/binding";
 import { inspectOpenCodePath } from "../../../packages/backend/src/agents/opencode/physical";
-import { selectOpenCodeDatabase } from "../../../packages/backend/src/agents/opencode/selection";
+import {
+  openCodeLaunchEnvironment,
+  selectOpenCodeDatabase,
+} from "../../../packages/backend/src/agents/opencode/selection";
 import { o1bCases, o1bEnvironment, o1bRoot } from "./fixtures/opencode-1x-o1b";
 
 const commandAttempt = vi.hoisted(() =>
@@ -44,6 +47,14 @@ vi.mock("node:child_process", async (importOriginal) => ({
   spawn: commandAttempt,
   spawnSync: commandAttempt,
 }));
+
+vi.mock("../../../packages/backend/src/agents/opencode/selection", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("../../../packages/backend/src/agents/opencode/selection")
+    >();
+  return { ...actual, openCodeLaunchEnvironment: vi.fn(actual.openCodeLaunchEnvironment) };
+});
 
 const fakeRuntime = { platform: "darwin", arch: "arm64" } as const;
 const artifactBytes = Buffer.alloc(64);
@@ -137,7 +148,10 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
     };
     readCurrent = () => current;
   });
-  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.mocked(openCodeLaunchEnvironment).mockReset();
+    rmSync(root, { recursive: true, force: true });
+  });
 
   it("records a native command attempt before it can execute", () => {
     expect(() => spawnSync("unused-probe")).toThrow("unexpected native command in binding test");
@@ -446,6 +460,102 @@ describe.runIf(process.platform !== "win32")("OpenCode P0/P1 binding", () => {
         expect.objectContaining({ name: "OpenCodeBindingError", reason: "environment-changed" }),
       );
     });
+  });
+
+  describe.each(["inherited key", "throwing key", "changing inventory"] as const)(
+    "binding refusal priority with a %s",
+    (failure) => {
+      function brokenEnvironment() {
+        const environment = { ...current.environment };
+        if (failure === "inherited key") {
+          Object.setPrototypeOf(environment, { OPENCODE_CHANNEL: "fixture" });
+        } else {
+          Object.defineProperty(environment, "OPENCODE_CHANNEL", {
+            enumerable: true,
+            get() {
+              if (failure === "throwing key") throw new Error("synthetic snapshot error");
+              environment.FIXTURE_NEW_KEY = "fixture";
+              return "fixture";
+            },
+          });
+        }
+        return environment;
+      }
+
+      function replaceDatabase() {
+        renameSync(database, database + ".old");
+        copyFileSync(database + ".old", database);
+      }
+
+      it("rejects a known unsupported path option before acquiring the environment", () => {
+        const readEnvironment = vi.fn(brokenEnvironment);
+        const input = { ...current, databasePathOptions: ["--db"] };
+        Object.defineProperty(input, "environment", { get: readEnvironment });
+        expect(() => captureOpenCodeBinding(() => input, observeTestArtifact)).toThrow(
+          "physical-target-unverified",
+        );
+        expect(readEnvironment).not.toHaveBeenCalled();
+      });
+
+      it("reports replacement of the previously verified file without resolving a new path", () => {
+        writeFileSync(database, "same bytes");
+        const original = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+        const readBroken = () => ({ ...current, environment: brokenEnvironment() });
+        expect(() => recheckOpenCodeBinding(original, readBroken, observeTestArtifact)).toThrow(
+          "environment-changed",
+        );
+        replaceDatabase();
+        expect(() => recheckOpenCodeBinding(original, readBroken, observeTestArtifact)).toThrow(
+          "physical-target-unverified",
+        );
+      });
+
+      it("reports replacement between P0 rounds even when the second snapshot fails", () => {
+        writeFileSync(database, "same bytes");
+        const input = { ...current, environment: brokenEnvironment() };
+        const read = vi
+          .fn(readCurrent)
+          .mockImplementationOnce(readCurrent)
+          .mockImplementationOnce(() => {
+            replaceDatabase();
+            return input;
+          });
+        expect(() => captureOpenCodeBinding(read, observeTestArtifact)).toThrow(
+          "physical-target-unverified",
+        );
+        expect(read).toHaveBeenCalledTimes(2);
+      });
+
+      it("reports an environment failure without an earlier verified target", () => {
+        const environment = brokenEnvironment();
+        environment.OPENCODE_DB = join(dirname(database), "unverified-sibling.db");
+        expect(() =>
+          captureOpenCodeBinding(() => ({ ...current, environment }), observeTestArtifact),
+        ).toThrow("environment-changed");
+      });
+    },
+  );
+
+  it.each([
+    ["capture", 1],
+    ["capture", 2],
+    ["recheck", 1],
+    ["recheck", 2],
+  ] as const)("rejects a valid alternate launch path on %s round %i", (operation, round) => {
+    const original = captureOpenCodeBinding(readCurrent, observeTestArtifact);
+    const projected = vi.mocked(openCodeLaunchEnvironment);
+    projected.mockClear();
+    if (round === 2) projected.mockReturnValueOnce(original.environment);
+    const alternate = join(dirname(database), "other.db");
+    const altered = { ...original.environment, OPENCODE_DB: alternate };
+    expect(selectOpenCodeDatabase(altered, original.cwd).path).toBe(alternate);
+    projected.mockReturnValueOnce(altered);
+    const check = () =>
+      operation === "capture"
+        ? captureOpenCodeBinding(readCurrent, observeTestArtifact)
+        : recheckOpenCodeBinding(original, readCurrent, observeTestArtifact);
+    expect(check).toThrow("environment-changed");
+    expect(projected).toHaveBeenCalledTimes(round);
   });
 
   it("rejects same-byte replacement of the selected file", () => {

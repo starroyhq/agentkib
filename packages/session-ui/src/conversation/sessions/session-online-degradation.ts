@@ -1,4 +1,5 @@
 import type { SessionRefresh } from "../../session-read-retry";
+import type { WarmSessionNavigation } from "./use-session-live";
 import {
   useCallback,
   useEffect,
@@ -925,14 +926,17 @@ export function useOnlineDegradationSync(
   >,
   refresh: SessionRefresh,
   fail: (error: unknown, g?: number) => void,
+  warmNavigation?: { current: WarmSessionNavigation },
 ) {
   useEffect(
     () =>
       net.registerCallbacks({
         onFatalError: fail,
         onWarmVerified: (g) => {
-          if (g === net.generation.current && net.controlsAvailableRef.current())
-            net.setControlReady(true);
+          if (g !== net.generation.current || !net.controlsAvailableRef.current()) return;
+          net.setControlReady(true);
+          // A parked stream preserves the transcript. A stop requires current turn evidence.
+          warmNavigation?.current.verifyStop?.();
         },
         onAccessScopeChanged: (preloaded, g) => {
           if (!net.isAccessTicketCurrent(preloaded.ticket)) return;
@@ -943,6 +947,6 @@ export function useOnlineDegradationSync(
           );
         },
       }),
-    [fail, net, refresh],
+    [fail, net, refresh, warmNavigation],
   );
 }

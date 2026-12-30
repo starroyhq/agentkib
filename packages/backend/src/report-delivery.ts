@@ -35,6 +35,7 @@ import {
   reportIsUrgent,
   reportPart,
   sealReportBatch,
+  orderReportForFirstAttempt,
   standaloneUsageReport,
   usageReportTime,
   type SealReport,
@@ -44,6 +45,7 @@ export {
   awaitsProviderResume,
   canAppendReportPart,
   removeUnattemptedReportParts,
+  orderReportForFirstAttempt,
   sealReportBatch,
   withheldReportNotice,
 } from "./orchestration/report-batch";

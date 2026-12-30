@@ -42,6 +42,7 @@ export type ComposerSession = SessionComposerControlsProps["session"] &
     pendingSend?: PendingSend & { sessionId: string };
     pendingMessagePreviews?: readonly PendingSendPreview[];
     canStop: boolean;
+    stopVisible?: boolean;
     detachedOutcomeDraft?: DetachedOutcomeDraft;
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;

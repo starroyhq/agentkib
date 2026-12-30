@@ -4870,14 +4870,18 @@ describe("Worker control outcomes", () => {
       [],
       ["original"],
     ]);
-    expect(trace.mock.calls.map(([event]) => event)).toContainEqual({
-      kind: "request",
-      method: "orchestration.worker",
-      stage: "worker-turn-scan",
-      outcome: "failed",
-      reason: "worker-history-read-failed",
-      durationMs: expect.any(Number),
-    });
+    expect(trace.mock.calls.map(([event]) => event)).toContainEqual(
+      expect.objectContaining({
+        kind: "request",
+        method: "orchestration.worker",
+        stage: "worker-turn-scan",
+        outcome: "failed",
+        reason: "worker-history-read-failed",
+        durationMs: expect.any(Number),
+        session: WORKER,
+        workspaceId: "w1",
+      }),
+    );
     failing = false;
     await orchestration.catchUp(startedAt + 62_000);
     await orchestration.catchUp(startedAt + 62_000);
@@ -14364,4 +14368,32 @@ describe("Project Agent user todos", () => {
       await tool(owner, { action: "update", id: proxy.id, revision: 1, leadNote: "My note" }),
     ).toMatchObject({ todo: { revision: 2, body: decision.body, leadNote: "My note" } });
   });
+});
+
+it("records canonical workspace facts when a worker scan refuses a stale source", async () => {
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  cleanups.push(() => trace.mockRestore());
+  const { lanes } = host({
+    workspacePath: () => "/private/tmp",
+    workerNativeCwd: () => "/private/tmp",
+    endedTurns: async () => {
+      throw new Error("session-workspace-mismatch");
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(Date.now() + 62_000);
+  expect(trace.mock.calls.map(([event]) => event)).toContainEqual(
+    expect.objectContaining({
+      kind: "request",
+      method: "orchestration.worker",
+      stage: "worker-turn-scan",
+      outcome: "failed",
+      reason: "session-workspace-mismatch",
+      session: WORKER,
+      workspaceId: "w1",
+      registeredPathIdentity: "/private/tmp",
+      nativeCwdIdentity: "/private/tmp",
+    }),
+  );
 });

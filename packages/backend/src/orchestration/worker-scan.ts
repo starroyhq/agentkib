@@ -23,6 +23,7 @@ import {
 } from "../orchestration-worker-task-recovery";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import type { WorkerQuotaReports } from "./worker-quota-reports";
+import type { WorkerWorkspaceIdentity } from "./worker-workspace-identity";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -69,6 +70,7 @@ type WorkerScan = {
   checkReportRecovery(id: string): Promise<void>;
   maybeAutoAdoptTerminalLead(lead: Lead, observations: readonly WorkerObservation[]): Promise<void>;
   kickReports(id: string, now: number): void;
+  workspaceFacts?(lane: Lane, live?: WorkerLive): WorkerWorkspaceIdentity | undefined;
 };
 
 export async function lateWorkerTurn(
@@ -161,7 +163,7 @@ export async function scanWorkers(
           turns = scan.registry.workerReportHistory(
             lead.sessionId,
             lane,
-            (await scan.lanes.endedTurns?.(lane.sessionId)) ?? [],
+            (await scan.lanes.endedTurns?.(lane.sessionId, "supervision")) ?? [],
           );
           reported = scan.registry.reportedKeys(
             lead,
@@ -176,11 +178,9 @@ export async function scanWorkers(
             if (missing.length) recoveries.push({ lane, reports: missing });
           }
         } catch (error) {
-          traceWorkerFailure(
-            "worker-turn-scan",
-            started,
-            workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed,
-          );
+          const reason = workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed;
+          const facts = scan.workspaceFacts?.(lane, live);
+          traceWorkerFailure("worker-turn-scan", started, reason, facts);
           continue;
         }
         const joined = Date.parse(lane.createdAt);

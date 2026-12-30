@@ -24,6 +24,10 @@ import { WorkerAdmissionBackoff } from "./worker-admission-backoff";
 import { WorkerAdmissionCadence } from "./worker-admission-cadence";
 import type { WorkerAdmissionDeadline } from "./worker-admission-clock";
 import { sameWorker } from "./worker-reads";
+import {
+  canonicalWorkerWorkspaceIdentity,
+  sameWorkerWorkspaceIdentity,
+} from "./worker-workspace-identity";
 
 type Sample = Awaited<ReturnType<typeof readWorkerState>> & {
   eligibility?: ProjectAgentWorkerEligibility;
@@ -54,9 +58,32 @@ export function matchesAssignedWorkspace(
 ) {
   if (typeof live?.workspaceId === "string" && live.workspaceId !== lane.workspaceId) return false;
   const session = lanes.session(lane.sessionId);
-  return (
-    !session ||
-    (session.workspaceId === lane.workspaceId && session.agent === (lane.agent ?? "codex"))
+  if (
+    session &&
+    (session.workspaceId !== lane.workspaceId || session.agent !== (lane.agent ?? "codex"))
+  )
+    return false;
+  const registeredPath = lanes.workspacePath?.(lane.workspaceId);
+  const nativeCwd =
+    typeof live?.cwd === "string"
+      ? live.cwd
+      : typeof live?.workspace === "string"
+        ? live.workspace
+        : lanes.workerNativeCwd?.(lane.sessionId);
+  if (registeredPath === undefined && nativeCwd === undefined) return true;
+  return sameWorkerWorkspaceIdentity(
+    canonicalWorkerWorkspaceIdentity({
+      sessionId: lane.sessionId,
+      workspaceId: lane.workspaceId,
+      registeredPath,
+      nativeCwd,
+    }),
+    canonicalWorkerWorkspaceIdentity({
+      sessionId: lane.sessionId,
+      workspaceId: session?.workspaceId ?? lane.workspaceId,
+      registeredPath,
+      nativeCwd,
+    }),
   );
 }
 

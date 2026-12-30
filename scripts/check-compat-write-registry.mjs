@@ -352,6 +352,7 @@ export function validateCompatWriteRegistry(
       );
   }
   const ids = new Set();
+  const witnessKeys = new Map();
   for (const [index, port] of registry.writePorts.entries()) {
     const prefix = `writePorts[${index}]`;
     if (!port || typeof port !== "object") {
@@ -369,6 +370,16 @@ export function validateCompatWriteRegistry(
       ids.add(port.id);
     }
     validatePortClassification(port, prefix, errors);
+    for (const kind of requiredWitnesses) {
+      const witness = port[kind]?.witness;
+      if (witness?.file && witness?.anchor) {
+        const key = `${witness.file}\0${witness.anchor}`;
+        const previous = witnessKeys.get(key);
+        if (previous)
+          errors.push(`${prefix}.${kind}: duplicate witness anchor already used by ${previous}`);
+        else witnessKeys.set(key, `${prefix}.${kind}`);
+      }
+    }
     const call = port.callPoint;
     if (
       !call ||
@@ -403,6 +414,38 @@ export function validateCompatWriteRegistry(
           errors.push(`${prefix}: physicalWrite drift ${physical.file} ${physical.symbol}`);
       }
     }
+    const physicalWrite = port.physicalWrite;
+    const physicalWitness = port.physicalWitness;
+    if (
+      !physicalWitness ||
+      typeof physicalWitness.file !== "string" ||
+      !physicalWitness.file ||
+      typeof physicalWitness.anchor !== "string" ||
+      !physicalWitness.anchor ||
+      typeof physicalWitness.entry !== "string" ||
+      !physicalWitness.entry
+    ) {
+      errors.push(`${prefix}: physicalWrite requires physicalWitness file, anchor and entry`);
+    } else {
+      const key = `${physicalWitness.file}\0${physicalWitness.anchor}`;
+      const previous = witnessKeys.get(key);
+      if (previous)
+        errors.push(
+          `${prefix}.physicalWitness: duplicate witness anchor already used by ${previous}`,
+        );
+      else witnessKeys.set(key, `${prefix}.physicalWitness`);
+      const source = text(root, physicalWitness.file);
+      if (source === null)
+        errors.push(`${prefix}.physicalWitness: witness file missing ${physicalWitness.file}`);
+      else if (
+        !testWitness(
+          source,
+          { ...physicalWitness, operation: physicalWrite.symbol, callPoint: physicalWrite },
+          physicalWrite,
+        )
+      )
+        errors.push(`${prefix}.physicalWitness: anchor drift in ${physicalWitness.file}`);
+    }
     for (const kind of requiredWitnesses) {
       const witness = port[kind]?.witness;
       if (
@@ -428,10 +471,7 @@ export function validateCompatWriteRegistry(
         !witnessCallPoint.symbol
       ) {
         errors.push(`${prefix}.${kind}: witness requires callPoint.file and callPoint.symbol`);
-      } else if (
-        witnessCallPoint.file !== call.file ||
-        witnessCallPoint.symbol !== call.symbol
-      ) {
+      } else if (witnessCallPoint.file !== call.file || witnessCallPoint.symbol !== call.symbol) {
         errors.push(`${prefix}.${kind}: witness callPoint must match write-point callPoint`);
       }
       if (!witnessPath.test(witness.file))

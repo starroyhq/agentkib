@@ -1,6 +1,7 @@
 import {
   ApiError,
   matchesAcceptedSend,
+  matchesAcceptedSendStrict,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type ControlReceipt,
@@ -54,8 +55,17 @@ export function assertAcceptedSend(
     !Array.isArray(result) &&
     !("accepted" in result) &&
     "status" in result
-  )
+  ) {
+    if (
+      (result as Record<string, unknown>).status !== "accepted" ||
+      !matchesAcceptedSendStrict(
+        { ...(result as Record<string, unknown>), accepted: true },
+        { requestId, sessionId, workspaceId, runtimeBootId: state.runtimeBootId },
+      )
+    )
+      throw new ApiError(502, REMOTE_ERROR_CODES.outcomeUnknown, REMOTE_CONTROL_OUTCOMES.unknown);
     return;
+  }
   if (
     !matchesAcceptedSend(result, {
       requestId,

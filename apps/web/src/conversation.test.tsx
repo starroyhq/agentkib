@@ -1097,7 +1097,7 @@ describe("direct send draft", () => {
     const response = deferred<{ accepted: boolean }>();
     const take = vi.fn(() => ({
       attachmentNames: ["staged.png"],
-      attachmentFiles: [],
+      attachmentFiles: [new File(["staged"], "staged.png", { type: "image/png" })],
       resources: [],
       restore: () => true,
     }));
@@ -1122,6 +1122,46 @@ describe("direct send draft", () => {
     });
 
     expect(take).not.toHaveBeenCalled();
+    expect(view.result.current.message).toBe("First message after takeover");
+  });
+
+  it.each([
+    { status: "unknown" },
+    { status: "not-dispatched" },
+    { status: "error" },
+    { status: "accepted" },
+  ])("keeps a real draft attachment for status-only replies: %j", async (reply) => {
+    const { send, perform, view, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "codex",
+      "codex-managed",
+    );
+    const take = vi.fn(() => ({
+      attachmentNames: ["staged.png"],
+      attachmentFiles: [new File(["staged"], "staged.png", { type: "image/png" })],
+      resources: [],
+      restore: () => true,
+    }));
+    send.mockReturnValueOnce(reply as never);
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take,
+        restore: vi.fn(),
+        focus: vi.fn(),
+      }),
+    );
+
+    let operation: ReturnType<typeof perform>;
+    act(() => {
+      operation = perform();
+    });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(async () => operation!);
+
+    expect(take).not.toHaveBeenCalled();
+    expect(view.result.current.message).toBe("First message after takeover");
   });
 
   it("keeps the send preflight when only access advertises admission", async () => {

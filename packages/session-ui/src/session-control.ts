@@ -1462,14 +1462,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
             const outcomeUnknown =
               e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown;
             if (!card || !scope) setNotice("uncertain", undefined, kind);
-            if (
-              (!outcomeUnknown || !sessionDegradationEntry(source?.agent)) &&
-              scope &&
-              kind === "send" &&
-              command === undefined &&
-              !detachInput
-            )
-              detachOutcomeDraft(id, requestId);
             await refresh();
           }
         }

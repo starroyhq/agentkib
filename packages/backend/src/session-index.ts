@@ -45,6 +45,8 @@ interface Refresh {
 }
 
 const CATALOG_SWEEP_INTERVAL_MS = 5_000;
+const SOURCE_RETRY_MAX_MS = 60_000;
+const AUTOMATIC_SOURCE_RETRY_AGENTS = new Set<SessionAgent>(["opencode"]);
 const MAX_REPORTED_RECORD_ISSUES = 2048;
 const nativeRecordIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PARTIAL_SOURCE_DETAIL =
@@ -100,6 +102,10 @@ export class SessionIndex {
   #classification = new Map<string, ReturnType<typeof setTimeout>>();
   #classificationRetryAfter = new Map<string, number>();
   #sourceRetryAfter = new Map<string, number>();
+  #sourceRetryAttempts = new Map<string, number>();
+  #sourceRetries = new Map<string, { workspaceId: string; agent: SessionAgent }>();
+  #sourceRetryTimer?: ReturnType<typeof setTimeout>;
+  #sourceRetryRunning = false;
   #sourceAttempts = new Map<string, SourceAttempt>();
   #reportedRecordIssues = new Set<string>();
   #changed?: ReturnType<typeof setTimeout>;
@@ -177,6 +183,10 @@ export class SessionIndex {
     this.#classification.clear();
     this.#classificationRetryAfter.clear();
     this.#sourceRetryAfter.clear();
+    this.#sourceRetryAttempts.clear();
+    this.#sourceRetries.clear();
+    clearTimeout(this.#sourceRetryTimer);
+    this.#sourceRetryTimer = undefined;
     this.#sourceAttempts.clear();
     if (this.#changed) clearTimeout(this.#changed);
     this.#changed = undefined;
@@ -529,6 +539,60 @@ export class SessionIndex {
       this.#sourceRetryAfter.set(key, Date.now() + CATALOG_SWEEP_INTERVAL_MS);
     else this.#sourceRetryAfter.delete(key);
   }
+  #scheduleSourceRetry(workspaceId: string, agent: SessionAgent): void {
+    // Antigravity keeps its existing writer/read retry semantics. OpenCode uses
+    // one bounded scheduler so a catalog read cannot create a retry storm.
+    if (!AUTOMATIC_SOURCE_RETRY_AGENTS.has(agent) || this.#closed || !this.enabled()) return;
+    const key = `${workspaceId}:${agent}`;
+    const attempt = (this.#sourceRetryAttempts.get(key) ?? 0) + 1;
+    this.#sourceRetryAttempts.set(key, attempt);
+    const delay = Math.min(SOURCE_RETRY_MAX_MS, CATALOG_SWEEP_INTERVAL_MS * 2 ** (attempt - 1));
+    this.#sourceRetryAfter.set(key, Date.now() + delay);
+    this.#sourceRetries.set(key, { workspaceId, agent });
+    this.#armSourceRetry();
+  }
+  #clearSourceRetry(workspaceId: string, agent: SessionAgent): void {
+    const key = `${workspaceId}:${agent}`;
+    this.#sourceRetryAttempts.delete(key);
+    this.#sourceRetryAfter.delete(key);
+    this.#sourceRetries.delete(key);
+    this.#armSourceRetry();
+  }
+  #armSourceRetry(): void {
+    clearTimeout(this.#sourceRetryTimer);
+    this.#sourceRetryTimer = undefined;
+    if (this.#closed || this.#sourceRetryRunning || !this.#sourceRetries.size) return;
+    const nextAt = Math.min(
+      ...[...this.#sourceRetries.keys()].map((key) => this.#sourceRetryAfter.get(key) ?? Infinity),
+    );
+    if (!Number.isFinite(nextAt)) return;
+    this.#sourceRetryTimer = setTimeout(
+      () => {
+        this.#sourceRetryTimer = undefined;
+        this.#runSourceRetry();
+      },
+      Math.max(0, nextAt - Date.now()),
+    );
+    this.#sourceRetryTimer.unref?.();
+  }
+  #runSourceRetry(): void {
+    if (this.#closed || this.#sourceRetryRunning || !this.enabled()) return;
+    const now = Date.now();
+    let selected: { key: string; workspaceId: string; agent: SessionAgent; at: number } | undefined;
+    for (const [key, source] of this.#sourceRetries) {
+      const at = this.#sourceRetryAfter.get(key) ?? Infinity;
+      if (at <= now && (!selected || at < selected.at)) selected = { key, ...source, at };
+    }
+    if (!selected) {
+      this.#armSourceRetry();
+      return;
+    }
+    this.#sourceRetryRunning = true;
+    void this.#queue(selected.workspaceId, scanPass([selected.agent], "force")).finally(() => {
+      this.#sourceRetryRunning = false;
+      this.#armSourceRetry();
+    });
+  }
   async #scan(workspaceId: string, refresh: Refresh) {
     const { active, epoch } = refresh;
     this.#assertCurrent(epoch);
@@ -543,6 +607,9 @@ export class SessionIndex {
       this.#assertCurrent(epoch);
       const antigravity = agent === "antigravity";
       const retryKey = `${workspaceId}:${agent}`;
+      const previousStatus = this.store
+        .status(workspaceId)
+        .find((status) => status.agent === agent);
       if (antigravity) this.#sourceAttempts.set(retryKey, "refreshing");
       if (this.#sweepAgents.has(agent)) this.#observationGeneration = randomUUID();
       let listing: NativeListing;
@@ -573,18 +640,28 @@ export class SessionIndex {
         );
         if (antigravity) this.#sourceAttempts.set(retryKey, "read-failed");
         if (antigravity) this.#deferSourceRetry(retryKey, [reason]);
+        if (canRetrySessionSource(reason)) this.#scheduleSourceRetry(workspaceId, agent);
+        else if (AUTOMATIC_SOURCE_RETRY_AGENTS.has(agent))
+          this.#clearSourceRetry(workspaceId, agent);
         due.delete(agent);
-        this.#sourceChanged(false);
+        const current = this.store.status(workspaceId).find((status) => status.agent === agent);
+        if (
+          previousStatus?.error_key !== current?.error_key ||
+          previousStatus?.error_detail !== current?.error_detail ||
+          !!previousStatus?.last_success_at !== !!current?.last_success_at
+        )
+          this.#sourceChanged(false);
         await new Promise<void>((resolve) => setImmediate(resolve));
         continue;
       }
       this.#assertCurrent(epoch);
       this.#reportSkippedRecords(listing.issues);
+      let rowsChanged = false;
       if (!listing.sourceFailed) {
         const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
           ? (normalizedOwner ??= this.store.owner(workspaceId))
           : undefined;
-        this.store.sync(
+        rowsChanged = this.store.sync(
           workspaceId,
           agent,
           this.#managed(agent, listing.sessions),
@@ -625,6 +702,10 @@ export class SessionIndex {
           failureReasons.some(canRetrySessionSource),
         );
         if (antigravity) this.#deferSourceRetry(retryKey, failureReasons);
+        if (failureReasons.some(canRetrySessionSource))
+          this.#scheduleSourceRetry(workspaceId, agent);
+        else if (AUTOMATIC_SOURCE_RETRY_AGENTS.has(agent))
+          this.#clearSourceRetry(workspaceId, agent);
       } else if (
         antigravity &&
         !listing.incomplete &&
@@ -634,10 +715,17 @@ export class SessionIndex {
         this.#sourceRetryAfter.delete(retryKey);
         this.#sourceAttempts.set(retryKey, "complete");
       }
+      if (!antigravity && !listing.incomplete && !listing.sourceFailed)
+        this.#clearSourceRetry(workspaceId, agent);
+      const current = this.store.status(workspaceId).find((status) => status.agent === agent);
       due.delete(agent);
-      // Let directory observers reconcile the committed changes. A scan can
-      // finish with the same rows and coverage, including a repeated failure.
-      this.#sourceChanged(false);
+      if (
+        rowsChanged ||
+        previousStatus?.error_key !== current?.error_key ||
+        previousStatus?.error_detail !== current?.error_detail ||
+        !!previousStatus?.last_success_at !== !!current?.last_success_at
+      )
+        this.#sourceChanged(false);
       // Most native metadata readers are synchronous. Yield between sources so
       // cached directory reads and committed-source invalidations can be served.
       await new Promise<void>((resolve) => setImmediate(resolve));

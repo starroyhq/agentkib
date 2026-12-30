@@ -517,7 +517,7 @@ export class SessionStore {
       previous: ReadonlyMap<string, { workspace_id: string; updated_at: string | null }>;
     },
     scopeRecord?: SessionScopeRecord,
-  ): void {
+  ): boolean {
     const retainedMetadataIds = "length" in retention ? retention : (retention.metadata ?? []);
     const retainedSessionIds = "length" in retention ? [] : (retention.sessions ?? []);
     if (!supported.includes(agent))
@@ -562,7 +562,7 @@ export class SessionStore {
       }
       if (isCodex) this.onQueueReadFactsChanged?.();
     };
-    this.#writeAttribution(
+    const didChange = this.#writeAttribution(
       () => {
         const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
           ? (normalizedOwner ?? this.owner(workspace))
@@ -828,11 +828,12 @@ export class SessionStore {
       },
     );
     if (activity.length) for (const [observe] of observers) observe(activity);
+    return didChange;
   }
   #writeAttribution(
     operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
     touched: DeleteProtectionIndexWrite,
-  ): void {
+  ): boolean {
     let changed: boolean | (() => boolean);
     try {
       ({ changed } = this.sql.transaction(
@@ -851,7 +852,9 @@ export class SessionStore {
       if (error instanceof SessionScopeConflictError) this.scopeRegistry.recordConflict();
       throw error;
     }
-    if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
+    const didChange = typeof changed === "function" ? changed() : changed;
+    if (didChange) this.onAttributionChanged?.();
+    return didChange;
   }
   #replaceRows(
     table: string,

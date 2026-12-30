@@ -5912,7 +5912,7 @@ describe("Project Agent worker settings", () => {
   });
 
   it("keeps worker_settings model and variant limits aligned with session projections", async () => {
-    const f = await fixture();
+    const f = await fixture("devin");
     const read = f.lanes.sessionSettings!;
     f.lanes.sessionSettings = async (value) => {
       const raw = (await read(value)) as { models: Array<Record<string, unknown>> };

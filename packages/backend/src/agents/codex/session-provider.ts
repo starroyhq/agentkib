@@ -142,6 +142,7 @@ import {
 } from "./codex-runner-credentials";
 import { CodexFollowerRename } from "./follower-rename";
 import { codexLeadAdoptionReason, type CodexLeadReadiness } from "./lead-adoption";
+import { indexedCodexSource, registerCodexInPlace } from "./in-place-adoption";
 import {
   assertCodexSessionName,
   boundedText,
@@ -1297,6 +1298,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       .catch((error) => {
         throw new Error(codexLeadAdoptionReason(error));
       });
+  }
+
+  registerInPlace(sessionId: string, workspaceId: string) {
+    return this.host.runOperation(() =>
+      registerCodexInPlace(this.host, sessionId, workspaceId, (record) => {
+        this.#managedCwd(record);
+        this.#checkCodexLead(record);
+      }),
+    );
   }
 
   #checkCodexLead(record: ManagedRecord): void {

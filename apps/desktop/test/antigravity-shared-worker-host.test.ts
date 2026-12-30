@@ -3528,22 +3528,29 @@ it("records a prompt terminal through the registered production observer", async
   const prompt = f.writes.findLast(({ method }) => method === "session/prompt");
   const binding = f.binding(created.sessionId);
   if (binding.status !== "active" || !prompt) throw new Error("missing fixture binding");
-  const claim = f.command(created.requestId);
+  const database = openManagedLedger(f.data, true);
+  if (!database) throw new Error("missing ledger");
+  const claim = database
+    .prepare("SELECT request_id,fingerprint,evidence FROM managed_commands WHERE request_id=?")
+    .get(created.requestId) as
+    | { request_id: string; fingerprint: string; evidence: string }
+    | undefined;
+  database.close();
   if (!claim) throw new Error("missing create claim");
   promptTerminal.recordAntigravityPromptTerminal(
     f.data,
     {
-      requestId: created.requestId,
+      requestId: claim.request_id,
       sessionId: created.sessionId,
       deviceId,
-      fingerprint: String(claim.fingerprint),
-      evidence: String(claim.evidence),
+      fingerprint: claim.fingerprint,
+      evidence: claim.evidence,
     },
     binding,
     { rpcId: String(prompt.id), outcome: "completed", at: Date.now() },
     f.web.antigravitySessionProvider().host.runtimeBootId,
   );
-  expect(f.command(created.requestId)).toBeDefined();
+  expect(f.receipt(created.requestId)).toBeDefined();
 });
 
 it("reads the idle session through the shared transport while leaving the running neighbor alone", async () => {

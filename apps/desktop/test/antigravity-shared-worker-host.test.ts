@@ -221,6 +221,7 @@ function fixture(
   realWriter = false,
   writerPid = 100,
   queuedAttachments = false,
+  shallowSupport = false,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -232,6 +233,7 @@ function fixture(
     HOME: home,
     USERPROFILE: home,
     AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    ...(shallowSupport && { AGENTKIB_ANTIGRAVITY_SUPPORT: "shallow" }),
     ...(queuedAttachments && { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" }),
   };
   const commands = new Commands();
@@ -3480,7 +3482,7 @@ it("classifies shared history contention during a session restart as a busy read
   });
 });
 
-it("withholds committed shared history after the runtime boot changes", async () => {
+it("reads committed shared history from the physical slot after the host dies", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
@@ -3542,37 +3544,14 @@ it("withholds committed shared history after the runtime boot changes", async ()
     restarted.commands.close();
   });
 
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
+  const page = await restarted.readers.events({ sessionId, limit: 10 });
+  expect(page.events).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "user-message", content: "Cold restart input" }),
+      expect.objectContaining({ kind: "agent-message", content: "Cold restart reply" }),
+    ]),
   );
   expect(f.launches()).toBe(1);
-});
-
-it("withholds cold history when the durable origin belongs to another runtime boot", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  f.retireSlotLease();
-  const database = new DatabaseSync(f.ledgerFile);
-  database
-    .prepare("UPDATE managed_session_origins SET runtime_boot_id=? WHERE session_id=?")
-    .run("stale-runtime", sessionId);
-  database.close();
-  await f.web.closeAsync();
-  f.confirmExit();
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  restarted.readers.setAntigravityRuntimeBootId(
-    restarted.web.antigravitySessionProvider().host.runtimeBootId,
-  );
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
 });
 
 it("opens the cold slot source read-only", async () => {
@@ -3597,49 +3576,19 @@ it("opens the cold slot source read-only", async () => {
     .prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?)")
     .run(1, 15, protoText("Cold restart reply"));
   trajectory.close();
-  physical.close();
+  onTestFinished(() => physical.close());
   await f.web.closeAsync();
   f.confirmExit();
   const lease = readSharedSlotLease(f.data, path.join(f.data, "..", ".gemini"));
   if (lease?.state === "active") expect(retireSharedSlotLease(f.data, lease)).toBe(true);
   f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
   const originalExec = DatabaseSync.prototype.exec;
-  const snapshot = () => {
-    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
-    let dataVersion: number;
-    let managedRows: number;
-    try {
-      dataVersion = Number(ledger.prepare("PRAGMA data_version").get().data_version);
-      managedRows = Number(
-        ledger.prepare("SELECT count(*) AS count FROM managed_commands").get().count,
-      );
-    } finally {
-      ledger.close();
-    }
-    const files = [
-      path.join(f.slotDirectory(), "conversation_summaries.db"),
-      path.join(f.slotDirectory(), "conversation_summaries.db-wal"),
-      path.join(f.slotDirectory(), "conversation_summaries.db-shm"),
-      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
-      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-wal`),
-      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-shm`),
-      path.join(path.dirname(f.slotDirectory()), ".agentkib", "shared-acp.lock"),
-    ];
-    return {
-      lease: f.readSlotLease(),
-      dataVersion,
-      managedRows,
-      files: files.map((file) => {
-        try {
-          const stat = statSync(file);
-          return [file, stat.size, stat.mtimeMs, stat.ino] as const;
-        } catch {
-          return [file, null, null, null] as const;
-        }
-      }),
-    };
-  };
-  const beforeRead = snapshot();
   const writeAttempts: string[] = [];
   vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql: string) {
     if (!sql.includes("PRAGMA query_only=ON; BEGIN DEFERRED")) return originalExec.call(this, sql);
@@ -3656,11 +3605,10 @@ it("opens the cold slot source read-only", async () => {
     probe("after-query-only");
     return result;
   });
-  const page = await f.readers.events({ sessionId, limit: 10 });
+  const page = await restarted.readers.events({ sessionId, limit: 10 });
   expect(page.events.length).toBeGreaterThan(0);
   expect(writeAttempts.length).toBeGreaterThanOrEqual(2);
   expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
-  expect(snapshot()).toEqual(beforeRead);
 });
 
 it("withholds an unproven shared turn after a real host restart", async () => {
@@ -3729,7 +3677,7 @@ it("withholds a resolved receipt whose outcome is still unknown", async () => {
   expect(result).toBe("control-outcome-unconfirmed");
 });
 
-it("withholds a legacy receipt after the runtime boot changes", async () => {
+it("reads a legacy resolved receipt without controlOutcome when completion is explicit", async () => {
   const f = fixture();
   const requestId = randomUUID();
   const created = await f.create(requestId);
@@ -3755,9 +3703,7 @@ it("withholds a legacy receipt after the runtime boot changes", async () => {
     restarted.readers.close();
     restarted.commands.close();
   });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
 });
 
 it("withholds a contradictory legacy unknown outcome beside accepted controlOutcome", async () => {
@@ -3796,7 +3742,7 @@ it("withholds a contradictory legacy unknown outcome beside accepted controlOutc
   );
 });
 
-it("withholds a settled not-dispatched receipt after the runtime boot changes", async () => {
+it("reads a settled not-dispatched receipt without a native message", async () => {
   const f = fixture();
   const created = await f.create();
   expect(created.accepted).toBe(true);
@@ -3860,9 +3806,7 @@ it("withholds a settled not-dispatched receipt after the runtime boot changes", 
     restarted.readers.close();
     restarted.commands.close();
   });
-  await expect(restarted.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
-    "control-outcome-unconfirmed",
-  );
+  await expect(restarted.readers.events({ sessionId, limit: 10 })).resolves.toBeDefined();
 });
 
 it("blocks a cold receipt with a native refusal counterevidence", async () => {

@@ -815,3 +815,69 @@ it("opens a review participant in the real desktop window route", async () => {
   expect(await screen.findByText("Participant native history")).toBeVisible();
   expect(screen.queryByRole("dialog", { name: "Session actions" })).not.toBeInTheDocument();
 });
+
+it("rechecks stop after a parked complete snapshot replay", async () => {
+  const { host } = await openDesktopConversation({ state: running });
+  const labels = conversationWords("en-US");
+  const item = { ...transcriptEvent("live-item", "Live reply"), turn_id: "turn" };
+  act(() => host.emit({ ...host.envelope(1), type: "item-upsert", payload: item }));
+  expect(await screen.findByText("Live reply")).toBeVisible();
+  const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: labels.stop });
+  expect(stop()).toBeEnabled();
+
+  const subscription = host.envelope(0).subscriptionId;
+  host.request.mockClear();
+  host.subscribe.mockClear();
+  host.unsubscribe.mockClear();
+  vi.useFakeTimers();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+  });
+  expect(screen.getByRole("heading", { name: "Home content" })).toBeVisible();
+  await act(async () => vi.advanceTimersByTimeAsync(2_000));
+  expect(host.unsubscribe).not.toHaveBeenCalledWith(subscription);
+
+  const snapshot = {
+    ...host.envelope(2),
+    type: "snapshot" as const,
+    payload: {
+      live: { ...running, revision: 2 },
+      items: [{ ...item, content: "Live reply updated while on Home" }],
+      replaceItems: true,
+      preserveItemsOutsideCoverage: true,
+      authoritativeTurnIds: ["turn"],
+      removedItemIds: [],
+      removedTurnIds: [],
+    },
+  };
+  act(() => host.emit(snapshot));
+
+  const releaseAccess = host.holdAccess();
+  const releaseLive = host.holdLive();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(session.title!) }));
+  });
+  const operations = (name: string) =>
+    host.request.mock.calls.filter(([path]) => path.split("?")[0] === name);
+  const state = () => ({
+    reads: operations("live").length,
+    disabled: stop().disabled,
+    stops: operations("stop").map(([, body]) => {
+      const request = body as { turnId?: string; expectedRevision?: number } | undefined;
+      return [request?.turnId, request?.expectedRevision];
+    }),
+  });
+  expect(operations("stop")).toHaveLength(0);
+  await act(async () => releaseAccess());
+  expect(operations("live")).toHaveLength(1);
+  expect(stop()).toBeDisabled();
+  await act(async () => releaseLive({ ...running, revision: 2 }));
+  await act(async () => vi.advanceTimersByTimeAsync(101_100));
+  expect(screen.getByText("Live reply updated while on Home")).toBeVisible();
+  expect(screen.getByText("Existing window history")).toBeVisible();
+  expect(state()).toEqual({ reads: 1, disabled: false, stops: [] });
+
+  await act(async () => fireEvent.click(stop()));
+  expect(stop()).toBeDisabled();
+  expect(state().stops).toEqual([["turn", 2]]);
+});

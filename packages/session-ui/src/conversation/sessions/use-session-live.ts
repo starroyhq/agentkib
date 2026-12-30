@@ -574,13 +574,13 @@ export function useSessionLive({
             }
           });
       };
-      const verifyWarmStop = () => {
+      const verifyWarmStop = (replayed = false) => {
         const projection = liveValue.current;
         const admission = activeAdmission?.();
         if (
           checkpoint &&
           active() &&
-          controlRequest === 0 &&
+          (controlRequest === 0 || replayed) &&
           admission &&
           !stopPermit(admission) &&
           projection &&
@@ -675,7 +675,8 @@ export function useSessionLive({
                 streamReady.current = true;
                 noteTransport?.(true);
                 if (checkpoint) {
-                  if (synthetic) warmNavigation.current.verifyStop = verifyWarmStop;
+                  if (synthetic) warmNavigation.current.verifyStop = () => verifyWarmStop(true);
+                  else if (lease.isReplayingParked()) verifyWarmStop(true);
                   else verifyWarmStop();
                 }
                 if (!snapshotSeen && !readyReconciled) {

@@ -3560,11 +3560,57 @@ it("opens the cold slot source read-only", async () => {
   expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
 });
 
+it("rejects cold history when origin runtime evidence is changed without claim evidence", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  database
+    .prepare("UPDATE managed_session_origins SET runtime_boot_id=? WHERE session_id=?")
+    .run("stale-runtime", sessionId);
+  database.close();
+  f.dropSharedOwner();
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+});
+
 it("reads an active shared slot through a fenced local projection when no AgentKib owner is resident", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
   const frameCount = f.writes.length;
+  const snapshot = () => {
+    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    const dataVersion = Number(ledger.prepare("PRAGMA data_version").get().data_version);
+    const managedRows = Number(
+      ledger.prepare("SELECT count(*) AS count FROM managed_commands").get().count,
+    );
+    ledger.close();
+    const files = [
+      path.join(f.slotDirectory(), "conversation_summaries.db"),
+      path.join(f.slotDirectory(), "conversation_summaries.db-wal"),
+      path.join(f.slotDirectory(), "conversation_summaries.db-shm"),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db`),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-wal`),
+      path.join(f.slotDirectory(), "conversations", `${f.nativeId(sessionId)}.db-shm`),
+      path.join(path.dirname(f.slotDirectory()), ".agentkib", "shared-acp.lock"),
+    ];
+    return {
+      lease: f.readSlotLease(),
+      dataVersion,
+      managedRows,
+      files: files.map((file) => {
+        try {
+          const stat = statSync(file);
+          return [file, stat.size, stat.mtimeMs, stat.ino] as const;
+        } catch {
+          return [file, null, null, null] as const;
+        }
+      }),
+    };
+  };
+  const beforeRead = snapshot();
   const ledgerBefore = (() => {
     const database = openManagedLedger(f.data, true)!;
     try {
@@ -3591,6 +3637,7 @@ it("reads an active shared slot through a fenced local projection when no AgentK
     ]),
   );
   expect(f.writes).toHaveLength(frameCount);
+  expect(snapshot()).toEqual(beforeRead);
   const ledgerAfter = (() => {
     const database = openManagedLedger(f.data, true)!;
     try {

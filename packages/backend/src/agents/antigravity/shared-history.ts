@@ -164,9 +164,18 @@ export function sharedAntigravityHistory(
         (database) => {
           const row = database
             .prepare(
-              `SELECT session_id, native_id, device_id, workspace_id, runtime_boot_id,
-                    cli_database_identity, origin_state
-               FROM managed_session_origins WHERE session_id=?`,
+              `SELECT managed_session_origins.session_id, managed_session_origins.native_id,
+                    managed_session_origins.device_id, managed_session_origins.workspace_id,
+                    managed_session_origins.runtime_boot_id,
+                    managed_session_origins.cli_database_identity,
+                    managed_session_origins.request_fingerprint, managed_session_origins.claim_id,
+                    managed_session_origins.create_request_id,
+                    origin_state, c.session_id AS claim_session_id, c.device_id AS claim_device_id,
+                    c.fingerprint AS claim_fingerprint, c.phase AS claim_phase,
+                    c.evidence AS claim_evidence, c.result AS claim_result
+               FROM managed_session_origins
+               LEFT JOIN managed_commands c ON c.request_id=create_request_id
+               WHERE managed_session_origins.session_id=?`,
             )
             .get(initial.binding.sessionId) as
             | {
@@ -176,18 +185,65 @@ export function sharedAntigravityHistory(
                 workspace_id: string;
                 runtime_boot_id: string;
                 cli_database_identity: string;
+                request_fingerprint: string;
+                claim_id: string;
+                create_request_id: string;
                 origin_state: string;
+                claim_session_id?: string;
+                claim_device_id?: string;
+                claim_fingerprint?: string;
+                claim_phase?: string;
+                claim_evidence?: string | null;
+                claim_result?: string | null;
               }
             | undefined;
+          let evidence: Record<string, unknown> | undefined;
+          let result: Record<string, unknown> | undefined;
+          try {
+            const parsedEvidence = row?.claim_evidence ? JSON.parse(row.claim_evidence) : undefined;
+            const parsedResult = row?.claim_result ? JSON.parse(row.claim_result) : undefined;
+            if (parsedEvidence && typeof parsedEvidence === "object")
+              evidence = parsedEvidence as Record<string, unknown>;
+            if (parsedResult && typeof parsedResult === "object")
+              result = parsedResult as Record<string, unknown>;
+          } catch {
+            return false;
+          }
           return (
             !!row &&
             row.session_id === initial.binding.sessionId &&
             row.native_id === initial.binding.nativeId &&
             row.device_id.length > 0 &&
             row.workspace_id === initial.binding.workspaceId &&
-            row.runtime_boot_id === boot &&
+            row.runtime_boot_id.length > 0 &&
             row.cli_database_identity === initial.version.cliDatabaseIdentity &&
-            row.origin_state === "accepted-completed"
+            row.request_fingerprint.length > 0 &&
+            row.claim_id.length > 0 &&
+            row.create_request_id.length > 0 &&
+            row.origin_state === "accepted-completed" &&
+            row.claim_session_id === row.claim_id &&
+            row.claim_device_id === row.device_id &&
+            row.claim_fingerprint === row.request_fingerprint &&
+            row.claim_phase === "resolved" &&
+            evidence?.operation === "create" &&
+            evidence.workspaceId === row.workspace_id &&
+            evidence.runtimeBootId === row.runtime_boot_id &&
+            evidence.nativeId === row.native_id &&
+            evidence.cliDatabaseIdentity === row.cli_database_identity &&
+            result?.accepted === true &&
+            result.completed === true &&
+            result.completionObserved === true &&
+            (result.controlOutcome === "accepted" ||
+              (result.controlOutcome === undefined &&
+                result.accepted === true &&
+                result.completed === true &&
+                result.completionObserved === true)) &&
+            result.requestId === row.create_request_id &&
+            result.sessionId === row.session_id &&
+            result.nativeId === row.native_id &&
+            result.deviceId === row.device_id &&
+            result.workspaceId === row.workspace_id &&
+            result.runtimeBootId === row.runtime_boot_id
           );
         },
         "no-wait",

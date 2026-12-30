@@ -147,8 +147,8 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
-          "entry": "f.queue.schedule",
+          "anchor": "writes queued upload evidence through the registered physical write root",
+          "entry": "writeQueuedUploadEvidence",
           "operation": "queuedUploadDispatch",
           "callPoint": {
             "file": "packages/backend/src/sessions/queued-acp-uploads.ts",

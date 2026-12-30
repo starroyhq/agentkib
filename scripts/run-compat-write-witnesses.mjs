@@ -182,42 +182,53 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
     production.push({ file, witnesses: witnesses.length });
   }
   for (const port of registry.writePorts.slice(0, limit)) {
-    const directory = prepareWorktree();
-    try {
-      const callFile = join(directory, port.callPoint.file);
-      writeFileSync(callFile, mutateCallPoint(callFile, port.callPoint.symbol));
-      const affected = [];
-      for (const kind of ["allow", "withhold"]) {
-        const witness = port[kind]?.witness;
-        if (!witness) continue;
-        affected.push({ file: witness.file, title: witness.anchor, kind });
-      }
-      for (const witness of affected) {
-        try {
-          testCommand(join(directory, "apps/desktop"), witness.file, [witness.title]);
-          throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
-        } catch (error) {
-          if (error.message.includes("stayed green")) throw error;
-          mutations.push({
-            id: port.id,
-            kind: witness.kind,
-            result: error.kind ?? "red",
-            ...(error.kind === "invalid" ? { detail: error.message } : {}),
-          });
+    const targets = [
+      { kind: "callPoint", ...port.callPoint },
+      ...(port.physicalWrite ? [{ kind: "physicalWrite", ...port.physicalWrite }] : []),
+    ];
+    for (const target of targets) {
+      const directory = prepareWorktree();
+      try {
+        const targetFile = join(directory, target.file);
+        writeFileSync(targetFile, mutateCallPoint(targetFile, target.symbol));
+        const affected = [];
+        for (const kind of ["allow", "withhold"]) {
+          const witness = port[kind]?.witness;
+          if (!witness) continue;
+          affected.push({ file: witness.file, title: witness.anchor, kind });
         }
+        for (const witness of affected) {
+          try {
+            testCommand(join(directory, "apps/desktop"), witness.file, [witness.title]);
+            throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
+          } catch (error) {
+            if (error.message.includes("stayed green")) throw error;
+            mutations.push({
+              id: port.id,
+              kind: witness.kind,
+              target: target.kind,
+              result: error.kind ?? "red",
+              ...(error.kind === "invalid" ? { detail: error.message } : {}),
+            });
+          }
+        }
+      } finally {
+        removeWorktree(directory);
       }
-    } finally {
-      removeWorktree(directory);
     }
   }
-  const red = mutations.filter(({ result }) => result === "red").length;
-  const invalid = mutations.filter(({ result }) => result === "invalid").length;
+  const witnessMutations = mutations.filter(({ target }) => target === "callPoint");
+  const physicalMutations = mutations.filter(({ target }) => target === "physicalWrite");
+  const red = witnessMutations.filter(({ result }) => result === "red").length;
+  const invalid = witnessMutations.filter(({ result }) => result === "invalid").length;
   return {
     production,
     mutations,
     red,
     invalid,
-    detectionRate: mutations.length ? red / mutations.length : 0,
+    physicalRed: physicalMutations.filter(({ result }) => result === "red").length,
+    physicalInvalid: physicalMutations.filter(({ result }) => result === "invalid").length,
+    detectionRate: witnessMutations.length ? red / witnessMutations.length : 0,
   };
 }
 

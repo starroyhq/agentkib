@@ -15829,3 +15829,34 @@ it.each(["nativeId", "workspaceRoot", "writerGuard"] as const)(
     expect(f.writes.slice(before).filter((frame) => frame.method === "session/prompt")).toEqual([]);
   },
 );
+
+it("rechecks production writer and turn state immediately before assignment commit", async () => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  await f.finishTurn(created.sessionId);
+  const promptBaselineAfterCreate = f.writes.filter(
+    (frame) => frame.method === "session/prompt",
+  ).length;
+  let reads = 0;
+  vi.spyOn(f.readers.antigravityWriter, "sharedRefusal").mockImplementation(async () => {
+    reads++;
+    return null;
+  });
+  const role = projectAgentRoleAdapters({
+    session: (id) =>
+      id === created.sessionId
+        ? { workspaceId, agent: "antigravity", title: null }
+        : { workspaceId, agent: "codex", title: null },
+    antigravityEnabled: true,
+    web: async (read) => read(f.web),
+  });
+  const initial = await role(created.sessionId, "worker", undefined, "assign");
+  expect(initial.reason).toBeUndefined();
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue("session-open-elsewhere");
+  await expect(initial.verifyAssignment?.()).rejects.toThrow();
+  expect(reads).toBeGreaterThan(1);
+  expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(
+    promptBaselineAfterCreate,
+  );
+});

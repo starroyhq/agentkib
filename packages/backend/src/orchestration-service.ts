@@ -572,7 +572,6 @@ export class OrchestrationService {
           ...summary,
           id,
           verifyAssignment: role.verifyAssignment,
-          refreshAssignment: role.refreshAssignment,
           bindAssignment: role.bindAssignment,
           identityFacts: role.identityFacts,
         };
@@ -589,15 +588,15 @@ export class OrchestrationService {
         throw new Error(REMOTE_ERROR_CODES.invalidLeadWorkspaces);
     };
     requireRegistered(authorizedWorkspaceIds ? requireScope(this.registry.get(sessionId)) : []);
-    await Promise.all(
-      candidates.map(async (worker) => {
-        const refreshed = await worker.refreshAssignment?.();
-        if (refreshed) worker.identityFacts = refreshed;
-      }),
-    );
-    const register = () => {
+    const register = async () => {
       admission?.throwIfAborted();
       verifyProject();
+      await Promise.all(
+        candidates.map(async (worker) => {
+          const refreshed = await worker.verifyAssignment?.();
+          if (refreshed) worker.identityFacts = refreshed;
+        }),
+      );
       return this.registry.registerWorkers(
         sessionId,
         (lead, names) => {
@@ -611,8 +610,6 @@ export class OrchestrationService {
             const current = this.#workerSession(worker.id);
             if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
               throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
-            const refreshedIdentity = worker.verifyAssignment?.();
-            if (refreshedIdentity) worker.identityFacts = refreshedIdentity;
             while (names.has(`worker-${number}`)) number++;
             const name = `worker-${number++}`;
             const lane = this.#newLane(name, worker.id, worker.workspaceId, worker.agent);

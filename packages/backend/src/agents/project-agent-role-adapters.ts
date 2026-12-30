@@ -28,8 +28,7 @@ export interface ProviderRoleFacts {
   /** Independent evidence for stopping an existing turn despite refusal of new work. */
   canStopCurrentTurn?: boolean;
   /** Local evidence only. Recheck synchronously after any lead preparation. */
-  verifyAssignment?: () => void;
-  refreshAssignment?: () => Promise<AntigravityWorkerQualificationFacts | undefined>;
+  verifyAssignment?: () => Promise<AntigravityWorkerQualificationFacts | undefined>;
   bindAssignment?: (
     deviceId: string,
     laneId: string,
@@ -224,21 +223,13 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           const observedRefusal =
             purpose === "observe" ? provider.observedWorkerRefusal(id, live) : undefined;
-          const {
-            reason,
-            verifyAssignment,
-            refreshAssignment,
-            bindAssignment,
-            identityFacts,
-            failureFields,
-          } =
+          const { reason, verifyAssignment, bindAssignment, identityFacts, failureFields } =
             purpose === "assign"
               ? await provider.workerAssignment(id)
               : { reason: observedRefusal ?? (await owner.antigravityWorkerRefusal(id, live)) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
-            refreshAssignment,
             bindAssignment,
             identityFacts,
             failureFields,

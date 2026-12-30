@@ -2396,7 +2396,7 @@ export class TypeScriptBackend {
       (operation === "lead-designate" || operation === "lead-assign-workers")
     )
       await this.#webRead?.prepareAntigravityLead(sessionId);
-    const confirmCodex = async <T>(workspaceId: string, confirm: () => T) =>
+    const confirmCodex = async <T>(workspaceId: string, confirm: () => T | Promise<T>) =>
       codex?.requiresAdoption
         ? this.#webRead!.adoptCodexLead(
             sessionId,

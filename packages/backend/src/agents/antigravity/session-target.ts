@@ -336,13 +336,10 @@ export class AntigravityTargets {
     let result = await runProbe();
     return {
       ...result,
-      refreshAssignment: async () => {
+      verifyAssignment: async () => {
         result = await runProbe();
         if (result.reason) throw new Error(result.reason);
         return result.identityFacts;
-      },
-      verifyAssignment: () => {
-        result.verifyAssignment?.();
       },
       bindAssignment: (deviceId: string, laneId: string) =>
         result.identityFacts && deviceId && laneId

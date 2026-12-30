@@ -17,6 +17,7 @@ import type { ClaudeManagedReadOwner } from "./claude/claude-managed-read";
 import type { ClaudeSessionProvider } from "./claude/session-provider";
 import type { DevinSessionProvider } from "./devin/session-provider";
 import type { DshBridge } from "./dsh/dsh-bridge";
+import type { AntigravityWorkerQualificationFacts } from "./antigravity/worker-qualification";
 
 export type ProviderRolePurpose = "assign" | "dispatch" | "observe";
 
@@ -24,12 +25,11 @@ export interface ProviderRoleFacts {
   executionSide: ProjectAgentExecutionSide;
   reason?: ProjectAgentRoleReason;
   toolsReady?: boolean | null;
-  /** A provider-specific live probe completed without relying on a declaration alone. */
-  liveProbeVerified?: boolean;
   /** Independent evidence for stopping an existing turn despite refusal of new work. */
   canStopCurrentTurn?: boolean;
   /** Local evidence only. Recheck synchronously after any lead preparation. */
   verifyAssignment?: () => void;
+  identityFacts?: AntigravityWorkerQualificationFacts;
 }
 
 const openedWorker = z.strictObject({
@@ -215,14 +215,14 @@ export function projectAgentRoleAdapters(sources: RoleProviders) {
             };
           const observedRefusal =
             purpose === "observe" ? provider.observedWorkerRefusal(id, live) : undefined;
-          const { reason, verifyAssignment } =
+          const { reason, verifyAssignment, identityFacts } =
             purpose === "assign"
               ? await provider.workerAssignment(id)
               : { reason: observedRefusal ?? (await owner.antigravityWorkerRefusal(id, live)) };
           return {
             executionSide: reason === codes.sessionOpenElsewhere ? "external" : "agentkib",
             verifyAssignment,
-            liveProbeVerified: purpose === "assign" && verifyAssignment !== undefined,
+            identityFacts,
             canStopCurrentTurn:
               purpose !== "assign" &&
               reason === codes.antigravityAcpDisabled &&

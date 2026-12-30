@@ -27,6 +27,10 @@ import { eligibleAntigravityBinding } from "./binding-catalog";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import { AntigravityHistoryBusy } from "./shared-process";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
+import {
+  qualifyAntigravityAssignment,
+  type AntigravityWorkerQualification,
+} from "./worker-qualification";
 
 export type AntigravityTarget = {
   nativeId: string;
@@ -127,6 +131,7 @@ export class AntigravityTargets {
   constructor(
     private readonly host: {
       dataDir: string;
+      runtimeBootId: string;
       store: BackendStore;
       sessions: SessionReaders;
       launchRevision?(): number | undefined;
@@ -310,10 +315,20 @@ export class AntigravityTargets {
     // Keep the identity resolved by this probe even on a cold catalog. A resident
     // runner may remain readable while the files that permit writes have changed.
     const { nativeId, binding } = target;
+    let identityFacts: AntigravityWorkerQualification["facts"];
     const refusal = () => {
       if (!this.checks.enabled()) return ANTIGRAVITY_ACP_DISABLED;
       try {
-        this.checks.checkTrajectory(nativeId, binding, "eligibility");
+        const trajectory = this.checks.checkTrajectory(nativeId, binding, "eligibility");
+        const qualified = qualifyAntigravityAssignment(
+          target,
+          trajectory,
+          { status: "idle" },
+          null,
+          this.host,
+        );
+        identityFacts = qualified.facts;
+        if (!qualified.facts) return "session-unavailable";
         return null;
       } catch (error) {
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
@@ -321,8 +336,10 @@ export class AntigravityTargets {
           : workerEligibilityRefusal(error);
       }
     };
+    const reason = refusal();
     return {
-      reason: refusal(),
+      reason,
+      ...(identityFacts && { identityFacts }),
       verifyAssignment: () => {
         const blocked = refusal();
         if (blocked) throw new Error(blocked);

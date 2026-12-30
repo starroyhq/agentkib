@@ -1199,7 +1199,9 @@ export class OrchestrationService {
         meta: quitWorkReportMetadata(outcome, upgrade, reason),
       });
       lane.lastReport = { at: meta.occurredAt, preview: text.slice(0, 200) };
-      const reportId = recordQuitReport(lead, lane.id, { text, occurredAt, meta });
+      const reportId = mutateLeadReport(lead, "collect", () =>
+        recordQuitReport(lead, lane.id, { text, occurredAt, meta }),
+      );
       addLeadRecord(lead, "report", lane.id, reportId, key);
     });
     this.#kickReports(assignment.leadId);

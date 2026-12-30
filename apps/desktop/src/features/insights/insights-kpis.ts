@@ -453,6 +453,7 @@ export function computeInsightsKpis({
   range,
   periodEndsToday = false,
   workspaceFiltered = false,
+  baselineAgent,
 }: {
   summary: InsightsSummary;
   agents: AgentUsageBreakdown[];
@@ -465,6 +466,7 @@ export function computeInsightsKpis({
   range: InsightsRange;
   periodEndsToday?: boolean;
   workspaceFiltered?: boolean;
+  baselineAgent?: InsightsAgentFilter;
 }): InsightsKpiMetrics {
   const scopedAgentRows =
     agentFilter === "all" ? agents : agents.filter((row) => row.agent === agentFilter);
@@ -542,11 +544,15 @@ export function computeInsightsKpis({
   let todayBurnRatio: number | null = null;
   let todayBurnElevated = false;
   let todayBurnState: TodayBurnState = "unknown";
+  const baselineScopeMismatch =
+    baselineAgent !== undefined && agentFilter !== "all" && baselineAgent !== agentFilter;
 
   if (filteredNoNativeTokens) {
     todayBurnState = "unavailable";
   } else if (agentFilter !== "all" && !agentHasDailyTokenBreakdown(agentFilter)) {
     todayBurnState = "no-daily-breakdown";
+  } else if (baselineScopeMismatch) {
+    todayBurnState = "unknown";
   } else if (baselinePoints === undefined) {
     todayBurnState = "loading";
   } else {

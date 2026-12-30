@@ -332,6 +332,13 @@ export function InsightsPage({
     : selectedNoDailyBreakdown
       ? tr("insights.kpi.todayAggregateOnly")
       : undefined;
+  const hasTokenEvidence = agents.some(
+    (row) => (row.total_tokens ?? 0) > 0 || (row.cache_tokens ?? 0) > 0,
+  );
+  const tokenChartUnavailableText =
+    metric === "tokens" && !hasTokenEvidence && agents.some((row) => row.session_count > 0)
+      ? `— · ${tr("insights.noTokenBreakdown")}`
+      : chartUnavailableText;
 
   const kpis = useMemo(
     () =>
@@ -348,6 +355,7 @@ export function InsightsPage({
             range,
             periodEndsToday: displayDates.to === day,
             workspaceFiltered: activeWorkspaceId !== "all",
+            baselineAgent: agent,
           })
         : null,
     [
@@ -483,9 +491,9 @@ export function InsightsPage({
                   <Badge variant="outline">{rangeBadgeLabel}</Badge>
                 </CardHeader>
                 <CardContent className="p-0">
-                  {chartUnavailableText ? (
+                  {tokenChartUnavailableText ? (
                     <div className="grid min-h-[140px] place-items-center px-5 py-8 text-sm text-muted-foreground">
-                      {chartUnavailableText}
+                      {tokenChartUnavailableText}
                     </div>
                   ) : (
                     <>
@@ -529,7 +537,7 @@ export function InsightsPage({
                 metricLabel={metricLabels[metric]}
                 today={day}
                 coverageNote={dailyCoverageNote || undefined}
-                unavailableText={chartUnavailableText}
+                unavailableText={tokenChartUnavailableText}
                 granularity={
                   range === "all"
                     ? "month"

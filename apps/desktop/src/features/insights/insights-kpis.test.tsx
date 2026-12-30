@@ -124,6 +124,8 @@ describe("insights KPI math", () => {
       agentFilter: "all",
       today: "2026-12-16",
       range: "30d",
+      baselineAgent: "codex",
+      baselineAgent: "codex",
     });
 
     // Codex exact: effective = 1920M - 1810M = 110M, total = 1920M.
@@ -244,11 +246,38 @@ describe("insights KPI math", () => {
       agentFilter: "claude-code",
       today: "2026-12-16",
       range: "30d",
+      baselineAgent: "codex",
+      baselineAgent: "codex",
     });
 
     expect(kpis.effectiveTokens).toBeNull();
     expect(kpis.effectiveCoverage).toBe("empty");
     expect(kpis.totalTokens).toBeNull();
+  });
+
+  it("does not record a burn baseline from points belonging to another agent scope", () => {
+    const kpis = computeInsightsKpis({
+      summary: { ...baseSummary, total_tokens: 0, session_count: 2 },
+      agents: [
+        {
+          agent: "claude-code",
+          total_tokens: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 2,
+          quality: "exact",
+        },
+      ],
+      baselinePoints: dailyPoints("2026-12-16", 100, 200),
+      agentFilter: "claude-code",
+      today: "2026-12-16",
+      range: "30d",
+      baselineAgent: "codex",
+    });
+    expect(kpis.todayBurnState).toBe("unknown");
+    expect(kpis.todayBurnRatio).toBeNull();
   });
 
   it("does not leak Codex/Claude USD cost when filtered to Devin", () => {

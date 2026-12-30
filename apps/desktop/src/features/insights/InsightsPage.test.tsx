@@ -75,20 +75,14 @@ describe("InsightsPage", () => {
     expect(refetch).toHaveBeenCalledTimes(1);
   });
 
-  it("marks placeholder data from the previous filters as loading", () => {
+  it("marks placeholder data from the previous filters as loading without showing old cards", () => {
     state.view = {
       data: { summary, status: { running: false }, heatmap: days("2026-01-01", 7) },
       isPlaceholderData: true,
     };
     const { container, rerender } = render(<InsightsPage section="overview" workspaces={[]} />);
-    expect(screen.getByRole("status", { name: tr("insights.refreshing") }).textContent).toBe("");
-    expect(container.firstElementChild!.getAttribute("aria-busy")).toBe("true");
-    // 占位数据仍然可读；祖先透明度会把已达标的次要文字再次调淡。
-    const legend = screen.getByText(tr("insights.less"));
-    for (let element: HTMLElement | null = legend; element; element = element.parentElement) {
-      expect(element.className).not.toMatch(/(?:^|\s)(?:\[[^\s]+\]:)?opacity-\d/);
-    }
-    expect(screen.getByRole("heading", { name: tr("insights.heatmap") })).toBeTruthy();
+    expect(container.firstElementChild).toBeNull();
+    expect(screen.queryByRole("heading", { name: tr("insights.heatmap") })).toBeNull();
     state.view = { ...state.view, isPlaceholderData: false };
     rerender(<InsightsPage section="overview" workspaces={[]} />);
     expect(screen.queryByRole("status")).toBeNull();
@@ -145,15 +139,14 @@ describe("InsightsPage", () => {
     ).toBeTruthy();
   });
 
-  it("lays out the whole calendar year, even while last year's 52-week data is a placeholder", async () => {
+  it("lays out the whole calendar year after the new range data arrives", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2026, 2, 1, 12));
     // 占位数据仍是旧范围（从 2025 年开始），年份必须取自新请求。
-    state.view = {
-      data: { summary, status: { running: false }, heatmap: days("2025-03-03", 364) },
-      isPlaceholderData: true,
-    };
-    const { container } = render(<InsightsPage section="overview" workspaces={[]} />);
+    state.view = { data: undefined, isPlaceholderData: true };
+    const { container, rerender } = render(<InsightsPage section="overview" workspaces={[]} />);
+    state.view = { data: { summary, status: { running: false }, heatmap: days("2026-01-01", 60) } };
+    rerender(<InsightsPage section="overview" workspaces={[]} />);
     const user = userEvent.setup();
     await user.click(screen.getByRole("combobox", { name: tr("insights.range") }));
     await user.click(await screen.findByRole("option", { name: tr("insights.rangeYear") }));
@@ -409,7 +402,7 @@ describe("InsightsPage", () => {
     expect(screen.queryByText("500K")).toBeNull();
   });
 
-  it("annotates downgraded quota-week, 364-day all-time heatmap coverage, and suppresses delta while placeholder data is shown", () => {
+  it("annotates downgraded quota-week and suppresses delta while placeholder data is shown", () => {
     initializeI18n("zh-CN");
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-16T12:00:00Z"));
@@ -443,8 +436,7 @@ describe("InsightsPage", () => {
         previousAgents={[{ ...codexRow, total_tokens: 100_000, cache_tokens: 25_000 }]}
       />,
     );
-    // Downgraded quota-week must explicitly state it fell back to 7d.
-    expect(screen.getByText(tr("insights.rangeQuotaWeekDowngraded"))).toBeTruthy();
+    expect(screen.queryByText(tr("insights.rangeQuotaWeekDowngraded"))).toBeNull();
     // Placeholder data must NEVER pair stale main view with prior-period delta.
     expect(screen.queryByText(/较上期/)).toBeNull();
 

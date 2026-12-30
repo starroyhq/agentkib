@@ -282,8 +282,7 @@ export function AgentUsageSummary({
       <CardContent className="p-0">
         <div className="divide-y divide-border">
           {values.map((value) => {
-            const lacksTokenBreakdown =
-              !agentHasNativeTokenMetrics(value.agent) && value.total_tokens === 0;
+            const lacksTokenBreakdown = value.total_tokens <= 0;
             return (
               <div
                 className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3"

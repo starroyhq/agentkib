@@ -134,20 +134,6 @@ export function useOutcomeDrafts(
     [],
   );
 
-  const clear = useCallback(
-    (sessionId: string, requestId: string) => {
-      const draft = drafts.current.get(requestId);
-      if (!draft || !draft.text || messageValue.current === draft.text) setMessage("");
-      const remaining = removeSettledHistoryReferences(
-        historyReferencesValue.current,
-        draft?.historyReferences,
-      );
-      if (remaining) setHistoryReferences(remaining);
-      settleResources(draft?.resourceSelections);
-    },
-    [messageValue, historyReferencesValue, setMessage, setHistoryReferences, settleResources],
-  );
-
   const keepAction = useCallback(
     (
       sessionId: string,
@@ -198,7 +184,6 @@ export function useOutcomeDrafts(
     projection: { detachedOutcomeDraft: detached.get(selected), consumeDetachedOutcomeDraft },
     drafts,
     latestInput,
-    clear,
     detach,
     keep,
     keepAction,

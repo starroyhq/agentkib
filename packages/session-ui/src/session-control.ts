@@ -458,7 +458,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     payload?: OutcomeDraftPayload,
     preview?: PendingSendPreview,
   ) => void;
-  clearOutcomeDraft: (sessionId: string, requestId: string) => void;
   detachOutcomeDraft: (
     sessionId: string,
     requestId: string,
@@ -584,7 +583,6 @@ export function createSessionControl<Pending extends SessionControlPending>({
   interactionOutcome,
   recordInteractionOutcome,
   keepOutcomeDraft,
-  clearOutcomeDraft,
   detachOutcomeDraft,
   settleResources,
   setBusy,
@@ -907,6 +905,13 @@ export function createSessionControl<Pending extends SessionControlPending>({
       removeSubmittedText();
     };
     const context = detachInput ? takeContext?.() : undefined;
+    const restoreUnconfirmedDraft = () => {
+      if (g !== generation.current || selection.current !== id) return;
+      if (context && !context.restore()) return;
+      if (!messageValue.current) setDraftText(submittedMessage);
+      if (!historyReferencesValue.current.length && historyReferences.length)
+        setHistoryReferences(historyReferences);
+    };
     const draftSnapshot =
       kind === "send" && !detachInput ? composerAtSend?.draft?.snapshot?.() : undefined;
     if (detachInput) removeSubmittedText();
@@ -1461,9 +1466,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
             if (enteredTransport) await recover();
             else void recover().catch((error) => fail(error, g));
           } else {
+            restoreUnconfirmedDraft();
             if (!card || !scope) setNotice("uncertain", undefined, kind);
-            if (scope && kind === "send" && command === undefined && !detachInput)
-              clearOutcomeDraft(id, requestId);
             await refresh();
           }
         }

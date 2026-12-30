@@ -1583,27 +1583,29 @@ describe("Codex next-turn settings recovery", () => {
       expect(result.current.notice).toBe("uncertain");
       expect(result.current.noticeReason).toBeUndefined();
       expect(readPending(host.scope)).toHaveLength(1);
-      expect(result.current.message).toBe("");
+      expect(result.current.message).toBe("Uncertain draft");
       expect(result.current.blocksOutcome("send")).toBe(false);
       const [pending] = readPending(host.scope);
       expect(result.current.canContinueOutcome(pending)).toBe(false);
-      await act(async () => result.current.control("send"));
-      expect(host.request).toHaveBeenCalledExactlyOnceWith(
-        "send",
-        expect.objectContaining({ requestId: pending.requestId, text: "Uncertain draft" }),
-      );
-      await act(async () => result.current.setMessage("A different message"));
-      expect(result.current.canSend).toBe(true);
       await act(async () => result.current.control("send"));
       expect(host.request).toHaveBeenCalledTimes(2);
       expect(host.request).toHaveBeenNthCalledWith(
         2,
         "send",
+        expect.objectContaining({ text: "Uncertain draft" }),
+      );
+      expect(host.request.mock.calls[1]?.[1]).not.toMatchObject({ requestId: pending.requestId });
+      await act(async () => result.current.setMessage("A different message"));
+      expect(result.current.canSend).toBe(true);
+      await act(async () => result.current.control("send"));
+      expect(host.request).toHaveBeenCalledTimes(3);
+      expect(host.request).toHaveBeenNthCalledWith(
+        3,
+        "send",
         expect.objectContaining({
           text: "A different message",
         }),
       );
-      expect(host.request.mock.calls[1]?.[1]).not.toMatchObject({ requestId: pending.requestId });
       expect(readPending(host.scope)).toEqual([
         expect.objectContaining({ requestId: pending.requestId }),
       ]);

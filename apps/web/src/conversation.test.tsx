@@ -576,7 +576,7 @@ describe("active control receipt ownership", () => {
       expect(view.result.current.notice).toBe("uncertain");
       expect(view.result.current.page?.events.map((event) => event.content)).toContain(reply);
       expect(view.result.current.canSend).toBe(true);
-      expect(view.result.current.message).toBe("");
+      expect(view.result.current.message).toBe(originalText);
 
       act(() => view.result.current.setMessage("New user message"));
       await act(async () => view.result.current.control("send"));
@@ -1129,11 +1129,7 @@ describe("direct send draft", () => {
     });
 
     expect(take).not.toHaveBeenCalled();
-    expect(view.result.current.message).toBe(
-      failure instanceof ApiError && failure.controlOutcome === "not-dispatched"
-        ? "First message after takeover"
-        : "",
-    );
+    expect(view.result.current.message).toBe("First message after takeover");
   });
 
   it.each([
@@ -1172,7 +1168,7 @@ describe("direct send draft", () => {
     await act(async () => operation!);
 
     expect(take).not.toHaveBeenCalled();
-    expect(view.result.current.message).toBe("");
+    expect(view.result.current.message).toBe("First message after takeover");
   });
 
   it("keeps the send preflight when only access advertises admission", async () => {
@@ -5940,9 +5936,11 @@ describe("history references through the shared conversation provider", () => {
           await whenRendered(() => screen.queryByRole("dialog", { name: "Add context" })),
         );
         fireEvent.click(add.getByRole("button", { name: "Files and folders" }));
-        fireEvent.click(
-          await whenRendered(() => add.queryByRole("checkbox", { name: /workspace\.md/ })),
+        const checkbox = await whenRendered(() =>
+          add.queryByRole<HTMLInputElement>("checkbox", { name: /workspace\.md/ }),
         );
+        if (checkbox.checked) fireEvent.click(checkbox);
+        fireEvent.click(checkbox);
         fireEvent.click(add.getByRole("button", { name: "Done" }));
       }
       const editorOptions = { name: "Send a message" };
@@ -6015,7 +6013,7 @@ describe("history references through the shared conversation provider", () => {
         sendResponse.reject(new ApiError(504, "outcome_unknown", "unknown"));
       });
       await whenRendered(() =>
-        screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions)?.value === ""
+        screen.queryByRole<HTMLTextAreaElement>("textbox", editorOptions)?.value === "Draft A"
           ? true
           : null,
       );

@@ -1325,11 +1325,22 @@ it("persists the real session origin from the production create settlement", asy
 
 it("refuses continuation when the production origin binding is removed", async () => {
   const f = fixture();
-  const created = await f.create();
+  const createRequestId = randomUUID();
+  const created = await f.create(createRequestId);
   await f.finishTurn(created.sessionId);
   f.setSupportTier("shallow");
   const database = new DatabaseSync(f.ledgerFile);
   try {
+    const createClaim = database
+      .prepare(
+        "SELECT session_id,evidence FROM managed_commands WHERE request_id=? AND phase='resolved'",
+      )
+      .get(createRequestId) as { session_id: string; evidence: string } | undefined;
+    expect(createClaim?.session_id).toBe(`antigravity-create:${createRequestId}`);
+    expect(JSON.parse(createClaim?.evidence ?? "{}")).toMatchObject({
+      operation: "create",
+      agyCreateSessionId: created.sessionId,
+    });
     database.exec("BEGIN IMMEDIATE");
     database
       .prepare("DELETE FROM managed_session_origins WHERE session_id=?")

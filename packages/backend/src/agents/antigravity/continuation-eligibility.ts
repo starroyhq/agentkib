@@ -243,7 +243,11 @@ function hasSyntheticCreateMarker(dataDir: string, sessionId: string) {
         database
           .prepare(
             `SELECT 1 FROM managed_commands
-             WHERE phase='resolved' AND session_id='antigravity-create:' || ? LIMIT 1`,
+             WHERE phase='resolved'
+               AND json_valid(evidence)
+               AND json_extract(evidence,'$.operation') IN ('create','antigravity-create')
+               AND json_extract(evidence,'$.agyCreateSessionId')=?
+             LIMIT 1`,
           )
           .get(sessionId),
       ),

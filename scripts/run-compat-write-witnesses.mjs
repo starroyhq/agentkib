@@ -70,7 +70,7 @@ function declarationBody(source, symbol) {
         }
       }
       const next = close < 0 ? "" : source.slice(close + 1).match(/^\s*(.)/)?.[1];
-      if (next === ";") {
+      if (next === "{" || next === "|" || next === "&") {
         index = close;
         continue;
       }

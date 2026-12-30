@@ -159,6 +159,10 @@ import { projectSettings } from "../electron/main/web/session-projection";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 import { managedActionInputHash } from "../electron/main/web/conversation-transport";
 import { WebAccessService } from "../electron/main/web/service";
+import {
+  acquirePortableFileLease,
+  existingFileLeaseBusy,
+} from "../../../packages/backend/src/managed-session-lock";
 
 type Frame = {
   id: bigint;
@@ -3580,13 +3584,12 @@ it("reads an active shared slot through a fenced local projection when no AgentK
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
   const frameCount = f.writes.length;
+  const ledgerObservation = new DatabaseSync(f.ledgerFile, { readOnly: true });
   const snapshot = () => {
-    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
-    const dataVersion = Number(ledger.prepare("PRAGMA data_version").get().data_version);
+    const dataVersion = Number(ledgerObservation.prepare("PRAGMA data_version").get().data_version);
     const managedRows = Number(
-      ledger.prepare("SELECT count(*) AS count FROM managed_commands").get().count,
+      ledgerObservation.prepare("SELECT count(*) AS count FROM managed_commands").get().count,
     );
-    ledger.close();
     const files = [
       path.join(f.slotDirectory(), "conversation_summaries.db"),
       path.join(f.slotDirectory(), "conversation_summaries.db-wal"),
@@ -3610,6 +3613,11 @@ it("reads an active shared slot through a fenced local projection when no AgentK
       }),
     };
   };
+  const lockDir = path.join(path.dirname(f.slotDirectory()), ".agentkib");
+  mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(lockDir, "shared-acp.lock");
+  const lockRelease = acquirePortableFileLease(lockPath);
+  expect(existingFileLeaseBusy(lockPath)).toBe(true);
   const beforeRead = snapshot();
   const ledgerBefore = (() => {
     const database = openManagedLedger(f.data, true)!;
@@ -3630,6 +3638,8 @@ it("reads an active shared slot through a fenced local projection when no AgentK
   f.dropSharedOwner();
 
   const page = await f.readers.events({ sessionId, limit: 10 });
+  lockRelease();
+  expect(existingFileLeaseBusy(lockPath)).toBe(false);
   expect(page.events).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ kind: "user-message", content: "Synthetic first turn" }),
@@ -3638,6 +3648,7 @@ it("reads an active shared slot through a fenced local projection when no AgentK
   );
   expect(f.writes).toHaveLength(frameCount);
   expect(snapshot()).toEqual(beforeRead);
+  ledgerObservation.close();
   const ledgerAfter = (() => {
     const database = openManagedLedger(f.data, true)!;
     try {

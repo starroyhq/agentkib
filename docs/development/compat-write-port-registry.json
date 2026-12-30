@@ -147,7 +147,6 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "writes queued upload evidence through the registered physical write root",
           "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
           "entry": "f.queue.schedule",
           "operation": "queuedUploadDispatch",
@@ -237,7 +236,7 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
-          "anchor": "routes a queue dispatch outcome through the registered settlement root",
+          "anchor": "evicts a dispatch card and its mapping without removing the queued work",
           "entry": "ledger.started",
           "operation": "commitWorkerDispatchQueueSettlement",
           "callPoint": {

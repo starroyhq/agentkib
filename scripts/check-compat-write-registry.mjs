@@ -416,6 +416,7 @@ export function validateCompatWriteRegistry(
     }
     const physicalWrite = port.physicalWrite;
     const physicalWitness = port.physicalWitness;
+    if (!physicalWrite) continue;
     if (
       !physicalWitness ||
       typeof physicalWitness.file !== "string" ||

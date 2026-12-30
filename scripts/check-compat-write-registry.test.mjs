@@ -68,6 +68,18 @@ test("executes a real witness and requires its production mutation to turn red",
   assert.ok(result.mutations.every(({ result: status }) => status === "red"));
 });
 
+test("mutates the AGY native write method body and observes both witness failures", () => {
+  const port = registry.writePorts.find((entry) => entry.id === "antigravity-native-frame");
+  const result = executeCompatWitnesses({ ...registry, writePorts: [port] });
+  assert.deepEqual(
+    result.mutations.map(({ kind, result: status }) => [kind, status]),
+    [
+      ["allow", "red"],
+      ["withhold", "red"],
+    ],
+  );
+});
+
 test("detects a source marker removed from a real temporary copy", () => {
   const fixtureRoot = realFixtureRoot();
   try {
@@ -113,6 +125,30 @@ test("detects an unmarked managed-table UPDATE in a real temporary copy", () => 
     );
     const physical = scanPhysicalWritePorts(fixtureRoot);
     assert.ok(physical.rows.some((row) => row.table === "managed_commands"));
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("detects managed-table UPDATEs with quoted and schema-qualified identifiers", () => {
+  const fixtureRoot = realFixtureRoot();
+  try {
+    const call = registry.writePorts[0].callPoint;
+    const file = join(fixtureRoot, call.file);
+    const source = readFileSync(file, "utf8");
+    writeFileSync(
+      file,
+      `${source}\nexport function quotedPhysicalWrites(database) {\n` +
+        `  database.prepare('UPDATE "managed_commands" SET phase=\\'prepared\\'').run();\n` +
+        `  database.prepare('UPDATE main.[managed_commands] SET phase=\\'prepared\\'').run();\n` +
+        `  database.prepare("UPDATE \`managed_commands\` SET phase='prepared'").run();\n` +
+        `}\n`,
+    );
+    const physical = scanPhysicalWritePorts(fixtureRoot);
+    const quoted = physical.rows.filter(
+      (row) => row.source === "sql" && row.owner === "quotedPhysicalWrites",
+    );
+    assert.equal(quoted.length, 3);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -239,6 +275,16 @@ test("rejects a same-name local function used as the witness entry", () => {
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
+});
+
+test("rejects a witness operation bound to an unrelated production entry", () => {
+  const bad = structuredClone(registry);
+  const witness = bad.writePorts.find((port) => port.id === "antigravity-native-frame").allow
+    .witness;
+  witness.callPoint = bad.writePorts[0].callPoint;
+  witness.operation = "worker_send";
+  const errors = validateCompatWriteRegistry(bad, root).join("\n");
+  assert.match(errors, /anchor drift/);
 });
 
 test("rejects a test-only call point", () => {

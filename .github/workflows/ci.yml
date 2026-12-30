@@ -66,6 +66,9 @@ jobs:
       - name: Check compatibility write-port registry
         run: node scripts/check-compat-write-registry.mjs
 
+      - name: Test compatibility write-port registry and witnesses
+        run: node --test scripts/check-compat-write-registry.test.mjs
+
       - name: Test release startup checks
         run: node --test .github/scripts/*.test.mjs
 

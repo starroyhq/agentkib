@@ -27,15 +27,43 @@ function titlePattern(value) {
 
 function declarationBody(source, symbol) {
   const name = symbol.startsWith("async ") ? symbol.slice(6) : symbol.replace(/^class /, "");
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const declarationPattern = symbol.startsWith("class ")
-    ? new RegExp(`\\bclass\\s+${escaped}\\b`)
+    ? new RegExp(`\\bclass\\s+${escapedName}\\b`)
     : name.startsWith("#")
-      ? new RegExp(`${escaped}\\s*\\(`)
-      : new RegExp(`(?:\\bfunction\\s+)?\\b${escaped}\\s*\\(`);
+      ? new RegExp(`(?:^|\\n)\\s*(?:async\\s+)?${escapedName}\\s*\\(`, "m")
+      : new RegExp(
+          `(?:^|\\n)\\s*(?:export\\s+)?(?:async\\s+)?(?:function\\s+)?${escapedName}\\s*\\(`,
+          "m",
+        );
   const declaration = declarationPattern.exec(source)?.index ?? -1;
   if (declaration < 0) throw new Error(`call point not found: ${symbol}`);
-  const opening = source.indexOf("{", declaration);
+  let parenDepth = 0;
+  let quote = "";
+  let escapedChar = false;
+  let opening = -1;
+  for (let index = declaration; index < source.length; index += 1) {
+    const char = source[index];
+    if (quote) {
+      if (escapedChar) escapedChar = false;
+      else if (char === "\\") escapedChar = true;
+      else if (char === quote) quote = "";
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "(") {
+      parenDepth += 1;
+      continue;
+    }
+    if (char === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (char === "{" && parenDepth === 0) {
+      opening = index;
+      break;
+    }
+  }
   if (opening < 0) throw new Error(`call point has no body: ${symbol}`);
   let depth = 0;
   for (let index = opening; index < source.length; index += 1) {

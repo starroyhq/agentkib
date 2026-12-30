@@ -208,14 +208,24 @@
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
           "anchor": "rechecks delegated approval at the native write and never answers one approval twice",
-          "entry": "run.invoke"
+          "entry": "run.invoke",
+          "operation": "worker_approve",
+          "callPoint": {
+            "file": "packages/backend/src/agents/antigravity/antigravity-acp.ts",
+            "symbol": "async #write"
+          }
         }
       },
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
           "anchor": "does not extend the original stop to another turn, an unknown outcome or a disabled policy",
-          "entry": "run.invoke"
+          "entry": "run.invoke",
+          "operation": "worker_send",
+          "callPoint": {
+            "file": "packages/backend/src/agents/antigravity/antigravity-acp.ts",
+            "symbol": "async #write"
+          }
         }
       },
       "retirement": "Retire native frame compatibility only after the real ACP write path records the same request, attempt and frame witness.",

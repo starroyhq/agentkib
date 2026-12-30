@@ -86,6 +86,29 @@ export function workerWorkspaceMismatchGate(reader: WorkspaceRefusalReader) {
   };
 }
 
+export function workerWorkspaceFacts(
+  lanes: {
+    workspacePath?(workspaceId: string): string | undefined;
+    workerNativeCwd?(sessionId: string): string | undefined;
+  },
+  lane: Pick<Lane, "sessionId" | "workspaceId">,
+  live: Record<string, unknown> | null | undefined,
+  runtimeBootId?: string,
+): WorkerWorkspaceIdentity {
+  return canonicalWorkerWorkspaceIdentity({
+    sessionId: lane.sessionId,
+    workspaceId: lane.workspaceId,
+    registeredPath: lanes.workspacePath?.(lane.workspaceId),
+    nativeCwd:
+      typeof live?.cwd === "string"
+        ? live.cwd
+        : typeof live?.workspace === "string"
+          ? live.workspace
+          : lanes.workerNativeCwd?.(lane.sessionId),
+    runtimeBootId: typeof live?.runtimeBootId === "string" ? live.runtimeBootId : runtimeBootId,
+  });
+}
+
 type WorkspaceStore = { workspacePath(workspaceId: string): string };
 
 export function workerWorkspaceMismatchForStore(

@@ -196,8 +196,10 @@ import {
   matchesAssignedWorkspace,
   WorkerAdmissionObservation,
 } from "./orchestration/worker-admission-observation";
-import { canonicalWorkerWorkspaceIdentity } from "./orchestration/worker-workspace-identity";
-import { workerWorkspaceMismatchForLaneHost } from "./orchestration/worker-workspace-refusal";
+import {
+  workerWorkspaceFacts,
+  workerWorkspaceMismatchForLaneHost,
+} from "./orchestration/worker-workspace-refusal";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -1276,18 +1278,7 @@ export class OrchestrationService {
           this.#maybeAutoAdoptTerminalLead(lead, observations),
         kickReports: (id, at) => this.#kickReports(id, at),
         workspaceFacts: (lane, live) =>
-          canonicalWorkerWorkspaceIdentity({
-            sessionId: lane.sessionId,
-            workspaceId: lane.workspaceId,
-            registeredPath: this.lanes.workspacePath?.(lane.workspaceId),
-            nativeCwd:
-              typeof live?.cwd === "string"
-                ? live.cwd
-                : typeof live?.workspace === "string"
-                  ? live.workspace
-                  : this.lanes.workerNativeCwd?.(lane.sessionId),
-            runtimeBootId: typeof live?.runtimeBootId === "string" ? live.runtimeBootId : undefined,
-          }),
+          workerWorkspaceFacts(this.lanes, lane, live, this.registry.bootId),
         workspaceRefusal: this.#workspaceRefusal,
       },
       previousSamples,

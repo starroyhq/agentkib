@@ -26,6 +26,18 @@ type OriginBinding = {
   claimFailureFields: string[];
 };
 
+type LegacyReceipt = {
+  deviceId?: string;
+  operation?: string;
+  runtimeBootId?: string;
+  workspaceId?: string;
+  accepted?: boolean;
+  completed?: boolean;
+  completionObserved?: boolean;
+  controlOutcome?: string;
+  nativeId?: string;
+};
+
 /** Gate ordinary shallow sends to the same resident ACP turn generation. */
 export function assertAntigravityShallowContinuation(
   host: ContinuationHost,
@@ -114,9 +126,21 @@ export function assertAntigravityShallowContinuation(
   // A synthetic create claim is still a create session, even if its evidence
   // operation field was pruned or malformed, and therefore remains fenced.
   if (!record.binding && !hasSyntheticCreateMarker(host.dataDir, request.sessionId)) {
-    const legacyDevice = readLegacyResolvedDevice(host.dataDir, request.sessionId);
-    if (!request.deviceId || !legacyDevice || request.deviceId !== legacyDevice)
-      throw refuse("session-unavailable", ["deviceId"]);
+    const legacy = readLegacyResolvedReceipt(host.dataDir, request.sessionId);
+    if (
+      !legacy ||
+      !request.deviceId ||
+      legacy.deviceId !== request.deviceId ||
+      legacy.operation !== "send" ||
+      legacy.runtimeBootId !== request.runtimeBootId ||
+      legacy.workspaceId !== record.workspaceId ||
+      legacy.nativeId !== record.nativeId ||
+      legacy.accepted !== true ||
+      legacy.completed !== true ||
+      legacy.completionObserved !== true ||
+      legacy.controlOutcome !== "accepted"
+    )
+      throw refuse("session-unavailable", ["legacyReceipt"]);
     return;
   }
   throw refuse("session-unavailable", ["originBinding"]);
@@ -227,16 +251,22 @@ function hasSyntheticCreateMarker(dataDir: string, sessionId: string) {
   );
 }
 
-function readLegacyResolvedDevice(dataDir: string, sessionId: string) {
+function readLegacyResolvedReceipt(dataDir: string, sessionId: string): LegacyReceipt | undefined {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       const row = database
         .prepare(
-          `SELECT device_id AS deviceId FROM managed_commands
+          `SELECT device_id AS deviceId,result FROM managed_commands
            WHERE session_id=? AND phase='resolved' ORDER BY rowid DESC LIMIT 1`,
         )
-        .get(sessionId) as { deviceId?: string } | undefined;
-      return row?.deviceId || undefined;
+        .get(sessionId) as { deviceId?: string; result?: string | null } | undefined;
+      if (!row?.result) return undefined;
+      try {
+        const result = JSON.parse(row.result) as LegacyReceipt;
+        return { ...result, deviceId: row.deviceId };
+      } catch {
+        return undefined;
+      }
     }) ?? undefined
   );
 }

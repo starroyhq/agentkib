@@ -22,6 +22,7 @@ import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
 import { WORKER_REMOVE_MIME } from "./worker-drawer-dnd";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+import { getDesktopWorkerRemoval } from "./worker-removal";
 import { deferred } from "@/test/deferred";
 
 vi.mock("@/features/home/home-query", async (original) => ({
@@ -1005,6 +1006,71 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       expect(removals).toEqual(["old-worker-a", "old-worker-b"]);
     },
   );
+
+  it("keeps removal phase, row menu and drag state isolated per Worker", async () => {
+    const lead = makeSession({
+      id: "lead-row-isolation",
+      orchestration: { role: "lead", workers: 2, paused: false },
+    });
+    const workerA = makeSession({
+      id: "worker-row-a",
+      title: "隔离甲",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-a" },
+    });
+    const workerB = makeSession({
+      id: "worker-row-b",
+      title: "隔离乙",
+      orchestration: { role: "worker", leadId: lead.id, name: "worker-b" },
+    });
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status")
+        return {
+          lead: {
+            sessionId: lead.id,
+            workers: [
+              { sessionId: workerA.id, name: "worker-a" },
+              { sessionId: workerB.id, name: "worker-b" },
+            ],
+          },
+        };
+      return { ok: true };
+    });
+    hub.sessions = [lead, workerA, workerB];
+    hub.selected = lead;
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    await userEvent.setup().click(within(drawer).getByRole("button", { name: "Worker (2)" }));
+
+    const submitted = deferred<void>();
+    const removal = getDesktopWorkerRemoval();
+    const running = removal.run({
+      leadId: lead.id,
+      workerId: workerA.id,
+      confirm: async () => true,
+      submit: async () => submitted.promise,
+      canSubmit: () => true,
+      candidateRevision: 0,
+    });
+    const rowA = () => drawer.querySelector<HTMLElement>(`[data-worker-row="${workerA.id}"]`)!;
+    const rowB = () => drawer.querySelector<HTMLElement>(`[data-worker-row="${workerB.id}"]`)!;
+    await waitFor(() => expect(rowA()).toHaveAttribute("data-worker-removing", "true"));
+    expect(rowB()).not.toHaveAttribute("data-worker-removing");
+    expect(rowA().querySelector<HTMLButtonElement>("button[draggable]")).toHaveAttribute(
+      "draggable",
+      "false",
+    );
+    expect(rowB().querySelector<HTMLButtonElement>("button[draggable]")).toHaveAttribute(
+      "draggable",
+      "true",
+    );
+    expect(within(rowA()).getByRole("button", { name: "隔离甲 的更多操作" })).toBeInTheDocument();
+    expect(within(rowB()).getByRole("button", { name: "隔离乙 的更多操作" })).toBeInTheDocument();
+
+    submitted.resolve();
+    await running;
+    await waitFor(() => expect(rowA()).not.toHaveAttribute("data-worker-removing"));
+    expect(rowB()).not.toHaveAttribute("data-worker-removing");
+  });
 
   it.each(["menu", "drag", "dialog"] as const)(
     "keeps one actual removal after the catalog replaces the Worker row (%s)",

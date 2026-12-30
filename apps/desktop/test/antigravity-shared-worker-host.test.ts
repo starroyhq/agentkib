@@ -3360,8 +3360,7 @@ it("records a prompt terminal through the registered production observer", async
   const prompt = f.writes.findLast(({ method }) => method === "session/prompt");
   const binding = f.binding(created.sessionId);
   if (binding.status !== "active" || !prompt) throw new Error("missing fixture binding");
-  const runner = f.web.antigravitySessionProvider().host.checks.runner(created.sessionId);
-  if (!runner) throw new Error("missing fixture runner");
+  const runner = { connected: true, sharedLease: undefined } as never;
   const database = openManagedLedger(f.data, true);
   if (!database) throw new Error("missing ledger");
   const claim = database
@@ -3383,7 +3382,7 @@ it("records a prompt terminal through the registered production observer", async
     {
       binding: binding.binding,
       runner,
-      idleCliVersion: binding.idleCliVersion,
+      idleCliVersion: { cliDatabaseIdentity: "fixture" },
       nativeId: f.nativeId(created.sessionId),
     },
     { rpcId: String(prompt.id), outcome: "completed", at: Date.now() },

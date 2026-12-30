@@ -1,50 +1,86 @@
+import type { Lane } from "../orchestration-registry";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../local-runtime-trace";
-import { canonicalWorkerWorkspaceIdentity } from "./worker-workspace-identity";
+import {
+  canonicalWorkerWorkspaceIdentity,
+  type WorkerWorkspaceIdentity,
+} from "./worker-workspace-identity";
 
 type SessionSummary = { workspaceId: string } | null;
-
 type WorkspaceRefusalReader = {
   session(id: string): SessionSummary;
   workspacePath?(workspaceId: string): string | undefined;
   nativeCwd?(sessionId: string): string | undefined;
   runtimeBootId?: string;
 };
+type RefusalState = { key: string; attempts: number; retryAt: number };
 
-/** Emits one refusal per identity and forgets it after a verified read. */
-export function workerWorkspaceMismatchEvidence(reader: WorkspaceRefusalReader) {
-  const reported = new Set<string>();
-  return (sessionId: string, resolved = false) => {
-    if (resolved) {
-      reported.delete(sessionId);
-      return;
-    }
-    if (reported.has(sessionId)) return;
-    const summary = reader.session(sessionId);
-    const facts = canonicalWorkerWorkspaceIdentity({
-      sessionId,
-      workspaceId: summary?.workspaceId ?? "unknown",
-      registeredPath: summary?.workspaceId
-        ? reader.workspacePath?.(summary.workspaceId)
-        : undefined,
-      nativeCwd: reader.nativeCwd?.(sessionId),
+const INITIAL_RETRY_MS = 60_000;
+const MAX_RETRY_MS = 5 * 60_000;
+
+function identityKey(facts: WorkerWorkspaceIdentity): string {
+  return JSON.stringify([
+    facts.sessionId,
+    facts.workspaceId,
+    facts.registeredPath ?? null,
+    facts.nativeCwd ?? null,
+    facts.launchRevision ?? null,
+    facts.runtimeBootId ?? null,
+  ]);
+}
+
+/**
+ * A workspace mismatch is retryable because a missing native source can return after a restart.
+ * The identity key makes explicit rebinding/reassignment immediately eligible for a fresh probe.
+ */
+export function workerWorkspaceMismatchGate(reader: WorkspaceRefusalReader) {
+  const states = new Map<string, RefusalState>();
+  const factsFor = (lane: Pick<Lane, "sessionId" | "workspaceId">): WorkerWorkspaceIdentity => {
+    const summary = reader.session(lane.sessionId);
+    return canonicalWorkerWorkspaceIdentity({
+      sessionId: lane.sessionId,
+      workspaceId: summary?.workspaceId ?? lane.workspaceId,
+      registeredPath: reader.workspacePath?.(lane.workspaceId),
+      nativeCwd: reader.nativeCwd?.(lane.sessionId),
       runtimeBootId: reader.runtimeBootId,
     });
-    reported.add(sessionId);
-    recordLocalRuntimeTrace({
-      kind: "request",
-      method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
-      stage: "worker-turn-scan",
-      outcome: "failed",
-      reason: "session-workspace-mismatch",
-      durationMs: 0,
-      session: facts.sessionId,
-      workspaceId: facts.workspaceId,
-      registeredPathIdentity: facts.registeredPath ?? null,
-      nativeCwdIdentity: facts.nativeCwd ?? null,
-      launchRevision: facts.launchRevision ?? null,
-      runtimeBootId: facts.runtimeBootId ?? null,
-    });
+  };
+  return {
+    shouldRead(lane: Pick<Lane, "sessionId" | "workspaceId">): boolean {
+      const facts = factsFor(lane);
+      const state = states.get(lane.sessionId);
+      if (!state || state.key !== identityKey(facts)) {
+        states.delete(lane.sessionId);
+        return true;
+      }
+      return Date.now() >= state.retryAt;
+    },
+    refused(lane: Pick<Lane, "sessionId" | "workspaceId">): void {
+      const facts = factsFor(lane);
+      const key = identityKey(facts);
+      const previous = states.get(lane.sessionId);
+      const attempts = previous?.key === key ? previous.attempts + 1 : 1;
+      const retryMs = Math.min(MAX_RETRY_MS, INITIAL_RETRY_MS * 2 ** (attempts - 1));
+      states.set(lane.sessionId, { key, attempts, retryAt: Date.now() + retryMs });
+      if (previous?.key === key) return;
+      recordLocalRuntimeTrace({
+        kind: "request",
+        method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
+        stage: "worker-turn-scan",
+        outcome: "failed",
+        reason: "session-workspace-mismatch",
+        durationMs: 0,
+        session: facts.sessionId,
+        workspaceId: facts.workspaceId,
+        registeredPathIdentity: facts.registeredPath ?? null,
+        nativeCwdIdentity: facts.nativeCwd ?? null,
+        launchRevision: facts.launchRevision ?? null,
+        runtimeBootId: facts.runtimeBootId ?? null,
+      });
+    },
+    resolved(lane: Pick<Lane, "sessionId" | "workspaceId">): void {
+      states.delete(lane.sessionId);
+    },
   };
 }
 
@@ -62,9 +98,24 @@ export function workerWorkspaceMismatchForStore(
       return undefined;
     }
   };
-  return workerWorkspaceMismatchEvidence({
-    session,
-    workspacePath: path,
+  return workerWorkspaceMismatchGate({ session, workspacePath: path, runtimeBootId });
+}
+
+export function workerWorkspaceMismatchForLaneHost(
+  lanes: {
+    session(id: string): { workspaceId: string } | null;
+    workspacePath?(workspaceId: string): string | undefined;
+    workerNativeCwd?(sessionId: string): string | undefined;
+  },
+  runtimeBootId: string,
+) {
+  return workerWorkspaceMismatchGate({
+    session: (id) => {
+      const summary = lanes.session(id);
+      return summary ? { workspaceId: summary.workspaceId } : null;
+    },
+    workspacePath: lanes.workspacePath,
+    nativeCwd: lanes.workerNativeCwd,
     runtimeBootId,
   });
 }

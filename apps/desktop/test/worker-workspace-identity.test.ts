@@ -46,7 +46,7 @@ describe("worker workspace identity", () => {
     ).toBe(false);
   });
 
-  it("keeps a missing native source fenced instead of changing assignment", () => {
+  it("does not rewrite assignment when native path evidence is absent", () => {
     const lane = {
       id: "lane",
       createdAt: "now",

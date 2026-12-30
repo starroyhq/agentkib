@@ -71,6 +71,11 @@ type WorkerScan = {
   maybeAutoAdoptTerminalLead(lead: Lead, observations: readonly WorkerObservation[]): Promise<void>;
   kickReports(id: string, now: number): void;
   workspaceFacts?(lane: Lane, live?: WorkerLive): WorkerWorkspaceIdentity | undefined;
+  workspaceRefusal?: {
+    shouldRead(lane: Lane): boolean;
+    refused(lane: Lane): void;
+    resolved(lane: Lane): void;
+  };
 };
 
 export async function lateWorkerTurn(
@@ -155,30 +160,42 @@ export async function scanWorkers(
         let turns: LaneEndedTurn[];
         let reported: Set<string>;
         const started = performance.now();
+        const skipHistory = scan.workspaceRefusal?.shouldRead(lane) === false;
         try {
           const tasks =
-            workerStatus(live) === "idle" && scan.lanes.endedTurns
+            !skipHistory && workerStatus(live) === "idle" && scan.lanes.endedTurns
               ? scan.registry.unreportedStartedTasks(lead.sessionId, lane.id)
               : [];
-          turns = scan.registry.workerReportHistory(
-            lead.sessionId,
-            lane,
-            (await scan.lanes.endedTurns?.(lane.sessionId, "supervision")) ?? [],
-          );
-          reported = scan.registry.reportedKeys(
-            lead,
-            lane,
-            turns.flatMap(({ turnId, reportTurnIds }) =>
-              [turnId, ...(reportTurnIds ?? [])].flatMap((id) => [id, workerQuotaTurnKey(id)]),
-            ),
-          );
+          turns = skipHistory
+            ? []
+            : scan.registry.workerReportHistory(
+                lead.sessionId,
+                lane,
+                (await scan.lanes.endedTurns?.(lane.sessionId, "supervision")) ?? [],
+              );
+          if (skipHistory) {
+            reported = new Set();
+          } else {
+            reported = scan.registry.reportedKeys(
+              lead,
+              lane,
+              turns.flatMap(({ turnId, reportTurnIds }) =>
+                [turnId, ...(reportTurnIds ?? [])].flatMap((id) => [id, workerQuotaTurnKey(id)]),
+              ),
+            );
+          }
           if (tasks.length) {
             const seen = scan.registry.workerHistoryTurnIds(lead.sessionId, lane, turns);
             const missing = interruptedTaskReports(lane, tasks, seen, now);
             if (missing.length) recoveries.push({ lane, reports: missing });
           }
+          if (!skipHistory) scan.workspaceRefusal?.resolved(lane);
         } catch (error) {
           const reason = workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed;
+          if (reason === "session-workspace-mismatch" && scan.workspaceRefusal) {
+            scan.workspaceRefusal.refused(lane);
+            continue;
+          }
           const facts = scan.workspaceFacts?.(lane, live);
           traceWorkerFailure("worker-turn-scan", started, reason, facts);
           continue;

@@ -197,6 +197,7 @@ import {
   WorkerAdmissionObservation,
 } from "./orchestration/worker-admission-observation";
 import { canonicalWorkerWorkspaceIdentity } from "./orchestration/worker-workspace-identity";
+import { workerWorkspaceMismatchForLaneHost } from "./orchestration/worker-workspace-refusal";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -321,6 +322,7 @@ export class OrchestrationService {
   #missingTerminalSamples = new Map<string, number>();
   /** Usage-limit holds observed in this host run. */
   #leadUsageHolds = new Map<string, LeadUsageHold>();
+  #workspaceRefusal: ReturnType<typeof workerWorkspaceMismatchForLaneHost>;
   constructor(
     dataDir: string,
     bootId: string,
@@ -347,6 +349,7 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#workspaceRefusal = workerWorkspaceMismatchForLaneHost(lanes, bootId);
     this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes, () => {
       void (this.#catchingUp ?? Promise.resolve())
         .finally(() => this.catchUp())
@@ -1278,6 +1281,7 @@ export class OrchestrationService {
                   : this.lanes.workerNativeCwd?.(lane.sessionId),
             runtimeBootId: typeof live?.runtimeBootId === "string" ? live.runtimeBootId : undefined,
           }),
+        workspaceRefusal: this.#workspaceRefusal,
       },
       previousSamples,
       now,

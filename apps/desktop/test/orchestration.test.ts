@@ -14397,3 +14397,28 @@ it("records canonical workspace facts when a worker scan refuses a stale source"
     }),
   );
 });
+
+it("stops repeated worker history probes and retries after the identity backoff", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  cleanups.push(() => clock.mockRestore());
+  let sourceAvailable = false;
+  let endedTurnsCalls = 0;
+  const { lanes } = host({
+    workspacePath: () => "/private/tmp",
+    endedTurns: async () => {
+      endedTurnsCalls++;
+      if (!sourceAvailable) throw new Error("session-workspace-mismatch");
+      return [];
+    },
+  });
+  const orchestration = service(lanes, undefined, undefined, undefined, () => true);
+  await assignWorker(orchestration);
+  await orchestration.catchUp(1_062_000);
+  await orchestration.catchUp(1_062_020);
+  expect(endedTurnsCalls).toBe(1);
+
+  sourceAvailable = true;
+  clock.mockReturnValue(1_060_001);
+  await orchestration.catchUp(1_062_040);
+  expect(endedTurnsCalls).toBe(2);
+});

@@ -134,7 +134,6 @@ import {
 import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { workerEndedTurns } from "./orchestration/worker-ended-turns";
-import { workerWorkspaceMismatchForStore } from "./orchestration/worker-workspace-refusal";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
 import { readControlReceipt } from "./control-receipt";
@@ -2843,7 +2842,6 @@ export class TypeScriptBackend {
         isAntigravity: (id) => session(id)?.agent === "antigravity",
         claude: this.#claudeManaged,
         web: (read) => this.#withWebRead(read),
-        workspaceMismatch: workerWorkspaceMismatchForStore(store, session, claudeBootId),
       }),
       workspaces: () =>
         (store.listWorkspaces() as Array<{ id: string; name?: string; path: string }>).map(

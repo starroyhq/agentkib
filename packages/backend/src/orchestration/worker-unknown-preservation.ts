@@ -4,6 +4,7 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
+import { isProvenAgySendCompletion } from "../managed/submitted-intent-replay";
 
 export type WorkerUnknownState = "unknown-unproven" | "unknown-fenced";
 
@@ -39,6 +40,92 @@ function unknownResult(current: JsonRecord, reason: string | undefined, now: num
     reason: reason || "control-outcome-unconfirmed",
     unknownSince: workerUnknownSince(current, now),
     workerUnknownPreserved: true,
+  };
+}
+
+function isSettledTerminal(
+  result: JsonRecord,
+  evidence: JsonRecord,
+  submittedIntentSnapshot: unknown,
+  ledgerRowState: string | null | undefined,
+  settlementState: string | null | undefined,
+  rowIdentity?: Parameters<typeof isProvenAgySendCompletion>[4],
+): boolean {
+  if (settlementState === "rejected") return true;
+  if (settlementState === "completed")
+    return isProvenAgySendCompletion(
+      result,
+      evidence,
+      submittedIntentSnapshot,
+      undefined,
+      rowIdentity,
+    );
+  if (settlementState === "withheld" || result.controlOutcome === "unknown") return false;
+  if (ledgerRowState !== "resolved") return false;
+  if (
+    result.accepted === true &&
+    result.completed === true &&
+    result.completionObserved !== false &&
+    result.controlOutcome !== "cancelled"
+  )
+    return true;
+  return result.controlOutcome === "not-dispatched" || result.controlOutcome === "cancelled";
+}
+
+function classifyReconciledUnknown(
+  current: JsonRecord,
+  lifecycle: {
+    phase: string | null | undefined;
+    ledgerRowState: string | null | undefined;
+    preservationState: string | null | undefined;
+    settlementState: string | null | undefined;
+  },
+  binding: { state: WorkerUnknownState; binding: string | null },
+  sequence: number,
+  now: number,
+): {
+  result: JsonRecord;
+  phase: string;
+  ledgerRowState: string;
+  preservationState: WorkerUnknownState;
+  settlementState: "withheld";
+} {
+  // F05/F08 are already fenced debts. Reconciliation is a retryable read, not
+  // a lifecycle transition. In particular, never turn a dispatched row into
+  // resolved while the late-terminal fence is still withheld.
+  const fenced =
+    lifecycle.preservationState === "unknown-fenced" && lifecycle.settlementState === "withheld";
+  const phase =
+    lifecycle.phase === "prepared" ||
+    lifecycle.phase === "dispatched" ||
+    lifecycle.phase === "resolved"
+      ? lifecycle.phase
+      : lifecycle.ledgerRowState === "prepared" ||
+          lifecycle.ledgerRowState === "dispatched" ||
+          lifecycle.ledgerRowState === "resolved"
+        ? lifecycle.ledgerRowState
+        : "resolved";
+  const ledgerRowState = fenced
+    ? lifecycle.ledgerRowState === "prepared" ||
+      lifecycle.ledgerRowState === "dispatched" ||
+      lifecycle.ledgerRowState === "resolved"
+      ? lifecycle.ledgerRowState
+      : phase
+    : phase;
+  const preservationState = fenced ? "unknown-fenced" : binding.state;
+  const result = {
+    ...unknownResult(current, String(current.reason || ""), now),
+    preservationState,
+    ledgerRowState,
+    settlementState: "withheld",
+    observationSequence: sequence,
+  };
+  return {
+    result,
+    phase,
+    ledgerRowState,
+    preservationState,
+    settlementState: "withheld",
   };
 }
 
@@ -195,26 +282,99 @@ export function reconcileWorkerUnknownStates(dataDir: string, now = Date.now()):
           "FROM worker_dispatches WHERE status='unknown'",
       )
       .all() as Array<{ requestId: string; workerId: string }>;
-    const readCommand = database.prepare("SELECT result FROM managed_commands WHERE request_id=?");
+    const readCommand = database.prepare(
+      "SELECT phase,result,evidence,submitted_intent_snapshot,fingerprint,session_id,device_id,ledger_row_state,preservation_state,settlement_state " +
+        "FROM managed_commands WHERE request_id=?",
+    );
     const readSequence = database.prepare(
       "SELECT COALESCE(MAX(sequence),0) AS sequence FROM managed_events WHERE session_id=?",
     );
-    const update = database.prepare("UPDATE managed_commands SET result=? WHERE request_id=?");
+    const update = database.prepare(
+      "UPDATE managed_commands SET phase=?,result=?,ledger_row_state=?,preservation_state=?,settlement_state=? " +
+        "WHERE request_id=?",
+    );
     let changed = 0;
     for (const row of rows) {
-      const command = readCommand.get(row.requestId) as { result: string | null } | undefined;
+      const command = readCommand.get(row.requestId) as
+        | {
+            phase: string | null;
+            result: string | null;
+            evidence: string | null;
+            submitted_intent_snapshot: string | null;
+            fingerprint: string;
+            session_id: string;
+            device_id: string;
+            ledger_row_state?: string | null;
+            preservation_state?: string | null;
+            settlement_state?: string | null;
+          }
+        | undefined;
       if (!command) continue;
       const current = record(command.result);
-      const unknown = unknownResult(current, String(current.reason || ""), now);
+      const currentEvidence = record(command.evidence);
+      let submittedIntentSnapshot: unknown;
+      try {
+        submittedIntentSnapshot = command.submitted_intent_snapshot
+          ? JSON.parse(command.submitted_intent_snapshot)
+          : null;
+      } catch {
+        submittedIntentSnapshot = null;
+      }
+      if (
+        isSettledTerminal(
+          current,
+          currentEvidence,
+          submittedIntentSnapshot,
+          command.ledger_row_state,
+          command.settlement_state,
+          {
+            requestId: row.requestId,
+            sessionId: command.session_id,
+            deviceId: command.device_id,
+            fingerprint: command.fingerprint,
+            operation:
+              typeof currentEvidence.operation === "string" ? currentEvidence.operation : undefined,
+            workspaceId:
+              typeof currentEvidence.workspaceId === "string"
+                ? currentEvidence.workspaceId
+                : undefined,
+            runtimeBootId:
+              typeof currentEvidence.runtimeBootId === "string"
+                ? currentEvidence.runtimeBootId
+                : undefined,
+            nativeId:
+              typeof currentEvidence.nativeId === "string" ? currentEvidence.nativeId : undefined,
+            physicalLibraryIdentity:
+              typeof currentEvidence.cliDatabaseIdentity === "string"
+                ? currentEvidence.cliDatabaseIdentity
+                : undefined,
+          },
+        )
+      )
+        continue;
       const derived = stateForBinding(database, row.workerId);
       const sequence = Number(readSequence.get(row.workerId)?.sequence ?? 0);
-      const next = {
-        ...unknown,
-        preservationState: derived.state,
-        observationSequence: Number.isSafeInteger(sequence) ? sequence : 0,
-      };
-      update.run(JSON.stringify(next), row.requestId);
-      changed += 1;
+      const classified = classifyReconciledUnknown(
+        current,
+        {
+          phase: command.phase,
+          ledgerRowState: command.ledger_row_state,
+          preservationState: command.preservation_state,
+          settlementState: command.settlement_state,
+        },
+        derived,
+        Number.isSafeInteger(sequence) ? sequence : 0,
+        now,
+      );
+      const outcome = update.run(
+        classified.phase,
+        JSON.stringify(classified.result),
+        classified.ledgerRowState,
+        classified.preservationState,
+        classified.settlementState,
+        row.requestId,
+      );
+      if (outcome.changes > 0) changed += 1;
     }
     database.exec("COMMIT");
     return changed;

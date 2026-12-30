@@ -40,7 +40,7 @@ import {
 import {
   installSubmittedIntentSnapshotGuard,
   failClosedManagedReplay,
-  isAgyManagedProfileEvidence,
+  normalizeManagedAgyRow,
   normalizeManagedStates,
   type ManagedCommandReplayRow,
 } from "./managed/submitted-intent-replay";
@@ -80,6 +80,7 @@ export function observeManagedCommandCompletion(
   capabilities: ManagedCompletionCapabilities,
   expectedEvidence: Record<string, string>,
   result: Record<string, unknown>,
+  terminalWitness?: Record<string, unknown>,
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) return;
@@ -92,6 +93,7 @@ export function observeManagedCommandCompletion(
       expectedEvidence,
       result,
       beginManagedLedgerWrite,
+      terminalWitness,
     );
   } finally {
     database.close();
@@ -965,32 +967,26 @@ export function finishManagedCommand(
     const options = { native: true, recoveryEvidence };
     if (replayQueueEffectReceipt(current, result, options)) return false;
     authorizeQueueEvidenceWrite("settle", requestId, String(current.request_id), [current, result]);
-    let agyProfile = false;
-    try {
-      agyProfile = isAgyManagedProfileEvidence(
-        current.evidence ? JSON.parse(String(current.evidence)) : null,
-      );
-    } catch {
-      agyProfile = false;
-    }
+    const normalized = normalizeManagedAgyRow(result, current, database);
+    const { profile: agyProfile, result: storedResult } = normalized;
     const { changes } = agyProfile
       ? database
           .prepare(
             "UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=?,settlement_state=?,result=? WHERE request_id=?",
           )
           .run(
-            submittedPreservationState(result),
-            submittedSettlementState(result),
-            JSON.stringify(result),
+            submittedPreservationState(storedResult),
+            submittedSettlementState(storedResult),
+            JSON.stringify(storedResult),
             requestId,
           )
       : database
           .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
-          .run(JSON.stringify(result), requestId);
+          .run(JSON.stringify(storedResult), requestId);
     commitReadDeliveryFacts(database, dataDir, () => {
       if (changes) queueReadFactsChanged(dataDir, "ledger");
     });
-    if (changes && result.controlOutcome !== "unknown")
+    if (changes && storedResult.controlOutcome !== "unknown")
       notifyManagedCommandResolution(dataDir, requestId);
     return changes === 1;
   } finally {

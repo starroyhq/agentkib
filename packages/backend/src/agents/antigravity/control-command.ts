@@ -146,6 +146,8 @@ export function claimAntigravityControl(
     intentId: request.requestId,
     requestId,
     attemptId: request.requestId,
+    // The current protocol uses requestId as the canonical intent/attempt ID.
+    fingerprint,
     sessionId,
     workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
     deviceId,
@@ -157,6 +159,13 @@ export function claimAntigravityControl(
       runtimeBootId: host.runtimeBootId,
       nativeId: record.nativeId,
       physicalLibraryIdentity: record.idleCliVersion.cliDatabaseIdentity,
+      leaseGeneration: record.runner.sharedLease
+        ? {
+            bindingHostId: record.runner.sharedLease.bindingHostId,
+            slotId: record.runner.sharedLease.slotId,
+            leaseEpoch: record.runner.sharedLease.leaseEpoch,
+          }
+        : null,
     },
     source: "antigravity-managed-control",
     productionEntry: "session-provider.control",
@@ -176,6 +185,10 @@ export function claimAntigravityControl(
   };
   const evidence = {
     operation: request.operation,
+    requestId,
+    sessionId,
+    deviceId,
+    fingerprint,
     workspaceId: host.store.sessions.get(sessionId)?.workspace_id ?? null,
     runtimeBootId: host.runtimeBootId,
     expectedRevision: request.expectedRevision,
@@ -184,6 +197,7 @@ export function claimAntigravityControl(
     executionMode: "antigravity-acp-managed",
     ...(scheduledControlAuthority(requestId) && { serialQueueBound: true }),
     ...antigravityRecoveryEvidence(record),
+    cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
     ...(scheduledControlAuthority(requestId) && {
       cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
     }),

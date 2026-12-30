@@ -11,6 +11,7 @@ import { controlReceiptFingerprint, stableJson } from "../../sessions/control-re
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityRunnerRecord } from "./session-target";
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
+import { antigravityRecoveryEvidence } from "./recovery-ledger";
 
 export async function reconcileSharedAntigravityRestart(
   dataDir: string,
@@ -38,17 +39,56 @@ export async function restartSharedAntigravityWorker(
   const { requestId, sessionId, deviceId, workspaceId, runtimeBootId, expectedRevision } = request;
   const result = (controlOutcome: WorkerRestartResult["controlOutcome"], reason?: string) => ({
     accepted: controlOutcome === "accepted",
+    completed: controlOutcome === "accepted",
+    completionObserved: controlOutcome === "accepted",
     controlOutcome,
     requestId,
+    deviceId,
+    workspaceId,
+    operation: "worker-restart",
+    runtimeBootId,
     ...(reason && { reason }),
   });
   const fingerprint = controlReceiptFingerprint(stableJson(request));
   const evidence = {
     operation: "worker-restart",
+    fingerprint,
     workspaceId,
     runtimeBootId,
     expectedRevision,
     executionMode: "antigravity-acp-managed",
+    ...antigravityRecoveryEvidence(record),
+    cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+  };
+  const submittedIntentSnapshot = {
+    version: 1,
+    operation: "worker-restart",
+    intentId: requestId,
+    requestId,
+    attemptId: requestId,
+    fingerprint,
+    sessionId,
+    workspaceId,
+    deviceId,
+    runtimeBootId,
+    targetIdentity: {
+      sessionId,
+      workspaceId,
+      deviceId,
+      runtimeBootId,
+      nativeId: record.nativeId,
+      physicalLibraryIdentity: record.idleCliVersion.cliDatabaseIdentity,
+      leaseGeneration: record.runner.sharedLease
+        ? {
+            bindingHostId: record.runner.sharedLease.bindingHostId,
+            slotId: record.runner.sharedLease.slotId,
+            leaseEpoch: record.runner.sharedLease.leaseEpoch,
+          }
+        : null,
+    },
+    source: "antigravity-managed-restart",
+    productionEntry: "session-provider.restartWorker",
+    observedAt: Date.now(),
   };
   const previous = claimManagedCommand(
     dataDir,
@@ -57,6 +97,7 @@ export async function restartSharedAntigravityWorker(
     fingerprint,
     deviceId,
     evidence,
+    submittedIntentSnapshot,
   );
   if (previous) {
     const outcome = previous.controlOutcome;

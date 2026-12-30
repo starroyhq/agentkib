@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  beginManagedLedgerWrite,
   claimManagedCommand,
   createManagedSnapshotWriter,
   dispatchManagedCommand,
@@ -29,7 +38,17 @@ import {
   bindReleasedWorkerTurn,
   isReleasedWorkerTurn,
   retainReleasedWorkerTasks,
+  withdrawReleasedQueueSubmission,
 } from "../../../packages/backend/src/orchestration/released-worker-tasks";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import {
+  activateSharedSlotLease,
+  beginSharedSlotLease,
+  retireSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
+import { finishControlReceiptInTransaction } from "../../../packages/backend/src/sessions/control-receipts";
+import { reconcileWorkerUnknownStates } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
+import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 
 const cleanups: Array<() => void> = [];
 function fixture() {
@@ -119,11 +138,513 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("reconciles restart unknowns into one three-layer state and preserves settled terminals", () => {
+    const { dir, file } = fixture();
+    const unknownId = ids[3]!;
+    const completedId = ids[4]!;
+    const rejectedId = ids[5]!;
+    const completedWithoutObservationId = ids[6]!;
+    for (const id of [unknownId, completedId, rejectedId, completedWithoutObservationId]) {
+      claimManagedCommand(dir, id, "worker-session", "worker-fingerprint", "worker-device", {
+        operation: "send",
+        executionMode: "claude-managed",
+        workspaceId: "worker-workspace",
+      });
+    }
+    finishManagedCommand(dir, unknownId, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId: unknownId,
+    });
+    finishManagedCommand(dir, completedId, {
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+      requestId: completedId,
+    });
+    finishManagedCommand(dir, rejectedId, {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "worker-removed",
+      requestId: rejectedId,
+    });
+    finishManagedCommand(dir, completedWithoutObservationId, {
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+      requestId: completedWithoutObservationId,
+    });
+    const database = new DatabaseSync(file);
+    try {
+      database.exec(`CREATE TABLE worker_dispatches (
+        request_id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      )`);
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(unknownId, "worker-session", "unknown");
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(completedWithoutObservationId, "worker-session", "unknown");
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed' WHERE request_id=?",
+        )
+        .run(completedId);
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='rejected' WHERE request_id=?",
+        )
+        .run(rejectedId);
+      database
+        .prepare(
+          "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='pending' WHERE request_id=?",
+        )
+        .run(completedWithoutObservationId);
+    } finally {
+      database.close();
+    }
+
+    expect(reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toBe(1);
+
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      const rows = read
+        .prepare(
+          "SELECT request_id,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id IN (?,?,?,?) ORDER BY request_id",
+        )
+        .all(unknownId, completedId, rejectedId, completedWithoutObservationId) as Array<
+        Record<string, unknown>
+      >;
+      const byId = new Map(rows.map((row) => [row.request_id, row]));
+      expect(byId.get(unknownId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+      expect(JSON.parse(String(byId.get(unknownId)?.result))).toMatchObject({
+        controlOutcome: "unknown",
+        ledgerRowState: "resolved",
+        preservationState: "unknown-unproven",
+        settlementState: "withheld",
+      });
+      expect(byId.get(completedId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      expect(byId.get(rejectedId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "rejected",
+      });
+      expect(byId.get(completedWithoutObservationId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "pending",
+      });
+      expect(JSON.parse(String(byId.get(completedWithoutObservationId)?.result))).toMatchObject({
+        accepted: true,
+        completed: true,
+        controlOutcome: "accepted",
+      });
+    } finally {
+      read.close();
+    }
+  });
+
+  it("reconciles through the production WorkerDispatchLedger restart entry", () => {
+    const { dir, file } = fixture();
+    const requestId = ids[0]!;
+    const workerId = "worker-session";
+    claimManagedCommand(dir, requestId, workerId, "worker-fingerprint", "worker-device", {
+      operation: "send",
+      executionMode: "claude-managed",
+      workspaceId: "worker-workspace",
+      runtimeBootId: "worker-boot",
+    });
+    finishManagedCommand(dir, requestId, {
+      accepted: true,
+      completed: false,
+      controlOutcome: "accepted",
+      requestId,
+    });
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    database
+      .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+      .run(requestId, workerId, "unknown");
+    database.close();
+
+    const dispatchLedger = new WorkerDispatchLedger(new LeadRegistry(dir, "restart-entry"));
+    dispatchLedger.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId),
+      ).toEqual({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+    } finally {
+      read.close();
+    }
+  });
+
+  it("trusts only complete AGY send evidence during production restart reconciliation", () => {
+    const { dir, file } = fixture();
+    const provenId = ids[0]!;
+    const missingObservationId = ids[1]!;
+    const missingSnapshotId = ids[2]!;
+    const snapshot = (requestId: string) => ({
+      version: 1,
+      operation: "send",
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      fingerprint: `fingerprint-${requestId}`,
+      sessionId: "agy-session",
+      workspaceId: "agy-workspace",
+      deviceId: "agy-device",
+      runtimeBootId: "agy-boot",
+      targetIdentity: {
+        sessionId: "agy-session",
+        workspaceId: "agy-workspace",
+        deviceId: "agy-device",
+        runtimeBootId: "agy-boot",
+        nativeId: "agy-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    });
+    const evidence = (requestId: string) => ({
+      operation: "send",
+      requestId,
+      sessionId: "agy-session",
+      deviceId: "agy-device",
+      fingerprint: `fingerprint-${requestId}`,
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "agy-workspace",
+      runtimeBootId: "agy-boot",
+      nativeId: "agy-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: requestId, at: 1 },
+    });
+    for (const [requestId, withSnapshot] of [
+      [provenId, true],
+      [missingObservationId, true],
+      [missingSnapshotId, false],
+    ] as const) {
+      claimManagedCommand(
+        dir,
+        requestId,
+        "agy-session",
+        `fingerprint-${requestId}`,
+        "agy-device",
+        evidence(requestId),
+        withSnapshot ? snapshot(requestId) : undefined,
+      );
+      finishManagedCommand(dir, requestId, {
+        accepted: true,
+        completed: true,
+        ...(requestId !== missingObservationId && { completionObserved: true }),
+        controlOutcome: "accepted",
+        requestId,
+      });
+    }
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    for (const requestId of [provenId, missingObservationId, missingSnapshotId])
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(requestId, "agy-session", "unknown");
+    // Recreate the two older self-reported-complete rows that predate the
+    // proof requirement. The production restart entry must repair them.
+    for (const requestId of [missingObservationId, missingSnapshotId])
+      database
+        .prepare(
+          "UPDATE managed_commands SET phase='resolved',result=?,ledger_row_state='resolved',preservation_state='not-applicable',settlement_state='completed' WHERE request_id=?",
+        )
+        .run(
+          JSON.stringify({
+            accepted: true,
+            completed: true,
+            ...(requestId === missingSnapshotId && { completionObserved: true }),
+            controlOutcome: "accepted",
+            requestId,
+          }),
+          requestId,
+        );
+    database.close();
+
+    const dispatchLedger = new WorkerDispatchLedger(new LeadRegistry(dir, "proof-restart"));
+    dispatchLedger.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      const rows = read
+        .prepare(
+          "SELECT request_id,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id IN (?,?,?) ORDER BY request_id",
+        )
+        .all(provenId, missingObservationId, missingSnapshotId) as Array<Record<string, unknown>>;
+      const byId = new Map(rows.map((row) => [row.request_id, row]));
+      expect(byId.get(provenId)).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      for (const requestId of [missingObservationId, missingSnapshotId]) {
+        expect(byId.get(requestId)).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(byId.get(requestId)?.result))).toMatchObject({
+          accepted: false,
+          completed: false,
+          controlOutcome: "unknown",
+          workerUnknownPreserved: true,
+        });
+      }
+    } finally {
+      read.close();
+    }
+  });
+
+  it("keeps a cancelled terminal out of restart unknown reconciliation", () => {
+    const { dir, file } = fixture();
+    const requestId = ids[1]!;
+    const workerId = "cancelled-worker";
+    const facts = {
+      operation: "send",
+      requestId,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "worker-workspace",
+      runtimeBootId: "worker-boot",
+      nativeId: "cancelled-native",
+    };
+    claimManagedCommand(dir, requestId, workerId, "cancelled-fingerprint", "worker-device", facts);
+    finishManagedCommand(dir, requestId, {
+      accepted: false,
+      completed: false,
+      controlOutcome: "cancelled",
+      requestId,
+    });
+    const database = new DatabaseSync(file);
+    database.exec(`CREATE TABLE worker_dispatches (
+      request_id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL
+    )`);
+    database
+      .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+      .run(requestId, workerId, "unknown");
+    const before = database
+      .prepare(
+        "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+      )
+      .get(requestId);
+    database.close();
+
+    expect(reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toBe(0);
+
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read
+          .prepare(
+            "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId),
+      ).toEqual(before);
+    } finally {
+      read.close();
+    }
+  });
+
+  it("rejects an AGY profile at the generic control receipt writer", () => {
+    const { dir, file } = fixture();
+    saveManagedRecord(dir, { id: "seed" });
+    const database = openManagedLedger(dir)!;
+    beginManagedLedgerWrite(database);
+    try {
+      expect(() =>
+        finishControlReceiptInTransaction(database, {
+          requestId: ids[0]!,
+          sessionId: "agy-session",
+          fingerprint: "agy-fingerprint",
+          deviceId: "agy-device",
+          evidence: {
+            operation: "send",
+            executionMode: "antigravity-acp-managed",
+            workspaceId: "agy-workspace",
+            runtimeBootId: "agy-boot",
+            nativeId: "agy-native",
+          },
+          result: {
+            accepted: true,
+            completed: false,
+            controlOutcome: "accepted",
+          },
+        }),
+      ).toThrow("control-outcome-unconfirmed");
+      database.exec("ROLLBACK");
+    } finally {
+      database.close();
+    }
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(read.prepare("SELECT 1 FROM managed_commands").get()).toBeUndefined();
+    } finally {
+      read.close();
+    }
+  });
+
+  it("rejects an AGY profile at the released-worker result-only writer", () => {
+    const { dir, file } = fixture();
+    claimManagedCommand(dir, ids[1]!, "agy-session", "agy-fingerprint", "agy-device", {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "agy-workspace",
+      runtimeBootId: "agy-boot",
+      nativeId: "agy-native",
+    });
+    const database = openManagedLedger(dir)!;
+    beginManagedLedgerWrite(database);
+    database.exec(`CREATE TABLE orchestration_released_worker_tasks (
+      session_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      turn_id TEXT,
+      aliases TEXT NOT NULL,
+      released_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, request_id)
+    ) WITHOUT ROWID`);
+    database
+      .prepare(
+        "INSERT INTO orchestration_released_worker_tasks(session_id,request_id,turn_id,aliases,released_at) VALUES(?,?,?,?,?)",
+      )
+      .run("agy-session", ids[1]!, null, "[]", 1);
+    const before = database
+      .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+      .get(ids[1]!);
+    expect(withdrawReleasedQueueSubmission(database, "agy-session", ids[1]!, "agy-device")).toBe(
+      false,
+    );
+    expect(
+      database.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(ids[1]!),
+    ).toEqual(before);
+    database.exec("ROLLBACK");
+    database.close();
+    const read = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        read.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(ids[1]!),
+      ).toEqual({ phase: "prepared", result: null });
+    } finally {
+      read.close();
+    }
+  });
+
+  it.each(["update", "commit"] as const)(
+    "rolls back reconcile %s failures without a partial three-layer write",
+    (failure) => {
+      const { dir, file } = fixture();
+      const requestId = ids[2]!;
+      const workerId = "rollback-worker";
+      claimManagedCommand(dir, requestId, workerId, "rollback-fingerprint", "worker-device", {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "worker-workspace",
+        runtimeBootId: "worker-boot",
+        nativeId: "rollback-native",
+      });
+      finishManagedCommand(dir, requestId, {
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+        requestId,
+      });
+      const database = new DatabaseSync(file);
+      database.exec(`CREATE TABLE worker_dispatches (
+        request_id TEXT PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        status TEXT NOT NULL
+      )`);
+      database
+        .prepare("INSERT INTO worker_dispatches(request_id,worker_id,status) VALUES(?,?,?)")
+        .run(requestId, workerId, "unknown");
+      if (failure === "update") {
+        database.exec(`CREATE TRIGGER fail_reconcile_update
+          BEFORE UPDATE OF phase ON managed_commands
+          WHEN NEW.request_id='${requestId}'
+          BEGIN SELECT RAISE(ABORT, 'reconcile update failure'); END`);
+      }
+      const before = database
+        .prepare(
+          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(requestId);
+      database.close();
+      const originalExec = DatabaseSync.prototype.exec;
+      const commitFailure =
+        failure === "commit"
+          ? vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (sql: string) {
+              if (sql.trim() === "COMMIT") throw new Error("reconcile commit failure");
+              return originalExec.call(this, sql);
+            })
+          : undefined;
+      try {
+        expect(() => reconcileWorkerUnknownStates(dir, 1_700_000_000_000)).toThrow(
+          `reconcile ${failure} failure`,
+        );
+      } finally {
+        commitFailure?.mockRestore();
+      }
+      const read = new DatabaseSync(file, { readOnly: true });
+      try {
+        expect(
+          read
+            .prepare(
+              "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+            )
+            .get(requestId),
+        ).toEqual(before);
+      } finally {
+        read.close();
+      }
+    },
+  );
+
   it("rejects a future ledger version without rewriting its state", () => {
     const { dir, file } = fixture();
     const id = ids[1]!;
     const facts = {
       operation: "send",
+      requestId: id,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
       executionMode: "antigravity-acp-managed",
       nativeId: "native-future",
       workspaceId: "workspace-a",
@@ -348,6 +869,620 @@ describe("managed command receipt retention", () => {
     }
   });
 
+  it("requires proof when the production observation writer completes an AGY send", () => {
+    const { dir, file } = fixture();
+    const id = ids[1]!;
+    const facts = {
+      operation: "send",
+      requestId: id,
+      sessionId: "session",
+      deviceId: "dev-a",
+      fingerprint: "fingerprint",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace-a",
+      runtimeBootId: "boot-a",
+      nativeId: "native-observe-proof",
+    };
+    const factsFor = (requestId: string) => ({ ...facts, requestId });
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "fingerprint",
+      sessionId: "session",
+      workspaceId: "workspace-a",
+      deviceId: "dev-a",
+      runtimeBootId: "boot-a",
+      targetIdentity: {
+        sessionId: "session",
+        workspaceId: "workspace-a",
+        deviceId: "dev-a",
+        runtimeBootId: "boot-a",
+        nativeId: "native-observe-proof",
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    const prepare = (requestId: string) => {
+      claimManagedCommand(dir, requestId, "session", "fingerprint", "dev-a", factsFor(requestId), {
+        ...snapshot,
+        intentId: requestId,
+        requestId,
+        attemptId: requestId,
+      });
+      finishManagedCommand(dir, requestId, { accepted: true, completed: false, requestId });
+    };
+    prepare(id);
+    const observe = (terminalWitness?: Record<string, unknown>) =>
+      observeManagedCommandCompletion(
+        dir,
+        "session",
+        { permitMissingRequestId: false },
+        facts,
+        {
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+          requestId: id,
+        },
+        terminalWitness,
+      );
+    observe();
+    const held = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            held.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      held.close();
+    }
+    const completedId = ids[2]!;
+    prepare(completedId);
+    const completeWithWitness = () =>
+      observeManagedCommandCompletion(
+        dir,
+        "session",
+        { permitMissingRequestId: false },
+        factsFor(completedId),
+        {
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+          requestId: completedId,
+        },
+        { outcome: "completed", rpcId: "observe-terminal", at: 2 },
+      );
+    completeWithWitness();
+    const completed = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            completed
+              .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+              .get(completedId)?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      });
+    } finally {
+      completed.close();
+    }
+  });
+
+  it("does not bypass the completion gate for a settings operation", () => {
+    const { dir, file } = fixture();
+    const id = ids[3]!;
+    claimManagedCommand(dir, id, "settings-session", "settings-fingerprint", "settings-device", {
+      operation: "settings",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "settings-workspace",
+      runtimeBootId: "settings-boot",
+      nativeId: "settings-native",
+    });
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "settings-session",
+      runtimeBootId: "settings-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+      appliesTo: "next-turn",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("replay rechecks a completed AGY row against its current identity", () => {
+    const { dir, file } = fixture();
+    const id = ids[4]!;
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "replay-workspace",
+      runtimeBootId: "replay-boot",
+      nativeId: "replay-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: "replay-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "replay-fingerprint",
+      sessionId: "replay-session",
+      workspaceId: "replay-workspace",
+      deviceId: "replay-device",
+      runtimeBootId: "replay-boot",
+      targetIdentity: {
+        sessionId: "replay-session",
+        workspaceId: "replay-workspace",
+        deviceId: "replay-device",
+        runtimeBootId: "replay-boot",
+        nativeId: "replay-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(
+      dir,
+      id,
+      "replay-session",
+      "replay-fingerprint",
+      "replay-device",
+      evidence,
+      snapshot,
+    );
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "replay-session",
+      runtimeBootId: "replay-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file);
+    try {
+      database.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+      database
+        .prepare(
+          "UPDATE managed_commands SET submitted_intent_snapshot=json_set(submitted_intent_snapshot,'$.sessionId','other-session') WHERE request_id=?",
+        )
+        .run(id);
+    } finally {
+      database.close();
+    }
+    expect(replayManagedCommand(dir, id, "replay-fingerprint")).toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: "unknown",
+    });
+  });
+
+  it.each([
+    "missing-evidence-fingerprint",
+    "wrong-request",
+    "wrong-session",
+    "wrong-device",
+  ] as const)("rejects a completed AGY send when the binding field is %s", (variant) => {
+    const { dir, file } = fixture();
+    const id = ids[5]!;
+    const fingerprint = "binding-fingerprint";
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "binding-workspace",
+      runtimeBootId: "binding-boot",
+      nativeId: "binding-native",
+      ...(variant !== "missing-evidence-fingerprint" && { fingerprint }),
+      requestId: variant === "wrong-request" ? "other-request" : id,
+      sessionId: variant === "wrong-session" ? "other-session" : "binding-session",
+      deviceId: variant === "wrong-device" ? "other-device" : "binding-device",
+      agyPromptTerminal: { outcome: "completed", rpcId: "binding-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint,
+      sessionId: "binding-session",
+      workspaceId: "binding-workspace",
+      deviceId: "binding-device",
+      runtimeBootId: "binding-boot",
+      targetIdentity: {
+        sessionId: "binding-session",
+        workspaceId: "binding-workspace",
+        deviceId: "binding-device",
+        runtimeBootId: "binding-boot",
+        nativeId: "binding-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(
+      dir,
+      id,
+      "binding-session",
+      fingerprint,
+      "binding-device",
+      evidence,
+      snapshot,
+    );
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "binding-session",
+      runtimeBootId: "binding-boot",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it("rejects a completed result whose fingerprint disagrees with the row", () => {
+    const { dir, file } = fixture();
+    const id = ids[6]!;
+    const evidence = {
+      operation: "send",
+      requestId: id,
+      sessionId: "result-session",
+      deviceId: "result-device",
+      fingerprint: "row-fp",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "result-workspace",
+      runtimeBootId: "result-boot",
+      nativeId: "result-native",
+      agyPromptTerminal: { outcome: "completed", rpcId: "result-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "row-fp",
+      sessionId: "result-session",
+      workspaceId: "result-workspace",
+      deviceId: "result-device",
+      runtimeBootId: "result-boot",
+      targetIdentity: {
+        sessionId: "result-session",
+        workspaceId: "result-workspace",
+        deviceId: "result-device",
+        runtimeBootId: "result-boot",
+        nativeId: "result-native",
+        physicalLibraryIdentity: null,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    claimManagedCommand(dir, id, "result-session", "row-fp", "result-device", evidence, snapshot);
+    finishManagedCommand(dir, id, {
+      requestId: id,
+      sessionId: "result-session",
+      runtimeBootId: "result-boot",
+      fingerprint: "other-fp",
+      accepted: true,
+      completed: true,
+      completionObserved: true,
+      controlOutcome: "accepted",
+    });
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(
+        JSON.parse(
+          String(
+            database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)
+              ?.result,
+          ),
+        ),
+      ).toMatchObject({
+        accepted: false,
+        completed: false,
+        completionObserved: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+  it.each(["nativeId", "cliDatabaseIdentity"] as const)(
+    "rejects a completed AGY result whose %s disagrees with the evidence",
+    (field) => {
+      const { dir, file } = fixture();
+      const id = ids[0]!;
+      const evidence = {
+        operation: "send",
+        requestId: id,
+        sessionId: "artifact-session",
+        deviceId: "artifact-device",
+        fingerprint: "artifact-fingerprint",
+        executionMode: "antigravity-acp-managed",
+        workspaceId: "artifact-workspace",
+        runtimeBootId: "artifact-boot",
+        nativeId: "artifact-native",
+        cliDatabaseIdentity: "artifact-library",
+        agyPromptTerminal: { outcome: "completed", rpcId: "artifact-terminal", at: 1 },
+      };
+      const snapshot = {
+        version: 1,
+        operation: "send",
+        intentId: id,
+        requestId: id,
+        attemptId: id,
+        fingerprint: "artifact-fingerprint",
+        sessionId: "artifact-session",
+        workspaceId: "artifact-workspace",
+        deviceId: "artifact-device",
+        runtimeBootId: "artifact-boot",
+        targetIdentity: {
+          sessionId: "artifact-session",
+          workspaceId: "artifact-workspace",
+          deviceId: "artifact-device",
+          runtimeBootId: "artifact-boot",
+          nativeId: "artifact-native",
+          physicalLibraryIdentity: "artifact-library",
+        },
+        source: "antigravity-managed-control",
+        productionEntry: "session-provider.control",
+        observedAt: 1,
+      };
+      claimManagedCommand(
+        dir,
+        id,
+        "artifact-session",
+        "artifact-fingerprint",
+        "artifact-device",
+        evidence,
+        snapshot,
+      );
+      finishManagedCommand(dir, id, {
+        requestId: id,
+        sessionId: "artifact-session",
+        deviceId: "artifact-device",
+        fingerprint: "artifact-fingerprint",
+        operation: "send",
+        workspaceId: "artifact-workspace",
+        runtimeBootId: "artifact-boot",
+        [field]: "wrong-artifact",
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      });
+      const database = new DatabaseSync(file, { readOnly: true });
+      try {
+        const row = database
+          .prepare(
+            "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(id) as {
+          result: string;
+          ledger_row_state: string;
+          preservation_state: string;
+          settlement_state: string;
+        };
+        expect(JSON.parse(row.result)).toMatchObject({
+          accepted: false,
+          completed: false,
+          completionObserved: false,
+          controlOutcome: "unknown",
+        });
+        expect(row).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+      } finally {
+        database.close();
+      }
+      expect(replayManagedCommand(dir, id, "artifact-fingerprint")).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    },
+  );
+
+  it("rejects a late completion from a retired shared-slot lease epoch", () => {
+    const { dir, file } = fixture();
+    const leaseInput = {
+      authBase: realpathSync(dir),
+      slotId: "late-completion-slot",
+      bindingHostId: "late-completion-host",
+      hostInstanceId: "old-owner",
+    };
+    const first = beginSharedSlotLease(dir, leaseInput, 1);
+    expect(first.status).toBe("reserved");
+    if (first.status !== "reserved") throw new Error("first lease unavailable");
+    expect(
+      activateSharedSlotLease(dir, first.lease, { pid: 100, pgid: 100, startTime: "old" }, 2),
+    ).toBe(true);
+    expect(
+      registerSharedManagedBinding(
+        dir,
+        {
+          sessionId: "late-session",
+          provider: "antigravity",
+          nativeId: "late-native",
+          slotId: first.lease.slotId,
+          verifiedCwd: dir,
+          workspaceId: "late-workspace",
+          workspaceRoot: dir,
+          hostId: first.lease.bindingHostId,
+          storageScope: "shared-slot",
+          ownershipMode: "agentkib-managed",
+        },
+        first.lease,
+      ),
+    ).toMatchObject({ status: "created" });
+    const id = ids[0]!;
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      requestId: id,
+      sessionId: "late-session",
+      deviceId: "late-device",
+      fingerprint: "late-fingerprint",
+      workspaceId: "late-workspace",
+      runtimeBootId: "late-boot",
+      nativeId: "late-native",
+      cliDatabaseIdentity: "late-library",
+      agyLease: first.lease,
+      agyPromptTerminal: { outcome: "completed", rpcId: "late-terminal", at: 1 },
+    };
+    const snapshot = {
+      version: 1,
+      operation: "send",
+      intentId: id,
+      requestId: id,
+      attemptId: id,
+      fingerprint: "late-fingerprint",
+      sessionId: "late-session",
+      workspaceId: "late-workspace",
+      deviceId: "late-device",
+      runtimeBootId: "late-boot",
+      targetIdentity: {
+        sessionId: "late-session",
+        workspaceId: "late-workspace",
+        deviceId: "late-device",
+        runtimeBootId: "late-boot",
+        nativeId: "late-native",
+        physicalLibraryIdentity: "late-library",
+        leaseGeneration: first.lease,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: 1,
+    };
+    expect(
+      claimManagedCommand(
+        dir,
+        id,
+        "late-session",
+        "late-fingerprint",
+        "late-device",
+        evidence,
+        snapshot,
+      ),
+    ).toBeNull();
+    expect(retireSharedSlotLease(dir, { ...first.lease, state: "active" }, 3)).toBe(true);
+    const second = beginSharedSlotLease(dir, { ...leaseInput, hostInstanceId: "new-owner" }, 4);
+    expect(second.status).toBe("reserved");
+    if (second.status !== "reserved") throw new Error("second lease unavailable");
+    expect(
+      activateSharedSlotLease(dir, second.lease, { pid: 101, pgid: 101, startTime: "new" }, 5),
+    ).toBe(true);
+    expect(
+      finishManagedCommand(dir, id, {
+        requestId: id,
+        sessionId: "late-session",
+        deviceId: "late-device",
+        fingerprint: "late-fingerprint",
+        operation: "send",
+        workspaceId: "late-workspace",
+        runtimeBootId: "late-boot",
+        nativeId: "late-native",
+        cliDatabaseIdentity: "late-library",
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      }),
+    ).toBe(true);
+    const database = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = database
+        .prepare(
+          "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+        )
+        .get(id) as {
+        result: string;
+        ledger_row_state: string;
+        preservation_state: string;
+        settlement_state: string;
+      };
+      expect(JSON.parse(row.result)).toMatchObject({
+        accepted: false,
+        completed: false,
+        controlOutcome: "unknown",
+      });
+      expect(row).toMatchObject({
+        ledger_row_state: "resolved",
+        preservation_state: "unknown-unproven",
+        settlement_state: "withheld",
+      });
+      expect(replayManagedCommand(dir, id, "late-fingerprint")).toMatchObject({
+        completed: false,
+        controlOutcome: "unknown",
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
     const { dir, file } = fixture();
     const id = ids[6]!;
@@ -368,12 +1503,12 @@ describe("managed command receipt retention", () => {
         )
         .get(id);
       const originalExec = DatabaseSync.prototype.exec;
-      const commitFailure = vi
-        .spyOn(DatabaseSync.prototype, "exec")
-        .mockImplementation(function (sql: string) {
-          if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
-          return originalExec.call(this, sql);
-        });
+      const commitFailure = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        sql: string,
+      ) {
+        if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
+        return originalExec.call(this, sql);
+      });
       try {
         expect(() =>
           observeManagedCommandCompletion(

@@ -13,6 +13,10 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "../../managed/submitted-intent-state";
+import {
+  bindAgyResultIdentity,
+  isProvenAgySendCompletion,
+} from "../../managed/submitted-intent-replay";
 
 export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
 
@@ -290,6 +294,7 @@ export function recordAntigravityPromptTerminal(
           terminalProvesCompletion,
         ),
       },
+      terminal,
     );
     notifyD4ReceiptObserver({
       source: "prompt-terminal",
@@ -331,7 +336,7 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id,result FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        "SELECT request_id,fingerprint,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
       )
       .get(
         claim.requestId,
@@ -385,7 +390,50 @@ export function recordAntigravityPromptTerminal(
       previousResult,
       cancelledWithPendingDerived,
     );
-    const settleCompletion = completionProven && evidence.operation === "send";
+    let submittedIntentSnapshot: unknown;
+    try {
+      submittedIntentSnapshot = owner.submitted_intent_snapshot
+        ? JSON.parse(String(owner.submitted_intent_snapshot))
+        : null;
+    } catch {
+      submittedIntentSnapshot = null;
+    }
+    const terminalIdentity = {
+      requestId: claim.requestId,
+      sessionId: claim.sessionId,
+      deviceId: claim.deviceId,
+      fingerprint: typeof owner.fingerprint === "string" ? owner.fingerprint : claim.fingerprint,
+      operation: typeof evidence.operation === "string" ? evidence.operation : undefined,
+      workspaceId: typeof evidence.workspaceId === "string" ? evidence.workspaceId : undefined,
+      runtimeBootId:
+        typeof evidence.runtimeBootId === "string" ? evidence.runtimeBootId : undefined,
+      nativeId: typeof evidence.nativeId === "string" ? evidence.nativeId : undefined,
+      physicalLibraryIdentity:
+        typeof evidence.cliDatabaseIdentity === "string" ? evidence.cliDatabaseIdentity : undefined,
+    } satisfies Parameters<typeof isProvenAgySendCompletion>[4];
+    const terminalResult =
+      bindAgyResultIdentity(completionResultValue, evidence, terminalIdentity) ??
+      completionResultValue;
+    const provenStoredCompletion = isProvenAgySendCompletion(
+      terminalResult,
+      evidence,
+      submittedIntentSnapshot,
+      terminal,
+      terminalIdentity,
+    );
+    const storedCompletionResult =
+      terminalResult.completed === true && !provenStoredCompletion
+        ? {
+            ...terminalResult,
+            accepted: false,
+            completed: false,
+            completionObserved: false,
+            controlOutcome: "unknown",
+            reason: "submitted-intent-unproven",
+          }
+        : terminalResult;
+    const settleCompletion =
+      storedCompletionResult.completed === true && evidence.operation === "send";
     authorizeQueueEvidenceWrite("retain", claim.requestId, owner.request_id, [
       current.binding.sessionId,
       claim,
@@ -430,9 +478,9 @@ export function recordAntigravityPromptTerminal(
       .run(
         JSON.stringify(terminal),
         originalDatabase,
-        JSON.stringify(completionResultValue),
-        submittedPreservationState(completionResultValue),
-        submittedSettlementState(completionResultValue),
+        JSON.stringify(storedCompletionResult),
+        submittedPreservationState(storedCompletionResult),
+        submittedSettlementState(storedCompletionResult),
         claim.requestId,
         claim.sessionId,
         claim.deviceId ?? "",

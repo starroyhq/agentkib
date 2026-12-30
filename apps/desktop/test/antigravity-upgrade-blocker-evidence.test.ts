@@ -304,7 +304,10 @@ it("lists each old acceptance and exposes its original receipt only to that devi
       receiptRequestId,
       operation: "send",
       attribution: "binding",
-      acceptance: "accepted",
+      // The second row self-reports completed without a submitted-intent
+      // binding. The completion gate now conservatively classifies it as
+      // possibly dispatched while preserving the blocker evidence.
+      acceptance: index === 1 ? "possibly-dispatched" : "accepted",
       source: "unattributed",
       hostTerminal: "missing",
       missing: allGaps,

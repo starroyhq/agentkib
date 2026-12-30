@@ -18,6 +18,7 @@ import {
   submittedPreservationState,
   submittedSettlementState,
 } from "../../managed/submitted-intent-state";
+import { normalizeManagedAgyResult } from "../../managed/submitted-intent-replay";
 
 const activeCreates = new Map<CreateClaimKey, string>();
 
@@ -55,6 +56,7 @@ export function antigravityCreateOutcome(
   return {
     accepted: outcome === "accepted",
     completed: outcome === "accepted",
+    completionObserved: outcome === "accepted",
     requestId: request.requestId,
     deviceId: request.deviceId,
     workspaceId: request.workspaceId,
@@ -79,6 +81,7 @@ export function claimAntigravityCreate(
   const claimId = `antigravity-create:${requestId}`;
   const evidence = {
     operation: "create",
+    fingerprint,
     workspaceId,
     runtimeBootId: host.runtimeBootId,
     executionMode: ANTIGRAVITY_EXECUTION_MODE,
@@ -90,6 +93,8 @@ export function claimAntigravityCreate(
     intentId: request.requestId,
     requestId,
     attemptId: request.requestId,
+    // The current protocol uses requestId as the canonical intent/attempt ID.
+    fingerprint,
     sessionId: claimId,
     workspaceId,
     deviceId,
@@ -101,6 +106,7 @@ export function claimAntigravityCreate(
       runtimeBootId: host.runtimeBootId,
       nativeId: null,
       physicalLibraryIdentity: null,
+      leaseGeneration: null,
     },
     source: "antigravity-managed-create",
     productionEntry: "session-provider.create",
@@ -329,6 +335,57 @@ function settleAntigravityCreate(
       )
       .get({ ...key, phase });
     if (typeof claim?.request_id === "string") {
+      let claimEvidence: Record<string, unknown>;
+      try {
+        claimEvidence = JSON.parse(String(claim.evidence)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const snapshot = database
+        .prepare(
+          "SELECT submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=?",
+        )
+        .get(key.requestId, key.claimId, key.deviceId, key.fingerprint) as
+        | { submitted_intent_snapshot: string | null }
+        | undefined;
+      outcome = normalizeManagedAgyResult(
+        outcome,
+        JSON.stringify(claimEvidence),
+        snapshot?.submitted_intent_snapshot,
+        {
+          requestId: key.requestId,
+          sessionId: key.claimId,
+          deviceId: key.deviceId,
+          fingerprint: key.fingerprint,
+          operation: "create",
+          workspaceId:
+            typeof claimEvidence.workspaceId === "string" ? claimEvidence.workspaceId : undefined,
+          runtimeBootId:
+            typeof claimEvidence.runtimeBootId === "string"
+              ? claimEvidence.runtimeBootId
+              : undefined,
+          nativeId: typeof claimEvidence.nativeId === "string" ? claimEvidence.nativeId : undefined,
+          physicalLibraryIdentity:
+            typeof claimEvidence.cliDatabaseIdentity === "string"
+              ? claimEvidence.cliDatabaseIdentity
+              : undefined,
+          bindingHostId:
+            typeof (claimEvidence.agyLease as Record<string, unknown> | undefined)
+              ?.bindingHostId === "string"
+              ? (claimEvidence.agyLease as Record<string, string>).bindingHostId
+              : undefined,
+          slotId:
+            typeof (claimEvidence.agyLease as Record<string, unknown> | undefined)?.slotId ===
+            "string"
+              ? (claimEvidence.agyLease as Record<string, string>).slotId
+              : undefined,
+          leaseEpoch:
+            typeof (claimEvidence.agyLease as Record<string, unknown> | undefined)?.leaseEpoch ===
+            "number"
+              ? (claimEvidence.agyLease as Record<string, number>).leaseEpoch
+              : undefined,
+        },
+      ).result;
       if (outcome.accepted === true || outcome.controlOutcome === "accepted") {
         let persistedEvidence: unknown;
         try {

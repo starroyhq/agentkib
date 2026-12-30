@@ -4370,6 +4370,7 @@ it("persists a submitted AGY intent snapshot before the native prompt", async ()
       intentId: requestId,
       requestId,
       attemptId: requestId,
+      fingerprint: expect.any(String),
       sessionId: created.sessionId,
       productionEntry: "session-provider.control",
       text,
@@ -12391,7 +12392,7 @@ it.each(
     if (unfinishedSource) {
       const evidence = JSON.parse(String(get(sent.requestId).evidence));
       expect(evidence.agyPromptTerminal).toBeUndefined();
-      expect(evidence.cliDatabaseIdentity).toBeUndefined();
+      expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
       const identity =
         kind === "send-in-flight-same-store" ? e.cliDatabaseIdentity : "different-fixture-database";
       expect(
@@ -12408,10 +12409,17 @@ it.each(
     const r = get(sent.requestId);
     const evidence = JSON.parse(String(r.evidence));
     const receipt = JSON.parse(String(r.result));
+    const sameStoreInFlight = kind === "send-in-flight-same-store";
     // This matrix row used to assert the stale incomplete receipt after a completed turn.
-    expect(receipt).toMatchObject({ accepted: true, completed: !unfinishedSource });
-    if (unfinishedSource) expect(evidence.agyPromptTerminal).toBeUndefined();
-    else {
+    expect(receipt).toMatchObject({
+      accepted: true,
+      completed: sameStoreInFlight || !unfinishedSource,
+    });
+    if (unfinishedSource && !sameStoreInFlight) expect(evidence.agyPromptTerminal).toBeUndefined();
+    else if (sameStoreInFlight) {
+      expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
+      expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
+    } else {
       expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
       expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
     }
@@ -12480,11 +12488,7 @@ it.each(
           : "first-write-unverified";
   expect
     .soft(strict?.reason)
-    .toBe(
-      kind === "send-without-terminal" || kind === "send-in-flight-same-store"
-        ? "old-outcome-unconfirmed"
-        : expectedReason,
-    );
+    .toBe(kind === "send-without-terminal" ? "old-outcome-unconfirmed" : expectedReason);
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
   const ok =
@@ -12503,7 +12507,9 @@ it.each(
     });
   const healthy =
     ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(kind) ||
-    ["restart-confirmed", "claim-current", "send-same-store"].includes(kind);
+    ["restart-confirmed", "claim-current", "send-same-store", "send-in-flight-same-store"].includes(
+      kind,
+    );
   if (
     [
       "restart-lost",
@@ -12557,7 +12563,7 @@ it.each(
     if (kind === "restart-lost")
       expect.soft(report.blockers[0]?.acceptance).toBe("possibly-dispatched");
   }
-  const resident = kind === "send-without-terminal" || kind === "send-in-flight-same-store";
+  const resident = kind === "send-without-terminal";
   const residentAllowed = resident && route === "hot";
   if (resident) {
     expect(block).toBeNull();
@@ -12579,7 +12585,9 @@ it.each(
     });
   }
   const coldHistoryAllowed =
-    healthy && route === "history" && !["restart-confirmed", "send-same-store"].includes(kind);
+    healthy &&
+    route === "history" &&
+    !["restart-confirmed", "send-same-store", "send-in-flight-same-store"].includes(kind);
   expect.soft(ok).toBe(coldHistoryAllowed || residentAllowed || (healthy && route !== "history"));
   expect.soft(f.launches() - n).toBe(route === "cold" && (healthy || residentAllowed) ? 1 : 0);
   expect
@@ -14159,6 +14167,10 @@ it.each(["requestId", "sessionId", "matching"] as const)(
     const requestId = randomUUID();
     const evidence = {
       operation: "send",
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint: "synthetic previous dispatch",
       workspaceId,
       executionMode: "antigravity-acp-managed",
       runtimeBootId: host.runtimeBootId,
@@ -14258,6 +14270,10 @@ it.each(admissionSourceCells)(
     const recordedBoot = generation === "current" ? runtimeBootId : randomUUID();
     const evidence = {
       operation: "send",
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint: "synthetic previous dispatch",
       workspaceId,
       executionMode: "antigravity-acp-managed",
       runtimeBootId: recordedBoot,
@@ -14270,6 +14286,34 @@ it.each(admissionSourceCells)(
             agyPromptTerminal: { rpcId: "81", outcome: "completed", at: binding.createdAt + 1 },
           }),
     };
+    const submittedIntentSnapshot = {
+      version: 1,
+      operation: "send",
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
+      fingerprint: "synthetic previous dispatch",
+      sessionId,
+      workspaceId,
+      deviceId,
+      runtimeBootId: recordedBoot,
+      targetIdentity: {
+        sessionId,
+        workspaceId,
+        deviceId,
+        runtimeBootId: recordedBoot,
+        nativeId,
+        physicalLibraryIdentity: cliDatabaseIdentity,
+        leaseGeneration: {
+          bindingHostId: agyLease.bindingHostId,
+          slotId: agyLease.slotId,
+          leaseEpoch: agyLease.leaseEpoch,
+        },
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: binding.createdAt,
+    };
     expect(
       claimManagedCommand(
         f.data,
@@ -14278,6 +14322,7 @@ it.each(admissionSourceCells)(
         "synthetic previous dispatch",
         deviceId,
         evidence,
+        submittedIntentSnapshot,
       ),
     ).toBeNull();
     dispatchManagedCommand(f.data, requestId);
@@ -14287,6 +14332,7 @@ it.each(admissionSourceCells)(
       runtimeBootId: recordedBoot,
       accepted: true,
       completed: phase === "business-completed",
+      ...(phase === "business-completed" && { completionObserved: true }),
       controlOutcome: "accepted",
     });
     if (action !== "resident-send") expect(f.confirmExit()).toBe(true);
@@ -14386,6 +14432,28 @@ it.each(["aligned", "other-source"] as const)(
         source === "other-source" ? "another-physical-source" : createRecord.cliDatabaseIdentity,
       agyPromptTerminal: { rpcId: "121", at: binding.createdAt + 1, outcome: "completed" },
     };
+    const otherSnapshot = {
+      version: 1,
+      operation: "send",
+      intentId: counter,
+      requestId: counter,
+      attemptId: counter,
+      sessionId,
+      workspaceId,
+      deviceId,
+      runtimeBootId: host.runtimeBootId,
+      targetIdentity: {
+        sessionId,
+        workspaceId,
+        deviceId,
+        runtimeBootId: host.runtimeBootId,
+        nativeId: binding.nativeId,
+        physicalLibraryIdentity: existingEvidence.cliDatabaseIdentity,
+      },
+      source: "antigravity-managed-control",
+      productionEntry: "session-provider.control",
+      observedAt: binding.createdAt,
+    };
     expect(
       claimManagedCommand(
         f.data,
@@ -14394,6 +14462,7 @@ it.each(["aligned", "other-source"] as const)(
         "additional receipt",
         deviceId,
         otherEvidence,
+        otherSnapshot,
       ),
     ).toBeNull();
     dispatchManagedCommand(f.data, counter);
@@ -14403,13 +14472,13 @@ it.each(["aligned", "other-source"] as const)(
       runtimeBootId: host.runtimeBootId,
       accepted: true,
       completed: true,
+      completionObserved: true,
       controlOutcome: "accepted",
     });
     const otherRow = command(counter);
-    const healthy = source === "aligned";
     const observeBeforeTerminal = observe();
-    expect(observeBeforeTerminal.blockers).toHaveLength(healthy ? 0 : 1);
-    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect(observeBeforeTerminal.blockers).toHaveLength(1);
+    expect((await check()).status).toBe("blocked");
     expect(observe()).toEqual(observeBeforeTerminal);
     expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect(command(prior.requestId)).toEqual(activeRow);
@@ -14426,7 +14495,7 @@ it.each(["aligned", "other-source"] as const)(
       outcome: "completed",
     });
     expect(observe()).toEqual(observeBeforeTerminal);
-    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect((await check()).status).toBe("blocked");
     expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect([command(original), command(counter), command(prior.requestId)]).toEqual([
       originalRow,
@@ -14436,10 +14505,8 @@ it.each(["aligned", "other-source"] as const)(
 
     const next = await sendSharedFixture(f.web, sessionId);
     if (next.accepted) await f.finishTurn(sessionId);
-    expect(next.accepted).toBe(healthy);
-    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(
-      healthy ? ["session/prompt", "session/prompt"] : supported,
-    );
+    expect(next.accepted).toBe(false);
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
     expect([command(original), command(counter), command(prior.requestId)]).toEqual([
       originalRow,
       otherRow,
@@ -15297,4 +15364,42 @@ it("rolls back repair settlement when an unpermitted lead write fails in its tri
   expect(
     f.writes.slice(beforeClose).filter(({ params }) => params.sessionId === f.nativeId(sessionId)),
   ).toEqual([]);
+});
+
+it("REVIEW r3 rejects a production terminal when the submitted snapshot is missing", async () => {
+  const f = fixture();
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  const live = await f.live(created.sessionId);
+  const requestId = randomUUID();
+  const sent = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "r3 missing snapshot production probe",
+  });
+  expect(sent).toMatchObject({ accepted: true, completed: false });
+  const db = openManagedLedger(f.data, true)!;
+  db.exec("DROP TRIGGER IF EXISTS managed_commands_submitted_intent_snapshot_immutable");
+  db.prepare("UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?").run(
+    requestId,
+  );
+  db.close();
+  await f.finishTurn(created.sessionId);
+  const read = openManagedLedger(f.data, false)!;
+  const row = read
+    .prepare(
+      "SELECT result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+    )
+    .get(requestId) as Record<string, unknown>;
+  read.close();
+  console.log("REVIEW1293_PROD_MISSING_SNAPSHOT", row);
+  expect(JSON.parse(String(row.result))).toMatchObject({
+    completed: false,
+    controlOutcome: "unknown",
+  });
 });

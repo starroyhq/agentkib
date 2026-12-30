@@ -267,7 +267,7 @@ function classify(
   if (sameBoot && accepted && exactOrigin && originalControl) return fact("settled");
   if (sameBoot && accepted && exactOrigin && evidence.operation === "send" && terminal == null)
     return fact("resident");
-  if (sameBoot && restart && noLease && businessCompleted) return fact("settled");
+  if (sameBoot && restart && businessCompleted && (noLease || exactOrigin)) return fact("settled");
   if (!exactOrigin && (!noLease || (accepted && !sameBoot)))
     return blocked("old-binding-unverified", accepted || acceptance === "possibly-dispatched");
   return blocked("old-outcome-unconfirmed");

@@ -24,6 +24,7 @@ import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
 import { controlAttemptResult } from "./control-attempt-facts";
 import { queueFact, readQueueFact, replayQueueEffectReceipt } from "./queue-evidence-row";
 import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { isAgyManagedProfileEvidence } from "../managed/submitted-intent-replay";
 export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
 export function bindControlReceipt(dataDir: string, requestId: string, fingerprintInput: string) {
@@ -163,6 +164,8 @@ function writeControlReceipt(
   const result = readQueueFact(encodedResult);
   const evidence = readQueueFact(encodedProposalEvidence);
   if (!result || !evidence) throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  if (isAgyManagedProfileEvidence(evidence))
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   const read = database.prepare(
     "SELECT request_id,session_id,fingerprint,device_id,phase,result,evidence,claim_version FROM managed_commands WHERE request_id=?",
   );
@@ -194,7 +197,7 @@ function writeControlReceipt(
   try {
     const tail = options?.appendTail?.();
     const encodedEvidence = tail
-      ? JSON.stringify({ ...evidence, queueProofV1: tail.proof })
+      ? JSON.stringify({ ...(evidence as Record<string, unknown>), queueProofV1: tail.proof })
       : encodedProposalEvidence;
     const writtenReceipt = {
       request_id: requestId,

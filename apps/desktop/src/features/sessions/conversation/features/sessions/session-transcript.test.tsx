@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import { CodexFollowerStream } from "../../../../../../../../packages/backend/src/agents/codex/codex-follower-stream";
-import { SessionTranscript } from "@agentkib/session-ui";
+import { SessionDetailComposerNotices, SessionTranscript } from "@agentkib/session-ui";
 
 const props = {
   labels: {
@@ -217,6 +217,69 @@ describe("production transcript identity", () => {
       );
       expect(screen.getByRole("button", { name: new RegExp(`shell.*${completed}`) })).toBeVisible();
       expect(view.container.querySelector('[data-event-id="active-tool"]')).toBe(row);
+    },
+  );
+
+  it("demotes a completed historical process while a newer turn owns the active status", () => {
+    const prompt = { ...event("old-prompt", "user-message", "old-turn"), content: "Old prompt" };
+    const terminal = {
+      ...event("turn-end:old-turn", "agent-message", "old-turn"),
+      content: undefined,
+      attachment_count: 0,
+      turn_meta: { outcome: "completed" as const },
+    };
+
+    render(<SessionTranscript {...props} events={[prompt, terminal]} activeTurnId="new-turn" />);
+
+    expect(screen.getByText("Completed")).toHaveClass("sr-only");
+  });
+
+  it("keeps the completed read marker semantic while hiding its generic status text", () => {
+    const prompt = { ...event("marker-prompt", "user-message", "marker-turn"), content: "Prompt" };
+    const terminal = {
+      ...event("turn-end:marker-turn", "agent-message", "marker-turn"),
+      content: undefined,
+      attachment_count: 0,
+      turn_meta: { outcome: "completed" as const },
+    };
+
+    const view = render(
+      <SessionTranscript
+        {...props}
+        events={[prompt, terminal]}
+        resultMarker={{
+          id: "terminal",
+          eventId: terminal.id,
+          turnId: "marker-turn",
+          label: "Completed",
+          hideLabel: true,
+        }}
+      />,
+    );
+
+    const marker = view.container.querySelector('[data-read-result="terminal"]');
+    expect(marker).toHaveClass("sr-only");
+    expect(marker).toHaveTextContent("Completed");
+  });
+
+  it.each(["idle", "running", "paused"] as const)(
+    "keeps an accepted queue confirmation accessible but invisible in %s",
+    (status) => {
+      render(
+        <SessionDetailComposerNotices
+          live={{ status, approvals: [], questions: [] }}
+          notice="accepted"
+          noticeSource="queue-add"
+          noticeText="Queued"
+          interactions={null}
+          hasSeparateBanner={false}
+        />,
+      );
+
+      const confirmation = screen.getByRole("status");
+      expect(confirmation).toHaveTextContent("Queued");
+      expect(confirmation).toHaveClass("sr-only");
+      expect(confirmation).toHaveAttribute("data-status-priority", "background");
     },
   );
 

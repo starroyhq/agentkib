@@ -426,20 +426,26 @@ export function hasOtherManagedNativeOwner(
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return false;
   try {
-    return (
-      database
-        .prepare(
-          `SELECT 1 FROM managed_sessions
-           WHERE id <> ? AND lower(json_extract(record, '$.native_id')) = lower(?)
-             AND (json_extract(record, '$.released') IS NOT 1
-               OR json_extract(record, '$.adopted') IS NOT 1)
-           LIMIT 1`,
-        )
-        .get(sessionId, nativeId) !== undefined
-    );
+    return otherManagedNativeOwner(database, sessionId, nativeId);
   } finally {
     releaseManagedLedgerReader(database);
   }
+}
+
+export function otherManagedNativeOwner(
+  database: DatabaseSync,
+  sessionId: string,
+  nativeId: string,
+) {
+  return !!database
+    .prepare(
+      `SELECT 1 FROM managed_sessions
+       WHERE id <> ? AND lower(json_extract(record, '$.native_id')) = lower(?)
+         AND (json_extract(record, '$.released') IS NOT 1
+           OR json_extract(record, '$.adopted') IS NOT 1)
+       LIMIT 1`,
+    )
+    .get(sessionId, nativeId);
 }
 
 export function listManagedRecords(dataDir: string): Array<Record<string, unknown>> {

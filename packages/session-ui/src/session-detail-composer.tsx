@@ -107,7 +107,7 @@ export function noticeHandledExternally({
 }: {
   agent?: string;
   accessMode?: NonNullable<Access["device"]>["accessMode"];
-  live?: Pick<Live, "approvals" | "questions">;
+  live?: Pick<Live, "approvals" | "questions" | "status">;
   notice?: string;
   noticeSource?: string;
   noticeReason?: string;
@@ -150,7 +150,7 @@ export function SessionDetailComposerNotices({
   accessMode?: NonNullable<Access["device"]>["accessMode"];
   banner?: ReactNode;
   interactions: ReactNode;
-  live?: Pick<Live, "approvals" | "questions">;
+  live?: Pick<Live, "approvals" | "questions" | "status">;
   notice?: string;
   noticeSource?: string;
   noticeReason?: string;
@@ -170,6 +170,9 @@ export function SessionDetailComposerNotices({
       noticeReason,
       hasSeparateBanner,
     });
+  const isQueueConfirmation = notice === "accepted" && noticeSource === "queue-add";
+  const visibleNotice = showNotice && !isQueueConfirmation;
+  const queueConfirmationNotice = showNotice && isQueueConfirmation;
   const bannerClass = "mx-auto w-full max-w-3xl px-3 text-xs leading-5 text-muted-foreground";
   return (
     <>
@@ -179,7 +182,12 @@ export function SessionDetailComposerNotices({
         </p>
       )}
       {interactions}
-      {showNotice && (
+      {queueConfirmationNotice && (
+        <p role="status" data-status-priority="background" className="sr-only">
+          {noticeText}
+        </p>
+      )}
+      {visibleNotice && (
         <p
           role="status"
           className="mx-auto w-full max-w-3xl px-5 py-2 text-xs leading-6 text-muted-foreground"

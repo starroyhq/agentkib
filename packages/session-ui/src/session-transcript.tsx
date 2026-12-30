@@ -749,6 +749,10 @@ function MessageBlock({
                 segment.key === firstProcess ? turnDuration : undefined,
                 hasVisibleReply,
               );
+              // Completion is recorded in the transcript model, but its generic label is not a
+              // user-facing session status. Keep it available to assistive technology without
+              // competing with the single active status shown below the transcript.
+              const hideCompletedLabel = segment.outcome === "completed";
               if (!segment.events.length && segment.key !== earlierProcessKey)
                 return (
                   <p
@@ -756,7 +760,7 @@ function MessageBlock({
                     data-history-anchor={segment.key}
                     data-terminal-turn-id={message.turnId}
                     data-terminal-outcome={segment.outcome}
-                    className="text-xs text-muted-foreground"
+                    className={hideCompletedLabel ? "sr-only" : "text-xs text-muted-foreground"}
                   >
                     {label}
                   </p>
@@ -787,7 +791,7 @@ function MessageBlock({
                       className="flex h-auto min-h-8 w-fit max-w-full items-center justify-start gap-2 rounded-md px-1.5 py-1 text-left text-sm font-normal text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => onToggleProcess(segment.key, open)}
                     >
-                      <span className="shrink-0">{label}</span>
+                      <span className={hideCompletedLabel ? "sr-only" : "shrink-0"}>{label}</span>
                       {!segment.outcome && segment.toolCount > 0 && (
                         <span className="shrink-0">
                           {segment.toolCount} {labels.tools}
@@ -871,7 +875,13 @@ export interface SessionTranscriptProps {
   liveQuestions?: readonly UserQuestionRequest[];
   observesTerminalQuestions?: boolean;
   activeTurnId?: string | null;
-  resultMarker?: { id: string; eventId: string; turnId?: string | null; label: string };
+  resultMarker?: {
+    id: string;
+    eventId: string;
+    turnId?: string | null;
+    label: string;
+    hideLabel?: boolean;
+  };
   incomplete?: boolean;
   labels: ReaderLabels;
   locale: string;
@@ -1372,7 +1382,10 @@ export function SessionTranscript({
                   compactionPosition={compactionPosition}
                 />
                 {resultMarker && resultMessage === message && (
-                  <p data-read-result={resultMarker.id} className="text-xs text-muted-foreground">
+                  <p
+                    data-read-result={resultMarker.id}
+                    className={resultMarker.hideLabel ? "sr-only" : "text-xs text-muted-foreground"}
+                  >
                     {resultMarker.label}
                   </p>
                 )}

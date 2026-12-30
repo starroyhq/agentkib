@@ -53,12 +53,16 @@ export function orderReportForFirstAttempt(report: ReportDelivery): ReportDelive
         part.meta?.requiresUser ||
         part.meta?.kind !== "turn-ended" ||
         !workerTurnCompleted(part.meta.outcome ?? "") ||
+        part.meta.meta?.terminalTimeSource !== "native" ||
+        part.sourceLaneIds?.length !== 1 ||
         typeof part.occurredAt !== "number" ||
         !Number.isFinite(part.occurredAt),
     ) ||
     parts.map(({ text }) => text).join("\n\n") !== report.text
   )
     return;
+  const sourceLaneIds = parts.map((part) => part.sourceLaneIds![0]!);
+  if (new Set(sourceLaneIds).size !== sourceLaneIds.length) return;
   const ordered = parts
     .map((part, index) => ({ part, index }))
     .sort(

@@ -1085,8 +1085,8 @@ export class OrchestrationService {
       return;
     const now = Date.now();
     // Compatibility: Use receipt time when a bridge completion has no native timestamp.
-    const endedAt =
-      occurredAt !== undefined && occurredAt > 0 && occurredAt <= now ? occurredAt : now;
+    const nativeEndedAt = occurredAt !== undefined && occurredAt > 0 && occurredAt <= now;
+    const endedAt = nativeEndedAt ? occurredAt : now;
     if (outcome === "usage-limit") {
       if (!matchesAssignedWorkspace(this.lanes, owner.lane)) return;
       this.#clearStall(owner.lane.id, turnId, historyTurnId);
@@ -1122,6 +1122,8 @@ export class OrchestrationService {
             ? (replyText ?? null)
             : replyText,
           endedAt,
+          false,
+          nativeEndedAt ? "native" : "observed",
         ).then((report) =>
           this.#reviews.withFailureEvidence(owner.lead.sessionId, owner.lane, report),
         ),
@@ -1883,20 +1885,27 @@ export class OrchestrationService {
           return this.#finishUsageHold(leadId);
         }
         let attempt: ReturnType<LeadRegistry["beginReportAttempt"]>;
+        let attemptedReport = report;
         try {
           if (!canSend()) return;
           attempt = this.registry.beginReportAttempt(lead, report);
           if (!attempt) return;
+          attemptedReport = attempt.report;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
-          rememberWorkerReport(this.registry.dataDir, leadId, report);
-          const boundary = reportDeliveryBoundary(this.registry, lead, report, countLeadAutoTurn);
+          rememberWorkerReport(this.registry.dataDir, leadId, attemptedReport);
+          const boundary = reportDeliveryBoundary(
+            this.registry,
+            lead,
+            attemptedReport,
+            countLeadAutoTurn,
+          );
           const result = this.sendReport(
             ...leadReportDeliveryArgs(
               leadId,
               lead.deviceId,
-              report,
+              attemptedReport,
               Object.assign(canSend, boundary, { transferredReport: attempt.transferredReport }),
-              leadReportDispatchOptions(this.registry.dataDir, lead, report)[0],
+              leadReportDispatchOptions(this.registry.dataDir, lead, attemptedReport)[0],
               lead.createdAt,
             ),
           );
@@ -1906,11 +1915,11 @@ export class OrchestrationService {
           traceReportDelivery(started);
           if (settlement === undefined) return;
         } catch (error) {
-          if (!this.registry.ownsReportVersion(lead, report)) return;
+          if (!this.registry.ownsReportVersion(lead, attemptedReport)) return;
           if (attempt?.fresh && error instanceof LeadReportNotDispatched)
-            this.registry.noteReportRefusal(report, attempt.refusal(error));
+            this.registry.noteReportRefusal(attemptedReport, attempt.refusal(error));
           const failure = reportFailure(error);
-          this.#delayReport(lead, report, now, started, failure);
+          this.#delayReport(lead, attemptedReport, now, started, failure);
           if (error instanceof LeadReportUsageLimit) {
             this.#readyUsageHolds.delete(leadId);
             if (!report.quitLaneId && !this.registry.get(leadId)?.paused) {

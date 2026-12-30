@@ -25,6 +25,7 @@ import { settleLeadReportDelivery } from "../../../packages/backend/src/orchestr
 import {
   appendReportPart,
   orderReportForFirstAttempt,
+  recordReports,
   orderUsageBacklog,
   queueHeldReports,
   sealReportBatch,
@@ -46,13 +47,14 @@ const first = { reportId: "first", text: "original first draft", notBefore: 2_00
 const second = { reportId: "second", text: "distinct second draft" };
 const parked = { reportId: "parked", text: "retained until explicit restore" };
 
-const completedReportPart = (text: string, occurredAt: number) => ({
+const completedReportPart = (text: string, occurredAt: number, sourceLaneId = text) => ({
   text,
   occurredAt,
-  sourceLaneIds: ["lane"],
+  sourceLaneIds: [sourceLaneId],
   meta: workerReportPart({ sessionId: "worker", name: "worker", agent: "codex" }, occurredAt, {
     kind: "turn-ended",
     outcome: "completed",
+    meta: { terminalTimeSource: "native" },
   }),
 });
 
@@ -92,10 +94,7 @@ it("orders only complete report parts before first delivery", () => {
 
 it("does not infer order for unknown or withheld report parts", () => {
   const later = completedReportPart("later", 2_000);
-  const earlier = {
-    ...completedReportPart("earlier", 1_000),
-    meta: { ...completedReportPart("earlier", 1_000).meta!, requiresUser: true },
-  };
+  const earlier = completedReportPart("earlier", 1_000);
   const report = {
     reportId: "unknown",
     text: "later\n\nearlier",
@@ -104,6 +103,91 @@ it("does not infer order for unknown or withheld report parts", () => {
   } satisfies ReportDelivery;
   expect(orderReportForFirstAttempt(report)).toBeUndefined();
 });
+
+it("does not infer order from a withheld part alone", () => {
+  const later = completedReportPart("later", 2_000);
+  const earlier = {
+    ...completedReportPart("earlier", 1_000),
+    meta: { ...completedReportPart("earlier", 1_000).meta!, requiresUser: true },
+  };
+  const report = {
+    reportId: "withheld",
+    text: "later\n\nearlier",
+    parts: [later, earlier],
+  } satisfies ReportDelivery;
+  expect(orderReportForFirstAttempt(report)).toBeUndefined();
+});
+
+it("does not use receipt times without native terminal evidence", () => {
+  const later = completedReportPart("later", 2_000);
+  const earlier = completedReportPart("earlier", 1_000);
+  later.meta!.meta = { terminalTimeSource: "observed" };
+  const report = {
+    reportId: "observed-only",
+    text: "later\n\nearlier",
+    parts: [later, earlier],
+  } satisfies ReportDelivery;
+  expect(orderReportForFirstAttempt(report)).toBeUndefined();
+});
+
+it("applies ordering through the real first-attempt transaction", () => {
+  const { registry, sessionId, reread } = fixture();
+  const later = completedReportPart("later", 2_000);
+  const earlier = completedReportPart("earlier", 1_000);
+  const report = {
+    reportId: "production-order",
+    text: "later\n\nearlier",
+    parts: [later, earlier],
+  } satisfies ReportDelivery;
+  seedLeadFixture(registry, sessionId, (lead) => {
+    recordReports(lead, report.reportId, [earlier, later], false, 3_000);
+    mutateLeadReport(lead, "collect", () => {
+      lead.reportDeliveries![0]!.parts = [later, earlier];
+      lead.reportDeliveries![0]!.text = report.text;
+    });
+  });
+  const current = reread().reportDeliveries![0]!;
+  const attempt = registry.beginReportAttempt(reread(), current);
+  expect(attempt?.report.parts?.map(({ text }) => text)).toEqual(["earlier", "later"]);
+  expect(reread().reportDeliveries?.[0]?.parts?.map(({ text }) => text)).toEqual([
+    "earlier",
+    "later",
+  ]);
+});
+
+it.each(["unknown", "withheld"] as const)(
+  "keeps %s order through the real first-attempt transaction",
+  (state) => {
+    const { registry, sessionId, reread } = fixture();
+    const later = completedReportPart("later", 2_000);
+    const earlier =
+      state === "withheld"
+        ? {
+            ...completedReportPart("earlier", 1_000),
+            meta: { ...completedReportPart("earlier", 1_000).meta!, requiresUser: true },
+          }
+        : completedReportPart("earlier", 1_000);
+    const report = {
+      reportId: `production-${state}`,
+      text: "later\n\nearlier",
+      parts: [later, earlier],
+      ...(state === "unknown" && {
+        failure: { phase: "confirmation", code: "outcome-unknown" as const },
+      }),
+    } satisfies ReportDelivery;
+    seedLeadFixture(registry, sessionId, (lead) => {
+      recordReports(lead, report.reportId, [earlier, later], false, 3_000);
+      mutateLeadReport(lead, "collect", () => {
+        lead.reportDeliveries![0]!.parts = [later, earlier];
+        lead.reportDeliveries![0]!.text = report.text;
+        if (report.failure) lead.reportDeliveries![0]!.failure = report.failure;
+      });
+    });
+    const current = reread().reportDeliveries![0]!;
+    const attempt = registry.beginReportAttempt(reread(), current);
+    expect(attempt?.report.parts?.map(({ text }) => text)).toEqual(["later", "earlier"]);
+  },
+);
 
 it.each(["matching", "different", "earlier revision", "same revision after rollback"] as const)(
   "applies a report removal only to its permitted item and transaction (%s)",

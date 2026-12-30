@@ -116,6 +116,7 @@ export async function turnReport(
   replyText: string | null | undefined,
   endedAt: number,
   skipEmpty = false,
+  terminalTimeSource: "native" | "observed" = "observed",
 ): Promise<LaneReport | null> {
   const replyTurnId = historyTurnId ?? turnId;
   let body =
@@ -176,6 +177,7 @@ export async function turnReport(
       outcome,
       durationMs: durationMs ?? undefined,
       ...body?.human,
+      meta: { terminalTimeSource },
     }),
   };
 }

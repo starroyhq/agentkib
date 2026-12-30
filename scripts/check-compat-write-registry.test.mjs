@@ -24,6 +24,7 @@ function realFixtureRoot() {
     files.add(port.callPoint.file);
     files.add(port.allow.witness.file);
     files.add(port.withhold.witness.file);
+    if (port.physicalWitness) files.add(port.physicalWitness.file);
   }
   for (const file of files) {
     const target = join(fixtureRoot, file);
@@ -328,6 +329,30 @@ test("requires physical witnesses and rejects duplicate witness anchors", () => 
     /physicalWrite requires physicalWitness/,
   );
 
+  const operationMissing = structuredClone(registry);
+  delete operationMissing.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
+    .operation;
+  assert.match(
+    validateCompatWriteRegistry(operationMissing, root).join("\n"),
+    /physicalWrite requires physicalWitness/,
+  );
+
+  const callPointMissing = structuredClone(registry);
+  delete callPointMissing.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
+    .callPoint;
+  assert.match(
+    validateCompatWriteRegistry(callPointMissing, root).join("\n"),
+    /physicalWrite requires physicalWitness/,
+  );
+
+  const operationDrift = structuredClone(registry);
+  operationDrift.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
+    .operation = "otherWrite";
+  assert.match(
+    validateCompatWriteRegistry(operationDrift, root).join("\n"),
+    /physicalWitness: anchor drift/,
+  );
+
   const wrongFile = structuredClone(registry);
   wrongFile.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness.file =
     wrongFile.writePorts[0].allow.witness.file;
@@ -340,6 +365,15 @@ test("requires physical witnesses and rejects duplicate witness anchors", () => 
   duplicate.writePorts[1].allow.witness.anchor = duplicate.writePorts[0].allow.witness.anchor;
   duplicate.writePorts[1].allow.witness.file = duplicate.writePorts[0].allow.witness.file;
   assert.match(validateCompatWriteRegistry(duplicate, root).join("\n"), /duplicate witness anchor/);
+
+  const orphan = structuredClone(registry);
+  orphan.writePorts[0].physicalWitness = structuredClone(
+    orphan.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness,
+  );
+  assert.match(
+    validateCompatWriteRegistry(orphan, root).join("\n"),
+    /physicalWitness requires physicalWrite/,
+  );
 });
 
 test("rejects a test-only call point", () => {

@@ -146,8 +146,8 @@
       },
       "allow": {
         "witness": {
-          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
+          "file": "apps/desktop/test/serial-session-queue.test.ts",
+          "anchor": "validates the current durable upload attempt %s",
           "entry": "f.queue.schedule",
           "operation": "queuedUploadDispatch",
           "callPoint": {
@@ -158,8 +158,8 @@
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "validates the exact accepted queue item: $agent, attached=$attached, $delta",
+          "file": "apps/desktop/test/serial-session-queue.test.ts",
+          "anchor": "requires an independent %s permit to change the stored upload evidence",
           "entry": "f.queue.schedule",
           "operation": "queuedUploadDispatch",
           "callPoint": {
@@ -177,7 +177,12 @@
       "physicalWitness": {
         "file": "apps/desktop/test/serial-session-queue.test.ts",
         "anchor": "consumes the attachment association permit on the real dispatch path",
-        "entry": "f.queue.schedule"
+        "entry": "f.queue.schedule",
+        "operation": "writeQueuedUploadEvidence",
+        "callPoint": {
+          "file": "packages/backend/src/sessions/queued-upload-write.ts",
+          "symbol": "writeQueuedUploadEvidence"
+        }
       }
     },
     {
@@ -235,9 +240,9 @@
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/worker-dispatch-history-projection.test.ts",
-          "anchor": "evicts a dispatch card and its mapping without removing the queued work",
-          "entry": "ledger.started",
+          "file": "apps/desktop/test/serial-queue-delegation-evidence.test.ts",
+          "anchor": "commits $action independently of a $relation between queue work and dispatch cards",
+          "entry": "f.queue.schedule",
           "operation": "commitWorkerDispatchQueueSettlement",
           "callPoint": {
             "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",

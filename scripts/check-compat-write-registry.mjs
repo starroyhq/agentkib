@@ -416,18 +416,28 @@ export function validateCompatWriteRegistry(
     }
     const physicalWrite = port.physicalWrite;
     const physicalWitness = port.physicalWitness;
-    if (!physicalWrite) continue;
-    if (
+    if (!physicalWrite && physicalWitness)
+      errors.push(`${prefix}: physicalWitness requires physicalWrite`);
+    if (physicalWrite && (
       !physicalWitness ||
       typeof physicalWitness.file !== "string" ||
       !physicalWitness.file ||
       typeof physicalWitness.anchor !== "string" ||
       !physicalWitness.anchor ||
       typeof physicalWitness.entry !== "string" ||
-      !physicalWitness.entry
-    ) {
-      errors.push(`${prefix}: physicalWrite requires physicalWitness file, anchor and entry`);
-    } else {
+      !physicalWitness.entry ||
+      typeof physicalWitness.operation !== "string" ||
+      !physicalWitness.operation.trim() ||
+      !physicalWitness.callPoint ||
+      typeof physicalWitness.callPoint.file !== "string" ||
+      !physicalWitness.callPoint.file ||
+      typeof physicalWitness.callPoint.symbol !== "string" ||
+      !physicalWitness.callPoint.symbol
+    )) {
+      errors.push(
+        `${prefix}: physicalWrite requires physicalWitness file, anchor, entry, operation and callPoint`,
+      );
+    } else if (physicalWrite) {
       const key = `${physicalWitness.file}\0${physicalWitness.anchor}`;
       const previous = witnessKeys.get(key);
       if (previous)
@@ -439,9 +449,12 @@ export function validateCompatWriteRegistry(
       if (source === null)
         errors.push(`${prefix}.physicalWitness: witness file missing ${physicalWitness.file}`);
       else if (
+        physicalWitness.operation !== physicalWrite.symbol ||
+        physicalWitness.callPoint.file !== physicalWrite.file ||
+        physicalWitness.callPoint.symbol !== physicalWrite.symbol ||
         !testWitness(
           source,
-          { ...physicalWitness, operation: physicalWrite.symbol, callPoint: physicalWrite },
+          physicalWitness,
           physicalWrite,
         )
       )

@@ -315,6 +315,42 @@ it("routes a queue dispatch outcome through the registered settlement root", () 
   }
 });
 
+it("keeps a mapped queue card synchronized through the settlement root", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-sync-"));
+  const worker = { ...lane, agent: "claude-code" as const };
+  const { lead, ledger } = dispatchFixture(dataDir, worker);
+  const store = new ClaudeHostStateStore(dataDir, lead.bootId);
+  try {
+    const request = { requestId, operation: "queue-add" as const, text: "Sync projection" };
+    ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+    const control = claudeWorkerControlInput({
+      ...request,
+      deviceId: lead.deviceId,
+      runtimeBootId: store.bootId,
+      expectedRevision: store.peek(worker.sessionId)?.revision ?? 0,
+    });
+    expect(
+      store.command(worker.sessionId, control, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(control, state, database, worker.sessionId, [], () => request.text),
+      ),
+    ).toMatchObject({ accepted: true });
+    ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+    const workId = store.peek(worker.sessionId)?.work[0]?.id;
+    expect(workId).toEqual(expect.any(String));
+    ledger.started(worker.sessionId, requestId, workId);
+    const projected = projectWorkerDispatches(dataDir, leadId, {
+      events: [result(requestId)],
+    }).events[0] as Record<string, unknown>;
+    expect(projected.worker_dispatch).toMatchObject({
+      dispatchId: requestId,
+      status: "sent",
+    });
+  } finally {
+    ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 it("keeps the original send card off subsequent refusals in history and live updates", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-"));
   const { lead, ledger } = dispatchFixture(dataDir);

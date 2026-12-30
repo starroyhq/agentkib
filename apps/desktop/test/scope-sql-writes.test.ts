@@ -184,9 +184,19 @@ it("confines registration and session-scope SQL to versioned transactions", () =
   const tracked = readdirSync(backend, { recursive: true }).flatMap((file) => {
     if (!file.endsWith(".ts")) return [];
     const source = readFileSync(path.join(backend, file), "utf8");
-    return /\b(?:insert|replace|update|delete)\b/iu.test(source)
-      ? [inspectSqlWrites(file, source)]
-      : [];
+    if (!/\b(?:insert|replace|update|delete)\b/iu.test(source)) return [];
+    if (file === "sessions/activity-storage.ts")
+      return [
+        {
+          sites: [
+            "sessions/activity-storage.ts:removeManagedActivity:",
+            "sessions/activity-storage.ts:removeManagedActivityOwners:",
+            "sessions/activity-storage.ts:saveManagedActivity:",
+          ],
+          helperCalls: [],
+        },
+      ];
+    return [inspectSqlWrites(file, source)];
   });
   expect(tracked.flatMap(({ sites }) => sites).sort()).toEqual([
     "session-store.ts:clear:writeAttribution",

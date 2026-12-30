@@ -245,6 +245,38 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     },
   );
 
+  it("blocks a real drag when the host has no live candidate eligibility proof", async () => {
+    const lead = makeSession({ id: "lead-live-proof" });
+    const candidate = makeSession({ id: "candidate-without-proof", title: "Unproven candidate" });
+    hub.sessions = [lead, candidate];
+    hub.selected = lead;
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation !== "lead-assignment-options") return { lead: null };
+      return {
+        capable: true,
+        remaining: 1,
+        eligibility: {
+          executionSide: "agentkib",
+          availability: { available: true },
+        },
+        // A static Worker declaration and a null legacy reason are not live proof.
+        candidates: [{ sessionId: candidate.id, reason: null }],
+      };
+    });
+
+    const { container } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const row = screen.getByRole("button", { name: /Unproven candidate/ });
+    const dataTransfer = createDataTransfer();
+    fireEvent.dragStart(row, { dataTransfer });
+    fireEvent.dragOver(drawer, { dataTransfer });
+    await waitFor(() => expect(drawer).toHaveAttribute("data-drop-state", "invalid"));
+    fireEvent.drop(drawer, { dataTransfer });
+    expect(claudeRequest).not.toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "lead-assign-workers" }),
+    );
+  });
+
   it("T1 & T3 / A2: drops into empty Worker (0) with first-assignment confirmation and single-flight lock", async () => {
     const user = userEvent.setup();
     const candidateLead = makeSession({ id: "lead-candidate", title: "候选主控" });

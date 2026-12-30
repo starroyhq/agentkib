@@ -137,6 +137,19 @@ describe("session header status", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  it("keeps the generic running header state icon-only", () => {
+    render(
+      <SessionHeaderStatus
+        locale={locale}
+        reconnecting={false}
+        status={{ label: copy.running, reason: copy.running, tone: "active" }}
+      />,
+    );
+    expect(screen.queryByText(copy.running)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveAttribute("aria-label", copy.running);
+    expect(screen.getByRole("status").querySelector("span[aria-hidden]")).toBeInTheDocument();
+  });
+
   it("keeps a known quota hold visible during a personal attempt with both manual pauses", () => {
     render(
       <SessionHeaderStatus

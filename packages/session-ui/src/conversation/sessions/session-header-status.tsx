@@ -193,6 +193,12 @@ function SessionHeaderConnectionStatus({ locale, status, reconnecting }: Connect
     ) : null;
   if (status.writerRestart) return <SessionWriterRestartBadge label={status.writerRestart} />;
   if (!status.label || status.label === copy.ready) return null;
+  if (status.label === copy.running)
+    return (
+      <span role="status" aria-label={status.label} title={status.label}>
+        <span aria-hidden className="block size-1.5 rounded-full bg-status-running" />
+      </span>
+    );
   // The title keeps the status dot while the transcript owns the receipt.
   if (status.continuation === "status-unknown" || status.label === copy.uncertain)
     return (

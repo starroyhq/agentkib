@@ -103,8 +103,6 @@ import {
 } from "./sessions/quit-work-result";
 import { withClaudeReadSources } from "./sessions/claude-read-scope";
 import {
-  appendReportPart,
-  canAppendReportPart,
   leadStatusReportTexts,
   leadReportPauseAllows,
   openReportBatch,
@@ -128,6 +126,8 @@ import {
   type WorkerSample,
 } from "./orchestration/worker-scan";
 import { rememberWorkerReport } from "./worker-report-ledger";
+import { createLiveReportDetailsAppender } from "./orchestration/lead-report-live-details";
+import { findDeferredCodexAssignment } from "./orchestration/deferred-codex-assignment";
 import { readyReportKeysByLane, type reportKeyWriter } from "./orchestration-report-keys";
 import { observeWorkerQuota, WorkerQuotaReports } from "./orchestration/worker-quota-reports";
 import {
@@ -306,6 +306,11 @@ export class OrchestrationService {
   #endpoints = new LeadEndpointRegistry();
   #interventions = new Map<string, number>();
   #workerWatch = new Map<string, WorkerWatch>();
+  #appendLiveReportDetails = createLiveReportDetailsAppender(
+    (agent) => this.#enabledProvider(agent),
+    (lane) => matchesAssignedWorkspace(this.lanes, lane),
+    (laneId) => this.#workerWatch.get(laneId),
+  );
   #quotaReports = new WorkerQuotaReports();
   #settingsReads = new WorkerSettingsReads();
   #workerSamples = new Map<string, WorkerSample>();
@@ -1017,18 +1022,13 @@ export class OrchestrationService {
   // ---- reports -----------------------------------------------------------------------------
 
   #deferredCodexAssignment(owner: DeferredCodexSendOwner): { lead: Lead; lane: Lane } | null {
-    if (this.#closed || !this.#enabledLead(owner.leadId)) return null;
-    const lead = this.registry.get(owner.leadId);
-    const lane = lead?.lanes.find(
-      (item) =>
-        item.id === owner.laneId &&
-        item.sessionId === owner.sessionId &&
-        item.workspaceId === owner.workspaceId &&
-        (item.agent ?? "codex") === "codex",
-    );
-    if (!lead || lead.deviceId !== owner.deviceId || !lane || !this.#inAssignedWorkspace(lane))
-      return null;
-    return { lead, lane };
+    return findDeferredCodexAssignment(owner, {
+      closed: this.#closed,
+      enabledLead: (leadId) => this.#enabledLead(leadId),
+      lead: (leadId) => this.registry.get(leadId),
+      inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
+      isCodexLane: (lane) => (lane.agent ?? "codex") === "codex",
+    });
   }
 
   checkDeferredCodexSend(owner: DeferredCodexSendOwner): "ready" | "paused" | "revoked" {
@@ -1686,30 +1686,6 @@ export class OrchestrationService {
     if (fresh) {
       this.delegationChanged();
       this.#kickReports(leadId, now);
-    }
-  }
-
-  #appendLiveReportDetails(
-    lead: Lead,
-    keys: ReturnType<typeof reportKeyWriter>,
-    batch: ReportDelivery,
-  ): void {
-    for (const lane of lead.lanes) {
-      if (!this.#enabledProvider(lane.agent) || !matchesAssignedWorkspace(this.lanes, lane))
-        continue;
-      const watch = this.#workerWatch.get(lane.id);
-      for (const extra of [...(watch?.longCommands ?? []), watch?.progress?.notice]) {
-        if (!extra?.text || !canAppendReportPart(batch, extra.text) || keys.has(lane, extra.key))
-          continue;
-        if (extra.key !== null && !keys.remember(lane, extra.key)) continue;
-        appendReportPart(batch, {
-          text: extra.text,
-          occurredAt: extra.occurredAt,
-          sourceLaneIds: [lane.id],
-          meta: extra.meta,
-        });
-        addLeadRecord(lead, "report", lane.id, batch.reportId, extra.key ?? "notice");
-      }
     }
   }
 

@@ -113,9 +113,9 @@ export function assertAntigravityShallowContinuation(
   // continue only while this resident unbound runner remains the live witness.
   // A synthetic create claim is still a create session, even if its evidence
   // operation field was pruned or malformed, and therefore remains fenced.
-  if (!record.binding && !hasSyntheticCreateClaim(host.dataDir, request.sessionId)) {
+  if (!record.binding && !hasSyntheticCreateMarker(host.dataDir, request.sessionId)) {
     const legacyDevice = readLegacyResolvedDevice(host.dataDir, request.sessionId);
-    if (!request.deviceId || (legacyDevice && request.deviceId !== legacyDevice))
+    if (!request.deviceId || !legacyDevice || request.deviceId !== legacyDevice)
       throw refuse("session-unavailable", ["deviceId"]);
     return;
   }
@@ -212,22 +212,16 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
   );
 }
 
-function hasSyntheticCreateClaim(dataDir: string, sessionId: string) {
+function hasSyntheticCreateMarker(dataDir: string, sessionId: string) {
   return (
     withManagedLedgerReader(dataDir, (database) =>
       Boolean(
         database
           .prepare(
             `SELECT 1 FROM managed_commands
-             WHERE phase='resolved'
-               AND (
-                 (json_extract(evidence,'$.operation')='create'
-                   AND json_extract(evidence,'$.agyCreateSessionId')=?)
-                 OR session_id='antigravity-create:' || ?
-               )
-             LIMIT 1`,
+             WHERE phase='resolved' AND session_id='antigravity-create:' || ? LIMIT 1`,
           )
-          .get(sessionId, sessionId),
+          .get(sessionId),
       ),
     ) ?? true
   );

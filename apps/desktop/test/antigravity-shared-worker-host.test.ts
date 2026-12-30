@@ -1355,7 +1355,7 @@ it("refuses continuation when the production origin binding is removed", async (
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
 });
 
-it("refuses continuation when origin and synthetic create evidence are both absent", async () => {
+it("retains a safe refusal when origin evidence is absent before the gate", async () => {
   const f = fixture(false, false, undefined, true);
   const created = await f.create();
   await f.finishTurn(created.sessionId);
@@ -1379,7 +1379,7 @@ it("refuses continuation when origin and synthetic create evidence are both abse
     experimentalEnabled: true,
     text: "missing origin",
   });
-  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(refusal).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
 });
 

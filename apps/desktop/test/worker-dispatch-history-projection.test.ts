@@ -230,13 +230,27 @@ it("reads the durable status from the sending lead and strips unverified cards",
 
 it("routes a queue dispatch outcome through the registered settlement root", () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ak-dispatch-projection-settlement-"));
-  const { lead, ledger } = dispatchFixture(dataDir);
+  const worker = { ...lane, agent: "claude-code" as const };
+  const { lead, ledger } = dispatchFixture(dataDir, worker);
+  const store = new ClaudeHostStateStore(dataDir, lead.bootId);
   try {
     const request = { requestId, operation: "queue-add" as const, text: "Settle projection" };
-    ledger.registerTask(lead, lane, request, undefined, request.text.length, undefined)!();
+    ledger.registerTask(lead, worker, request, undefined, request.text.length, undefined)!();
+    const control = claudeWorkerControlInput({
+      ...request,
+      deviceId: lead.deviceId,
+      runtimeBootId: store.bootId,
+      expectedRevision: store.peek(worker.sessionId)?.revision ?? 0,
+    });
+    expect(
+      store.command(worker.sessionId, control, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(control, state, database, worker.sessionId, [], () => request.text),
+      ),
+    ).toMatchObject({ accepted: true });
     ledger.initial(request, { controlOutcome: "accepted" }, "queued");
-    ledger.reconcile();
-    ledger.started(lane.sessionId, requestId, requestId);
+    const workId = store.peek(worker.sessionId)?.work[0]?.id;
+    expect(workId).toEqual(expect.any(String));
+    ledger.started(worker.sessionId, requestId, workId);
     expect(ledger.hasUnknown(leadId, lane.sessionId)).toBe(false);
   } finally {
     ledger.close();

@@ -446,7 +446,7 @@ export function computeInsightsKpis({
   agents,
   previousAgents,
   baselinePoints,
-  providers,
+  providers: _providers,
   localCosts,
   agentFilter,
   today,

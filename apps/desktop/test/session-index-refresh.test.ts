@@ -36,6 +36,7 @@ import {
 
 const cleanup: Array<() => void> = [];
 const antigravityAgent: SessionAgent = "antigravity";
+const openCodeAgents = new Set<SessionAgent>(["opencode"]);
 const nativeChange = vi.hoisted(() => vi.fn<(changes: readonly CatalogSourceChange[]) => void>());
 vi.mock("../../../packages/backend/src/session-catalog-watch", () => ({
   catalogWatchSources: () => [],
@@ -545,21 +546,120 @@ describe("cached directory refresh", () => {
       incompleteSources: f.index.incompleteSources(["workspace"]),
     });
     let last = snapshot();
-    const scan = async () => {
+    const scan = async (expectedInvalidation: "reconcile" | undefined) => {
       await f.index.refresh({ workspaceId: "workspace", force: true });
       await vi.runOnlyPendingTimersAsync();
       const next = snapshot();
-      expect(stream.take(last, 0)).toBe("reconcile");
+      expect(stream.take(last, 0)).toBe(expectedInvalidation);
       const result = stream.reconcile(last, next, false);
       last = next;
       return result;
     };
-    await expect(scan()).resolves.toEqual({ domains: ["catalog"] });
+    await expect(scan("reconcile")).resolves.toEqual({ domains: ["catalog"] });
     expect(last.complete).toBe(false);
-    await expect(scan()).resolves.toBeUndefined();
+    await expect(scan(undefined)).resolves.toBeUndefined();
     unavailable.clear();
-    await expect(scan()).resolves.toEqual({ domains: ["catalog"] });
+    await expect(scan("reconcile")).resolves.toEqual({ domains: ["catalog"] });
     expect(last.complete).toBe(true);
+  });
+
+  it("retries a failed OpenCode source and clears its incomplete notice after recovery", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let available = false;
+    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
+      if (openCodeAgents.has(agent) && !available) throw new Error("OpenCode unavailable");
+      return {
+        sessions: openCodeAgents.has(agent) ? [native(agent, "recovered")] : [],
+        incomplete: false,
+      };
+    });
+    const changed = vi.fn();
+    const f = fixture(list, changed);
+    for (const agent of SESSION_AGENTS) f.store.sync("workspace", agent, []);
+
+    await f.index.refreshSource("workspace", "opencode");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([
+      { workspaceId: "workspace", agent: "opencode" },
+    ]);
+    expect(changed).toHaveBeenCalledOnce();
+
+    available = true;
+    await vi.advanceTimersByTimeAsync(4_949);
+    expect(list).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([]);
+    expect(f.store.list("workspace").map((row) => row.title)).toContain("recovered");
+    await vi.advanceTimersByTimeAsync(50);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start an OpenCode scan from repeated catalog reads", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
+      if (openCodeAgents.has(agent)) throw new Error("OpenCode unavailable");
+      return { sessions: [], incomplete: false };
+    });
+    const f = fixture(list);
+    await f.index.refreshSource("workspace", "opencode");
+    for (let count = 0; count < 20; count++) {
+      f.index.catalogSources(["workspace"]);
+      f.index.incompleteSources(["workspace"]);
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("backs off a persistent OpenCode failure without dropping cached rows", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
+      if (openCodeAgents.has(agent)) throw new Error("OpenCode unavailable");
+      return { sessions: [], incomplete: false };
+    });
+    const f = fixture(list);
+    for (const agent of SESSION_AGENTS) f.store.sync("workspace", agent, []);
+    f.store.sync("workspace", "opencode", [native("opencode", "cached")]);
+
+    await f.index.refreshSource("workspace", "opencode");
+    expect(f.store.list("workspace").map((row) => row.title)).toContain("cached");
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(list).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(f.store.list("workspace").map((row) => row.title)).toContain("cached");
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(list).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([
+      { workspaceId: "workspace", agent: "opencode" },
+    ]);
+  });
+
+  it("serializes OpenCode scans across workspaces through the shared scan tail", async () => {
+    const active = { count: 0, max: 0 };
+    const list = vi.fn(async (agent: SessionAgent) => {
+      if (!openCodeAgents.has(agent)) return { sessions: [], incomplete: false };
+      active.count++;
+      active.max = Math.max(active.max, active.count);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active.count--;
+      throw new Error("OpenCode unavailable");
+    });
+    const f = fixture(list);
+    f.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('other','/fixture/other','Other','healthy',?)",
+      new Date().toISOString(),
+    );
+    await Promise.all([
+      f.index.refreshSource("workspace", "opencode"),
+      f.index.refreshSource("other", "opencode"),
+    ]);
+    expect(active.max).toBe(1);
   });
 
   it("bounds automatic classification retries through real invalidation reads and allows immediate force", async () => {
@@ -722,7 +822,7 @@ describe("cached directory refresh", () => {
     await f.index.refresh({ workspaceId: "workspace", force: true });
     await vi.advanceTimersByTimeAsync(100);
     expect(full).toHaveBeenCalledTimes(1);
-    expect(metadata).toHaveBeenCalledTimes(1);
+    expect(metadata).not.toHaveBeenCalled();
   });
   it("serializes discovery for distinct workspaces and still coalesces queued readers", async () => {
     const waiting = deferred<NativeListing>();

@@ -38,6 +38,14 @@ import { useSessionViewStore } from "./session-view-store";
 import { useWorkerDrawerMotion, type WorkerDrawerSnapshot } from "./useWorkerDrawerMotion";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import {
+  assignedRemovalLead,
+  drawerRemovalTarget,
+  useWorkerRemoval,
+  workerRemovalBlocked,
+  workerRemovalIds,
+  type workerRemovalAliases,
+} from "./worker-removal";
+import {
   isDrawerProviderDisabled,
   type DrawerProviderAccess,
   type WorkerDrawerModel,
@@ -64,6 +72,7 @@ function noop() {}
 
 export function SidebarWorkerDrawer({
   model,
+  removalAliases,
   ready = true,
   sidebarActions,
   access,
@@ -72,7 +81,7 @@ export function SidebarWorkerDrawer({
   workerCandidateSessions,
   dropState,
   dropRefusal,
-  operationBusy,
+  assignmentBusy,
   statusRevision,
   onSelectSession,
   onOpenSettings,
@@ -90,6 +99,7 @@ export function SidebarWorkerDrawer({
   onRequestRemoveWorker,
 }: {
   model: WorkerDrawerModel;
+  removalAliases: ReturnType<typeof workerRemovalAliases>;
   ready?: boolean;
   sidebarActions: (worker: ConversationSessionSummary) => SessionManagementRowMenuProps["sidebar"];
   access?: DrawerProviderAccess;
@@ -98,7 +108,7 @@ export function SidebarWorkerDrawer({
   workerCandidateSessions: ConversationSessionSummary[];
   dropState: "idle" | "valid" | "invalid";
   dropRefusal?: string;
-  operationBusy: boolean;
+  assignmentBusy: boolean;
   statusRevision: number;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: (leadSessionId: string) => void;
@@ -122,6 +132,7 @@ export function SidebarWorkerDrawer({
   const { locale, tr } = useI18n();
   const dialogs = useOptionalAppDialogs();
   const copy = workerDrawerCopy[locale];
+  const { store: workerRemoval, lead: removalForLead } = useWorkerRemoval();
 
   const expanded = useSessionViewStore((state) => state.workerDrawerOpen);
   const savedHeight = useSessionViewStore((state) => state.workerDrawerHeight);
@@ -202,6 +213,11 @@ export function SidebarWorkerDrawer({
 
   const activeLeadId =
     model.kind === "lead" || model.kind === "worker-team" ? model.ownerLead.id : undefined;
+  const removalLeadId =
+    model.kind === "lead" || model.kind === "worker-team"
+      ? assignedRemovalLead(model.ownerLead, model.workers, removalAliases)
+      : undefined;
+  const removalRevision = removalLeadId ? removalForLead(removalLeadId).revision : undefined;
   const activeLeadReadOnly =
     model.kind === "lead" || model.kind === "worker-team" ? model.readOnly : true;
   const recoveryTargets =
@@ -251,7 +267,7 @@ export function SidebarWorkerDrawer({
           model.ownerLead.updated_at ?? "",
           ...model.workers.map((worker) =>
             [
-              worker.id,
+              JSON.stringify(workerRemovalIds(worker, removalAliases).sort()),
               worker.continuation?.status ?? "",
               worker.externalTurn?.status ?? "",
               worker.readState?.status ?? "",
@@ -269,11 +285,14 @@ export function SidebarWorkerDrawer({
     const snapshot = issue();
     const clearRecovery = () => {
       if (!live) return;
+      if (removalLeadId && removalRevision !== undefined)
+        workerRemoval.observeStatus(removalLeadId, removalRevision);
       setLeadStatus((status) =>
         status?.recoveryScope === recoveryScope ? { ...status, recoveryScope: undefined } : status,
       );
     };
-    void requestProjectAgentControl({ operation: "lead-status", sessionId: activeLeadId }).then(
+    const requestedLeadId = removalLeadId ?? activeLeadId;
+    void requestProjectAgentControl({ operation: "lead-status", sessionId: requestedLeadId }).then(
       (value) => {
         if (!live) return;
         if (!value || typeof value !== "object" || !("lead" in value)) return clearRecovery();
@@ -283,6 +302,13 @@ export function SidebarWorkerDrawer({
         const workersMap = new Map(
           lead.workers.map((item) => [item.sessionId, { ...item, retryClock }]),
         );
+        if (removalLeadId && removalRevision !== undefined) {
+          workerRemoval.observeStatus(
+            removalLeadId,
+            removalRevision,
+            lead.sessionId === removalLeadId ? [...workersMap.keys()] : undefined,
+          );
+        }
         setLeadStatus({
           leadId: activeLeadId,
           workers: workersMap,
@@ -300,6 +326,9 @@ export function SidebarWorkerDrawer({
     expanded,
     activeLeadId,
     activeLeadReadOnly,
+    removalLeadId,
+    removalRevision,
+    workerRemoval,
     activeWorkersSignalKey,
     onWorkerDetailsChange,
     statusRevision,
@@ -578,7 +607,7 @@ export function SidebarWorkerDrawer({
   const isEmpty = count === 0;
   const activity =
     !isDisabled && count > 0 ? sessionGroupActivity(displayModel.workers, locale) : undefined;
-  const assignDisabled = isDisabled ? true : !displayModel.canOpenAssign || operationBusy;
+  const assignDisabled = isDisabled ? true : !displayModel.canOpenAssign || assignmentBusy;
   const dropBannerText =
     !isDisabled && displayModel.kind === "candidate" ? copy.makeLeadAndAdd : copy.addAsWorker;
   const locateLead =
@@ -674,6 +703,25 @@ export function SidebarWorkerDrawer({
                     },
                   }
                 : undefined;
+            const removalState = removalLeadId ? removalForLead(removalLeadId) : undefined;
+            const removalIds = workerRemovalIds(worker, removalAliases);
+            const removal =
+              removalState && removalIds.map((id) => removalState.active.get(id)).find(Boolean);
+            const target =
+              removalLeadId && removalState
+                ? drawerRemovalTarget(removalState, removalLeadId, worker, removalAliases)
+                : undefined;
+            const removeDisabled =
+              !target ||
+              !removalState ||
+              workerRemovalBlocked(removalState, target.workerId, target.revision);
+            const ambiguousRemoval =
+              !target && removalIds.some((id) => removalState?.status?.members.has(id));
+            const retryRemoval =
+              !bodyExiting &&
+              !removal &&
+              removeDisabled &&
+              (removalState?.statusFailed === true || ambiguousRemoval);
             return (
               <SidebarWorkerRow
                 key={worker.id}
@@ -687,7 +735,13 @@ export function SidebarWorkerDrawer({
                 providerDisabled={bodyModel.providerDisabled}
                 exiting={bodyExiting}
                 access={access}
-                busy={!bodyExiting && (operationBusy || stoppingWorkerId === worker.id)}
+                busy={
+                  !bodyExiting &&
+                  (assignmentBusy || stoppingWorkerId === worker.id || removal !== undefined)
+                }
+                removing={!bodyExiting && removal === "removing"}
+                removeDisabled={removeDisabled}
+                onRetryRemove={retryRemoval ? refreshWorkerStatus : undefined}
                 onSelect={bodyExiting ? noop : () => onSelectSession(worker.id)}
                 onStop={
                   bodyExiting
@@ -890,6 +944,7 @@ export function SidebarWorkerDrawer({
         <SessionWorkerAssignmentDialog
           session={model.ownerLead}
           sessions={workerCandidateSessions}
+          removalAliases={removalAliases}
           onClose={() => setAssignOpen(false)}
           onChanged={() => {
             void onChanged();

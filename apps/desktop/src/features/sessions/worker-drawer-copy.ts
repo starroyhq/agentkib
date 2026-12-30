@@ -17,6 +17,7 @@ export interface WorkerDrawerCopy {
   firstAssignTitle: string;
   leadWorkersCountLabel: (count: number) => string;
   workerUnavailable: string;
+  removingWorker: string;
   lastReported: (time: string) => string;
 }
 
@@ -38,6 +39,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "设为项目 Agent",
     leadWorkersCountLabel: (count) => `${count} 个 Worker`,
     workerUnavailable: "状态未知",
+    removingWorker: "正在移出",
     lastReported: (time) => `${time} 汇报`,
   },
   "zh-Hant": {
@@ -57,6 +59,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "設為專案 Agent",
     leadWorkersCountLabel: (count) => `${count} 個 Worker`,
     workerUnavailable: "狀態未知",
+    removingWorker: "正在移出",
     lastReported: (time) => `${time} 回報`,
   },
   "ja-JP": {
@@ -77,6 +80,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "プロジェクト Agent にする",
     leadWorkersCountLabel: (count) => `ワーカー ${count} 件`,
     workerUnavailable: "状態不明",
+    removingWorker: "外しています",
     lastReported: (time) => `${time} に報告`,
   },
   "en-US": {
@@ -97,6 +101,7 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     firstAssignTitle: "Make Project Agent",
     leadWorkersCountLabel: (count) => `${count} ${count === 1 ? "Worker" : "Workers"}`,
     workerUnavailable: "Status unknown",
+    removingWorker: "Removing",
     lastReported: (time) => `Reported ${time}`,
   },
 };

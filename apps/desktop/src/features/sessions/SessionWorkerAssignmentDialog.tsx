@@ -51,7 +51,13 @@ import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { refreshConversationCatalog } from "./conversation-catalog";
 import { worktreeLabel } from "./session-labels";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
-import { useWorkerRemoval, workerRemovalBlocked } from "./worker-removal";
+import {
+  assignedRemovalLead,
+  useWorkerRemoval,
+  workerRemovalAliases,
+  workerRemovalBlocked,
+  workerRemovalIds,
+} from "./worker-removal";
 
 type Candidate = {
   sessionId: string;
@@ -62,6 +68,7 @@ type Candidate = {
 
 type AssignmentOptions = {
   removalRevision: number;
+  sessionId: string;
   capable: boolean;
   remaining: number;
   reason?: string | null;
@@ -100,6 +107,7 @@ async function assignmentOptions(
     throw new Error("invalid-lead-assignment-options");
   const { capable, remaining, reason, eligibility, candidates } = value as AssignmentOptions;
   return {
+    sessionId,
     removalRevision,
     capable,
     remaining,
@@ -201,6 +209,7 @@ async function readFreshCatalogSessions(): Promise<ConversationSessionSummary[]>
 type WorkerAssignmentDialogProps = {
   session: ConversationSessionSummary;
   sessions: ConversationSessionSummary[];
+  removalAliases?: ReturnType<typeof workerRemovalAliases>;
   onClose: () => void;
   onChanged?: () => void;
   onConnectTerminal?: () => void;
@@ -218,6 +227,7 @@ export function SessionWorkerAssignmentDialog(props: WorkerAssignmentDialogProps
 function WorkerAssignmentDialog({
   session,
   sessions,
+  removalAliases,
   scope,
   onClose,
   onChanged,
@@ -289,7 +299,14 @@ function WorkerAssignmentDialog({
   const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
   const { store: removal, lead: removalForLead } = useWorkerRemoval();
-  const removalSnapshot = removalForLead(session.id);
+  const aliasesById = useMemo(
+    () => removalAliases ?? workerRemovalAliases(sessions),
+    [removalAliases, sessions],
+  );
+  const actualLeadId = assignedRemovalLead(session, sessions, aliasesById);
+  const optionsLeadId = actualLeadId ?? session.id;
+  const removalSnapshot = removalForLead(optionsLeadId);
+  const latestAssigned = useRef<ReadonlyMap<string, string>>(new Map());
   const removalRevision = removalSnapshot.revision;
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
@@ -322,8 +339,7 @@ function WorkerAssignmentDialog({
     | undefined
   >(undefined);
   const candidateRows = useMemo(() => {
-    const leadIds = new Set([session.id, ...(session.indexedSessionIds ?? [])]);
-    const usedIds = new Set([...leadIds, ...sessions.map((row) => row.id)]);
+    const leadIds = new Set(workerRemovalIds(session, aliasesById));
     const rows: { row: ConversationSessionSummary; aliases: string[] }[] = [];
     for (const row of sessions) {
       if (row.remote || row.sidechain || leadIds.has(row.id) || disabled.has(row.agent)) continue;
@@ -336,15 +352,11 @@ function WorkerAssignmentDialog({
         (row.archived || row.availability !== "readable" || rowProjectAgent?.worker !== true)
       )
         continue;
-      const aliases = (row.indexedSessionIds ?? []).filter((id) => {
-        if (usedIds.has(id)) return false;
-        usedIds.add(id);
-        return true;
-      });
+      const aliases = workerRemovalIds(row, aliasesById).slice(1);
       rows.push({ row, aliases });
     }
     return rows;
-  }, [disabled, session.id, session.indexedSessionIds, sessions]);
+  }, [aliasesById, disabled, session, sessions]);
   // The same set of IDs can be republished with updated titles or in a different order.
   const candidateKey = JSON.stringify(
     candidateRows.flatMap(({ row, aliases }) => [row.id, ...aliases]).sort(),
@@ -372,7 +384,7 @@ function WorkerAssignmentDialog({
       row.orchestration?.role ?? null,
     ]),
   );
-  const requestKey = JSON.stringify([scopeKey, candidateStateKey, removalRevision]);
+  const requestKey = JSON.stringify([scopeKey, candidateStateKey, optionsLeadId, removalRevision]);
   const [readInstance, setReadInstance] = useState(() => ({
     key: requestKey,
     id: 1,
@@ -390,7 +402,7 @@ function WorkerAssignmentDialog({
       ? response
       : undefined;
   const result = currentResponse?.value;
-  const options = result ?? previous;
+  const options = result ?? (previous?.sessionId === optionsLeadId ? previous : undefined);
   const readFailure = result === null ? currentResponse?.failure : undefined;
   const readFailed = result === null;
   const initialLoading = result === undefined && !options;
@@ -418,7 +430,7 @@ function WorkerAssignmentDialog({
       while (true) {
         try {
           return {
-            value: await assignmentOptions(bridge, session.id, candidateIds, removalRevision),
+            value: await assignmentOptions(bridge, optionsLeadId, candidateIds, removalRevision),
           };
         } catch (error) {
           // Failure code, retry policy, and recovery kind do not depend on UI locale;
@@ -496,6 +508,7 @@ function WorkerAssignmentDialog({
     busy,
     candidateKey,
     currentRead.id,
+    optionsLeadId,
     requestKey,
     removalRevision,
     revokeTrustAuthorization,
@@ -536,7 +549,7 @@ function WorkerAssignmentDialog({
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
     try {
-      const command = { ...params, sessionId: session.id };
+      const command = { sessionId: session.id, ...params };
       const workspaceResumeTickets = resumeSessions.length
         ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
             { ...command, operation: "lead-assign-workers" },
@@ -546,12 +559,17 @@ function WorkerAssignmentDialog({
           )
         : undefined;
       if (!stillCurrent() || (resumeSessions.length && !workspaceResumeTickets)) return;
-      if (
-        attemptedWorkers.some((id) =>
-          workerRemovalBlocked(removal.getLead(session.id), id, options?.removalRevision),
-        )
-      )
-        return;
+      const currentRemoval = removal.getLead(optionsLeadId);
+      const blocked = attemptedWorkers.some((id) => {
+        const row = sessions.find((candidate) => candidate.id === id);
+        return (
+          !row ||
+          workerRemovalIds(row, aliasesById).some((target) =>
+            workerRemovalBlocked(currentRemoval, target, options?.removalRevision ?? 0),
+          )
+        );
+      });
+      if (blocked) return;
       // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.
       pending.current = undefined;
       settledReadRef.current = undefined;
@@ -589,9 +607,10 @@ function WorkerAssignmentDialog({
   }
 
   async function remove(workerId: string, candidate: Candidate, title: string) {
+    if (!actualLeadId || !options) return;
     await removal.run({
-      leadId: session.id,
-      workerId,
+      leadId: actualLeadId,
+      workerId: candidate.sessionId,
       confirm: () =>
         dialogs.confirm({
           title: management.removeWorker,
@@ -599,14 +618,22 @@ function WorkerAssignmentDialog({
           confirmLabel: management.removeWorker,
           cancelLabel: management.cancel,
         }),
-      canSubmit: () => dialogOpenRef.current && requestScope.current === scopeKey,
+      canSubmit: () => {
+        if (!dialogOpenRef.current) return false;
+        const valid =
+          requestScope.current === scopeKey &&
+          latestAssigned.current.get(workerId) ===
+            JSON.stringify([actualLeadId, candidate.sessionId]);
+        if (!valid) reload();
+        return valid;
+      },
       submit: (invalidateCandidates) =>
         change(
-          { operation: "lead-worker-remove", worker: candidate.sessionId },
+          { operation: "lead-worker-remove", sessionId: actualLeadId, worker: candidate.sessionId },
           [],
           invalidateCandidates,
         ),
-      candidateRevision: options?.removalRevision,
+      candidateRevision: options.removalRevision,
     });
   }
 
@@ -780,21 +807,40 @@ function WorkerAssignmentDialog({
     options?.candidates.map((candidate) => [candidate.sessionId, candidate]),
   );
   const candidates = candidateRows.map(({ row, aliases }) => {
+    const ids = [row.id, ...new Set(aliases)];
     const canonical = statuses.get(row.id);
-    // An older assignment can reference an indexed ID. Keep it for removing that assignment.
-    const linked = aliases.map((id) => statuses.get(id)).find(hasAssignmentRole);
-    const candidate = hasAssignmentRole(canonical) ? canonical : (linked ?? canonical);
-    return { row, candidate };
+    const linked = ids.flatMap((id) => statuses.get(id) ?? []).filter(hasAssignmentRole);
+    const assigned = linked.filter((candidate) => candidate?.assigned === true);
+    // Multiple advertised assignments do not prove which one this row represents.
+    const candidate =
+      assigned.length > 1
+        ? undefined
+        : (assigned[0] ?? (hasAssignmentRole(canonical) ? canonical : (linked[0] ?? canonical)));
+    const removalBlocked = ids.some((id) =>
+      workerRemovalBlocked(removalSnapshot, id, options?.removalRevision ?? 0),
+    );
+    return { row, candidate, removalBlocked };
   });
+  useLayoutEffect(() => {
+    latestAssigned.current = new Map(
+      actualLeadId && !readFailed
+        ? candidates.flatMap(({ row, candidate }) =>
+            candidate?.assigned
+              ? [[row.id, JSON.stringify([actualLeadId, candidate.sessionId])] as const]
+              : [],
+          )
+        : [],
+    );
+  }, [actualLeadId, candidates, readFailed]);
   const resumeCandidates = candidates.filter(({ candidate }) =>
     isWorkspaceResumeRefusal(candidateReasonOf(candidate)),
   );
   const eligible = new Set(
     candidates
       .filter(
-        ({ row, candidate }) =>
+        ({ candidate, removalBlocked }) =>
           candidate &&
-          !workerRemovalBlocked(removalSnapshot, row.id, options?.removalRevision) &&
+          !removalBlocked &&
           !candidate.assigned &&
           (!candidateReasonOf(candidate) || isWorkspaceResumeRefusal(candidateReasonOf(candidate))),
       )
@@ -1176,7 +1222,7 @@ function WorkerAssignmentDialog({
               )}
               {displayedCandidates.length > 0 && (
                 <div className="max-h-[50vh] space-y-1 overflow-y-auto">
-                  {displayedCandidates.map(({ row, candidate }) => {
+                  {displayedCandidates.map(({ row, candidate, removalBlocked }) => {
                     const title = displaySessionTitle(row.title, tr);
                     const checked = candidate?.assigned === true || workers.includes(row.id);
                     const candidateReason = candidateReasonOf(candidate);
@@ -1211,7 +1257,8 @@ function WorkerAssignmentDialog({
                             !candidate ||
                             busy ||
                             rowBlocked ||
-                            workerRemovalBlocked(removalSnapshot, row.id, options?.removalRevision)
+                            removalBlocked ||
+                            (candidate.assigned === true && (!actualLeadId || readFailed))
                           }
                           onClick={() => {
                             if (!candidate) return;

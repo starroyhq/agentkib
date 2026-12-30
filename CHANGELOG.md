@@ -7,6 +7,8 @@
 - **Antigravity shallow support**: the strict private path has verified launch, session creation, continuation, refusal, preservation, and evidence-proof stages. Physical identity mismatches are refused before a native prompt is written.
 - **Submitted intent snapshots**: if a managed submission cannot be resolved because its process exits unexpectedly, AgentKib preserves the original submitted intent and keeps it queryable. The intent is not resent automatically.
 - **Terminal outcome reconciliation**: an unexpected process exit or missing terminal evidence is no longer reported as completed, and a cancellation with an unresolved successor is not reported as cancelled. Result, receipt, and ledger settlement states stay synchronized, while unresolved outcomes remain withheld for review.
+- **Completion evidence binding**: a completed row is immune to reconciliation only when its completion observation, terminal witness, submitted-intent snapshot, and result identity are all present and agree. Missing or self-asserted terminal evidence is downgraded to withheld.
+- **Lease-generation binding**: shared-slot completions must match the current active `leaseEpoch`, slot, binding host, and host instance. A late terminal from a retired owner cannot settle the next owner’s turn, while already verified historical receipts remain replayable.
 - **Unknown send outcomes**: when AgentKib cannot prove whether a send was accepted, it keeps the original draft, request context, and receipt evidence for review instead of retrying automatically. Incomplete or mismatched receipts do not settle the request.
 - **Retired shared history**: verified persisted Antigravity history can be read after a shared owner retires, while unverifiable history fails closed.
 - **Queue and receipt protection**: receipt identity and runtime generation stay bound to the original request, preventing stale results from settling another attempt.
@@ -21,6 +23,8 @@
 
 - **Antigravity 浅支持**：严格私有路径已完成启动、建会话、续聊、拒绝、保全和证据证明六阶段验收。物理身份不匹配会在写入原生 prompt 前被拒绝。
 - **提交意图快照**：托管提交因进程异常退出而无法确认结果时，AgentKib 会保留原始提交意图并支持查询，不会自动重发。
+- **完成证据绑定**：只有完成观察、终态见证、提交意图快照和结果身份都存在且一致时，已完成行才会免于重核降级。缺失证据或仅自称完成的回执会降级为待核。
+- **租约代次绑定**：共享槽完成必须匹配当前有效的 `leaseEpoch`、槽位、绑定主机和宿主实例。已退租 owner 的迟到终态不能结算下一 owner 的轮次，已经核实的历史回执仍可回放。
 - **发送结果未知时保全**：AgentKib 无法证明发送是否受理时，会保留原稿、请求上下文和回执证据供复核，不会自动重发。不完整或错配的回执不会结清请求。
 - **共享 owner 退出后的历史**：共享 owner 退出后，已核实的持久化 Antigravity 历史仍可读取，无法核实的历史会保持拒绝并安全收束。
 - **队列与回执保护**：回执身份和运行代次继续绑定原请求，过期结果不会结清另一笔尝试。
@@ -35,6 +39,8 @@
 
 - **Antigravity 淺支援**：嚴格私有路徑已完成啟動、建立對話、續聊、拒絕、保全與證據證明六階段驗收。實體身分不符會在寫入原生 prompt 前被拒絕。
 - **提交意圖快照**：託管提交因程序異常退出而無法確認結果時，AgentKib 會保留原始提交意圖並支援查詢，不會自動重送。
+- **完成證據綁定**：只有完成觀察、終態見證、提交意圖快照與結果身分都存在且一致時，已完成行才會免於重核降級。缺少證據或僅自稱完成的回執會降級為待核。
+- **租約代次綁定**：共享槽完成必須匹配目前有效的 `leaseEpoch`、槽位、綁定主機與主機實例。已退租 owner 的遲到終態不能結算下一 owner 的回合，已核實的歷史回執仍可回放。
 - **終態回執同步**：程序異常退出或缺少終態證據時，不再誤報為已完成；帶有未決後繼的取消也不會誤報為已取消。結果、回執與帳本結算三層保持同步，未決結果繼續保留並等待複核。
 - **傳送結果未知時保全**：AgentKib 無法證明傳送是否受理時，會保留原稿、請求上下文與回執證據供複核，不會自動重送。不完整或錯配的回執不會結清請求。
 - **共享 owner 退出後的歷史**：共享 owner 退出後，已核實的持久化 Antigravity 歷史仍可讀取，無法核實的歷史會拒絕並安全收束。
@@ -50,6 +56,8 @@
 
 - **Antigravity の浅いサポート**：厳格なプライベート経路で、起動、セッション作成、継続、拒否、保全、証拠確認の6段階を検証しました。物理 ID が一致しない場合は、ネイティブ prompt を書き込む前に拒否します。
 - **送信意図スナップショット**：管理対象の送信がプロセスの異常終了によって確定できない場合、AgentKib は元の送信意図を保持して照会できるようにします。意図を自動的に再送信することはありません。
+- **完了証拠のバインディング**：完了観測、終端 witness、送信意図スナップショット、結果の ID がすべて存在し一致する場合に限り、完了済みの行を再照合で降格しません。証拠がない、または完了を自己申告しただけのレシートは保留に降格します。
+- **リース世代のバインディング**：共有スロットの完了には、現在 active な `leaseEpoch`、スロット、バインドホスト、ホストインスタンスの一致が必要です。退役した owner の遅延終端が次の owner のターンを確定することはなく、確認済みの過去レシートは再生できます。
 - **終端結果の整合**：プロセスが異常終了した場合や終端の証拠がない場合に、完了と誤って報告しなくなりました。未解決の後続処理があるキャンセルも、キャンセル済みとは報告しません。結果、レシート、台帳の決済状態を同期し、未解決の結果は確認のため保留します。
 - **送信結果が不明な場合の保全**：送信が受理されたか確認できない場合、AgentKib は元の下書き、リクエストの文脈、レシートの証拠を保持し、自動再送しません。不完全または不一致のレシートは要求を確定しません。
 - **共有 owner 終了後の履歴**：共有 owner の終了後も、検証済みの永続化された Antigravity 履歴を読み取れます。検証できない履歴は fail-closed で扱います。

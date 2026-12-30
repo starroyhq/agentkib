@@ -28,6 +28,10 @@ On first opening an existing ledger after upgrading, AgentKib adds the new priva
 
 Terminal outcomes now require matching completion evidence. If a managed process exits before that evidence is available, or cancellation has an unresolved successor, the result remains withheld for review instead of being reported as completed or cancelled; the result, receipt, and ledger settlement states are updated together.
 
+A completed ledger row is protected from later reconciliation only when its completion observation, terminal witness, submitted-intent snapshot, and result identity are all present and agree. The row, result/receipt, terminal evidence, snapshot, and current binding are cross-checked. Missing or mismatched fields remain withheld.
+
+For shared slots, a completion must also match the current active lease epoch, slot, binding host, and host instance. A late terminal from a retired owner cannot settle a later owner’s turn. Already verified historical receipts remain readable after a later lease retirement.
+
 When a send result is unknown, AgentKib keeps the original draft and request evidence for review and does not automatically resend it. Check the original conversation or receipt before issuing a new instruction.
 
 The strict private Antigravity path was accepted with the external Antigravity app not holding the same owner. Shared coexistence is a separate acceptance path and is not implied by the private proof. A real CLI cold attach whose database or WAL changes during verification remains an unproven window. If an external owner is present, wait for that owner to release the source or use the separately accepted shared path.
@@ -364,6 +368,10 @@ If an update fails, record the installed version, target version, operating syst
 升级后首次打开现有账本时，AgentKib 会自动补齐新的私有托管命令列。缺少提交意图快照的旧行会保持 fail-closed，不会从当前输入区补造，也不会自动重放。
 
 终态现在必须有匹配的完成证据。托管进程在证据到齐前退出，或取消仍有未决后继时，结果会保留并等待复核，不会误报为已完成或已取消；结果、回执和账本结算状态会一起更新。
+
+账本已完成行只有在完成观察、终态见证、提交意图快照和结果身份全部存在且一致时，才会免于后续重核降级。账本行、结果/回执、终态证据、快照和当前绑定会交叉核对，字段缺失或错配时继续保留待核。
+
+共享槽的完成还必须匹配当前有效的租约代次、槽位、绑定主机和宿主实例。已退租 owner 的迟到终态不能结算后续 owner 的轮次，已经核实的历史回执在后续租约退租后仍可读取。
 
 发送结果未知时，AgentKib 会保留原稿和请求证据供复核，不会自动重发。请先检查原会话或回执，再发出新的指令。
 

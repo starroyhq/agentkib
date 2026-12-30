@@ -3560,6 +3560,70 @@ it("opens the cold slot source read-only", async () => {
   expect(writeAttempts.every((attempt) => attempt.endsWith(":denied"))).toBe(true);
 });
 
+it("reads an active shared slot through a fenced local projection when no AgentKib owner is resident", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const frameCount = f.writes.length;
+  const ledgerBefore = (() => {
+    const database = openManagedLedger(f.data, true)!;
+    try {
+      return database
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      database.close();
+    }
+  })();
+
+  // The slot remains owned by the external AGY process. AgentKib loses its
+  // in-memory owner, so the production history reader must use the proof-gated
+  // local path without creating an ACP owner or sending a frame.
+  f.dropSharedOwner();
+
+  const page = await f.readers.events({ sessionId, limit: 10 });
+  expect(page.events).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "user-message", content: "Synthetic first turn" }),
+      expect.objectContaining({ kind: "agent-message", content: "Synthetic reply" }),
+    ]),
+  );
+  expect(f.writes).toHaveLength(frameCount);
+  const ledgerAfter = (() => {
+    const database = openManagedLedger(f.data, true)!;
+    try {
+      return database
+        .prepare(
+          "SELECT request_id,phase,result,evidence FROM managed_commands ORDER BY request_id",
+        )
+        .all();
+    } finally {
+      database.close();
+    }
+  })();
+  expect(ledgerAfter).toEqual(ledgerBefore);
+});
+
+it("keeps an active local projection fenced when its origin proof is missing", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const database = new DatabaseSync(f.ledgerFile);
+  try {
+    database.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(sessionId);
+  } finally {
+    database.close();
+  }
+  f.dropSharedOwner();
+
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "control-outcome-unconfirmed",
+  );
+  expect(f.writes).toHaveLength(3);
+});
+
 it("withholds an unproven shared turn after a real host restart", async () => {
   const f = fixture();
   const { sessionId } = await f.create();

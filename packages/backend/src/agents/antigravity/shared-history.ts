@@ -126,12 +126,21 @@ export function sharedAntigravityHistory(
     cursor: string | null,
     limit: number,
     workspace?: string,
+    allowActiveWithoutOwner = false,
   ) => {
     if (!workspace) throw new Error("session-unavailable");
     const initial = source(nativeId, workspace);
     assertNoPendingAntigravityRepair(dataDir, initial.binding.sessionId);
     const lease = readSharedSlotLease(dataDir, authBase);
-    if (!lease || lease.state !== "retired" || lease.slotId !== initial.binding.slotId) {
+    // A slot can remain physically owned by the external Antigravity app while
+    // AgentKib has no resident ACP owner.  The history path is still safe to
+    // read when all of the evidence below is stable.  This branch never starts
+    // an owner or sends a control frame.  Retired slots use the same proof.
+    if (
+      !lease ||
+      (!allowActiveWithoutOwner && lease.state !== "retired") ||
+      lease.slotId !== initial.binding.slotId
+    ) {
       throw new Error("control-outcome-unconfirmed");
     }
     for (const neighbor of readActiveAntigravitySlotBindings(dataDir, initial.binding)) {
@@ -197,9 +206,14 @@ export function sharedAntigravityHistory(
   });
   return {
     coldEvents,
-    coldDocument(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
+    coldDocument(
+      id: string,
+      summary: Parameters<typeof finishDocument>[0],
+      workspace: string,
+      allowActiveWithoutOwner = false,
+    ) {
       return readEventDocument(summary, (cursor, limit) =>
-        coldEvents(id, cursor, limit, workspace),
+        coldEvents(id, cursor, limit, workspace, allowActiveWithoutOwner),
       );
     },
     async events(nativeId: string, cursor: string | null, limit: number, workspace?: string) {
@@ -214,7 +228,7 @@ export function sharedAntigravityHistory(
         launchRevision,
       };
       const owner = antigravitySharedProcess(options, "existing");
-      if (!owner) return coldEvents(nativeId, cursor, limit, workspace);
+      if (!owner) return coldEvents(nativeId, cursor, limit, workspace, true);
       return paging.readEvents(nativeId, cursor, limit, workspace);
     },
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
@@ -231,7 +245,7 @@ export function sharedAntigravityHistory(
       );
       if (!existing)
         return readEventDocument(summary, (cursor, limit) =>
-          coldEvents(id, cursor, limit, workspace),
+          coldEvents(id, cursor, limit, workspace, true),
         );
       const deadline = performance.now() + 15_000;
       const { updates } = await replay(id, deadline, workspace);

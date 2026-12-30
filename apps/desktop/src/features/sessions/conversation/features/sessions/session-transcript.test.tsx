@@ -262,7 +262,7 @@ describe("production transcript identity", () => {
     expect(marker).toHaveTextContent("Completed");
   });
 
-  it.each(["idle", "running", "awaiting-approval"] as const)(
+  it.each(["idle", "running", "paused"] as const)(
     "keeps an accepted queue confirmation accessible but invisible in %s",
     (status) => {
       render(

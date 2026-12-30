@@ -1811,10 +1811,11 @@ export class OrchestrationService {
         });
         if (!report) return this.#finishUsageHold(leadId);
         const started = performance.now();
+        let currentReport = report;
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          leadReportPauseAllows(current, report, this.#readyUsageHolds.has(leadId)) &&
-          (briefing || this.#assignedReport(current, report));
+          leadReportPauseAllows(current, currentReport, this.#readyUsageHolds.has(leadId)) &&
+          (briefing || this.#assignedReport(current, currentReport));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
             const provider = sessionProviderDeclaration(this.lanes.session(leadId)?.agent);
@@ -1854,10 +1855,10 @@ export class OrchestrationService {
             this.#closed ||
             !this.#enabledLead(leadId) ||
             !current ||
-            !this.registry.ownsReportVersion(lead, report, undefined, true) ||
+            !this.registry.ownsReportVersion(lead, currentReport, undefined, true) ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
-            !this.#enabledReport(current, report)
+            !this.#enabledReport(current, currentReport)
           )
             return false;
           const hold = usageHold();
@@ -1891,6 +1892,7 @@ export class OrchestrationService {
           attempt = this.registry.beginReportAttempt(lead, report);
           if (!attempt) return;
           attemptedReport = attempt.report;
+          currentReport = attemptedReport;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, attemptedReport);
           const boundary = reportDeliveryBoundary(

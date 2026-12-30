@@ -1482,14 +1482,8 @@
       "packages/backend/src/agents/claude/claude-reconciliation-state.ts",
       "packages/backend/src/agents/claude/claude-writer-cleanup.ts"
     ],
-    [
-      "packages/backend/src/cursor-native-import.ts",
-      "packages/backend/src/handoff-read-tasks.ts"
-    ],
-    [
-      "packages/backend/src/mcp-oauth.ts",
-      "packages/backend/src/mcp.ts"
-    ],
+    ["packages/backend/src/cursor-native-import.ts", "packages/backend/src/handoff-read-tasks.ts"],
+    ["packages/backend/src/mcp-oauth.ts", "packages/backend/src/mcp.ts"],
     [
       "packages/backend/src/orchestration-registry.ts",
       "packages/backend/src/orchestration-report-content.ts",

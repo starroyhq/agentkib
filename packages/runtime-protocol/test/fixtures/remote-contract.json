@@ -118,6 +118,12 @@
     "beforeAdmissionRetry": {
       "lead": { "workers": [{ "sessionId": "example-worker", "status": "unavailable" }] }
     },
+    "withTerminalReportPause": {
+      "request": { "operation": "pause", "terminalReportPauseVersion": 1 },
+      "checking": { "lead": { "sessionId": "example-lead", "paused": true, "reason": "user-paused", "terminalReportPause": "checking" } },
+      "confirmed": { "lead": { "sessionId": "example-lead", "paused": true, "reason": "user-paused", "terminalReportPause": "confirmed" } },
+      "withoutVerification": { "lead": { "sessionId": "example-lead", "paused": true, "reason": "user-paused" } }
+    },
     "withReportWait": {
       "lead": { "sessionId": "example-lead", "reportWait": { "count": 2, "since": 1796370000000 } }
     },

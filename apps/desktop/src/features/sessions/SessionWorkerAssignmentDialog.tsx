@@ -10,6 +10,7 @@ import {
   isWorkspaceResumeRefusal,
   projectAgentCopy,
   projectAgentReasonPhrase,
+  projectAgentWorkerEligibilityReason,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
   subscribeSessionForegroundRefresh,
@@ -124,11 +125,8 @@ async function assignmentOptions(
 
 function candidateReasonOf(candidate: Candidate | undefined): string | null {
   if (!candidate || candidate.assigned) return null;
-  if (candidate.eligibility) {
-    return candidate.eligibility.availability.available
-      ? null
-      : candidate.eligibility.availability.reason;
-  }
+  const eligibilityReason = projectAgentWorkerEligibilityReason(candidate.eligibility);
+  if (candidate.eligibility) return eligibilityReason ?? null;
   return candidate.reason ?? null;
 }
 

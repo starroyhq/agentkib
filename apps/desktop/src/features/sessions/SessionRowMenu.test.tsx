@@ -2954,6 +2954,8 @@ describe("a session row's menu on the desktop", () => {
       { ...summary("devin"), id: "w-devin", title: "Devin Worker" },
       { ...summary("codex"), id: "w-busy", title: "Busy Codex" },
       { ...summary("antigravity"), id: "w-off", title: "Disabled AG" },
+      { ...summary("codex"), id: "w-unsupported", title: "Unsupported Worker" },
+      { ...summary("codex"), id: "w-outcome", title: "Unconfirmed Worker" },
       { ...summary("codex"), id: "w-ok", title: "Ready Codex" },
     ];
     claudeRequest
@@ -3000,6 +3002,24 @@ describe("a session row's menu on the desktop", () => {
               executionSide: null,
               actions: {},
               availability: { available: false, reason: "antigravity-acp-disabled" },
+            },
+          },
+          {
+            sessionId: "w-unsupported",
+            reason: "worker-agent-unsupported",
+            eligibility: {
+              executionSide: null,
+              actions: {},
+              availability: { available: false, reason: "worker-agent-unsupported" },
+            },
+          },
+          {
+            sessionId: "w-outcome",
+            reason: "control-outcome-unconfirmed",
+            eligibility: {
+              executionSide: "agentkib",
+              actions: {},
+              availability: { available: false, reason: "control-outcome-unconfirmed" },
             },
           },
           {
@@ -3051,6 +3071,26 @@ describe("a session row's menu on the desktop", () => {
     expect(
       within(within(dialog).getByRole("button", { name: "Disabled AG" })).getByText("View only"),
     ).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("button", { name: "Unsupported Worker" })).getByText(
+        "Role unavailable",
+      ),
+    ).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("button", { name: "Unconfirmed Worker" })).getByText(
+        "Outcome unconfirmed",
+      ),
+    ).toBeVisible();
+    for (const name of [
+      "Terminal Claude",
+      "Devin Worker",
+      "Busy Codex",
+      "Disabled AG",
+      "Unsupported Worker",
+      "Unconfirmed Worker",
+    ]) {
+      expect(within(dialog).getByRole("button", { name })).toBeDisabled();
+    }
 
     await user.click(within(dialog).getByRole("button", { name: "Ready Codex" }));
     await user.click(within(dialog).getByRole("button", { name: "Assign" }));

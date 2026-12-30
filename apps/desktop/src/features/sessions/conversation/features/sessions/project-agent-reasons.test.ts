@@ -4,10 +4,37 @@ import {
   projectAgentReasonPhrase,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
+  projectAgentWorkerEligibilityReason,
 } from "@agentkib/session-ui";
 import { ApiError } from "@agentkib/web-client";
 
 describe("project-agent-reasons Devin workspace trust codes", () => {
+  it("keeps M1 refusal aliases explainable and reads only live availability", () => {
+    expect(projectAgentReasonPhrase("en-US", "workerAgentUnsupported")).toBe("Role unavailable");
+    expect(projectAgentReasonPhrase("en-US", "sessionOpenElsewhere")).toBe("In use");
+    expect(projectAgentReasonPhrase("en-US", "sessionWorkspaceMismatch")).toBe(
+      "Workspace mismatch",
+    );
+    expect(projectAgentReasonPhrase("en-US", "sessionUnavailable")).toBe("Disconnected");
+    expect(projectAgentReasonPhrase("en-US", "controlOutcomeUnconfirmed")).toBe(
+      "Outcome unconfirmed",
+    );
+    expect(
+      projectAgentWorkerEligibilityReason({
+        executionSide: "agentkib",
+        actions: { send: true },
+        availability: { available: false, reason: "session-unavailable" },
+      }),
+    ).toBe("session-unavailable");
+    expect(
+      projectAgentWorkerEligibilityReason({
+        executionSide: "agentkib",
+        actions: { send: true },
+        availability: { available: true },
+      }),
+    ).toBeUndefined();
+  });
+
   it.each([
     ["zh-CN", "Devin 未信任这个项目目录", "无法确认 Devin 的工作区信任"],
     ["zh-Hant", "Devin 未信任這個專案目錄", "無法確認 Devin 的工作區信任"],

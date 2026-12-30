@@ -4,6 +4,7 @@ import {
   isWorkspaceResumeRefusal,
   projectAgentCopy,
   projectAgentReasonPhrase,
+  projectAgentWorkerEligibilityReason,
 } from "@agentkib/session-ui";
 import type {
   ProjectAgentLeadEligibility,
@@ -71,11 +72,8 @@ const COLLAPSED_HOVER_EXPAND_MS = 350;
 
 function candidateReasonOf(candidate: AssignmentOptionCandidate | undefined): string | null {
   if (!candidate || candidate.assigned) return null;
-  if (candidate.eligibility) {
-    return candidate.eligibility.availability.available
-      ? null
-      : candidate.eligibility.availability.reason;
-  }
+  const eligibilityReason = projectAgentWorkerEligibilityReason(candidate.eligibility);
+  if (candidate.eligibility) return eligibilityReason ?? null;
   return candidate.reason ?? null;
 }
 

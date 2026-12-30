@@ -2078,7 +2078,6 @@ export class OrchestrationService {
       call: (name, input, callerWait) => this.call(sessionId, name, input, { callerWait }),
     }));
   }
-
   async close(): Promise<void> {
     this.#closed = true;
     clearInterval(this.#catchUp);
@@ -2091,14 +2090,11 @@ export class OrchestrationService {
     this.#endedUsageHolds.clear();
     await this.#endpoints.close();
   }
-
   // ---- tools -------------------------------------------------------------------------------
-
   /** The tools of a lead's endpoint; deciding approvals and answers only where it may. */
   tools(scope: Pick<LeadScope, "approvals" | "answers"> = {}): EndpointTool[] {
     return workerTools(scope);
   }
-
   call(
     leadId: string,
     name: string,
@@ -2109,7 +2105,6 @@ export class OrchestrationService {
       deliverWorkerRead,
     );
   }
-
   async #call(
     leadId: string,
     name: string,

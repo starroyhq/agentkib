@@ -16,6 +16,9 @@
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `Compatibility: readLegacyResolvedDevice` | 读取旧普通回执设备证明，缺失或不匹配保持拒绝。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `legacyDevice` | 旧普通 AGY 回执的已结清设备证明。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
 | `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `readLegacyResolvedDevice` | 旧普通回执设备证明读取。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
+| `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `LegacyReceipt` | 旧普通 AGY 回执的完整终态证据类型。缺字段或身份不完整时保持拒绝，不授予续聊写权。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
+| `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `legacy` | 旧普通 AGY 回执兼容分支的局部证据读取。仅在完整终态身份匹配时允许同一驻留会话续聊。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
+| `packages/backend/src/agents/antigravity/continuation-eligibility.ts` | `readLegacyResolvedReceipt` | 读取旧普通回执的完整终态证据。缺失、矛盾或错配时拒绝续聊。 | 0.41.1 及以前可升级的旧 AGY 普通回执。 | 所有受支持升级起点均写入正本或等价设备证明后移除。 |
 
 | `packages/backend/src/agents/antigravity/antigravity-live-read.ts` | `compatibility` | 观察窗口的 live 读取沿用 ACP 握手能力，旧单会话与共享会话均按同一能力投影读取附件支持。 | 受支持的托管 AGY ACP 会话。 | 所有支持的宿主统一走能力投影并完成混版往返后移除适配。 |
 | `packages/backend/src/agents/antigravity/shared-local-history.ts` | `Compatibility: retired shared-slot steps trajectory reader` | 退役共享槽在无 ACP owner 时从受证明的 `steps` 轨迹做物理只读历史投影。缺表、活动 lease、未知回执或 sidecar 均拒绝，不回退启动 ACP。 | 仍支持包含 `steps(idx,step_type,step_payload)` 的 AGY 共享槽。 | 所有受支持槽均通过统一持久历史投影并完成跨进程往返验证后移除。 |

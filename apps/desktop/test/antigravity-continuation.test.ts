@@ -513,6 +513,55 @@ it("rejects a shallow continuation after an accepted incomplete receipt", async 
   expect(f.sendNative).toHaveBeenCalledTimes(before);
 });
 
+it("rejects a forged legacy receipt without a complete terminal identity", async () => {
+  const f = fixture("shallow");
+  const live = await f.live();
+  const requestId = randomUUID();
+  await f.web.managedControl({
+    operation: "send",
+    sessionId: f.id,
+    requestId,
+    deviceId: "fixture-device",
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "legacy seed",
+  });
+  const ledger = openManagedLedger(f.root, true)!;
+  try {
+    ledger.prepare("UPDATE managed_commands SET result=? WHERE request_id=?").run(
+      JSON.stringify({
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+        operation: "settings",
+        runtimeBootId: "forged-runtime",
+        workspaceId: "forged-workspace",
+        nativeId: "forged-native",
+      }),
+      requestId,
+    );
+  } finally {
+    ledger.close();
+  }
+  const next = await f.live();
+  const before = f.sendNative.mock.calls.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: f.id,
+      requestId: randomUUID(),
+      deviceId: "fixture-device",
+      runtimeBootId: next.runtimeBootId,
+      expectedRevision: next.revision,
+      experimentalEnabled: true,
+      text: "must remain fenced",
+    }),
+  ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  expect(f.sendNative).toHaveBeenCalledTimes(before);
+});
+
 it("does not grant continuation from a forged synthetic create receipt", async () => {
   const f = fixture("shallow");
   const live = await f.live();

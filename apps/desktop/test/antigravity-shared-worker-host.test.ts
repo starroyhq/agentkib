@@ -225,6 +225,7 @@ function fixture(
   realWriter = false,
   writerPid = 100,
   queuedAttachments = false,
+  shallowSupport = false,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -236,6 +237,7 @@ function fixture(
     HOME: home,
     USERPROFILE: home,
     AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    ...(shallowSupport && { AGENTKIB_ANTIGRAVITY_SUPPORT: "shallow" }),
     ...(queuedAttachments && { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" }),
   };
   const commands = new Commands();
@@ -308,6 +310,11 @@ function fixture(
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
   let closeAfterHistory = false;
+  // The real-writer fixture must exercise the process probe on every CI host.
+  // AntigravityWriter.supported() is Darwin-only in production, while this
+  // fixture supplies the same isolated process evidence on Linux runners.
+  if (realWriter && process.platform !== "darwin")
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
   const choices = [
     {
       id: "model",
@@ -1276,7 +1283,7 @@ it("observes final write roots from create, send and reattach production boundar
 });
 
 it("persists the real session origin from the production create settlement", async () => {
-  const f = fixture();
+  const f = fixture(false, false, undefined, true);
   const requestId = randomUUID();
   const created = await f.create(requestId);
   expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
@@ -1327,11 +1334,22 @@ it("persists the real session origin from the production create settlement", asy
 
 it("refuses continuation when the production origin binding is removed", async () => {
   const f = fixture();
-  const created = await f.create();
+  const createRequestId = randomUUID();
+  const created = await f.create(createRequestId);
   await f.finishTurn(created.sessionId);
   f.setSupportTier("shallow");
   const database = new DatabaseSync(f.ledgerFile);
   try {
+    const createClaim = database
+      .prepare(
+        "SELECT session_id,evidence FROM managed_commands WHERE request_id=? AND phase='resolved'",
+      )
+      .get(createRequestId) as { session_id: string; evidence: string } | undefined;
+    expect(createClaim?.session_id).toBe(`antigravity-create:${createRequestId}`);
+    expect(JSON.parse(createClaim?.evidence ?? "{}")).toMatchObject({
+      operation: "create",
+      agyCreateSessionId: created.sessionId,
+    });
     database.exec("BEGIN IMMEDIATE");
     database
       .prepare("DELETE FROM managed_session_origins WHERE session_id=?")
@@ -1355,6 +1373,34 @@ it("refuses continuation when the production origin binding is removed", async (
   });
   expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(before);
+});
+
+it("retains a safe refusal when origin evidence is absent before the gate", async () => {
+  const f = fixture(false, false, undefined, true);
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  database.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(created.sessionId);
+  database
+    .prepare(
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.operation') WHERE session_id=?",
+    )
+    .run(`antigravity-create:${created.requestId}`);
+  database.close();
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "missing origin",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
 });
 
 it("refuses retired cold history when the production origin binding is removed", async () => {
@@ -1427,6 +1473,55 @@ it.each(["device_id", "workspace_id", "runtime_boot_id"] as const)(
       database
         .prepare(`UPDATE managed_session_origins SET ${column}=? WHERE session_id=?`)
         .run(column === "runtime_boot_id" ? randomUUID() : "origin-mismatch", created.sessionId);
+      database.exec("COMMIT");
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+    const live = await f.live(created.sessionId);
+    const refusal = await f.web.managedControl({
+      operation: "send",
+      sessionId: created.sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: `origin ${column} changed`,
+    });
+    expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  },
+);
+
+it.each([
+  "session_id",
+  "cli_database_identity",
+  "request_fingerprint",
+  "claim_id",
+  "create_request_id",
+] as const)(
+  "refuses production continuation when the durable origin %s changes",
+  async (column) => {
+    const f = fixture(false, false, undefined, true);
+    const created = await f.create();
+    await f.finishTurn(created.sessionId);
+    f.setSupportTier("shallow");
+    const database = new DatabaseSync(f.ledgerFile);
+    try {
+      database.exec("BEGIN IMMEDIATE");
+      database
+        .prepare(
+          column === "create_request_id"
+            ? "UPDATE managed_session_origins SET create_request_id=? WHERE session_id=?"
+            : `UPDATE managed_session_origins SET ${column}=? WHERE session_id=?`,
+        )
+        .run(
+          column === "session_id" || column === "create_request_id"
+            ? randomUUID()
+            : `origin-${column}`,
+          created.sessionId,
+        );
       database.exec("COMMIT");
     } finally {
       if (database.isTransaction) database.exec("ROLLBACK");
@@ -9303,6 +9398,33 @@ it.each(
     await f.finishTurn(sessionId);
   },
 );
+
+it("refuses production continuation when the durable origin result CLI identity changes", async () => {
+  const f = fixture(false, false, undefined, true);
+  const created = await f.create();
+  await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
+  const database = new DatabaseSync(f.ledgerFile);
+  database
+    .prepare(
+      "UPDATE managed_commands SET result=json_set(result,'$.cliDatabaseIdentity',?) WHERE request_id=?",
+    )
+    .run("result-mismatch", created.requestId);
+  database.close();
+  const live = await f.live(created.sessionId);
+  const refusal = await f.web.managedControl({
+    operation: "send",
+    sessionId: created.sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "result cli identity changed",
+  });
+  expect(refusal).toMatchObject({ accepted: false, reason: "session-unavailable" });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
 
 it.each([
   "other dispatch",

@@ -60,6 +60,20 @@ function declarationBody(source, symbol) {
     }
     if (char === ")") parenDepth = Math.max(0, parenDepth - 1);
     else if (char === "{" && parenDepth === 0) {
+      let depth = 0;
+      let close = -1;
+      for (let cursor = index; cursor < source.length; cursor += 1) {
+        if (source[cursor] === "{") depth += 1;
+        if (source[cursor] === "}" && --depth === 0) {
+          close = cursor;
+          break;
+        }
+      }
+      const next = close < 0 ? "" : source.slice(close + 1).match(/^\s*(.)/)?.[1];
+      if (next === ";") {
+        index = close;
+        continue;
+      }
       opening = index;
       break;
     }
@@ -76,7 +90,7 @@ function declarationBody(source, symbol) {
 function mutateCallPoint(file, symbol) {
   const source = readFileSync(file, "utf8");
   const { opening, end } = declarationBody(source, symbol);
-  return `${source.slice(0, opening)}{ throw new Error("compat witness mutation"); }${source.slice(end + 1)}`;
+  return `${source.slice(0, opening + 1)} throw new Error("compat witness mutation"); ${source.slice(end)}`;
 }
 
 function testCommand(cwd, file, titles, config) {
@@ -184,7 +198,12 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
           throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
         } catch (error) {
           if (error.message.includes("stayed green")) throw error;
-          mutations.push({ id: port.id, kind: witness.kind, result: error.kind ?? "red" });
+          mutations.push({
+            id: port.id,
+            kind: witness.kind,
+            result: error.kind ?? "red",
+            ...(error.kind === "invalid" ? { detail: error.message } : {}),
+          });
         }
       }
     } finally {

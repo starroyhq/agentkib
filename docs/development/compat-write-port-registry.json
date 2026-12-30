@@ -34,16 +34,16 @@
       },
       "allow": {
         "witness": {
-          "file": "apps/desktop/test/serial-queue-settlement-shapes.test.ts",
-          "anchor": "consumes a settlement permit once across two contexts with the same persisted prestate",
-          "entry": "beginQueueStoreCommit"
+          "file": "apps/desktop/test/control-receipt-transaction-shapes.test.ts",
+          "anchor": "settles a prepared managed command through the registered settlement root",
+          "entry": "resolvePreparedManagedCommand"
         }
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/native-control-evidence.test.ts",
-          "anchor": "settles only the matching dispatched claim and preserves a definite concurrent result",
-          "entry": "readControlReceipt"
+          "file": "apps/desktop/test/control-receipt-transaction-shapes.test.ts",
+          "anchor": "withholds an unproven prepared managed command at the registered settlement root",
+          "entry": "resolvePreparedManagedCommand"
         }
       },
       "retirement": "Retire only after unknown, rollback and committed settlement shapes are all owned by the transition permit path.",

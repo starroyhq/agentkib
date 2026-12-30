@@ -154,6 +154,16 @@ test("detects managed-table UPDATEs with quoted and schema-qualified identifiers
   }
 });
 
+test("keeps activity storage writes statically visible", () => {
+  const source = readFileSync(
+    join(root, "packages/backend/src/sessions/activity-storage.ts"),
+    "utf8",
+  );
+  assert.doesNotMatch(source, /(?:INSERT|UPDATE|DELETE)[^`\n]*\\$\\{table\\}/);
+  const physical = scanPhysicalWritePorts(root);
+  assert.ok(physical.rows.some((row) => row.file === "sessions/activity-storage.ts"));
+});
+
 test("routes an unmarked managed-table UPDATE through the full validator", () => {
   const fixtureRoot = realFixtureRoot();
   try {

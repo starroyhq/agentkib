@@ -1274,7 +1274,7 @@ it("observes final write roots from create, send and reattach production boundar
 });
 
 it("persists the real session origin from the production create settlement", async () => {
-  const f = fixture(false, false, undefined, true, 100, false, true);
+  const f = fixture(false, false, undefined, true);
   const requestId = randomUUID();
   const created = await f.create(requestId);
   expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
@@ -1306,6 +1306,7 @@ it("persists the real session origin from the production create settlement", asy
     database.close();
   }
   await f.finishTurn(created.sessionId);
+  f.setSupportTier("shallow");
   const live = await f.live(created.sessionId);
   const before = f.writes.filter(({ method }) => method === "session/prompt").length;
   const continuation = await f.web.managedControl({

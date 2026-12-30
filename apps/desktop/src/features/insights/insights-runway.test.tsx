@@ -104,6 +104,21 @@ describe("insights quota runway math", () => {
     const dates = findActiveQuotaWeekDates(makeSnapshot([makeProvider()]), "2026-12-16", NOW);
     expect(dates).toEqual({ from: "2026-12-14", to: "2026-12-16" });
   });
+
+  it("does not treat a 24-hour quota window as a quota week", () => {
+    const daily = makeWindow({
+      label: "Daily",
+      duration_minutes: 24 * 60,
+      reset_at: new Date(NOW + 12 * 60 * 60_000).toISOString(),
+    });
+    expect(
+      findActiveQuotaWeekDates(
+        makeSnapshot([makeProvider({ windows: [daily] })]),
+        "2026-12-16",
+        NOW,
+      ),
+    ).toBeUndefined();
+  });
   it("prioritizes an active 5h window projected to hit limit in 15m over a healthy 7d window (F4)", () => {
     const short5h = makeWindow({
       kind: "primary",

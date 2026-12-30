@@ -189,6 +189,68 @@ describe("insights KPI math", () => {
     expect(kpis.estimatedApiCost30d).toBeNull();
   });
 
+  it("keeps session-only activity unknown instead of presenting zero tokens as full coverage", () => {
+    const kpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_tokens: 0,
+        session_count: 3,
+        active_days: 1,
+      },
+      agents: [
+        {
+          agent: "claude-code",
+          total_tokens: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 3,
+          quality: "exact",
+        },
+      ],
+      baselinePoints: dailyPoints("2026-12-16", 0, 0),
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+
+    expect(kpis.effectiveTokens).toBeNull();
+    expect(kpis.effectiveCoverage).toBe("unprovable");
+    expect(kpis.totalTokens).toBeNull();
+    expect(kpis.todayBurnState).toBe("unknown");
+    expect(kpis.todayTokens).toBeNull();
+  });
+
+  it("does not use all-agent summary totals for an empty selected agent scope", () => {
+    const kpis = computeInsightsKpis({
+      summary: { ...baseSummary, total_tokens: 500_000, session_count: 2 },
+      agents: [
+        {
+          agent: "codex",
+          total_tokens: 500_000,
+          input_tokens: 500_000,
+          output_tokens: 0,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 2,
+          quality: "exact",
+        },
+      ],
+      baselinePoints: [],
+      agentFilter: "claude-code",
+      today: "2026-12-16",
+      range: "30d",
+    });
+
+    expect(kpis.effectiveTokens).toBeNull();
+    expect(kpis.effectiveCoverage).toBe("empty");
+    expect(kpis.totalTokens).toBeNull();
+  });
+
   it("does not leak Codex/Claude USD cost when filtered to Devin", () => {
     const kpis = computeInsightsKpis({
       summary: { ...baseSummary, total_tokens: 1_650_000 },

@@ -263,6 +263,29 @@ function evaluateAgentScope(
     )
     .map(evaluateAgentRow);
 
+  const tokenBearingRows = activeRows.filter((row) => row.total > 0 || row.cache > 0);
+
+  // 会话行只能证明有活动，不能证明总 token 为零。没有 token 证据时保持未知。
+  if (activeRows.length > 0 && tokenBearingRows.length === 0) {
+    return {
+      effectiveTokens: null,
+      effectiveCoverage: "unprovable",
+      effectiveCoveredAgents: [],
+      effectiveExcludedAgents: activeRows.map((row) => row.agent),
+      verifiedEffectiveSubsetTokens: null,
+      totalTokens: null,
+      rawReportedTokens: null,
+      hasCacheBreakdown: false,
+      cacheHitRate: null,
+      cacheCoverage: "unprovable",
+      verifiedCacheSubsetRate: null,
+      cachedTokens: 0,
+      cacheCoveredAgents: [],
+      cacheExcludedAgents: activeRows.map((row) => row.agent),
+      hasCombinedCacheTelemetry: false,
+    };
+  }
+
   if (activeRows.length === 0) {
     if (summaryTotalTokens > 0) {
       return {
@@ -303,12 +326,12 @@ function evaluateAgentScope(
       };
     }
     return {
-      effectiveTokens: 0,
-      effectiveCoverage: "full",
+      effectiveTokens: null,
+      effectiveCoverage: "empty",
       effectiveCoveredAgents: [],
       effectiveExcludedAgents: [],
       verifiedEffectiveSubsetTokens: null,
-      totalTokens: 0,
+      totalTokens: null,
       rawReportedTokens: null,
       hasCacheBreakdown: false,
       cacheHitRate: null,
@@ -321,7 +344,6 @@ function evaluateAgentScope(
     };
   }
 
-  const tokenBearingRows = activeRows.filter((row) => row.total > 0 || row.cache > 0);
   const provableEffective = tokenBearingRows.filter((row) => row.effective !== null);
   const unprovableEffective = tokenBearingRows.filter((row) => row.effective === null);
 
@@ -329,10 +351,7 @@ function evaluateAgentScope(
   let effectiveCoverage: MetricCoverageMode = "empty";
   let verifiedEffectiveSubsetTokens: number | null = null;
 
-  if (tokenBearingRows.length === 0) {
-    effectiveTokens = 0;
-    effectiveCoverage = "full";
-  } else if (unprovableEffective.length === 0) {
+  if (unprovableEffective.length === 0) {
     effectiveTokens = provableEffective.reduce((sum, row) => sum + (row.effective ?? 0), 0);
     effectiveCoverage = "full";
   } else {
@@ -350,9 +369,7 @@ function evaluateAgentScope(
     tokenBearingRows.length > 0 && tokenBearingRows.every((row) => row.unifiedThroughput !== null);
   const totalTokens = allUnifiedThroughput
     ? tokenBearingRows.reduce((sum, row) => sum + (row.unifiedThroughput ?? 0), 0)
-    : tokenBearingRows.length === 0
-      ? 0
-      : null;
+    : null;
   const rawReportedTokens =
     totalTokens === null && tokenBearingRows.length === 1 ? tokenBearingRows[0].total : null;
 
@@ -449,32 +466,28 @@ export function computeInsightsKpis({
   periodEndsToday?: boolean;
   workspaceFiltered?: boolean;
 }): InsightsKpiMetrics {
+  const scopedAgentRows =
+    agentFilter === "all" ? agents : agents.filter((row) => row.agent === agentFilter);
+  const scopedSummaryTotalTokens =
+    agentFilter === "all"
+      ? (summary.total_tokens ?? 0)
+      : scopedAgentRows.reduce((sum, row) => sum + Math.max(0, row.total_tokens ?? 0), 0);
+  const scopedSummarySessionCount =
+    agentFilter === "all"
+      ? (summary.session_count ?? 0)
+      : scopedAgentRows.reduce((sum, row) => sum + Math.max(0, row.session_count ?? 0), 0);
   const filteredNoNativeTokens =
     agentFilter !== "all" &&
     !agentHasNativeTokenMetrics(agentFilter) &&
-    (summary.total_tokens ?? 0) === 0;
+    scopedSummaryTotalTokens === 0;
 
-  const scopedProviders = (providers ?? []).filter(
-    (provider) => agentFilter === "all" || provider.agent === agentFilter,
-  );
-  const scopedDailyProviders = scopedProviders.filter((provider) =>
-    agentHasDailyTokenBreakdown(provider.agent),
-  );
-  const hasProviderCoverage = scopedProviders.some(
-    (provider) => provider.available && provider.imported_events > 0,
-  );
-  const hasProviderDailyCoverage = scopedDailyProviders.some(
-    (provider) =>
-      provider.available && provider.imported_events > 0 && Boolean(provider.coverage_from),
-  );
-  const hasPositiveBaselinePoint = (baselinePoints ?? []).some(
-    (point) => point.tokens > 0 || point.sessions > 0,
-  );
+  const hasPositiveBaselinePoint = (baselinePoints ?? []).some((point) => point.tokens > 0);
   const hasSummaryDailyCoverage = (summary.active_days ?? 0) > 0 || Boolean(summary.coverage_from);
   const hasDailyCoverage =
-    hasProviderDailyCoverage || hasPositiveBaselinePoint || hasSummaryDailyCoverage;
+    hasPositiveBaselinePoint || ((summary.total_tokens ?? 0) > 0 && hasSummaryDailyCoverage);
   const hasCollectedCoverage =
-    hasProviderCoverage || hasDailyCoverage || (summary.total_tokens ?? 0) > 0;
+    scopedSummaryTotalTokens > 0 ||
+    scopedAgentRows.some((row) => (row.total_tokens ?? 0) > 0 || (row.cache_tokens ?? 0) > 0);
 
   const scopeEval: ScopeEvaluation = filteredNoNativeTokens
     ? {
@@ -498,8 +511,8 @@ export function computeInsightsKpis({
         agents,
         agentFilter,
         hasCollectedCoverage,
-        summary.total_tokens ?? 0,
-        summary.session_count ?? 0,
+        scopedSummaryTotalTokens,
+        scopedSummarySessionCount,
       );
 
   let periodDeltaPercent: number | null = null;
@@ -545,15 +558,9 @@ export function computeInsightsKpis({
       for (const row of agents) {
         if (
           agentHasDailyTokenBreakdown(row.agent) &&
-          (row.total_tokens > 0 || row.session_count > 0)
+          (row.total_tokens > 0 || row.cache_tokens > 0)
         ) {
           const regime = DAILY_TOTAL_REGIME[row.agent];
-          if (regime) dailyRegimes.add(regime);
-        }
-      }
-      for (const provider of scopedDailyProviders) {
-        if (provider.available && provider.imported_events > 0) {
-          const regime = DAILY_TOTAL_REGIME[provider.agent];
           if (regime) dailyRegimes.add(regime);
         }
       }
@@ -563,6 +570,8 @@ export function computeInsightsKpis({
       todayBurnState = "mixed-accounting";
     } else if (!hasDailyCoverage) {
       todayBurnState = "unknown";
+    } else if (!hasPositiveBaselinePoint) {
+      todayBurnState = "unknown";
     } else {
       const byDate = new Map<string, number>();
       let earliestPositivePoint: string | null = null;
@@ -570,7 +579,7 @@ export function computeInsightsKpis({
         if (Number.isFinite(point.tokens) && point.tokens >= 0) {
           byDate.set(point.date, point.tokens);
           if (
-            (point.tokens > 0 || point.sessions > 0) &&
+            point.tokens > 0 &&
             (earliestPositivePoint === null || point.date < earliestPositivePoint)
           ) {
             earliestPositivePoint = point.date;
@@ -582,11 +591,6 @@ export function computeInsightsKpis({
       }
 
       const coverageStarts: string[] = [];
-      for (const provider of scopedDailyProviders) {
-        if (provider.available && provider.imported_events > 0 && provider.coverage_from) {
-          coverageStarts.push(provider.coverage_from);
-        }
-      }
       if (summary.coverage_from) coverageStarts.push(summary.coverage_from);
       if (earliestPositivePoint) coverageStarts.push(earliestPositivePoint);
       const observedSince = coverageStarts.length ? coverageStarts.sort()[0] : null;

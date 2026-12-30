@@ -121,7 +121,11 @@ export function InsightsPage({
 
   const viewQuery = useInsightsView(query);
   const refreshJobQuery = useInsightsRefreshJob();
-  const view = viewQuery.data;
+  const stale = viewQuery.isPlaceholderData === true;
+  const expectedViewKey = insightsQuerySignature(query);
+  const viewAligned =
+    !stale && (viewQuery.resultKey === undefined || viewQuery.resultKey === expectedViewKey);
+  const view = viewAligned ? viewQuery.data : undefined;
   const summary = view?.summary;
   const points = view?.heatmap ?? EMPTY_POINTS;
   const agents = view?.agents ?? EMPTY_AGENTS;
@@ -134,13 +138,6 @@ export function InsightsPage({
     () => (agent === "all" ? agents : agents.filter((row) => row.agent === agent)),
     [agents, agent],
   );
-
-  // 换了筛选条件、新数据还没到时，显示的是上一组条件的数据（keepPreviousData）。
-  // 必须标出来，否则旧的总数会顶着新的筛选标签显示。
-  const stale = viewQuery.isPlaceholderData === true;
-  const expectedViewKey = insightsQuerySignature(query);
-  const viewAligned =
-    !stale && (viewQuery.resultKey === undefined || viewQuery.resultKey === expectedViewKey);
 
   const displayDates = useMemo(() => {
     if (query.from && query.to) return { from: query.from, to: query.to };

@@ -405,7 +405,7 @@ export function findActiveQuotaWeekDates(
       return (
         typeof duration === "number" &&
         Number.isFinite(duration) &&
-        duration >= DAY_MINUTES &&
+        duration > DAY_MINUTES &&
         duration <= TWO_WEEK_MINUTES &&
         Number.isFinite(resetMs) &&
         resetMs > now

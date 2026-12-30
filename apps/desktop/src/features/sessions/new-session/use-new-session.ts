@@ -44,6 +44,7 @@ import {
 import type { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 import type { SupportedLocale } from "@/core/types";
 import { sessionReason } from "../conversation/session-copy";
+import { isPendingLoginReturnReason } from "@/features/settings/agent-account-login-reasons";
 import { managedErrorCopy } from "@agentkib/session-ui";
 
 export const newSessionOptionsKey = (agent: ManagedAgent, workspaceId?: string) =>
@@ -144,27 +145,51 @@ export function useNewSession({
   const continuationAuthority = continuedDraft
     ? sessionDegradationAuthority(access ?? undefined)
     : undefined;
-  // Invalidate only the original target even if the user changes workspace
-  // or Agent while the external sign-in is open. Never resubmit a create.
-  const loginTargets = useRef(new Set<QueryKey>());
+  const loginTargets = useRef(new Map<string, { queryKey: QueryKey; agent: ManagedAgent }>());
+  const currentOptionsKeyId = JSON.stringify(optionsKey);
   function refreshOptionsOnReturn() {
-    loginTargets.current.add(optionsKey);
+    loginTargets.current.set(currentOptionsKeyId, { queryKey: optionsKey, agent });
   }
+  function cancelLoginOptionsRefresh(targetAgent?: ManagedAgent) {
+    if (!targetAgent) {
+      loginTargets.current.delete(currentOptionsKeyId);
+      return;
+    }
+    for (const [key, entry] of loginTargets.current)
+      if (entry.agent === targetAgent) loginTargets.current.delete(key);
+  }
+  useEffect(() => {
+    if (options.status !== "success" || !options.data) return;
+    const entry = loginTargets.current.get(currentOptionsKeyId);
+    if (!entry) return;
+    if (
+      options.data.available === true ||
+      !isPendingLoginReturnReason(entry.agent, options.data.reason)
+    )
+      loginTargets.current.delete(currentOptionsKeyId);
+  }, [currentOptionsKeyId, options.data, options.dataUpdatedAt, options.status]);
   useEffect(() => {
     const targets = loginTargets.current;
     const stop = subscribeSessionForegroundRefresh(() => {
-      for (const queryKey of targets) void cache.invalidateQueries({ queryKey, exact: true });
-      targets.clear();
+      for (const [key, entry] of targets) {
+        void cache.invalidateQueries({ queryKey: entry.queryKey, exact: true }).then(() => {
+          const state = cache.getQueryState<OptionsSnapshot>(entry.queryKey);
+          const data = state?.data;
+          if (
+            state?.status === "success" &&
+            (data?.available === true || !isPendingLoginReturnReason(entry.agent, data?.reason))
+          )
+            targets.delete(key);
+        });
+      }
     });
     return () => {
       stop();
-      for (const queryKey of targets)
-        void cache.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+      for (const entry of targets.values())
+        void cache.invalidateQueries({ queryKey: entry.queryKey, exact: true, refetchType: "none" });
       targets.clear();
     };
   }, [cache]);
-
-  // A reply can settle the saved request after the composer has changed targets.
   const visit = useMemo(
     () => ({
       client,
@@ -409,6 +434,7 @@ export function useNewSession({
       controls && access.device?.accessMode === "full" && access.device.advancedControl === true,
     options,
     refreshOptionsOnReturn,
+    cancelLoginOptionsRefresh,
     optionsData: controls && !providerDisabled ? options.data : undefined,
     optionsAccessDenied: options.data?.accessDenied === true,
     optionsLoading: access === undefined || (canReadOptions && options.isPending),

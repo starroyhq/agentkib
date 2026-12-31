@@ -897,6 +897,32 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     }
   }
 
+  async function retirePrivateSession(session: string) {
+    const ready = await live(session);
+    const deleted = await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      host: {
+        request: {
+          operation: "delete",
+          sessionId: session,
+          requestId: randomUUID(),
+          runtimeBootId: ready.body.runtimeBootId,
+          expectedRevision: ready.body.revision,
+          deviceId: host.deviceId,
+          experimentalEnabled: true,
+        },
+      },
+    });
+    expect(deleted).toMatchObject({ accepted: true, deleted: true });
+    const db = privateLedger();
+    try {
+      expect(
+        db.prepare("SELECT retired_at FROM managed_bindings WHERE session_id=?").get(session),
+      ).toEqual({ retired_at: expect.any(Number) });
+    } finally {
+      db.close();
+    }
+  }
+
   it
     .skipIf(process.platform === "win32")
     .each([
@@ -956,33 +982,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       } else {
         const created = await createPrivateSession();
         native = created.native;
-        if (state === "retired") {
-          const ready = await live(created.session);
-          const deleted = await backend.rpc(RUNTIME_METHODS.sessionRequest, {
-            host: {
-              request: {
-                operation: "delete",
-                sessionId: created.session,
-                requestId: randomUUID(),
-                runtimeBootId: ready.body.runtimeBootId,
-                expectedRevision: ready.body.revision,
-                deviceId: host.deviceId,
-                experimentalEnabled: true,
-              },
-            },
-          });
-          expect(deleted).toMatchObject({ accepted: true, deleted: true });
-          const db = privateLedger();
-          try {
-            expect(
-              db
-                .prepare("SELECT retired_at FROM managed_bindings WHERE session_id=?")
-                .get(created.session),
-            ).toEqual({ retired_at: expect.any(Number) });
-          } finally {
-            db.close();
-          }
-        }
+        if (state === "retired") await retirePrivateSession(created.session);
       }
       await rm(privateTrajectory(native), { force: true });
       await openPrivateBackend(true);
@@ -1006,6 +1006,172 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
+  async function rediscoverPrivateSession(native: string, session: string) {
+    const originalBoot = host.bootId;
+    vi.mocked(SessionReaders.prototype.list).mockRestore();
+    vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockRestore();
+    await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    acp.listSessions([{ sessionId: native, cwd: workspace }]);
+    await openPrivateBackend(true);
+    expect(host.bootId).not.toBe(originalBoot);
+    const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+      workspaceId: "workspace",
+      force: true,
+    });
+    expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
+    expect(acp.frames.some(({ method }) => method === "session/list")).toBe(true);
+  }
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["none", "evidence session", "evidence native", "result session", "result native"])(
+    "refuses ordinary send after a retired private binding changes key with %s of the direct associations retained",
+    async (retained) => {
+      await openPrivateBackend();
+      const { native, session, requestId } = await createPrivateSession();
+      await retirePrivateSession(session);
+      const newKey = randomUUID();
+      const db = privateLedger(false);
+      try {
+        expect(
+          db
+            .prepare("UPDATE managed_bindings SET session_id=? WHERE session_id=?")
+            .run(newKey, session).changes,
+        ).toBe(1);
+        expect(
+          db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(session).changes,
+        ).toBe(1);
+        const associations = [
+          ["evidence", "session", "agyCreateSessionId"],
+          ["evidence", "native", "nativeId"],
+          ["result", "session", "sessionId"],
+          ["result", "native", "nativeId"],
+        ] as const;
+        for (const [column, kind, field] of associations) {
+          if (retained === `${column} ${kind}`) continue;
+          expect(
+            db
+              .prepare(
+                `UPDATE managed_commands SET ${column}=json_remove(${column},?) WHERE request_id=?`,
+              )
+              .run(`$.${field}`, requestId).changes,
+          ).toBe(1);
+        }
+      } finally {
+        db.close();
+      }
+      const claim = privateClaimRow(requestId);
+      expect(JSON.parse(String(claim?.evidence))).toMatchObject({
+        agyPrivateCreate: true,
+        cliDatabaseIdentity: expect.any(String),
+      });
+      expect(JSON.parse(String(claim?.submitted_intent_snapshot))).toMatchObject({ requestId });
+      const binding = () => {
+        const database = privateLedger();
+        try {
+          return database
+            .prepare(`
+            SELECT session_id,native_id,retired_at,origin_request_id
+            FROM managed_bindings WHERE native_id=?
+          `)
+            .all(native);
+        } finally {
+          database.close();
+        }
+      };
+      const tombstones = binding();
+      expect(tombstones).toEqual([
+        {
+          session_id: newKey,
+          native_id: native,
+          retired_at: expect.any(Number),
+          origin_request_id: requestId,
+        },
+      ]);
+      await rediscoverPrivateSession(native, session);
+      const before = await live(session);
+      const reply = await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId: randomUUID(),
+        expectedRevision: before.body.revision,
+        text: "Retired custody cannot send again",
+      });
+      expect(promptFrames()).toHaveLength(1);
+      expect(before).toMatchObject({
+        body: { reason: "control-outcome-unconfirmed", sendEnabled: false },
+      });
+      expect(reply).toMatchObject({ status: 409 });
+      expect(privateClaimRow(requestId)).toEqual(claim);
+      expect(binding()).toEqual(tombstones);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["none", "snapshot source", "private marker", "execution mode"])(
+    "rejects a second private create with a damaged claim retaining %s of its original create markers",
+    async (retained) => {
+      await openPrivateBackend();
+      const original = await leaveUnsettledPrivateCreate();
+      const db = privateLedger(false);
+      try {
+        const fields = [
+          ...(retained === "private marker" ? [] : ["$.agyPrivateCreate"]),
+          ...(retained === "execution mode" ? [] : ["$.executionMode"]),
+        ];
+        expect(
+          db
+            .prepare(`
+          UPDATE managed_commands SET session_id=?, evidence=json_remove(evidence,${fields.map(() => "?").join(",")})
+          WHERE request_id=?
+        `)
+            .run(original.session, ...fields, original.requestId).changes,
+        ).toBe(1);
+        if (retained !== "snapshot source") {
+          db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+          expect(
+            db
+              .prepare(`
+            UPDATE managed_commands SET submitted_intent_snapshot=json_remove(submitted_intent_snapshot,'$.source')
+            WHERE request_id=?
+          `)
+              .run(original.requestId).changes,
+          ).toBe(1);
+        }
+      } finally {
+        db.close();
+      }
+      const originalRow = privateClaimRow(original.requestId);
+      expect(originalRow).toMatchObject({ phase: "dispatched", result: null });
+      expect(JSON.parse(String(originalRow?.evidence))).toMatchObject({
+        operation: "create",
+        agyCreateSessionId: original.session,
+        nativeId: original.native,
+        cliDatabaseIdentity: expect.any(String),
+      });
+      expect(JSON.parse(String(originalRow?.submitted_intent_snapshot))).toMatchObject({
+        requestId: original.requestId,
+        operation: "create",
+        productionEntry: "session-provider.create",
+        sessionId: `antigravity-create:${original.requestId}`,
+      });
+      await rm(privateTrajectory(original.native));
+      await openPrivateBackend(true);
+      acp.onCreate(() => newPrivateNativeSession(original.native));
+      const request = privateRequest();
+      const reply = await host.http("/managed/create", request);
+      expect(promptFrames()).toHaveLength(1);
+      expect(reply).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+      expect(privateClaimRow(original.requestId)).toEqual(originalRow);
+      expect(privateClaimRow(request.requestId)).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        settlement_state: "rejected",
+      });
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "refuses ordinary send when the rediscovered unbound private session has an unsettled native claim",
     async () => {
@@ -1026,19 +1192,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         db.close();
       }
       const original = privateClaimRow(requestId);
-      const originalBoot = host.bootId;
-      vi.mocked(SessionReaders.prototype.list).mockRestore();
-      vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockRestore();
-      await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-      acp.listSessions([{ sessionId: native, cwd: workspace }]);
-      await openPrivateBackend(true);
-      expect(host.bootId).not.toBe(originalBoot);
-      const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
-        workspaceId: "workspace",
-        force: true,
-      });
-      expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
-      expect(acp.frames.some(({ method }) => method === "session/list")).toBe(true);
+      await rediscoverPrivateSession(native, session);
       const before = await live(session);
       const reply = await host.http("/send", {
         sessionId: session,

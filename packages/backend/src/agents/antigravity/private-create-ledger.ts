@@ -14,6 +14,23 @@ function hasTable(database: DatabaseSync, name: string) {
   );
 }
 
+/** A default-library binding, including a tombstone, survives catalog key drift. */
+function hasDefaultBindingAssociation(
+  database: DatabaseSync,
+  sessionId: string,
+  nativeId: string | null,
+  provider: ManagedBindingIdentity["provider"],
+) {
+  if (!hasTable(database, "managed_bindings")) return false;
+  return !!database
+    .prepare(`
+      SELECT 1 FROM managed_bindings
+      WHERE session_id=? OR (provider=? AND storage_scope='provider-default'
+        AND native_id=? COLLATE NOCASE) LIMIT 1
+    `)
+    .get(sessionId, provider, nativeId);
+}
+
 function hasCreateAssociation(
   database: DatabaseSync,
   sessionId: string,
@@ -27,6 +44,7 @@ function hasCreateAssociation(
       .map(({ name }) => name),
   );
   if (!columns.has("evidence")) return false;
+  // Compatibility: Old command ledgers may not have an intent snapshot column.
   const snapshot = columns.has("submitted_intent_snapshot")
     ? "CASE WHEN json_valid(submitted_intent_snapshot) THEN submitted_intent_snapshot END"
     : "NULL";
@@ -61,6 +79,7 @@ function hasCreateAssociation(
       SELECT 1 FROM creates
       WHERE (
         session_id GLOB 'antigravity-create:*'
+        OR json_extract(evidence,'$.agyCreateSessionId')=$sessionId
         OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
         OR (json_extract(evidence,'$.operation')='create'
           AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed')
@@ -135,8 +154,16 @@ export function assertNoUnboundPrivateCreate(
 ) {
   // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
   // Direct private or outstanding evidence still fences those targets.
-  if (hasPrivateCreateHistory(dataDir, sessionId, nativeId ?? null, privateFacility))
-    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  const native = nativeId ?? null;
+  const conflict = withManagedLedgerReader(
+    dataDir,
+    (database) =>
+      hasDefaultBindingAssociation(database, sessionId, native, "antigravity") ||
+      (privateFacility && hasCreateOrigin(database, sessionId, native)) ||
+      hasCreateAssociation(database, sessionId, native, privateFacility),
+    "no-wait",
+  );
+  if (conflict) throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }
 
 /** Check the prospective session both before configuration and inside dispatch. */
@@ -149,13 +176,7 @@ export function assertNewPrivateCreateIdentity(
   }: Pick<ManagedBindingIdentity, "sessionId" | "provider" | "nativeId">,
 ) {
   if (
-    database
-      .prepare(`
-      SELECT 1 FROM managed_bindings
-      WHERE session_id=? OR (provider=? AND storage_scope='provider-default'
-        AND native_id=? COLLATE NOCASE) LIMIT 1
-    `)
-      .get(sessionId, provider, nativeId) ||
+    hasDefaultBindingAssociation(database, sessionId, nativeId, provider) ||
     hasCreateOrigin(database, sessionId, nativeId) ||
     hasCreateAssociation(database, sessionId, nativeId, true)
   )

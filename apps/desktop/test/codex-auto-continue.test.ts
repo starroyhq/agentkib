@@ -2162,8 +2162,9 @@ describe("a Codex Project Agent's thread", () => {
     it("refuses a logged-out follow-up before writing and rechecks on a new attempt", async () => {
       const { f, lead } = await queuedWorker(workerUsage);
       let verified = false;
+      const readAccount = vi.fn(() => ({ account: verified ? { type: "apiKey" } : null }));
       f.intercept((method, params) => {
-        if (method === "account/read") return { account: verified ? { type: "apiKey" } : null };
+        if (method === "account/read") return readAccount();
         if (method === "turn/steer") return { turnId: params.expectedTurnId };
       });
       const request = { worker: "worker-1", mode, text: "New instruction" };
@@ -2191,7 +2192,7 @@ describe("a Codex Project Agent's thread", () => {
         text: request.text,
       });
       expect(accepted).toMatchObject({ accepted: true });
-      expect(f.methods.filter((method) => method === "account/read")).toHaveLength(2);
+      expect(readAccount).toHaveBeenCalledTimes(2);
       expect(sent()).toBe(before + 1);
     });
 
@@ -5638,8 +5639,10 @@ describe("Codex indexed native execution policy", () => {
       { timeout: 2_000 },
     );
     expect(await settings(f)).toMatchObject({ models: [{ id: "cold-model" }] });
-    expect(f.servers).toHaveLength(1);
-    expect(f.servers[0]?.closed).toBe(true);
+    // A later delivery rechecks the account even when its model list is still fresh.
+    expect(f.servers).toHaveLength(2);
+    expect(f.servers.every((server) => server.closed)).toBe(true);
+    expect(f.methods.filter((method) => method === "account/read")).toHaveLength(2);
     expect(f.methods.filter((method) => method === "model/list")).toHaveLength(1);
     expect(f.methods).not.toContain("thread/resume");
   });
@@ -5772,6 +5775,129 @@ describe("Codex Plan mode", () => {
     f.web.managedSettingsState({ operation: "settings-state", sessionId: f.summary.id }) as Promise<
       Record<string, any>
     >;
+
+  it.each(["cold", "resident"] as const)(
+    "uses the current account for %s settings, Worker observation and saving with the same auth file",
+    async (location) => {
+      const f = fixture();
+      writeFileSync(path.join(f.home, "auth.json"), "unchanged synthetic credentials");
+      f.setModels([
+        { model: "model-a", displayName: "Model A", isDefault: true },
+        { model: "model-b", displayName: "Model B" },
+      ]);
+      if (location === "resident") {
+        expect(await f.send()).toMatchObject({ accepted: true });
+        f.servers.at(-1)!.complete();
+        await vi.waitFor(async () => expect(await f.live()).toMatchObject({ status: "idle" }));
+      }
+      let model = "model-a";
+      const readAccount = vi.fn(() => ({
+        account: { type: "chatgpt", id: model, accessibleModels: [model] },
+      }));
+      f.intercept((method) => (method === "account/read" ? readAccount() : undefined));
+      const observe = () => f.web.workerSettingsObservation(f.summary.id, "codex", "worker");
+      expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
+        models: [{ id: "model-a" }],
+        defaults: { model: "model-a" },
+      });
+      expect(await settingsState(f)).toMatchObject({ models: [{ id: "model-a" }] });
+      if (location === "resident")
+        expect(await observe()).toMatchObject({ models: [{ id: "model-a" }] });
+
+      model = "model-b";
+      const readsBeforeSwitch = readAccount.mock.calls.length;
+      expect(await settingsState(f)).toMatchObject({ models: [{ id: "model-b" }] });
+      expect(readAccount).toHaveBeenCalledTimes(readsBeforeSwitch + 1);
+      if (location === "resident")
+        expect(await observe()).toMatchObject({ models: [{ id: "model-b" }] });
+      expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
+        models: [{ id: "model-b" }],
+        defaults: { model: null },
+      });
+      const before = readManagedRecord(f.root, f.summary.id);
+      const refusal = await control(f, "settings", { model: "model-a" });
+      expect(refusal).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        ...(location === "cold" ? { reason: "unsupported-model" } : { error: "unsupported-model" }),
+      });
+      expect(readManagedRecord(f.root, f.summary.id)).toEqual(before);
+      if (location === "resident") {
+        const starts = f.methods.filter((method) => method === "turn/start").length;
+        expect(await control(f, "send")).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "account-restricted",
+        });
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(starts);
+      }
+      expect(await control(f, "settings", { model: "model-b" })).toMatchObject({ accepted: true });
+      expect(await observe()).toMatchObject({ models: [{ id: "model-b" }] });
+    },
+  );
+
+  it("revalidates the selected account model before creating a native thread", async () => {
+    const f = fixture();
+    f.setModels([{ model: "model-a", isDefault: true }, { model: "model-b" }]);
+    f.intercept((method) =>
+      method === "account/read"
+        ? { account: { type: "chatgpt", id: "account-b", accessibleModels: ["model-b"] } }
+        : undefined,
+    );
+    const create = (model: string) =>
+      f.web.sessionProviderCreate("codex", {
+        workspaceId: "workspace",
+        deviceId: "fixture",
+        requestId: randomUUID(),
+        policyId: "workspace-write-on-request",
+        model,
+      });
+    expect(await create("model-a")).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "unsupported-model",
+    });
+    expect(f.methods).not.toContain("thread/start");
+    expect(await create("model-b")).toMatchObject({ accepted: true });
+    expect(f.requests.filter(({ method }) => method === "thread/start")).toMatchObject([
+      { params: { model: "model-b" } },
+    ]);
+  });
+
+  it("keeps the account refusal on replay and sends again only after explicit model selection", async () => {
+    const f = fixture();
+    f.setModels([{ model: "model-a", isDefault: true }, { model: "model-b" }]);
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    await vi.waitFor(async () => expect(await f.live()).toMatchObject({ status: "idle" }));
+    f.setTurnFailure(
+      new CodexAppServerError({ code: 400, message: "model_not_in_accessible_catalog" }),
+    );
+    const requestId = randomUUID();
+    const request = { requestId, text: "Keep this draft" };
+    expect(await control(f, "send", request)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "account-restricted",
+    });
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "not-dispatched",
+      ack: { reason: "account-restricted" },
+    });
+    expect(await control(f, "send", request)).toMatchObject({
+      accepted: false,
+      reason: "account-restricted",
+    });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+    expect(await control(f, "settings", { model: "model-b" })).toMatchObject({ accepted: true });
+    f.setTurnFailure(undefined);
+    expect(await control(f, "send", { text: request.text })).toMatchObject({ accepted: true });
+    expect(f.requests.filter(({ method }) => method === "turn/start").at(-1)?.params).toMatchObject(
+      {
+        model: "model-b",
+      },
+    );
+  });
 
   it("reopens an idle managed thread on the replacement login before validating the next model", async () => {
     const f = fixture();

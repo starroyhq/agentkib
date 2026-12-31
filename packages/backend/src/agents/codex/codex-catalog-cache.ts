@@ -37,6 +37,24 @@ export class CodexCatalogCache<T> {
     return this.#entries.get(key)?.value;
   }
 
+  peekFresh(key: string): T | undefined {
+    const entry = this.#entries.get(key);
+    if (!entry || this.now() - entry.at >= this.freshMs) return;
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T): void {
+    this.#entries.delete(key);
+    this.#entries.set(key, { value, at: this.now() });
+    while (this.#entries.size > this.maxEntries) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+
   read(
     key: string,
     load: LoadCatalog<T>,
@@ -83,15 +101,7 @@ export class CodexCatalogCache<T> {
         )
       : Promise.resolve();
     const settle = (value: T) => {
-      const store = () => {
-        this.#entries.delete(key);
-        this.#entries.set(key, { value, at: this.now() });
-        while (this.#entries.size > this.maxEntries) {
-          const oldest = this.#entries.keys().next().value;
-          if (oldest === undefined) break;
-          this.#entries.delete(oldest);
-        }
-      };
+      const store = () => this.set(key, value);
       if (!publish) store();
       return Promise.resolve(publish?.(store, value)).then(() => value);
     };

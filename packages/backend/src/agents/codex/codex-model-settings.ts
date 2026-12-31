@@ -71,6 +71,7 @@ export function validateManagedModelSelection(
     ? models.find((model) => model.id === record.model)
     : models.find((model) => model.isDefault);
   if (record.model && !selected) throw new Error("unsupported-model");
+  if (selected?.availability?.available === false) throw new Error(selected.availability.reason);
   if (record.effort && !record.model) throw new Error("effort-requires-model");
   if (record.effort && !selected?.efforts.includes(record.effort))
     throw new Error("unsupported-effort");

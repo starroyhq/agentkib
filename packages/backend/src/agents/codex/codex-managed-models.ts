@@ -16,9 +16,13 @@ export type ManagedModelOption = {
 };
 
 export function projectWorkerModelCatalog(models?: ManagedModelOption[]) {
-  return models
-    ? { available: true, models, writable: { model: true, effort: true, serviceTier: true } }
-    : { available: false };
+  if (!models) return { available: false };
+  const writable = models.some((model) => model.availability?.available !== false);
+  return {
+    available: true,
+    models,
+    writable: { model: writable, effort: writable, serviceTier: writable },
+  };
 }
 
 export function projectManagedModels(value: unknown): ManagedModelOption[] {

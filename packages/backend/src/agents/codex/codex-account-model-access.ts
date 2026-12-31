@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ManagedModelOption } from "./codex-managed-models";
-import type { ModelAvailability } from "@agentkib/runtime-protocol";
+import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
+import { REMOTE_ERROR_CODES, type ModelAvailability } from "@agentkib/runtime-protocol";
+import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import {
+  captureCodexSendAccountGeneration,
+  CODEX_ACCOUNT_READ,
+  CODEX_ACCOUNT_READ_PARAMS,
+} from "./codex-send-auth";
 
 type RecordValue = Record<string, unknown>;
 
@@ -8,9 +14,9 @@ export type CodexAccountModelAccess = {
   /** Stable, non-sensitive identity for the in-memory catalog scope. */
   scopeKey: string;
   verified: boolean;
+  cacheable: boolean;
   /** Undefined means the account response did not publish a model allow-list. */
   accessibleModels?: ReadonlySet<string>;
-  deniedModels?: ReadonlySet<string>;
 };
 
 function record(value: unknown): RecordValue | undefined {
@@ -70,27 +76,18 @@ export function projectCodexAccountModelAccess(value: unknown): CodexAccountMode
     models: accessibleModels ? [...accessibleModels].sort() : undefined,
   };
   const scopeKey = createHash("sha256").update(JSON.stringify(scopeSource)).digest("hex");
-  // A successful account/read proves the account scope. Older servers do not publish an
-  // account model allow-list, so their provider catalog remains usable until such evidence
-  // is available. When an allow-list is present it is authoritative for that account.
-  return { scopeKey, verified: true, ...(accessibleModels ? { accessibleModels } : {}) };
-}
-
-export function denyCodexAccountModel(
-  access: CodexAccountModelAccess,
-  model: string,
-): CodexAccountModelAccess {
-  const deniedModels = new Set(access.deniedModels ?? []);
-  deniedModels.add(model);
-  return { ...access, deniedModels };
-}
-
-export function assertCodexAccountModelAccess(value: unknown): CodexAccountModelAccess {
-  const response = record(value);
-  const account = response?.account;
-  if (!account || typeof account !== "object" || Array.isArray(account))
-    throw new Error("account-unavailable");
-  return projectCodexAccountModelAccess(response);
+  // Some servers identify the login without supplying model membership.
+  const account = record(response.account);
+  const verified =
+    (typeof account?.type === "string" && account.type.length > 0) ||
+    (response.account === null && response.requiresOpenaiAuth === false);
+  const cacheable =
+    verified &&
+    (accessibleModels !== undefined ||
+      [scopeSource.id, scopeSource.email].some(
+        (value) => typeof value === "string" && value.length > 0,
+      ));
+  return { scopeKey, verified, cacheable, ...(accessibleModels ? { accessibleModels } : {}) };
 }
 
 export function filterCodexModelsByAccount(
@@ -103,15 +100,36 @@ export function filterCodexModelsByAccount(
       isDefault: false,
       availability: { available: false, reason: "model-unverified" } as ModelAvailability,
     }));
-  return models.filter(
-    (model) =>
-      (!access.accessibleModels || access.accessibleModels.has(model.id)) &&
-      !access.deniedModels?.has(model.id),
+  const allowed = access.accessibleModels;
+  return allowed ? models.filter((model) => allowed.has(model.id)) : models;
+}
+
+export async function readCodexAccountModels(session: CodexAppServerSession) {
+  const { access, assertCurrent } = await readCodexModelAccount(session);
+  const models = filterCodexModelsByAccount(
+    projectManagedModels(await session.request("model/list", { limit: 100 })),
+    access,
   );
+  assertCurrent();
+  return { models, assertCurrent };
+}
+
+export async function readCodexModelAccount(session: CodexAppServerSession) {
+  const sameAccount = captureCodexSendAccountGeneration(session);
+  const assertCurrent = () => {
+    if (!session.connected || !sameAccount()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+  };
+  const access = projectCodexAccountModelAccess(
+    await session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS),
+  );
+  assertCurrent();
+  return { access, assertCurrent };
 }
 
 export function isCodexAccountModelRejection(error: unknown): boolean {
   return (
-    error instanceof Error && /model[_-]not[_-]in[_-]accessible[_-]catalog/i.test(error.message)
+    error instanceof CodexAppServerError &&
+    (record(error.data)?.code === "model_not_in_accessible_catalog" ||
+      /\bmodel_not_in_accessible_catalog\b/i.test(error.message))
   );
 }

@@ -199,7 +199,8 @@ export function fixture(
         return collaborationModes;
       }
       if (method === "thread/goal/get") return { goal: null };
-      if (method === "account/read") return { account: { type: "chatgpt" } };
+      if (method === "account/read")
+        return { account: { type: "chatgpt", email: "catalog-fixture@example.invalid" } };
       if (method === "account/rateLimits/read") {
         if (rateLimits instanceof Error) throw rateLimits;
         return rateLimits;

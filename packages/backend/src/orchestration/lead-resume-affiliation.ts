@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeWorkspaceWitness } from "../agents/claude/claude-workspace-affiliation";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
-import { canonicalize, isDirectory, lexicalPathIdentity } from "../paths";
+import { canonicalize, lexicalPathIdentity } from "../paths";
 import { readCodexManagedAffiliation } from "../sessions/managed-affiliation-epoch";
 import {
   assertReadDeliveryDatabase,
@@ -13,6 +13,10 @@ import {
   type SessionAffiliationIndex,
 } from "../sessions/session-affiliation-epoch";
 import { beginSqliteWrite, sqliteLockFailure } from "../sqlite-lock-timing";
+import {
+  LeadResumeWorkspaceRoots,
+  type LeadResumeWorkspaceRoot,
+} from "./lead-resume-workspace-roots";
 import { resumeLaneAgent } from "./lead-scope";
 
 type SourceOwner = { instance: string; current(): boolean };
@@ -63,6 +67,9 @@ type Affiliation = {
   claude: ClaudeResumeAffiliation;
 };
 
+type RegisteredRoot = LeadResumeWorkspaceRoot & { registration: string };
+type ReadWorkspaceRoot = (workspaceId: string) => RegisteredRoot | undefined;
+
 export type LeadAffiliationProof = {
   workspaceId: string;
   stamp: string;
@@ -77,10 +84,8 @@ function affiliationStamp({ agent, workspaceId, dependencies }: Affiliation) {
 const stale = () => new Error(REMOTE_ERROR_CODES.staleState);
 const providers = { claude: "claude-code", codex: "codex" } as const;
 
-function matchesRoot(actual: string, registered: string): boolean {
-  return (
-    lexicalPathIdentity(canonicalize(actual)) === lexicalPathIdentity(canonicalize(registered))
-  );
+function matchesRoot(actual: string, registered: RegisteredRoot): boolean {
+  return lexicalPathIdentity(canonicalize(actual)) === lexicalPathIdentity(registered.canonical);
 }
 
 function closeIndex(database: DatabaseSync): void {
@@ -94,6 +99,8 @@ function closeIndex(database: DatabaseSync): void {
 }
 
 export class LeadResumeAffiliations {
+  readonly #roots = new LeadResumeWorkspaceRoots();
+
   constructor(
     private readonly source: ReadDeliveryDatabase | undefined,
     private readonly claude: () => ClaudeAffiliations,
@@ -180,21 +187,22 @@ export class LeadResumeAffiliations {
     ledger: DatabaseSync,
     id: string,
     readClaude: ClaudeAffiliations,
+    readRoot: ReadWorkspaceRoot,
   ): Affiliation | undefined {
     const entry = index.session(id);
     if (!entry) return;
+    const indexedRoot = entry.kind === "indexed" ? readRoot(entry.workspaceId) : undefined;
+    if (entry.kind === "indexed" && !indexedRoot) return;
     const codex = readCodexManagedAffiliation(ledger, id);
     if (!codex) return;
     const claude = readClaude(id);
     if (!claude) return;
-    if (entry.kind === "indexed") {
-      const registration = index.workspace(entry.workspaceId);
-      if (!registration || !isDirectory(registration.canonicalPath)) return;
+    if (entry.kind === "indexed" && indexedRoot) {
       if (
         codex.kind === "managed" &&
         (entry.agent !== providers.codex ||
           codex.workspaceId !== entry.workspaceId ||
-          !matchesRoot(codex.workspace, registration.canonicalPath))
+          !matchesRoot(codex.workspace, indexedRoot))
       )
         return;
       if (
@@ -202,7 +210,7 @@ export class LeadResumeAffiliations {
         (entry.agent !== providers.claude ||
           claude.workspaceId !== entry.workspaceId ||
           !claude.workspace ||
-          !matchesRoot(claude.workspace, registration.canonicalPath))
+          !matchesRoot(claude.workspace, indexedRoot))
       )
         return;
       return {
@@ -212,7 +220,7 @@ export class LeadResumeAffiliations {
         dependencies: [
           "index",
           entry.epoch,
-          registration.epoch,
+          [indexedRoot.registration, indexedRoot.generation],
           [codex.kind, codex.ledgerEpoch, codex.sessionEpoch],
           claude.stamp,
         ],
@@ -222,15 +230,9 @@ export class LeadResumeAffiliations {
     const codexWorkspace = codex.kind === "managed" ? codex : undefined;
     const workspaceId = claude.workspaceId ?? codexWorkspace?.workspaceId;
     if (!workspaceId) return;
-    const registration = index.workspace(workspaceId);
+    const root = readRoot(workspaceId);
     const workspace = claude.workspaceId ? claude.workspace : codexWorkspace?.workspace;
-    if (
-      !registration ||
-      !workspace ||
-      !isDirectory(registration.canonicalPath) ||
-      !matchesRoot(workspace, registration.canonicalPath)
-    )
-      return;
+    if (!root || !workspace || !matchesRoot(workspace, root)) return;
     return {
       agent: claude.workspaceId ? providers.claude : providers.codex,
       workspaceId,
@@ -238,7 +240,7 @@ export class LeadResumeAffiliations {
       dependencies: [
         "outside-index",
         entry.epoch,
-        registration.epoch,
+        [root.registration, root.generation],
         claude.stamp,
         [codex.kind, codex.ledgerEpoch, codex.sessionEpoch, codexWorkspace?.nativeId],
       ],
@@ -266,7 +268,19 @@ export class LeadResumeAffiliations {
     const source = this.source;
     if (!ledger.isTransaction || !source?.database) return;
     const readClaude = this.claude();
-    const principal = this.#resolve(index, ledger, lead.sessionId, readClaude);
+    const roots = new Map<string, RegisteredRoot>();
+    const readRoot = (workspaceId: string) => {
+      const existing = roots.get(workspaceId);
+      if (existing) return existing;
+      const registration = index.workspace(workspaceId);
+      if (!registration) return;
+      const root = this.#roots.capture(workspaceId, registration.canonicalPath);
+      if (!root) return;
+      const proof = { ...root, registration: registration.epoch };
+      roots.set(workspaceId, proof);
+      return proof;
+    };
+    const principal = this.#resolve(index, ledger, lead.sessionId, readClaude, readRoot);
     if (!principal) return;
     const owner = principal.claude.owner;
     const seen = new Set([lead.sessionId]);
@@ -275,7 +289,7 @@ export class LeadResumeAffiliations {
     for (const lane of lead.lanes) {
       if (seen.has(lane.sessionId)) return;
       seen.add(lane.sessionId);
-      const affiliation = this.#resolve(index, ledger, lane.sessionId, readClaude);
+      const affiliation = this.#resolve(index, ledger, lane.sessionId, readClaude, readRoot);
       if (
         affiliation?.workspaceId !== lane.workspaceId ||
         affiliation.agent !== resumeLaneAgent(lane.agent)
@@ -298,7 +312,9 @@ export class LeadResumeAffiliations {
       validateSources: () => {
         try {
           assertReadDeliveryDatabase(source);
+          const currentRoots = [...roots.values()].map((root) => root.current());
           return (
+            currentRoots.every(Boolean) &&
             sources.every(({ managed, terminal }) => managed.validate() && terminal.validate()) &&
             (!owner || owner.current())
           );

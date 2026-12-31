@@ -86,7 +86,11 @@ export function leadResumeAuthority(
       },
     };
   }
-  return { deviceId, admission, paired: { workspaces, epoch, expiresAt, mayDelegateApprovals } };
+  return {
+    deviceId,
+    admission,
+    paired: { workspaces, epoch, expiresAt, received: resumeClock, mayDelegateApprovals },
+  };
 }
 
 export function protectedLeadResumeInput(
@@ -222,7 +226,9 @@ export async function scopedProjectAgentRequest<T>(
   const assigning =
     paired && params.operation === REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
   const protectedResume = paired && isProjectAgentProtectedResumeControlOperation(params.operation);
-  const resumeClock = protectedResume ? sampleLeadResumeClock() : undefined;
+  const resumeStatus =
+    paired && params.operation === "lead-status" && params.resumeAuthorizationEpoch !== undefined;
+  const resumeClock = protectedResume || resumeStatus ? sampleLeadResumeClock() : undefined;
   let tracked: ReturnType<ActiveAssignmentAdmissions["track"]> | undefined;
   let enteredRegistration = false;
   try {
@@ -233,9 +239,7 @@ export async function scopedProjectAgentRequest<T>(
       assigning ||
       (assignmentWorkspaces && params.operation === "lead-worker-continue") ||
       protectedResume ||
-      (paired &&
-        params.operation === "lead-status" &&
-        params.resumeAuthorizationEpoch !== undefined)
+      resumeStatus
     )
       tracked = admissions.track(deviceId);
     return await run({

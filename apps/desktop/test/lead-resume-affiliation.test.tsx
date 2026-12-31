@@ -95,6 +95,7 @@ it.each([
     const unassignedNativeId = randomUUID();
     const directory = join(host.directory, "other-workspace");
     const initiated = vi.fn();
+    const checkedSources = vi.fn();
     const delivered = vi.fn();
     const observations = vi.fn<(status: ProjectAgentStatus) => void>();
     const attempt = vi.fn<(outcome: number) => void>();
@@ -246,9 +247,17 @@ it.each([
           this: LeadResumeGuards,
           ...args
         ) {
-          prove.apply(this, args);
+          const affiliation = args[3];
+          if (!affiliation) throw new Error("Expected the real affiliation witness");
+          const validate = affiliation.validateSources;
+          affiliation.validateSources = () => {
+            checkedSources();
+            return validate();
+          };
+          const permit = prove.apply(this, args);
           if (change === "independent writer just after proof") attempt(compete());
           else verified = true;
+          return permit;
         });
         const exec = DatabaseSync.prototype.exec;
         vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
@@ -468,6 +477,7 @@ it.each([
       }
       if (publish) {
         expect(attempt).toHaveBeenCalledExactlyOnceWith(2);
+        expect(checkedSources).toHaveBeenCalledOnce();
         expect(store.sessions.get(sessionId)?.workspace_id).toBe(workspaceId);
         expect(publish()).toBe(1);
         expect(store.sessions.get(sessionId)?.workspace_id).toBe(otherWorkspace);

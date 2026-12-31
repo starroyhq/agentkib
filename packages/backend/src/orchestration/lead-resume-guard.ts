@@ -4,7 +4,11 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { initializeManagedAffiliationEpochs, withManagedLedgerReader } from "../managed-ledger";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { LeadAffiliationProof, LeadResumeAffiliations } from "./lead-resume-affiliation";
-import { sampleLeadResumeClock, type LeadResumeClockSample } from "./lead-resume-clock";
+import {
+  LeadResumeAuthorizationClock,
+  sampleLeadResumeClock,
+  type PairedLeadResumeTime,
+} from "./lead-resume-clock";
 import { readLeadResumeGate } from "./lead-report-submit-store";
 import {
   effectiveLeadScope,
@@ -19,12 +23,8 @@ export type ProtectedLeadResumeAction = "lead-resume-if-paused" | "lead-reauthor
 export type LeadResumeAuthority = {
   deviceId: string;
   admission?: AbortSignal;
-  paired?: {
+  paired?: PairedLeadResumeTime & {
     workspaces: readonly string[];
-    epoch: string;
-    expiresAt: number;
-    dispatchUntil?: number;
-    received?: LeadResumeClockSample;
     mayDelegateApprovals: boolean;
   };
 };
@@ -64,36 +64,6 @@ function pauseAction(lead: Lead): ProtectedLeadResumeAction | undefined {
   if (lead.reason === codes.authorizationChanged) return "lead-reauthorize-if-paused";
 }
 
-function requireAuthorityTime(
-  paired: LeadResumeAuthority["paired"],
-  clock: LeadResumeClockSample,
-  before?: LeadResumeClockSample,
-) {
-  if (!paired) return;
-  const { received } = paired;
-  const reached = (deadline: number) =>
-    clock.wall >= deadline ||
-    (received && clock.monotonic - received.monotonic >= deadline - received.wall);
-  if (reached(paired.expiresAt)) throw new Error(codes.accessEnded);
-  if (paired.dispatchUntil !== undefined && reached(paired.dispatchUntil))
-    throw new Error(codes.staleState);
-  const movedBack = (other: LeadResumeClockSample) =>
-    clock.wall < other.wall || clock.monotonic < other.monotonic;
-  if ((received && movedBack(received)) || (before && movedBack(before)))
-    throw new Error(codes.staleState);
-}
-
-function requireCurrentAuthority(authority: LeadResumeAuthority, scope: LeadScope) {
-  authority.admission?.throwIfAborted();
-  if (!authority.paired) return;
-  const clock = sampleLeadResumeClock();
-  requireAuthorityTime(authority.paired, clock);
-  if (scope.approvals?.length && !authority.paired.mayDelegateApprovals)
-    throw new Error(codes.permissionDenied);
-  requireLeadWorkspaces(scope, authority.paired.workspaces);
-  return clock;
-}
-
 /** Future-format assignments may be preserved on disk but absent from the displayed Lead. */
 function resumeMembershipVerified(lead: Lead, database: DatabaseSync): boolean {
   const row = database
@@ -108,10 +78,22 @@ function resumeMembershipVerified(lead: Lead, database: DatabaseSync): boolean {
 
 export class LeadResumeGuards {
   readonly #key = randomBytes(32);
+  readonly #authorizationClock = new LeadResumeAuthorizationClock();
   readonly #deviceGenerations = new Map<string, number>();
 
   invalidate(deviceId: string) {
     this.#deviceGenerations.set(deviceId, (this.#deviceGenerations.get(deviceId) ?? 0) + 1);
+  }
+
+  #requireCurrentAuthority(authority: LeadResumeAuthority, scope: LeadScope) {
+    authority.admission?.throwIfAborted();
+    if (!authority.paired) return;
+    const clock = sampleLeadResumeClock();
+    this.#authorizationClock.require(authority.deviceId, authority.paired, clock);
+    if (scope.approvals?.length && !authority.paired.mayDelegateApprovals)
+      throw new Error(codes.permissionDenied);
+    requireLeadWorkspaces(scope, authority.paired.workspaces);
+    return clock;
   }
 
   #prove(
@@ -179,7 +161,7 @@ export class LeadResumeGuards {
             );
             if (current?.stamp !== initial.stamp) return { lead };
             try {
-              requireCurrentAuthority(authority, scope);
+              this.#requireCurrentAuthority(authority, scope);
             } catch {
               return { lead };
             }
@@ -207,7 +189,7 @@ export class LeadResumeGuards {
     request: ProtectedLeadResume,
   ) {
     const { authority } = request;
-    const before = requireCurrentAuthority(authority, scope);
+    const before = this.#requireCurrentAuthority(authority, scope);
     if (!affiliation || pauseAction(lead) !== request.action) throw new Error(codes.staleState);
     const generation = this.#deviceGenerations.get(authority.deviceId);
     const proof = this.#prove(database, registry, lead, affiliation, scope, authority);
@@ -231,7 +213,7 @@ export class LeadResumeGuards {
       if (generation !== this.#deviceGenerations.get(deviceId))
         throw new Error(codes.accessChanged);
       const clock = sampleLeadResumeClock();
-      requireAuthorityTime(paired, clock, before);
+      if (paired) this.#authorizationClock.require(deviceId, paired, clock, before);
       if (!current || !affiliation.sourcesLiveAt(clock.wall)) throw new Error(codes.staleState);
     };
   }

@@ -8,7 +8,7 @@ import {
   type ClaudeTerminalExitSource,
 } from "./claude-bridge-connection";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
-import { ClaudeTerminalAffiliation, HEARTBEAT_MS } from "./claude-terminal-affiliation";
+import { ClaudeTerminalAffiliation } from "./claude-terminal-affiliation";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
@@ -352,8 +352,8 @@ export class ClaudeBridge {
     );
     this.#readLegacyBindings();
     this.#timer = setInterval(() => {
-      for (const [id, connection] of this.#connections)
-        if (Date.now() - connection.lastSeen > HEARTBEAT_MS) this.#disconnect(id);
+      for (const id of this.#connections.keys())
+        if (!this.holdsLeadEndpoint(id)) this.#disconnect(id);
       if (this.#reportSubmit) this.#bindings.forEach(this.#recheckReportExit);
     }, 5_000);
     this.#timer.unref();
@@ -472,7 +472,7 @@ export class ClaudeBridge {
       this.options.dataDir,
       row,
       handoverRequestId,
-      !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
+      !row.revoked && this.holdsLeadEndpoint(id),
       this.#reportQueue(id),
       this.#revision,
       this.#lastConnectionLease.get(row),
@@ -524,7 +524,7 @@ export class ClaudeBridge {
           row.revoked === revoked &&
           this.#lastConnectionLease.get(row) === lease &&
           !active?.pending &&
-          !(active && !revoked && Date.now() - active.lastSeen <= HEARTBEAT_MS)
+          (revoked || !this.holdsLeadEndpoint(id))
         );
       },
       transcript: () => this.options.validate(target, false, row.bindingId, true),
@@ -1015,9 +1015,9 @@ export class ClaudeBridge {
   #online(id: string): boolean {
     const connection = this.#connections.get(id);
     return (
+      this.holdsLeadEndpoint(id) &&
       !connection?.leadOnly &&
-      connection?.snapshot?.capabilities.read === true &&
-      Date.now() - connection.lastSeen <= HEARTBEAT_MS
+      connection?.snapshot?.capabilities.read === true
     );
   }
   #sourceReadable(row: Binding): boolean {
@@ -2009,8 +2009,7 @@ export class ClaudeBridge {
   }
 
   holdsLeadEndpoint(id: string): boolean {
-    const current = this.#connections.get(id);
-    return !!current && Date.now() - current.lastSeen <= HEARTBEAT_MS;
+    return this.#affiliations.holdsLease(id);
   }
 
   async #verifyLeadOnly(row: Binding, connection: Connection, upgrade = false): Promise<void> {
@@ -2624,6 +2623,8 @@ export class ClaudeBridge {
         const firstLeadPoll = connection.leadOnly && input.leadTools && !connection.leadTools;
         if (connection.pollActive) throw new Error("bridge-poll-already-active");
         const sessionId = row.target.sessionId;
+        const currentLease = () =>
+          this.#connections.get(sessionId) === connection && this.holdsLeadEndpoint(sessionId);
         if (input.leadTools !== undefined && this.options.lead)
           connection.leadTools = input.leadTools;
         connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
@@ -2644,6 +2645,7 @@ export class ClaudeBridge {
             this.#retireReports(row, queue, retired, messages),
           );
         }
+        if (!currentLease()) return reply(409, { error: "bridge-lease-expired" });
         if (connection.returnedReports)
           connection.returnedReports = this.options.lead?.drainReturnedReports?.(
             sessionId,
@@ -2726,11 +2728,9 @@ export class ClaudeBridge {
               response.once("close", done);
             });
           if (response.destroyed) return;
-          if (this.#connections.get(sessionId) !== connection) {
-            reply(409, { error: "bridge-lease-expired" });
-            return;
-          }
-          if (waitMs && connection.leadOnly) await this.#verifyLeadOnly(row, connection);
+          if (waitMs && connection.leadOnly && currentLease())
+            await this.#verifyLeadOnly(row, connection);
+          if (!currentLease()) return reply(409, { error: "bridge-lease-expired" });
           const pending = connection.pending;
           if (
             pending?.workerTask &&

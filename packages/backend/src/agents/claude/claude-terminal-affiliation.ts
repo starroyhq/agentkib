@@ -8,7 +8,7 @@ import {
   type ClaudeWorkspaceWitness,
 } from "./claude-workspace-affiliation";
 
-export const HEARTBEAT_MS = 35_000;
+const HEARTBEAT_MS = 35_000;
 type Lease = { leaseId: string; lastSeen: number };
 type Source = {
   available(id: string): boolean;
@@ -50,11 +50,16 @@ export class ClaudeTerminalAffiliation {
     return false;
   }
 
+  holdsLease(sessionId: string): boolean {
+    const lease = this.source.lease(sessionId);
+    return !!lease && this.#leaseCurrent(sessionId, lease, Date.now());
+  }
+
   heartbeat(sessionId: string, lease: Lease): boolean {
     if (this.source.lease(sessionId) !== lease) return false;
     const now = Date.now();
-    this.#leaseCurrent(sessionId, lease, now);
-    lease.lastSeen = now;
+    // Late receipts can still settle against this connection without renewing its lease.
+    if (this.#leaseCurrent(sessionId, lease, now)) lease.lastSeen = now;
     return true;
   }
 

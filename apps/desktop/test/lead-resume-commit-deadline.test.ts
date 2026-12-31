@@ -1,13 +1,11 @@
 // @vitest-environment node
-import { once } from "node:events";
-import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
-import type { ProjectAgentStatus } from "@agentkib/web-client";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ActiveAssignmentAdmissions } from "../../../packages/backend/src/orchestration-assignment";
 import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
+import { WorkerAdmissionObservation } from "../../../packages/backend/src/orchestration/worker-admission-observation";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import {
   consumeReadDelivery,
@@ -15,87 +13,11 @@ import {
 } from "../../../packages/backend/src/sessions/read-delivery-coordination";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { ReadDeliveryStorage } from "../../../packages/backend/src/sessions/read-delivery-storage";
-import { WebAccessService } from "../electron/main/web/service";
+import { changeAuthorization } from "../electron/main/web/accounts-admin";
+import { pairProtectedLead } from "./fixtures/paired-protected-lead-resume";
 import { createProtectedLeadFixture } from "./fixtures/protected-lead-resume";
 
 afterEach(() => vi.restoreAllMocks());
-
-type Host = Awaited<ReturnType<typeof createProtectedLeadFixture>>;
-type Guard = NonNullable<NonNullable<ProjectAgentStatus["lead"]>["resumeGuard"]>;
-
-async function pair(
-  host: Host,
-  sessionRequest: NonNullable<WebAccessService["options"]["sessionRequest"]>,
-) {
-  const listener = createServer();
-  listener.listen(0, "127.0.0.1");
-  await once(listener, "listening");
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("Expected a loopback address");
-  await new Promise<void>((done) => listener.close(() => done()));
-  const origin = `http://127.0.0.1:${address.port}`;
-  const service = new WebAccessService({
-    dataDir: join(host.directory, "web"),
-    staticDir: host.directory,
-    scopeRuntime: () => host.handshake,
-    runtimeRequest: (params) => host.rpc(RUNTIME_METHODS.webRequest, params),
-    supportsCatalogScope: true,
-    workspaceRequest: async () => [{ id: host.workspaceId, name: "Fixture", path: host.workspace }],
-    verifiedClaudeManaged: true,
-    sessionRequest,
-  });
-  onTestFinished(() => service.dispose());
-  await service.initialize();
-  await service.request({
-    operation: "configure",
-    enabled: true,
-    port: address.port,
-    externalOrigin: "",
-    experimentalEnabled: true,
-    allowedWorkspaceIds: [host.workspaceId],
-  });
-  const api = `${origin}/api/web/v1`;
-  const access = await fetch(`${api}/access`);
-  const { csrfToken } = (await access.json()) as { csrfToken: string };
-  const headers = {
-    Cookie: access.headers.getSetCookie()[0]!.split(";")[0]!,
-    Origin: origin,
-    "X-CSRF-Token": csrfToken,
-    "X-AgentKib-Protocol": "2",
-    "Content-Type": "application/json",
-  };
-  const pairing = await service.request({ operation: "generate-code", access: "full" });
-  const paired = await fetch(`${api}/pair`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ code: pairing.code!.value, name: "Paired deadline fixture" }),
-  });
-  expect(await paired.json()).toMatchObject({ status: "approved" });
-  expect(await (await fetch(`${api}/access`, { headers })).json()).toMatchObject({
-    status: "approved",
-    projectAgentResumeGuardVersion: 1,
-  });
-  const statusUrl = `${api}/managed/project-agent?sessionId=${encodeURIComponent(host.sessionId)}`;
-  return {
-    read: async () => {
-      const response = await fetch(statusUrl, { headers });
-      const body = (await response.json()) as ProjectAgentStatus;
-      expect(response.status, JSON.stringify(body)).toBe(200);
-      return body;
-    },
-    write: (operation: string, guard: Guard) =>
-      fetch(`${api}/managed/project-agent`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          operation,
-          sessionId: host.sessionId,
-          expectedPauseId: guard.pauseId,
-          expectedContext: guard.context,
-        }),
-      }),
-  };
-}
 
 const scenarios = [
   [false, "stable", "authorization", undefined],
@@ -158,7 +80,7 @@ async function runResume(
   let natural = false;
   const wallClock = Date.now.bind(Date);
   const monotonicClock = performance.now.bind(performance);
-  const web = await pair(host, async (envelope) => {
+  const web = await pairProtectedLead(host, async (envelope) => {
     const { request } = envelope.host;
     const protectedWrite = request.operation === `lead-${action}`;
     if (protectedWrite) {
@@ -312,4 +234,187 @@ for (const action of actions) {
   it.each(scenarios)(`${action} coordinated=%s %s %s → %s`, (...scenario) =>
     runResume(scenario, action),
   );
+}
+
+async function timedResumeHost(action: (typeof actions)[number], coordinated: boolean) {
+  const host = await createProtectedLeadFixture({ indexedSession: true, coordinated });
+  if (action === "reauthorize-if-paused")
+    await host.rpc(RUNTIME_METHODS.claudeManaged, {
+      operation: "schedule-invalidate",
+      deviceId: host.deviceId,
+    });
+  const web = await pairProtectedLead(host, (envelope) =>
+    host.rpc(RUNTIME_METHODS.sessionRequest, envelope),
+  );
+  const credential = web.service.credentials[0]!;
+  const ledger = new DatabaseSync(managedLedgerPath(host.data), { readOnly: true });
+  onTestFinished(() => ledger.close());
+  const readLedger = () => ({
+    lead: ledger
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(host.sessionId),
+    gate: ledger
+      .prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?")
+      .get(host.sessionId),
+    reports: ledger
+      .prepare("SELECT * FROM orchestration_report_keys WHERE lead_id=?")
+      .all(host.sessionId),
+  });
+  const setExpiry = (deadline: "account" | "device", expiresAt: number) =>
+    changeAuthorization(web.service, {
+      edits: [
+        [
+          credential,
+          deadline === "account"
+            ? {
+                account: {
+                  accountId: "paired-fixture",
+                  sessionId: "paired-fixture",
+                  id: "bound",
+                  expiresAt,
+                },
+              }
+            : { expiresAt },
+        ],
+      ],
+      persist: "after",
+    });
+  return { ...web, host, readLedger, setExpiry };
+}
+
+for (const action of actions) {
+  it.each([
+    ["device", true],
+    ["account", true],
+    ["device", false],
+    ["account", false],
+  ] as const)(
+    `${action} does not renew known %s expiry on wall rollback (coordinated=%s)`,
+    async (deadline, coordinated) => {
+      const web = await timedResumeHost(action, coordinated);
+      const wall = Date.now.bind(Date);
+      const expiresAt = wall() + 10_000;
+      await web.setExpiry(deadline, expiresAt);
+      const initial = web.readLedger();
+      const guard = (await web.read()).lead?.resumeGuard;
+      if (!guard) throw new Error("Expected a signed paused state");
+
+      let authorizedDatabase: DatabaseSync | undefined;
+      let sawExpiry = false;
+      let commits = 0;
+      let atCommit = false;
+      let firstPermit = true;
+      vi.spyOn(Date, "now").mockImplementation(() => (atCommit ? expiresAt : wall()));
+      const require = LeadResumeGuards.prototype.require;
+      vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementation(function (
+        this: LeadResumeGuards,
+        ...args
+      ) {
+        const finish = require.apply(this, args);
+        authorizedDatabase = args[0];
+        if (!firstPermit) return finish;
+        firstPermit = false;
+        return (database) => {
+          atCommit = true;
+          try {
+            return finish(database);
+          } catch (error) {
+            sawExpiry = error instanceof Error && error.message === "access_ended";
+            throw error;
+          } finally {
+            atCommit = false;
+          }
+        };
+      });
+      const exec = DatabaseSync.prototype.exec;
+      vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        ...args
+      ) {
+        const result = exec.apply(this, args);
+        if (this === authorizedDatabase && args[0] === "COMMIT") commits++;
+        return result;
+      });
+      const wakeWorkers = vi.spyOn(WorkerAdmissionObservation.prototype, "reset");
+
+      const first = await web.write(action, guard);
+      expect.soft(sawExpiry).toBe(true);
+      expect.soft(first.status).toBe(401);
+      expect.soft(await first.json()).toMatchObject({ error: "access_ended" });
+      expect(wall()).toBeLessThan(expiresAt);
+
+      expect.soft((await web.read()).lead?.resumeGuard).toBeUndefined();
+      const second = await web.write(action, guard);
+      expect.soft(second.status).toBe(401);
+      expect.soft(await second.json()).toMatchObject({ error: "access_ended" });
+      expect.soft(commits).toBe(0);
+      expect.soft(web.readLedger()).toEqual(initial);
+      expect.soft(wakeWorkers).not.toHaveBeenCalledWith(web.host.sessionId);
+
+      await web.setExpiry(deadline, wall() + 60_000);
+      const renewed = (await web.read()).lead?.resumeGuard;
+      expect(renewed?.pauseId).toBe(guard.pauseId);
+      expect(renewed?.context).not.toBe(guard.context);
+      if (!renewed) throw new Error("Expected a new proof after authorization renewal");
+      const old = await web.write(action, guard);
+      expect(old.status).toBe(409);
+      expect(await old.json()).toMatchObject({ error: "stale_state" });
+      const resumed = await web.write(action, renewed);
+      expect(resumed.status).toBe(200);
+      expect(await resumed.json()).toMatchObject({ resumeOutcome: "applied" });
+      expect(commits).toBe(1);
+      expect(wakeWorkers).toHaveBeenCalledExactlyOnceWith(web.host.sessionId);
+    },
+  );
+
+  it(`${action} spends the earlier monotonic authorization budget across requests`, async () => {
+    const web = await timedResumeHost(action, true);
+    const expiresAt = Date.now() + 10_000;
+    await web.setExpiry("device", expiresAt);
+    const shown = (await web.read()).lead?.resumeGuard;
+    if (!shown) throw new Error("Expected a signed paused state");
+    const initial = web.readLedger();
+    const monotonic = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => monotonic() + 11_000);
+
+    expect(Date.now()).toBeLessThan(expiresAt);
+    const response = await web.write(action, shown);
+    expect.soft(response.status).toBe(401);
+    expect.soft(await response.json()).toMatchObject({ error: "access_ended" });
+    expect.soft((await web.read()).lead?.resumeGuard).toBeUndefined();
+    expect(web.readLedger()).toEqual(initial);
+  });
+
+  it(`${action} can use the same proof on a fresh attempt after the dispatch budget elapsed`, async () => {
+    const web = await timedResumeHost(action, true);
+    const shown = (await web.read()).lead?.resumeGuard;
+    if (!shown) throw new Error("Expected a signed paused state");
+    const initial = web.readLedger();
+    let atCommit: number | undefined;
+    const wall = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => atCommit ?? wall());
+    const require = LeadResumeGuards.prototype.require;
+    vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementationOnce(function (
+      this: LeadResumeGuards,
+      ...args
+    ) {
+      const finish = require.apply(this, args);
+      return (database) => {
+        atCommit = args[5].authority.paired?.dispatchUntil;
+        try {
+          return finish(database);
+        } finally {
+          atCommit = undefined;
+        }
+      };
+    });
+    const expiredAttempt = await web.write(action, shown);
+    expect(expiredAttempt.status).toBe(409);
+    expect(await expiredAttempt.json()).toMatchObject({ error: "stale_state" });
+    expect(web.readLedger()).toEqual(initial);
+    expect((await web.read()).lead?.resumeGuard).toEqual(shown);
+    const freshAttempt = await web.write(action, shown);
+    expect(freshAttempt.status).toBe(200);
+    expect(await freshAttempt.json()).toMatchObject({ resumeOutcome: "applied" });
+  });
 }

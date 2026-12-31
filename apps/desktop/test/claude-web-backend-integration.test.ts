@@ -3896,7 +3896,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    async function pauseConnectedTerminalLead() {
+    async function pauseConnectedTerminalLead(reauthorize = false) {
       terminalResumeAuthority = openReadDeliveryService(data);
       const { nativeId, sessionId } = await terminalSession();
       const terminal = await connectTerminal(sessionId, nativeId);
@@ -3913,11 +3913,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             target: "claude-code",
           },
         });
-      await request("lead-designate");
-      await request("lead-pause");
+      await request("lead-designate", reauthorize ? { deviceId } : {});
+      if (reauthorize) {
+        await rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "schedule-invalidate",
+          deviceId,
+          authorizationSource: "device-revoked",
+        });
+      } else await request("lead-pause");
       const read = async () => (await request("lead-status")).lead;
       const resume = (proof: { pauseId: string; context: string }) =>
-        request("lead-resume-if-paused", {
+        request(reauthorize ? "lead-reauthorize-if-paused" : "lead-resume-if-paused", {
           expectedPauseId: proof.pauseId,
           expectedContext: proof.context,
         });
@@ -3929,8 +3935,72 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
       const live = (await read()).resumeGuard;
       expect(live).toMatchObject({ pauseId: expect.any(String), context: expect.any(String) });
-      return { terminal, read, resume, disconnect, live };
+      return { terminal, read, resume, disconnect, live, sessionId };
     }
+
+    it.skipIf(process.platform !== "darwin").each([
+      { mode: "boundary", overshoot: 0, reauthorize: false },
+      { mode: "read-back", overshoot: 1, reauthorize: false },
+      { mode: "direct", overshoot: 1, reauthorize: false },
+      { mode: "boundary", overshoot: 0, reauthorize: true },
+      { mode: "read-back", overshoot: 1, reauthorize: true },
+      { mode: "direct", overshoot: 1, reauthorize: true },
+    ] as const)(
+      "retires the terminal Lead lease on a bridge-status observation ($mode, reauthorize=$reauthorize)",
+      async ({ mode, overshoot, reauthorize }) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const { terminal, read, resume, live, sessionId } =
+            await pauseConnectedTerminalLead(reauthorize);
+          expect((await read()).reason).toBe(reauthorize ? "authorization-changed" : "user-paused");
+          expect(await terminal.local("bridge-status")).toMatchObject({
+            connected: true,
+            hasBinding: true,
+          });
+          clock.mockReturnValue(start + 35_000 + overshoot);
+          const observed = await terminal.local("bridge-status");
+          expect(observed).toMatchObject({ connected: overshoot === 0, hasBinding: true });
+          if (!overshoot) {
+            expect((await read()).resumeGuard).toEqual(live);
+            expect(await resume(live)).toMatchObject({ resumeOutcome: "applied" });
+            return;
+          }
+
+          clock.mockReturnValue(start + 34_990);
+          const reread = mode === "read-back" ? await read() : undefined;
+          const nativeInputs = nativeUserInputs();
+          const result = await resume(live).then(
+            (value) => value.resumeOutcome,
+            (error: Error) => error.message,
+          );
+          const after = await read();
+          expect(after.paused).toBe(true);
+          expect(result).toContain('"reason":"stale_state"');
+          expect(reread?.resumeGuard).toBeUndefined();
+          expect(after.resumeGuard).toBeUndefined();
+          expect(after.sessionId).toBe(sessionId);
+          expect(nativeUserInputs()).toEqual(nativeInputs);
+          expect(await terminal.local("bridge-status")).toMatchObject({
+            connected: false,
+            hasBinding: true,
+          });
+
+          await terminal.reconnect();
+          expect(await terminal.local("bridge-status")).toMatchObject({
+            connected: true,
+            hasBinding: true,
+          });
+          const renewed = (await read()).resumeGuard;
+          expect(renewed).toMatchObject({ pauseId: live.pauseId });
+          expect(renewed.context).not.toBe(live.context);
+          await expect(resume(live)).rejects.toThrow('"reason":"stale_state"');
+          expect(await resume(renewed)).toMatchObject({ resumeOutcome: "applied" });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
 
     it.skipIf(process.platform !== "darwin").each([
       { first: "disconnect", during: false },

@@ -26,6 +26,7 @@ export async function createProtectedLeadFixture({
   deviceId = "initial-lead-responsibility",
   indexedSession = false,
   coordinated = true,
+  sessionIndexEnabled = !coordinated,
   additionalWorkers = [],
   live = {
     sessionId,
@@ -44,6 +45,7 @@ export async function createProtectedLeadFixture({
   deviceId?: string;
   indexedSession?: boolean;
   coordinated?: boolean;
+  sessionIndexEnabled?: boolean;
   additionalWorkers?: readonly { sessionId: string; workspaceId: string; nativeId?: string }[];
   live?: Live;
 } = {}) {
@@ -86,7 +88,7 @@ export async function createProtectedLeadFixture({
   const nativeId = randomUUID();
   await writeFile(
     join(data, "preferences.json"),
-    JSON.stringify({ session_index_enabled: !coordinated }),
+    JSON.stringify({ session_index_enabled: sessionIndexEnabled }),
   );
   const store = new BackendStore(join(data, "agentkib.db"));
   const workers = additionalWorkers.map((worker) =>

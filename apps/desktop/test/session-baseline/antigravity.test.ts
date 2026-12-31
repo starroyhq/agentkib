@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
-import { mkdirSync, renameSync } from "node:fs";
+import { renameSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -324,7 +324,6 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     cwd = workspace,
     library = join(root, "private", "home", ".gemini", "antigravity-cli"),
   ) {
-    mkdirSync(join(library, "conversations"), { recursive: true });
     new DatabaseSync(join(library, "conversations", id + ".db")).close();
     const summaries = new DatabaseSync(join(library, "conversation_summaries.db"));
     try {
@@ -1255,6 +1254,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           wait: async () => {},
           async spawn(_options, slot, lifecycle) {
             lifecycle.beforeSpawn();
+            await mkdir(join(slot, "conversations"), { recursive: true });
             acp.onCreate(() => newPrivateNativeSession(sharedNative, workspace, slot));
             const ticket = await prepareAntigravityControlLaunch(options.executable);
             const peer = AntigravityAcp.spawn(ticket, [], slot, options.environment, {

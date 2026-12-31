@@ -33,7 +33,7 @@ const arrayWrites = new Set([
   "unshift",
 ]);
 const mutationFiles =
-  /^(?:sessions\/(?:serial-(?:session-queue|queue-dispatch)|queue-(?:personal-send|private-evidence|dispatch-attempt|evidence-commit)|worker-queue-withdrawal|provider-policy-work|queued-acp-uploads|control-(?:claim-observation|receipts))|agents\/(?:dsh\/dsh-queue-migration|claude\/claude-(?:host-state|host-control-input|host-work-completion|serial-settlement|schedule-recovery))|orchestration\/(?:lead-report-transfer|lead-report-wait|lead-transfer-briefing|queued-lead-report)|managed\/transition-commit)\.ts$/u;
+  /^(?:sessions\/(?:serial-(?:session-queue|queue-dispatch)|queue-(?:personal-send|private-evidence|dispatch-attempt|evidence-commit)|worker-queue-withdrawal|provider-policy-work|queued-acp-uploads|control-(?:claim-observation|receipts))|agents\/(?:dsh\/dsh-queue-migration|claude\/claude-(?:host-state|host-control-input|host-work-completion|serial-settlement|schedule-recovery))|orchestration\/(?:lead-report-transfer|lead-report-wait|lead-transfer-briefing|queued-lead-report|worker-dispatch-queue-settlement)|managed\/transition-commit)\.ts$/u;
 const protectedFields = new Set([...collections, ...counters]);
 const queueCalls = new Set([
   "assertActionEffect",

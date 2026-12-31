@@ -117,7 +117,7 @@ const groups = [
     "permit",
     permit(
       'authorizeQueueEvidenceWrite("settle", origin.requestId',
-      "orchestration/worker-dispatch-ledger.ts",
+      "orchestration/worker-dispatch-queue-settlement.ts",
     ),
     ["commitWorkerDispatchQueueSettlement(database, plan)"],
   ],
@@ -500,12 +500,12 @@ const groups = [
     ],
   ],
   [
-    "orchestration/worker-dispatch-ledger.ts",
+    "orchestration/worker-dispatch-queue-settlement.ts",
     "commitWorkerDispatchQueueSettlement",
     "permit",
     permit('authorizeQueueEvidenceWrite("settle", origin.requestId'),
     [
-      "db .prepare(`UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1 WHERE request_id=? AND worker_id=? AND device_id=? AND workspace_id=? AND lead_id=? AND operation='queue-add' AND source=? AND status=? AND reason IS ? AND observed_receipt=? AND EXISTS (SELECT 1 FROM worker_dispatch_queue_items WHERE dispatch_id=? AND worker_id=? AND work_id=? AND steer_request_id IS ?)`)",
+      "db .prepare(`UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=1 WHERE request_id=? AND worker_id=? AND lane_id=? AND device_id=? AND workspace_id=? AND lead_id=? AND operation='queue-add' AND source=? AND status=? AND reason IS ? AND observed_receipt=? AND EXISTS (SELECT 1 FROM worker_dispatch_queue_items WHERE dispatch_id=? AND worker_id=? AND work_id=? AND steer_request_id IS ?)`)",
     ],
   ],
   [
@@ -514,7 +514,7 @@ const groups = [
     "permit",
     permit(
       'authorizeQueueEvidenceWrite("settle", origin.requestId',
-      "orchestration/worker-dispatch-ledger.ts",
+      "orchestration/worker-dispatch-queue-settlement.ts",
     ),
     ["commitWorkerDispatchQueueSettlement(db, plan)"],
   ],
@@ -524,7 +524,7 @@ const groups = [
     "permit",
     permit(
       'authorizeQueueEvidenceWrite("settle", origin.requestId',
-      "orchestration/worker-dispatch-ledger.ts",
+      "orchestration/worker-dispatch-queue-settlement.ts",
     ),
     ["commitWorkerDispatchQueueSettlement(db, plan)"],
   ],

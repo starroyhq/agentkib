@@ -223,7 +223,7 @@
       "id": "worker-dispatch-projection",
       "version": "0.41.x+",
       "callPoint": {
-        "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",
+        "file": "packages/backend/src/orchestration/worker-dispatch-queue-settlement.ts",
         "symbol": "commitWorkerDispatchQueueSettlement"
       },
       "allow": {
@@ -233,7 +233,7 @@
           "entry": "ledger.started",
           "operation": "commitWorkerDispatchQueueSettlement",
           "callPoint": {
-            "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",
+            "file": "packages/backend/src/orchestration/worker-dispatch-queue-settlement.ts",
             "symbol": "commitWorkerDispatchQueueSettlement"
           }
         }
@@ -245,7 +245,7 @@
           "entry": "f.queue.schedule",
           "operation": "commitWorkerDispatchQueueSettlement",
           "callPoint": {
-            "file": "packages/backend/src/orchestration/worker-dispatch-ledger.ts",
+            "file": "packages/backend/src/orchestration/worker-dispatch-queue-settlement.ts",
             "symbol": "commitWorkerDispatchQueueSettlement"
           }
         }

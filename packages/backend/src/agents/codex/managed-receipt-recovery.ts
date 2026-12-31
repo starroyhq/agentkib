@@ -20,6 +20,7 @@ import { managedRecordSchema } from "./managed-session-catalog";
 import type { ManagedRecord } from "./managed-records";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
+import { findCodexHistoryDelivery } from "./codex-turn-history-match";
 
 type Context = {
   dataDir: string;
@@ -223,12 +224,17 @@ export function managedCommandReconciles(
   if (["create", "adopt", "resume"].includes(String(evidence.operation)))
     return typeof thread.id === "string";
   const turns = Array.isArray(thread.turns) ? thread.turns.filter(isObject) : [];
-  if (["send", "steer", "queue-add", "queue-start"].includes(String(evidence.operation)))
-    return turns.some((turn) =>
-      (Array.isArray(turn.items) ? turn.items.filter(isObject) : []).some(
-        (item) => item.type === "userMessage" && item.clientId === requestId,
-      ),
+  if (["send", "steer", "queue-add", "queue-start"].includes(String(evidence.operation))) {
+    const expectedTurn = evidence.operation === "steer" ? evidence.turnId : undefined;
+    if (evidence.operation === "steer" && typeof expectedTurn !== "string") return false;
+    return (
+      findCodexHistoryDelivery(
+        turns,
+        requestId,
+        typeof expectedTurn === "string" ? expectedTurn : undefined,
+      ).kind === "matched"
     );
+  }
   if (evidence.operation === "stop")
     return turns.some(
       (turn) =>

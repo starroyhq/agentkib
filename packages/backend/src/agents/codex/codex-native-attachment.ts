@@ -1,4 +1,10 @@
-import { CodexAppServerError, codexThreadMissing, codexWriterBusy } from "./codex-app-server";
+import {
+  CodexAppServerError,
+  codexThreadMissing,
+  codexWriterBusy,
+  type CodexAppServerReader,
+  type CodexAppServerSession,
+} from "./codex-app-server";
 import { codexControlRefusal } from "./control-reasons";
 import type { CodexModelTurnObservation, CodexModelTurns } from "./codex-model-turn-observation";
 import {
@@ -12,6 +18,9 @@ import {
 } from "../../managed-ledger";
 import type { ManagedCodexState } from "./managed-codex-state";
 import { codexWriterLockPath } from "./owner-wait";
+import type { CodexOccupancyPage } from "./codex-turn-occupancy";
+import { canonicalize } from "../../paths";
+import { within } from "../../files";
 
 export function attachmentWriterLock(
   home: string,
@@ -66,14 +75,18 @@ export function attachedCodexTurnPage(
   response: Record<string, unknown>,
   thread: Record<string, unknown>,
   opening = false,
-) {
+): CodexOccupancyPage {
   const page = isObject(response.initialTurnsPage) ? response.initialTurnsPage : undefined;
   return {
     status: thread.status,
     turns: page ? page.data : (thread.turns ?? (opening ? [] : undefined)),
     complete: page
       ? page.nextCursor === null
-      : (opening || Array.isArray(thread.turns)) && thread.nextCursor == null,
+      : (opening || Array.isArray(thread.turns)) &&
+        thread.nextCursor == null &&
+        response.nextCursor == null &&
+        response.turnsBackwardsCursor == null,
+    resident: true,
   };
 }
 
@@ -82,12 +95,67 @@ export function captureCodexHistory(
     | {
         state: { revision: number };
         modelTurns: {
-          captureHistory(): (page: ReturnType<typeof attachedCodexTurnPage>) => unknown;
+          captureHistory(): (page: CodexOccupancyPage) => unknown;
         };
       }
     | undefined,
 ) {
   return [runner?.state.revision, runner?.modelTurns.captureHistory()] as const;
+}
+
+type HistoryRunner = {
+  leaseReleased?: boolean;
+  retiring?: boolean;
+  session: { connected: boolean };
+  state: { nativeId: string | null };
+};
+
+export function assertCodexHistoryRunner<T extends HistoryRunner>(
+  runner: T,
+  current: T | undefined,
+  nativeId: string,
+) {
+  if (
+    current !== runner ||
+    runner.retiring ||
+    runner.leaseReleased ||
+    !runner.session.connected ||
+    runner.state.nativeId !== nativeId
+  )
+    throw new Error("session-unavailable");
+}
+
+export function requireCodexHistoryReader(executable: string | undefined | null) {
+  if (!executable) throw new Error("codex-cli-unavailable");
+  return executable;
+}
+
+export async function readCodexHistoryPage(
+  source:
+    | CodexAppServerSession
+    | { reader: CodexAppServerReader; executable: string | null; cwd: string; home: string },
+  nativeId: string,
+  workspace: string,
+  reconcile = false,
+) {
+  const params = { threadId: nativeId, includeTurns: true };
+  const response =
+    "reader" in source
+      ? await source.reader.request(
+          requireCodexHistoryReader(source.executable),
+          source.cwd,
+          source.home,
+          "thread/read",
+          params,
+        )
+      : await source.request("thread/read", params);
+  const thread = isObject(response) ? response.thread : null;
+  if (!isObject(response) || !isObject(thread) || thread.id !== nativeId)
+    throw new Error("thread-identity-mismatch");
+  if (typeof thread.cwd !== "string" && reconcile) throw new Error("codex-context-unavailable");
+  if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
+    throw new Error("codex-context-outside-workspace");
+  return { response, thread };
 }
 
 export function assertLocalCodexEnvironments(environments: unknown) {

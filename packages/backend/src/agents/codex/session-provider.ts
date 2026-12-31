@@ -63,6 +63,7 @@ import { codexTurnStartRefusal } from "./codex-turn-error";
 import { CodexControlError, codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexNativeAttachment,
+  assertCodexHistoryRunner,
   assertLocalCodexEnvironments,
   attachedCodexTurnPage,
   attachmentWriterLock,
@@ -70,6 +71,8 @@ import {
   checkpointUnwrittenCodexThread,
   codexAttachedThread,
   codexOpeningReply,
+  readCodexHistoryPage,
+  requireCodexHistoryReader,
 } from "./codex-native-attachment";
 import {
   CodexColdQueueReads,
@@ -2050,15 +2053,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
 
       const [readRevision, history] = captureCodexHistory(runner);
-      const response = await runner.session.request("thread/read", {
-        threadId: nativeId,
-        includeTurns: true,
-      });
-      const thread = isObject(response) ? response.thread : null;
-      if (!isObject(thread) || thread.id !== nativeId) throw new Error("thread-identity-mismatch");
-      if (typeof thread.cwd !== "string") throw new Error("codex-context-unavailable");
-      if (!within(canonicalize(thread.cwd), workspace))
-        throw new Error("codex-context-outside-workspace");
+      const { response, thread } = await readCodexHistoryPage(
+        runner.session,
+        nativeId,
+        workspace,
+        true,
+      );
+      await runner.bridge.flush();
+      assertCodexHistoryRunner(runner, this.#managedRunners.get(current.id), nativeId);
+      history?.(attachedCodexTurnPage(response, thread));
 
       const unknown = readUnknownManagedCommands(this.host.dataDir, current.id);
       if (
@@ -2086,9 +2089,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           sessionId: current.id,
         });
 
-      await runner.bridge.flush();
       const state = runner.state;
-      history?.(attachedCodexTurnPage({}, thread));
       if (state.turnId === null) {
         const hydrated = this.#publishObservedRunnerChange(current.id, () =>
           state.hydrate(thread, true, readRevision),
@@ -3536,18 +3537,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const executionCwd = this.#managedCwd(
       record ?? (await this.#inactiveRecord(request.sessionId)),
     );
-    const executable = this.#codexReader();
-    if (!executable) throw new Error("codex-cli-unavailable");
     const readRunner = this.#managedRunners.get(request.sessionId);
+    const resident = readRunner?.session.connected && !readRunner.retiring ? readRunner : undefined;
+    const executable = this.#codexReader();
     const [readRevision, history] = captureCodexHistory(readRunner);
-    const response = await this.#codex.request(executable, executionCwd, home, "thread/read", {
-      threadId: nativeId,
-      includeTurns: true,
-    });
-    const thread = isObject(response) ? response.thread : null;
-    if (!isObject(thread) || thread.id !== nativeId) throw new Error("thread-identity-mismatch");
-    if (typeof thread.cwd !== "string" || !within(canonicalize(thread.cwd), workspace))
-      throw new Error("codex-context-outside-workspace");
+    const { response, thread } = await readCodexHistoryPage(
+      resident?.session ?? { reader: this.#codex, executable, cwd: executionCwd, home },
+      nativeId,
+      workspace,
+    );
+    await resident?.bridge.flush();
     let unresolvedCount = 0;
     if (record) {
       const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -3557,6 +3556,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("session-unavailable");
       const unknownCommands = readUnknownManagedCommands(this.host.dataDir, record.id);
       const runner = this.#managedRunners.get(record.id);
+      if (resident) assertCodexHistoryRunner(resident, runner, nativeId);
+      if (resident) history?.(attachedCodexTurnPage(response, thread));
       let queue: Awaited<ReturnType<typeof readManagedQueue>> | null = null;
       if (unknownCommands.some((command) => command.evidence?.operation === "queue-add")) {
         let queueSession = runner?.session.connected ? runner.session : undefined;
@@ -3565,7 +3566,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           if (!queueSession) {
             this.host.assertOpen();
             queueSession = await CodexAppServerSession.start(
-              executable,
+              requireCodexHistoryReader(executable),
               executionCwd,
               home,
               { ...process.env, ...this.host.environment },
@@ -3658,7 +3659,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const runner = this.#managedRunners.get(request.sessionId);
     if (record && runner === readRunner && runner?.session.connected && unresolvedCount === 0) {
       await runner.bridge.flush();
-      history?.(attachedCodexTurnPage({}, thread));
       if (runner.state.turnId === null) {
         const hydrated = this.#publishObservedRunnerChange(request.sessionId, () =>
           runner.state.hydrate(thread, true, readRevision),
@@ -7534,7 +7534,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const response = executable
         ? await this.#codex.request(executable, cwd, home, "thread/read", params)
         : await runner?.session.request("thread/read", params);
-      const thread = isObject(response) ? response.thread : null;
+      if (!isObject(response)) return;
+      const thread = response.thread;
       if (
         !isObject(thread) ||
         thread.id !== nativeId ||
@@ -7558,6 +7559,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (runner && (!runner.session.connected || runner.retiring))
       )
         return;
+      if (runner) history?.(attachedCodexTurnPage(response, thread));
       const resolved = pendingSends().filter(({ requestId, evidence }) =>
         managedCommandReconciles(requestId, evidence, thread),
       );
@@ -7574,7 +7576,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       const unknown = managedSessionHasUnknownCommands(this.host.dataDir, record.id);
       if (runner && !unknown) {
-        history?.(attachedCodexTurnPage({}, thread));
         for (const { requestId } of resolved) runner.state.settleTurnDispatch(requestId);
         if (runner.state.turnId === null) {
           const hydrated = this.#publishObservedRunnerChange(record.id, () => {

@@ -3,6 +3,7 @@ import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-ser
 import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import { readManagedQueue } from "./codex-quit-work";
 import type { CodexOccupancyPage } from "./codex-turn-occupancy";
+import { findCodexHistoryDelivery } from "./codex-turn-history-match";
 
 type Session = Pick<CodexAppServerSession, "request">;
 
@@ -85,16 +86,15 @@ async function proofOfTurn<Missing extends "not-dispatched" | "retired-unconfirm
     Array.isArray(turns) && thread.nextCursor == null && response?.nextCursor == null;
   observeHistory?.({ turns, status, complete });
   if (Array.isArray(turns)) {
-    const matched = turns.filter(
-      (turn) =>
-        isObject(turn) &&
-        Array.isArray(turn.items) &&
-        turn.items.some(
-          (item) => isObject(item) && item.type === "userMessage" && item.clientId === requestId,
-        ),
-    );
-    if (matched.length === 1) return acceptedTurn(matched[0]) ?? { outcome: "unknown" };
-    if (matched.length === 0 && onCompleteAbsence && complete && turns.every(fullTurnHistory)) {
+    const matched = findCodexHistoryDelivery(turns, requestId);
+    if (matched.kind === "matched")
+      return { outcome: "accepted", turnId: matched.id, turn: matched.turn };
+    if (
+      matched.kind === "missing" &&
+      onCompleteAbsence &&
+      complete &&
+      turns.every(fullTurnHistory)
+    ) {
       const outcome = onCompleteAbsence();
       if (outcome) return { outcome };
     }

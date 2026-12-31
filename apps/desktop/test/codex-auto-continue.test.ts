@@ -11761,6 +11761,57 @@ describe("Codex automatic CLI continuation", () => {
     expect(f.methods).not.toContain("turn/start");
   });
 
+  it.each(["idle", "active"] as const)(
+    "uses independent resident idle evidence for a partial Codex resume page (%s)",
+    async (status) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0");
+      f.setPolicyReply({
+        thread: { id: nativeId, cwd: f.workspace, status: { type: status }, turns: [] },
+        initialTurnsPage: {
+          data: [
+            {
+              id: "partial-active",
+              status: status === "active" ? "inProgress" : "completed",
+              items: [],
+            },
+          ],
+          nextCursor: "older-turns",
+        },
+      });
+      const first = await f.send();
+      expect(first).toMatchObject({ accepted: status === "idle" });
+      if (status === "idle") {
+        expect(f.methods).not.toContain("thread/read");
+        return;
+      }
+      const active = await f.live();
+      expect(active).toMatchObject({ status: "running", turnId: "partial-active" });
+      const steered = await f.sendWithState(active, {
+        operation: "steer",
+        turnId: "partial-active",
+      });
+      expect(steered).toMatchObject({
+        accepted: false,
+        reason: "model-unverified",
+        controlOutcome: "not-dispatched",
+      });
+      expect(f.methods).not.toContain("turn/steer");
+      f.setReadTurns([{ id: "partial-active", status: "completed", items: [] }]);
+      f.servers.at(-1)!.complete({ id: "partial-active" });
+      expect(
+        await f.web.managedReconcile({
+          operation: "reconcile",
+          sessionId: f.summary.id,
+          deviceId: "fixture",
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ reconciled: true });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it("resets history cursors when switching between native read-only history and a managed runner", async () => {
     vi.useFakeTimers();
     const f = fixture(true);
@@ -13166,6 +13217,135 @@ describe("Codex automatic CLI continuation", () => {
         expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
       }
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it.each(["reconcile", "inspect", "live"] as const)(
+    "keeps conflicting recovered Codex input under its original receipt via %s",
+    async (via) => {
+      const f = fixture();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const runner = f.servers.at(-1)!;
+      runner.complete();
+      const requestId = randomUUID();
+      f.setTurnFailure(new Error("native turn response lost"));
+      expect(await f.send({ requestId })).toMatchObject({ controlOutcome: "unknown" });
+      f.setTurnFailure(undefined);
+      const row = (id: string) => ({
+        id,
+        status: "completed",
+        items: [{ id: `input-${id}`, type: "userMessage", clientId: requestId, content: [] }],
+      });
+      f.setReadTurns([row("first-match"), row("second-match")]);
+      const before = f.requests.length;
+      const sessionId = f.summary.id;
+      const result =
+        via === "reconcile"
+          ? await f.web.managedReconcile({
+              operation: "reconcile",
+              sessionId,
+              deviceId: "fixture",
+              requestId: randomUUID(),
+            })
+          : via === "inspect"
+            ? await f.web.managedQuery({
+                operation: "inspect",
+                sessionId,
+                experimentalEnabled: true,
+              })
+            : await f.live();
+      expect(result).toMatchObject({ reason: "control-outcome-unconfirmed" });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "unknown",
+      });
+      expect(f.requests.slice(before)).toEqual([
+        { method: "thread/read", params: { threadId: nativeId, includeTurns: true } },
+        ...(via === "inspect"
+          ? [{ method: "thread/read", params: { threadId: nativeId, includeTurns: false } }]
+          : []),
+      ]);
+    },
+  );
+
+  it.each([
+    ["reconcile", "none"],
+    ["inspect", "none"],
+    ["live", "none"],
+    ["reconcile", "partial"],
+    ["inspect", "partial"],
+    ["live", "partial"],
+  ] as const)(
+    "keeps recovering Codex occupancy with %s while receipt evidence is %s",
+    async (via, coverage) => {
+      const f = fixture();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const runner = f.servers.at(-1)!;
+      runner.complete();
+      const requestId = randomUUID();
+      f.setTurnFailure(new Error("native turn response lost"));
+      expect(await f.send({ requestId })).toMatchObject({ controlOutcome: "unknown" });
+      f.setTurnFailure(undefined);
+      const unrelatedTurn = randomUUID();
+      const sessionId = f.summary.id;
+      const another = randomUUID();
+      if (coverage === "partial") {
+        claimManagedCommand(f.root, another, sessionId, "fixture", "fixture", {
+          executionMode: "codex-managed",
+          operation: "send",
+          workspaceId: "workspace",
+        });
+        dispatchManagedCommand(f.root, another);
+      }
+      const row = (clientId: string, id = "resolved-send") => ({
+        id,
+        status: "completed",
+        items: [{ id: `input-${id}`, type: "userMessage", clientId, content: [] }],
+      });
+      f.setReadTurns([
+        ...(coverage === "partial" ? [row(requestId)] : []),
+        { id: unrelatedTurn, status: "inProgress", items: [] },
+      ]);
+      if (via === "reconcile")
+        await f.web.managedReconcile({
+          operation: "reconcile",
+          sessionId,
+          deviceId: "fixture",
+          requestId: randomUUID(),
+        });
+      else if (via === "inspect")
+        await f.web.managedQuery({ operation: "inspect", sessionId, experimentalEnabled: true });
+      else await f.live();
+      if (coverage === "none")
+        expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+          status: "unknown",
+        });
+      else
+        expect(
+          readControlReceipt(f.root, { requestId: another, deviceId: "fixture" }),
+        ).toMatchObject({ status: "unknown" });
+      // The next page proves delivery of the original write, but does not end the
+      // unrelated, previously observed turn. A receipt can only resolve the first fact.
+      f.setReadTurns([
+        row(requestId),
+        ...(coverage === "partial" ? [row(another, "resolved-additional-send")] : []),
+      ]);
+      const receipt = await f.web.managedReconcile({
+        operation: "reconcile",
+        sessionId,
+        deviceId: "fixture",
+        requestId: randomUUID(),
+      });
+      expect(receipt).toMatchObject({ reconciled: true });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "accepted",
+      });
+      const frames = () => f.requests.filter(({ method }) => method === "turn/start").length;
+      const withoutNext = frames();
+      expect(await f.send()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(frames()).toBe(withoutNext);
+      runner.complete({ id: unrelatedTurn });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(frames()).toBe(withoutNext + 1);
     },
   );
 

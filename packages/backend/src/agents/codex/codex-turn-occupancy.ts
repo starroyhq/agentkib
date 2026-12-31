@@ -4,6 +4,7 @@ export type CodexOccupancyPage = {
   turns: unknown;
   status?: unknown;
   complete?: boolean;
+  resident?: boolean;
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -116,6 +117,7 @@ export class CodexTurnOccupancy {
   observe(page: CodexOccupancyPage, watermark = this.beginPage()) {
     const { rows, incomplete } = collectPageTurns(page.turns);
     const status = isObject(page.status) ? page.status.type : undefined;
+    const idle = status === "idle" || status === "systemError";
     const fresh = watermark >= this.#lastEvidence;
     const superseded = watermark < this.#lastCompletePage;
     if (superseded) return { closedTurns: [] as string[] };
@@ -141,11 +143,18 @@ export class CodexTurnOccupancy {
         }
       }
     }
-    if (incomplete || (fresh && status === "active" && !sawOpen)) this.fence();
-    else if (fresh && page.complete === true && (status === "idle" || status === "active")) {
-      this.#lastCompletePage = watermark;
-      if (status === "idle" && !sawOpen) this.#setGap(false);
-    }
+    if (fresh) {
+      // A resident runtime's idle status describes the whole thread, including turns
+      // omitted by backward pagination. An active status does not count or identify turns.
+      const residentIdle = page.resident === true && idle && !sawOpen;
+      const covered = page.complete === true || residentIdle;
+      const unclear = incomplete || !covered || (status === "active" && !sawOpen);
+      if (unclear) this.fence();
+      else if (idle || status === "active") {
+        this.#lastCompletePage = watermark;
+        if (idle && !sawOpen && this.#open.size === 0) this.#setGap(false);
+      }
+    } else if (incomplete || (page.complete === false && !idle)) this.fence();
     return {
       currentTurn: fresh && this.settled ? pageTurn : undefined,
       closedTurns,

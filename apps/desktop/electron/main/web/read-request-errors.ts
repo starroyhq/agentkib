@@ -12,6 +12,95 @@ import { snapshotField } from "./catalog-stream";
 import { HttpError, HttpReadRefusal } from "./http-error";
 import { unwitnessedReadRefusal } from "./legacy-read-refusal";
 
+export const HISTORY_READ_CLASSES = [
+  "retryable-transient",
+  "source-changed",
+  "source-missing-or-unreadable",
+  "scope-revoked",
+  "limit-or-cursor",
+  "fenced-unproven",
+] as const;
+export type HistoryReadClass = (typeof HISTORY_READ_CLASSES)[number];
+
+export type HistoryReadFailureProjection = {
+  category: HistoryReadClass;
+  retry: "after-backoff" | "refresh-source" | "check-access" | "fix-input" | "manual-review";
+  reason?: RemoteErrorCode;
+};
+
+const historyFailureClasses = new Map<string, HistoryReadFailureProjection>([
+  [
+    REMOTE_ERROR_CODES.historyReadFailed,
+    { category: "retryable-transient", retry: "after-backoff" },
+  ],
+  [REMOTE_ERROR_CODES.operationBusy, { category: "retryable-transient", retry: "after-backoff" }],
+  [REMOTE_ERROR_CODES.sessionBusy, { category: "retryable-transient", retry: "after-backoff" }],
+  [
+    REMOTE_ERROR_CODES.dshHistoryTimeout,
+    { category: "retryable-transient", retry: "after-backoff" },
+  ],
+  [
+    REMOTE_ERROR_CODES.dshHistoryUnavailable,
+    { category: "retryable-transient", retry: "after-backoff" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySourceChanged,
+    { category: "source-changed", retry: "refresh-source" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySourceOwnerChanged,
+    { category: "source-changed", retry: "refresh-source" },
+  ],
+  [REMOTE_ERROR_CODES.historySourceStale, { category: "source-changed", retry: "refresh-source" }],
+  [REMOTE_ERROR_CODES.historyOwnerChanged, { category: "source-changed", retry: "refresh-source" }],
+  [
+    REMOTE_ERROR_CODES.historyReadMissing,
+    { category: "source-missing-or-unreadable", retry: "refresh-source" },
+  ],
+  [
+    REMOTE_ERROR_CODES.transcriptUnreadable,
+    { category: "source-missing-or-unreadable", retry: "refresh-source" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySourceUnavailable,
+    { category: "source-missing-or-unreadable", retry: "refresh-source" },
+  ],
+  [REMOTE_ERROR_CODES.workspaceNotAuthorized, { category: "scope-revoked", retry: "check-access" }],
+  [REMOTE_ERROR_CODES.accessEnded, { category: "scope-revoked", retry: "check-access" }],
+  [REMOTE_ERROR_CODES.accessChanged, { category: "scope-revoked", retry: "check-access" }],
+  [REMOTE_ERROR_CODES.staleBoot, { category: "scope-revoked", retry: "check-access" }],
+  [REMOTE_ERROR_CODES.transcriptCursorStale, { category: "limit-or-cursor", retry: "fix-input" }],
+  [REMOTE_ERROR_CODES.transcriptCursorInvalid, { category: "limit-or-cursor", retry: "fix-input" }],
+  [
+    REMOTE_ERROR_CODES.transcriptScanStateLimit,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySearchCursorStale,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySearchCursorInvalid,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historySearchInputInvalid,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+  [
+    REMOTE_ERROR_CODES.historyReferencesTooLarge,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+]);
+
+export function classifyHistoryReadReason(reason: unknown): HistoryReadFailureProjection {
+  if (typeof reason === "string") {
+    const classified = historyFailureClasses.get(reason);
+    if (classified) return { ...classified, reason: reason as RemoteErrorCode };
+  }
+  return { category: "fenced-unproven", retry: "manual-review" };
+}
+
 export function witnessedReadRefusal(error: unknown): HttpError | undefined {
   if (error instanceof HttpError) return error;
   const refusal =
@@ -93,7 +182,9 @@ export function historyReadFailure(error: unknown) {
     error instanceof RuntimeRequestError ? snapshotField(error.data, "detail") : undefined;
   const code = parseRemoteErrorCode(detail ?? (error instanceof Error ? error.message : undefined));
   const status = code ? historyFailures.get(code) : undefined;
-  return code && status !== undefined ? { status, code } : undefined;
+  if (!code || status === undefined) return undefined;
+  const classification = classifyHistoryReadReason(code);
+  return { status, code, reason: code, ...classification };
 }
 
 const readStateFailures = {
@@ -123,11 +214,11 @@ export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
   const detail = runtimeReadDetail(error);
   if (detail === REMOTE_ERROR_CODES.operationBusy) {
     const { code, http } = REMOTE_ERROR_CONTRACT.operationBusy;
-    return { status: http.status, code };
+    return { status: http.status, code, reason: code, ...classifyHistoryReadReason(code) };
   }
   if (hasCursor && detail === REMOTE_ERROR_CODES.transcriptCursorStale) {
     const { code, http } = REMOTE_ERROR_CONTRACT.staleCursor;
-    return { status: http.status, code };
+    return { status: http.status, code, reason: code, ...classifyHistoryReadReason(code) };
   }
 
   const movedTranscript =
@@ -135,11 +226,15 @@ export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
     detail === REMOTE_ERROR_CODES.transcriptCursorInvalid &&
     error instanceof RuntimeRequestError &&
     snapshotField(error.data, "reason") === REMOTE_ERROR_CODES.transcriptCursorStale;
-  const reason = movedTranscript
+  const recognizedReason = movedTranscript
     ? REMOTE_ERROR_CODES.transcriptCursorStale
     : detail === REMOTE_ERROR_CODES.dshRuntimeOffline
       ? REMOTE_ERROR_CODES.dshHistoryUnavailable
-      : (sessionHistoryReadReason(detail) ?? REMOTE_ERROR_CODES.historyReadFailed);
+      : sessionHistoryReadReason(detail);
+  const reason = recognizedReason ?? REMOTE_ERROR_CODES.historyReadFailed;
+  const classification = recognizedReason
+    ? classifyHistoryReadReason(recognizedReason)
+    : { category: "fenced-unproven" as const, retry: "manual-review" as const };
   const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
-  return { status: http.status, code, reason };
+  return { status: http.status, code, reason, ...classification };
 }

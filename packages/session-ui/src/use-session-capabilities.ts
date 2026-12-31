@@ -92,6 +92,7 @@ export function useSessionCapabilities({
     revisionBound ? live?.revision : undefined,
     live?.status,
     live?.reason,
+    live?.ownershipReason,
     live?.sendEnabled,
     live?.stopEnabled,
     stopTurnBound ? live?.turnId : undefined,
@@ -197,6 +198,7 @@ export function useSessionCapabilities({
     capabilityScope: binding,
     capabilityView: {
       capabilities,
+      capabilitiesCurrent: verifiedCapabilities !== undefined,
       capabilitiesLoading: !!binding && settled?.binding !== binding,
     },
     verifiedCapabilities,

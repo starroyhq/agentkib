@@ -129,6 +129,18 @@ export function ConversationWindowTools({
   const showLoading = useDelayedBusy(!!status.loading && !reconnecting);
   const copy = webLayoutCopy[locale];
   const currentLive = live?.sessionId === selected ? live : undefined;
+  const externalOwner = isExternalSessionOwnershipReason(
+    currentLive?.ownershipReason || currentLive?.reason,
+  );
+  // Capability replies are retained for presentation across reads. An old denial
+  // cannot override the current live release while this read is being verified.
+  const staleOwnerWarning =
+    provider?.connection?.kind === "terminal-bridge" &&
+    status.continuation === "busy" &&
+    !session.capabilitiesCurrent &&
+    currentLive?.sendEnabled === true &&
+    currentLive.executionLocation !== "external" &&
+    !externalOwner;
   const banner = sessionConnectionBanner({ ...session, live: currentLive });
   const connectionBanner = banner?.connection ? banner : null;
   const requestFailed = !session.online && !session.incompatible && session.error;
@@ -152,7 +164,7 @@ export function ConversationWindowTools({
       return showReconnect ? { tone: "warning", label: copy.streamReconnecting } : null;
     const waiting = connected ? pendingAction(currentLive) : undefined;
     if (waiting) return { tone: "warning", label: copy[waiting] };
-    if ((connected && connectionBanner) || (!status.loading && restricted))
+    if ((connected && connectionBanner) || (!status.loading && restricted && !staleOwnerWarning))
       return {
         tone: "warning",
         label: (connected && connectionBanner?.title) || status.label,
@@ -163,14 +175,14 @@ export function ConversationWindowTools({
       connected &&
       status.loading &&
       provider?.connection?.kind === "terminal-bridge" &&
-      isExternalSessionOwnershipReason(currentLive?.ownershipReason || currentLive?.reason)
+      externalOwner
     )
       return {
         tone: "warning",
         label: sessionContinuationCopy(locale).busy(agentName(current?.agent)),
       };
     if (connected && (currentLive?.status === "running" || currentLive?.activity === "compacting"))
-      return { tone: "running", label: status.label || copy.running };
+      return { tone: "running", label: (!staleOwnerWarning && status.label) || copy.running };
     if (showLoading) return { tone: "loading", label: status.label };
     return null;
   })();

@@ -774,7 +774,11 @@ describe("desktop embedded conversation", () => {
       };
       let seq = 0;
       let catalogSeq = 0;
-      const patch = (payload: Partial<Live>) =>
+      const publish = (
+        change:
+          | { type: "state"; payload: Partial<Live> }
+          | { type: "snapshot"; payload: { live: Live } },
+      ) =>
         act(() => {
           seq += 1;
           const event: SessionStreamEvent<Live> = {
@@ -785,14 +789,14 @@ describe("desktop embedded conversation", () => {
             epoch: "epoch",
             seq,
             cursor: `cursor-${seq}`,
-            type: "state",
-            payload,
+            ...change,
           };
           for (const listener of listeners) listener(event);
         });
       return {
         bridge,
-        patch,
+        patch: (payload: Partial<Live>) => publish({ type: "state", payload }),
+        snapshot: (live: Live) => publish({ type: "snapshot", payload: { live } }),
         setAgent(agent: "codex" | "claude-code") {
           catalogRow = { ...catalogRow, agent };
         },
@@ -2952,6 +2956,101 @@ describe("desktop embedded conversation", () => {
           sendEnabled: true,
         });
         expect(within(toolbarStatus()).queryByRole("button", { name: label })).toBeNull();
+      },
+    );
+
+    it.each(["both", "top-only", "send-only", "next-503", "old-in-flight", "instant"] as const)(
+      "withdraws external occupancy when the same-revision live snapshot releases it (%s)",
+      async (scenario) => {
+        vi.useFakeTimers();
+        const previous = deferred<void>();
+        const next = deferred<void>();
+        const oldRead = vi.fn();
+        const newRead = vi.fn();
+        const free = {
+          ...live(),
+          revision: 0,
+          runtimeBootId: "runtime",
+          executionLocation: null,
+          ownershipReason: null,
+          sendEnabled: true,
+          stopEnabled: false,
+        } satisfies Live;
+        const occupied = {
+          ...free,
+          executionLocation: "external",
+          ownershipReason: "claude-owner-busy",
+          reason: "claude-owner-busy",
+          sendEnabled: false,
+        } satisfies Live;
+        const label = sessionContinuationCopy("en-US").busy("Claude Code");
+        const badge = () => within(toolbarStatus()).queryByRole("button", { name: label });
+        let released = false;
+        const { snapshot } = mountClaude(occupied, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.split("?")[0] === "live")
+              return { status: 200, body: released ? free : occupied };
+            if (!path.startsWith("managed/capabilities?")) return original(path, body);
+            const isNew = released;
+            if (isNew) {
+              newRead();
+              await next.promise;
+              if (scenario === "next-503")
+                return { status: 503, body: { error: "runtime_unavailable" } };
+            } else {
+              oldRead();
+              await previous.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                sessionId: free.sessionId,
+                executionMode: free.executionMode,
+                status: free.status,
+                ...(!isNew && scenario !== "send-only" && { reason: occupied.reason }),
+                features: {
+                  send: {
+                    available: isNew,
+                    ...(!isNew && scenario !== "top-only" && { reason: occupied.reason }),
+                  },
+                },
+              },
+            };
+          });
+        });
+        await act(async () => {});
+        expect(oldRead).toHaveBeenCalled();
+        if (scenario !== "old-in-flight") await act(async () => previous.resolve());
+        expect(badge()).toBeVisible();
+        expect(toolbarTone()).toBe("warning");
+        if (scenario === "instant") next.resolve();
+
+        released = true;
+        snapshot(free);
+        const markerAfterRelease = { tone: toolbarTone(), occupied: badge() !== null };
+        await act(async () => {});
+        expect(newRead).toHaveBeenCalled();
+        if (scenario === "old-in-flight") await act(async () => previous.resolve());
+        await act(async () => vi.advanceTimersByTimeAsync(1_500));
+        expect(toolbarTone(), "released+1500ms").not.toBe("warning");
+        expect(badge()).toBeNull();
+        if (scenario !== "instant") {
+          expect(markerAfterRelease.occupied).toBe(false);
+          expect(markerAfterRelease.tone).not.toBe("warning");
+        }
+        await act(async () => next.resolve());
+        expect(toolbarTone()).not.toBe("warning");
+        expect(badge()).toBeNull();
+        if (scenario !== "next-503") expect(toolbarStatus()).toBeEmptyDOMElement();
+
+        if (scenario === "both") {
+          released = false;
+          snapshot(occupied);
+          expect(badge()).toBeVisible();
+          expect(toolbarTone()).toBe("warning");
+        }
       },
     );
 

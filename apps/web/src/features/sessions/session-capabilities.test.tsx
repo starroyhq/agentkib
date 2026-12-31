@@ -27,8 +27,11 @@ function fixture() {
     .mockResolvedValue(capabilities)
     .mockReturnValueOnce(first.promise)
     .mockReturnValueOnce(second.promise);
-  const view = renderHook(
-    ({ status }: { status: Live["status"] }) =>
+  const view = renderHook<
+    ReturnType<typeof useSessionCapabilities>,
+    Pick<Live, "status" | "ownershipReason">
+  >(
+    ({ status, ownershipReason }) =>
       useSessionCapabilities({
         client,
         selected: "source",
@@ -46,6 +49,7 @@ function fixture() {
           sessionId: "source",
           revision: 1,
           status,
+          ownershipReason,
           executionMode: "codex-managed",
           sendEnabled: true,
           approvals: [],
@@ -76,6 +80,7 @@ describe("capability read lifetime", () => {
     expect(host.read).toHaveBeenCalledTimes(2);
     expect(host.result.current.capabilityView).toEqual({
       capabilities,
+      capabilitiesCurrent: true,
       capabilitiesLoading: false,
     });
     expect(host.result.current.verifyCapabilities()).toBe(fresh);
@@ -94,6 +99,7 @@ describe("capability read lifetime", () => {
     });
     expect(host.result.current.capabilityView).toEqual({
       capabilities: undefined,
+      capabilitiesCurrent: false,
       capabilitiesLoading: false,
     });
   });
@@ -108,6 +114,7 @@ describe("capability read lifetime", () => {
     });
     expect(host.result.current.capabilityView).toEqual({
       capabilities: undefined,
+      capabilitiesCurrent: false,
       capabilitiesLoading: false,
     });
   });
@@ -125,6 +132,7 @@ describe("capability read lifetime", () => {
     expect(host.read).toHaveBeenCalledTimes(2);
     expect(host.result.current.capabilityView).toEqual({
       capabilities: undefined,
+      capabilitiesCurrent: false,
       capabilitiesLoading: false,
     });
     const second = host.result.current.verifyCapabilities();
@@ -134,6 +142,7 @@ describe("capability read lifetime", () => {
     });
     expect(host.result.current.capabilityView).toEqual({
       capabilities,
+      capabilitiesCurrent: true,
       capabilitiesLoading: false,
     });
   });
@@ -167,6 +176,24 @@ describe("capability read lifetime", () => {
       await current;
     });
     expect(host.result.current.verifiedCapabilities).toEqual(capabilities);
+  });
+
+  it("retires a capability read when the live ownership reason alone changes", async () => {
+    const host = fixture();
+    const previous = host.result.current.verifyCapabilities();
+    host.rerender({ status: "idle", ownershipReason: "codex-owner-busy" });
+    expect(host.read).toHaveBeenCalledTimes(2);
+    const current = host.result.current.verifyCapabilities();
+    await act(async () => {
+      host.first.resolve(capabilities);
+      expect(await previous).toBeUndefined();
+      expect(host.result.current.verifiedCapabilities).toBeUndefined();
+    });
+    await act(async () => {
+      host.second.resolve({ ...capabilities, reason: "codex-owner-busy" });
+      await current;
+    });
+    expect(host.result.current.verifiedCapabilities?.reason).toBe("codex-owner-busy");
   });
 
   it("does not let a late aborted read clear a newer read with the same key", async () => {

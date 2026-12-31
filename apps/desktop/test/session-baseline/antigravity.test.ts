@@ -571,14 +571,24 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       workers: [{ worker: "worker-1", agent: "antigravity", session: sessionId }],
     });
     expect(acp.spawn).not.toHaveBeenCalled();
+    const workerLive = await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "live",
+      sessionId,
+      experimentalEnabled: true,
+    });
+    expect(workerLive).toHaveProperty("result.runtimeBootId", expect.any(String));
+    expect(workerLive).not.toHaveProperty("result.runtimeBootId", service!.registry.bootId);
     expect(await call("worker_send", { text: "Read the handoff", title: "Handoff" })).toMatchObject(
       {
         accepted: true,
         operation: "send",
+        requestId: expect.stringMatching(/.+/),
       },
     );
-    const prompt = acp.frames.find((frame) => frame.method === "session/prompt")!;
-    expect(prompt.params).toEqual({
+    const prompts = acp.frames.filter(({ method }) => method === "session/prompt");
+    expect(prompts).toHaveLength(1);
+    const [prompt] = prompts;
+    expect(prompt?.params).toEqual({
       sessionId: nativeId,
       prompt: [{ type: "text", text: "Read the handoff" }],
     });

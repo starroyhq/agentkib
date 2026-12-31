@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import { chmod, mkdtemp, realpath, rename, rm } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
 import type { CodexFollowerState } from "../../../packages/backend/src/agents/codex/codex-follower-state";
+import { FixtureSocket, encodeFixtureFollowerFrame } from "./fixtures/codex-follower-wire";
 
 type JsonRecord = Record<string, unknown>;
 type Snapshot = ReturnType<CodexFollowerState["streamSnapshot"]>;
@@ -58,40 +59,6 @@ function textPatch(revision: number, text: string, baseRevision = revision - 1) 
     baseRevision,
     patches: [{ op: "replace", path: ["turns", 0, "items", 0, "text"], value: text }],
   });
-}
-
-function encode(value: unknown): Buffer {
-  const body = Buffer.from(JSON.stringify(value));
-  const header = Buffer.alloc(4);
-  header.writeUInt32LE(body.byteLength);
-  return Buffer.concat([header, body]);
-}
-
-/** Uses the production frame parser and request dispatcher without opening a native session. */
-class FixtureSocket extends EventEmitter {
-  destroyed = false;
-  readonly sent: JsonRecord[] = [];
-  onFrame: (value: JsonRecord) => void = () => {};
-
-  write(bytes: Buffer, done: (error?: Error) => void) {
-    const value = JSON.parse(bytes.subarray(4).toString("utf8")) as JsonRecord;
-    this.sent.push(value);
-    done();
-    this.onFrame(value);
-    return true;
-  }
-
-  push(...values: JsonRecord[]) {
-    this.emit("data", Buffer.concat(values.map(encode)));
-  }
-
-  destroy() {
-    if (!this.destroyed) {
-      this.destroyed = true;
-      this.emit("close");
-    }
-    return this;
-  }
 }
 
 async function fixture(running = true, streamVersion = 11, settings = false) {
@@ -229,7 +196,7 @@ describe("resident native Codex follower stream", () => {
             frames.push(frame);
             if (frame.type === "request") {
               peer.write(
-                encode({
+                encodeFixtureFollowerFrame({
                   type: "response",
                   requestId: frame.requestId,
                   resultType: "success",
@@ -243,7 +210,9 @@ describe("resident native Codex follower stream", () => {
               (frame.params as JsonRecord).following === true
             ) {
               peer.write(
-                encode(change(1, { type: "snapshot", conversationState: conversation(false) }, 14)),
+                encodeFixtureFollowerFrame(
+                  change(1, { type: "snapshot", conversationState: conversation(false) }, 14),
+                ),
               );
             }
           }
@@ -396,7 +365,7 @@ describe("resident native Codex follower stream", () => {
     "publishes incremental text on v%i without another live read",
     async (version) => {
       const f = await fixture(true, version);
-      const bytes = encode({ ...textPatch(2, "Native text"), version });
+      const bytes = encodeFixtureFollowerFrame({ ...textPatch(2, "Native text"), version });
       f.socket.emit("data", bytes.subarray(0, 7));
       f.socket.emit("data", bytes.subarray(7));
 

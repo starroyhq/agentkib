@@ -58,6 +58,7 @@ import {
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
 import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { randomUUID } from "node:crypto";
 import {
   claudeCommandFingerprintInput,
@@ -666,6 +667,7 @@ export class ClaudeHostStateStore {
     text: string,
     reportId?: string,
     options?: LeadReportOptions,
+    source?: EffectSourceCheck,
   ): boolean {
     if (!validClaudeDeviceId(deviceId) || !text.trim()) throw new Error("invalid-report");
     const requestId = options?.requestId ?? reportId;
@@ -692,7 +694,6 @@ export class ClaudeHostStateStore {
         );
         if (previous) return previous.merged === true;
       }
-      state.revision++;
       const merged = enqueueLeadReport(
         state,
         database,
@@ -703,7 +704,9 @@ export class ClaudeHostStateStore {
         undefined,
         options?.independent,
         options?.standalone,
+        source,
       );
+      state.revision++;
       if (requestId && fingerprint)
         finishControlReceiptInTransaction(database, {
           requestId,

@@ -7,6 +7,7 @@ import {
   type MessageLeadReports,
 } from "../message-lead-reports";
 import type { SendLeadReport } from "../orchestration/lead-report-wait";
+import { withEffectPreparation } from "../managed/effect-permission";
 
 type LeadReportRoutes = {
   dataDir: string;
@@ -27,6 +28,8 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
     const requireAuthorization = () => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
     };
+    const source =
+      canSend && withEffectPreparation(requireAuthorization, canSend.assertDeliverySource);
     if (
       bridge?.canQueueLeadReport(sessionId) &&
       (!routes.managedClaudeExecution(sessionId) || bridge.holdsLeadEndpoint(sessionId))
@@ -38,7 +41,7 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
         reportId,
         options?.requestId,
       );
-      return prior ?? bridge.queueReport(sessionId, text, reportId, timing, options);
+      return prior ?? bridge.queueReport(sessionId, text, reportId, timing, options, source);
     }
     if (bridge?.blocksAlternateReportDelivery(sessionId))
       throw new LeadReportNotDispatched("claude-terminal-report-unconfirmed");
@@ -66,6 +69,9 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
       throw new LeadReportUnclaimed("session-unavailable");
     requireAuthorization();
     const prior = routes.bridge()?.reportReceipt(sessionId, reportId);
-    return prior ?? routes.managedClaude.queueReport(sessionId, deviceId, text, reportId, options);
+    return (
+      prior ??
+      routes.managedClaude.queueReport(sessionId, deviceId, text, reportId, options, source)
+    );
   };
 }

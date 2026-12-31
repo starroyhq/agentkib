@@ -70,6 +70,7 @@ import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask, trackRuntimeOperation } from "./task-executor";
 import { sessionIdentity } from "./session-store";
+import { dispatchAcpSend } from "./sessions/acp-dispatch-routing";
 import {
   admitAcpSend,
   admitManagedControl,
@@ -834,16 +835,10 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
-      const acp = provider === this.#devin || provider === this.#antigravity ? provider : undefined;
+      const acp = [this.#devin, this.#antigravity].find((candidate) => candidate === provider);
       const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
-      if (
-        beforePersonSend &&
-        (!acp ||
-          report ||
-          delegated ||
-          beforeWorkerDispatch ||
-          !(operation === "send" || (operation === "queue-add" && serial)))
-      )
+      const personAcpSend = acp && (operation === "send" || (operation === "queue-add" && serial));
+      if (beforePersonSend && (!personAcpSend || report || delegated || beforeWorkerDispatch))
         throw new Error(REMOTE_ERROR_CODES.runtimeUnavailable);
       const { withQueueStop, observeSettings } = managedControlEffects(
         value,
@@ -862,6 +857,8 @@ export class WebReadRequests {
           report,
           provider.blocksQueueAdd?.bind(provider),
           beforeWorkerDispatch ?? beforePersonSend,
+          undefined,
+          beforeWorkerDispatch,
         );
       const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
       if (operation === "send" && acp) {
@@ -874,15 +871,13 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) => {
-            if (acp !== this.#antigravity)
-              return this.#devin.control(direct, guard, restrictNativePolicy);
-            const send = (check?: () => void) =>
-              this.#antigravity.control(direct, check, restrictNativePolicy);
-            return delegated && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(send, guard)
-              : send(guard);
-          },
+          (direct, guard) =>
+            dispatchAcpSend(
+              (check) => acp.control(direct, check, restrictNativePolicy),
+              guard,
+              delegated ? beforeWorkerDispatch : undefined,
+              acp === this.#antigravity ? antigravityWorkerDispatch : undefined,
+            ),
         );
       }
       if (provider === this.#antigravity)

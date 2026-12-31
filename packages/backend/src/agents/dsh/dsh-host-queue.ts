@@ -3,6 +3,7 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   type DshIdlePromptSource,
 } from "@agentkib/runtime-protocol";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import type { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import { withPersonStopEffect } from "../../sessions/person-stop";
 import type { ClaudeHostWork } from "../claude/claude-host-state";
@@ -48,7 +49,7 @@ export async function routeDshHostQueue(
   native: (request: Record<string, unknown>) => Promise<unknown>,
   delegated: boolean,
   dispatchBlocked = false,
-  beforeEnqueue?: () => void,
+  beforeEnqueue?: EffectSourceCheck,
 ): Promise<unknown> {
   const { queueSource: _queueSource, commandAccess, ...input } = request;
   const runNative = () => native({ ...input, commandAccess });
@@ -57,7 +58,15 @@ export async function routeDshHostQueue(
   if (dispatchBlocked && (operation === "queue-add" || operation === "queue-resume"))
     return unavailable;
   if (serialOperations.has(operation))
-    return serial.control(input, delegated, undefined, undefined, beforeEnqueue);
+    return serial.control(
+      input,
+      delegated,
+      undefined,
+      undefined,
+      beforeEnqueue,
+      undefined,
+      beforeEnqueue,
+    );
   if (!isDshHostQueueOperation(operation)) return runNative();
 
   const original = await nativeQueue();
@@ -132,7 +141,7 @@ export class DshHostQueue {
   async request(
     request: Record<string, unknown> & { sessionId: string },
     delegated = false,
-    beforeDispatch?: () => void,
+    beforeDispatch?: EffectSourceCheck,
   ) {
     const { sessionId, operation } = request;
     if (operation === "stop")

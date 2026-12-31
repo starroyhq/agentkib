@@ -1,4 +1,4 @@
-import type { EffectClock } from "../../managed/effect-permission";
+import type { EffectClock, EffectSourceCheck } from "../../managed/effect-permission";
 import {
   assertBridgeSnapshot,
   observeToolsOnlyEvent,
@@ -2132,11 +2132,12 @@ export class ClaudeBridge {
     reportId?: string,
     timing?: QueuedReport["timing"],
     options?: Parameters<ClaudeBridgeReportStore["push"]>[5],
+    source?: EffectSourceCheck,
   ): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
     const owned = () => this.#ownedReports(sessionId);
-    const delivery = { ...options, sessionId };
+    const delivery = { ...options, sessionId, source };
     const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, delivery);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();

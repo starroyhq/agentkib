@@ -1,7 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { stageEffectPermission } from "../managed/managed-write-epoch";
-import type { EffectClock } from "../managed/effect-permission";
+import type { EffectClock, EffectSourceCheck } from "../managed/effect-permission";
+import { LeadReportNotDispatched } from "../message-lead-reports";
 import type { OrchestrationService } from "../orchestration-service";
 import {
   needsColdCodexProof,
@@ -173,21 +174,32 @@ export class LeadUsageCycles {
     );
   }
 
-  #assertSource(recovery: UsageRecovery, clock?: EffectClock): void {
+  #sourceCurrent(recovery: UsageRecovery, clock?: EffectClock): boolean {
     const { gate, source } = recovery;
-    if (
-      this.registry.bootId !== recovery.runtimeBootId ||
-      this.#terminal.get(gate.sessionId) !== source ||
-      (source && !source.current(clock))
-    )
-      throw new SupersededUsageRecovery();
+    return (
+      this.registry.bootId === recovery.runtimeBootId &&
+      this.#terminal.get(gate.sessionId) === source &&
+      (!source || source.current(clock))
+    );
+  }
+
+  deliverySource(ready: UsageReadiness): EffectSourceCheck {
+    return (clock) => {
+      if (
+        this.#ready.get(ready.recovery.gate.sessionId) !== ready ||
+        !this.#sourceCurrent(ready.recovery, clock)
+      )
+        throw new LeadReportNotDispatched("report-authorization-changed");
+    };
   }
 
   #write(recovery: UsageRecovery, effect: (lead: Lead) => void): boolean {
     try {
       this.registry.updateReports(recovery.gate.sessionId, (lead, _keys, database) => {
         if (!this.valid(recovery, database)) throw new SupersededUsageRecovery();
-        stageEffectPermission(database, (clock) => this.#assertSource(recovery, clock));
+        stageEffectPermission(database, (clock) => {
+          if (!this.#sourceCurrent(recovery, clock)) throw new SupersededUsageRecovery();
+        });
         effect(lead);
       });
       return true;

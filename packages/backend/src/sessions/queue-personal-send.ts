@@ -368,6 +368,7 @@ export function enqueueLeadReport(
   sourceId?: string,
   independent?: true,
   standalone?: true,
+  source?: EffectSourceCheck,
 ) {
   // Appending to an earlier batch would let this report overtake the tail.
   const waiting = state.work.filter((work) => work.kind === "report" && active(work)).at(-1);
@@ -390,6 +391,7 @@ export function enqueueLeadReport(
     !hasPersonalQueuedSend(database, sessionId, state.work.slice(state.work.indexOf(waiting) + 1))
   ) {
     const input = `${waiting.input}\n\n${text}`;
+    if (source) stageEffectPermission(database, source);
     waiting.input = input;
     if (waiting.workerReportIds?.length && reportIds.length) {
       waiting.workerReportIds = [...waiting.workerReportIds, ...reportIds];
@@ -404,7 +406,7 @@ export function enqueueLeadReport(
     return true;
   }
   const requestId = randomUUID();
-  state.work.push({
+  const work: ClaudeHostWork = {
     id: sourceId ?? randomUUID(),
     requestId,
     deviceId,
@@ -418,7 +420,9 @@ export function enqueueLeadReport(
     usage: null,
     ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}),
     ...(independent && { independentReport: independent }),
-  });
+  };
+  if (source) stageEffectPermission(database, source);
+  state.work.push(work);
   bindWorkerReportMessageInTransaction(
     database,
     sessionId,

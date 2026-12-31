@@ -1,3 +1,4 @@
+import { acpWorkerLifetimeCases, expectAcpWorkerLifetime } from "./fixtures/acp-worker-lifetime";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -721,6 +722,7 @@ function fixture(
       },
     });
   return {
+    workspace,
     create,
     setSupportTier(tier?: "shallow") {
       if (tier) env.AGENTKIB_ANTIGRAVITY_SUPPORT = tier;
@@ -6499,13 +6501,14 @@ async function assignedWorker(
   beforeControl?: () => void,
   authorId?: string,
   web = f.web,
+  leadAgent: "codex" | "claude-code" = "codex",
 ) {
   const lead = "fixture-lead";
   const session = (id: string) =>
     id === sessionId || id === authorId
       ? { workspaceId, agent: "antigravity", title: null }
       : id === lead
-        ? { workspaceId, agent: "codex", title: null }
+        ? { workspaceId, agent: leadAgent, title: null }
         : null;
   const role = projectAgentRoleAdapters({
     session,
@@ -16205,3 +16208,40 @@ it("rechecks production writer and turn state immediately before assignment comm
     promptBaselineAfterCreate,
   );
 });
+
+it.each(acpWorkerLifetimeCases)(
+  "checks the Antigravity Worker source at $boundary ($age ms)",
+  async (testCase) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { service } = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    const before = f.writes.length;
+    await expectAcpWorkerLifetime(testCase, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      workerSessionId: sessionId,
+      deviceId,
+      service,
+      web: f.web,
+      requiresNativeCompletion: true,
+      delivered: (text) =>
+        f.writes
+          .slice(before)
+          .filter(
+            (frame) =>
+              frame.method === "session/prompt" && JSON.stringify(frame.params).includes(text),
+          ).length,
+    });
+  },
+  20_000,
+);

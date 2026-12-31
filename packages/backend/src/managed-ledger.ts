@@ -1,5 +1,4 @@
 import type { EffectSourceCheck } from "./managed/effect-permission";
-import { stageEffectPermission } from "./managed/managed-write-epoch";
 import {
   authorizeQueueEvidenceWrite,
   dispatchManagedCommandInTransaction,
@@ -656,8 +655,7 @@ export function dispatchManagedCommand(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    if (source) stageEffectPermission(database, source);
-    dispatchManagedCommandInTransaction(database, requestId);
+    dispatchManagedCommandInTransaction(database, requestId, source);
     const session = database
       .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")
       .get(requestId);

@@ -30,12 +30,13 @@ export function privatePath(value: string, directory = false): void {
     chmodSync(value, 0o700);
   }
 }
-export function privateJson(file: string, value: unknown): void {
+export function privateJson(file: string, value: unknown, beforePublish?: () => void): void {
   privatePath(path.dirname(file), true);
   privatePath(file);
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
+    beforePublish?.();
     renameSync(temporary, file);
   } catch (error) {
     try {

@@ -14,7 +14,16 @@ export function withEffectPreparation(
     if (!clock) prepare();
     source?.(clock);
   };
-  preparations.set(check, prepare);
+  const underlying = source && preparations.get(source);
+  preparations.set(
+    check,
+    underlying
+      ? () => {
+          prepare();
+          underlying();
+        }
+      : prepare,
+  );
   return check;
 }
 

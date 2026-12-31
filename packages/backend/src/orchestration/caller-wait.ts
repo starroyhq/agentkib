@@ -1,4 +1,8 @@
-import type { EffectClock, EffectSourceCheck } from "../managed/effect-permission";
+import {
+  withEffectPreparation,
+  type EffectClock,
+  type EffectSourceCheck,
+} from "../managed/effect-permission";
 import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
 import type { ServerResponse } from "node:http";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -12,6 +16,11 @@ export type LeadCallerWait = {
   /** Additional transport authority, when dispatch depends on a live source lease. */
   assertSource?: EffectSourceCheck;
   settle(): void;
+};
+
+export type LeadCallerSource = {
+  prepare?(): boolean;
+  current(clock?: EffectClock): boolean;
 };
 
 export function createLeadCallerWait(
@@ -42,20 +51,28 @@ export function createLeadCallerWait(
 
 function leadCallerWaitForResponse(
   response: ServerResponse,
-  stillAuthorized?: (clock?: EffectClock) => boolean,
+  source?: LeadCallerSource,
 ): LeadCallerWait {
   let disconnected = response.destroyed && !response.writableFinished;
+  let invalidated = false;
   const onClose = () => {
     if (!response.writableFinished) disconnected = true;
   };
   response.once("close", onClose);
   let detach: (() => void) | undefined = () => response.off("close", onClose);
-  const callerWait = createLeadCallerWait(
-    (clock) => disconnected || stillAuthorized?.(clock) === false,
-  );
+  const callerWait = createLeadCallerWait((clock) => {
+    if (!invalidated && source?.current(clock) === false) invalidated = true;
+    return disconnected || invalidated;
+  });
+  const prepare = source?.prepare;
+  const assertSource = prepare
+    ? withEffectPreparation(() => {
+        if (!invalidated && !prepare()) invalidated = true;
+      }, callerWait.assertWaiting)
+    : callerWait.assertWaiting;
   return {
     ...callerWait,
-    ...(stillAuthorized && { assertSource: callerWait.assertWaiting }),
+    ...(source && { assertSource }),
     settle() {
       callerWait.settle();
       detach?.();
@@ -78,9 +95,9 @@ async function withLeadCallerWait<T>(
 export function withLeadCallerWaitForResponse<T>(
   response: ServerResponse,
   action: (wait: LeadCallerWait) => Promise<T>,
-  stillAuthorized?: (clock?: EffectClock) => boolean,
+  source?: LeadCallerSource,
 ): Promise<T> {
-  return withLeadCallerWait(leadCallerWaitForResponse(response, stillAuthorized), action);
+  return withLeadCallerWait(leadCallerWaitForResponse(response, source), action);
 }
 
 export function withInternalLeadCallerWait<T>(

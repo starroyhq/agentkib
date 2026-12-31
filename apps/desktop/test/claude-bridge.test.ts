@@ -4656,22 +4656,25 @@ describe.skipIf(process.platform === "win32")(
       }
     });
 
-    it("offers retained terminal reports once the user resumes delegation", async () => {
-      const l = terminalLead();
-      let paused: string | null = "user-paused";
-      const f = await fixture(1000, { ...l.lead, paused: () => paused });
-      l.setLeading(true);
-      const id = randomUUID();
-      expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
-      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
-      await f.reconnect();
-      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
-      paused = null;
-      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
-        { id, text: "waiting" },
-      ]);
-      expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
-    });
+    it.each(["user-paused", "usage-limit"])(
+      "offers retained terminal reports after %s clears",
+      async (reason) => {
+        const l = terminalLead();
+        let paused: string | null = reason;
+        const f = await fixture(1000, { ...l.lead, paused: () => paused });
+        l.setLeading(true);
+        const id = randomUUID();
+        expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+        await f.reconnect();
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+        paused = null;
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+          { id, text: "waiting" },
+        ]);
+        expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
+      },
+    );
 
     it("keeps a held report off an expired lease but offers it through a new lease", async () => {
       const start = Date.now();

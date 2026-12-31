@@ -96,6 +96,7 @@ import {
   assertAntigravityUpgradeAdmission,
 } from "./upgrade-work";
 import { executeControl, type ControlAttachment } from "./session-control-executor";
+import type { AcpDispatchGuard } from "../acp/prompt-dispatch";
 import {
   antigravityWorkerAssignmentProbe as workerProbe,
   antigravityWorkerRefusalProbe as refusalProbe,
@@ -234,7 +235,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   async control(
     value: Record<string, unknown>,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch?: AcpDispatchGuard,
     restrictNativePolicy = false,
     queued?: QueuedAcpDispatch,
   ) {
@@ -1097,7 +1098,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,
-    beforeNativeDispatch: (() => void) | undefined,
+    beforeNativeDispatch: AcpDispatchGuard | undefined,
     restrictNativePolicy: boolean,
     queued?: QueuedAcpDispatch,
   ) {

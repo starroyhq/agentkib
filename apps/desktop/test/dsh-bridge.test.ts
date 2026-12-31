@@ -45,7 +45,7 @@ import {
   dshTaskStarts,
   type DshLaneBridge,
 } from "../../../packages/backend/src/agents/dsh/dsh-lanes";
-import type { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { admitControlReceipt } from "../../../packages/backend/src/sessions/control-receipts";
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -7174,6 +7174,63 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
 });
 
 describe("DeepSeek Harness sessions as Project Agents", () => {
+  it.each([45_000, 45_001])(
+    "keeps DSH source authority through Worker registration at %i ms",
+    async (age) => {
+      const sessionId = "ak-session-a";
+      const lead = await projectAgentListFixture(sessionId, "deepseek-harness");
+      lead.release();
+      cleanups.push(lead.close);
+      const f = await fixture({
+        lead: {
+          sessions: () => [sessionId],
+          registered: (id) => !!lead.service.registry.observeLead(id),
+          tools: (id) => lead.service.leadToolSpecs(id),
+          call: (id, name, input, callerWait) => lead.service.call(id, name, input, { callerWait }),
+        },
+      });
+      const host = [...f.plugin.hosts.values()][0]!;
+      const dispatched = vi.fn(async (_request, _intent, _interaction, source) => {
+        source?.();
+        return { accepted: true, controlOutcome: "accepted" };
+      });
+      Object.assign(lead.service.lanes, {
+        control: dispatched,
+        acpWorkerRuntimeBootId: () => "fixture-boot",
+      });
+      const start = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      const remember = LeadRegistry.prototype.rememberWorkerTask;
+      const locks = vi
+        .spyOn(LeadRegistry.prototype, "rememberWorkerTask")
+        .mockImplementation(function (this: LeadRegistry, ...args) {
+          clock.mockReturnValue(start + age);
+          return remember.apply(this, args);
+        });
+      try {
+        const reply = await post(host.socketPath, DSH_BRIDGE_PATHS.leadCall, {
+          token: host.token,
+          sessionId: "session-a",
+          name: "worker_send",
+          input: { worker: "worker-1", text: "Check the originating DSH lease" },
+        });
+        expect(locks).toHaveBeenCalledTimes(1);
+        const active = age === 45_000;
+        expect
+          .soft(JSON.parse(reply.text))
+          .toMatchObject(
+            active
+              ? { accepted: true }
+              : { accepted: false, reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+          );
+        expect(dispatched).toHaveBeenCalledTimes(Number(active));
+      } finally {
+        clock.mockRestore();
+        locks.mockRestore();
+      }
+    },
+  );
+
   it.each(["closed", "ambiguous", "stable"] as const)(
     "checks the DSH controller at Worker list delivery when %s",
     async (mode) => {

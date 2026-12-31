@@ -99,6 +99,7 @@ import { WorkerReviewRuntime } from "./worker-review/runtime";
 import {
   ActiveAssignmentAdmissions,
   assignmentWorkspaceAccess,
+  createWorkerLane,
   verifyAssignmentProject,
   projectAssignmentOptions,
 } from "./orchestration-assignment";
@@ -626,7 +627,7 @@ export class OrchestrationService {
               throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
             while (names.has(`worker-${number}`)) number++;
             const name = `worker-${number++}`;
-            const lane = this.#newLane(name, worker.id, worker.workspaceId, worker.agent);
+            const lane = createWorkerLane(name, worker.id, worker.workspaceId, worker.agent);
             if (worker.identityFacts) {
               const bound = worker.bindAssignment?.(deviceId, lane.id);
               if (worker.bindAssignment && !bound)
@@ -1780,7 +1781,7 @@ export class OrchestrationService {
               (currentRecovery() && ready?.allowManualUsage),
           );
         const canSend = () => {
-          const current = this.registry.get(leadId);
+          const current = this.registry.observeLead(leadId);
           if (
             this.#closed ||
             !this.#enabledLead(leadId) ||
@@ -1842,7 +1843,10 @@ export class OrchestrationService {
               leadId,
               lead.deviceId,
               attemptedReport,
-              Object.assign(canSend, boundary, { transferredReport: attempt.transferredReport }),
+              Object.assign(canSend, boundary, {
+                transferredReport: attempt.transferredReport,
+                assertDeliverySource: ready && this.#usageCycles.deliverySource(ready),
+              }),
               leadReportDispatchOptions(this.registry.dataDir, lead, attemptedReport)[0],
               lead.createdAt,
             ),
@@ -2209,8 +2213,16 @@ export class OrchestrationService {
   }
 
   /** A user may remove a worker while its native state is being read. */
-  #currentAssignment(lead: Lead, lane: Lane, delegated: boolean, review = false): Lead {
-    const current = this.registry.get(lead.sessionId);
+  #currentAssignment(
+    lead: Lead,
+    lane: Lane,
+    delegated: boolean,
+    review = false,
+    readOnly = false,
+  ): Lead {
+    const current = readOnly
+      ? this.registry.observeLead(lead.sessionId)
+      : this.registry.get(lead.sessionId);
     if (!current?.lanes.some((worker) => worker.id === lane.id))
       throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
     if (!this.#enabledLead(lead.sessionId) || !this.#enabledProvider(lane.agent))
@@ -2331,20 +2343,6 @@ export class OrchestrationService {
     this.#requireProvider(agent);
     return { agent, workspaceId: summary.workspaceId };
   }
-  #newLane(name: string, sessionId: string, workspaceId: string, agent: LaneAgent): Lane {
-    return {
-      id: randomUUID(),
-      name,
-      sessionId,
-      agent,
-      workspaceId,
-      policyId: null,
-      title: null,
-      createdAt: new Date().toISOString(),
-      reportedTurns: [],
-      lastReport: null,
-    };
-  }
   async #send(
     lead: Lead,
     input: Record<string, unknown>,
@@ -2352,8 +2350,8 @@ export class OrchestrationService {
     callerWait?: LeadCallerWait,
   ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
-    const revalidate = () => {
-      const current = this.#currentAssignment(lead, lane, true, !!review);
+    const revalidate = (readOnly = false) => {
+      const current = this.#currentAssignment(lead, lane, true, !!review, readOnly);
       assertWorkerDispatchProvider(lane, current, this.lanes.session(lane.sessionId));
       if (review && !this.#reviews.canDispatch(current, review))
         throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
@@ -2558,7 +2556,7 @@ export class OrchestrationService {
               request,
               undefined,
               undefined,
-              withEffectPreparation(revalidate, beforeDispatch),
+              withEffectPreparation(() => revalidate(true), beforeDispatch),
             ),
           );
         return beforeDispatch

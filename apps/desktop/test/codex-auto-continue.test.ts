@@ -11721,14 +11721,10 @@ describe("Codex Desktop follow", () => {
       readModelSettings: vi.fn(async () => state.nativeModelSettings()),
       updateModelSettings: vi.fn<CodexFollowerBridge["updateModelSettings"]>(),
       verifyModelSettings: vi.fn<CodexFollowerBridge["verifyModelSettings"]>(),
-      mutate: vi.fn(
-        async (
-          _method: string,
-          _params: Record<string, unknown>,
-          _revision: number,
-          onDispatch: () => void,
-        ) => {
+      mutate: vi.fn<CodexFollowerBridge["mutate"]>(
+        async (_method, _params, _revision, onDispatch, beforeWrite) => {
           onDispatch();
+          beforeWrite?.();
           return {};
         },
       ),
@@ -12337,7 +12333,7 @@ describe("Codex Desktop follow", () => {
     expect(await f.sendWithState(state, { requestId })).toMatchObject({ accepted: true });
     expect(open).toHaveBeenCalledExactlyOnceWith(nativeId);
     // The message goes to the app under its own receipt, against the app's revision.
-    expect(bridge.mutate).toHaveBeenCalledWith(
+    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
       "thread-follower-start-turn",
       {
         conversationId: nativeId,
@@ -12351,6 +12347,7 @@ describe("Codex Desktop follow", () => {
       },
       4,
       expect.any(Function),
+      undefined,
     );
     expect(f.methods).not.toContain("turn/start");
     const ledger = openManagedLedger(f.root)!;
@@ -12390,17 +12387,21 @@ describe("Codex Desktop follow", () => {
     });
     expect(open).not.toHaveBeenCalled();
     const requestId = randomUUID();
+    const source = vi.fn();
     expect(
-      await provider.workerDesktopSend({
-        operation: "send",
-        sessionId: f.summary.id,
-        requestId,
-        deviceId: "fixture-worker-lead",
-        runtimeBootId: state.runtimeBootId,
-        expectedRevision: state.revision,
-        experimentalEnabled: true,
-        text: "Continue",
-      }),
+      await provider.workerDesktopSend(
+        {
+          operation: "send",
+          sessionId: f.summary.id,
+          requestId,
+          deviceId: "fixture-worker-lead",
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          experimentalEnabled: true,
+          text: "Continue",
+        },
+        source,
+      ),
     ).toMatchObject({ accepted: true });
     expect(open).toHaveBeenCalledExactlyOnceWith(nativeId);
     expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
@@ -12417,6 +12418,7 @@ describe("Codex Desktop follow", () => {
       },
       4,
       expect.any(Function),
+      source,
     );
     expect(f.methods).toContain("account/read");
     expect(f.methods).not.toContain("thread/resume");
@@ -12453,7 +12455,7 @@ describe("Codex Desktop follow", () => {
     const state = await f.live();
     const requestId = randomUUID();
     expect(await f.sendWithState(state, { requestId })).toMatchObject({ accepted: true });
-    expect(bridge.mutate).toHaveBeenCalledWith(
+    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
       "thread-follower-start-turn",
       {
         conversationId: nativeId,
@@ -12467,6 +12469,7 @@ describe("Codex Desktop follow", () => {
       },
       3,
       expect.any(Function),
+      undefined,
     );
     expect(f.methods).not.toContain("thread/resume");
     expect(f.methods).not.toContain("turn/start");
@@ -12498,7 +12501,7 @@ describe("Codex Desktop follow", () => {
     expect(await f.sendWithState(state, { requestId, text: undefined, input })).toMatchObject({
       accepted: true,
     });
-    expect(bridge.mutate).toHaveBeenCalledWith(
+    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
       "thread-follower-start-turn",
       {
         conversationId: nativeId,
@@ -12506,6 +12509,7 @@ describe("Codex Desktop follow", () => {
       },
       3,
       expect.any(Function),
+      undefined,
     );
     expect(f.start).not.toHaveBeenCalled();
   });
@@ -12537,11 +12541,12 @@ describe("Codex Desktop follow", () => {
       turnId: "followed-turn",
     });
     expect(result).toMatchObject({ accepted: true });
-    expect(bridge.mutate).toHaveBeenCalledWith(
+    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
       "thread-follower-interrupt-turn",
       { conversationId: nativeId, mode: "user-stop", expectedTurnId: "followed-turn" },
       2,
       expect.any(Function),
+      undefined,
     );
     expect(f.start).not.toHaveBeenCalled();
   });
@@ -12563,11 +12568,12 @@ describe("Codex Desktop follow", () => {
       decision: "accept",
     });
     expect(result).toMatchObject({ accepted: true });
-    expect(bridge.mutate).toHaveBeenCalledWith(
+    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
       "thread-follower-command-approval-decision",
       { conversationId: nativeId, requestId: "approval-1", decision: "accept" },
       4,
       expect.any(Function),
+      undefined,
     );
     expect(f.start).not.toHaveBeenCalled();
   });
@@ -12662,6 +12668,7 @@ describe("Codex Desktop follow", () => {
         { conversationId: nativeId, requestId: "7", decision: "cancel" },
         4,
         expect.any(Function),
+        undefined,
       );
     },
   );
@@ -12707,6 +12714,7 @@ describe("Codex Desktop follow", () => {
         { conversationId: nativeId, requestId: "7", decision: "cancel" },
         4,
         expect.any(Function),
+        undefined,
       );
     },
   );
@@ -12772,6 +12780,7 @@ describe("Codex Desktop follow", () => {
         { conversationId: nativeId, requestId: "approval-1", decision },
         4,
         expect.any(Function),
+        undefined,
       );
     },
   );

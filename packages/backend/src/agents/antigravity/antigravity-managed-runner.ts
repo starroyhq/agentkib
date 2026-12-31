@@ -795,6 +795,7 @@ export class AntigravityManagedRunner {
     expectedRevision: number,
     beforeDispatch?: () => void,
     reporting?: ReportableSend,
+    source?: Parameters<AntigravityAcp["prompt"]>[3],
   ): Promise<void> {
     const text =
       typeof input === "string"
@@ -852,8 +853,8 @@ export class AntigravityManagedRunner {
           );
       };
       const id = await (this.#shared
-        ? this.#shared.prompt(input, verify)
-        : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
+        ? this.#shared.prompt(input, verify, source)
+        : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify, source));
       this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);
       this.#completedTurn = null;
@@ -883,6 +884,7 @@ export class AntigravityManagedRunner {
     } catch (error) {
       if (error instanceof AcpUndispatchedError) {
         this.#discardActivity();
+        this.#reportableTurn = undefined;
         this.#turnId = null;
         this.#status = "idle";
         this.invalidateSettingsScope();

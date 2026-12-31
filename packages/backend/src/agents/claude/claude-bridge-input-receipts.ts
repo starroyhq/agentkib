@@ -101,7 +101,9 @@ export function offerClaudeBridgeCommand(
 ): boolean {
   try {
     const source =
-      pending.command.kind === "send" || pending.command.kind === "steer"
+      pending.command.kind === "send" ||
+      pending.command.kind === "steer" ||
+      pending.command.kind === "queue"
         ? pending.beforeDispatch
         : undefined;
     if (!source) pending.beforeDispatch?.();

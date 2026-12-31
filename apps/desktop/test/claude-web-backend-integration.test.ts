@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { once } from "node:events";
 import { DatabaseSync, StatementSync } from "node:sqlite";
+import { ClaudeBridgeReportStore } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import {
   DSH_BRIDGE_PATHS,
   DSH_BRIDGE_PLUGIN_VERSION,
@@ -4593,6 +4594,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               "ends a newer cycle",
               "reconnects",
               reports ? "reconnects before delivery" : "expires before commit",
+              ...(reports
+                ? [
+                    "replays at deadline",
+                    "expires during replay",
+                    "publishes at deadline",
+                    "expires before publish",
+                  ]
+                : []),
               ...(!reports ? ["retries after a busy write"] : []),
             ] as const
           ).map((order) => ({ reports, order })),
@@ -4669,9 +4678,53 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const deliveryDone = Promise.withResolvers<void>();
         let restoreDelivery: (() => void) | undefined;
         const clockAtRecovery = Date.now();
+        const replay = order === "replays at deadline" || order === "expires during replay";
+        const publish = order === "publishes at deadline" || order === "expires before publish";
+        const deliveryAtDeadline =
+          order === "replays at deadline" || order === "publishes at deadline";
+        const deliveryAge = clockAtRecovery + (deliveryAtDeadline ? 35_000 : 35_001);
         const clock =
-          order === "expires before commit"
+          order === "expires before commit" || replay || publish
             ? vi.spyOn(Date, "now").mockReturnValue(clockAtRecovery)
+            : undefined;
+        let checkpoints = 0;
+        let stored = 0;
+        const prepare = DatabaseSync.prototype.prepare;
+        const reportReplay = replay
+          ? vi
+              .spyOn(DatabaseSync.prototype, "prepare")
+              .mockImplementation(function (this: DatabaseSync, sql) {
+                const result = prepare.call(this, sql);
+                if (
+                  !checkpoints &&
+                  sql.includes("sqlite_master WHERE name='managed_commands'") &&
+                  new Error().stack?.includes("readManagedClaudeReportReplay")
+                ) {
+                  checkpoints++;
+                  clock?.mockReturnValue(deliveryAge);
+                }
+                return result;
+              })
+          : undefined;
+        const saveQueue = ClaudeBridgeReportStore.prototype.saveQueue;
+        const bridgeStorage =
+          replay || publish
+            ? vi.spyOn(ClaudeBridgeReportStore.prototype, "saveQueue").mockImplementation(function (
+                this: ClaudeBridgeReportStore,
+                ...args
+              ) {
+                const [bindingId, reports] = args;
+                const matches = reports.some(({ text }) => text.includes("Offline response"));
+                if (matches && publish && !checkpoints) {
+                  checkpoints++;
+                  clock?.mockReturnValue(deliveryAge);
+                }
+                saveQueue.apply(this, args);
+                if (matches)
+                  stored = this.queue(bindingId).filter(({ text }) =>
+                    text.includes("Offline response"),
+                  ).length;
+              })
             : undefined;
         let checkedCommit = false;
         const run = StatementSync.prototype.run;
@@ -4799,6 +4852,32 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           }
           release.resolve();
           await Promise.all(scans);
+          if (replay || publish) {
+            expect(checkpoints).toBe(1);
+            expect.soft(stored).toBe(Number(deliveryAtDeadline));
+            const state = read();
+            expect.soft(state).toMatchObject({
+              paused: !deliveryAtDeadline,
+              reason: deliveryAtDeadline ? null : "usage-limit",
+            });
+            if (!deliveryAtDeadline) {
+              expect(await terminal.local("bridge-status")).toMatchObject({ connected: false });
+              expect(state.reportDeliveries).toEqual([
+                expect.objectContaining({ text: expect.stringContaining("Offline response") }),
+              ]);
+              await terminal.reconnect();
+            }
+            const reports = offered(await poll(false));
+            expect
+              .soft(reports)
+              .toEqual(
+                deliveryAtDeadline
+                  ? [{ id: expect.any(String), text: expect.stringContaining("Offline response") }]
+                  : [],
+              );
+            expect(nativeUserInputs()).toEqual(["Offline Worker task"]);
+            return;
+          }
           if (busy) {
             expect(busyWrites).toBe(1);
             expect(read()).toMatchObject({ paused: true, reason: "usage-limit" });
@@ -4821,6 +4900,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           release.resolve();
           deliver.resolve();
           restoreDelivery?.();
+          bridgeStorage?.mockRestore();
+          reportReplay?.mockRestore();
           clock?.mockRestore();
           writes?.mockRestore();
           failFirstWrite?.mockRestore();
@@ -5004,13 +5085,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
 
     it.skipIf(process.platform !== "darwin").each([
-      ["managed", "live"],
-      ["managed", "expired"],
-      ["terminal", "live"],
-      ["terminal", "expired"],
+      ["after committing", "managed", "live"],
+      ["after committing", "managed", "expired"],
+      ["after committing", "terminal", "live"],
+      ["after committing", "terminal", "expired"],
+      ["after committing", "terminal-queue", "live"],
+      ["after committing", "terminal-queue", "expired"],
+      ["before marking", "managed", "live"],
+      ["before marking", "managed", "expired"],
+      ["before marking", "terminal", "live"],
+      ["before marking", "terminal", "expired"],
     ] as const)(
-      "checks the lease after committing %s Claude dispatch (%s)",
-      async (workerType, lease) => {
+      "checks the lease %s %s Claude dispatch (%s)",
+      async (boundary, workerType, lease) => {
+        const queued = workerType === "terminal-queue";
+        const beforeMark = boundary === "before marking";
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start);
         try {
@@ -5019,12 +5108,31 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await lead.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
           // The receiver's lease stays current while the earlier Lead lease expires.
           clock.mockReturnValue(start + 100);
-          const workerSession = workerType === "terminal" ? await terminalSession() : undefined;
+          const workerSession = workerType === "managed" ? undefined : await terminalSession();
           const worker = workerSession?.sessionId ?? (await create());
           const receiver = workerSession && (await connectTerminal(worker, workerSession.nativeId));
           expect(await lead.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
             lead: { sessionId, paused: false },
           });
+          if (queued && receiver) {
+            await receiver.post("/v1/events", {
+              events: [
+                {
+                  seq: 2,
+                  event: {
+                    type: "snapshot",
+                    snapshot: {
+                      ...receiver.snapshot,
+                      revision: 1,
+                      currentTurnId: randomUUID(),
+                      status: "running",
+                    },
+                  },
+                },
+              ],
+            });
+            expect(await live(worker)).toMatchObject({ status: "running", queueEnabled: true });
+          }
           writeFileSync(modeFile, "hold-worker");
           const original = nativeUserInputs();
           const entered = Promise.withResolvers<void>();
@@ -5036,16 +5144,58 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               ...args
             ) {
               const pending = native.apply(this, args);
-              if (args[0].sessionId === worker && args[0].operation === "send") entered.resolve();
+              if (
+                args[0].sessionId === worker &&
+                args[0].operation === (queued ? "queue-add" : "send")
+              )
+                entered.resolve();
               return pending;
             });
           const trace = afterDispatchCommit(() => {
+            if (beforeMark) return;
             if (lease === "expired") clock.mockReturnValue(start + 35_101);
+            else if (queued) clock.mockReturnValue(start + 35_100);
           });
+          let dispatchRequest: unknown;
+          let updates = 0;
+          const get = StatementSync.prototype.get;
+          const lookup = beforeMark
+            ? vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+                this: StatementSync,
+                ...args: Parameters<StatementSync["get"]>
+              ) {
+                const result = Reflect.apply(get, this, args) as ReturnType<StatementSync["get"]>;
+                if (
+                  result &&
+                  !dispatchRequest &&
+                  this.sourceSQL === "SELECT * FROM managed_commands WHERE request_id=?" &&
+                  new Error().stack?.includes("dispatchManagedCommandInTransaction")
+                ) {
+                  dispatchRequest = args[0];
+                  clock.mockReturnValue(start + (lease === "live" ? 35_100 : 35_101));
+                }
+                return result;
+              })
+            : undefined;
+          const run = StatementSync.prototype.run;
+          const marking = beforeMark
+            ? vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+                this: StatementSync,
+                ...args: Parameters<StatementSync["run"]>
+              ) {
+                const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+                if (
+                  dispatchRequest === args[0] &&
+                  this.sourceSQL.startsWith("UPDATE managed_commands SET phase='dispatched'")
+                )
+                  updates += Number(result.changes);
+                return result;
+              })
+            : undefined;
           const text = "Send Claude only while the originating terminal is live";
           const pending = lead.postRaw("/v1/lead-call", {
             name: "worker_send",
-            input: { worker: "worker-1", text },
+            input: { worker: "worker-1", text, ...(queued && { mode: "queue" }) },
           });
           let offered: unknown[] | undefined;
           try {
@@ -5066,15 +5216,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 await receiver.post("/v1/results", {
                   commandId: commands[0].commandId,
                   status: "accepted",
-                  revision: 1,
-                  turnId: randomUUID(),
+                  revision: queued ? 2 : 1,
+                  ...(!queued && { turnId: randomUUID() }),
                 });
             }
             const result = await pending;
             expect(result.status).toBe(200);
             const parsed = JSON.parse(result.body.text);
             const active = lease === "live";
-            expect(trace.commits()).toBe(1);
+            expect.soft(trace.commits()).toBe(beforeMark ? Number(active) : 1);
+            if (beforeMark) {
+              expect.soft(dispatchRequest).toBe(parsed.requestId);
+              expect.soft(updates).toBe(Number(active));
+            }
             expect.soft(parsed).toMatchObject({
               accepted: active,
               controlOutcome: active ? "accepted" : "not-dispatched",
@@ -5088,7 +5242,33 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               sessionId: worker,
               status: active ? "accepted" : "not-dispatched",
             });
-            if (receiver) {
+            if (queued) {
+              expect(await lead.local("bridge-status")).toMatchObject({ connected: active });
+              expect(offered).toEqual(
+                active
+                  ? [expect.objectContaining({ kind: "queue", requestId: parsed.requestId, text })]
+                  : [],
+              );
+              const card = withManagedLedgerReader(data, (db) =>
+                db
+                  .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+                  .get(parsed.requestId),
+              );
+              expect(card).toMatchObject(
+                active
+                  ? { status: "queued", reason: null }
+                  : {
+                      status: "not-dispatched",
+                      reason: "lead-unavailable",
+                    },
+              );
+              expect(receipt).toMatchObject({
+                operation: "queue-add",
+                ...(!active && {
+                  ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+                }),
+              });
+            } else if (receiver) {
               expect(offered).toHaveLength(active ? 1 : 0);
               if (active) expect(JSON.stringify(offered)).toContain(text);
             } else if (active) {
@@ -5100,6 +5280,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }
           } finally {
             trace.restore();
+            lookup?.mockRestore();
+            marking?.mockRestore();
             observeNative?.mockRestore();
           }
         } finally {
@@ -5108,72 +5290,88 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it
-      .skipIf(process.platform !== "darwin")
-      .each([35_000, 35_001, "after commit", "after packing"] as const)(
-      "preserves the upstream terminal refusal through DSH prompt delivery at %s",
-      async (age) => {
+    async function registerDshWorker(start: number, running: boolean, idlePrompt = false) {
+      const discovery = JSON.parse(
+        readFileSync(
+          join(environment.HOME!, ".agentkib", "dsh-bridge", "discovery-v1.json"),
+          "utf8",
+        ),
+      );
+      const post = (route: string, body: object) =>
+        postDshBridge(discovery.socketPath, route, body);
+      const { token } = await post(DSH_BRIDGE_PATHS.register, {
+        key: discovery.key,
+        protocol: DSH_BRIDGE_PROTOCOL,
+        pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
+        dshVersion: "0.2.3-alpha.3",
+        runtimeId: randomUUID(),
+        pid: process.pid,
+        services: {
+          sessionController: true,
+          sessionQuery: true,
+          approvals: true,
+          questions: true,
+          ...(idlePrompt && { idlePrompt: true }),
+        },
+      });
+      const target = "native-dsh-worker";
+      await post(DSH_BRIDGE_PATHS.report, {
+        token,
+        sessions: [
+          {
+            sessionId: target,
+            cwd: workspace,
+            title: "DSH Worker",
+            updatedAt: start,
+            running,
+            live: true,
+            blank: false,
+            parentSessionId: null,
+            origin: null,
+          },
+        ],
+        states: [
+          {
+            sessionId: target,
+            live: true,
+            status: running ? "running" : "idle",
+            turn: running ? 1 : null,
+            cursor: -1,
+            queue: [],
+            streamText: "",
+            streamTruncated: false,
+            pending: 0,
+          },
+        ],
+      });
+      const store = new BackendStore(join(data, "agentkib.db"));
+      const worker = store.sessions.id("deepseek-harness", target);
+      store.close();
+      if (!worker) throw new Error("Missing DSH Worker session");
+      return { worker, target, token, post };
+    }
+
+    it.skipIf(process.platform !== "darwin").each([
+      { via: "send", age: 35_000 },
+      { via: "send", age: 35_001 },
+      { via: "send", age: "after commit" },
+      { via: "send", age: "after packing" },
+      { via: "queue", age: 35_000 },
+      { via: "queue", age: "after commit" },
+      { via: "queue", age: "after packing" },
+    ] as const)(
+      "preserves the upstream terminal refusal through DSH $via delivery at $age",
+      async ({ via, age }) => {
+        const queued = via === "queue";
         const { sessionId, nativeId } = await terminalSession();
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start);
         try {
           const terminal = await connectTerminal(sessionId, nativeId);
           await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
-          const discovery = JSON.parse(
-            readFileSync(
-              join(environment.HOME!, ".agentkib", "dsh-bridge", "discovery-v1.json"),
-              "utf8",
-            ),
-          );
-          const post = (route: string, body: object) =>
-            postDshBridge(discovery.socketPath, route, body);
-          const { token } = await post(DSH_BRIDGE_PATHS.register, {
-            key: discovery.key,
-            protocol: DSH_BRIDGE_PROTOCOL,
-            pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
-            dshVersion: "0.2.3-alpha.3",
-            runtimeId: randomUUID(),
-            pid: process.pid,
-            services: {
-              sessionController: true,
-              sessionQuery: true,
-              approvals: true,
-              questions: true,
-            },
-          });
-          const target = "native-dsh-worker";
-          await post(DSH_BRIDGE_PATHS.report, {
-            token,
-            sessions: [
-              {
-                sessionId: target,
-                cwd: workspace,
-                title: "DSH Worker",
-                updatedAt: start,
-                running: false,
-                live: true,
-                blank: false,
-                parentSessionId: null,
-                origin: null,
-              },
-            ],
-            states: [
-              {
-                sessionId: target,
-                live: true,
-                status: "idle",
-                turn: null,
-                cursor: -1,
-                queue: [],
-                streamText: "",
-                streamTruncated: false,
-                pending: 0,
-              },
-            ],
-          });
-          const store = new BackendStore(join(data, "agentkib.db"));
-          const worker = store.sessions.id("deepseek-harness", target);
-          store.close();
+          const { worker, target, token, post } = await registerDshWorker(start, queued);
+          if (queued)
+            expect(await live(worker)).toMatchObject({ status: "running", queueEnabled: true });
           expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
             lead: { sessionId, paused: false },
           });
@@ -5184,21 +5382,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             ...args
           ) {
             const pending = original.apply(this, args);
-            if (args[0].sessionId === worker && args[0].operation === "send") entered.resolve();
+            if (
+              args[0].sessionId === worker &&
+              args[0].operation === (queued ? "queue-add" : "send")
+            )
+              entered.resolve();
             return pending;
           });
           const text = "Deliver this DSH prompt only for a live Lead";
           const pending = terminal.postRaw("/v1/lead-call", {
             name: "worker_send",
-            input: { worker: "worker-1", text },
+            input: { worker: "worker-1", text, ...(queued && { mode: "queue" }) },
           });
           await expect(
             Promise.race([entered.promise.then(() => "DSH"), pending.then(() => "early reply")]),
           ).resolves.toBe("DSH");
           const active = age === 35_000;
           const trace =
-            age === "after commit"
-              ? afterDispatchCommit(() => clock.mockReturnValue(start + 35_001))
+            age === "after commit" || (queued && age === 35_000)
+              ? afterDispatchCommit(() => clock.mockReturnValue(start + (active ? 35_000 : 35_001)))
               : undefined;
           const stringify = JSON.stringify;
           let packed = 0;
@@ -5213,7 +5415,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               }
               return body;
             });
-          if (typeof age === "number") {
+          if (!queued && typeof age === "number") {
             clock.mockReturnValue(start + age);
             expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
             if (!active) clock.mockReturnValue(start + 34_990);
@@ -5229,6 +5431,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect(poll.commands[0]).toMatchObject({
               type: "prompt",
               sessionId: target,
+              ...(queued && { mode: "queue" }),
               content: [expect.objectContaining({ type: "text", text })],
             });
             await post(DSH_BRIDGE_PATHS.result, {
@@ -5241,6 +5444,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const result = await pending;
           expect(result.status).toBe(200);
           const reply = JSON.parse(result.body.text);
+          if (queued)
+            expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
+          if (poll.commands.length) expect(poll.commands[0].requestId).toBe(reply.requestId);
           const receipt = readControlReceipt(data, {
             requestId: reply.requestId,
             deviceId: "agentkib-local-owner",
@@ -5257,7 +5463,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           );
           expect(card).toMatchObject(
             active
-              ? { status: "sent", reason: null }
+              ? { status: queued ? "queued" : "sent", reason: null }
               : {
                   status: "not-dispatched",
                   reason: "lead-unavailable",
@@ -5265,11 +5471,118 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           );
           expect(receipt).toMatchObject({
             sessionId: worker,
+            ...(queued && { operation: "queue-add" }),
             status: active ? "accepted" : "not-dispatched",
             ...(!active && {
               ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
             }),
           });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([35_000, 35_001] as const)(
+      "checks the originating terminal after DSH host queue lookups at %s",
+      async (age) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const text = "DSH host queue entry from the original Lead terminal";
+        try {
+          const terminal = await connectTerminal(sessionId, nativeId);
+          await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          const { worker } = await registerDshWorker(start, true, true);
+          expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId, paused: false },
+          });
+          expect(await live(worker)).toMatchObject({ status: "running", queueEnabled: true });
+          const get = StatementSync.prototype.get;
+          const checkedIds: unknown[] = [];
+          const lookup = vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+            this: StatementSync,
+            ...args: Parameters<StatementSync["get"]>
+          ) {
+            const result = Reflect.apply(get, this, args) as ReturnType<StatementSync["get"]>;
+            if (
+              this.sourceSQL === "SELECT 1 FROM managed_commands WHERE request_id=?" &&
+              new Error().stack?.includes("authorizeQueueInsertion")
+            ) {
+              checkedIds.push(args[0]);
+              if (checkedIds.length === 3) clock.mockReturnValue(start + age);
+            }
+            return result;
+          });
+          const native = DshBridge.prototype.request;
+          const bridge = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
+            this: DshBridge,
+            ...args
+          ) {
+            return native.apply(this, args);
+          });
+          try {
+            const response = await terminal.postRaw("/v1/lead-call", {
+              name: "worker_send",
+              input: { worker: "worker-1", mode: "queue", text },
+            });
+            expect(response.status).toBe(200);
+            const reply = JSON.parse(response.body.text);
+            const active = age === 35_000;
+            expect(checkedIds).toHaveLength(3);
+            expect(checkedIds.at(-1)).toBe(reply.requestId);
+            expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
+            expect(
+              bridge.mock.calls.filter(
+                ([input]) => input.sessionId === worker && input.operation === "queue-add",
+              ),
+            ).toEqual([]);
+            const persisted = withManagedLedgerReader(data, (database) => ({
+              card: database
+                .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+                .get(reply.requestId),
+              queue: database
+                .prepare("SELECT record FROM claude_host_states WHERE instr(session_id,?)=1")
+                .all("serial-session-queue:" + worker + ":"),
+            }));
+            const items = persisted?.queue
+              .flatMap(({ record }) => JSON.parse(String(record)).work ?? [])
+              .filter((item) => item.originRequestId === reply.requestId);
+            expect
+              .soft(items)
+              .toEqual(
+                active ? [expect.objectContaining({ input: expect.stringContaining(text) })] : [],
+              );
+            expect.soft(reply).toMatchObject({
+              accepted: active,
+              controlOutcome: active ? "accepted" : "not-dispatched",
+              ...(!active && { reason: "lead-unavailable" }),
+            });
+            expect.soft(persisted?.card).toMatchObject(
+              active
+                ? { status: "queued", reason: null }
+                : {
+                    status: "not-dispatched",
+                    reason: "lead-unavailable",
+                  },
+            );
+            expect(
+              readControlReceipt(data, {
+                requestId: reply.requestId,
+                deviceId: "agentkib-local-owner",
+              }),
+            ).toMatchObject({
+              sessionId: worker,
+              operation: "queue-add",
+              status: active ? "accepted" : "not-dispatched",
+              ...(!active && {
+                ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              }),
+            });
+          } finally {
+            lookup.mockRestore();
+            bridge.mockRestore();
+          }
         } finally {
           clock.mockRestore();
         }

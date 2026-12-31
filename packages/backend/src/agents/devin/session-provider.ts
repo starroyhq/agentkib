@@ -1,3 +1,5 @@
+import { commitAcpPromptDispatch, type AcpDispatchGuard } from "../acp/prompt-dispatch";
+import { settleDevinControlFailure } from "./devin-control-receipts";
 import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
@@ -361,7 +363,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
 
   control(
     value: Record<string, unknown>,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch?: AcpDispatchGuard,
     _restrictNativePolicy?: boolean,
     queued?: QueuedAcpDispatch,
   ) {
@@ -1019,7 +1021,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   async #executeControl(
     request: z.infer<typeof managedControlSchema>,
     fingerprint: string,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch?: AcpDispatchGuard,
     workerRestart = false,
     queued?: QueuedAcpDispatch,
   ) {
@@ -1090,7 +1092,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       },
     );
     if (claimed) return claimed;
+    const source = request.operation === "send" ? beforeNativeDispatch?.promptSource : undefined;
     let dispatched = false;
+    const commitSendState = () => {
+      const held = this.#limits.get(request.sessionId);
+      if (held && held.continuing !== request.requestId)
+        this.#armUsageLimit(request.sessionId, null, undefined, false);
+      if (request.deviceId) this.#senders.set(request.sessionId, request.deviceId);
+    };
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
       if (
@@ -1106,13 +1115,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
       )
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-      dispatchManagedCommand(this.host.dataDir, request.requestId);
+      commitAcpPromptDispatch(
+        () => dispatchManagedCommand(this.host.dataDir, request.requestId, source),
+        source,
+      );
       dispatched = true;
-      if (request.operation !== "send") return;
-      const held = this.#limits.get(request.sessionId);
-      if (held && held.continuing !== request.requestId)
-        this.#armUsageLimit(request.sessionId, null, undefined, false);
-      if (request.deviceId) this.#senders.set(request.sessionId, request.deviceId);
+      if (request.operation === "send" && !source) commitSendState();
     };
     try {
       if (request.operation === "send") {
@@ -1129,8 +1137,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
             ...devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
             queued,
             requestId: request.requestId,
+            source,
           },
         );
+        if (source) commitSendState();
       } else if (request.operation === "settings") {
         const { runner, workspaceId } = record;
         const nativeId = runner.nativeId;
@@ -1201,17 +1211,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     } catch (error) {
-      const result = {
-        accepted: false,
-        completed: false,
-        sessionId: request.sessionId,
-        controlOutcome: dispatched ? "unknown" : "not-dispatched",
-        reason: error instanceof Error ? error.message : "control-preflight-rejected",
-        requestId: request.requestId,
-        runtimeBootId,
-      };
-      if (!dispatched) finishManagedCommand(this.host.dataDir, request.requestId, result);
-      return result;
+      return settleDevinControlFailure(this.host.dataDir, request, error, dispatched);
     }
   }
 

@@ -1,3 +1,8 @@
+import {
+  acpPromptOutcomeUnknown,
+  commitAcpPromptDispatch,
+  type AcpDispatchGuard,
+} from "../acp/prompt-dispatch";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -143,7 +148,7 @@ export async function executeControl(
   context: ControlExecutorContext,
   request: AntigravityControl,
   fingerprint: string,
-  beforeNativeDispatch: (() => void) | undefined,
+  beforeNativeDispatch: AcpDispatchGuard | undefined,
   restrictNativePolicy: boolean,
   queued?: QueuedAcpDispatch,
 ) {
@@ -182,6 +187,8 @@ export async function executeControl(
   const sendAccepted = new Promise<boolean>((resolve) => {
     finishReport = resolve;
   });
+  const promptSource =
+    request.operation === "send" ? beforeNativeDispatch?.promptSource : undefined;
   let dispatched = false;
   let settingsReadbackFailed = false;
   const writeRevision = () => {
@@ -242,7 +249,11 @@ export async function executeControl(
       observeFinalSendRoot(context.host, context.host.runtimeBootId, request, record);
     });
     record.controlStarted = true;
-    if (!dispatched) dispatchManagedCommand(context.host.dataDir, request.requestId);
+    if (!dispatched)
+      commitAcpPromptDispatch(
+        () => dispatchManagedCommand(context.host.dataDir, request.requestId, promptSource),
+        promptSource,
+      );
     dispatched = true;
   };
   const controlOriginalTurn = (original: boolean) => beforeDispatch(undefined, original);
@@ -302,6 +313,7 @@ export async function executeControl(
             request.requestId,
           ),
         },
+        promptSource,
       );
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {
@@ -427,10 +439,11 @@ export async function executeControl(
     return result;
   } catch (error) {
     finishReport(false);
-    const outcomeUnknown =
-      dispatched ||
-      (!(error instanceof AcpUndispatchedError) &&
-        record.runner.snapshot().status === "outcome-unknown");
+    const outcomeUnknown = acpPromptOutcomeUnknown(
+      error,
+      dispatched,
+      record.runner.snapshot().status === "outcome-unknown",
+    );
     const result = {
       accepted: false,
       completed: false,
@@ -442,7 +455,12 @@ export async function executeControl(
     };
     if (!outcomeUnknown) {
       return (
-        settleAntigravityControlRefusal(context.host.dataDir, identity, result) ?? {
+        settleAntigravityControlRefusal(
+          context.host.dataDir,
+          identity,
+          result,
+          dispatched ? "dispatched" : "prepared",
+        ) ?? {
           accepted: false,
           completed: false,
           sessionId: request.sessionId,

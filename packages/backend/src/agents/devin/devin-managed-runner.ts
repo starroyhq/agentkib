@@ -1,3 +1,4 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -516,6 +517,7 @@ export class DevinManagedRunner {
       confirmPermission?: boolean;
       requestId?: string;
       queued?: QueuedAcpDispatch;
+      source?: EffectSourceCheck;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
     } = {},
@@ -604,19 +606,25 @@ export class DevinManagedRunner {
       const prompt = input ?? (await prepare());
       if (this.#closed || expectedRevision !== this.#revision)
         throw new Error("stale-or-disabled-control");
-      promptId = await acp.prompt(session, prompt, () => {
-        binding.assertCurrent();
-        try {
-          beforeDispatch();
-          options.queued?.started(turnId);
-        } catch (error) {
-          // Preserve the host's refusal before ACP writes the prompt.
-          throw new AcpUndispatchedError(
-            error instanceof Error ? error.message : "control-preflight-rejected",
-          );
-        }
-        startedAt = Date.now();
-      });
+      promptId = await acp.prompt(
+        session,
+        prompt,
+        () => {
+          binding.assertCurrent();
+          try {
+            beforeDispatch();
+            options.queued?.started(turnId);
+          } catch (error) {
+            // Preserve the host's refusal before ACP writes the prompt.
+            if (error instanceof AcpUndispatchedError) throw error;
+            throw new AcpUndispatchedError(
+              error instanceof Error ? error.message : "control-preflight-rejected",
+            );
+          }
+          startedAt = Date.now();
+        },
+        options.source,
+      );
     } catch (error) {
       await shutdownDevinAcp(acp);
       // Once the prompt went out, what happened to it is not known.

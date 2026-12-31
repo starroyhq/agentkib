@@ -940,6 +940,7 @@ export class TypeScriptBackend {
             } else if (type === "invalidate") this.#dshLanes?.observeTasks(id, payload.domains);
           },
           lead: {
+            registered: (id) => !!this.#orchestration?.registry.observeLead(id),
             sessions: () =>
               (this.#orchestration?.registry.list() ?? [])
                 .map((lead) => lead.sessionId)

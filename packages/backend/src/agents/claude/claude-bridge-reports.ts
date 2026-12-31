@@ -1,4 +1,5 @@
 import type { LeadReportOptions } from "../../report-delivery";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -87,6 +88,7 @@ export function terminalReportCandidates(
   const paused =
     reason === "user-paused" ||
     reason === "authorization-changed" ||
+    reason === "usage-limit" ||
     (toolsOnly && reason !== null);
   const briefingAllowed = reason !== "authorization-changed" && reason !== "usage-limit";
   return queue.filter(
@@ -232,7 +234,7 @@ export class ClaudeBridgeReportStore {
     return queued.filter(({ id, protectedOffer }) => protectedOffer || !receipts.has(id));
   }
 
-  saveQueue(bindingId: string, reports: QueuedReport[]): void {
+  saveQueue(bindingId: string, reports: QueuedReport[], source?: EffectSourceCheck): void {
     const protectedReports = this.queue(bindingId).filter(({ protectedOffer }) => protectedOffer);
     for (const original of protectedReports) {
       const index = reports.findIndex(({ id }) => id === original.id);
@@ -240,11 +242,15 @@ export class ClaudeBridgeReportStore {
       else if (reports[index] !== original)
         reports = reports.map((report, position) => (position === index ? original : report));
     }
-    this.#writeQueue(bindingId, reports);
+    this.#writeQueue(bindingId, reports, source);
   }
 
-  #writeQueue(bindingId: string, reports: QueuedReport[]): void {
-    privateJson(this.#queueFile(bindingId), reports);
+  #writeQueue(bindingId: string, reports: QueuedReport[], source?: EffectSourceCheck): void {
+    privateJson(
+      this.#queueFile(bindingId),
+      reports,
+      source && (() => assertEffectSources([source])),
+    );
     this.#queues.set(bindingId, reports);
   }
 
@@ -364,7 +370,7 @@ export class ClaudeBridgeReportStore {
     reportId?: string,
     owned?: () => ReadonlySet<string>,
     timing?: ReportDeliveryTiming,
-    options?: LeadReportOptions & { sessionId?: string },
+    options?: LeadReportOptions & { sessionId?: string; source?: EffectSourceCheck },
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -427,7 +433,9 @@ export class ClaudeBridgeReportStore {
           ...(aliases.length && { mergedIds: aliases }),
         });
       }
-      this.saveQueue(bindingId, queued);
+      const source = options?.source;
+      if (source) assertEffectSources([source]);
+      this.saveQueue(bindingId, queued, source);
     } catch (error) {
       if (error instanceof LeadReportNotDispatched) throw error;
       throw new LeadReportNotDispatched("report-storage-unavailable", { cause: error });

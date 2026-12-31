@@ -584,14 +584,20 @@ export class AntigravitySharedProcess {
       prompt: (
         input: Parameters<AntigravityAcp["prompt"]>[1],
         verify?: Parameters<AntigravityAcp["prompt"]>[2],
+        source?: Parameters<AntigravityAcp["prompt"]>[3],
       ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, (rpc) => {
-            if (!created) this.#assertAttachmentLease(connection);
-            verify?.(rpc);
-          });
+          return connection.client.prompt(
+            id,
+            input,
+            (rpc) => {
+              if (!created) this.#assertAttachmentLease(connection);
+              verify?.(rpc);
+            },
+            source,
+          );
         }),
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {

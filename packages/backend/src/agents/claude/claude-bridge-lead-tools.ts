@@ -96,7 +96,7 @@ export async function callClaudeBridgeLead(
         input.name === "worker_list" && input.leadHostResources === true,
         callerWait,
       ),
-    current,
+    { current },
   );
   const projected = bridgeWorkerReadReply(answer);
   if (readOnly) {

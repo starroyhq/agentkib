@@ -1,3 +1,6 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { AcpPromptSourceRefused, AcpUndispatchedError } from "../acp/prompt-dispatch";
+import { writeAcpFrame, type AcpRequestTrace } from "../acp/frame-write";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -42,11 +45,7 @@ export interface AcpMcpServer {
   url: string;
   headers: { name: string; value: string }[];
 }
-export class AcpUndispatchedError extends Error {
-  constructor(readonly reason = "session-compacting") {
-    super(reason);
-  }
-}
+export { AcpUndispatchedError };
 export type AcpEvent =
   | {
       type: "response";
@@ -180,10 +179,6 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
-type AcpRequestTrace = (
-  result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
-) => void;
-
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -606,6 +601,7 @@ export class AntigravityAcp {
     value: string,
     input: string | AcpPromptBlock[],
     beforeDispatch?: (request: AcpId) => void,
+    source?: EffectSourceCheck,
   ): Promise<AcpId> {
     const shared = this.#shared;
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
@@ -645,6 +641,8 @@ export class AntigravityAcp {
             { sessionId: value, prompt },
             value,
             () => beforeDispatch?.(this.#nextId),
+            undefined,
+            source,
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -1133,6 +1131,7 @@ export class AntigravityAcp {
     session: string | null,
     beforeDispatch?: () => void,
     onWrite?: (id: AcpId, generation: number) => void,
+    source?: EffectSourceCheck,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1155,7 +1154,12 @@ export class AntigravityAcp {
       },
       onWrite && (() => onWrite(request, this.#pending.get(request)!.generation)),
       trace,
-    );
+      undefined,
+      source,
+    ).catch((error: unknown) => {
+      if (error instanceof AcpPromptSourceRefused) this.#pending.delete(request);
+      throw error;
+    });
     return request;
   }
   #activePrompt(session: string) {
@@ -1235,6 +1239,7 @@ export class AntigravityAcp {
     onWrite?: (inputBoundary: number) => void,
     trace?: AcpRequestTrace,
     onTimeout?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     let bytes: Buffer;
     let remaining: number;
@@ -1275,31 +1280,25 @@ export class AntigravityAcp {
       throw error;
     }
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => {
-            const error = timeoutError();
-            onTimeout?.();
-            this.#poison(error);
-            reject(error);
-          },
-          Math.max(0, remaining),
-        );
-        // Frames already received, even a partial one, cannot prove this decision was accepted.
-        onWrite?.(this.#readBytes + this.reader.readableLength);
-        trace?.("possibly-written");
-        this.writer.write(bytes, (error) => {
-          clearTimeout(timer);
-          if (error) reject(error);
-          else {
-            observeD4Write(this.options.observeD4Write, "native-frame", value);
-            resolve();
-          }
-        });
-      });
+      await writeAcpFrame(
+        this.writer,
+        bytes,
+        remaining,
+        () => {
+          const error = timeoutError();
+          onTimeout?.();
+          this.#poison(error);
+          return error;
+        },
+        () => onWrite?.(this.#readBytes + this.reader.readableLength),
+        () => observeD4Write(this.options.observeD4Write, "native-frame", value),
+        trace,
+        source,
+      );
       this.#check();
     } catch (error) {
-      this.#poison(error as Error);
+      if (error instanceof AcpPromptSourceRefused) trace?.("not-written");
+      else this.#poison(error as Error);
       throw error;
     }
   }

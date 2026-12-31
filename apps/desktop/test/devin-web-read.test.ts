@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { acpWorkerLifetimeCases, expectAcpWorkerLifetime } from "./fixtures/acp-worker-lifetime";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -3882,11 +3883,16 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     f: ReturnType<typeof fixture>,
     providerEligibility = false,
     observe?: LaneHost["observe"],
+    terminalLead = false,
   ) {
     const lead = "fixture-lead";
     const reports: string[] = [];
     const session = (id: string) =>
-      id === f.id ? { agent: "devin" as const, workspaceId: "workspace", title: null } : null;
+      id === f.id
+        ? { agent: "devin" as const, workspaceId: "workspace", title: null }
+        : terminalLead && id === lead
+          ? { agent: "claude-code" as const, workspaceId: "workspace", title: null }
+          : null;
     const roles = projectAgentRoleAdapters({
       session,
       web: async (read) => await read(f.web),
@@ -3896,7 +3902,10 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       f.root,
       "fixture-boot",
       {
-        control: (value) => f.web.managedControl(value),
+        control: (value, _intent, _interaction, beforeWorkerDispatch) =>
+          terminalLead
+            ? f.web.managedControl(value, false, { delegated: true, beforeWorkerDispatch })
+            : f.web.managedControl(value),
         live: () => f.live(),
         observe,
         events: async (_sessionId, limit) => f.history.slice(-limit),
@@ -3933,6 +3942,34 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         JSON.parse((await orchestration.call(lead, name, input)).text),
     };
   }
+
+  it.each(acpWorkerLifetimeCases)(
+    "checks the Devin Worker source at $boundary ($age ms)",
+    async (testCase) => {
+      const f = fixture();
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+      const { orchestration, assign } = project(f, true, undefined, true);
+      await assign();
+      await f.control("settings", { model: "saved-model", permissionMode: "auto" });
+      f.turn({ hold: true });
+      await expectAcpWorkerLifetime(testCase, {
+        dataDir: f.root,
+        workspace: f.workspace,
+        workspaceId: "workspace",
+        workerSessionId: f.id,
+        deviceId: "desktop-local",
+        service: orchestration,
+        web: f.web,
+        delivered: (text) =>
+          f
+            .log("prompts.log")
+            .split("\n")
+            .filter((line) => line.includes(text)).length,
+      });
+    },
+    20_000,
+  );
 
   it.each(["indexed hint", "cold index"])(
     "disables assignment until an external Devin writer exits (%s)",

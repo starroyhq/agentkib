@@ -89,7 +89,12 @@ import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-
 import { pathIdentity } from "../../paths";
 import { workerToolReadOnly } from "../../orchestration-tools";
 import { bridgeWorkerReadReply } from "../../orchestration/worker-read-delivery";
-import { callDshProjectAgent, type DshProjectAgentBridge } from "./dsh-project-agent-bridge";
+import {
+  callDshProjectAgent,
+  dshHeartbeat,
+  dshSourceFresh,
+  type DshProjectAgentBridge,
+} from "./dsh-project-agent-bridge";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -99,7 +104,7 @@ import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
 import { dshTurnOrigin, type LeadTurnOrigin } from "../../lead-turn-origin";
-import { dshTurnOutcome } from "./dsh-turn-outcome";
+import { dshQuotaFailure, dshTurnOutcome } from "./dsh-turn-outcome";
 import { observeDshStoppedTurn } from "./dsh-completion-observer";
 import { projectContextUsage, type ContextUsage } from "../../context-usage";
 import type { QuitWorkNativeQueue } from "../../sessions/quit-work";
@@ -153,11 +158,6 @@ const LOCAL_TURN_FRESH_MS = 30 * 60_000;
 const LOCAL_TURN_RETRY_GRACE_MS = 10_000;
 const CATALOG_LIMIT = 4096;
 const CURSOR_PREFIX = "dsh-v1:";
-function dshQuotaFailure(record: { kind: string }) {
-  const failure = (record as { failure?: { code?: unknown; message?: unknown } }).failure;
-  return failure?.code === "QUOTA" || failure?.code === "ACCOUNT_QUOTA" ? failure : undefined;
-}
-
 export { dshTurnOutcome };
 export const DSH_EXECUTION_MODE = "dsh-follower";
 const LOCAL_OWNER = "agentkib-local-owner";
@@ -538,6 +538,7 @@ type Runtime = {
   managed: boolean;
   services: DshBridgeServices;
   lastSeen: number;
+  lastSeenMonotonic: number;
   /** When this runtime last reported its session list; 0 before the first. */
   listedAt: number;
   /** When this runtime last reported anything; 0 before the first report. */
@@ -4495,7 +4496,7 @@ export class DshBridge {
             })
           : undefined;
       const source =
-        value.operation === "send" || value.operation === "steer"
+        value.operation === "send" || value.operation === "steer" || value.operation === "queue-add"
           ? beforeControlDispatch
           : undefined;
       let result = await this.#command(
@@ -4742,7 +4743,7 @@ export class DshBridge {
   #runtimeFor(token: string, refresh = true): Runtime {
     const runtime = this.#runtimes.get(token);
     if (!runtime) throw new BridgeHttpError(401, "unknown-runtime");
-    if (refresh) runtime.lastSeen = Date.now();
+    if (refresh) Object.assign(runtime, dshHeartbeat());
     return runtime;
   }
 
@@ -4817,7 +4818,7 @@ export class DshBridge {
             services: hello.services,
             // Its first poll comes back at once with the Project Agents it may serve.
             leadsChanged: hello.services.leadTools === true && this.options.lead !== undefined,
-            lastSeen: Date.now(),
+            ...dshHeartbeat(),
             listedAt: 0,
             reportedAt: 0,
             summaries: new Map(),
@@ -4870,7 +4871,7 @@ export class DshBridge {
             runtime,
             response,
             () => {
-              runtime.lastSeen = Date.now();
+              Object.assign(runtime, dshHeartbeat());
               return this.#leads(runtime);
             },
             () => this.#runtimes.get(runtime.token) === runtime,
@@ -4891,14 +4892,13 @@ export class DshBridge {
           const id = this.options.sessionId(sessionId);
           const originalCwd = target.cwd;
           const workspace = this.options.workspaceFor(originalCwd);
-          const assertAuthority = () => {
+          const prepare = () => {
             const scope = this.#catalog.get(sessionId);
             const current = scope && this.options.workspaceFor(scope.cwd);
             const scopedId = this.options.sessionId(sessionId);
-            const registeredLead = lead.sessions().includes(id);
+            const registeredLead = lead.registered?.(id) ?? lead.sessions().includes(id);
             const controller = this.#state(sessionId, true).runtime;
-            this.#runtimeFor(call.token, false);
-            if (
+            return !(
               this.#closed ||
               response.destroyed ||
               scope?.cwd !== originalCwd ||
@@ -4909,8 +4909,7 @@ export class DshBridge {
               runtime.services.leadTools !== true ||
               runtime.services.sessionController !== true ||
               controller !== runtime
-            )
-              throw new BridgeHttpError(403, "not-a-project-agent");
+            );
           };
           if (
             !this.#state(sessionId, true).runtime &&
@@ -4919,12 +4918,19 @@ export class DshBridge {
           )
             // The plugin's debounced loading report may still be in flight.
             await delay(350);
-          assertAuthority();
-          runtime.lastSeen = Date.now();
-          const answer = await callDshProjectAgent(lead, id, call, response);
-          const projected = bridgeWorkerReadReply(answer);
-          if (workerToolReadOnly(call.name, call.input)) assertAuthority();
-          return reply(200, projected);
+          if (!prepare()) throw new BridgeHttpError(403, "not-a-project-agent");
+          Object.assign(runtime, dshHeartbeat());
+          const answer = await callDshProjectAgent(lead, id, call, response, {
+            prepare,
+            current: (clock) =>
+              this.#runtimes.get(call.token) === runtime &&
+              dshSourceFresh(runtime, OFFLINE_MS, clock),
+          });
+          if (workerToolReadOnly(call.name, call.input)) {
+            this.#runtimeFor(call.token, false);
+            if (!prepare()) throw new BridgeHttpError(403, "not-a-project-agent");
+          }
+          return reply(200, bridgeWorkerReadReply(answer));
         }
         case DSH_BRIDGE_PATHS.idleAdmission: {
           const { token, commandId, permit } = idleAdmissionSchema.parse(value);

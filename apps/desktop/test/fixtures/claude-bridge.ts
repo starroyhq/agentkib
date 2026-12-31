@@ -151,7 +151,16 @@ export async function connectRuntimeClaudeTerminal<T extends Record<string, unkn
   return { local, post, postRaw, snapshot, reconnect };
 }
 
-export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) {
+export function createClaudeBridgeFixture(
+  cleanups: Array<() => Promise<void>>,
+  location?: {
+    dataDir: string;
+    workspace: string;
+    workspaceId: string;
+    sessionId: string;
+    bootId: string;
+  },
+) {
   return async function fixture(
     timeout = 1000,
     lead?: BridgeLead,
@@ -161,20 +170,20 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
     clientFeatures?: string[],
   ) {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-bridge-test-")));
-    const workspace = path.join(root, "workspace");
-    mkdirSync(workspace);
+    const workspace = location?.workspace ?? path.join(root, "workspace");
+    if (!location) mkdirSync(workspace);
     const target: ClaudeBridgeTarget = {
-      sessionId: "indexed-session",
+      sessionId: location?.sessionId ?? "indexed-session",
       nativeId: randomUUID(),
-      workspaceId: "workspace",
+      workspaceId: location?.workspaceId ?? "workspace",
       workspace,
       registeredWorkspace: workspace,
     };
     const publish = vi.fn();
     let valid = true;
     const options = {
-      dataDir: path.join(root, "data"),
-      bootId: randomUUID(),
+      dataDir: location?.dataDir ?? path.join(root, "data"),
+      bootId: location?.bootId ?? randomUUID(),
       pluginDirectory: path.join(root, "plugin"),
       platform: "darwin" as const,
       commandTimeoutMs: timeout,

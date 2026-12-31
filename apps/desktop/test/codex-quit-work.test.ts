@@ -2,6 +2,7 @@ import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
 import { Worker } from "node:worker_threads";
 import {
   appendFileSync,
@@ -39,6 +40,7 @@ import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
+import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
@@ -68,6 +70,7 @@ import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
 import { connectRuntimeClaudeTerminal } from "./fixtures/claude-bridge";
+import { FixtureSocket } from "./fixtures/codex-follower-wire";
 import { pairProtectedLead } from "./fixtures/paired-protected-lead-resume";
 
 type Body = Record<string, unknown>;
@@ -93,6 +96,7 @@ async function fixture({
   finishContinuationImmediately = false,
   signOutOnReorder = false,
   affiliationOwner = false,
+  useAppServerPipe = false,
   workerWorkspaceAlias = false,
   notify,
 }: {
@@ -102,6 +106,7 @@ async function fixture({
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
   affiliationOwner?: boolean;
+  useAppServerPipe?: boolean;
   workerWorkspaceAlias?: boolean;
   notify?: (method: string, params: unknown) => void;
 } = {}) {
@@ -165,6 +170,7 @@ async function fixture({
   const turns: Turn[] = [];
   const queued: Body[] = [];
   const starts: Body[] = [];
+  const pipeStarts: Body[] = [];
   const requests: { method: string; params: Body }[] = [];
   const nativeRuns: string[] = [];
   const runSettings: Body[] = [];
@@ -454,7 +460,41 @@ async function fixture({
   vi.spyOn(CodexAppServerSession, "start").mockImplementation(
     async (file, _cwd, _home, _env, _notify, onStarted) => {
       expect(file).toBe(executable);
-      const server = new OfflineServer() as unknown as CodexAppServerSession;
+      const emulator = new OfflineServer();
+      if (!useAppServerPipe) {
+        const server = emulator as unknown as CodexAppServerSession;
+        onStarted?.(server);
+        return server;
+      }
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+      const server = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
+      server.userAgent = emulator.userAgent;
+      emulator.on("notification", (message) => child.stdout.write(JSON.stringify(message) + "\n"));
+      child.stdin.on("data", async (chunk: Buffer) => {
+        const { id, method, params } = JSON.parse(chunk.toString("utf8")) as {
+          id: number;
+          method: string;
+          params: Body;
+        };
+        if (method === "turn/start") pipeStarts.push(params);
+        try {
+          const result = await emulator.request(method, params);
+          child.stdout.write(JSON.stringify({ id, result }) + "\n");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          child.stdout.write(JSON.stringify({ id, error: { code: -32601, message } }) + "\n");
+        }
+      });
+      child.stdin.once("end", async () => {
+        await emulator.close();
+        child.exitCode = 0;
+        child.emit("close", 0);
+      });
       onStarted?.(server);
       return server;
     },
@@ -611,6 +651,7 @@ async function fixture({
       });
     },
     starts,
+    pipeStarts,
     requests,
     nativeRuns,
     runSettings,
@@ -824,6 +865,187 @@ describe("Codex quit continuation through the backend runtime", () => {
   describe.skipIf(process.platform !== "darwin")(
     "terminal Lead dispatch against a Codex Worker",
     () => {
+      it.each([
+        ["app-server", 35_000],
+        ["app-server", 35_001],
+        ["follower", 35_000],
+        ["follower", 35_001],
+      ] as const)(
+        "rechecks terminal authority at the Codex %s wire after dispatch commits at age %s",
+        async (route, age) => {
+          const follower = route === "follower";
+          const f = await fixture({ affiliationOwner: true, useAppServerPipe: !follower });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          const socket = follower ? new FixtureSocket() : undefined;
+          if (socket) {
+            await host.restart();
+            f.takeOver();
+            f.follower.mockRestore();
+            vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+            const endpoint = join(f.workspace, "codex-follower.sock");
+            const connection = Reflect.construct(CodexFollowerConnection, [
+              socket,
+              "26.930.51102",
+              endpoint,
+            ]) as CodexFollowerConnection;
+            socket.onFrame = (frame) => {
+              if (frame.type === "request") {
+                socket.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: "owner",
+                  method: frame.method,
+                  result: {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                socket.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: "owner",
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision: 4,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: "idle" },
+                        turns: [],
+                        requests: [],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue(connection);
+          }
+          await expect(
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            }),
+          ).resolves.toMatchObject({
+            status: "idle",
+            executionMode: follower ? "codex-follower" : "codex-managed",
+          });
+
+          const time = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+          try {
+            await host.terminal.post("/v1/commands", {
+              afterCommandId: null,
+              waitMs: 0,
+              leadTools: true,
+            });
+            const dispatchSql =
+              "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched' " +
+              "WHERE request_id=? AND phase='prepared'";
+            const staged = new WeakMap<DatabaseSync, string>();
+            let currentDispatch: DatabaseSync | undefined;
+            const committed: string[] = [];
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                if (sql === dispatchSql) currentDispatch = this;
+                return prepare.call(this, sql);
+              },
+            );
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              if (
+                this.sourceSQL === dispatchSql &&
+                currentDispatch &&
+                typeof args[0] === "string" &&
+                Number(result.changes) === 1
+              )
+                staged.set(currentDispatch, args[0]);
+              return result;
+            });
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = staged.get(this);
+                if (sql === "COMMIT" && requestId) {
+                  staged.delete(this);
+                  committed.push(requestId);
+                  // The database has committed and the transport has yet to write the input.
+                  clock.mockReturnValue(time + age);
+                }
+              },
+            );
+
+            const before = socket?.sent.length ?? f.pipeStarts.length;
+            const task =
+              "Deliver this Worker task only while the originating terminal is connected";
+            const result = await host.send(task);
+            const receipt = readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            });
+            const starts = socket
+              ? socket.sent
+                  .slice(before)
+                  .filter(({ method }) => method === "thread-follower-start-turn")
+              : f.pipeStarts.slice(before);
+            const live = age === 35_000;
+            expect(committed).toEqual([result.requestId]);
+            expect
+              .soft(await host.terminal.local("bridge-status"))
+              .toMatchObject({ connected: live });
+            expect.soft(starts).toHaveLength(live ? 1 : 0);
+            if (starts.length) {
+              const request = {
+                threadId,
+                clientUserMessageId: result.requestId,
+                input: expect.arrayContaining([
+                  expect.objectContaining({ type: "text", text: task }),
+                ]),
+              };
+              expect
+                .soft(starts[0])
+                .toMatchObject(
+                  follower
+                    ? { params: { conversationId: threadId, turnStart: { request } } }
+                    : request,
+                );
+            }
+            expect.soft(result).toMatchObject(
+              live
+                ? { accepted: true, controlOutcome: "accepted" }
+                : {
+                    accepted: false,
+                    reason: "lead-unavailable",
+                    controlOutcome: "not-dispatched",
+                  },
+            );
+            expect(receipt).toMatchObject({
+              sessionId: f.sessionId,
+              status: live ? "accepted" : "not-dispatched",
+              ...(!live && {
+                ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              }),
+            });
+          } finally {
+            clock.mockRestore();
+          }
+        },
+      );
+
       it.each([
         "expires behind the writer",
         "expires after staging",

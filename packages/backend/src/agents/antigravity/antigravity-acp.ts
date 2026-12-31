@@ -880,15 +880,10 @@ export class AntigravityAcp {
     let result = value.result;
     if (session !== null) {
       if (pending.method === "session/prompt") {
-        if (this.#shared && this.#shared.generation(session) !== pending.generation)
-          return {
-            type: "request-unknown",
-            id: responseId,
-            method: pending.method,
-            sessionId: session,
-            generation: pending.generation,
-            reason: "connection",
-          };
+        if (this.#shared && this.#shared.generation(session) !== pending.generation) {
+          if (this.#active.get(session) === responseId) this.#active.delete(session);
+          return;
+        }
         this.#active.delete(session);
         await this.#cancelPermissions(session);
         if (typeof responseId === "bigint") this.#shared?.settledPrompt(session, responseId);

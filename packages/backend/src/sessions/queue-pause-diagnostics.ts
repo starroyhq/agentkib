@@ -77,12 +77,13 @@ export function recordProviderQueuePause(
     const after = observe();
     const reported = result.resumeOutcome;
     const fromResume = reported === "held" || reported === "blocked" || reported === "applied";
+    const receiptReason = fromResume && typeof result.reason === "string" ? result.reason : null;
     const reason =
       operation === "queue-pause"
         ? after?.reason
-        : fromResume && typeof result.reason === "string"
-          ? result.reason
-          : before?.reason;
+        : reported === "held"
+          ? (receiptReason ?? before?.reason)
+          : (before?.reason ?? receiptReason);
     const outcome = fromResume
       ? reported
       : result.accepted === true

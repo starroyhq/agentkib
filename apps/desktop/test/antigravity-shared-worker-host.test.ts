@@ -16448,7 +16448,34 @@ it.each(["direct", "queued"])(
       experimentalEnabled: true,
     };
     let attempt = randomUUID();
+    let parked: Record<string, unknown> | undefined;
     if (path === "direct") {
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "queue-add",
+          requestId: randomUUID(),
+          text: "Preserved after old permit",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const [entry] = await f.web.serialScheduleList();
+      const candidate = entry!.next!;
+      const prepared = {
+        sessionId: created.sessionId,
+        deviceId,
+        requestId: candidate.requestId,
+        itemId: candidate.itemId,
+        runtimeBootId: entry!.runtimeBootId,
+        expectedRevision: entry!.revision,
+      };
+      const permit = await f.web.serialSchedule({ ...prepared, operation: "schedule-prepare" });
+      expect(permit.accepted).toBe(true);
+      parked = {
+        ...prepared,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: false,
+      };
       await expect(
         f.web.managedControl({
           ...action,
@@ -16490,6 +16517,15 @@ it.each(["direct", "queued"])(
       }),
     );
     expect(f.receipt(attempt)).toMatchObject({ status: "unknown", completionObserved: false });
+    if (parked) {
+      const frames = f.writes.length;
+      await expect(f.web.serialSchedule(parked)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(await f.web.serialScheduleList()).toMatchObject([{ pending: true, next: null }]);
+      expect(f.writes).toHaveLength(frames);
+    }
   },
   20_000,
 );

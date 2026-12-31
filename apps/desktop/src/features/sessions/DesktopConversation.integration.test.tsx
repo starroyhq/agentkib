@@ -394,16 +394,20 @@ describe("desktop embedded conversation", () => {
     expect(mutations()[0][1]).not.toHaveProperty("handoffConfirmed");
     expect(mutations()[0][1]).not.toHaveProperty("handoffFingerprint");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(""));
+    state.live = { ...state.live, status: "running", revision: state.live.revision + 1 };
+    act(() => emitLive(3));
     const running = await screen.findByRole("button", {
       name: sessionContinuationCopy("zh-CN").running,
     });
     expect(running).toBeVisible();
+    expect(running.querySelector("svg")).toHaveClass("motion-safe:animate-spin");
     expect(running.closest("[data-session-window-status-slot]")).not.toBeNull();
     expect(vi.mocked(bridge.request).mock.calls.some(([path]) => path === "managed/adopt")).toBe(
       false,
     );
     expect(screen.queryByRole("button", { name: "交给 AgentKib" })).not.toBeInTheDocument();
-    act(() => emitLive(3));
+    state.live = { ...state.live, status: "idle", revision: state.live.revision + 1 };
+    act(() => emitLive(4));
     fireEvent.change(draft, { target: { value: "下一条消息" } });
     await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
     expect(screen.queryByText(/正在发送|上次操作结果尚未确认/)).not.toBeInTheDocument();
@@ -2761,15 +2765,11 @@ describe("desktop embedded conversation", () => {
         executionMode: "claude-follower",
         connectionGeneration: "lease-a",
       });
-      expect(
-        await screen.findByRole("button", {
-          name: sessionContinuationCopy("zh-CN").terminalConnected,
-        }),
-      ).toBeVisible();
       expect(screen.queryByRole("button", { name: "交给 AgentKib" })).not.toBeInTheDocument();
       const draft = screen.getByRole("textbox", { name: "发送消息" });
       fireEvent.change(draft, { target: { value: "保留原终端草稿" } });
       await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
+      expect(document.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
       patch({
         revision: 2,
         status: "unsupported",
@@ -2788,6 +2788,7 @@ describe("desktop embedded conversation", () => {
       const copy = claudeConnectionCopy["zh-CN"];
       const dot = await screen.findByRole("button", { name: copy.lostTitle });
       expect(dot.closest("[data-session-window-status-slot]")).not.toBeNull();
+      expect(dot.querySelector('[data-connection-tone="warning"]')).toHaveClass("bg-warning");
       expect(screen.queryByText(copy.lostTitle)).toBeNull();
       expect(screen.queryByText(copy.lost)).toBeNull();
       dot.focus();
@@ -2877,7 +2878,10 @@ describe("desktop embedded conversation", () => {
       request.mockClear();
       unavailable = false;
       fireEvent.click(within(popup).getByRole("button", { name: words.retry }));
-      await waitFor(() => expect(send).toBeEnabled());
+      await waitFor(() => {
+        expect(send).toBeEnabled();
+        expect(document.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
+      });
       expect(
         request.mock.calls.some(([path]) => path.startsWith("live?sessionId=claude-session")),
       ).toBe(true);
@@ -3038,14 +3042,19 @@ describe("desktop embedded conversation", () => {
       async (locale) => {
         const copy = sessionContinuationCopy(locale);
         const { bridge, patch } = await open({ ...live(), executionLocation: "agentkib" }, locale);
-        expect(await screen.findByRole("button", { name: copy.running })).toBeVisible();
-        patch({ revision: 2, executionLocation: null, continuationNotice: "background-ended" });
-        await waitFor(() =>
-          expect(screen.queryByRole("button", { name: copy.running })).toBeNull(),
-        );
+        const editor = screen.getByPlaceholderText(copy.placeholder);
+        fireEvent.change(editor, { target: { value: "Keep this draft" } });
+        const send = await screen.findByRole("button", { name: conversationWords(locale).send });
+        expect(send).toBeEnabled();
+        const status = document.querySelector("[data-session-window-status-slot]");
+        expect(status).toBeEmptyDOMElement();
+        await act(async () => {
+          patch({ revision: 2, executionLocation: null, continuationNotice: "background-ended" });
+        });
+        expect(status).toBeEmptyDOMElement();
         expect(screen.queryByText(copy.backgroundEnded)).not.toBeInTheDocument();
-        expect(screen.queryByRole("button", { name: copy.running })).toBeNull();
-        expect(screen.getByPlaceholderText(copy.placeholder)).toBeEnabled();
+        expect(send).toBeEnabled();
+        expect(editor).toHaveValue("Keep this draft");
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);

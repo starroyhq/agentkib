@@ -2,7 +2,7 @@ import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { managedAgentOf } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
-import { PanelRight } from "lucide-react";
+import { LoaderCircle, PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
   latestSessionSchedule,
@@ -95,42 +95,51 @@ export function ConversationWindowTools({
   const restart = reconnecting ? undefined : status.writerRestart;
   const connected = session.online && !reconnecting;
   const showReconnect = useDelayedBusy(reconnecting, 2000);
+  const copy = webLayoutCopy[locale];
   const banner = sessionConnectionBanner(session);
   const connectionBanner = banner?.connection ? banner : null;
   const label =
-    reconnecting && openStatusFor !== selected && status.label !== webLayoutCopy[locale].uncertain
+    reconnecting && openStatusFor !== selected && status.label !== copy.uncertain
       ? showReconnect
-        ? webLayoutCopy[locale].streamReconnecting
+        ? copy.streamReconnecting
         : ""
       : (session.online && connectionBanner?.title) || status.label;
   const requestFailed = !session.online && !session.incompatible && session.error;
   const description = connectionBanner?.body ?? (requestFailed ? session.t.error : undefined);
+  const waitingOrRestricted =
+    status.tone === "warning" ||
+    (status.tone === "muted" &&
+      (!!status.reason ||
+        !!status.degradation ||
+        status.continuation === "busy" ||
+        status.continuation === "terminal-watch" ||
+        status.continuation === "status-unknown"));
+  // A resident process or a terminal connection can remain present while no turn is active.
+  const turnActive =
+    connected &&
+    live?.sessionId === selected &&
+    (live.status === "running" || live.activity === "compacting");
+  const indicator =
+    requestFailed || (status.offline && !status.loading)
+      ? "error"
+      : reconnecting || connectionBanner || waitingOrRestricted
+        ? "warning"
+        : turnActive
+          ? "running"
+          : undefined;
   const statusInToolbar = !!(
     selected &&
     current?.id === selected &&
     managedAgentOf(current.agent) &&
     slots.status &&
-    (restart || label || reconnecting)
+    (restart || reconnecting || (label && indicator))
   );
   useLayoutEffect(() => {
     onStatusInToolbarChange(statusInToolbar);
   }, [onStatusInToolbarChange, statusInToolbar]);
   if (!selected || current?.id !== selected) return null;
-  const copy = webLayoutCopy[locale];
   const canReconnect =
     !session.online && !session.incompatible && (!!session.live || session.error);
-  const dotTone =
-    !session.online || !!requestFailed || status.offline
-      ? "error"
-      : reconnecting || status.tone === "warning"
-        ? "warning"
-        : "healthy";
-  const dotClass =
-    dotTone === "error"
-      ? "bg-destructive-icon"
-      : dotTone === "warning"
-        ? "bg-warning"
-        : "bg-[var(--green)]";
   return (
     <>
       {slots.status &&
@@ -162,7 +171,7 @@ export function ConversationWindowTools({
       {slots.status &&
         restart &&
         createPortal(<SessionWriterRestartBadge label={restart} />, slots.status)}
-      {slots.status && statusInToolbar && label && !restart
+      {slots.status && statusInToolbar && label && indicator && !restart
         ? createPortal(
             <Popover.Root
               key={selected}
@@ -173,11 +182,18 @@ export function ConversationWindowTools({
                 aria-label={label}
                 openOnHover
               >
-                <span
-                  aria-hidden="true"
-                  data-connection-tone={dotTone}
-                  className={`size-2 rounded-full ${dotClass} ${reconnecting || status.loading ? "motion-safe:animate-pulse" : ""}`}
-                />
+                {indicator === "running" ? (
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3 text-status-running motion-safe:animate-spin"
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    data-connection-tone={indicator}
+                    className={`size-2 rounded-full ${indicator === "error" ? "bg-destructive-icon" : "bg-warning"} ${reconnecting || status.loading ? "motion-safe:animate-pulse" : ""}`}
+                  />
+                )}
               </Popover.Trigger>
               <Popover.Portal>
                 <Popover.Positioner side="bottom" align="start" sideOffset={6} className="z-50">

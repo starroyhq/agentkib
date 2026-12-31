@@ -451,6 +451,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       );
       if (request.requireInteractivePermission) requireInteractiveMode(runner);
       const nativeId = runner.sessionId;
+      const sessionId = this.host.store.sessions.id("antigravity", nativeId);
       const privateBinding = pendingPrivate;
       if (privateCreate && !privateBinding) throw new AcpUndispatchedError("session-unavailable");
       const activeRunner = runner;
@@ -514,7 +515,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             record!,
             privateBinding?.identity.sessionId,
           );
-          claim.dispatch(record!, privateBinding && { identity: privateBinding.identity, verify });
+          claim.dispatch(
+            record!,
+            sessionId,
+            privateBinding && { identity: privateBinding.identity, verify },
+          );
           dispatched = true;
         },
         binding
@@ -528,7 +533,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (privateBinding) {
         await this.#checkWritable(true);
         const privateRecord = record;
-        const sessionId = privateBinding.identity.sessionId;
         const outcome = claim.settle(
           "dispatched",
           result("accepted", {
@@ -573,8 +577,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           store.sync(request.workspaceId, "antigravity", indexed.sessions, true, undefined, {
             sessions: indexed.retainedSessionIds,
           });
-          const id = store.id("antigravity", nativeId);
-          if (store.get(id)?.workspace_id === request.workspaceId) created = id;
+          if (store.get(sessionId)?.workspace_id === request.workspaceId) created = sessionId;
         } else await new Promise((resolve) => setTimeout(resolve, 500));
       }
       if (!created) throw new Error("antigravity-session-unconfirmed");

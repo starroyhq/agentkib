@@ -91,7 +91,8 @@ function hasCreateAssociation(
 
   // A dispatched create with no valid target is ambiguous. The current file
   // identity can also link it despite a different native ID in the ledger.
-  // These checks fence unbound writes without attributing them to existing bindings.
+  // Cold lookup first checks exact keys. Once it resolves a native ID, an absent
+  // physical sample is unproven and cannot establish a different target.
   return !!database
     .prepare(`
       WITH creates AS (
@@ -108,16 +109,16 @@ function hasCreateAssociation(
           OR json_extract(intent,'$.source')='antigravity-managed-create')
         AND NOT (json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain})
         AND (
-          NOT (
+          ($nativeId IS NOT NULL AND NOT (
             coalesce(json_type(evidence,'$.agyCreateSessionId')='text'
               AND length(trim(json_extract(evidence,'$.agyCreateSessionId'))) > 0, 0)
             OR agy_native_id_valid(json_extract(evidence,'$.nativeId'))
             OR agy_native_id_valid(json_extract(receipt,'$.nativeId'))
             OR coalesce(json_type(receipt,'$.sessionId')='text'
               AND length(trim(json_extract(receipt,'$.sessionId'))) > 0, 0)
-          ) OR CASE WHEN json_type(evidence,'$.cliDatabaseIdentity')='text'
+          )) OR CASE WHEN json_type(evidence,'$.cliDatabaseIdentity')='text'
               AND length(json_extract(evidence,'$.cliDatabaseIdentity')) > 0
-            THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), 1)
+            THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), $nativeId IS NOT NULL)
             ELSE 0 END
         )
       ) OR (
@@ -127,8 +128,12 @@ function hasCreateAssociation(
           OR (json_extract(evidence,'$.operation')='create'
             AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed')
           OR json_extract(intent,'$.source')='antigravity-managed-create')
-        AND (json_extract(evidence,'$.agyCreateSessionId')=$sessionId
-          OR (
+        AND ((json_extract(evidence,'$.agyCreateSessionId')=$sessionId AND (
+            $includeAmbiguous=1 OR unsettled OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
+            OR NOT coalesce(phase='resolved'
+              AND json_extract(receipt,'$.accepted')=1 AND json_extract(receipt,'$.completed')=1
+              AND json_extract(receipt,'$.controlOutcome')='accepted', 0)
+          )) OR (
             ($includeAmbiguous=1 OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
               OR (phase IN ('prepared','dispatched') AND $nativeId IS NOT NULL)
               OR ($admission=1 AND unsettled))

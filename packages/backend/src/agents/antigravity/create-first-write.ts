@@ -171,6 +171,7 @@ export function claimAntigravityCreate(
     },
     dispatch(
       record: AntigravityRunnerRecord,
+      sessionId: string,
       privateDispatch?: Pick<PrivateCreateSettlement, "identity" | "verify">,
     ) {
       // The first-write transaction adds the association used to reconcile this prompt.
@@ -179,6 +180,7 @@ export function claimAntigravityCreate(
         workspaceId,
         key,
         record,
+        sessionId,
         privateDispatch,
       );
       dispatchedKey = { ...key, evidence: dispatchedEvidence };
@@ -279,6 +281,7 @@ function dispatchAntigravityFirstWrite(
   workspaceId: string,
   key: CreateClaimKey,
   record: AntigravityRunnerRecord,
+  sessionId: string,
   privateDispatch?: Pick<PrivateCreateSettlement, "identity" | "verify">,
 ): string {
   const privateIdentity = privateDispatch?.identity;
@@ -309,10 +312,9 @@ function dispatchAntigravityFirstWrite(
     if (privateDispatch && !cliDatabaseIdentity) throw refuse();
     let association = JSON.stringify({
       nativeId,
-      ...(privateIdentity && {
-        agyCreateSessionId: privateIdentity.sessionId,
-        agyPrivateCreate: true,
-      }),
+      // session/new proves this association before the default trajectory exists.
+      agyCreateSessionId: sessionId,
+      ...(privateIdentity && { agyPrivateCreate: true }),
       ...(cliDatabaseIdentity ? { cliDatabaseIdentity } : {}),
     });
     if (shared && lease) {

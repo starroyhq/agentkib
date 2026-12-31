@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
-import { renameSync } from "node:fs";
+import { renameSync, statSync } from "node:fs";
 import {
   AcpSessionCommandQueue,
   AcpSharedSessions,
@@ -27,12 +27,20 @@ import { pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
-import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import * as antigravityAdmission from "../../../../packages/backend/src/agents/antigravity/admission-trace";
+import {
+  AntigravityAcp,
+  type AcpEvent,
+} from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityDispatchStore } from "../../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravitySharedProcess } from "../../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { openManagedLedger } from "../../../../packages/backend/src/managed-ledger";
+import { Commands } from "../../../../packages/backend/src/commands";
+import { LeadReportPumps } from "../../../../packages/backend/src/orchestration/lead-report-pumps";
+import { ensureWorkerDispatchTable } from "../../../../packages/backend/src/orchestration/worker-dispatch-types";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import {
   sessionResultProjectors,
@@ -44,6 +52,7 @@ import {
   managedBindingHostId,
   registerManagedBinding,
 } from "../../../../packages/backend/src/sessions/managed-bindings";
+import * as controlAdmission from "../../../../packages/backend/src/sessions/control-admission";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import {
   beginSharedSlotLease,
@@ -51,6 +60,7 @@ import {
   retireSharedSlotLease,
 } from "../../../../packages/backend/src/sessions/shared-slot-leases";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
@@ -91,6 +101,14 @@ function fakeAcp(nativeMode = "default") {
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
   let listedSessions: { sessionId: string; cwd: string }[] | undefined;
+  let pendingEvent: { matches(event: AcpEvent): boolean; consumed(): void } | undefined;
+  const receive = (frame: Omit<Frame, "jsonrpc">, matches: (event: AcpEvent) => boolean) => {
+    if (pendingEvent) throw new Error("Already waiting for an ACP event");
+    const event = Promise.withResolvers<void>();
+    pendingEvent = { matches, consumed: event.resolve };
+    notify(frame);
+    return event.promise;
+  };
   const promptReplies = new WeakMap<
     Frame,
     {
@@ -177,22 +195,31 @@ function fakeAcp(nativeMode = "default") {
       });
       const client = new AntigravityAcp(fromAgent, toAgent, options);
       const nextEvent = client.nextEvent.bind(client);
-      let consumed: string | undefined;
+      let consumedPrompt: string | undefined;
+      let consumed: (() => void) | undefined;
       client.nextEvent = async (timeout) => {
-        if (consumed) {
-          awaiting.get(consumed)?.complete?.();
-          awaiting.delete(consumed);
-          consumed = undefined;
+        if (consumedPrompt) {
+          awaiting.get(consumedPrompt)?.complete?.();
+          awaiting.delete(consumedPrompt);
+          consumedPrompt = undefined;
         }
+        // Asking for the next event proves the reader applied the previous one.
+        consumed?.();
+        consumed = undefined;
         const event = await nextEvent(timeout);
         if (event?.type === "response" && event.method === "session/prompt")
-          consumed = String(event.id);
+          consumedPrompt = String(event.id);
+        if (event && pendingEvent?.matches(event)) {
+          consumed = pendingEvent.consumed;
+          pendingEvent = undefined;
+        }
         return event;
       };
       return client;
     });
   return {
     frames,
+    receive,
     finish: (frame: Frame) => {
       const completed = Promise.withResolvers<void>();
       const prompt = promptReplies.get(frame);
@@ -410,13 +437,34 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     vi.spyOn(ClaudeManagedReadOwner.prototype, "managedWorkspace").mockImplementation((id) =>
       id === leadId ? "workspace" : null,
     );
-    return (operation: string, fields: Record<string, unknown>) =>
-      backend.rpc("claude.managed", {
-        operation,
-        sessionId: leadId,
-        deviceId: "agentkib-local-owner",
-        ...fields,
-      });
+    const queueReport = vi
+      .spyOn(ClaudeManagedReadOwner.prototype, "queueReport")
+      .mockImplementation(() => true);
+    let service: OrchestrationService | undefined;
+    const assign = OrchestrationService.prototype.assignWorkers;
+    vi.spyOn(OrchestrationService.prototype, "assignWorkers").mockImplementation(
+      function (this: OrchestrationService, input) {
+        service = this;
+        return assign.call(this, input);
+      },
+    );
+    return {
+      lead: (operation: string, fields: Record<string, unknown>) =>
+        backend.rpc("claude.managed", {
+          operation,
+          sessionId: leadId,
+          deviceId: "agentkib-local-owner",
+          ...fields,
+        }),
+      call: async (name: string, fields: Record<string, unknown> = {}) => {
+        expect(service).toBeDefined();
+        return JSON.parse(
+          (await service!.call(leadId, name, { worker: "worker-1", ...fields })).text,
+        );
+      },
+      leadId,
+      queueReport,
+    };
   }
 
   const promptFrames = () => acp.frames.filter(({ method }) => method === "session/prompt");
@@ -507,7 +555,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         body: { status: "running", turnId: String(prompt?.id) },
       });
       await finishPrivateCreate(newSessionId, prompt!);
-      const lead = privateLead();
+      const { lead } = privateLead();
       expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
         { candidates: [{ sessionId: newSessionId, reason: null }] },
       );
@@ -534,6 +582,599 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
       expect(promptFrames()).toHaveLength(1);
       expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  function privateRowCount(database: DatabaseSync, table: string) {
+    const exists = database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+      .get(table);
+    return exists
+      ? Number(database.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count)
+      : 0;
+  }
+
+  async function createAndAssignPrivateWorker() {
+    await openPrivateBackend();
+    const native = randomUUID();
+    acp.onCreate(() => newPrivateNativeSession(native));
+    const request = privateRequest();
+    const result = await host.http("/managed/create", request);
+    expect(result).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+    const session = result.body.sessionId;
+    expect(session).toEqual(expect.any(String));
+    const [createFrame] = promptFrames();
+    expect(promptFrames()).toHaveLength(1);
+    expect(createFrame?.params).toEqual({
+      sessionId: native,
+      prompt: [{ type: "text", text: request.prompt }],
+    });
+    const physicalFile = join(
+      root,
+      "private",
+      "home",
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      native + ".db",
+    );
+    const stat = statSync(physicalFile, { bigint: true });
+    const physicalIdentity = `${stat.dev}:${stat.ino}`;
+    const db = privateLedger();
+    try {
+      // Verify the publication came from the original create transaction.
+      expect(
+        db
+          .prepare(`
+        SELECT c.session_id AS claim_id, c.phase, c.settlement_state, b.native_id,
+          b.storage_scope, b.ownership_mode, b.slot_id, o.cli_database_identity
+        FROM managed_commands c
+        JOIN managed_session_origins o ON o.create_request_id=c.request_id AND o.claim_id=c.session_id
+        JOIN managed_bindings b ON b.session_id=o.session_id AND b.origin_request_id=c.request_id
+        WHERE c.request_id=? AND o.session_id=? AND b.retired_at IS NULL
+      `)
+          .all(request.requestId, session),
+      ).toEqual([
+        {
+          claim_id: `antigravity-create:${request.requestId}`,
+          phase: "resolved",
+          settlement_state: "completed",
+          native_id: native,
+          storage_scope: "provider-default",
+          ownership_mode: "agentkib-managed",
+          slot_id: null,
+          cli_database_identity: physicalIdentity,
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+    await finishPrivateCreate(session, createFrame!);
+    const { lead, call, leadId, queueReport } = privateLead();
+    expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
+      candidates: [{ sessionId: session, reason: null }],
+    });
+    await lead("lead-assign-workers", { workers: [session] });
+    const ledger = privateLedger();
+    let lane: string;
+    try {
+      const row = ledger
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(leadId);
+      const { lanes } = JSON.parse(String(row?.record)) as {
+        lanes: { id: string; sessionId: string }[];
+      };
+      expect(lanes).toEqual([
+        expect.objectContaining({ id: expect.any(String), sessionId: session }),
+      ]);
+      lane = lanes[0]!.id;
+    } finally {
+      ledger.close();
+    }
+    expect(promptFrames()).toHaveLength(1);
+    return {
+      call,
+      createFrame,
+      request,
+      session,
+      native,
+      physicalIdentity,
+      leadId,
+      lane,
+      queueReport,
+    };
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "dispatches the first strict-private Worker send from a production-created binding",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const admission = vi.spyOn(controlAdmission, "admitAcpSend");
+      const dispatch = vi.spyOn(antigravityAdmission, "antigravityWorkerDispatch");
+      const control = vi.spyOn(WebReadRequests.prototype, "managedControl");
+      const cold = privateLedger();
+      try {
+        expect(
+          cold.prepare("SELECT name FROM sqlite_schema WHERE name='worker_dispatches'").get(),
+        ).toBeUndefined();
+      } finally {
+        cold.close();
+      }
+      const text = "M5 strict-private first assignment";
+      const before = await live(worker.session);
+      expect(before).toMatchObject({
+        status: 200,
+        body: { runtimeBootId: expect.any(String), status: "idle", sendEnabled: true },
+      });
+      const result = await worker.call("worker_send", { text });
+      expect(result).toMatchObject({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: expect.any(String),
+      });
+      expect(result.requestId).not.toBe(worker.request.requestId);
+      const sendIdentity = {
+        sessionId: worker.session,
+        requestId: result.requestId,
+        deviceId: "agentkib-local-owner",
+        runtimeBootId: before.body.runtimeBootId,
+      };
+      expect(control.mock.calls.map(([request]) => request)).toEqual([
+        expect.objectContaining(sendIdentity),
+      ]);
+      expect(admission.mock.calls.map(([request]) => request)).toEqual([
+        expect.objectContaining(sendIdentity),
+      ]);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+
+      const [create, prompt] = promptFrames();
+      expect(create).toEqual(worker.createFrame);
+      expect(promptFrames()).toHaveLength(2);
+      expect(prompt?.params).toEqual({
+        sessionId: worker.native,
+        prompt: [{ type: "text", text }],
+      });
+      const db = privateLedger();
+      try {
+        expect(
+          db.prepare("SELECT name FROM sqlite_schema WHERE name='worker_dispatches'").get(),
+        ).toEqual({ name: "worker_dispatches" });
+        expect(
+          db
+            .prepare(`
+          SELECT request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,source
+          FROM worker_dispatches
+        `)
+            .all(),
+        ).toEqual([
+          {
+            request_id: result.requestId,
+            lead_id: worker.leadId,
+            lane_id: worker.lane,
+            worker_id: worker.session,
+            workspace_id: "workspace",
+            device_id: "agentkib-local-owner",
+            operation: "send",
+            source: "worker-send",
+          },
+        ]);
+        const [command] = db
+          .prepare(
+            `SELECT request_id,evidence,result,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE session_id=?`,
+          )
+          .all(worker.session);
+        expect(db.prepare("SELECT COUNT(*) AS count FROM managed_commands").get()).toEqual({
+          count: 2,
+        });
+        expect(command).toMatchObject({
+          request_id: result.requestId,
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(command?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: false,
+        });
+        expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+        expect(JSON.parse(String(command?.evidence))).toMatchObject({
+          sessionId: worker.session,
+          nativeId: worker.native,
+          workspaceId: "workspace",
+          runtimeBootId: before.body.runtimeBootId,
+          cliDatabaseIdentity: worker.physicalIdentity,
+        });
+      } finally {
+        db.close();
+      }
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+
+      expect(worker.queueReport).not.toHaveBeenCalled();
+      const reportFinished = Promise.withResolvers<void>();
+      const finish = LeadReportPumps.prototype.finish;
+      vi.spyOn(LeadReportPumps.prototype, "finish").mockImplementation(
+        function (this: LeadReportPumps, leadId) {
+          finish.call(this, leadId);
+          if (leadId === worker.leadId) reportFinished.resolve();
+        },
+      );
+      const reply = "Private Worker first task completed.";
+      const messageId = "m5-first-reply";
+      await acp.receive(
+        {
+          method: "session/update",
+          params: {
+            sessionId: worker.native,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId,
+              content: { type: "text", text: reply },
+            },
+          },
+        },
+        (event) =>
+          event.type === "session-update" &&
+          event.sessionId === worker.native &&
+          event.update.sessionUpdate === "agent_message_chunk" &&
+          event.update.messageId === messageId,
+      );
+      expect(await live(worker.session)).toMatchObject({
+        status: 200,
+        body: { status: "running", turnId: String(prompt?.id) },
+      });
+      const inFlight = privateLedger();
+      try {
+        const command = inFlight
+          .prepare(
+            `SELECT result,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE request_id=? AND session_id=?`,
+          )
+          .get(result.requestId, worker.session);
+        expect(command?.settlement_state, "reply fragments cannot complete the command").toBe(
+          "withheld",
+        );
+        expect(command).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+        });
+        expect(JSON.parse(String(command?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: false,
+        });
+        expect(privateRowCount(inFlight, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(inFlight, "worker_report_lane_bindings")).toBe(0);
+      } finally {
+        inFlight.close();
+      }
+      expect(worker.queueReport).not.toHaveBeenCalled();
+      await finishPrivateCreate(worker.session, prompt!);
+      await reportFinished.promise;
+      expect(worker.queueReport).toHaveBeenCalledTimes(1);
+      const [recipient, device, report, reportId] = worker.queueReport.mock.calls[0]!;
+      expect({ recipient, device, reportId }).toEqual({
+        recipient: worker.leadId,
+        device: sendIdentity.deviceId,
+        reportId: expect.any(String),
+      });
+      expect(report).toContain(reply);
+      expect(report).toContain("worker-1");
+      expect(report).toContain("turn ended: completed");
+      const settledLedger = privateLedger();
+      try {
+        expect(
+          settledLedger.prepare("SELECT COUNT(*) AS count FROM worker_dispatches").get(),
+        ).toEqual({ count: 1 });
+        expect(
+          settledLedger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get(),
+        ).toEqual({ count: 2 });
+        const settled = settledLedger
+          .prepare(`
+          SELECT result, ledger_row_state, preservation_state, settlement_state
+          FROM managed_commands WHERE request_id=? AND session_id=?
+        `)
+          .get(result.requestId, worker.session);
+        expect(settled).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "not-applicable",
+          settlement_state: "completed",
+        });
+        expect(JSON.parse(String(settled?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+        });
+        const tasks = settledLedger
+          .prepare(
+            "SELECT lead_id,lane_id,request_id,source,turn_id FROM orchestration_worker_tasks",
+          )
+          .all();
+        expect(tasks).toEqual([
+          {
+            lead_id: worker.leadId,
+            lane_id: worker.lane,
+            request_id: result.requestId,
+            source: "worker-send",
+            turn_id: expect.any(String),
+          },
+        ]);
+        const turnId = tasks[0]!.turn_id;
+        expect(turnId).toBe(result.requestId);
+        const eventId = createHash("sha256")
+          .update(JSON.stringify([worker.lane, turnId, "turn-ended"]))
+          .digest("hex");
+        expect(privateRowCount(settledLedger, "worker_report_deliveries")).toBe(1);
+        const reports = settledLedger
+          .prepare("SELECT session_id,report_id,view FROM worker_report_deliveries")
+          .all();
+        expect(reports).toEqual([
+          { session_id: worker.leadId, report_id: reportId, view: expect.any(String) },
+        ]);
+        expect(JSON.parse(String(reports[0]!.view))).toMatchObject({
+          reportId,
+          parts: [
+            {
+              eventId,
+              workerTurnId: turnId,
+              workerSessionId: worker.session,
+              workerName: "worker-1",
+              kind: "turn-ended",
+              outcome: "completed",
+              taskRequestIds: [result.requestId],
+            },
+          ],
+        });
+        expect(
+          settledLedger
+            .prepare("SELECT session_id,report_id,lane_id FROM worker_report_lane_bindings")
+            .all(),
+        ).toEqual([{ session_id: worker.leadId, report_id: reportId, lane_id: worker.lane }]);
+      } finally {
+        settledLedger.close();
+      }
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not read the create number or a contradictory strict-private Worker receipt as accepted",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const result = await worker.call("worker_send", { text: "Read this exact dispatch" });
+      expect(result).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(result.requestId).not.toBe(worker.request.requestId);
+      const read = (requestId: string) => worker.call("worker_read", { requestId });
+      const noDispatch = await read(worker.request.requestId);
+      expect(noDispatch).toEqual({
+        accepted: false,
+        reason: "session-unavailable",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await read(result.requestId)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+      const db = privateLedger(false);
+      try {
+        expect(
+          db
+            .prepare(
+              "UPDATE managed_commands SET result=json_set(result,'$.runtimeBootId',?) WHERE request_id=? AND session_id=?",
+            )
+            .run(randomUUID(), result.requestId, worker.session).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(await read(result.requestId)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(worker.queueReport).not.toHaveBeenCalled();
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["writer appears after draft admission", "session-open-elsewhere"],
+    ["queue backlog after draft admission", "session-busy"],
+  ] as const)("refuses the first strict-private Worker send when %s", async (scenario, reason) => {
+    const worker = await createAndAssignPrivateWorker();
+    let enteredControl = false;
+    let enteredPromptAdmission = false;
+    let processSamplesAtPromptAdmission = 0;
+    const admitPrompt = AntigravityDispatchStore.prototype.admitPrompt;
+    const promptAdmission = vi
+      .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
+      .mockImplementation(function (this: AntigravityDispatchStore, ...args) {
+        if (enteredControl && args[0] === worker.native) enteredPromptAdmission = true;
+        return admitPrompt.apply(this, args);
+      });
+    vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const run = Commands.prototype.run;
+    vi.spyOn(Commands.prototype, "run").mockImplementation(
+      function (this: Commands, program, args, options) {
+        if (program !== "/bin/ps") return run.call(this, program, args, options);
+        if (enteredPromptAdmission) processSamplesAtPromptAdmission++;
+        const rows =
+          enteredPromptAdmission && scenario.startsWith("writer")
+            ? "80001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            : "1 0 /sbin/launchd";
+        return Promise.resolve({
+          bytes: Buffer.from(rows),
+          error: "",
+          success: true,
+          truncated: false,
+          exitCode: 0,
+        });
+      },
+    );
+    const observeQueue = SerialSessionQueue.prototype.acpWorkerAdmission;
+    const queue = vi
+      .spyOn(SerialSessionQueue.prototype, "acpWorkerAdmission")
+      .mockImplementation(function (this: SerialSessionQueue, id) {
+        const observed = observeQueue.call(this, id);
+        if (!observed || !enteredControl || !scenario.startsWith("queue")) return observed;
+        return { ...observed, workerQueueBacklog: true };
+      });
+    const managedControl = WebReadRequests.prototype.managedControl;
+    const control = vi
+      .spyOn(WebReadRequests.prototype, "managedControl")
+      .mockImplementation(function (this: WebReadRequests, ...args) {
+        enteredControl = true;
+        return managedControl.apply(this, args);
+      });
+    const result = await worker.call("worker_send", { text: "Must not reach the native owner" });
+    expect(promptFrames(), "only the create prompt reaches ACP").toHaveLength(1);
+    expect(promptFrames()[0]).toEqual(worker.createFrame);
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+      requestId: expect.any(String),
+    });
+    expect(control.mock.calls.map(([request]) => request)).toEqual([
+      expect.objectContaining({ sessionId: worker.session, requestId: result.requestId }),
+    ]);
+    expect(promptAdmission).toHaveBeenCalledExactlyOnceWith(
+      worker.native,
+      false,
+      expect.objectContaining({ sessionId: worker.session }),
+    );
+    expect(processSamplesAtPromptAdmission).toBeGreaterThan(0);
+    if (scenario.startsWith("queue"))
+      expect(queue.mock.results.some(({ value }) => value?.workerQueueBacklog === true)).toBe(true);
+    const db = privateLedger();
+    try {
+      expect(db.prepare("SELECT request_id,status,reason FROM worker_dispatches").all()).toEqual([
+        { request_id: result.requestId, status: "not-dispatched", reason },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT request_id,ledger_row_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(result.requestId),
+      ).toEqual({
+        request_id: result.requestId,
+        ledger_row_state: "resolved",
+        settlement_state: "rejected",
+      });
+      expect(privateRowCount(db, "managed_commands")).toBe(2);
+      expect(privateRowCount(db, "orchestration_worker_tasks")).toBe(0);
+      expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+      expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+    } finally {
+      db.close();
+    }
+    expect(worker.queueReport).not.toHaveBeenCalled();
+    expect(acp.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "keeps the first strict-private Worker receipt fenced when its recorded lane mismatches",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const result = await worker.call("worker_send", { text: "Retain by request and lane" });
+      expect(result).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+      const db = privateLedger(false);
+      try {
+        // Change only the stored dispatch lane after the real send. The live
+        // assignment, native frame, command, receipt, and other columns stay intact.
+        expect(
+          db
+            .prepare("UPDATE worker_dispatches SET lane_id=? WHERE request_id=? AND lane_id=?")
+            .run(randomUUID(), result.requestId, worker.lane).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each(["lost origin", "unproven receipt"])(
+    "rechecks %s after assignment at the first strict-private Worker send",
+    async (defect) => {
+      const worker = await createAndAssignPrivateWorker();
+      const db = privateLedger(false);
+      try {
+        const changed =
+          defect === "lost origin"
+            ? db
+                .prepare("UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?")
+                .run(worker.session)
+            : db
+                .prepare(
+                  "UPDATE managed_commands SET result=json_remove(result,'$.fingerprint') WHERE request_id=?",
+                )
+                .run(worker.request.requestId);
+        expect(changed.changes).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(
+        await worker.call("worker_send", { text: "Must not reach the native owner" }),
+      ).toMatchObject({ accepted: false });
+      expect(promptFrames()).toEqual([worker.createFrame]);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects the first strict-private Worker send when the writer changes after assignment",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const prepared = privateLedger(false);
+      try {
+        expect(ensureWorkerDispatchTable(prepared)).toBe(true);
+      } finally {
+        prepared.close();
+      }
+      vi.mocked(AntigravityWriter.prototype.refusal).mockResolvedValue("session-open-elsewhere");
+      expect(
+        await worker.call("worker_send", { text: "Must not reach the native owner" }),
+      ).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-open-elsewhere",
+      });
+      expect(promptFrames()).toEqual([worker.createFrame]);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      const db = privateLedger();
+      try {
+        expect(db.prepare("SELECT COUNT(*) AS count FROM worker_dispatches").get()).toEqual({
+          count: 0,
+        });
+        expect(privateRowCount(db, "orchestration_worker_tasks")).toBe(0);
+        expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+        expect(worker.queueReport).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT request_id FROM managed_commands").all()).toEqual([
+          { request_id: worker.request.requestId },
+        ]);
+      } finally {
+        db.close();
+      }
     },
   );
 
@@ -758,7 +1399,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ])("does not assign or send from a private binding with %s", async (defect) => {
     await openPrivateBackend();
     const { native, session, requestId } = await createPrivateSession();
-    const lead = privateLead();
+    const { lead } = privateLead();
     expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
       candidates: [{ sessionId: session, reason: null }],
     });
@@ -1686,7 +2327,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           await finishPrivateCreate(session, promptFrames().at(-1)!);
           putOtherSlotOnOrigin(next.requestId);
           if (action.startsWith("private assignment")) {
-            const lead = privateLead();
+            const { lead } = privateLead();
             const assignment = await lead("lead-assign-workers", { workers: [session] }).catch(
               (error: unknown) => error,
             );
@@ -2941,7 +3582,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     async () => {
       await openPrivateBackend();
       const { session, requestId } = await createPrivateSession();
-      const lead = privateLead();
+      const { lead } = privateLead();
       const before = privateClaimRow(requestId)!;
       const db = privateLedger(false);
       try {

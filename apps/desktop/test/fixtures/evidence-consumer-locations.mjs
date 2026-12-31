@@ -315,7 +315,7 @@ const locations = {
   "agy.resume-hot": [
     [
       "agents/antigravity/upgrade-work.ts",
-      "const blocker = antigravityUpgradeBlocker(host, binding, activeControl);",
+      "const blocker = antigravityUpgradeBlocker(host, binding, activeControl, database);",
     ],
   ],
   "agy.resume-cold": [
@@ -333,10 +333,8 @@ const locations = {
   ],
   "agy.settings-write": [
     ["agents/antigravity/session-control-executor.ts", "await record.runner.setOptions("],
-    [
-      "agents/antigravity/session-control-executor.ts",
-      "assertAntigravityIdleControl(context.host, request.sessionId, record.binding, identity);",
-    ],
+    ["agents/antigravity/session-control-executor.ts", "assertAntigravityIdleControl("],
+    ["agents/antigravity/session-control-executor.ts", "verifyClaimAndSource(database);"],
     [
       "agents/antigravity/session-control-executor.ts",
       "if (current.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity) {",

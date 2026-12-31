@@ -11,7 +11,7 @@ import { readManagedEventIdentities } from "../../managed-ledger";
 import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
-import { TranscriptPathChangedError } from "../../session-history-errors";
+import { HistoryIndexLockedError, TranscriptPathChangedError } from "../../session-history-errors";
 import { sqliteLockFailure } from "../../sqlite-lock-timing";
 import { isSessionLogVersion } from "../../session-log-reader";
 import { currentTask } from "../../task-executor";
@@ -41,9 +41,9 @@ function historyReadLock(error: unknown) {
   );
 }
 
-function historyIndexError(error: unknown): Error {
+function historyIndexError(error: unknown, revalidating = false): Error {
   const locked = historyReadLock(error);
-  if (locked) return locked;
+  if (locked) return revalidating ? new HistoryIndexLockedError(error, locked.message) : locked;
   if (
     error instanceof Error &&
     (error.name === "AbortError" || sessionHistoryReadReason(error.message))
@@ -58,6 +58,8 @@ function historyIndexError(error: unknown): Error {
   if (
     code === "EACCES" ||
     code === "EPERM" ||
+    code === "EIO" ||
+    code === "ELOOP" ||
     (code === "ERR_SQLITE_ERROR" && [3, 8, 11, 14, 23, 26].includes((errcode ?? 0) & 0xff))
   )
     return new Error(REMOTE_ERROR_CODES.transcriptUnreadable, { cause: error });
@@ -67,11 +69,11 @@ function historyIndexError(error: unknown): Error {
   return new Error("codex-history-index-unverified", { cause: error });
 }
 
-function readHistoryIndex<T>(read: () => T): T {
+function readHistoryIndex<T>(read: () => T, revalidating = false): T {
   try {
     return read();
   } catch (error) {
-    throw historyIndexError(error);
+    throw historyIndexError(error, revalidating);
   }
 }
 
@@ -103,7 +105,12 @@ type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
 >;
-type ManagedRolloutScope = { binding: string; scope: string; proof?: CodexRolloutProof };
+type ManagedRolloutScope = {
+  binding: string;
+  scope: string;
+  proof?: CodexRolloutProof;
+  readNative?: true;
+};
 
 function managedMessageScope(record: ManagedMessageScope) {
   return JSON.stringify([
@@ -162,6 +169,15 @@ export class ManagedCodexHistory {
 
   sourceScope(record: ManagedMessageScope): string {
     return this.#rollout(record).scope;
+  }
+
+  hasReadNative(record: ManagedMessageScope) {
+    const rollout = this.#rollouts.get(record.id);
+    return rollout?.binding === managedMessageScope(record) && rollout.readNative === true;
+  }
+
+  markNativeRead(record: ManagedMessageScope) {
+    this.#rollout(record).readNative = true;
   }
 
   nativePage(record: ManagedMessageScope) {
@@ -340,9 +356,16 @@ export function createCodexHistoryReader({
   paging,
   imageScope,
   codexRefHint,
-  verifiedCodexControlDirectory,
   verifiedCodexSubagentParent,
 }: SessionHistoryContext): SessionHistoryProvider {
+  function historyDirectory(nativeRef: string, allowUnwritten = false, revalidating = false) {
+    return readHistoryIndex(() => {
+      const transcript = codex.indexedHistoryRollout(nativeRef);
+      if (transcript !== undefined)
+        return { cwd: codex.historyDirectory(nativeRef, transcript), transcript };
+      if (!allowUnwritten) throw new Error(REMOTE_ERROR_CODES.historyReadMissing);
+    }, revalidating);
+  }
   async function indexedSource(
     id: string,
     workspace: string | null,
@@ -365,6 +388,7 @@ export function createCodexHistoryReader({
         ...(collection === undefined ? {} : { collection }),
         nativeRef: hint,
         matches,
+        busyTimeoutMs: 0,
       }),
     );
     const source = listing.sessions.find(
@@ -426,36 +450,32 @@ export function createCodexHistoryReader({
         ? { native: source.session, workspace: source.cwd, transcript: source.transcript }
         : undefined;
     },
+    nativeHistoryDirectory: historyDirectory,
     nativeDirectorySource(nativeRef, workspace, directory, unavailable) {
       const cwd = canonicalize(directory);
       if (!lstatSync(cwd).isDirectory() || !within(cwd, canonicalize(workspace)))
         throw new Error("session-workspace-mismatch");
-      const verify = () => {
-        const identity = readHistoryIndex(() => verifiedCodexControlDirectory(nativeRef));
-        if (!identity && !readHistoryIndex(() => codex.indexedHistoryRollout(nativeRef)))
-          throw new Error(REMOTE_ERROR_CODES.historyReadMissing);
-        if (
-          !identity ||
-          identity.id !== nativeRef.toLowerCase() ||
-          pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd)
-        )
+      const requireDirectory = (revalidating: boolean) => {
+        const identity = historyDirectory(nativeRef, false, revalidating);
+        if (!identity || pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd))
           throw new Error("unverified-session-identity");
+        return identity.transcript;
       };
-      verify();
-      const listing = readHistoryIndex(() => codex.list(null, { nativeRefs: [nativeRef] }));
+      const initial = requireDirectory(false);
+      const listing = readHistoryIndex(() =>
+        codex.list(null, { nativeRefs: [nativeRef], busyTimeoutMs: 0 }),
+      );
       const source = listing.sessions.find(
         (candidate) => candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase(),
       );
       if (!source) throw missingHistoryIndex(listing.incomplete);
       if (source.session.origin === "auxiliary") throw new Error(unavailable);
+      const expectedPath = codexRolloutPath(source.transcript).logicalPath;
+      if (codexRolloutPath(initial).logicalPath !== expectedPath)
+        throw new TranscriptPathChangedError();
       const verifyIndex = () => {
-        const indexed = readHistoryIndex(() =>
-          codex.indexedHistoryRollout(source.session.native_ref),
-        );
-        if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadMissing);
-        if (
-          codexRolloutPath(indexed).logicalPath !== codexRolloutPath(source.transcript).logicalPath
-        )
+        const indexed = requireDirectory(true);
+        if (codexRolloutPath(indexed).logicalPath !== expectedPath)
           throw new TranscriptPathChangedError();
         return indexed;
       };
@@ -463,22 +483,15 @@ export function createCodexHistoryReader({
         native: source.session,
         transcript: source.transcript,
         cwd,
-        verify,
+        verify: verifyIndex,
         async captureTranscriptIdentity() {
           const before = await readCodexRolloutProof(source.transcript);
           return async () => {
             const indexed = verifyIndex();
-            try {
-              const after = await readCodexRolloutProof(indexed, before);
-              if (after !== before && !(await continuesCodexRollout(before, after)))
-                throw new TranscriptPathChangedError();
-              return after;
-            } catch (error) {
-              // The indexed rollout can move again between resolution and fingerprinting.
-              if (error instanceof Error && error.message === REMOTE_ERROR_CODES.historyReadMissing)
-                throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause: error });
-              throw error;
-            }
+            const after = await readCodexRolloutProof(indexed, before);
+            if (after !== before && !(await continuesCodexRollout(before, after)))
+              throw new TranscriptPathChangedError();
+            return after;
           };
         },
       };

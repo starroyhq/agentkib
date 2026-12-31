@@ -11,9 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
+import { CodexStateReader } from "../../../packages/backend/src/agents/codex/codex-state-reader";
 import { codexRollouts } from "../../../packages/backend/src/agents/codex/codex-rollout-files";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
@@ -165,6 +167,41 @@ describe("Codex single-thread resolution", () => {
     await expect(read()).rejects.toThrow("history-read-missing");
   });
 
+  it("distinguishes a SQLite shared-cache table lock from an exclusive writer lock", async () => {
+    const f = fixture();
+    const sessionId = f.store.sessions.id("codex", "thread-0");
+    const filename = path.join(f.home, "state_1.sqlite");
+    const shared = pathToFileURL(filename);
+    shared.searchParams.set("cache", "shared");
+    const readState = CodexStateReader.prototype.read;
+    const sharedReader = new CodexStateReader(false);
+    vi.spyOn(CodexStateReader.prototype, "read").mockImplementation(
+      function (this: CodexStateReader, file, timeout, read) {
+        // The retained reader checks filesystem paths before opening SQLite.
+        return file === filename
+          ? readState.call(sharedReader, shared.href, timeout, read)
+          : readState.call(this, file, timeout, read);
+      },
+    );
+    const writer = new DatabaseSync(shared);
+    try {
+      writer.exec("BEGIN IMMEDIATE");
+      writer.prepare("UPDATE threads SET title=? WHERE id=?").run("Pending", "thread-0");
+      const read = () => readSessionHistory(() => f.readers.events({ sessionId }));
+      const blocked = await read().catch((error: unknown) => error);
+      expect(blocked).toMatchObject({
+        message: "session-busy",
+        cause: { code: "ERR_SQLITE_ERROR" },
+      });
+      const { errcode } = (blocked as Error).cause as { errcode: number };
+      expect(errcode & 0xff).toBe(6);
+      writer.exec("ROLLBACK");
+      await expect(read()).resolves.toMatchObject({ events: expect.any(Array) });
+    } finally {
+      writer.close();
+    }
+  });
+
   it("reports an unreadable SQLite index separately from a removed row", async () => {
     const f = fixture();
     const sessionId = f.store.sessions.id("codex", "thread-0");
@@ -174,22 +211,24 @@ describe("Codex single-thread resolution", () => {
     );
   });
 
-  it.each(["write lock", "removed row", "missing table"] as const)(
+  it.each(["write lock", "removed row", "missing table", "missing rollout"] as const)(
     "classifies %s during managed history source revalidation",
     async (change) => {
       const f = fixture();
       const nativeRef = "12345678-1234-4567-89ab-123456789abc";
-      f.add(nativeRef);
-      const verifyDirectory = f.readers.verifiedCodexControlDirectory.bind(f.readers);
-      const verify = vi.spyOn(f.readers, "verifiedCodexControlDirectory");
-      verify.mockImplementationOnce(verifyDirectory).mockImplementationOnce((ref) => {
-        const identity = verifyDirectory(ref);
-        if (change === "write lock") f.db.exec("BEGIN EXCLUSIVE");
-        else if (change === "removed row")
-          f.db.prepare("DELETE FROM threads WHERE id=?").run(nativeRef);
-        else f.db.exec("DROP TABLE threads");
-        return identity;
-      });
+      const rollout = f.add(nativeRef);
+      const indexed = CodexSessions.prototype.indexedHistoryRollout;
+      const verify = vi.spyOn(CodexSessions.prototype, "indexedHistoryRollout");
+      verify
+        .mockImplementationOnce(indexed)
+        .mockImplementationOnce(function (this: CodexSessions, ref) {
+          if (change === "write lock") f.db.exec("BEGIN EXCLUSIVE");
+          else if (change === "removed row")
+            f.db.prepare("DELETE FROM threads WHERE id=?").run(nativeRef);
+          else if (change === "missing table") f.db.exec("DROP TABLE threads");
+          else rmSync(rollout);
+          return indexed.call(this, ref);
+        });
       const verified = vi.fn();
       try {
         await expect(
@@ -204,6 +243,7 @@ describe("Codex single-thread resolution", () => {
             "write lock": "operation_busy",
             "removed row": "history-read-missing",
             "missing table": "TRANSCRIPT_UNREADABLE",
+            "missing rollout": "history-read-missing",
           }[change],
         );
         expect(verify).toHaveBeenCalledTimes(2);

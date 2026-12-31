@@ -13,6 +13,13 @@ export class TranscriptPathChangedError extends Error {
   }
 }
 
+/** A held index lock must not restart a read that already selected a page. */
+export class HistoryIndexLockedError extends Error {
+  constructor(cause: unknown, reason: string) {
+    super(reason, { cause });
+  }
+}
+
 export class TranscriptCacheLimitError extends Error {
   constructor(cause?: unknown) {
     super(REMOTE_ERROR_CODES.transcriptScanStateLimit, { cause });

@@ -61,6 +61,7 @@ type ListingSelection = {
   matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
   parents?: ReadonlySet<string>;
   limit?: number;
+  busyTimeoutMs?: number;
 };
 
 type ThreadPin = { pinned: boolean; available: boolean; cwd: string | null };
@@ -288,14 +289,19 @@ const compressedHeaders = new Map<
   { newline: number; payload: Record<string, unknown> | null }
 >();
 function headerPayload(value: string, limit: number): Record<string, unknown> | null {
-  let fd: number | undefined;
   try {
-    fd = regularOpen(value);
-    return openedHeaderPayload(fd, value, limit);
+    return readHeaderPayload(value, limit);
   } catch {
     return null;
+  }
+}
+
+function readHeaderPayload(value: string, limit: number) {
+  const fd = regularOpen(value);
+  try {
+    return openedHeaderPayload(fd, value, limit);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    closeSync(fd);
   }
 }
 
@@ -593,16 +599,47 @@ export class CodexSessions {
   /** Recheck the already resolved row by its exact primary key without waiting for a writer. */
   indexedHistoryRollout(nativeRef: string): string | undefined {
     const home = this.home();
+    const id = uuid(nativeRef);
     // Listing replaces earlier rows with later rows for the same native ID.
     for (const file of this.#stateDatabases(home).reverse()) {
-      const rows = this.#listingRows(file, { nativeRef }, undefined, 0);
+      let rows = this.#listingRows(file, { nativeRef }, undefined, 0);
+      if (id && rows?.length === 0) rows = this.#listingRows(file, {}, [id], 0);
       if (rows === null) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+      if (rows.length > 1) throw new Error("unverified-session-identity");
       const row = rows[0];
       if (!row) continue;
       const recorded = nonempty(row.k1);
       if (!recorded) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
       return resolveRollout(path.isAbsolute(recorded) ? recorded : path.join(home, recorded));
     }
+  }
+
+  /** Use the same header evidence as controls, with I/O failures visible to history callers. */
+  historyDirectory(nativeRef: string, transcript: string): string {
+    let payload: ReturnType<typeof readHeaderPayload>;
+    try {
+      payload = readHeaderPayload(transcript, 64 * 1024);
+    } catch (error) {
+      if (
+        error instanceof SyntaxError ||
+        (error instanceof Error &&
+          "code" in error &&
+          (error.code === "ERR_ENCODING_INVALID_ENCODED_DATA" ||
+            String(error.code).startsWith("ZSTD_error_")))
+      )
+        throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable, { cause: error });
+      throw error;
+    }
+    const cwd = nonempty(payload?.cwd);
+    if (
+      !uuid(nativeRef) ||
+      typeof payload?.id !== "string" ||
+      uuid(payload.id) !== uuid(nativeRef) ||
+      !cwd ||
+      !path.isAbsolute(cwd)
+    )
+      throw new Error("unverified-session-identity");
+    return cwd;
   }
 
   /** Read retained settings after the caller has resolved the indexed session. */
@@ -899,7 +936,8 @@ export class CodexSessions {
     selection: ListingSelection,
     ids?: readonly string[],
   ) {
-    for (const file of databases) yield this.#listingRows(file, selection, ids);
+    for (const file of databases)
+      yield this.#listingRows(file, selection, ids, selection.busyTimeoutMs);
   }
 
   /** Thread rows for catalog observation only. No rollout or cwd has been opened. */

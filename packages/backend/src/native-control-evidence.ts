@@ -17,15 +17,6 @@ export function claudePromptRecorded(file: string, nativeId: string, requestId: 
   });
 }
 
-export function codexPromptRecorded(
-  file: string,
-  nativeId: string,
-  requestId: string,
-  expectedTurn?: string,
-): boolean {
-  return codexPromptEvidence(file, nativeId, requestId, expectedTurn) === "matched";
-}
-
 /** The retained rollout can show a positive match or a concrete conflict, not prove absence. */
 export function codexPromptEvidence(
   file: string,

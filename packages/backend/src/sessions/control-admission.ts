@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import {
   isAntigravityPermissionMode,
   REMOTE_ERROR_CODES,
@@ -186,6 +187,35 @@ export function admitAcpSend(
     if (admission.workerQueue || admission.workerQueueBacklog)
       throw new PreWriteAdmissionBusyError();
   };
+  const replanReturnedRefusal = async (
+    result: unknown,
+    request: ManagedControlRequest,
+  ): Promise<Record<string, unknown> | undefined> => {
+    if (typeof result !== "object" || result === null) return;
+    const refusal = result as Record<string, unknown>;
+    if (refusal.controlOutcome !== "not-dispatched") return;
+    const replanned = { ...request, requestId: randomUUID() };
+    const replannedFingerprint = controlReceiptFingerprint(stableJson(replanned));
+    if (refusal.reason === REMOTE_ERROR_CODES.sessionBusy) {
+      const queued = await queue.tryQueueAcpSend(
+        replanned,
+        replannedFingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+        true,
+      );
+      return queued;
+    }
+    if (refusal.reason === "stale-or-disabled-control")
+      return queue.tryQueueAcpSend(
+        replanned,
+        replannedFingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+        true,
+        true,
+      );
+  };
   if (!personal) return send(value, guard);
   if (value.allowQueue !== true) return send(value, beforeDispatch);
   const { allowQueue: _allowQueue, ...direct } = value;
@@ -199,7 +229,8 @@ export function admitAcpSend(
         beforeDispatch,
       );
       if (queued) return queued;
-      return await send(intent.request, guard);
+      const result = await send(intent.request, guard);
+      return (await replanReturnedRefusal(result, intent.request)) ?? result;
     } catch (error) {
       if (error instanceof Error && error.message === "queue-add-blocked")
         throw new Error(REMOTE_ERROR_CODES.sessionBusy);

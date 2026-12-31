@@ -85,6 +85,11 @@ export function readOriginBindingFrom(
     if (!evidence) claimFailureFields.push("claimEvidence");
     else {
       if (evidence.operation !== "create") claimFailureFields.push("claimOperation");
+      if (
+        Object.hasOwn(evidence, "agyFirstPromptWritten") &&
+        evidence.agyFirstPromptWritten !== true
+      )
+        claimFailureFields.push("claimFirstPromptWritten");
       // Compatibility: Released non-private create evidence may omit the real session key.
       const oldNonPrivate =
         profile !== "private-create" &&

@@ -86,10 +86,6 @@ function physicalId(value: unknown): value is string {
   return typeof value === "string" && /^\d+:\d+$/.test(value);
 }
 
-function hasSameGeneration(candidate: Record<string, unknown>, other: ManagedBinding) {
-  return exactBindingLease(candidate, other) && candidate.agyPrivateCreate === undefined;
-}
-
 function rowsForCreateProof(database: DatabaseSync, target: Target, requestIds: string[]) {
   const columns = new Set(
     database
@@ -181,20 +177,42 @@ function provesOtherSharedDomain(
   receipt: Record<string, unknown> | undefined,
   target: Target,
   sharedBindings: ManagedBinding[],
+  getPhysicalIdentity: () => string | null,
 ) {
-  if (!evidence || !isAgyManagedProfileEvidence(evidence)) return false;
-  const shared = sharedBindings.find(
-    (binding) =>
-      binding.sessionId !== target.sessionId &&
-      binding.slotId &&
-      hasSameGeneration(evidence, binding) &&
-      (evidence.agyCreateSessionId === undefined ||
-        evidence.agyCreateSessionId === binding.sessionId) &&
-      (receipt?.sessionId === undefined || receipt.sessionId === binding.sessionId) &&
-      (receipt?.nativeId === undefined || sameNative(receipt.nativeId, binding.nativeId)) &&
-      (binding.originRequestId == null || binding.originRequestId === row.request_id),
-  );
-  if (!shared?.slotId || !sharedSlotReserved(database, shared.slotId)) return false;
+  if (
+    !evidence ||
+    !isAgyManagedProfileEvidence(evidence) ||
+    evidence.agyPrivateCreate !== undefined ||
+    row.session_id === target.sessionId
+  )
+    return false;
+  const historical = evidence.agyLease;
+  if (!isRecord(historical) || typeof historical.bindingHostId !== "string") return false;
+  const key = evidence.agyCreateSessionId ?? receipt?.sessionId;
+  if (typeof key !== "string" || key === target.sessionId) return false;
+  // Resolve the historical command's binding even if it has a different native ID.
+  const recalled = sharedBindings.find((binding) => binding.sessionId === key);
+  const own = recalled
+    ? { binding: recalled }
+    : readManagedBindingFrom(database, {
+        provider: "antigravity",
+        sessionId: key,
+        hostId: historical.bindingHostId,
+      });
+  if (!("binding" in own)) return false;
+  const shared = own.binding;
+  if (
+    shared.storageScope !== "shared-slot" ||
+    !exactBindingLease(evidence, shared) ||
+    evidence.workspaceId !== shared.workspaceId ||
+    (receipt?.sessionId != null && receipt.sessionId !== key) ||
+    (receipt?.nativeId !== undefined && !sameNative(receipt.nativeId, shared.nativeId)) ||
+    (shared.originRequestId != null && shared.originRequestId !== row.request_id) ||
+    !physicalId(evidence.cliDatabaseIdentity) ||
+    evidence.cliDatabaseIdentity === getPhysicalIdentity()
+  )
+    return false;
+  if (!shared.slotId || !sharedSlotReserved(database, shared.slotId)) return false;
   const epoch = database
     .prepare(`SELECT current.binding_host_id AS hostId,
       current.host_instance_id AS hostInstanceId, current.lease_epoch AS leaseEpoch,
@@ -203,17 +221,26 @@ function provesOtherSharedDomain(
     JOIN managed_shared_slot_leases current ON current.auth_base=historical.auth_base
     WHERE historical.slot_id=?`)
     .get(shared.slotId);
-  const historical = evidence.agyLease;
-  return (
+  const leaseProven =
     !!epoch &&
-    isRecord(historical) &&
     epoch.hostId === historical.bindingHostId &&
     typeof epoch.leaseEpoch === "number" &&
     typeof historical.leaseEpoch === "number" &&
     (epoch.leaseEpoch > historical.leaseEpoch ||
       (epoch.leaseEpoch === historical.leaseEpoch &&
         epoch.currentSlot === shared.slotId &&
-        epoch.hostInstanceId === historical.hostInstanceId))
+        epoch.hostInstanceId === historical.hostInstanceId));
+  if (
+    !leaseProven ||
+    row.phase !== "resolved" ||
+    row.ledger_row_state !== "resolved" ||
+    row.preservation_state !== "not-applicable"
+  )
+    return false;
+  if (row.settlement_state === "rejected")
+    return verifiedCreateWithoutPrompt(row, evidence, receipt, key);
+  return (
+    row.settlement_state === "completed" && hasSettledNeighborOrigin(database, key, row.request_id)
   );
 }
 
@@ -332,6 +359,7 @@ function classifyHistory(
     }
     authorizedRequest = origin.createRequestId;
   } else if (selected?.originRequestId) return "refused";
+  // Compatibility: Old default bindings without a create origin still require a full history scan.
 
   const history = new Set(origins.map((row) => row.requestId));
   if (selected?.originRequestId) history.add(selected.originRequestId);
@@ -339,7 +367,15 @@ function classifyHistory(
     if (action.kind === "create" && row.request_id === action.requestId) continue; // exact preimage is proven by the caller
     const evidence = readRecord(row.evidence);
     const receipt = readRecord(row.result);
-    const sharedDomain = provesOtherSharedDomain(database, row, evidence, receipt, target, shared);
+    const sharedDomain = provesOtherSharedDomain(
+      database,
+      row,
+      evidence,
+      receipt,
+      target,
+      shared,
+      physical,
+    );
     if (sharedDomain) {
       history.delete(row.request_id);
       continue;
@@ -370,6 +406,11 @@ function classifyHistory(
     )
       continue;
     if (direct || sameFile) return "refused";
+    // A shared candidate must prove its own slot and lease before it is independent.
+    if (evidence?.agyLease !== undefined) {
+      if (unresolvedTarget) continue;
+      return "refused";
+    }
 
     // A completed neighbor can corroborate the real key through its receipt.
     const otherNative = evidence?.nativeId;

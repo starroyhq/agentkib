@@ -55,7 +55,10 @@ function hasUniqueKey(database: DatabaseSync, column: string) {
 }
 
 /** Compile the statements the create transaction will actually execute. */
-export function verifyPrivateCreateRegistration(database: DatabaseSync) {
+export function verifyPrivateCreateRegistration(
+  database: DatabaseSync,
+  { requestId, claimId }: { requestId: string; claimId: string },
+) {
   for (const sql of [
     selectPreparedCreateSql(privateCreatePending),
     dispatchCreateSql(privateCreatePending),
@@ -81,4 +84,10 @@ export function verifyPrivateCreateRegistration(database: DatabaseSync) {
   )
     throw new Error("invalid-create-registration");
   verifyManagedBindingRegistrationSchema(database);
+  if (
+    database
+      .prepare("SELECT 1 FROM managed_session_origins WHERE create_request_id=? OR claim_id=?")
+      .get(requestId, claimId)
+  )
+    throw new Error("control-outcome-unconfirmed");
 }

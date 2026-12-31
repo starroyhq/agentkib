@@ -173,7 +173,7 @@ export function claimAntigravityCreate(
       sessionKey: (native: string) => string,
       trajectory: (native: string) => string | null,
     ) {
-      verifyPrivateCreateRegistration(database);
+      verifyPrivateCreateRegistration(database, key);
       assertPreparedPrivateCreate(database, key, frozen);
       assertNewPrivateCreateIdentity(
         database,
@@ -353,7 +353,7 @@ function dispatchAntigravityFirstWrite(
     const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
     if (privateIdentity) {
       beginManagedLedgerWrite(database);
-      verifyPrivateCreateRegistration(database);
+      verifyPrivateCreateRegistration(database, key);
       assertPreparedPrivateCreate(database, key, privateDispatch.frozen);
       assertNewPrivateCreateIdentity(
         database,

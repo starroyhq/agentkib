@@ -4045,7 +4045,7 @@ describe("a Codex Project Agent's thread", () => {
     "late-native-turn-before-resume",
     "new-writer-account-change",
     "stable",
-    "sequential",
+    "sequential-unattributed",
     "other-thread",
   ] as const)("keeps Worker restart tied to one native turn (%s)", async (scenario) => {
     const f = fixture(true);
@@ -4117,9 +4117,9 @@ describe("a Codex Project Agent's thread", () => {
     }
     accountReadUnavailable = scenario === "unreadable-account-before-preflight";
     changeDuringAccountRead = scenario === "account-change-during-preflight";
-    if (scenario === "sequential") server.complete({ id: initialTurn });
+    if (scenario === "sequential-unattributed") server.complete({ id: initialTurn });
     if (scenario === "other-thread") server.emit("notification", started(otherTurn, randomUUID()));
-    if (scenario.startsWith("after-ack") || scenario === "sequential")
+    if (scenario.startsWith("after-ack") || scenario === "sequential-unattributed")
       server.emit("notification", started(otherTurn));
     if (scenario === "at-interrupt-write" || scenario === "account-change-at-write")
       f.beforeNativeDispatch((method) => {
@@ -4145,7 +4145,9 @@ describe("a Codex Project Agent's thread", () => {
         );
       });
     const expectedTurn =
-      scenario === "before-ack" || scenario.startsWith("after-ack") || scenario === "sequential"
+      scenario === "before-ack" ||
+      scenario.startsWith("after-ack") ||
+      scenario === "sequential-unattributed"
         ? otherTurn
         : initialTurn;
     expect(await f.live()).toMatchObject({ turnId: expectedTurn, stopEnabled: true });
@@ -4154,12 +4156,9 @@ describe("a Codex Project Agent's thread", () => {
     const nativeWrites = f.requests
       .slice(before)
       .filter(({ method }) => ["turn/interrupt", "thread/resume"].includes(method));
-    const accepted = [
-      "stable",
-      "sequential",
-      "other-thread",
-      "routing-ready-before-preflight",
-    ].includes(scenario);
+    const accepted = ["stable", "other-thread", "routing-ready-before-preflight"].includes(
+      scenario,
+    );
     const wrote =
       accepted ||
       [
@@ -4193,7 +4192,10 @@ describe("a Codex Project Agent's thread", () => {
     expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
       status: scenario === "before-ack" ? "unknown" : "accepted",
     });
-    if (scenario === "changed-account-rechecked-before-preflight") {
+    if (
+      scenario === "changed-account-rechecked-before-preflight" ||
+      scenario === "sequential-unattributed"
+    ) {
       const beforeStop = f.requests.length;
       expect(await f.send({ operation: "stop", turnId: expectedTurn })).toMatchObject({
         accepted: true,
@@ -4298,6 +4300,125 @@ describe("a Codex Project Agent's thread", () => {
       expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
         status: "accepted",
       });
+    },
+  );
+
+  it.each([
+    ["same-client before restart", false],
+    ["same-client at interrupt", false],
+    ["foreign-client", true],
+    ["foreign-thread", true],
+    ["routed effort withdrawn", false],
+    ["routed service tier withdrawn", false],
+    ["routed combination retained", true],
+  ] as const)(
+    "requires current attribution and original catalog evidence before Worker transfer (%s)",
+    async (scenario, transferable) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+      const account = chatgptAccount("account-a", "restart-workspace");
+      const catalog = { ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] };
+      f.setModels([catalog]);
+      f.setPolicyReply({ reasoningEffort: "low", serviceTier: "priority" });
+      const requestId = randomUUID();
+      const turnId = randomUUID();
+      const otherTurn = randomUUID();
+      const userMessage = (clientId: string) => ({
+        id: randomUUID(),
+        type: "userMessage",
+        clientId,
+        content: [{ type: "text", text: "Worker input" }],
+      });
+      f.intercept((method, params, server) => {
+        if (method === "account/read") return account;
+        if (method === "turn/start")
+          return {
+            turn: { id: turnId, status: "inProgress", items: [userMessage(requestId)] },
+          };
+        if (method === "turn/interrupt") {
+          server.complete({ id: params.turnId, status: "interrupted" });
+          return {};
+        }
+      });
+      expect(await f.send({ requestId })).toMatchObject({ accepted: true });
+      const { call, deviceId, lead, leadId } = await workerSettingsFixture(f);
+      const notifyRelatedTerminal = () =>
+        f.servers.at(-1)!.emit("notification", {
+          method: "turn/completed",
+          params: {
+            threadId: scenario === "foreign-thread" ? randomUUID() : nativeId,
+            turn: {
+              id: otherTurn,
+              status: "completed",
+              items: [userMessage(scenario === "foreign-client" ? randomUUID() : requestId)],
+            },
+          },
+        });
+      let reachedInterrupt = false;
+      if (scenario === "same-client at interrupt") {
+        f.beforeNativeDispatch((method) => {
+          if (method !== "turn/interrupt" || reachedInterrupt) return;
+          reachedInterrupt = true;
+          notifyRelatedTerminal();
+        });
+      } else if (!scenario.startsWith("routed")) {
+        notifyRelatedTerminal();
+      }
+      if (scenario === "routed effort withdrawn")
+        f.setModels([
+          {
+            ...catalog,
+            defaultReasoningEffort: "high",
+            supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+          },
+        ]);
+      if (scenario === "routed service tier withdrawn") f.setModels([listedCodexModel("model-a")]);
+      if (scenario.startsWith("routed")) {
+        const settings = await call("worker_settings");
+        expect(settings).toMatchObject({
+          settings: { nextTurnModelAvailability: { available: transferable } },
+        });
+      }
+      expect(await f.live()).toMatchObject({ status: "running", turnId, stopEnabled: true });
+      const beforeRestart = f.requests.length;
+      const restart = await call("worker_restart");
+      if (scenario === "same-client at interrupt") expect(reachedInterrupt).toBe(true);
+      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+        status: "accepted",
+      });
+      const writes = (since: number) =>
+        f.requests
+          .slice(since)
+          .filter(({ method }) => ["turn/interrupt", "thread/resume"].includes(method));
+      const interrupt = { method: "turn/interrupt", params: { threadId: nativeId, turnId } };
+      expect(writes(beforeRestart)).toEqual(
+        transferable
+          ? [
+              interrupt,
+              {
+                method: "thread/resume",
+                params: expect.objectContaining({ threadId: nativeId }),
+              },
+            ]
+          : [],
+      );
+      expect(restart).toMatchObject(
+        transferable
+          ? { accepted: true, controlOutcome: "accepted" }
+          : { accepted: false, controlOutcome: "not-dispatched", reason: "model-unverified" },
+      );
+      expect(
+        lead.status(leadId)?.records.filter(({ kind }) => kind === "restart") ?? [],
+      ).toHaveLength(transferable ? 1 : 0);
+      if (transferable) return;
+
+      const live = await f.live();
+      expect(live).toMatchObject({ status: "running", turnId, stopEnabled: true });
+      const beforeStop = f.requests.length;
+      expect(await f.sendWithState(live, { operation: "stop", turnId })).toMatchObject({
+        accepted: true,
+      });
+      expect(writes(beforeStop)).toEqual([interrupt]);
     },
   );
 

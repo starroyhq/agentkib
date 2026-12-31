@@ -57,6 +57,8 @@ const fourthTurn = { ...originalTurn, id: '01900000-0000-7000-8000-000000000004'
 const queued = [];
 let originalClient;
 let deferredTurnEvidence;
+let deferredOpening;
+let deferredRefusal;
 const withQueuedInput = (turn, index) => ({
   ...turn, items: [{ type: 'userMessage', id: 'queue-item-' + index, clientId: queued[index],
     content: [{ type: 'text', text: 'Queued ' + index }] }],
@@ -142,6 +144,25 @@ function observeAttributedTurn(variant, p) {
     }
     started(otherTurn);
     refuse(otherTurn);
+    return own;
+  }
+  if (variant === 'weak-first') {
+    started(otherTurn);
+    refuse(otherTurn);
+    deferredRefusal = {
+      competing: { method: 'turn/started', params: { threadId: id, turn: thirdTurn } },
+      'competing-done': { method: 'turn/completed', params: {
+        threadId: id, turn: { ...thirdTurn, status: 'completed' },
+      } },
+      own: { method: 'turn/completed', params: {
+        threadId: id, turn: { ...own, status: 'failed', error: null },
+      } },
+      foreign: { method: 'turn/completed', params: {
+        threadId: id, turn: {
+          ...turnWithClient(otherTurn, 'external-request', p.input), status: 'failed', error: null,
+        },
+      } },
+    };
     return own;
   }
   if (variant === 'await-ack') {
@@ -278,6 +299,17 @@ input.on('line', (line) => {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
         end();
       }
+      if (mode === 'deliver-post-ack-opening' && deferredOpening) {
+        const opening = deferredOpening;
+        deferredOpening = undefined;
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        frame(opening);
+      }
+      if (mode.startsWith('deliver-post-error-') && deferredRefusal) {
+        const step = mode.slice('deliver-post-error-'.length);
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        frame(deferredRefusal[step]);
+      }
       if (mode.startsWith('omit-b-after-')) {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'omit-b');
         const terminal = mode.endsWith('-busy') ? modelTurnFailure(otherTurn, true) :
@@ -339,6 +371,34 @@ input.on('line', (line) => {
       // Close after recording the actual received native frame, before any ack.
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       if (mode === 'disconnect') process.exit(0);
+      if (mode.startsWith('attribution-ordered-ack-')) {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        const reply = { id: request.id, result: { turn: originalTurn } };
+        const opening = { method: 'turn/started', params: { threadId: id, turn: otherTurn } };
+        if (mode.endsWith('-split')) {
+          deferredOpening = opening;
+          frame(reply);
+        } else {
+          const packets = mode.endsWith('-before') ? [opening, reply] : [reply, opening];
+          process.stdout.write(packets.map((packet) => JSON.stringify(packet) + '\n').join(''));
+        }
+        return;
+      }
+      if (mode.startsWith('attribution-error-first-')) {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        const variant = mode.slice('attribution-error-first-'.length);
+        const clientId = variant === 'foreign-client' ? 'external-request' : p.clientUserMessageId;
+        const failed = { ...turnWithClient(otherTurn, clientId, p.input), status: 'failed', error: null };
+        deferredRefusal = {
+          error: { method: 'error', params: {
+            threadId: variant === 'foreign-thread' ? 'different-thread' : id,
+            turnId: otherTurn.id, willRetry: false, error: modelTurnFailure(otherTurn).error,
+          } },
+          terminal: { method: 'turn/completed', params: { threadId: id, turn: failed } },
+        };
+        frame({ id: request.id, error: { code: -32603, message: 'failed to confirm turn' } });
+        return;
+      }
       if (mode.startsWith('attribution-')) {
         const [variant, reply] = mode.slice('attribution-'.length).split(':');
         fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
@@ -857,6 +917,150 @@ describe("history references through the real Backend and native protocol", () =
         ]);
         expect(await f.receipt(first.requestId)).toMatchObject({ body: { status: "unknown" } });
       }
+    },
+    25_000,
+  );
+
+  it.each(["same", "split", "before"] as const)(
+    "settles an unnumbered ACK by its native receive order (%s)",
+    async (variant) => {
+      const f = await fixture("codex", false, "0.177.1", "control-only");
+      await f.setNativeCase(`attribution-ordered-ack-${variant}`);
+      const request = await f.input("Open the original round");
+      const sent = await f.local("/send", request);
+      if (variant === "split") {
+        await f.setNativeCase("deliver-post-ack-opening");
+        await f.local(`/managed/settings?sessionId=${request.sessionId}`);
+      }
+      const live = await f.live();
+      const steer = await f.local("/codex/steer", {
+        ...(await f.input("Continue the currently displayed round")),
+        turnId: live.turnId,
+      });
+      const receipt = await f.receipt(request.requestId);
+      expect(steer.status).toBe(409);
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([["turn/start", request.requestId]]);
+      expect([sent.status, receipt.body.status]).toEqual(
+        variant === "before" ? [502, "unknown"] : [200, "accepted"],
+      );
+    },
+    25_000,
+  );
+
+  it.each(["same-client", "foreign-client", "foreign-thread"] as const)(
+    "collects an unassigned final error before a late terminal disambiguates it (%s)",
+    async (variant) => {
+      const f = await fixture("codex", false, "0.177.1", "control-only");
+      await f.setNativeCase("account-switch-account-late-error");
+      const { text: _text, ...choice } = await f.input();
+      const settings = () => f.local(`/managed/settings?sessionId=${choice.sessionId}`);
+      expect(await settings()).toMatchObject({ status: 200 });
+      expect(await f.local("/codex/settings", { ...choice, model: "other-model" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      const request = await f.input("Open a round before losing the native response");
+      await f.setNativeCase(`attribution-error-first-${variant}`);
+      expect(await f.local("/send", request)).toMatchObject({ status: 502 });
+      expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
+      await f.setNativeCase("deliver-post-error-error");
+      expect(await settings()).toMatchObject({ status: 200 });
+      const errorOnly = await f.local("/managed/options");
+      expect(errorOnly.body.models).not.toContainEqual(
+        expect.objectContaining({
+          id: "other-model",
+          availability: { available: false, reason: "account-restricted" },
+        }),
+      );
+      await f.setNativeCase("deliver-post-error-terminal");
+      expect(await settings()).toMatchObject({ status: 200 });
+      const denied = variant === "same-client";
+      const independent = await f.local("/managed/create", {
+        workspaceId: "fixture",
+        requestId: randomUUID(),
+        bootId: request.bootId,
+        model: "other-model",
+      });
+      expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([["turn/start", request.requestId]]);
+      expect(
+        (await f.frames())
+          .filter(({ method }) => method === "thread/start")
+          .map(({ params }) => params.model ?? null),
+      ).toEqual(denied ? [null] : [null, "other-model"]);
+      expect(independent).toMatchObject(
+        denied ? { status: 409, body: { error: "account-restricted" } } : { status: 200 },
+      );
+    },
+    25_000,
+  );
+
+  it.each(["competing opening", "foreign client", "independent confirmation"] as const)(
+    "revisits a weak refusal after a stronger related fact (%s)",
+    async (variant) => {
+      const f = await fixture("codex", false, "0.177.1", "control-only");
+      await f.setNativeCase("account-switch-account-weak-refusal");
+      const { text: _text, ...choice } = await f.input();
+      const settings = () => f.local(`/managed/settings?sessionId=${choice.sessionId}`);
+      expect(await settings()).toMatchObject({ status: 200 });
+      expect(await f.local("/codex/settings", { ...choice, model: "other-model" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      const request = await f.input("Open an unnumbered round before losing the native response");
+      await f.setNativeCase("attribution-weak-first:error");
+      expect(await f.local("/send", request)).toMatchObject({ status: 502 });
+      expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
+      const availability = async () =>
+        (
+          await f.local<{ models: { id: string; availability: unknown }[] }>("/managed/options")
+        ).body.models.find(({ id }) => id === "other-model")?.availability;
+      expect(await availability()).toEqual({ available: false, reason: "account-restricted" });
+      const release = async (event: string) => {
+        await f.setNativeCase(`deliver-post-error-${event}`);
+        expect(await settings()).toMatchObject({ status: 200 });
+      };
+      if (variant === "competing opening") {
+        await release("competing");
+        await release("competing-done");
+      } else {
+        await release(variant === "foreign client" ? "foreign" : "own");
+      }
+      const denied = variant === "independent confirmation";
+      expect(await availability()).toEqual(
+        denied
+          ? { available: false, reason: "account-restricted" }
+          : { available: true, verification: "on-use" },
+      );
+      const independent = await f.local("/managed/create", {
+        workspaceId: "fixture",
+        requestId: randomUUID(),
+        bootId: request.bootId,
+        model: "other-model",
+      });
+      expect(independent.status).toBe(denied ? 409 : 200);
+      expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([["turn/start", request.requestId]]);
+      expect(
+        (await f.frames())
+          .filter(({ method }) => method === "thread/start")
+          .map(({ params }) => params.model ?? null),
+      ).toEqual(denied ? [null] : [null, "other-model"]);
     },
     25_000,
   );

@@ -163,68 +163,6 @@
   outline-offset: 2px;
 }
 
-/* Four-state inline status bar inside the composer shell. */
-[data-slot="composer-send-state"] {
-  color: var(--muted-foreground);
-  transition: color var(--motion-fast, 150ms) var(--motion-ease-standard, ease-out);
-}
-
-[data-slot="composer-send-state"][data-tone="info"] {
-  color: #1d4ed8;
-}
-
-:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="info"] {
-  color: #93c5fd;
-}
-
-[data-slot="composer-send-state"][data-tone="teal"] {
-  color: #0f766e;
-}
-
-:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="teal"] {
-  color: #5eead4;
-}
-
-[data-slot="composer-send-state"][data-tone="amber"] {
-  color: #92400e;
-}
-
-:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="amber"] {
-  color: #fcd34d;
-}
-
-[data-slot="composer-send-state"][data-tone="red"] {
-  color: #b91c1c;
-}
-
-:where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="red"] {
-  color: #fca5a5;
-}
-
-[data-slot="composer-send-state-dot"] {
-  background-color: currentColor;
-}
-
-[data-slot="composer-send-state-dot"][data-pulse] {
-  animation: composer-send-state-pulse 1.8s ease-in-out infinite;
-}
-
-[data-slot="composer-send-state-hint"] {
-  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-  background-color: color-mix(in srgb, currentColor 7%, transparent);
-  color: currentColor;
-}
-
-@keyframes composer-send-state-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
-}
-
 @media (prefers-contrast: more) {
   [data-slot="composer-primary-action"][data-kind="resume"] {
     --action-background: #92400e;
@@ -286,38 +224,6 @@
     color: #0b0b0c;
     border: 1.5px solid #2dd4bf;
   }
-
-  [data-slot="composer-send-state"][data-tone="info"] {
-    color: #1e3a8a;
-  }
-
-  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="info"] {
-    color: #bfdbfe;
-  }
-
-  [data-slot="composer-send-state"][data-tone="teal"] {
-    color: #115e59;
-  }
-
-  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="teal"] {
-    color: #99f6e4;
-  }
-
-  [data-slot="composer-send-state"][data-tone="amber"] {
-    color: #78350f;
-  }
-
-  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="amber"] {
-    color: #fde68a;
-  }
-
-  [data-slot="composer-send-state"][data-tone="red"] {
-    color: #991b1b;
-  }
-
-  :where(.dark, [data-theme="dark"]) [data-slot="composer-send-state"][data-tone="red"] {
-    color: #fecaca;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -325,15 +231,7 @@
     transition: none;
   }
 
-  [data-slot="composer-send-state"] {
-    transition: none;
-  }
-
   [data-slot="composer-resume-guard-ring"] {
     display: none;
-  }
-
-  [data-slot="composer-send-state-dot"][data-pulse] {
-    animation: none;
   }
 }

@@ -91,7 +91,6 @@ export function SessionComposerInput({
   onSubmit,
   beforeEditor,
   afterEditor,
-  statusBar,
   toolbar,
   onEditorKeyDown,
   canSubmitFromKeyboard,
@@ -105,7 +104,6 @@ export function SessionComposerInput({
   onSubmit?: () => void;
   beforeEditor?: ReactNode;
   afterEditor?: ReactNode;
-  statusBar?: ReactNode;
   toolbar: ReactNode;
   onEditorKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>, composing: boolean) => boolean;
   canSubmitFromKeyboard?: () => boolean;
@@ -227,7 +225,6 @@ export function SessionComposerInput({
         }}
       />
       {afterEditor}
-      {statusBar}
       {attachments && (
         <input
           ref={attachments.inputRef}

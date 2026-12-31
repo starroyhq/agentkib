@@ -18,7 +18,7 @@ import {
   AntigravitySessionLease,
 } from "./session-lease";
 import type { AntigravitySessionHost } from "./session-host";
-import { readOriginBinding } from "./continuation-eligibility";
+import { readOriginBinding } from "./create-origin-binding";
 import { assertNewPrivateCreateIdentity } from "./private-create-ledger";
 
 export function privateCreateConfigured(environment: NodeJS.ProcessEnv) {

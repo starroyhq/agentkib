@@ -5,6 +5,7 @@ import { renameSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -319,8 +320,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   const live = (id = sessionId) => host.http(`/live?sessionId=${id}`);
 
-  async function openPrivateBackend(restart = false, support?: "shared" | "shallow") {
-    await host.dispose();
+  async function openPrivateBackend(
+    restart = false,
+    support?: "shared" | "shallow",
+    keepDevice = false,
+  ) {
+    if (!keepDevice) await host.dispose();
     await backend.close();
     // The configuration must select the private path even on shared-capable hosts.
     vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(true);
@@ -334,10 +339,11 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
     }
     backend = await openBackend(restart, true, privateRoot, support);
+    if (keepDevice) return;
     host = await startHost({
       root,
       workspace,
-      rpc: backend.rpc,
+      rpc: (method, params) => backend.rpc(method, params),
       enableClaudeScheduler: true,
       projectAgentPlatform,
     });
@@ -1059,19 +1065,26 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  async function rediscoverPrivateSession(native: string, session: string, support?: "shallow") {
-    const originalBoot = host.bootId;
+  async function rediscoverPrivateSession(
+    native: string,
+    session: string,
+    support?: "shallow",
+    keepDevice = false,
+  ) {
+    const originalBoot = keepDevice ? (await live(session)).body.runtimeBootId : host.bootId;
     vi.mocked(SessionReaders.prototype.list).mockRestore();
     vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockRestore();
     await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     acp.listSessions([{ sessionId: native, cwd: workspace }]);
-    await openPrivateBackend(true, support);
-    expect(host.bootId).not.toBe(originalBoot);
+    await openPrivateBackend(true, support, keepDevice);
     const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
       workspaceId: "workspace",
       force: true,
     });
     expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
+    expect(keepDevice ? (await live(session)).body.runtimeBootId : host.bootId).not.toBe(
+      originalBoot,
+    );
     expect(acp.frames.some(({ method }) => method === "session/list")).toBe(true);
   }
 
@@ -1755,6 +1768,231 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       expect(privateClaimRow(neighbor.requestId)).toEqual(unsettled);
       expect(origin()).toEqual(before);
       await acp.finish(promptFrames()[2]!);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "settled",
+      "pending settlement",
+      "withheld settlement",
+      "wrong ledger state",
+      "unknown preservation",
+      "missing completion observation",
+      "incomplete",
+      "wrong real key",
+      "wrong native ID",
+      "wrong origin request",
+    ] as const)(
+    "admits a cold shallow continuation only with a consistent create proof: %s",
+    async (fault) => {
+      await openPrivateBackend(false, "shallow");
+      const native = randomUUID();
+      const request = privateRequest();
+      acp.onCreate(() => {
+        nativeSessions = [{ ...nativeSessions[0]!, native_ref: native }];
+        return newPrivateNativeSession(native);
+      });
+      const created = await host.http("/managed/create", request);
+      expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+      const session = String(created.body.sessionId);
+      await finishPrivateCreate(session, promptFrames()[0]!);
+      expect(privateClaimRow(request.requestId)).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      const db = privateLedger(false);
+      try {
+        const edit = {
+          settled: undefined,
+          "pending settlement":
+            "UPDATE managed_commands SET settlement_state='pending' WHERE request_id=?",
+          "withheld settlement":
+            "UPDATE managed_commands SET settlement_state='withheld' WHERE request_id=?",
+          "wrong ledger state":
+            "UPDATE managed_commands SET ledger_row_state='dispatched' WHERE request_id=?",
+          "unknown preservation":
+            "UPDATE managed_commands SET preservation_state='unknown-fenced' WHERE request_id=?",
+          "missing completion observation":
+            "UPDATE managed_commands SET result=json_set(result,'$.completionObserved',json('false')) WHERE request_id=?",
+          incomplete:
+            "UPDATE managed_commands SET result=json_set(result,'$.completed',json('false')) WHERE request_id=?",
+          "wrong real key":
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyCreateSessionId',?) WHERE request_id=?",
+          "wrong native ID":
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeId',?) WHERE request_id=?",
+          "wrong origin request":
+            "UPDATE managed_session_origins SET create_request_id=? WHERE create_request_id=?",
+        }[fault];
+        if (edit) {
+          const replacement = fault === "wrong real key" ? "f".repeat(64) : randomUUID();
+          expect(
+            db
+              .prepare(edit)
+              .run(
+                ...(edit.includes(",?)") || fault === "wrong origin request" ? [replacement] : []),
+                request.requestId,
+              ).changes,
+          ).toBe(1);
+        }
+      } finally {
+        db.close();
+      }
+      const before = privateClaimRow(request.requestId);
+      await rediscoverPrivateSession(native, session, "shallow", true);
+      await openPrivateBackend(true, "shallow", true);
+      expect(acp.frames.filter(({ method }) => method === "session/load")).toHaveLength(0);
+      const originalReceipt = await host.http(`/requests/${request.requestId}`);
+      expect(host.calls).toContainEqual({
+        method: "control.receipt",
+        params: { requestId: request.requestId, deviceId: host.deviceId },
+      });
+      const healthy = fault === "settled";
+      const stillReadable = ![
+        "pending settlement",
+        "withheld settlement",
+        "unknown preservation",
+        "missing completion observation",
+        "incomplete",
+      ].includes(fault);
+      expect(originalReceipt).toMatchObject({
+        status: 200,
+        body: { found: true, status: stillReadable ? "accepted" : "unknown" },
+      });
+      const ready = await live(session);
+      const sendId = randomUUID();
+      const result = await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId: sendId,
+        expectedRevision: ready.body.revision,
+        text: "Continue after cold restart",
+      });
+      expect(promptFrames().map(({ params }) => params)).toMatchObject(
+        (healthy ? [native, native] : [native]).map((sessionId) => ({ sessionId })),
+      );
+      expect(result.status).toBe(healthy ? 200 : 409);
+      if (healthy) await acp.finish(promptFrames()[1]!);
+      else expect(privateClaimRow(sendId)).toBeUndefined();
+      expect(privateClaimRow(request.requestId)).toEqual(before);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["original", "missing", "malformed", "wrong native ID", "independent target"] as const)(
+    "checks the v0.42.3 pending create after upgrade with %s evidence",
+    async (fault) => {
+      await openPrivateBackend(false, "shallow");
+      const independent = fault === "independent target";
+      const targetNative = independent ? randomUUID() : undefined;
+      let independentSession: string | undefined;
+      if (targetNative) {
+        acp.onCreate(() => {
+          nativeSessions = [{ ...nativeSessions[0]!, native_ref: targetNative }];
+          return newPrivateNativeSession(targetNative);
+        });
+        const created = await host.http("/managed/create", privateRequest());
+        expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+        independentSession = String(created.body.sessionId);
+        await finishPrivateCreate(independentSession, promptFrames()[0]!);
+      }
+      await backend.close();
+      const fixture = new URL("./fixtures/agy-v0.42.3-pending-create.sqlite", import.meta.url);
+      const source = new DatabaseSync(fixture, { readOnly: true });
+      const original = source.prepare("SELECT * FROM managed_commands").get()!;
+      source.close();
+      const requestId = String(original.request_id);
+      const evidence = JSON.parse(String(original.evidence));
+      const native = String(evidence.nativeId);
+      expect(evidence).not.toHaveProperty("agyCreateSessionId");
+      expect(evidence).not.toHaveProperty("cliDatabaseIdentity");
+      expect(original).toMatchObject({
+        phase: "dispatched",
+        ledger_row_state: "dispatched",
+        settlement_state: "pending",
+        result: null,
+        submitted_intent_snapshot: expect.any(String),
+      });
+      const data = join(root, "private", "backend");
+      const store = new BackendStore(join(data, "agentkib.db"));
+      const session = store.sessions.id("antigravity", native);
+      store.close();
+      const managed = join(data, "codex-managed");
+      await mkdir(managed, { recursive: true });
+      if (independent) {
+        // Preserve the modern target's own origin. The pending legacy row comes
+        // verbatim from the release database, including its frozen snapshot.
+        const destination = privateLedger(false);
+        try {
+          const columns = Object.keys(original);
+          expect(
+            destination
+              .prepare(`INSERT INTO managed_commands(${columns.join(",")})
+              VALUES(${columns.map(() => "?").join(",")})`)
+              .run(...Object.values(original)).changes,
+          ).toBe(1);
+        } finally {
+          destination.close();
+        }
+      } else {
+        await copyFile(fixture, join(managed, "executions.sqlite"));
+      }
+      newPrivateNativeSession(native);
+      const originalFile = await stat(privateTrajectory(native), { bigint: true });
+      const db = privateLedger(false);
+      try {
+        if (fault !== "original" && !independent) {
+          if (fault === "missing") delete evidence.nativeId;
+          else evidence.nativeId = fault === "malformed" ? "?" : randomUUID();
+          expect(
+            db
+              .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+              .run(JSON.stringify(evidence), requestId).changes,
+          ).toBe(1);
+        }
+        expect(
+          db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(requestId),
+        ).toEqual({
+          ...original,
+          evidence:
+            fault === "original" || independent ? original.evidence : JSON.stringify(evidence),
+        });
+      } finally {
+        db.close();
+      }
+      const before = privateClaimRow(requestId);
+      const target = independentSession ?? session;
+      await rediscoverPrivateSession(targetNative ?? native, target, "shallow");
+      const ready = await live(target);
+      const next = randomUUID();
+      const sent = await host.http("/send", {
+        sessionId: target,
+        bootId: host.bootId,
+        requestId: next,
+        expectedRevision: ready.body.revision,
+        text: "Write after upgrading a pending create",
+      });
+      if (independent) {
+        expect(promptFrames().map(({ params }) => params)).toMatchObject([
+          { sessionId: targetNative },
+          { sessionId: targetNative },
+        ]);
+        expect(sent.status).toBe(200);
+        await acp.finish(promptFrames()[1]!);
+      } else {
+        expect(promptFrames()).toHaveLength(0);
+        expect(sent.status).toBe(409);
+        expect(privateClaimRow(next)).toBeUndefined();
+      }
+      expect(privateClaimRow(requestId)).toEqual(before);
+      expect(await stat(privateTrajectory(native), { bigint: true })).toMatchObject({
+        dev: originalFile.dev,
+        ino: originalFile.ino,
+      });
     },
   );
 

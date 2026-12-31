@@ -7,7 +7,7 @@ import {
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { ANTIGRAVITY_NATIVE_ID_PATTERN } from "./antigravity-local-store";
+import { readOriginBindingFrom } from "./create-origin-binding";
 
 function hasTable(database: DatabaseSync, name: string) {
   return (
@@ -38,17 +38,13 @@ function hasDefaultBindingAssociation(
     .get(sessionId, provider, nativeId);
 }
 
-function hasCreateAssociation(
+function hasCreateConflict(
   database: DatabaseSync,
   sessionId: string,
   nativeId: string | null,
-  includeAmbiguous: boolean,
-  mode: "association" | "admission",
   readPhysicalIdentity?: () => string | null,
+  settledRequestId?: string,
 ) {
-  database.function("agy_native_id_valid", { deterministic: true, directOnly: true }, (value) =>
-    Number(typeof value === "string" && ANTIGRAVITY_NATIVE_ID_PATTERN.test(value)),
-  );
   let physicalIdentity: string | null | undefined;
   database.function("agy_current_physical_identity", { directOnly: true }, () => {
     if (physicalIdentity === undefined) physicalIdentity = readPhysicalIdentity?.() ?? null;
@@ -65,14 +61,12 @@ function hasCreateAssociation(
   const snapshot = columns.has("submitted_intent_snapshot")
     ? "CASE WHEN json_valid(submitted_intent_snapshot) THEN submitted_intent_snapshot END"
     : "NULL";
-
   // Compatibility: Legacy command ledgers do not carry a separate settlement state.
-  const unsettled = columns.has("settlement_state")
+  const outstanding = columns.has("settlement_state")
     ? "(phase='dispatched' OR settlement_state='withheld')"
     : "phase='dispatched'";
 
-  // A partial match is counterevidence to using the ordinary default-library path.
-  // Only a lease corroborated by its recorded binding proves a different domain.
+  // A different physical domain requires both the shared lease and its recorded binding.
   const otherDomain = hasTable(database, "managed_bindings")
     ? `EXISTS (
       SELECT 1 FROM managed_bindings shared
@@ -89,70 +83,60 @@ function hasCreateAssociation(
     )`
     : "0";
 
-  // A dispatched create with no valid target is ambiguous. The current file
-  // identity can also link it despite a different native ID in the ledger.
-  // Cold lookup first checks exact keys. Once it resolves a native ID, an absent
-  // physical sample is unproven and cannot establish a different target.
   return !!database
     .prepare(`
       WITH creates AS (
-        SELECT request_id, session_id, phase, ${unsettled} AS unsettled,
+        SELECT request_id, session_id, ${outstanding} AS outstanding,
           CASE WHEN json_valid(evidence) THEN evidence END AS evidence,
           CASE WHEN json_valid(result) THEN result END AS receipt,
           ${snapshot} AS intent
         FROM managed_commands
-      )
-      SELECT 1 FROM creates
-      WHERE (
-        $admission=1 AND unsettled
-        AND (session_id='antigravity-create:' || request_id
-          OR json_extract(intent,'$.source')='antigravity-managed-create')
-        AND NOT (json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain})
-        AND (
-          ($nativeId IS NOT NULL AND NOT (
-            coalesce(json_type(evidence,'$.agyCreateSessionId')='text'
-              AND length(trim(json_extract(evidence,'$.agyCreateSessionId'))) > 0, 0)
-            OR agy_native_id_valid(json_extract(evidence,'$.nativeId'))
-            OR agy_native_id_valid(json_extract(receipt,'$.nativeId'))
-            OR coalesce(json_type(receipt,'$.sessionId')='text'
-              AND length(trim(json_extract(receipt,'$.sessionId'))) > 0, 0)
-          )) OR CASE WHEN json_type(evidence,'$.cliDatabaseIdentity')='text'
-              AND length(json_extract(evidence,'$.cliDatabaseIdentity')) > 0
-            THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), $nativeId IS NOT NULL)
-            ELSE 0 END
-        )
-      ) OR (
-        (session_id GLOB 'antigravity-create:*'
+      ), associations AS (
+        SELECT request_id, json_type(evidence,'$.agyPrivateCreate') IS NOT NULL AS private_create,
+          coalesce(session_id=$sessionId
+            OR json_extract(evidence,'$.agyCreateSessionId')=$sessionId
+            OR json_extract(receipt,'$.sessionId')=$sessionId
+            OR json_extract(evidence,'$.nativeId')=$nativeId COLLATE NOCASE
+            OR json_extract(receipt,'$.nativeId')=$nativeId COLLATE NOCASE
+            OR CASE WHEN $admission=1 AND outstanding AND length(json_extract(evidence,'$.cliDatabaseIdentity'))>0
+              THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), $nativeId IS NOT NULL)
+              ELSE 0 END, 0) AS direct_match,
+          $admission=1 AND outstanding AND $nativeId IS NOT NULL
+            AND (session_id='antigravity-create:' || request_id
+              OR json_extract(intent,'$.source')='antigravity-managed-create')
+            AND NOT coalesce(length(trim(json_extract(evidence,'$.agyCreateSessionId')))>0,0)
+            AND NOT coalesce(length(trim(json_extract(receipt,'$.sessionId')))>0,0)
+            AND NOT coalesce(length(json_extract(evidence,'$.cliDatabaseIdentity'))>0,0)
+            AS unlocated
+        FROM creates
+        WHERE (session_id GLOB 'antigravity-create:*'
           OR json_extract(evidence,'$.agyCreateSessionId')=$sessionId
           OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
           OR (json_extract(evidence,'$.operation')='create'
             AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed')
           OR json_extract(intent,'$.source')='antigravity-managed-create')
-        AND ((json_extract(evidence,'$.agyCreateSessionId')=$sessionId AND (
-            $includeAmbiguous=1 OR unsettled OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
-            OR NOT coalesce(phase='resolved'
-              AND json_extract(receipt,'$.accepted')=1 AND json_extract(receipt,'$.completed')=1
-              AND json_extract(receipt,'$.controlOutcome')='accepted', 0)
-          )) OR (
-            ($includeAmbiguous=1 OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
-              OR (phase IN ('prepared','dispatched') AND $nativeId IS NOT NULL)
-              OR ($admission=1 AND unsettled))
-            AND (session_id=$sessionId OR json_extract(receipt,'$.sessionId')=$sessionId
-              OR json_extract(evidence,'$.nativeId')=$nativeId COLLATE NOCASE
-              OR json_extract(receipt,'$.nativeId')=$nativeId COLLATE NOCASE)
-          ))
         AND NOT (json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain})
-      ) LIMIT 1
+      )
+      SELECT 1 FROM associations
+      WHERE (direct_match OR unlocated)
+        AND ($settledRequestId IS NULL OR private_create
+          OR (direct_match AND request_id<>$settledRequestId))
+      LIMIT 1
     `)
     .get({
       sessionId,
       nativeId,
-      includeAmbiguous: Number(includeAmbiguous),
-      admission: Number(mode === "admission"),
+      admission: Number(readPhysicalIdentity !== undefined),
+      settledRequestId: settledRequestId ?? null,
     });
 }
 
-function hasCreateOrigin(database: DatabaseSync, sessionId: string, nativeId: string | null) {
+function hasCreateOrigin(
+  database: DatabaseSync,
+  sessionId: string,
+  nativeId: string | null,
+  settledRequestId?: string,
+) {
   if (!hasTable(database, "managed_session_origins")) return false;
   const otherDomain = hasTable(database, "managed_bindings")
     ? `EXISTS (
@@ -164,25 +148,21 @@ function hasCreateOrigin(database: DatabaseSync, sessionId: string, nativeId: st
   return !!database
     .prepare(`
       SELECT 1 FROM managed_session_origins origin
-      WHERE origin.session_id=$sessionId
-        OR (origin.native_id=$nativeId COLLATE NOCASE AND NOT ${otherDomain})
+      WHERE ($settledRequestId IS NULL OR origin.create_request_id<>$settledRequestId)
+        AND (origin.session_id=$sessionId
+          OR (origin.native_id=$nativeId COLLATE NOCASE AND NOT ${otherDomain}))
       LIMIT 1
     `)
-    .get({ sessionId, nativeId });
+    .get({ sessionId, nativeId, settledRequestId: settledRequestId ?? null });
 }
 
-function hasPrivateCreateHistory(
-  dataDir: string,
-  sessionId: string,
-  nativeId: string | null,
-  includeAmbiguous: boolean,
-) {
+function hasPrivateCreateHistory(dataDir: string, sessionId: string, nativeId: string | null) {
   return (
     withManagedLedgerReader(
       dataDir,
       (database) =>
-        (includeAmbiguous && hasCreateOrigin(database, sessionId, nativeId)) ||
-        hasCreateAssociation(database, sessionId, nativeId, includeAmbiguous, "association"),
+        hasCreateOrigin(database, sessionId, nativeId) ||
+        hasCreateConflict(database, sessionId, nativeId),
       "no-wait",
     ) === true
   );
@@ -193,7 +173,7 @@ export function needsPrivateCreateProof(dataDir: string, binding?: ManagedBindin
   return (
     binding?.storageScope === "provider-default" &&
     (!!binding.originRequestId ||
-      hasPrivateCreateHistory(dataDir, binding.sessionId, binding.nativeId, true))
+      hasPrivateCreateHistory(dataDir, binding.sessionId, binding.nativeId))
   );
 }
 
@@ -205,22 +185,40 @@ export function assertNoUnboundPrivateCreate(
   privateFacility: boolean,
   readPhysicalIdentity: () => string | null,
 ) {
-  // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
-  // Direct private or outstanding evidence still fences those targets.
   const native = nativeId ?? null;
   const conflict = withManagedLedgerReader(
     dataDir,
-    (database) =>
-      hasDefaultBindingAssociation(database, sessionId, native, "antigravity", "optional") ||
-      (privateFacility && hasCreateOrigin(database, sessionId, native)) ||
-      hasCreateAssociation(
-        database,
-        sessionId,
-        native,
-        privateFacility,
-        "admission",
-        readPhysicalIdentity,
-      ),
+    (database) => {
+      database.exec("BEGIN");
+      try {
+        if (hasDefaultBindingAssociation(database, sessionId, native, "antigravity", "optional"))
+          return true;
+        let sampledIdentity: string | null | undefined;
+        const physicalIdentity = () => {
+          if (sampledIdentity === undefined) sampledIdentity = readPhysicalIdentity();
+          return sampledIdentity;
+        };
+        // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
+        const origin =
+          !privateFacility && hasTable(database, "managed_session_origins")
+            ? readOriginBindingFrom(database, sessionId)
+            : undefined;
+        if (
+          origin &&
+          (origin.claimFailureFields.length > 0 ||
+            (native &&
+              (origin.nativeId !== native || origin.cliDatabaseIdentity !== physicalIdentity())))
+        )
+          return true;
+        const settledRequestId = origin?.createRequestId;
+        return (
+          hasCreateOrigin(database, sessionId, native, settledRequestId) ||
+          hasCreateConflict(database, sessionId, native, physicalIdentity, settledRequestId)
+        );
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    },
     "no-wait",
   );
   if (conflict) throw new AcpUndispatchedError("control-outcome-unconfirmed");
@@ -239,7 +237,7 @@ export function assertNewPrivateCreateIdentity(
   if (
     hasDefaultBindingAssociation(database, sessionId, nativeId, provider, "required") ||
     hasCreateOrigin(database, sessionId, nativeId) ||
-    hasCreateAssociation(database, sessionId, nativeId, true, "admission", () => physicalIdentity)
+    hasCreateConflict(database, sessionId, nativeId, () => physicalIdentity)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

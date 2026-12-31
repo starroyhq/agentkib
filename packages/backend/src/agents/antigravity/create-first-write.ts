@@ -12,7 +12,7 @@ import {
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
-import { readOriginBindingFrom } from "./continuation-eligibility";
+import { readOriginBindingFrom } from "./create-origin-binding";
 import { assertNewPrivateCreateIdentity } from "./private-create-ledger";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";

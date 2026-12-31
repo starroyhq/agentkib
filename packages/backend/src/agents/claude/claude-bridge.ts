@@ -3,7 +3,7 @@ import {
   assertBridgeSnapshot,
   observeToolsOnlyEvent,
   observeLeadSelfTurn,
-  observeTerminalLeadQuota,
+  observeLeadQuota,
   verifyToolsOnlyLease,
   type Connection,
   type ClaudeTerminalHandoverSource,
@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { nextReportOfferAt, trackReportRecovery } from "../../report-delivery";
+import { nextReportOfferAt } from "../../report-delivery";
 import {
   CLAUDE_BRIDGE_CLI_VERSION,
   CLAUDE_BRIDGE_PATHS,
@@ -2620,7 +2620,7 @@ export class ClaudeBridge {
         this.#holdsConnectionLease(sessionId, connection, clock);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
-        const { leadReportsPaused } = input;
+        const { leadReportsPaused: quotaPaused } = input;
         const firstLeadPoll = connection.leadOnly && input.leadTools && !connection.leadTools;
         if (connection.pollActive) throw new Error("bridge-poll-already-active");
         if (input.leadTools !== undefined && this.options.lead)
@@ -2684,24 +2684,7 @@ export class ClaudeBridge {
         };
         connection.pollActive = true;
         try {
-          const quotaLead = this.options.lead;
-          if (
-            connection.leadTools &&
-            leadReportsPaused !== undefined &&
-            quotaLead?.tools(sessionId)
-          ) {
-            const previous = connection.leadReportsPaused;
-            const observe = (source: NonNullable<Connection["leadQuota"]>) =>
-              quotaLead.reportUsageObserved
-                ? quotaLead.reportUsageObserved(sessionId, source)
-                : previous === source.paused
-                  ? undefined
-                  : quotaLead.reportPauseChanged?.(sessionId, source.paused);
-            trackReportRecovery(
-              connection,
-              observeTerminalLeadQuota(connection, leadReportsPaused, currentLease, observe),
-            );
-          }
+          observeLeadQuota(this.options.lead, sessionId, connection, quotaPaused, currentLease);
           const now = Date.now();
           const nextReportAt =
             connection.leadReportsPaused || !connection.leadTools

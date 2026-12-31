@@ -12,6 +12,7 @@ import type { QueuedReport } from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
 import type { TerminalUsageObservation } from "../../orchestration/lead-usage-cycles";
+import { trackReportRecovery } from "../../report-delivery";
 
 export type Connection = {
   identity: ClaudeBridgeIdentity;
@@ -42,8 +43,29 @@ export type Connection = {
   returnedReports?: boolean;
   leadOnly?: VerifyClaudeTerminalLead;
 };
+export function observeLeadQuota(
+  lead: BridgeLead | undefined,
+  sessionId: string,
+  connection: Connection,
+  paused: boolean | undefined,
+  currentLease: TerminalUsageObservation["current"],
+): void {
+  if (!connection.leadTools || paused === undefined || !lead?.tools(sessionId)) return;
+  const previous = connection.leadReportsPaused;
+  trackReportRecovery(
+    connection,
+    recordTerminalLeadQuota(connection, paused, currentLease, (source) =>
+      lead.reportUsageObserved
+        ? lead.reportUsageObserved(sessionId, source)
+        : previous === source.paused
+          ? undefined
+          : lead.reportPauseChanged?.(sessionId, source.paused),
+    ),
+  );
+}
+
 /** Keep the observation through a refused/failed pause write so the previous cycle stays retired. */
-export function observeTerminalLeadQuota(
+function recordTerminalLeadQuota(
   connection: Connection,
   paused: boolean,
   currentLease: TerminalUsageObservation["current"],

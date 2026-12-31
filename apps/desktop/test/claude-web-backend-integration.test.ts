@@ -79,6 +79,7 @@ import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { LeadUsageCycles } from "../../../packages/backend/src/orchestration/lead-usage-cycles";
 import { WorkerAdmissionObservation } from "../../../packages/backend/src/orchestration/worker-admission-observation";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
@@ -4592,6 +4593,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               "ends a newer cycle",
               "reconnects",
               reports ? "reconnects before delivery" : "expires before commit",
+              ...(!reports ? ["retries after a busy write"] : []),
             ] as const
           ).map((order) => ({ reports, order })),
         ),
@@ -4693,11 +4695,45 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 return result;
               })
             : undefined;
+        const busy = order === "retries after a busy write";
+        let readiness = false;
+        let busyWrites = 0;
+        const allow = LeadUsageCycles.prototype.allow;
+        const trackReadiness = busy
+          ? vi.spyOn(LeadUsageCycles.prototype, "allow").mockImplementation(function (
+              this: LeadUsageCycles,
+              ...args
+            ) {
+              readiness = true;
+              try {
+                return allow.apply(this, args);
+              } finally {
+                readiness = false;
+              }
+            })
+          : undefined;
+        const exec = DatabaseSync.prototype.exec;
+        const failFirstWrite = busy
+          ? vi
+              .spyOn(DatabaseSync.prototype, "exec")
+              .mockImplementation(function (this: DatabaseSync, sql) {
+                if (readiness && busyWrites === 0 && sql === "BEGIN IMMEDIATE") {
+                  busyWrites += 1;
+                  throw Object.assign(new Error("database is locked"), {
+                    code: "ERR_SQLITE_ERROR",
+                    errcode: 5,
+                  });
+                }
+                return exec.call(this, sql);
+              })
+          : undefined;
+        let orchestration: OrchestrationService | undefined;
         const realLimitEnded = OrchestrationService.prototype.limitEnded;
         const ended = vi
           .spyOn(OrchestrationService.prototype, "limitEnded")
           .mockImplementation(function (this: OrchestrationService, ...args) {
             if (args[0] !== sessionId) return realLimitEnded.apply(this, args);
+            orchestration = this;
             if (order === "reconnects before delivery") {
               const send = this.sendReport;
               const delivery = vi
@@ -4763,6 +4799,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           }
           release.resolve();
           await Promise.all(scans);
+          if (busy) {
+            expect(busyWrites).toBe(1);
+            expect(read()).toMatchObject({ paused: true, reason: "usage-limit" });
+            expect((await poll(false)).status).toBe(200);
+            expect(scans).toHaveLength(1);
+            if (!orchestration) throw new Error("Missing orchestration service");
+            await orchestration.catchUp();
+            expect(observed).toBeGreaterThanOrEqual(2);
+          }
           if (order === "reconnects before delivery") {
             await beforeDelivery.promise;
             await terminal.reconnect();
@@ -4778,12 +4823,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           restoreDelivery?.();
           clock?.mockRestore();
           writes?.mockRestore();
+          failFirstWrite?.mockRestore();
+          trackReadiness?.mockRestore();
           supervision.mockRestore();
           ended.mockRestore();
         }
 
         if (order === "ends a newer cycle") expect(observed).toBeGreaterThanOrEqual(2);
-        const shouldResume = order === "ends" || order === "ends a newer cycle";
+        const shouldResume = busy || order === "ends" || order === "ends a newer cycle";
         expect(read()).toMatchObject({
           paused: !shouldResume,
           reason: shouldResume ? null : "usage-limit",

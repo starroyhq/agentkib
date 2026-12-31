@@ -929,11 +929,8 @@ export class OrchestrationService {
     this.#usageCycles.invalidate(sessionId);
     this.workerAdmission.reset(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
-    if (recheckQuota)
-      void this.#checkReportRecovery(sessionId, this.#usageCycles.peekEnded(sessionId)).catch(
-        () => undefined,
-      );
-    else this.#kickReports(sessionId, Date.now(), true);
+    if (recheckQuota) void this.#checkReportRecovery(sessionId, undefined).catch(() => undefined);
+    else this.#kickReports(sessionId, Date.now(), "manual");
     this.#kickReviews();
     return committed ?? this.registry.get(sessionId)!;
   }
@@ -987,7 +984,7 @@ export class OrchestrationService {
     }
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       if (!source && !this.#usageCycles.hasTerminal(sessionId))
-        this.#kickReports(sessionId, Date.now(), false, true);
+        this.#kickReports(sessionId, Date.now(), "limit-ended");
       return;
     }
     return this.#usageCycles
@@ -1645,12 +1642,13 @@ export class OrchestrationService {
     }
   }
 
-  #releaseUsageHold(id: string, proof: UsageRecovery, allowManualUsage = false): void {
-    if (this.#closed || !this.#enabledLead(id)) return;
+  #releaseUsageHold(id: string, proof: UsageRecovery, allowManualUsage = false): boolean {
+    if (this.#closed || !this.#enabledLead(id)) return false;
     const ready = this.#usageCycles.allow(proof, allowManualUsage, (lead) =>
       this.#sortUsageReports(lead),
     );
     if (ready && this.#usageCycles.ready(id) === ready) this.#kickReports(id);
+    return !!ready;
   }
   #sortUsageReports(lead: Lead): void {
     orderLeadReportDraft(
@@ -1694,12 +1692,7 @@ export class OrchestrationService {
     wake: (id) => this.#kickReports(id),
   });
 
-  #kickReports(
-    leadId: string,
-    now = Date.now(),
-    allowManualUsage = false,
-    retryUsageReports = allowManualUsage,
-  ): void {
+  #kickReports(leadId: string, now = Date.now(), retry?: "manual" | "limit-ended"): void {
     if (this.#closed || this.#reportPumps.busy(leadId) || !this.#enabledLead(leadId)) return;
     const lead = this.registry.get(leadId);
     if (!lead || lead.reason === "authorization-changed") return;
@@ -1707,17 +1700,14 @@ export class OrchestrationService {
     if (!lead.reportDeliveries?.some((report) => this.#enabledReport(lead, report)))
       return this.#finishUsageHold(leadId, ready);
     this.#reportPumps.start(leadId);
-    void this.#drainReports(leadId, now, allowManualUsage, ready, retryUsageReports).catch(
-      () => undefined,
-    );
+    void this.#drainReports(leadId, now, ready, retry).catch(() => undefined);
   }
 
   async #drainReports(
     leadId: string,
     now: number,
-    allowManualUsage: boolean,
     ready: UsageReadiness | undefined,
-    retryUsageReports: boolean,
+    retry?: "manual" | "limit-ended",
   ): Promise<void> {
     const currentRecovery = () => !!ready && this.#usageCycles.ready(leadId) === ready;
     try {
@@ -1742,7 +1732,7 @@ export class OrchestrationService {
         this.#reportWake.schedule(leadId, window);
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
-          usageReady: !!ready || retryUsageReports,
+          usageReady: !!ready || retry !== undefined,
           regular: leadReportPauseAllows(lead, {}, !!ready),
           enabled: (entry) => this.#enabledReport(lead, entry),
           upgrading: (lane) =>
@@ -1786,7 +1776,7 @@ export class OrchestrationService {
         const usageHold = () =>
           leadReportUsageHold(
             this.leadLimited(leadId),
-            (allowManualUsage && !this.registry.pauseReason(leadId)) ||
+            (retry === "manual" && !this.registry.pauseReason(leadId)) ||
               (currentRecovery() && ready?.allowManualUsage),
           );
         const canSend = () => {

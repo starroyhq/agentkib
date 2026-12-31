@@ -88,7 +88,7 @@ export class LeadUsageCycles {
     host: OrchestrationService,
     holds: Map<string, LeadUsageHold>,
     readLive: () => Promise<Record<string, unknown> | null>,
-    release: (proof: UsageRecovery, manual?: boolean) => void,
+    release: (proof: UsageRecovery, manual?: boolean) => boolean,
   ): Promise<void> {
     if (!lead || lead.reason !== "usage-limit") return;
     const id = lead.sessionId;
@@ -100,8 +100,8 @@ export class LeadUsageCycles {
       if (!proof) return;
     }
     const hold = holds.get(id);
-    if (!needsColdCodexProof(host.lanes, id, hold) && this.takeEnded(id, proof)) {
-      release(proof);
+    if (!needsColdCodexProof(host.lanes, id, hold) && this.peekEnded(id) === proof) {
+      if (release(proof) && this.peekEnded(id) === proof) this.#ended.delete(id);
       return;
     }
     // Only this connection's positive recovery observation can reopen a terminal hold.
@@ -139,12 +139,6 @@ export class LeadUsageCycles {
 
   peekEnded(id: string) {
     return this.#ended.get(id);
-  }
-
-  takeEnded(id: string, recovery: UsageRecovery): boolean {
-    if (this.#ended.get(id) !== recovery || !this.valid(recovery)) return false;
-    this.#ended.delete(id);
-    return true;
   }
 
   capture(id: string, source?: TerminalUsageObservation): UsageRecovery | undefined {

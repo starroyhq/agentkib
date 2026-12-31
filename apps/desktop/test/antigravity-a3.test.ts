@@ -65,6 +65,7 @@ import { PROJECT_AGENT_LOCAL_OWNER } from "../../../packages/backend/src/orchest
 import { rememberWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import { projectLocalWorkerRecovery } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
+import { defaultLeadScope } from "../../../packages/backend/src/orchestration/lead-scope";
 import { leadReportAttemptId } from "../../../packages/backend/src/orchestration/lead-report-identities";
 import { reportFailure } from "../../../packages/backend/src/report-delivery";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -514,6 +515,36 @@ async function fixture(
           workers: [workerId],
         });
       },
+      restoreLegacyAssignment() {
+        // Model a lane already persisted before M2. Its unbound session still has to
+        // pass the production dispatch, attachment and writer checks on every action.
+        orchestration.registry.registerWorkers(
+          leadId,
+          () => [
+            {
+              id: randomUUID(),
+              name: "worker-1",
+              sessionId: workerId,
+              agent: "antigravity",
+              workspaceId,
+              policyId: null,
+              title: null,
+              createdAt: new Date().toISOString(),
+              reportedTurns: [],
+              lastReport: null,
+            },
+          ],
+          null,
+          () => ({
+            sessionId: leadId,
+            deviceId,
+            createdAt: new Date().toISOString(),
+            paused: false,
+            reason: null,
+            scope: defaultLeadScope([workspaceId]),
+          }),
+        );
+      },
     };
   };
   return {
@@ -680,6 +711,7 @@ it.each([
   "shows the stoppable Worker turn after a person's %s despite a %s (reply prefix %j)",
   async (evidence, prior, firstChunk?: string) => {
     const f = await fixture({ offlineLead: true });
+    registerAssignableWorker(f);
     const run = f.makeRuntime("admission-person-turn");
     const { orchestration } = run;
     const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
@@ -875,6 +907,7 @@ it.each(["old attempt", "removed and reassigned"] as const)(
   "keeps the current Worker admission refusal despite native activity from %s",
   async (previous) => {
     const f = await fixture({ offlineLead: true });
+    registerAssignableWorker(f);
     const run = f.makeRuntime("admission-previous-turn");
     const { orchestration } = run;
     const provider = run.web.antigravitySessionProvider() as AntigravitySessionProvider;
@@ -1378,7 +1411,7 @@ it("does not lend a queue owner's full access to another device's replacement in
 describe("Antigravity Worker assignment", () => {
   const readOnly = "antigravity-acp-disabled";
 
-  async function nativeWorker() {
+  async function nativeWorker(bound = true) {
     const workerRef = randomUUID();
     const f = await fixture({ offlineLead: true, workerRef });
     f.trajectory.mockRestore();
@@ -1388,6 +1421,7 @@ describe("Antigravity Worker assignment", () => {
     await mkdir(ide, { recursive: true });
     await writeFile(join(cli, `${workerRef}.db`), "CLI");
     const addIde = () => writeFile(join(ide, `${workerRef}.pb`), "IDE");
+    if (bound) registerAssignableWorker(f);
     const run = f.makeRuntime("assignment");
     const options = () => run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]);
     return { f, run, addIde, options };
@@ -1406,9 +1440,23 @@ describe("Antigravity Worker assignment", () => {
     });
   });
 
+  it.each(["missing", "compat-default"] as const)(
+    "rejects a new Worker assignment with %s binding without starting ACP",
+    async (binding) => {
+      const { f, options, run } = await nativeWorker(false);
+      if (binding === "compat-default") registerDefaultWorker(f);
+
+      await expect(run.assign()).rejects.toThrow("session-unavailable");
+      expect(run.orchestration.status(f.leadId)).toBeNull();
+      expect(await options()).toMatchObject({
+        candidates: [{ sessionId: f.workerId, reason: "session-unavailable" }],
+      });
+      expect(f.wire).toEqual([]);
+    },
+  );
+
   it("keeps an unknown worker_send from the production entry after a claim-id mutation", async () => {
     const { f, run } = await nativeWorker();
-    registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
     const claim = vi
@@ -1427,7 +1475,6 @@ describe("Antigravity Worker assignment", () => {
 
   it("retains unknown dispatch debt beyond the production history limit", async () => {
     const { f, run } = await nativeWorker();
-    registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
     const claim = vi
@@ -1468,7 +1515,6 @@ describe("Antigravity Worker assignment", () => {
 
   it("keeps a production worker_read unknown when reconciled identity is incomplete", async () => {
     const { f, run } = await nativeWorker();
-    registerDefaultWorker(f);
     await run.assign();
     const realClaimManagedCommand = managedLedger.claimManagedCommand;
     const claim = vi
@@ -1590,9 +1636,9 @@ describe("Antigravity Worker assignment", () => {
   it.each([false, true])(
     "only lets the original unbound turn stop after IDE history appears (bound=%s)",
     async (bound) => {
-      const { f, run, addIde } = await nativeWorker();
-      if (bound) registerDefaultWorker(f);
-      await run.assign();
+      const { f, run, addIde } = await nativeWorker(bound);
+      if (bound) await run.assign();
+      else run.restoreLegacyAssignment();
       const overview = () => run.orchestration.overview(f.leadId, workspaceId);
       await expect(
         run.invoke("worker_send", { ...worker, text: "Original" }),
@@ -1639,9 +1685,11 @@ describe("Antigravity Worker assignment", () => {
   it("does not extend the original stop to another turn, an unknown outcome or a disabled policy", async () => {
     let revision: number | undefined = 0;
     vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockImplementation(() => revision);
-    const { f, run, addIde } = await nativeWorker();
-    await run.assign();
-    await run.invoke("worker_send", { ...worker, text: "Original" });
+    const { f, run, addIde } = await nativeWorker(false);
+    run.restoreLegacyAssignment();
+    expect(await run.invoke("worker_send", { ...worker, text: "Original" })).toMatchObject({
+      accepted: true,
+    });
     const peer = f.peers[0]!;
     const prompt = await peer.prompt();
     await addIde();
@@ -1694,13 +1742,16 @@ it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () =
   expect(f.peers).toHaveLength(0);
 });
 
-it.each(["healthy native lookup", "transient native lookup failure"] as const)(
-  "sends once from a newly assigned Codex Lead with %s",
-  async (lookup) => {
+it.each(["new managed assignment", "restored lane with transient directory failure"] as const)(
+  "sends once from a Codex Lead with a %s",
+  async (scenario) => {
     const f = await fixture({ offlineLead: true });
     const { list, listing } = f.useNativeResolution();
     const run = f.makeRuntime("step6");
-    await run.assign();
+    if (scenario === "new managed assignment") {
+      registerAssignableWorker(f);
+      await run.assign();
+    } else run.restoreLegacyAssignment();
     await run.web.sessionProviderSettingsState({
       operation: "settings-state",
       sessionId: f.workerId,
@@ -1708,7 +1759,7 @@ it.each(["healthy native lookup", "transient native lookup failure"] as const)(
     expect(await run.invoke("worker_list", {})).toMatchObject({
       workers: [{ worker: "worker-1", agent: "antigravity", status: "idle" }],
     });
-    if (lookup === "transient native lookup failure") {
+    if (scenario === "restored lane with transient directory failure") {
       let readingEligibility = false;
       const refusal = run.web.antigravityWorkerRefusal.bind(run.web);
       vi.spyOn(run.web, "antigravityWorkerRefusal").mockImplementation(async (id, live) => {
@@ -1739,7 +1790,7 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
     const f = await fixture({ offlineLead: true });
     const { list } = f.useNativeResolution();
     const run = f.makeRuntime("step6-directory");
-    await run.assign();
+    run.restoreLegacyAssignment();
     list.mockClear();
     if (result === "unavailable") list.mockRejectedValue(new Error("private native response"));
     else
@@ -1802,7 +1853,11 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
   },
 );
 
-function registerDefaultWorker(f: Awaited<ReturnType<typeof fixture>>, hostId?: string) {
+function registerDefaultWorker(
+  f: Awaited<ReturnType<typeof fixture>>,
+  hostId?: string,
+  ownershipMode: "agentkib-managed" | "compat-default" = "compat-default",
+) {
   const workspace = f.store.workspacePath(workspaceId);
   f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", workspace, f.workerId);
   const binding = {
@@ -1815,10 +1870,14 @@ function registerDefaultWorker(f: Awaited<ReturnType<typeof fixture>>, hostId?: 
     verifiedCwd: workspace,
     hostId: hostId ?? managedBindingHostId(f.store.sessions.identitySalt()),
     storageScope: "provider-default" as const,
-    ownershipMode: "compat-default" as const,
+    ownershipMode,
   };
   expect(registerManagedBinding(f.root, binding).status).toBe("created");
   return binding;
+}
+
+function registerAssignableWorker(f: Awaited<ReturnType<typeof fixture>>) {
+  return registerDefaultWorker(f, undefined, "agentkib-managed");
 }
 
 it.each([
@@ -1857,7 +1916,7 @@ it.each([
 it("resumes the bound default Worker without listing, holding its lease until the runner closes", async () => {
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
-  registerDefaultWorker(f);
+  registerAssignableWorker(f);
   directory.setListing(() => []);
   const run = f.makeRuntime("bound-worker");
   await run.assign();
@@ -1887,10 +1946,11 @@ it.each(["bound", "unbound", "resume refused"] as const)(
     if (scenario === "unbound") f.useNativeResolution();
     else {
       await f.useDirectoryPeer();
-      registerDefaultWorker(f);
+      registerAssignableWorker(f);
     }
     const run = f.makeRuntime("default-frame-evidence");
-    await run.assign();
+    if (scenario === "unbound") run.restoreLegacyAssignment();
+    else await run.assign();
     const rejected = scenario === "resume refused";
     if (rejected) f.refuseResume({ code: -32002, message: "private resume failure" });
     const diagnostics = startLocalRuntimeDiagnostics(f.root);
@@ -2325,7 +2385,8 @@ it.each([
 ])("preserves the original binding if deletion meets %s", async (fence) => {
   const f = await fixture({ offlineLead: true });
   await f.useDirectoryPeer();
-  const binding = registerDefaultWorker(f);
+  const binding =
+    fence === "unsettled-worker-task" ? registerAssignableWorker(f) : registerDefaultWorker(f);
   const run = f.makeRuntime(`bound-delete-${fence}`);
   let release: (() => void) | undefined;
   if (fence === "active-turn") {
@@ -2401,7 +2462,7 @@ it.each([
 it("does not hand the lease to another runtime before the old ACP exit is confirmed", async () => {
   const f = await fixture({ offlineLead: true });
   await f.useDirectoryPeer();
-  registerDefaultWorker(f);
+  registerAssignableWorker(f);
   const first = f.makeRuntime("bound-worker-first");
   const second = f.makeRuntime("bound-worker-second");
   await first.assign();
@@ -2447,7 +2508,7 @@ it("does not hand the lease to another runtime before the old ACP exit is confir
 it("refuses bound cold attachment while another runtime holds the session lease", async () => {
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
-  registerDefaultWorker(f);
+  registerAssignableWorker(f);
   const run = f.makeRuntime("bound-worker-busy");
   await run.assign();
   const release = acquireManagedSessionLease(f.root, f.workerId);
@@ -2469,13 +2530,14 @@ it.each(["retired", "other-host", "changed-registration", "removed-registration"
   async (change) => {
     const f = await fixture({ offlineLead: true });
     const directory = await f.useDirectoryPeer();
-    const binding = registerDefaultWorker(
-      f,
-      change === "other-host" ? "different-host" : undefined,
-    );
+    const changesRegistration =
+      change === "changed-registration" || change === "removed-registration";
+    const binding = changesRegistration
+      ? registerAssignableWorker(f)
+      : registerDefaultWorker(f, change === "other-host" ? "different-host" : undefined);
     if (change === "retired") retireManagedBinding(f.root, binding);
     const run = f.makeRuntime("bound-worker-rejected");
-    if (change !== "other-host" && change !== "retired") {
+    if (changesRegistration) {
       await run.assign();
       if (change === "changed-registration")
         f.store.sql.run("UPDATE workspaces SET canonical_path=? WHERE id=?", f.root, workspaceId);
@@ -2493,7 +2555,7 @@ it.each(["retired", "other-host", "changed-registration", "removed-registration"
 it("checks the bound database version at the native resume write", async () => {
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
-  registerDefaultWorker(f);
+  registerAssignableWorker(f);
   const run = f.makeRuntime("bound-worker-before-resume");
   await run.assign();
   const resume = AntigravityAcp.prototype.resumeSession;
@@ -2520,7 +2582,7 @@ it("checks the bound database version at the native resume write", async () => {
 it("refuses a bound Worker before prompt if its binding retires during attachment", async () => {
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
-  const binding = registerDefaultWorker(f);
+  const binding = registerAssignableWorker(f);
   const run = f.makeRuntime("bound-worker-mid-attach");
   await run.assign();
   f.afterNextAttachment(() => {
@@ -2540,7 +2602,7 @@ it("lists twice for cold Worker dispatch, then sends again on the resident witho
   const f = await fixture({ offlineLead: true });
   const directory = await f.useDirectoryPeer();
   const run = f.makeRuntime("worker-native-directory");
-  await run.assign();
+  run.restoreLegacyAssignment();
   const before = directory.frames().length;
 
   const first = await run.invoke("worker_send", { ...worker, text: "Cold send" });
@@ -2582,7 +2644,7 @@ it.each([
     const f = await fixture({ offlineLead: true });
     const { list } = f.useNativeResolution();
     const run = f.makeRuntime("worker-directory-changed");
-    await run.assign();
+    run.restoreLegacyAssignment();
     await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
     const resident = f.peer("test-worker");
     list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
@@ -2624,7 +2686,7 @@ it.each(["missing", "present"] as const)(
         appIde: null,
       }));
     });
-    await run.assign();
+    run.restoreLegacyAssignment();
     await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
     const resident = f.peer("test-worker");
     list
@@ -2693,7 +2755,7 @@ it.each([
     const f = await fixture({ offlineLead: true });
     const directory = await f.useDirectoryPeer();
     const run = f.makeRuntime("worker-cold-local-check");
-    await run.assign();
+    run.restoreLegacyAssignment();
     const before = directory.frames().length;
     let bindingCheck: Promise<unknown> | undefined;
     if (change === "policy") {
@@ -2745,6 +2807,7 @@ it.each([
 it("refuses a resident prompt if the registered workspace changes at the native write boundary", async () => {
   const f = await fixture({ offlineLead: true });
   const { list } = f.useNativeResolution();
+  registerAssignableWorker(f);
   const run = f.makeRuntime("resident-write-binding-change");
   await run.assign();
   await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
@@ -2774,7 +2837,7 @@ it("refuses before the prompt when the same listing failure happens during dispa
   const run = f.makeRuntime("step6-dispatch-directory", async () => {
     list.mockRejectedValue(new Error("antigravity-cli-unavailable"));
   });
-  await run.assign();
+  run.restoreLegacyAssignment();
   list.mockClear();
   const refusal = await run.invoke("worker_send", { ...worker, text: "Must not reach ACP" });
   expect(refusal).toMatchObject({
@@ -2790,6 +2853,7 @@ it("refuses before the prompt when the same listing failure happens during dispa
 it("checks for a newly opened App again after the next task passes eligibility", async () => {
   const f = await fixture({ offlineLead: true });
   const { list } = f.useNativeResolution();
+  registerAssignableWorker(f);
   const run = f.makeRuntime("step6-late-app", async () => {
     f.outsideWriter.mockImplementation(async (fresh) => (fresh ? "session-open-elsewhere" : null));
   });
@@ -2833,7 +2897,7 @@ it("checks for a newly opened App again after the next task passes eligibility",
   expect(recentAntigravityAdmissions.filter(({ stage }) => stage === "binding-evidence")).toEqual(
     expect.arrayContaining(
       ["initial-live", "eligibility", "dispatch-check"].map((check) =>
-        expect.objectContaining({ check, result: "missing" }),
+        expect.objectContaining({ check, result: "verified" }),
       ),
     ),
   );
@@ -2953,6 +3017,7 @@ it("lets a Worker finish and report once when the App opens, but refuses the nex
       delivered.resolve(report);
       return false;
     });
+  registerAssignableWorker(f);
   const run = f.makeRuntime("external-app");
   await run.assign();
   const first = await run.invoke("worker_send", { ...worker, text: "First" });
@@ -3002,6 +3067,7 @@ it("delivers the terminal report after delayed history, when the Worker can acce
     historyStarted.resolve();
     return history.promise;
   });
+  registerAssignableWorker(f);
   const run = f.makeRuntime("delayed-history");
   await run.assign();
   const first = await run.invoke("worker_send", { ...worker, text: "First task" });
@@ -3053,6 +3119,7 @@ it("reports the observed terminal once when history recovery reaches its deadlin
     historyStarted.resolve();
     return history.promise;
   });
+  registerAssignableWorker(f);
   const run = f.makeRuntime("history-deadline");
   await run.assign();
   const first = await run.invoke("worker_send", { ...worker, text: "Complete before timeout" });
@@ -3220,6 +3287,7 @@ describe("Antigravity A3 over isolated ACP", () => {
   });
   it("keeps a persisted shallow restart lease fenced through the real worker scan", async () => {
     const f = await fixture({ offlineLead: true });
+    registerAssignableWorker(f);
     const run = f.makeRuntime("shallow-recovery-scan");
     await run.assign();
     f.environment.AGENTKIB_ANTIGRAVITY_SUPPORT = "shallow";
@@ -4934,6 +5002,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("invalidates the old settings revision when assignment and release happen between reads", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const run = f.makeRuntime("settings-role-roundtrip");
     const settings = await run.web.sessionProviderSettingsState({
       operation: "settings-state",
@@ -5297,6 +5366,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     "removed option before native write",
   ])("revalidates the assembled settings scope across %s", async (change) => {
     const f = await fixture(change === "Worker assignment");
+    if (change === "Worker assignment") registerAssignableWorker(f);
     const run = f.makeRuntime("settings-admission");
     const readSettings = () =>
       run.web.sessionProviderSettingsState({
@@ -5416,6 +5486,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     "dispatches a Worker task once after a %s emits multiple revisions",
     async (scenario) => {
       const f = await fixture(true);
+      registerAssignableWorker(f);
       const run = f.makeRuntime(scenario);
       await run.assign();
       const warm = scenario === "warm reload";
@@ -5518,6 +5589,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("does not adopt another control's revision after opening a Worker attachment", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const run = f.makeRuntime("competing-setting");
     await run.assign();
     const beforePrompt = Promise.withResolvers<void>();
@@ -5572,6 +5644,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       });
       await next;
     });
+    registerAssignableWorker(f);
     await run.assign();
     await run.web.sessionProviderSettingsState({
       operation: "settings-state",
@@ -5590,6 +5663,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("uses only the designated lead tools after switching an ordinary connection, without writing on assignment", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const run = f.makeRuntime("before-switch");
     const initial = await run.direct(f.leadId, "send", { text: "Ordinary turn" });
     expect(initial).toMatchObject({ accepted: true });
@@ -5606,7 +5680,9 @@ describe("Antigravity A3 over isolated ACP", () => {
     f.outsideWriter.mockResolvedValue("session-open-elsewhere");
     const blocked = await run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]);
     expect(blocked).toMatchObject({
-      candidates: [{ eligibility: { availability: { available: false } } }],
+      candidates: [
+        { eligibility: { availability: { available: false, reason: "session-open-elsewhere" } } },
+      ],
     });
     expect(f.peers).toHaveLength(1);
     f.outsideWriter.mockResolvedValue(null);
@@ -5645,6 +5721,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("rechecks delegated approval at the native write and never answers one approval twice", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const run = f.makeRuntime("approval");
     await run.assign();
     await run.orchestration.update({
@@ -5710,6 +5787,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("cancels only its original turn, then dispatches queued Worker inputs and delivers reports in order", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const run = f.makeRuntime("queue");
     await run.assign();
     const first = await run.invoke("worker_send", { ...worker, text: "Before cancel" });
@@ -5797,6 +5875,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("keeps an unconfirmed command scoped to its original receipt across runtime restart", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const before = f.makeRuntime("failed-transport");
     await before.assign();
     const nativePrompt = AntigravityAcp.prototype.prompt;
@@ -5834,6 +5913,7 @@ describe("Antigravity A3 over isolated ACP", () => {
 
   it("delivers a recorded terminal report once after a runtime restart", async () => {
     const f = await fixture(true);
+    registerAssignableWorker(f);
     const before = f.makeRuntime("recorded-result");
     await before.assign();
     const task = await before.invoke("worker_send", { ...worker, text: "Complete before closing" });
@@ -5880,6 +5960,7 @@ describe("Antigravity A3 over isolated ACP", () => {
           return history.promise;
         })
         .mockResolvedValue(handoffFixture());
+      registerAssignableWorker(f);
       const before = f.makeRuntime("started-without-result");
       await before.assign();
       const text = "Started but has no terminal evidence";

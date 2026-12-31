@@ -1486,15 +1486,15 @@ describe("Web NewSessionComposer", () => {
       },
     });
     const user = userEvent.setup();
-    expect(
-      screen.queryByRole("button", { name: /select model: candidate-a/i }),
-    ).not.toBeInTheDocument();
-    await user.click(await screen.findByRole("button", { name: /select model/i }));
+    await user.click(await screen.findByRole("button", { name: modelCopy.modelSettings }));
+    const overview = await screen.findByRole("dialog", { name: modelCopy.modelSettings });
+    await user.click(within(overview).getByRole("button", { name: modelCopy.chooseModel }));
     const candidate = await screen.findByRole("button", {
       name: /candidate-b.*account access checked on use/i,
     });
     expect(screen.getByRole("button", { name: "denied" })).toBeDisabled();
     await user.click(candidate);
+    await user.keyboard("{Escape}");
     expect(client.managedAction).not.toHaveBeenCalled();
     await write("Use the model I chose");
     await user.click(send());

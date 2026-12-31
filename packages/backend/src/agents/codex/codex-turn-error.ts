@@ -23,6 +23,24 @@ export function codexTurnAccountModelRejected(error: unknown): boolean {
   );
 }
 
+export type CodexTurnFailure = { text: string; accountModelRejected: boolean };
+
+export function codexTurnFailure(error: unknown): CodexTurnFailure | null {
+  const text = codexErrorText(error);
+  return text ? { text, accountModelRejected: codexTurnAccountModelRejected(error) } : null;
+}
+
+export function codexCompletionError(turn: JsonObject, reported: CodexTurnFailure | null) {
+  const failed = turn.status === "failed" || (turn.status === "completed" && turn.error != null);
+  const failure = failed && (codexTurnFailure(turn.error) ?? reported);
+  return failure && typeof turn.id === "string" && turn.id
+    ? {
+        event: codexTurnErrorEvent(turn.id, failure.text, new Date().toISOString()),
+        ...(failure.accountModelRejected && { accountModelRejected: true as const }),
+      }
+    : undefined;
+}
+
 /** The message, then the detail when that adds anything. */
 export function codexErrorText(error: unknown): string | null {
   if (!isObject(error)) return null;

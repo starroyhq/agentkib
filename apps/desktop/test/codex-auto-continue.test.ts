@@ -6455,8 +6455,8 @@ describe("Codex Plan mode", () => {
       "model, effort, Fast and Plan",
       { model: "model-b", effort: "high", serviceTier: "priority", mode: "plan" },
     ],
-    ["effort", { effort: "high" }],
-    ["Fast", { serviceTier: "priority" }],
+    ["effort", { model: "model-a", effort: "high" }],
+    ["Fast", { model: "model-a", serviceTier: "priority" }],
     ["Plan", { mode: "plan" }],
     ["mode clear", { mode: null }],
   ])(

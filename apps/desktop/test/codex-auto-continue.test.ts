@@ -48,6 +48,7 @@ import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol"
 import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
 import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
 import { checkedCodexExecutionDirectory } from "../../../packages/backend/src/agents/codex/codex-execution-directory";
+import { WebAccessService } from "../electron/main/web/service";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -4452,6 +4453,43 @@ describe("Codex queued messages", () => {
     expect(await f.live()).toMatchObject({ status: "idle" });
     return { f, sessionId, server, itemId: queued.queuedSubmission.id };
   }
+
+  it("delivers the native person-stop pause through the desktop queue route", async () => {
+    const { f, sessionId, itemId } = await pausedHostQueue();
+    const request = async (input: unknown) => {
+      const operation = (input as { operation: string }).operation;
+      if (operation === "catalog") return { sessions: [f.summary] };
+      if (operation === "live") return f.live();
+      if (operation === "queue-list") return f.web.managedQueueList({ operation, sessionId });
+      throw new Error(operation);
+    };
+    const service = new WebAccessService({
+      dataDir: f.root,
+      staticDir: f.root,
+      runtimeRequest: request,
+      managedRequest: request,
+      workspaceRequest: async () => [{ id: "workspace", name: "Workspace", path: f.workspace }],
+      verifiedCodex: true,
+      verifiedExperimental: true,
+    });
+    await service.initialize();
+    try {
+      expect(
+        await service.localRequest(`/codex/queue?sessionId=${encodeURIComponent(sessionId)}`),
+      ).toMatchObject({
+        status: 200,
+        body: {
+          sessionId,
+          paused: true,
+          requiresResume: true,
+          reason: "cancelled",
+          data: [{ id: itemId, text: "Retained input" }],
+        },
+      });
+    } finally {
+      await service.shutdown();
+    }
+  });
 
   it.each(["queue text", "managed archive"] as const)(
     "discards a paused queue after a committed %s change even when the value was restored",

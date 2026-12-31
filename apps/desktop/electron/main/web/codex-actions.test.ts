@@ -8,7 +8,6 @@ import {
   type DeleteProtectionDecision,
   type ReadDeliveryReply,
 } from "@agentkib/backend/read-delivery-ipc";
-import { CodexHostQueue } from "../../../../../packages/backend/src/agents/codex/codex-host-queue";
 import { openReadDeliveryAuthority } from "@agentkib/backend/read-delivery-coordination";
 import { registeredReadDeliverySource } from "./read-delivery-fixture";
 import { WebClient, type SessionQueue } from "@agentkib/web-client";
@@ -318,81 +317,40 @@ it("projects queue contents without host paths", async () => {
 });
 
 it.each([
-  ["person stop", "cancelled"],
-  ["manual pause", "user-paused"],
-  ["quota after person stop", "usage-limit"],
-  ["access changed", "authorization-changed"],
-] as const)(
-  "publishes %s from the scoped host queue through both paired routes",
-  async (scenario, reason) => {
-    const deviceId = await pair({ advancedControl: true });
-    const live = {
-      sessionId: "session",
-      workspaceId: "workspace",
-      status: "running",
-      revision: 1,
-      runtimeBootId: "runtime",
-      executionMode: "codex-managed",
-      turnId: "turn",
-      sendEnabled: false,
-      approvals: [],
-      questions: [],
-    };
-    const host = new CodexHostQueue(
-      dir,
-      live.runtimeBootId,
-      () => ({ agent: "codex", workspaceId: "workspace", nativeId: "native", enabled: true }),
-      async () => ({ ...live }),
-      async () => {
-        throw new Error("The turn must keep the added item pending");
+  "cancelled",
+  "user-paused",
+  "usage-limit",
+  "authorization-changed",
+  "control-outcome-unconfirmed",
+  undefined,
+])("preserves the scoped host pause reason %s on paired routes", async (reason) => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "queue-list") {
+      return {
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        reason: reason ?? "/private/host-only/error",
+        data: [{ id: "retained", input: [{ type: "text", text: "Retained input" }] }],
+      };
+    }
+    return runtimeHandler(input);
+  });
+  for (const path of ["/codex/queue", "/managed/queue"]) {
+    const response = await http(path + "?sessionId=session");
+    expect(response).toMatchObject({
+      status: 200,
+      data: {
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [{ text: "Retained input" }],
       },
-      () => undefined,
-      { reconcile: async () => ({ outcome: "not-dispatched" }) },
-      async () => ({ data: [], complete: true }),
-    );
-    const control = (operation: string, fields = {}) =>
-      host.control(
-        {
-          ...fields,
-          operation,
-          sessionId: live.sessionId,
-          requestId: randomUUID(),
-          deviceId,
-          expectedRevision: live.revision,
-          runtimeBootId: live.runtimeBootId,
-          experimentalEnabled: true,
-        },
-        false,
-        () => undefined,
-      );
-    await expect(control("queue-add", { text: "Retained input" })).resolves.toMatchObject({
-      accepted: true,
     });
-    if (scenario.includes("person stop")) host.serial.stopUserQueue(live.sessionId);
-    else {
-      await control("queue-pause");
-      if (scenario === "access changed") host.serial.invalidate(deviceId);
-    }
-    const queue = () =>
-      host
-        .readPlan(live.sessionId, 100, undefined, () => scenario === "quota after person stop")!
-        .list(async () => ({
-          kind: "owner-wait",
-          page: { data: [], complete: true, nextCursor: null },
-        }));
-    runtime.mockImplementation(async (input) => {
-      if ((input as { operation: string }).operation === "queue-list") return queue();
-      return runtimeHandler(input);
-    });
-    expect((await queue()).reason).toBe(reason);
-    for (const path of ["/codex/queue", "/managed/queue"]) {
-      expect(await http(path + "?sessionId=session")).toMatchObject({
-        status: 200,
-        data: { sessionId: "session", paused: true, reason, data: [{ text: "Retained input" }] },
-      });
-    }
-  },
-);
+    expect(response.data.reason).toBe(reason);
+  }
+});
 
 it("preserves the Antigravity archive marker in desktop and paired queue results", async () => {
   agent = "antigravity";

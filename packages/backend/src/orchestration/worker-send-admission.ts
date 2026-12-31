@@ -19,6 +19,17 @@ export function assertWorkerDispatchProvider(
     throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
 }
 
+/** This error is issued before recording a Worker task or calling its provider. */
+export class WorkerDispatchAdmissionRefusal extends Error {
+  constructor(
+    reason:
+      | typeof REMOTE_ERROR_CODES.workerAssignmentChanged
+      | typeof REMOTE_ERROR_CODES.workerStaleOrDisabledControl,
+  ) {
+    super(reason);
+  }
+}
+
 /** Admission identity carried by a production worker_send before dispatch is registered. */
 export function assertWorkerDispatchRequest(
   request: Readonly<Record<string, unknown>>,
@@ -34,18 +45,18 @@ export function assertWorkerDispatchRequest(
     request.runtimeBootId,
   ];
   if (required.some((value) => typeof value !== "string" || value.length === 0))
-    throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
+    throw new WorkerDispatchAdmissionRefusal(REMOTE_ERROR_CODES.workerAssignmentChanged);
   if (
     request.sessionId !== lane.sessionId ||
     request.deviceId !== lead.deviceId ||
     request.laneId !== lane.id ||
     request.workspaceId !== lane.workspaceId
   )
-    throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
+    throw new WorkerDispatchAdmissionRefusal(REMOTE_ERROR_CODES.workerAssignmentChanged);
   // ACP uses its provider's boot. Other providers validate their connection at control.
   if (
     sessionProviderDeclaration(lane.agent)?.connection?.kind === "acp" &&
     request.runtimeBootId !== providerRuntimeBootId?.()
   )
-    throw new Error("stale-or-disabled-control");
+    throw new WorkerDispatchAdmissionRefusal(REMOTE_ERROR_CODES.workerStaleOrDisabledControl);
 }

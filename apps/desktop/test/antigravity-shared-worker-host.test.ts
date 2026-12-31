@@ -4375,7 +4375,7 @@ it("binds the AGY Worker send to the provider generation through managedControl"
     expect(dispatchRow).toMatchObject({
       request_id: requestId,
       lead_id: lead,
-      lane_id: expect.any(String),
+      lane_id: assignment!.lane.id,
       worker_id: sessionId,
       workspace_id: workspaceId,
       device_id: deviceId,
@@ -4467,80 +4467,150 @@ it("refuses a persisted Worker provider mismatch before registration or a native
   expect(f.writes).toEqual(writes);
 });
 
-async function expectStrictPrivateAdmissionMutation(
-  mutate: (request: Record<string, unknown>) => Record<string, unknown>,
-) {
+it.each([
+  { scenario: "unchanged request" },
+  {
+    scenario: "stale runtimeBootId",
+    patch: { runtimeBootId: "stale-runtime-boot" },
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing sessionId",
+    omitSessionId: true,
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched laneId",
+    patch: { laneId: "wrong-lane" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched workspaceId",
+    patch: { workspaceId: "wrong-workspace" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "different host generation",
+    hostRuntime: "different-host-generation",
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing host generation",
+    hostRuntime: undefined,
+    reason: "stale-or-disabled-control",
+  },
+])("classifies $scenario at the real worker_send admission boundary", async (input) => {
   const f = fixture();
-  const fleet = await admissionFleet(f, [1]);
+  const { orchestration, provider, groups } = await admissionFleet(f, [1]);
   const {
     lead,
     workers: [sessionId],
-  } = fleet.groups[0]!;
+  } = groups[0]!;
+  const { lane } = orchestration.registry.leadOfLane(sessionId)!;
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(orchestration.lanes.acpWorkerRuntimeBootId?.()).toBe(runtimeBootId);
+  const hostRuntime = "hostRuntime" in input ? vi.fn(() => input.hostRuntime) : undefined;
+  if (hostRuntime) orchestration.lanes.acpWorkerRuntimeBootId = hostRuntime;
+
   const original = WorkerDispatchLedger.prototype.registerTask;
   const registration = vi
     .spyOn(WorkerDispatchLedger.prototype, "registerTask")
-    .mockImplementation(
-      function (this, currentLead, worker, request, title, bodyLength, delivery, revalidate) {
-        return original.call(
-          this,
-          currentLead,
-          worker,
-          mutate({ ...request }),
-          title,
-          bodyLength,
-          delivery,
-          revalidate,
-        );
-      },
-    );
-  try {
-    const dispatch = await fleet.orchestration.call(lead, "worker_send", {
-      worker: "worker-1",
-      text: "Strict-private identity mutation",
+    .mockImplementation(function (this: WorkerDispatchLedger, ...args) {
+      const [lead, worker, request, ...rest] = args;
+      const amended = { ...request, ...input.patch };
+      if (input.omitSessionId) delete amended.sessionId;
+      return original.call(this, lead, worker, amended, ...rest);
     });
-    const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
-    expect(receipt.accepted).toBe(false);
-    expect(receipt.requestId).toEqual(expect.any(String));
-    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
-    const database = openManagedLedger(f.data, false)!;
+  const remember = vi.spyOn(orchestration.registry, "rememberWorkerTask");
+  const control = vi.spyOn(f.web, "managedControl");
+  const baselineFrames = f.writes.length;
+  const baselineLaunches = f.launches();
+  const ledgerCounts = () => {
+    const db = openManagedLedger(f.data, false)!;
     try {
-      const table = database
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='worker_dispatches'")
-        .get();
-      if (table)
-        expect(
-          database
-            .prepare("SELECT request_id FROM worker_dispatches WHERE request_id=?")
-            .get(receipt.requestId),
-        ).toBeUndefined();
+      return ["orchestration_worker_tasks", "worker_dispatches", "managed_commands"].map((table) =>
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+          ? db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count
+          : 0,
+      );
     } finally {
-      database.close();
+      db.close();
     }
-  } finally {
-    registration.mockRestore();
+  };
+  const before = ledgerCounts();
+
+  const reply = JSON.parse(
+    (
+      await orchestration.call(lead, "worker_send", {
+        worker: "worker-1",
+        text: "Admission identity",
+      })
+    ).text,
+  );
+  expect(reply.requestId).toEqual(expect.stringMatching(/.+/));
+  expect(registration).toHaveBeenCalledOnce();
+  const receiptRequest = registration.mock.calls[0]![2];
+  expect(receiptRequest).toMatchObject({
+    requestId: reply.requestId,
+    sessionId,
+    deviceId,
+    laneId: lane.id,
+    workspaceId,
+    runtimeBootId,
+  });
+  if (hostRuntime) expect(hostRuntime).toHaveBeenCalledOnce();
+  const readReceipt = async () =>
+    JSON.parse(
+      (
+        await orchestration.call(lead, "worker_read", {
+          worker: "worker-1",
+          requestId: reply.requestId,
+        })
+      ).text,
+    ).receipt;
+  const dispatchFrames = f.writes.slice(baselineFrames);
+
+  if (!input.reason) {
+    expect(reply).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(remember).toHaveBeenCalledOnce();
+    expect(control).toHaveBeenCalledOnce();
+    expect(dispatchFrames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    expect(await readReceipt()).toMatchObject({
+      requestId: reply.requestId,
+      controlOutcome: "accepted",
+    });
+    return;
   }
-}
 
-it("rejects a stale runtimeBootId at the real worker_send admission boundary", async () => {
-  await expectStrictPrivateAdmissionMutation((request) => ({
-    ...request,
-    runtimeBootId: "stale-runtime-boot",
-  }));
+  expect(remember).not.toHaveBeenCalled();
+  expect(control).not.toHaveBeenCalled();
+  expect(dispatchFrames).toEqual([]);
+  expect(f.launches()).toBe(baselineLaunches);
+
+  expect
+    .soft(reply)
+    .toMatchObject({ accepted: false, reason: input.reason, controlOutcome: "not-dispatched" });
+  expect.soft(reply).not.toHaveProperty("unknownSince");
+  expect.soft(orchestration.registry.get(lead)?.records).toContainEqual(
+    expect.objectContaining({
+      requestId: reply.requestId,
+      laneId: lane.id,
+      kind: "send",
+      outcome: "refused",
+    }),
+  );
+  expect
+    .soft(await readReceipt())
+    .toMatchObject({ requestId: reply.requestId, controlOutcome: "not-dispatched" });
+  orchestration.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  expect(await readReceipt()).toMatchObject({
+    requestId: reply.requestId,
+    controlOutcome: "not-dispatched",
+  });
+  expect(ledgerCounts()).toEqual(before);
 });
-
-it("rejects a missing sessionId at the real worker_send admission boundary", async () => {
-  await expectStrictPrivateAdmissionMutation(({ sessionId: _removed, ...request }) => request);
-});
-
-it.each(["laneId", "workspaceId"] as const)(
-  "rejects a mismatched %s at the real worker_send admission boundary",
-  async (field) => {
-    await expectStrictPrivateAdmissionMutation((request) => ({
-      ...request,
-      [field]: `wrong-${field}`,
-    }));
-  },
-);
 
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();

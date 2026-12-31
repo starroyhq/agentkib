@@ -13076,7 +13076,8 @@ describe("orchestration service", () => {
   function workerReadFenceFixture() {
     const root = directory();
     const worker = "agy-read-fence-fixture";
-    const identity = { sessionId: worker, workspaceId: "w1", runtimeBootId: "boot-1" };
+    const providerBootId = "read-fence-provider-boot";
+    const identity = { sessionId: worker, workspaceId: "w1", runtimeBootId: providerBootId };
     const observation = vi.fn(() => ({
       ...identity,
       live: { ...identity, status: "idle", revision: 2, sendEnabled: true },
@@ -13093,6 +13094,7 @@ describe("orchestration service", () => {
     const control = vi.fn(async () => ({ accepted: false, controlOutcome: "unknown" }));
     const { lanes } = host({
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => providerBootId,
       workerReads: { antigravity: observation },
       session: (id) =>
         id === worker ? index : { agent: "claude-code", workspaceId: "w1", title: null },
@@ -13305,11 +13307,14 @@ describe("orchestration service", () => {
 
   it("traces the original receipt proof without exposing an ID or changing the ledger", async () => {
     const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
-    const { root, worker, orchestration, native } = workerReadFenceFixture();
+    const { root, worker, orchestration, native, control } = workerReadFenceFixture();
     await assignWorker(orchestration, worker);
-    const { requestId } = parse(
+    const send = parse(
       await orchestration.call(LEAD, "worker_send", { worker: "worker-1", text: "Once" }),
     );
+    expect(send.controlOutcome).toBe("unknown");
+    expect(control).toHaveBeenCalledOnce();
+    const { requestId } = send;
     const db = openManagedLedger(root)!;
     try {
       const before = db.prepare("PRAGMA data_version").get();

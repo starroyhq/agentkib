@@ -85,11 +85,21 @@ export function antigravityCreateOutcome(
 const claimMatch = `request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
   AND fingerprint=$fingerprint AND claim_version=1 AND evidence=$evidence`;
 
+// The private create owns only its normal, unpreserved preimage at each transition.
+const privateCreatePending = ` AND ledger_row_state=phase
+  AND preservation_state='not-applicable' AND settlement_state='pending'`;
+
 export function claimAntigravityCreate(
   host: { dataDir: string; runtimeBootId: string },
   request: { requestId: string; deviceId: string; workspaceId: string },
   fingerprint: string,
-  intent?: { prompt?: string; model?: string; effort?: string; permissionMode?: string },
+  intent?: {
+    prompt?: string;
+    model?: string;
+    effort?: string;
+    permissionMode?: string;
+    privateCreate?: boolean;
+  },
 ) {
   const { requestId, deviceId, workspaceId } = request;
   const claimId = `antigravity-create:${requestId}`;
@@ -159,14 +169,17 @@ export function claimAntigravityCreate(
         database.close();
       }
     },
-    dispatch(record: AntigravityRunnerRecord, privateIdentity?: ManagedBindingIdentity) {
+    dispatch(
+      record: AntigravityRunnerRecord,
+      privateDispatch?: Pick<PrivateCreateSettlement, "identity" | "verify">,
+    ) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(
         host.dataDir,
         workspaceId,
         key,
         record,
-        privateIdentity,
+        privateDispatch,
       );
       dispatchedKey = { ...key, evidence: dispatchedEvidence };
     },
@@ -187,6 +200,7 @@ export function claimAntigravityCreate(
           settledRecord,
           host.runtimeBootId,
           privateSettlement,
+          intent?.privateCreate,
         );
     },
     settleBeforeFirstPrompt(outcome: Record<string, unknown>, record: AntigravityRunnerRecord) {
@@ -265,8 +279,10 @@ function dispatchAntigravityFirstWrite(
   workspaceId: string,
   key: CreateClaimKey,
   record: AntigravityRunnerRecord,
-  privateIdentity?: ManagedBindingIdentity,
+  privateDispatch?: Pick<PrivateCreateSettlement, "identity" | "verify">,
 ): string {
+  const privateIdentity = privateDispatch?.identity;
+  const pending = privateDispatch ? privateCreatePending : "";
   const { binding, nativeId, runner } = record;
   const shared = binding?.storageScope === "shared-slot";
   const lease = runner.sharedLease;
@@ -290,6 +306,7 @@ function dispatchAntigravityFirstWrite(
       assertNewPrivateCreateIdentity(database, privateIdentity);
     }
     const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
+    if (privateDispatch && !cliDatabaseIdentity) throw refuse();
     let association = JSON.stringify({
       nativeId,
       ...(privateIdentity && {
@@ -314,17 +331,26 @@ function dispatchAntigravityFirstWrite(
     }
     const current = database
       .prepare(
-        `SELECT request_id FROM managed_commands WHERE ${claimMatch} AND phase='prepared' AND result IS NULL`,
+        `SELECT request_id FROM managed_commands WHERE ${claimMatch} AND phase='prepared' AND result IS NULL${pending}`,
       )
       .get(key);
     if (typeof current?.request_id !== "string") throw refuse();
     authorizeQueueEvidenceWrite("dispatch", key.requestId, current.request_id, [key, association]);
     const updated = database
       .prepare(`UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched', evidence=json_patch(evidence,$association)
-        WHERE ${claimMatch} AND phase='prepared' AND result IS NULL
+        WHERE ${claimMatch} AND phase='prepared' AND result IS NULL${pending}
         RETURNING evidence`)
       .get({ ...key, association });
     if (typeof updated?.evidence !== "string") throw refuse();
+    if (privateDispatch) {
+      // SQLite RETURNING reports the values before AFTER triggers run.
+      const stored = database
+        .prepare(`SELECT request_id FROM managed_commands
+          WHERE ${claimMatch} AND phase='dispatched' AND result IS NULL${privateCreatePending}`)
+        .get({ ...key, evidence: updated.evidence });
+      if (!stored) throw refuse();
+      privateDispatch.verify();
+    }
     if (database.isTransaction) database.exec("COMMIT");
     return updated.evidence;
   } catch {
@@ -344,13 +370,16 @@ function settleAntigravityCreate(
   record?: AntigravityRunnerRecord,
   expectedRuntimeBootId?: string,
   privateSettlement?: PrivateCreateSettlement,
+  privateCreate = false,
 ): Record<string, unknown> | undefined {
+  const pending = privateCreate ? privateCreatePending : "";
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     const persistOrigin = outcome.accepted === true && !!record;
     if (privateSettlement) {
-      if (!persistOrigin || phase !== "dispatched") throw new Error("create-binding-unverified");
+      if (!persistOrigin || phase !== "dispatched")
+        throw new AcpUndispatchedError("create-binding-unverified");
     }
     if (association || persistOrigin) {
       beginManagedLedgerWrite(database);
@@ -370,7 +399,7 @@ function settleAntigravityCreate(
     }
     const claim = database
       .prepare(
-        `SELECT request_id,evidence FROM managed_commands WHERE ${claimMatch} AND phase=$phase AND result IS NULL`,
+        `SELECT request_id,evidence FROM managed_commands WHERE ${claimMatch} AND phase=$phase AND result IS NULL${pending}`,
       )
       .get({ ...key, phase });
     if (typeof claim?.request_id === "string") {
@@ -436,7 +465,7 @@ function settleAntigravityCreate(
           outcome.sessionId !== privateSettlement.identity.sessionId ||
           privateSettlement.identity.originRequestId !== key.requestId)
       )
-        throw new Error("create-binding-unverified");
+        throw new AcpUndispatchedError("create-binding-unverified");
       if (outcome.accepted === true || outcome.controlOutcome === "accepted") {
         let persistedEvidence: unknown;
         try {
@@ -460,7 +489,7 @@ function settleAntigravityCreate(
       const { changes } = database
         .prepare(`UPDATE managed_commands SET phase='resolved',ledger_row_state='resolved',preservation_state=$preservation,settlement_state=$settlement,result=$result
         ${association ? ",evidence=json_patch(evidence,$association)" : ""}
-        WHERE ${claimMatch} AND phase=$phase AND result IS NULL`)
+        WHERE ${claimMatch} AND phase=$phase AND result IS NULL${pending}`)
         .run({
           ...key,
           phase,
@@ -469,7 +498,8 @@ function settleAntigravityCreate(
           settlement: submittedSettlementState(outcome),
           ...(association && { association: JSON.stringify(association) }),
         });
-      if (privateSettlement && changes !== 1) throw new Error("create-binding-unverified");
+      if (privateSettlement && changes !== 1)
+        throw new AcpUndispatchedError("create-binding-unverified");
       if (changes === 1 && database.isTransaction && outcome.accepted === true && record) {
         const result = outcome;
         const evidence = JSON.parse(String(claim.evidence)) as Record<string, unknown>;
@@ -494,7 +524,7 @@ function settleAntigravityCreate(
           !cliDatabaseIdentity ||
           cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
         )
-          throw new Error("create-origin-incomplete");
+          throw new AcpUndispatchedError("create-origin-incomplete");
         const origin = database
           .prepare(`INSERT INTO managed_session_origins(session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,cli_database_identity,request_fingerprint,claim_id,created_at,origin_state)
           VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
@@ -511,7 +541,8 @@ function settleAntigravityCreate(
             Date.now(),
             "accepted-completed",
           );
-        if (privateSettlement && origin.changes !== 1) throw new Error("create-origin-incomplete");
+        if (privateSettlement && origin.changes !== 1)
+          throw new AcpUndispatchedError("create-origin-incomplete");
       }
       if (privateSettlement) {
         privateSettlement.verify();
@@ -533,7 +564,7 @@ function settleAntigravityCreate(
           origin.runtimeBootId !== expectedRuntimeBootId ||
           origin.cliDatabaseIdentity !== record?.idleCliVersion.cliDatabaseIdentity
         )
-          throw new Error("create-binding-unverified");
+          throw new AcpUndispatchedError("create-binding-unverified");
         privateSettlement.verify();
         database.exec("COMMIT");
         privateSettlement.publish(binding);
@@ -548,7 +579,7 @@ function settleAntigravityCreate(
         return outcome;
       }
     }
-    if (privateSettlement) return;
+    if (privateCreate) return;
     const prior = database
       .prepare(`SELECT result FROM managed_commands
         WHERE ${claimMatch} AND phase='resolved' AND json_valid(result)`)

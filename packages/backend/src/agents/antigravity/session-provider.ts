@@ -360,7 +360,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
     if (useShared && this.#shared.hasUnconfirmedWorkspaceWork(request.workspaceId))
       return result("not-dispatched", { reason: "control-outcome-unconfirmed" });
-    const claim = claimAntigravityCreate(this.host, request, fingerprint, request);
+    const strictPrivateCreate = this.#strictPrivateCreate();
+    const claim = claimAntigravityCreate(this.host, request, fingerprint, {
+      ...request,
+      privateCreate: strictPrivateCreate,
+    });
     if (claim.previous) return claim.previous;
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;
@@ -387,7 +391,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...(request.permissionMode ? { mode: request.permissionMode } : {}),
     };
     try {
-      if (this.#strictPrivateCreate()) {
+      if (strictPrivateCreate) {
         if (launchRevision === undefined || !this.host.runtimeBootId)
           throw new AcpUndispatchedError("session-unavailable");
         privateCreate = await preparePrivateCreate(this.host, workspace);
@@ -509,7 +513,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             record!,
             privateBinding?.identity.sessionId,
           );
-          claim.dispatch(record!, privateBinding?.identity);
+          claim.dispatch(record!, privateBinding && { identity: privateBinding.identity, verify });
           dispatched = true;
         },
         binding

@@ -669,6 +669,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       "previous runtime",
       "null origin request",
       "null origin request without origin",
+      "null origin request on the same runtime and library",
+      "partial origin matched by native ID",
+      "partial origin matched by result session",
       "unknown result fingerprint",
       "missing result fingerprint",
       "unknown result operation",
@@ -683,12 +686,24 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
       candidates: [{ sessionId: session, reason: null }],
     });
-    if (defect === "replaced database" || defect.startsWith("null origin request")) {
+    const restart =
+      defect === "previous runtime" ||
+      defect === "null origin request" ||
+      defect === "null origin request without origin" ||
+      defect.startsWith("partial origin");
+    if (defect === "replaced database" || (restart && defect !== "previous runtime")) {
       const file = privateTrajectory(native);
       await rename(file, file + ".old");
       new DatabaseSync(file).close();
     }
+    const clearOriginPointer: [string, string] = [
+      "UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?",
+      session,
+    ];
     const edits: Record<string, [string, string]> = {
+      "null origin request on the same runtime and library": clearOriginPointer,
+      "partial origin matched by native ID": clearOriginPointer,
+      "partial origin matched by result session": clearOriginPointer,
       "missing origin": ["DELETE FROM managed_session_origins WHERE session_id=?", session],
       "null origin request": [
         "UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?",
@@ -734,11 +749,42 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         if (defect === "mismatched submitted snapshot")
           db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
         expect(db.prepare(edit[0]).run(edit[1]).changes).toBe(1);
-        if (defect === "null origin request without origin")
+        if (defect === "null origin request without origin" || defect.startsWith("partial origin"))
           expect(
             db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(session)
               .changes,
           ).toBe(1);
+        if (defect.startsWith("partial origin")) {
+          const fields =
+            defect === "partial origin matched by native ID"
+              ? ["$.agyCreateSessionId", "$.agyPrivateCreate"]
+              : ["$.agyCreateSessionId", "$.nativeId", "$.agyPrivateCreate"];
+          expect(
+            db
+              .prepare(
+                `UPDATE managed_commands SET evidence=json_remove(evidence,${fields.map(() => "?").join(",")}) WHERE request_id=?`,
+              )
+              .run(...fields, requestId).changes,
+          ).toBe(1);
+          const nativeOnly = defect === "partial origin matched by native ID";
+          expect(
+            db
+              .prepare(
+                `UPDATE managed_commands SET result=json_remove(result, ${nativeOnly ? "'$.sessionId'," : ""} '$.nativeId') WHERE request_id=?`,
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+          const row = db
+            .prepare("SELECT evidence,result FROM managed_commands WHERE request_id=?")
+            .get(requestId);
+          const evidence = JSON.parse(String(row?.evidence));
+          const result = JSON.parse(String(row?.result));
+          expect(evidence.agyCreateSessionId).toBeUndefined();
+          expect(evidence.agyPrivateCreate).toBeUndefined();
+          expect(evidence.nativeId).toBe(nativeOnly ? native : undefined);
+          expect(result.sessionId).toBe(nativeOnly ? undefined : session);
+          expect(result.nativeId).toBeUndefined();
+        }
       } finally {
         db.close();
       }
@@ -752,8 +798,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { status: "unknown", requestId },
       });
-    if (defect === "previous runtime" || defect.startsWith("null origin request"))
-      await openPrivateBackend(true);
+    if (restart) await openPrivateBackend(true);
     await expect(lead("lead-assign-workers", { workers: [session] })).rejects.toMatchObject({
       data: { reason: "session-unavailable" },
     });
@@ -772,12 +817,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(acp.spawn).toHaveBeenCalledTimes(1);
   });
 
-  it.skipIf(process.platform === "win32").each(["active", "retired", "unsettled"])(
+  it
+    .skipIf(process.platform === "win32")
+    .each(["active", "retired", "unsettled", "unsettled without private marker"])(
     "rejects a private native ID with a %s ledger identity before its second prompt",
     async (state) => {
       await openPrivateBackend();
       let native: string;
-      if (state === "unsettled") {
+      if (state.startsWith("unsettled")) {
         const request = privateRequest();
         native = randomUUID();
         acp.onCreate(() => newPrivateNativeSession(native));
@@ -803,6 +850,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
               .get(request.requestId),
           ).toEqual({ phase: "dispatched", result: null });
           db.exec("DROP TRIGGER interrupt_private_origin");
+          if (state === "unsettled without private marker") {
+            const row = db
+              .prepare(`
+              UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyPrivateCreate')
+              WHERE request_id=? RETURNING evidence
+            `)
+              .get(request.requestId);
+            expect(JSON.parse(String(row?.evidence))).toMatchObject({
+              nativeId: native,
+              agyCreateSessionId: expect.any(String),
+              cliDatabaseIdentity: expect.any(String),
+            });
+            expect(JSON.parse(String(row?.evidence)).agyPrivateCreate).toBeUndefined();
+          }
         } finally {
           db.close();
         }
@@ -856,6 +917,186 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       } finally {
         db.close();
       }
+    },
+  );
+
+  function privateClaimRow(requestId: string) {
+    const db = privateLedger();
+    try {
+      return db
+        .prepare(`
+        SELECT phase,ledger_row_state,preservation_state,settlement_state,result,evidence,submitted_intent_snapshot
+        FROM managed_commands WHERE request_id=?
+      `)
+        .get(requestId);
+    } finally {
+      db.close();
+    }
+  }
+
+  it.skipIf(process.platform === "win32").each([
+    ["prepared", "prepared", "unknown-unproven", "withheld"],
+    ["dispatched", "dispatched", "unknown-fenced", "withheld"],
+    ["dispatched", "prepared", "not-applicable", "pending"],
+  ] as const)(
+    "preserves a private create with a %s claim already in %s/%s/%s",
+    async (phase, ledgerState, preservation, settlement) => {
+      await openPrivateBackend();
+      const request = privateRequest();
+      const native = randomUUID();
+      let injected: ReturnType<typeof privateClaimRow>;
+      const replaceState = () => {
+        const before = privateClaimRow(request.requestId);
+        expect(before).toMatchObject({
+          phase,
+          ledger_row_state: phase,
+          preservation_state: "not-applicable",
+          settlement_state: "pending",
+          result: null,
+        });
+        const db = privateLedger(false);
+        try {
+          expect(
+            db
+              .prepare(`
+            UPDATE managed_commands SET ledger_row_state=?,preservation_state=?,settlement_state=? WHERE request_id=?
+          `)
+              .run(ledgerState, preservation, settlement, request.requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+        injected = privateClaimRow(request.requestId);
+      };
+      let enteredDispatchWrite = false;
+      const prepare = DatabaseSync.prototype.prepare;
+      if (phase === "prepared")
+        vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+          function (this: DatabaseSync, sql) {
+            const statement = prepare.call(this, sql);
+            if (!sql.startsWith("UPDATE managed_commands SET phase='dispatched'")) return statement;
+            const get = statement.get.bind(statement);
+            vi.spyOn(statement, "get").mockImplementation((...parameters) => {
+              const row = get(...parameters);
+              if (typeof row?.evidence === "string") enteredDispatchWrite = true;
+              return row;
+            });
+            return statement;
+          },
+        );
+      acp.onCreate(() => {
+        if (phase === "prepared") replaceState();
+        return newPrivateNativeSession(native);
+      });
+      if (phase === "dispatched") acp.onPrompt(replaceState);
+      const reply = await host.http("/managed/create", request);
+      expect(injected).toMatchObject({
+        phase,
+        ledger_row_state: ledgerState,
+        preservation_state: preservation,
+        settlement_state: settlement,
+        result: null,
+      });
+      if (phase === "prepared")
+        expect(enteredDispatchWrite, "withheld claim must never be written as dispatched").toBe(
+          false,
+        );
+      expect(promptFrames()).toHaveLength(phase === "prepared" ? 0 : 1);
+      expect(reply).toMatchObject({ status: 502, body: { controlOutcome: "unknown" } });
+      expect(privateClaimRow(request.requestId)).toEqual(injected);
+      const db = privateLedger();
+      try {
+        for (const table of ["managed_session_origins", "managed_bindings"])
+          expect(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["$.cliDatabaseIdentity", "$.nativeId", "$.agyCreateSessionId", "$.agyPrivateCreate"])(
+    "withholds the first private prompt if the dispatch transaction loses %s",
+    async (field) => {
+      await openPrivateBackend();
+      const request = privateRequest();
+      const native = randomUUID();
+      let prepared: ReturnType<typeof privateClaimRow>;
+      acp.onCreate(() => {
+        const id = newPrivateNativeSession(native);
+        prepared = privateClaimRow(request.requestId);
+        expect(prepared).toMatchObject({ phase: "prepared", result: null });
+        const db = privateLedger(false);
+        try {
+          db.exec(`
+            CREATE TRIGGER disturb_private_dispatch AFTER UPDATE OF phase ON managed_commands
+            WHEN NEW.phase='dispatched' AND NEW.request_id='${request.requestId}'
+            BEGIN UPDATE managed_commands SET evidence=json_remove(evidence,'${field}')
+              WHERE request_id=NEW.request_id; END;
+          `);
+        } finally {
+          db.close();
+        }
+        return id;
+      });
+      const sent = await host.http("/managed/create", request);
+      expect(prepared).toBeDefined();
+      expect(promptFrames()).toHaveLength(0);
+      expect(sent).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+      expect(privateClaimRow(request.requestId)).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        settlement_state: "rejected",
+        evidence: prepared?.evidence,
+        submitted_intent_snapshot: prepared?.submitted_intent_snapshot,
+      });
+      const db = privateLedger();
+      try {
+        for (const table of ["managed_session_origins", "managed_bindings"])
+          expect(db.prepare(`SELECT count(*) AS count FROM ${table}`).get()).toEqual({ count: 0 });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a physical library replacement during the first-frame dispatch transaction",
+    async () => {
+      await openPrivateBackend();
+      const request = privateRequest();
+      const native = randomUUID();
+      acp.onCreate(() => newPrivateNativeSession(native));
+      const prepare = DatabaseSync.prototype.prepare;
+      let replaced = false;
+      vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+        function (this: DatabaseSync, sql) {
+          const statement = prepare.call(this, sql);
+          if (!sql.startsWith("UPDATE managed_commands SET phase='dispatched'")) return statement;
+          const get = statement.get.bind(statement);
+          vi.spyOn(statement, "get").mockImplementation((...parameters) => {
+            const row = get(...parameters);
+            expect(row?.evidence).toEqual(expect.any(String));
+            expect(this.isTransaction).toBe(true);
+            const file = privateTrajectory(native);
+            renameSync(file, file + ".old");
+            new DatabaseSync(file).close();
+            replaced = true;
+            return row;
+          });
+          return statement;
+        },
+      );
+      const answer = await host.http("/managed/create", request);
+      expect(replaced).toBe(true);
+      expect(promptFrames()).toHaveLength(0);
+      expect(answer).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+      expect(privateClaimRow(request.requestId)).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        settlement_state: "rejected",
+      });
     },
   );
 

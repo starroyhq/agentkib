@@ -8,6 +8,8 @@ import {
   truncateSync,
   utimesSync,
   writeFileSync,
+  type BigIntStats,
+  type Stats,
 } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,14 +17,35 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 
-const io = vi.hoisted(() => ({ opens: 0, bytes: 0 }));
+const io = vi.hoisted(() => ({
+  opens: 0,
+  bytes: 0,
+  closed: [] as string[],
+  withoutInode: undefined as string | undefined,
+}));
+
+function omitInode<T extends Stats | BigIntStats | undefined>(file: unknown, info: T): T {
+  if (file === io.withoutInode && typeof info?.ino === "bigint") info.ino = 0n;
+  return info;
+}
+
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...fs,
+    lstat: (async (...args: Parameters<typeof fs.lstat>) =>
+      omitInode(args[0], await fs.lstat(...args))) as typeof fs.lstat,
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
       io.opens++;
+      const close = handle.close.bind(handle);
+      handle.close = () => {
+        io.closed.push(String(args[0]));
+        return close();
+      };
+      const stat = handle.stat.bind(handle);
+      handle.stat = (async (...params: Parameters<FileHandle["stat"]>) =>
+        omitInode(args[0], await stat(...params))) as FileHandle["stat"];
       const read = handle.read.bind(handle);
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
         const result = await read(buffer, offset, length, position);
@@ -46,6 +69,8 @@ function fixture() {
 afterEach(() => {
   for (const directory of fixtures.splice(0)) rmSync(directory, { force: true, recursive: true });
   io.opens = io.bytes = 0;
+  io.closed.length = 0;
+  io.withoutInode = undefined;
 });
 
 async function read(file: string, offset: number, length: number) {
@@ -68,6 +93,58 @@ it("shares a descriptor and concurrent physical reads for the same transcript", 
   ]);
   expect(io.opens).toBe(1);
   expect(io.bytes).toBe(10);
+});
+
+it("retires an idle descriptor with its cached bytes", async () => {
+  const file = fixture();
+  writeFileSync(file, "synthetic\n");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    expect(await read(file, 0, 10)).toBe("synthetic\n");
+    expect(await read(file, 0, 10)).toBe("synthetic\n");
+    expect(io.opens).toBe(1);
+    expect(io.bytes).toBe(10);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(io.closed).toContain(file);
+    expect(await read(file, 0, 10)).toBe("synthetic\n");
+    expect(io.opens).toBe(2);
+    expect(io.bytes).toBe(20);
+    await vi.advanceTimersByTimeAsync(1_000);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("opens a replacement at the same path while the old snapshot still holds its descriptor", async () => {
+  const file = fixture();
+  writeFileSync(file, "old log");
+  const original = await openSessionLog(file);
+  try {
+    expect(await read(file, 0, 7)).toBe("old log");
+    renameSync(file, `${file}.old`);
+    writeFileSync(file, "new log");
+    expect(await read(file, 0, 7)).toBe("new log");
+    expect(await original.currentGeneration()).toBeUndefined();
+    const buffer = Buffer.alloc(7);
+    expect(await original.read(buffer, 0, 7, 0)).toEqual({ bytesRead: 7 });
+    expect(buffer.toString()).toBe("old log");
+    expect(io.opens).toBe(2);
+  } finally {
+    await original.close();
+  }
+});
+
+it("uses independent descriptors when stat reports no inode", async () => {
+  const file = fixture();
+  writeFileSync(file, "synthetic\n");
+  io.withoutInode = file;
+  expect(await Promise.all([read(file, 0, 10), read(file, 0, 10)])).toEqual([
+    "synthetic\n",
+    "synthetic\n",
+  ]);
+  expect(io.opens).toBe(2);
+  expect(io.closed).toEqual([file, file]);
 });
 
 it("reuses the old bytes after append and discards them after rewrite, truncate or replace", async () => {

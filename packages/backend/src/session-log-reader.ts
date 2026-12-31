@@ -5,7 +5,7 @@ import { isReparseOrSymlink } from "./native-files";
 
 export const SESSION_LOG_BLOCK_BYTES = 64 * 1024;
 const MAX_CACHED_LOGS = 8;
-const MAX_LOG_VERSIONS = 128;
+const LOG_IDLE_MS = 1_000;
 const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
 
@@ -113,34 +113,32 @@ async function readBytes(fd: FileHandle, position: number, length: number): Prom
   return bytes.subarray(0, filled);
 }
 
-/** One descriptor and one bounded cache per native file, across concurrent consumers. */
+/** Cached bytes belong to this path and an open descriptor, which pins the inode. */
 class SessionLog {
   users = 0;
-  cached = true;
+  cached = false;
   #fd?: Promise<FileHandle>;
-  #closing?: Promise<void>;
+  #idle?: NodeJS.Timeout;
   #version?: Version;
 
-  constructor(readonly id: string) {}
+  constructor(
+    readonly id: string,
+    readonly cacheKey?: string,
+  ) {}
 
   async acquire(file: string): Promise<SessionLogSnapshot> {
+    clearTimeout(this.#idle);
     this.users++;
     let released = false;
     const release = async () => {
       if (released) return;
       released = true;
       if (--this.users) return;
-      const handle = this.#fd;
-      this.#fd = undefined;
-      this.#closing = handle?.then((fd) => fd.close()).catch(() => {});
-      if (!this.cached) active.delete(this.id);
-      await this.#closing;
+      if (!this.cached) return this.#close();
+      this.#idle = setTimeout(() => void this.dropCache(), LOG_IDLE_MS).unref();
     };
     try {
-      const fd = await (this.#fd ??= (async () => {
-        await this.#closing;
-        return open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-      })());
+      const fd = await (this.#fd ??= open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)));
       const opened = await fd.stat({ bigint: true });
       if (!opened.isFile() || sessionLogIdentity(opened) !== this.id)
         throw new Error("transcript replaced while opening");
@@ -187,15 +185,26 @@ class SessionLog {
         close: release,
       };
     } catch (error) {
+      await this.dropCache();
       await release();
       throw error;
     }
   }
 
-  dropCache() {
+  async dropCache(): Promise<void> {
     this.cached = false;
     this.#version?.blocks.clear();
-    if (!this.users) active.delete(this.id);
+    if (this.cacheKey && cached.get(this.cacheKey) === this) cached.delete(this.cacheKey);
+    if (!this.users) await this.#close();
+  }
+
+  async #close(): Promise<void> {
+    clearTimeout(this.#idle);
+    if (this.cacheKey && active.get(this.cacheKey) === this) active.delete(this.cacheKey);
+    const handle = this.#fd;
+    this.#fd = undefined;
+    this.#version = undefined;
+    await handle?.then((fd) => fd.close()).catch(() => {});
   }
 
   #select(fd: FileHandle, stat: BigIntStats): Version {
@@ -219,8 +228,7 @@ class SessionLog {
     ) {
       version.ready = (async () => {
         await previous.ready;
-        // The append witnesses outlive the byte cache so an unrelated read cannot change the
-        // identity of an unchanged file or prevent verifying its next ordinary append.
+        // An in-place append can retain bytes after checking the old head and tail.
         const { first, last } = previous;
         if (!first || !last) return;
         const [headNow, tailNow] = await Promise.all([
@@ -295,24 +303,18 @@ class SessionLog {
 
 const active = new Map<string, SessionLog>();
 const cached = new Map<string, SessionLog>();
-const recentVersions = new Map<string, SessionLog>();
 
 export async function openSessionLog(file: string): Promise<SessionLogSnapshot> {
   const info = await logStat(file);
   const id = sessionLogIdentity(info);
-  const reader = active.get(id) ?? recentVersions.get(id) ?? new SessionLog(id);
-  recentVersions.delete(id);
-  if (recentVersions.size >= MAX_LOG_VERSIONS)
-    recentVersions.delete(recentVersions.keys().next().value!);
-  recentVersions.set(id, reader);
-  active.set(id, reader);
-  cached.delete(id);
-  if (cached.size >= MAX_CACHED_LOGS) {
-    const [key, oldest] = cached.entries().next().value!;
-    cached.delete(key);
-    oldest.dropCache();
-  }
+  // Compatibility: Without an inode each reader needs its own descriptor.
+  if (!info.ino) return new SessionLog(id).acquire(file);
+  const key = JSON.stringify([file, id]);
+  const reader = active.get(key) ?? new SessionLog(id, key);
+  active.set(key, reader);
+  cached.delete(key);
+  if (cached.size >= MAX_CACHED_LOGS) void cached.values().next().value!.dropCache();
   reader.cached = true;
-  cached.set(id, reader);
+  cached.set(key, reader);
   return reader.acquire(file);
 }

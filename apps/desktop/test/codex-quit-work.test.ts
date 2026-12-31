@@ -1662,6 +1662,63 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
+  it("keeps a witnessed queue head unconfirmed when the post-reorder login check sees another account", async () => {
+    let reordered = false;
+    let nextAccountChanged = false;
+    let observedOther = 0;
+    const f = await fixture({
+      account: "account-a",
+      routing: "routing-a",
+      observeNativeRequest(method, params) {
+        if (method === "thread/queue/reorder") reordered = true;
+        if (reordered && method === "thread/queue/list" && params.limit === 100) {
+          reordered = false;
+          nextAccountChanged = true;
+        }
+      },
+    });
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    await f.enqueueNativeBeforeUpgrade("Second queued");
+    const original = structuredClone(f.queued);
+    await f.before.update();
+    const journal = join(f.data, "quit-work.json");
+    const [entry] = JSON.parse(readFileSync(journal, "utf8")).entries;
+    expect(entry.sourceWitness).toMatchObject({ version: 1 });
+    f.setAccountRead(() => {
+      if (nextAccountChanged) {
+        nextAccountChanged = false;
+        observedOther++;
+        return chatgptAccount("account-b", "routing-a");
+      }
+      return chatgptAccount("account-a", "routing-a");
+    });
+
+    const before = f.requests.length;
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    const waiting = [
+      expect.objectContaining({ id: entry.id, status: "unknown", resumable: false }),
+    ];
+    expect.soft(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(waiting);
+    expect(observedOther).toBe(1);
+    expect
+      .soft(nativeWrites(f.requests.slice(before)).map(({ method }) => method))
+      .toEqual(["thread/resume", "thread/queue/add", "thread/queue/reorder"]);
+    expect
+      .soft(f.queued)
+      .toEqual([expect.objectContaining({ clientUserMessageId: entry.id }), ...original]);
+    expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+      status: "unknown",
+    });
+    await after.backend.closeAsync();
+    const written = f.requests.length;
+    const reopened = await f.boot();
+    reopened.backend.activateQuitWork();
+    expect(await reopened.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(waiting);
+    expect(nativeWrites(f.requests.slice(written))).toEqual([]);
+    expect(f.nativeRuns).toEqual(["Original task"]);
+  });
+
   it.each(["thread/queue/add", "thread/queue/reorder"] as const)(
     "stops a witnessed native FIFO before its next write when the model disappears after %s",
     async (withdrawAfter) => {

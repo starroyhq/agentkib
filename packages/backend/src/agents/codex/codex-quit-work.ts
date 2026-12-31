@@ -417,11 +417,11 @@ export async function dispatchCodexQuitContinuation(
   consumeModelPermission: (step: string) => void,
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
-  recheckBeforeFirstWrite = false,
+  witnessed = false,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
   await auth("quit-work");
-  if (recheckBeforeFirstWrite) await recheckModel();
+  if (witnessed) await recheckModel();
   if (!queued.length)
     return session.request("turn/start", params, () => {
       claimDispatch("turn/start");
@@ -480,11 +480,12 @@ export async function dispatchCodexQuitContinuation(
       !current.data.some((row) => row.id === id && row.clientUserMessageId === clientUserMessageId)
     )
       throw new Error("unconfirmed-queue-mutation");
-    await session.request(
-      "thread/queue/delete",
-      { threadId, queuedSubmissionId: id },
-      assertSameTarget,
-    );
+    if (witnessed) await recheckModel();
+    await session.request("thread/queue/delete", { threadId, queuedSubmissionId: id }, () => {
+      if (!witnessed) return assertSameTarget();
+      assertDispatchable();
+      consumeModelPermission("thread/queue/delete");
+    });
     const after = await queue();
     if (
       !after.complete ||
@@ -512,7 +513,9 @@ export async function dispatchCodexQuitContinuation(
   if (!(await matches(ordered))) return abandon();
   try {
     await auth();
-  } catch {
+  } catch (error) {
+    // After a witnessed item has been written, unresolved authority also fences compensation.
+    if (witnessed) throw error;
     return abandon(CODEX_AUTH_UNAVAILABLE);
   }
   await recheckModel();

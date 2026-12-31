@@ -90,12 +90,22 @@ function idle(executionMode: Live["executionMode"]): Live {
   };
 }
 
-function Workspace() {
-  const { access, sessions, selected, choose, page } = useSession();
+function Workspace({ manualNavigation }: { manualNavigation: boolean }) {
+  const { access, sessions, selected, choose, leaveSession, page } = useSession();
   useEffect(() => {
-    if (access?.status === "approved" && sessions.length && !selected) void choose(id);
-  }, [access?.status, sessions.length, selected, choose]);
-  return page && selected ? <SessionWorkspace /> : null;
+    if (!manualNavigation && access?.status === "approved" && sessions.length && !selected)
+      void choose(id);
+  }, [access?.status, sessions.length, selected, choose, manualNavigation]);
+  return (
+    <>
+      {manualNavigation && access?.status === "approved" && sessions.length > 0 && (
+        <button type="button" onClick={selected ? leaveSession : () => void choose(id)}>
+          {selected ? "Leave session" : "Open session"}
+        </button>
+      )}
+      {page && selected && <SessionWorkspace />}
+    </>
+  );
 }
 
 async function mountReader(
@@ -105,7 +115,12 @@ async function mountReader(
   {
     send = true,
     capabilities,
-  }: { send?: boolean; capabilities?: SessionCapabilities | (() => SessionCapabilities) } = {},
+    manualNavigation = false,
+  }: {
+    send?: boolean;
+    capabilities?: SessionCapabilities | (() => SessionCapabilities);
+    manualNavigation?: boolean;
+  } = {},
 ) {
   const writes = vi.fn<(operation: string, input: unknown) => void>();
   const readBack = vi.fn<(path: string) => void>();
@@ -190,9 +205,11 @@ async function mountReader(
   );
   render(
     <SessionProvider client={client} embedded initialLocale="en-US">
-      <Workspace />
+      <Workspace manualNavigation={manualNavigation} />
     </SessionProvider>,
   );
+  if (manualNavigation)
+    fireEvent.click(await view().findByRole("button", { name: "Open session" }));
   await view().findByText("Saved history");
   return { client, writes, readBack };
 }
@@ -491,6 +508,7 @@ it.each([
   "wrong session before write",
   "unpaused on recheck",
   "failed authorization recheck",
+  "authorization refusal after leaving",
   "authorization receipt",
   "wrong authorization receipt",
   "replaced runtime authorization receipt",
@@ -547,6 +565,10 @@ it.each([
   let dispatched = false;
   let resumeRequest: string | undefined;
   let authorizeResume = false;
+  let finishRefusal!: () => void;
+  const pendingRefusal = new Promise<void>((resolve) => {
+    finishRefusal = resolve;
+  });
   const receiptReads = vi.fn<(requestId: string) => void>();
   const capabilities = (): SessionCapabilities => ({
     sessionId: id,
@@ -596,8 +618,11 @@ it.each([
       ) {
         if (
           !authorizeResume &&
-          (mode === "unpaused on recheck" || mode === "failed authorization recheck")
+          (mode === "unpaused on recheck" ||
+            mode === "failed authorization recheck" ||
+            mode === "authorization refusal after leaving")
         ) {
+          if (mode === "authorization refusal after leaving") await pendingRefusal;
           throw decodeApiError(
             409,
             {
@@ -632,7 +657,7 @@ it.each([
       }
       return { available: false, data: [] };
     },
-    { capabilities },
+    { capabilities, manualNavigation: mode === "authorization refusal after leaving" },
   );
 
   const restart = mode.startsWith("restart ");
@@ -661,6 +686,19 @@ it.each([
     expect(readBack).toHaveBeenCalledWith("codex/queue");
     expect(view().getByText("Session state changed. Read it again.")).toBeVisible();
     expect(writes).not.toHaveBeenCalled();
+    return;
+  }
+  if (mode === "authorization refusal after leaving") {
+    expect(writes).toHaveBeenCalledOnce();
+    fireEvent.click(view().getByRole("button", { name: "Leave session" }));
+    expect(view().queryByText("Saved history")).toBeNull();
+    await act(async () => finishRefusal());
+    fireEvent.click(view().getByRole("button", { name: "Open session" }));
+    expect(await view().findByText("Saved history")).toBeVisible();
+    const recheck = await view().findByRole("button", { name: "Recheck authorization" });
+    await act(async () => fireEvent.click(recheck));
+    expect(view().queryByRole("button", { name: "Resume queue" })).toBeNull();
+    expect(writes).toHaveBeenCalledOnce();
     return;
   }
   expect(writes).toHaveBeenCalledOnce();

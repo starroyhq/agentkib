@@ -2256,7 +2256,15 @@ export function useSessionController<Words extends ControllerWords>(
       session,
       liveValue,
     ]);
-    const reportAction = createActionNotice(setNotice, action, requestId, access, live, fields);
+    const reportAction = createActionNotice(
+      client,
+      setNotice,
+      action,
+      requestId,
+      access,
+      live,
+      fields,
+    );
     if (
       action === "queue-resume" &&
       !(await confirmQueueResume({
@@ -2560,9 +2568,11 @@ export function useSessionController<Words extends ControllerWords>(
       activeReceipts.current.delete(requestId);
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
+      const reason = sessionActionRefusalReason(action, sessionAgent, refusal);
+      if (!currentAtCatch && refusal && action === "queue-resume")
+        reportAction("notDispatched", reason, false);
       if (refusal) finishPending();
       if (scopedQueueAction ? stillCurrent() : generation.current === g) {
-        const reason = sessionActionRefusalReason(action, sessionAgent, refusal);
         retryAction.sync(
           action !== "queue-resume" && !onArchiveOutcome && !!refusal,
           retryEntry,

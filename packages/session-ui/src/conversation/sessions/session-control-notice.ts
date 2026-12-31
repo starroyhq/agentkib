@@ -129,6 +129,7 @@ export function useSessionControlNotice(
 }
 
 export function createActionNotice(
+  client: WebClient,
   setNotice: ReturnType<typeof useSessionControlNotice>["setNotice"],
   action: PendingControl["kind"],
   requestId: string,
@@ -139,15 +140,15 @@ export function createActionNotice(
   return (
     state: "accepted" | "notDispatched" | "uncertain",
     reason?: SessionControlNotice["reason"],
-  ) =>
-    setNotice(
-      state,
-      reason,
-      action,
+    showResult = true,
+  ) => {
+    const observation =
       action === "queue-resume" && state !== "uncertain"
         ? observeQueueResume(requestId, access, live, queueActionRead(fields)?.queue)
-        : undefined,
-    );
+        : undefined;
+    if (showResult) setNotice(state, reason, action, observation);
+    else if (state === "notDispatched") rememberQueueResumeHold(client, observation, reason);
+  };
 }
 
 export type SessionWriteRefusal = {

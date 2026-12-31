@@ -1603,7 +1603,7 @@ describe("history references through the real Backend and native protocol", () =
     ).toEqual([null, "offline-model"]);
   }, 25_000);
 
-  it.each(["successful", "busy", "contradicted"] as const)(
+  it.each(["successful", "busy", "contradicted", "later-failed"] as const)(
     "requires independent successful execution evidence to continue omitted model B (%s)",
     async (outcome) => {
       const f = await fixture("codex", false, "0.177.1", "control-only");
@@ -1631,8 +1631,10 @@ describe("history references through the real Backend and native protocol", () =
       await f.setNativeCase(outcome === "busy" ? "omit-b-after-busy" : "omit-b-after-success");
       expect(await settings()).toMatchObject({ status: 200 });
       expect(await f.live()).toMatchObject({ status: "idle" });
-      if (outcome === "contradicted") {
-        await f.setNativeCase("omit-b-after-refusal");
+      if (outcome === "contradicted" || outcome === "later-failed") {
+        await f.setNativeCase(
+          outcome === "later-failed" ? "omit-b-after-busy" : "omit-b-after-refusal",
+        );
         expect(await settings()).toMatchObject({ status: 200 });
       }
       const next = await f.input("Continue with omitted model B");
@@ -1642,7 +1644,11 @@ describe("history references through the real Backend and native protocol", () =
       const expected =
         outcome === "successful"
           ? [200, undefined, "accepted"]
-          : [409, outcome === "busy" ? "model-unverified" : "account-restricted", "not-dispatched"];
+          : [
+              409,
+              outcome === "contradicted" ? "account-restricted" : "model-unverified",
+              "not-dispatched",
+            ];
       expect([result.status, result.body.error, receipt.body.status]).toEqual(expected);
       expect(originalReceipt).toMatchObject({ body: { status: "accepted" } });
       expect(

@@ -108,7 +108,7 @@ export class CodexHostQueue {
       undefined,
       options,
       queuedReports,
-      process.env,
+      undefined,
       pauseDiagnostic,
     );
   }

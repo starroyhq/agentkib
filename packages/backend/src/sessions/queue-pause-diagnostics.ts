@@ -17,8 +17,8 @@ export type QueuePauseDiagnostic = {
   resumeOutcome: QueueResumeOutcome;
 };
 
-export function queuePauseSource(reason: string | null | undefined): QueuePauseSource {
-  if (reason === "user-paused") return "user";
+function queuePauseSource(reason: string | null | undefined): QueuePauseSource {
+  if (reason === "user-paused" || reason === "cancelled") return "user";
   if (reason === "usage-limit") return "usage";
   if (reason === "authorization-changed") return "authorization";
   if (
@@ -32,54 +32,55 @@ export function queuePauseSource(reason: string | null | undefined): QueuePauseS
   return "recovery";
 }
 
-export function providerQueuePauseDiagnostic(
-  reason: string | null,
+const recoveryReasons = new Set(["released", "unsupported-model"]);
+
+export function queuePauseDiagnostic(
+  scope: QueuePauseScope,
+  reason: string | null | undefined,
   queueRevision: number | null,
+  pendingReports: number | null,
   resumeOutcome: QueueResumeOutcome,
 ): QueuePauseDiagnostic {
+  const source = queuePauseSource(reason);
   return {
-    scope: "provider",
-    reason,
-    source: queuePauseSource(reason),
+    scope,
+    reason:
+      reason == null
+        ? null
+        : source !== "recovery" || recoveryReasons.has(reason)
+          ? reason
+          : "unknown",
+    source,
     queueRevision,
-    pendingReports: null,
+    pendingReports,
     resumeOutcome,
   };
 }
 
-export function emitQueuePauseDiagnostic(
-  operation: string,
-  result: Record<string, unknown>,
-  paused: boolean,
-  reason: string | null,
-  revision: number | null,
-  emit: (event: QueuePauseDiagnostic) => void,
-) {
-  if (operation !== "queue-resume" && operation !== "queue-pause") return;
-  const resumeOutcome: QueueResumeOutcome =
-    operation === "queue-resume"
-      ? result.resumeOutcome === "held" || result.resumeOutcome === "blocked"
-        ? result.resumeOutcome
-        : paused
-          ? "held"
-          : "applied"
-      : "held";
-  if (operation === "queue-resume" && result.resumeOutcome === undefined)
-    result.resumeOutcome = resumeOutcome;
-  emit(providerQueuePauseDiagnostic(reason, revision, resumeOutcome));
-}
-
 export function recordProviderQueuePause(
   operation: string,
-  result: Record<string, unknown>,
-  paused: boolean,
-  reason: string | null,
-  revision: number | null,
   sessionId: string,
+  snapshot: () => { reason: string | null; revision: number } | null,
   emit?: (sessionId: string, event: QueuePauseDiagnostic) => void,
 ) {
-  if (emit)
-    emitQueuePauseDiagnostic(operation, result, paused, reason, revision, (event) =>
-      emit(sessionId, event),
+  if (!emit || (operation !== "queue-pause" && operation !== "queue-resume")) return;
+  const observe = () => {
+    try {
+      return snapshot();
+    } catch {
+      // Diagnostic observation cannot affect the control or its receipt.
+      return null;
+    }
+  };
+  const before = operation === "queue-resume" ? observe() : null;
+  return (result: Record<string, unknown>) => {
+    const after = observe();
+    const reason = operation === "queue-pause" ? after?.reason : before?.reason;
+    const outcome =
+      result.accepted === true ? (operation === "queue-pause" ? "held" : "applied") : "blocked";
+    emit(
+      sessionId,
+      queuePauseDiagnostic("provider", reason, after?.revision ?? null, null, outcome),
     );
+  };
 }

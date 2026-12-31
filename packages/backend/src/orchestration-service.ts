@@ -90,6 +90,7 @@ import {
 } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import { PROJECT_AGENT_LOCAL_OWNER } from "./orchestration-request";
 import {
   settledWorkerRestart,
   unknownWorkerRestart,
@@ -107,6 +108,7 @@ import {
   leadReportPauseAllows,
   nextReportWindow,
   openReportBatch,
+  pendingReportCount,
   sealDueReportWindows,
   selectLeadReportForDispatch,
   queueHeldReports,
@@ -143,11 +145,7 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
-import {
-  queuePauseSource,
-  type QueuePauseDiagnostic,
-  type QueueResumeOutcome,
-} from "./sessions/queue-pause-diagnostics";
+import { queuePauseDiagnostic, type QueueResumeOutcome } from "./sessions/queue-pause-diagnostics";
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
@@ -358,7 +356,6 @@ export class OrchestrationService {
       sessionId: string,
       assignment: { leadId: string; laneId: string },
     ) => boolean = () => false,
-    readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
     this.#workspaceRefusal = workerWorkspaceMismatchForLaneHost(lanes, bootId);
@@ -860,10 +857,12 @@ export class OrchestrationService {
     deviceId: string,
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
+    assertAuthorization?: (lead: Lead) => void,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
     const recheckQuota = this.registry.updateReports(sessionId, (lead, keys) => {
+      assertAuthorization?.(lead);
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
       lead.scope = scope;
@@ -912,49 +911,48 @@ export class OrchestrationService {
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
   ) {
-    const before = this.registry.get(sessionId);
-    const lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId);
-    const resumeOutcome: QueueResumeOutcome =
-      before?.reason === "authorization-changed" && lead.reason === "authorization-changed"
-        ? "blocked"
-        : lead.paused
-          ? "held"
-          : "applied";
-    const recovery =
-      resumeOutcome === "applied"
-        ? "dispatch-after-turn"
-        : lead.reason === "usage-limit"
-          ? "wait-for-quota"
-          : lead.reason === "authorization-changed"
-            ? "reauthorize"
-            : "resolve-pause";
-    const event: QueuePauseDiagnostic = {
-      scope: "lead",
-      reason: before?.reason ?? lead.reason,
-      source: queuePauseSource(before?.reason ?? lead.reason),
-      queueRevision: lead.revision,
-      pendingReports:
-        lead.pendingReports.length +
-        (lead.reportDeliveries?.filter((report) => this.#enabledReport(lead, report)).length ?? 0),
+    const before = this.registry.observeLead(sessionId);
+    const revoked = new Error(REMOTE_ERROR_CODES.authorizationChanged);
+    let lead: Lead;
+    let resumeOutcome: QueueResumeOutcome;
+    try {
+      lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId, (current) => {
+        if (
+          current.reason === REMOTE_ERROR_CODES.authorizationChanged &&
+          deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
+          authorizedWorkspaceIds === undefined
+        )
+          throw revoked;
+      });
+      resumeOutcome = lead.paused ? "held" : "applied";
+    } catch (error) {
+      if (error !== revoked) throw error;
+      const current = this.registry.observeLead(sessionId);
+      if (!current || current.reason !== REMOTE_ERROR_CODES.authorizationChanged) throw error;
+      lead = current;
+      resumeOutcome = "blocked";
+    }
+    const diagnostic = queuePauseDiagnostic(
+      "lead",
+      before?.reason ?? lead.reason,
+      lead.revision,
+      pendingReportCount(lead),
       resumeOutcome,
-    };
-    this.pauseDiagnostic?.(sessionId, event);
+    );
+    this.lanes.leadPauseDiagnostic?.(sessionId, diagnostic);
     return {
-      lead,
       resumeOutcome,
       pauseScope: "lead" as const,
       reason: lead.reason,
-      recovery,
+      recovery:
+        resumeOutcome === "applied"
+          ? "dispatch-after-turn"
+          : resumeOutcome === "blocked"
+            ? "reauthorize"
+            : lead.reason === "usage-limit"
+              ? "wait-for-quota"
+              : "resolve-pause",
     };
-  }
-
-  resumeRequest(
-    sessionId: string,
-    deviceId: string,
-    authorizedWorkspaceIds?: readonly string[],
-    workspaceId?: string,
-  ) {
-    return this.resumeResult(sessionId, deviceId, authorizedWorkspaceIds, workspaceId);
   }
 
   /** Release eligible reports and resume collaboration after a native quota update. */

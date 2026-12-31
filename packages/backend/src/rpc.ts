@@ -24,25 +24,6 @@ export class RpcFault extends Error {
 }
 
 const declaredRpcFailures = new WeakSet<object>();
-const queueResumeOutcomes = new Set(["applied", "held", "blocked"]);
-const queuePauseScopes = new Set(["lead", "provider", "worker-dispatch"]);
-
-function controlFailureData(error: unknown): Record<string, string> {
-  if (!error || typeof error !== "object") return {};
-  const value = error as Record<string, unknown>;
-  return {
-    ...(typeof value.resumeOutcome === "string" &&
-      queueResumeOutcomes.has(value.resumeOutcome) && {
-        resumeOutcome: value.resumeOutcome,
-      }),
-    ...(typeof value.pauseScope === "string" &&
-      queuePauseScopes.has(value.pauseScope) && { pauseScope: value.pauseScope }),
-    ...(typeof value.recovery === "string" &&
-      value.recovery.length <= 64 && {
-        recovery: value.recovery,
-      }),
-  };
-}
 
 /** In-process provenance for explicit protocol faults before serialization. */
 export function isDeclaredRpcFailure(error: unknown): boolean {
@@ -50,19 +31,9 @@ export function isDeclaredRpcFailure(error: unknown): boolean {
 }
 
 export function rpcFailure(id: unknown, error: unknown) {
-  const control = controlFailureData(error);
   const fault =
     error instanceof RpcFault
-      ? new RpcFault(
-          error.code,
-          error.message,
-          Object.keys(control).length
-            ? {
-                ...(error.data && typeof error.data === "object" ? error.data : {}),
-                ...control,
-              }
-            : error.data,
-        )
+      ? error
       : new RpcFault(
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "AgentKib command failed",
@@ -71,7 +42,6 @@ export function rpcFailure(id: unknown, error: unknown) {
             : {
                 detail: error instanceof Error ? error.message : "Backend operation failed",
                 ...(error instanceof TaskAdmissionError && { stage: "not-dispatched" }),
-                ...control,
               },
         );
   const reply = {

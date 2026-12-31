@@ -1,3 +1,4 @@
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -790,10 +791,22 @@ describe("Codex quit continuation through the backend runtime", () => {
       }),
     );
     expect(lead.report).not.toHaveBeenCalled();
-    await after.session(
+    const resumed = await after.session(
       { operation: "lead-resume", sessionId: lead.lead, deviceId: lead.leadDevice },
       "claude-code",
     );
+    expect(resumed).toMatchObject({
+      capable: true,
+      eligibility: expect.any(Object),
+      hostNow: expect.any(Number),
+      resumeOutcome: "applied",
+      lead: {
+        workers: [expect.objectContaining({ sessionId: f.sessionId })],
+        pendingReports: expect.any(Number),
+      },
+    });
+    expect(resumed.lead).not.toHaveProperty("reportDeliveries");
+    expect(resumed.lead).not.toHaveProperty("lanes");
     await vi.waitFor(() =>
       expect(lead.report).toHaveBeenCalledExactlyOnceWith(
         lead.lead,
@@ -806,6 +819,47 @@ describe("Codex quit continuation through the backend runtime", () => {
       ),
     );
     expect(await status()).toMatchObject({ lead: { paused: false, reason: null } });
+  });
+
+  it("requires fresh workspace authorization before resuming a revoked Lead", async () => {
+    const f = await fixture();
+    const { lead } = await f.assignLead();
+    const published = vi.spyOn(SessionStreamHub.prototype, "publish");
+    const deviceId = "paired-device";
+    const resume = { operation: "lead-resume", sessionId: lead, deviceId };
+    const authorizedWorkspaceIds = ["workspace"];
+    await f.before.session({ ...resume, authorizedWorkspaceIds }, "claude-code");
+    await f.before.rpc(RUNTIME_METHODS.claudeManaged, {
+      operation: "schedule-invalidate",
+      deviceId,
+    });
+    const status = () => f.before.session({ ...resume, operation: "lead-status" }, "claude-code");
+    const paused = { lead: { paused: true, reason: "authorization-changed" } };
+    expect(await status()).toMatchObject(paused);
+    expect(await f.before.session(resume, "claude-code")).toMatchObject({
+      ...paused,
+      resumeOutcome: "blocked",
+      reason: "authorization-changed",
+      recovery: "reauthorize",
+    });
+    expect(await status()).toMatchObject(paused);
+    expect(published).toHaveBeenCalledWith(lead, "invalidate", {
+      domains: [],
+      queuePauseDiagnostic: {
+        scope: "lead",
+        reason: "authorization-changed",
+        source: "authorization",
+        queueRevision: expect.any(Number),
+        pendingReports: 0,
+        resumeOutcome: "blocked",
+      },
+    });
+    expect(
+      await f.before.session({ ...resume, authorizedWorkspaceIds }, "claude-code"),
+    ).toMatchObject({
+      resumeOutcome: "applied",
+      lead: { paused: false, reason: null },
+    });
   });
 
   it.each([

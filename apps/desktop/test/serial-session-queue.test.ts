@@ -1202,9 +1202,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(f.diagnostics.at(-1)).toMatchObject({
         sessionId: f.sessionId,
         scope: "provider",
-        source: "recovery",
+        reason: "cancelled",
+        source: "user",
         resumeOutcome: "applied",
-        queueRevision: 4,
+        queueRevision: reopened.stateStore.peek(reopened.scope(f.sessionId)!.key)?.revision,
         pendingReports: null,
       });
       const resumed = await f.prepare(reopened);
@@ -1216,6 +1217,42 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(reopened.list(f.sessionId)).toMatchObject({ paused: false, data: [] });
     },
   );
+
+  it("uses the persisted queue revision and redacts an unrecognized pause reason", async () => {
+    const f = await fixture();
+    await f.control()("queue-add", { text: "private draft" });
+    await f.control()("queue-pause");
+    const state = () => f.queue.stateStore.peek(f.queue.scope(f.sessionId)!.key)!;
+    expect(f.diagnostics).toEqual([
+      {
+        sessionId: f.sessionId,
+        scope: "provider",
+        reason: "user-paused",
+        source: "user",
+        queueRevision: state().revision,
+        pendingReports: null,
+        resumeOutcome: "held",
+      },
+    ]);
+    await f.queue.schedule({
+      operation: "schedule-pause",
+      sessionId: f.sessionId,
+      deviceId: "device-a",
+      runtimeBootId: f.queue.bootId,
+      requestId: randomUUID(),
+      reason: "fixture-unregistered-reason",
+    });
+    expect(state().reason).toBe("fixture-unregistered-reason");
+    const original = state().work;
+    expect(await f.control()("queue-resume")).toMatchObject({ resumeOutcome: "applied" });
+    expect(f.diagnostics.at(-1)).toMatchObject({
+      reason: "unknown",
+      source: "recovery",
+      queueRevision: state().revision,
+    });
+    expect(state().work).toEqual(original);
+    expect(f.requests).toEqual([]);
+  });
 
   it("only pauses with pending work and preserves a stronger settings pause", async () => {
     const f = await fixture();
@@ -7426,7 +7463,18 @@ it.each(
   if (action === "explicit resume") {
     if (source === "in flight")
       await expect(f.control()("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
-    else expect((await f.control()("queue-resume")).accepted).toBe(source !== "missing origin");
+    else {
+      const resumed = await f.control()("queue-resume");
+      if (source === "missing origin")
+        expect(resumed).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "control-outcome-unconfirmed",
+          resumeOutcome: "blocked",
+          recovery: "reconcile",
+        });
+      else expect(resumed).toMatchObject({ accepted: true, resumeOutcome: "applied" });
+    }
   }
   const after = f.queue.stateStore.peek(key)!;
   const allowed =

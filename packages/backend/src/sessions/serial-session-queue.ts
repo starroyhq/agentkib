@@ -658,7 +658,12 @@ export class SerialSessionQueue {
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
-    const pauseReasonBefore = this.#state(scope)?.reason ?? null;
+    const diagnostic = recordProviderQueuePause(
+      request.operation,
+      scope.sessionId,
+      () => this.#store.peek(scope.key, "no-wait"),
+      this.pauseDiagnostic,
+    );
     const leadGeneration = report
       ? withManagedLedgerReader(this.#store.dataDir, (database) =>
           retainedLeadGeneration(database, scope.sessionId),
@@ -955,17 +960,10 @@ export class SerialSessionQueue {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
-    recordProviderQueuePause(
-      request.operation,
-      result,
-      this.#state(scope)?.paused === true,
-      pauseReasonBefore,
-      typeof live.revision === "number" ? live.revision : null,
-      scope.sessionId,
-      this.pauseDiagnostic,
-    );
+    diagnostic?.(result);
     return result;
   }
+
   tryQueuePersonalSend(
     scope: QueueScope,
     admission: PersonalSendAdmission,
@@ -982,6 +980,7 @@ export class SerialSessionQueue {
     return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot, scope)
       ?.ack;
   }
+
   #assertNoSerialPreflight(scope: QueueScope) {
     if (
       !this.codex &&
@@ -989,15 +988,18 @@ export class SerialSessionQueue {
     )
       throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   }
+
   #releasePermit(id: string, permit: Permit): void {
     permit.revoked = true;
     this.#forgetPermit(id, permit);
     this.#store.releaseSerialAttempt(permit.scope, permit.item, !!permit.sending && !this.codex);
   }
+
   #forgetPermit(id: string, permit: Permit) {
     this.#store.releaseSerialReservation(permit.reservation);
     this.#permits.delete(id);
   }
+
   #releasePermits(scope: QueueScope, deviceId?: string): void {
     if (!deviceId) this.#quotaRetries.delete(scope.key);
     for (const [id, permit] of this.#permits)
@@ -1009,6 +1011,7 @@ export class SerialSessionQueue {
       )
         this.#releasePermit(id, permit);
   }
+
   invalidate(deviceId: string, quitting = false): void {
     for (const scope of this.#scopes()) {
       this.#releasePermits(scope, deviceId);

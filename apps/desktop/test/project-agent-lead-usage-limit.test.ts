@@ -371,7 +371,10 @@ describe("a Project Agent at its own usage limit", () => {
       pauseScope: "lead",
       reason: "usage-limit",
       recovery: "wait-for-quota",
-      lead: { paused: true, reason: "usage-limit" },
+    });
+    expect(service.roles().get(owner.sessionId)).toMatchObject({
+      paused: true,
+      reason: "usage-limit",
     });
   });
 

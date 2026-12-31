@@ -179,6 +179,7 @@ import { sessionTransferReadMethods } from "./runtime-session-transfer-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
+  localCostProvider,
   ownerReadMethods,
   readMethod,
   runtimeHandshake,
@@ -303,6 +304,7 @@ import {
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 const directMethodSignal = new AbortController().signal;
 export { quitWorkDecisionSchema };
+
 export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
@@ -686,12 +688,6 @@ export class TypeScriptBackend {
         ),
         [rpc.resolveStoragePath]: readMethod((params) =>
           this.#storage!.resolve(string(params, "workspaceId"), string(params, "relativePath")),
-        ),
-        [rpc.localCostSnapshot]: readMethod((params) =>
-          this.#quota!.costSnapshot(localCostProvider(params.provider)),
-        ),
-        [rpc.localCostStatus]: readMethod((params) =>
-          this.#quota!.costStatus(localCostProvider(params.provider)),
         ),
         [rpc.refreshInsights]: batchMethod(() => this.#insightRefresh!.refresh(), {
           key: () => "",
@@ -2404,6 +2400,7 @@ export class TypeScriptBackend {
             confirm,
           )
         : confirm();
+    let resume: ReturnType<OrchestrationService["resumeResult"]> | undefined;
     let toolsChanged = false;
     switch (operation) {
       case "lead-status":
@@ -2446,7 +2443,8 @@ export class TypeScriptBackend {
         break;
       case "lead-resume": {
         const resumeWorkspaces = authorizedLeadWorkspaces(params);
-        return orchestration.resumeRequest(sessionId, deviceId, resumeWorkspaces, workspaceId);
+        resume = orchestration.resumeResult(sessionId, deviceId, resumeWorkspaces, workspaceId);
+        break;
       }
       case "lead-update": {
         const scope = params.scope;
@@ -2506,7 +2504,10 @@ export class TypeScriptBackend {
       this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
     )
       throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
-    return readProjectAgentOverview(orchestration, scope, workspaceId, params);
+    return {
+      ...(await readProjectAgentOverview(orchestration, scope, workspaceId, params)),
+      ...resume,
+    };
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {
@@ -2624,6 +2625,8 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      leadPauseDiagnostic: (id, queuePauseDiagnostic) =>
+        this.#sessionStream?.publish(id, "invalidate", { domains: [], queuePauseDiagnostic }),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: routeLeadReportTransfer({
         provider: (id) => sessionProviderDeclaration(session(id)?.agent),
@@ -3741,8 +3744,4 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
-}
-function localCostProvider(value: unknown): "codex" | "claude" {
-  if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
-  return value;
 }

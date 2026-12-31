@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import {
   isAntigravityPermissionMode,
   REMOTE_ERROR_CODES,
@@ -10,6 +11,7 @@ import { historyReferenceSchema, validHistoryControl } from "../history-control-
 import type { LeadReportDispatch } from "../message-lead-reports";
 import { withPersonStopEffect } from "./person-stop";
 import type { SerialSessionQueue } from "./serial-session-queue";
+import { controlReceiptFingerprint } from "./control-fingerprint";
 import { admitControlReceipt, stableJson } from "./control-receipts";
 
 export { stableJson };
@@ -144,6 +146,26 @@ export function managedControlEffects(
   };
 }
 
+export type AcpSendIntent = Readonly<{
+  request: ManagedControlRequest;
+  fingerprint: string;
+  attempt: number;
+}>;
+
+function sendIntent(request: ManagedControlRequest, fingerprint: string): AcpSendIntent {
+  return Object.freeze({ request: Object.freeze({ ...request }), fingerprint, attempt: 1 });
+}
+
+class PreWriteAdmissionBusyError extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.sessionBusy);
+  }
+}
+
+function isSessionBusyError(error: unknown): boolean {
+  return error instanceof Error && error.message === REMOTE_ERROR_CODES.sessionBusy;
+}
+
 /** The scheduler uses its own permit. New ACP sends recheck the queue at the native write. */
 export function admitAcpSend(
   value: Record<string, unknown>,
@@ -163,17 +185,83 @@ export function admitAcpSend(
     const admission = queue.acpWorkerAdmission(sessionId);
     if (!admission) throw new Error("session-unavailable");
     if (admission.workerQueue || admission.workerQueueBacklog)
-      throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+      throw new PreWriteAdmissionBusyError();
+  };
+  const replanReturnedRefusal = async (
+    result: unknown,
+    request: ManagedControlRequest,
+  ): Promise<Record<string, unknown> | undefined> => {
+    if (typeof result !== "object" || result === null) return;
+    const refusal = result as Record<string, unknown>;
+    if (refusal.controlOutcome !== "not-dispatched") return;
+    const replanned = { ...request, requestId: randomUUID() };
+    const replannedFingerprint = controlReceiptFingerprint(stableJson(replanned));
+    if (refusal.reason === REMOTE_ERROR_CODES.sessionBusy) {
+      const queued = await queue.tryQueueAcpSend(
+        replanned,
+        replannedFingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+        true,
+      );
+      return queued;
+    }
+    if (refusal.reason === "stale-or-disabled-control")
+      return queue.tryQueueAcpSend(
+        replanned,
+        replannedFingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+        true,
+        true,
+      );
   };
   if (!personal) return send(value, guard);
   if (value.allowQueue !== true) return send(value, beforeDispatch);
   const { allowQueue: _allowQueue, ...direct } = value;
-  return admit(
-    direct,
-    async (request, fingerprint) =>
-      (await queue.tryQueueAcpSend(request, fingerprint, blocksQueueAdd, beforeDispatch)) ??
-      send(direct, guard),
-  );
+  return admit(direct, async (request, fingerprint) => {
+    const intent = sendIntent(request, fingerprint);
+    try {
+      const queued = await queue.tryQueueAcpSend(
+        intent.request,
+        intent.fingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+      );
+      if (queued) return queued;
+      const result = await send(intent.request, guard);
+      return (await replanReturnedRefusal(result, intent.request)) ?? result;
+    } catch (error) {
+      if (error instanceof Error && error.message === "queue-add-blocked")
+        throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+      if (error instanceof Error && error.message === "stale-or-disabled-control") {
+        // A revision-only race may be re-read once. The queue method rechecks scope, workspace,
+        // runtime boot and the native binding before returning the updated immutable intent.
+        const refreshedFingerprint = controlReceiptFingerprint(stableJson(intent.request));
+        return (
+          (await queue.tryQueueAcpSend(
+            intent.request,
+            refreshedFingerprint,
+            blocksQueueAdd,
+            beforeDispatch,
+            true,
+            true,
+          )) ?? Promise.reject(error)
+        );
+      }
+      if (!(error instanceof PreWriteAdmissionBusyError) && !isSessionBusyError(error)) throw error;
+      // The native write has not started. Re-read the serial queue once using the immutable
+      // intent. Binding, runtime and unknown-outcome failures remain fail-closed in the queue.
+      const queued = await queue.tryQueueAcpSend(
+        intent.request,
+        intent.fingerprint,
+        blocksQueueAdd,
+        beforeDispatch,
+        true,
+      );
+      return queued ?? Promise.reject(error);
+    }
+  });
 }
 
 type ControlAdmissionContext = {

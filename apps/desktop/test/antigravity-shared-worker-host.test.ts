@@ -4270,6 +4270,51 @@ it("runs the captured dispatch fingerprint through the production observed windo
   expect(item!.content).toBe("Production observed task");
 });
 
+it.each(["session-busy", "stale-or-disabled-control"] as const)(
+  "replans a real Antigravity provider %s return into one queue item",
+  async (reason) => {
+    const f = fixture();
+    const fleet = await admissionFleet(f, [1]);
+    const {
+      workers: [sessionId],
+    } = fleet.groups[0]!;
+    const nativeSend = vi
+      .spyOn(AntigravityManagedRunner.prototype, "send")
+      .mockRejectedValueOnce(new Error(reason));
+    try {
+      const live = await f.live(sessionId);
+      const originalRequestId = randomUUID();
+      const result = (await f.web.managedControl({
+        operation: "send",
+        sessionId,
+        requestId: originalRequestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: `Provider returned ${reason}`,
+        allowQueue: true,
+      })) as Record<string, unknown>;
+      expect(result).toMatchObject({
+        accepted: true,
+        completed: false,
+        controlOutcome: "accepted",
+      });
+      expect(result.requestId).not.toBe(originalRequestId);
+      expect(nativeSend).toHaveBeenCalledTimes(1);
+      const queue = await f.web.managedQueueList({
+        operation: "queue-list",
+        sessionId,
+        deviceId,
+      });
+      expect(queue.data).toHaveLength(1);
+      expect(queue.data).toMatchObject([{ text: `Provider returned ${reason}` }]);
+    } finally {
+      nativeSend.mockRestore();
+    }
+  },
+);
+
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);

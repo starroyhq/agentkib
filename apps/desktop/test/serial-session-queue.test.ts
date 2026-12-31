@@ -212,6 +212,7 @@ async function fixture(
     sessionId,
     mode,
     queue,
+    send,
     open,
     control,
     prepare,
@@ -7536,6 +7537,142 @@ it.each([
     expect(readControlReceipt(f.directory, credential)).toMatchObject({ ack: original });
   },
 );
+
+it("replans a pre-write admission race into one queued intent", async () => {
+  const f = await fixture("devin");
+  f.live({ status: "idle", sendEnabled: true });
+  f.send.mockRejectedValueOnce(new Error(REMOTE_ERROR_CODES.sessionBusy));
+  const request = {
+    operation: "send" as const,
+    sessionId: f.sessionId,
+    requestId: randomUUID(),
+    deviceId: "device-a",
+    runtimeBootId: f.queue.bootId,
+    expectedRevision: 4,
+    experimentalEnabled: true,
+    text: "one immutable intent",
+    allowQueue: true,
+  };
+  const result = await admitAcpSend(
+    request,
+    f.sessionId,
+    f.queue,
+    true,
+    undefined,
+    undefined,
+    (direct, execute) =>
+      admitManagedControl(
+        {
+          dataDir: f.directory,
+          controlSessions: new Map(),
+          isSessionObserved: () => false,
+          runnerForSession: () => undefined,
+        },
+        direct,
+        antigravityManagedControlSchema,
+        execute,
+      ),
+    (direct, guard) => f.send(direct, guard),
+  );
+  expect(result).toMatchObject({ accepted: true, completed: false, controlOutcome: "accepted" });
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(f.queue.list(f.sessionId).data).toMatchObject([{ text: "one immutable intent" }]);
+});
+
+it.each([REMOTE_ERROR_CODES.sessionBusy, "stale-or-disabled-control"] as const)(
+  "replans a provider-returned %s refusal into one queued intent",
+  async (reason) => {
+    const f = await fixture("devin");
+    f.live({ status: "idle", sendEnabled: true });
+    f.send.mockResolvedValueOnce({
+      accepted: false,
+      completed: false,
+      sessionId: f.sessionId,
+      requestId: randomUUID(),
+      runtimeBootId: f.queue.bootId,
+      controlOutcome: "not-dispatched",
+      reason,
+    });
+    const request = {
+      operation: "send" as const,
+      sessionId: f.sessionId,
+      requestId: randomUUID(),
+      deviceId: "device-a",
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: 4,
+      experimentalEnabled: true,
+      text: `returned ${reason}`,
+      allowQueue: true,
+    };
+    const result = await admitAcpSend(
+      request,
+      f.sessionId,
+      f.queue,
+      true,
+      undefined,
+      undefined,
+      (direct, execute) =>
+        admitManagedControl(
+          {
+            dataDir: f.directory,
+            controlSessions: new Map(),
+            isSessionObserved: () => false,
+            runnerForSession: () => undefined,
+          },
+          direct,
+          antigravityManagedControlSchema,
+          execute,
+        ),
+      (direct, guard) => f.send(direct, guard),
+    );
+    expect(result).toMatchObject({ accepted: true, completed: false, controlOutcome: "accepted" });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.queue.list(f.sessionId).data).toMatchObject([{ text: `returned ${reason}` }]);
+  },
+);
+
+it("re-reads one revision-only race before queueing the same intent", async () => {
+  const f = await fixture("devin");
+  f.live({ status: "idle", sendEnabled: true });
+  f.send.mockImplementationOnce(async () => {
+    f.live({ revision: 5 });
+    throw new Error("stale-or-disabled-control");
+  });
+  const request = {
+    operation: "send" as const,
+    sessionId: f.sessionId,
+    requestId: randomUUID(),
+    deviceId: "device-a",
+    runtimeBootId: f.queue.bootId,
+    expectedRevision: 4,
+    experimentalEnabled: true,
+    text: "revision race",
+    allowQueue: true,
+  };
+  const result = await admitAcpSend(
+    request,
+    f.sessionId,
+    f.queue,
+    true,
+    undefined,
+    undefined,
+    (direct, execute) =>
+      admitManagedControl(
+        {
+          dataDir: f.directory,
+          controlSessions: new Map(),
+          isSessionObserved: () => false,
+          runnerForSession: () => undefined,
+        },
+        direct,
+        antigravityManagedControlSchema,
+        execute,
+      ),
+    (direct, guard) => f.send(direct, guard),
+  );
+  expect(result).toMatchObject({ accepted: true, completed: false, controlOutcome: "accepted" });
+  expect(f.queue.list(f.sessionId).data).toMatchObject([{ text: "revision race" }]);
+});
 
 describe("released serial queue evidence", () => {
   it.each(["deepseek-harness", "antigravity"] as const)(

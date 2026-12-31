@@ -69,6 +69,7 @@ import {
   captureCodexHistory,
   checkpointUnwrittenCodexThread,
   codexAttachedThread,
+  codexOpeningReply,
 } from "./codex-native-attachment";
 import {
   CodexColdQueueReads,
@@ -4884,6 +4885,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                     quitQueueWritten = true;
                   },
                   onModelRejection,
+                  codexOpeningReply(dispatchRunner.modelTurns, modelDispatch),
                   !!quitResume.modelSource,
                 )
               : await requestCodexModelWrite(
@@ -4901,6 +4903,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   },
                   modelPermit && onModelRejection,
                   workerRestart ? 4_000 : undefined,
+                  opensTurn
+                    ? codexOpeningReply(dispatchRunner.modelTurns, modelDispatch)
+                    : undefined,
                 );
         } catch (error) {
           runner.modelTurns.discard(modelDispatch);

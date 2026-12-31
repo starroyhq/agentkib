@@ -1202,6 +1202,7 @@ export async function requestCodexModelWrite(
   beforeWrite: () => void,
   onRefusal: ((step: string) => void) | undefined,
   timeout?: number,
+  onResult?: (result: unknown) => void,
 ) {
   let written = false;
   try {
@@ -1213,6 +1214,7 @@ export async function requestCodexModelWrite(
         written = true;
       },
       timeout,
+      onResult,
     );
   } catch (error) {
     if (written && isCodexAccountModelRejection(error)) onRefusal?.(method);

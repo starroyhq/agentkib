@@ -1,5 +1,6 @@
 import { CodexAppServerError, codexThreadMissing, codexWriterBusy } from "./codex-app-server";
 import { codexControlRefusal } from "./control-reasons";
+import type { CodexModelTurnObservation, CodexModelTurns } from "./codex-model-turn-observation";
 import {
   acknowledgeDispatchedManagedCommand,
   annotateManagedCommand,
@@ -98,6 +99,16 @@ export function assertLocalCodexEnvironments(environments: unknown) {
     )
   )
     throw new Error("remote-environment-not-supported");
+}
+
+export function codexOpeningReply(
+  turns: CodexModelTurns,
+  observation: CodexModelTurnObservation | undefined,
+) {
+  return (value: unknown) => {
+    if (isObject(value) && isObject(value.turn) && value.turn.status === "inProgress")
+      turns.observeReply(observation, value);
+  };
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

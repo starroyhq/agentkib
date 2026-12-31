@@ -447,6 +447,7 @@ export async function dispatchCodexQuitContinuation(
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
   onModelRejection: (step: string) => void,
+  observeTurnReply: (result: unknown) => void,
   witnessed = false,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
@@ -462,6 +463,8 @@ export async function dispatchCodexQuitContinuation(
         beforeTurnStart();
       },
       onModelRejection,
+      undefined,
+      observeTurnReply,
     );
 
   const clientUserMessageId = params.clientUserMessageId;
@@ -568,6 +571,8 @@ export async function dispatchCodexQuitContinuation(
         beforeTurnStart();
       },
       onModelRejection,
+      undefined,
+      observeTurnReply,
     );
   } catch (error) {
     if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);

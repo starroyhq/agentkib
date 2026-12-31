@@ -410,6 +410,7 @@ export class CodexHostQueue {
     nativeSettings,
     observeNativeSettings,
     beforeTurnStart,
+    observeTurnReply,
     confirmTurn,
     discardTurn,
     onModelRejection,
@@ -432,6 +433,7 @@ export class CodexHostQueue {
     nativeSettings: ReturnType<CodexNativeModelSettings["current"]>;
     observeNativeSettings: CodexNativeModelSettings["current"];
     beforeTurnStart?: (exclusiveStep: boolean) => void;
+    observeTurnReply: (value: unknown) => void;
     confirmTurn: (turn: Record<string, unknown>) => boolean;
     discardTurn: () => void;
     onModelRejection?: (step: string) => void;
@@ -467,19 +469,21 @@ export class CodexHostQueue {
     };
     const requestTurn = async (...args: Parameters<CodexAppServerSession["request"]>) => {
       const [method, params, beforeWrite, timeout] = args;
+      const opensTurn = method === "turn/start" || method === "thread/queue/start";
       return requestCodexModelWrite(
         session,
         method,
         params,
         () => {
           beforeWrite?.();
-          if (method === "turn/start" || method === "thread/queue/start") {
+          if (opensTurn) {
             beforeTurnStart?.(method === "turn/start" && !hasNativeQueue);
             turnDispatched = true;
           }
         },
         onModelRejection,
         timeout,
+        opensTurn ? observeTurnReply : undefined,
       );
     };
     if (!hasNativeQueue) {

@@ -1,10 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { DesktopApi, LiquidGlassSettings } from "../../electron/api";
-
-function currentDesktopApi(): DesktopApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  return window.agentkibDesktop;
-}
+import { desktopApi } from "./desktop";
 
 const INACTIVE_SETTINGS: LiquidGlassSettings = Object.freeze({
   supported: false,
@@ -14,8 +10,17 @@ const INACTIVE_SETTINGS: LiquidGlassSettings = Object.freeze({
 
 let currentSettings: LiquidGlassSettings = INACTIVE_SETTINGS;
 let initialized = false;
+let updateEpoch = 0;
 let unsubscribeIpc: (() => void) | undefined;
 const listeners = new Set<() => void>();
+
+export function optionalDesktopApi(): DesktopApi | undefined {
+  try {
+    return desktopApi();
+  } catch {
+    return undefined;
+  }
+}
 
 function applyDocumentAttribute(settings: LiquidGlassSettings): void {
   if (typeof document === "undefined") return;
@@ -46,15 +51,20 @@ function publish(next: LiquidGlassSettings): void {
 
 export function initializeLiquidGlassStore(): void {
   if (initialized) return;
-  const desktop = currentDesktopApi();
+  const desktop = optionalDesktopApi();
   if (!desktop?.shell?.liquidGlass) return;
   initialized = true;
   unsubscribeIpc = desktop.events?.onLiquidGlassChanged?.((settings) => {
-    if (settings && typeof settings === "object") publish(settings);
+    if (settings && typeof settings === "object") {
+      updateEpoch += 1;
+      publish(settings);
+    }
   });
+  const queryEpoch = updateEpoch;
   void desktop.shell
     .liquidGlass()
     .then((settings) => {
+      if (!initialized || updateEpoch !== queryEpoch) return;
       if (settings && typeof settings === "object") publish(settings);
     })
     .catch(() => undefined);
@@ -64,6 +74,7 @@ export function resetLiquidGlassStoreForTests(): void {
   unsubscribeIpc?.();
   unsubscribeIpc = undefined;
   initialized = false;
+  updateEpoch += 1;
   currentSettings = INACTIVE_SETTINGS;
   listeners.clear();
   if (typeof document !== "undefined") {
@@ -93,9 +104,11 @@ export function useLiquidGlass(): LiquidGlassSettings {
 }
 
 export async function setLiquidGlassPreference(enabled: boolean): Promise<LiquidGlassSettings> {
-  const setter = currentDesktopApi()?.shell?.setLiquidGlass;
+  const setter = optionalDesktopApi()?.shell?.setLiquidGlass;
   if (!setter) return currentSettings;
+  updateEpoch += 1;
   const updated = await setter(enabled);
+  updateEpoch += 1;
   if (updated && typeof updated === "object") publish(updated);
   return currentSettings;
 }

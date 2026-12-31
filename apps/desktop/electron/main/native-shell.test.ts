@@ -1417,6 +1417,12 @@ describe("menu bar icon and popover", () => {
       detach: vi.fn(() => true),
     };
     const { shell, tray, mainWindow } = startTray("darwin", { menubarGlass: glassBridge });
+    const mainSend = (mainWindow as unknown as FakeWindow).webContents.send;
+    expect(mainSend).toHaveBeenCalledExactlyOnceWith("agentkib:liquid-glass-changed", {
+      supported: true,
+      enabled: true,
+      active: true,
+    });
     expect(shell.liquidGlassSettings()).toEqual({
       supported: true,
       enabled: true,
@@ -1428,7 +1434,7 @@ describe("menu bar icon and popover", () => {
     tray.handlers.get("click")!({}, tray.getBounds());
     const glassWin = await firstShow;
     glassWin.hide();
-    electron.send.mockClear();
+    mainSend.mockClear();
 
     const off = shell.setLiquidGlassEnabled(false);
     expect(off).toEqual({
@@ -1439,10 +1445,7 @@ describe("menu bar icon and popover", () => {
     expect(shell.popoverMaterial()).toBe("vibrancy");
     expect(glassBridge.detach).toHaveBeenCalledWith(glassWin);
     expect(glassWin.destroyed).toBe(true);
-    expect((mainWindow as unknown as FakeWindow).webContents.send).toHaveBeenCalledExactlyOnceWith(
-      "agentkib:liquid-glass-changed",
-      off,
-    );
+    expect(mainSend).toHaveBeenCalledExactlyOnceWith("agentkib:liquid-glass-changed", off);
     shell.destroy();
   });
 });

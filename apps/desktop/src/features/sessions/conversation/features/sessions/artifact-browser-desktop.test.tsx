@@ -38,9 +38,11 @@ const makeEntry = (
 
 function DesktopHarness({
   session,
+  liquidGlassActive = false,
   children,
 }: {
   session: SessionArtifactBrowserProps["session"];
+  liquidGlassActive?: boolean;
   children: ReactNode;
 }) {
   const platform = useDesktopSessionPlatform(session.client);
@@ -48,7 +50,7 @@ function DesktopHarness({
     ...platform,
     desktop:
       platform.kind === "desktop"
-        ? { ...platform.desktop, isMacOS: true, artifactAction }
+        ? { ...platform.desktop, isMacOS: true, liquidGlassActive, artifactAction }
         : undefined,
   };
   return (
@@ -213,9 +215,32 @@ describe("Desktop right panel (files & artifacts)", () => {
     expect(dialog.className).toContain("bottom-0");
   });
 
-  it("mounts the transient dual-layer SVG droplet filter only during the 260ms panel split/merge when Liquid Glass is active", async () => {
+  it("mounts the transient dual-layer SVG droplet filter during both open and close 260ms transitions via SessionPlatform injection (S7 + F6)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    document.documentElement.dataset.liquidGlass = "true";
+    const originalAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.animate = vi.fn((_keyframes, options) => {
+      const duration =
+        typeof options === "object" && typeof options?.duration === "number"
+          ? options.duration
+          : 260;
+      const anim = {
+        playState: "running",
+        currentTime: 0,
+        effect: { setKeyframes: vi.fn() },
+        onfinish: null as ((event: AnimationPlaybackEvent) => void) | null,
+        pause: vi.fn(),
+        play: vi.fn(),
+        cancel: vi.fn(() => {
+          anim.playState = "idle";
+          clearTimeout(timer);
+        }),
+      };
+      const timer = setTimeout(() => {
+        anim.playState = "finished";
+        anim.onfinish?.({} as AnimationPlaybackEvent);
+      }, duration);
+      return anim as unknown as Animation;
+    });
     try {
       const request = vi.fn(async (path: string) => {
         if (path === "files/workspaces")
@@ -232,7 +257,7 @@ describe("Desktop right panel (files & artifacts)", () => {
       } as unknown as SessionArtifactBrowserProps["session"];
 
       const view = render(
-        <DesktopHarness session={session}>
+        <DesktopHarness session={session} liquidGlassActive>
           <ArtifactWorkspace
             browser={<SessionArtifactBrowser session={session} open={false} showTrigger={false} />}
           >
@@ -241,8 +266,9 @@ describe("Desktop right panel (files & artifacts)", () => {
         </DesktopHarness>,
       );
 
+      // 1) Expand: mounts transient SVG droplet filter and unmounts after 260ms.
       view.rerender(
-        <DesktopHarness session={session}>
+        <DesktopHarness session={session} liquidGlassActive>
           <ArtifactWorkspace
             browser={<SessionArtifactBrowser session={session} open showTrigger={false} />}
           >
@@ -261,13 +287,33 @@ describe("Desktop right panel (files & artifacts)", () => {
 
       expect(controls).not.toHaveAttribute("data-droplet-morphing");
       expect(view.container.querySelector("[data-droplet-backing]")).toBeNull();
+
+      // 2) Collapse: retains panel during exit slide and runs the reverse droplet merge filter (F6).
+      view.rerender(
+        <DesktopHarness session={session} liquidGlassActive>
+          <ArtifactWorkspace
+            browser={<SessionArtifactBrowser session={session} open={false} showTrigger={false} />}
+          >
+            <div>Main thread</div>
+          </ArtifactWorkspace>
+        </DesktopHarness>,
+      );
+
+      expect(controls).toHaveAttribute("data-droplet-morphing", "true");
+      expect(view.container.querySelector("[data-droplet-backing]")).not.toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(310);
+      });
+
+      expect(view.container.querySelector("[data-droplet-backing]")).toBeNull();
     } finally {
-      delete document.documentElement.dataset.liquidGlass;
+      HTMLElement.prototype.animate = originalAnimate;
       vi.useRealTimers();
     }
   });
 
-  it("transitions ScrollToBottomButton out over 150ms as a pure circular button and cuts immediately under prefers-reduced-motion", () => {
+  it("keeps the same ScrollToBottomButton DOM node connected throughout the 150ms fade-out and cuts immediately under prefers-reduced-motion (F7)", () => {
     vi.useFakeTimers();
     try {
       const viewportRef = createRef<HTMLElement>();
@@ -328,6 +374,8 @@ describe("Desktop right panel (files & artifacts)", () => {
       scrollTop = 200;
       fireEvent.scroll(viewport);
       const jumpBtn = screen.getByRole("button", { name: "回到底部" });
+      const animateSpy = vi.fn();
+      jumpBtn.animate = animateSpy;
       expect(jumpBtn).toHaveClass("rounded-full");
       expect(view.container.querySelector("[data-scroll-to-bottom-state]")).toHaveAttribute(
         "data-scroll-to-bottom-state",
@@ -337,13 +385,21 @@ describe("Desktop right panel (files & artifacts)", () => {
       scrollTop = 800;
       fireEvent.scroll(viewport);
       expect(screen.queryByRole("button", { name: "回到底部" })).toBeNull();
+      // F7: At 18ms into exit, the original button DOM node is still connected and animating out.
+      act(() => {
+        vi.advanceTimersByTime(18);
+      });
+      expect(jumpBtn.isConnected).toBe(true);
+      expect(view.container.querySelector("[data-scroll-to-bottom-button]")).toBe(jumpBtn);
+      expect(animateSpy).toHaveBeenCalledOnce();
       const exitingWrap = view.container.querySelector("[data-scroll-to-bottom-state]");
       expect(exitingWrap).toHaveAttribute("data-scroll-to-bottom-state", "exiting");
       expect(exitingWrap).toHaveAttribute("aria-hidden", "true");
 
       act(() => {
-        vi.advanceTimersByTime(160);
+        vi.advanceTimersByTime(150);
       });
+      expect(jumpBtn.isConnected).toBe(false);
       expect(view.container.querySelector("[data-scroll-to-bottom-state]")).toBeNull();
 
       // Under prefers-reduced-motion: reduce, exiting unmounts in 0ms without lingering.

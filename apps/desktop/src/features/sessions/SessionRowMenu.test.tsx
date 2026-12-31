@@ -13,6 +13,11 @@ import {
 } from "@agentkib/session-ui";
 import { ApiError, sessionProviderDeclaration } from "@agentkib/web-client";
 import { initializeI18n } from "@/core/i18n";
+import { resetLiquidGlassStoreForTests } from "@/core/liquid-glass";
+import {
+  setUiDefaultNativeActionMenuSource,
+  type UiNativeActionMenuSource,
+} from "@agentkib/ui/config";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { ConversationSessionSummary } from "@/core/types";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
@@ -74,6 +79,8 @@ beforeEach(() => {
   client.sessionAction.mockResolvedValue({ accepted: true });
 });
 afterEach(() => {
+  setUiDefaultNativeActionMenuSource(null);
+  resetLiquidGlassStoreForTests();
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -4866,5 +4873,172 @@ describe("a session row's menu on the desktop", () => {
         sessionResumeCommandScope(agent),
       );
     }
+  });
+
+  it("pops native NSMenu once across skeleton and 650ms capability arrivals, dispatching the first Pin choice immediately (F2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const capRead = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValue(capRead.promise);
+      client.setSessionPinned.mockResolvedValue({ pinned: true });
+      const popupWaiter = deferred<string | null>();
+      const popup = vi.fn<UiNativeActionMenuSource["popup"]>(() => popupWaiter.promise);
+      setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+      render(
+        <AppDialogProvider>
+          <SessionRowMenu
+            session={{ ...summary("codex"), pinningAvailable: true, pinned: false }}
+          />
+        </AppDialogProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+
+      // 120ms snapshot budget expires -> single popup opens with Pin enabled and unconfirmed actions disabled.
+      await act(async () => {
+        vi.advanceTimersByTime(125);
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      const items = popup.mock.calls[0]![0].items;
+      const pinItem = items.find((entry) => entry.label === "Pin session");
+      expect(pinItem?.enabled).toBe(true);
+      expect(items.find((entry) => entry.label === copy.rename)?.enabled).toBe(false);
+
+      // Skeleton timer at 300ms and capability arrival at 650ms re-render SessionRowMenu without re-popping.
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+        await Promise.resolve();
+        vi.advanceTimersByTime(330);
+        capRead.resolve({
+          sessionId: "session",
+          features: {
+            rename: { available: true },
+            archive: { available: true },
+            delete: { available: true },
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+
+      // User picks Pin from that first popup at 870ms -> dispatches once immediately.
+      await act(async () => {
+        vi.advanceTimersByTime(220);
+        popupWaiter.resolve(pinItem?.id ?? null);
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      expect(client.setSessionPinned).toHaveBeenCalledExactlyOnceWith("session", true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables capability-dependent native actions on read failure and completes Retry into a refreshed popup (F3)", async () => {
+    client.sessionCapabilities
+      .mockRejectedValueOnce(new Error("transient read failure"))
+      .mockResolvedValueOnce({
+        sessionId: "session",
+        features: {
+          rename: { available: true },
+          archive: { available: true },
+          delete: { available: true },
+        },
+      });
+
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (request) => {
+      const retry = request.items.find((entry) => entry.label?.includes("Retry"));
+      if (retry) return retry.id ?? null;
+      return request.items.find((entry) => entry.label === copy.rename)?.id ?? null;
+    });
+    setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+    open(summary("codex"));
+
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(2));
+    const firstItems = popup.mock.calls[0]![0].items;
+    expect(firstItems.find((entry) => entry.label?.includes("Retry"))?.enabled).toBe(true);
+    expect(firstItems.find((entry) => entry.label === copy.rename)?.enabled).toBe(false);
+    expect(firstItems.find((entry) => entry.label === copy.archive)?.enabled).toBe(false);
+    expect(firstItems.find((entry) => entry.label === copy.delete)?.enabled).toBe(false);
+
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+    const secondItems = popup.mock.calls[1]![0].items;
+    expect(secondItems.find((entry) => entry.label === copy.rename)?.enabled).toBe(true);
+    expect(await screen.findByRole("dialog", { name: copy.rename })).toBeInTheDocument();
+  });
+
+  it("bounds hover prewarm concurrency, cancels abandoned row prewarms on pointerleave, and reuses in-flight reads on click (F5)", async () => {
+    getDesktop.mockReturnValue({
+      claude: { request: claudeRequest },
+      events: { onLiquidGlassChanged: () => () => undefined },
+      shell: {
+        liquidGlass: async () => ({ supported: true, enabled: true, active: true }),
+      },
+    });
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<() => void> = [];
+    client.sessionCapabilities.mockImplementation(
+      (_sessionId: string, _agent: string, signal?: AbortSignal) => {
+        if (signal) signals.push(signal);
+        return new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              sessionId: _sessionId,
+              features: { rename: { available: true } },
+            }),
+          );
+        });
+      },
+    );
+
+    const cache = createSessionMenuCapabilitiesCache();
+    const { container } = render(
+      <AppDialogProvider>
+        <SessionMenuCapabilitiesCacheProvider value={cache}>
+          {Array.from({ length: 6 }, (_, index) => (
+            <div key={index} data-session-menu-row={`s-${index}`}>
+              <SessionRowMenu
+                session={{ ...summary("codex"), id: `s-${index}`, title: `Row ${index}` }}
+              />
+            </div>
+          ))}
+        </SessionMenuCapabilitiesCacheProvider>
+      </AppDialogProvider>,
+    );
+
+    // Wait for liquidGlass store to activate prewarmOnHover.
+    await waitFor(() => expect(document.documentElement.dataset.liquidGlass).toBe("true"));
+
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-session-menu-row]")];
+    // Entering 5 rows concurrently caps active prewarm RPCs at 2.
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.pointerEnter(rows[i]!);
+    }
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+
+    // Leaving all 5 rows aborts the 2 active prewarms (on microtask flush) and cancels the 3 queued prewarms without firing them.
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.pointerLeave(rows[i]!);
+    }
+    await Promise.resolve();
+    expect(signals.every((sig) => sig.aborted)).toBe(true);
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+
+    // Hovering row 5 and then opening its menu reuses the single in-flight request (1 new call, not 2).
+    fireEvent.pointerEnter(rows[5]!);
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(3);
+    const row5Trigger = within(rows[5]!).getByRole("button", { name: copy.rowMenu });
+    fireEvent.click(row5Trigger);
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolvers.at(-1)?.();
+      await Promise.resolve();
+    });
   });
 });

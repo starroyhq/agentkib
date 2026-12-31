@@ -73,10 +73,7 @@ export function resolveNativeMenuIcon(item: {
     const cached = iconCache.get(cacheKey);
     if (cached) return cached;
     try {
-      const image =
-        typeof nativeImage.createMenuSymbol === "function"
-          ? nativeImage.createMenuSymbol(item.symbol)
-          : nativeImage.createFromNamedImage(item.symbol);
+      const image = nativeImage.createMenuSymbol(item.symbol);
       if (image && !image.isEmpty()) {
         image.setTemplateImage(true);
         return rememberIcon(cacheKey, image);
@@ -243,13 +240,11 @@ export function registerNativeShellIpc(
     ) {
       throw new Error("Liquid Glass preference can only be changed from the main window");
     }
-    return (
-      getNativeShell()?.setLiquidGlassEnabled(enabled) ?? {
-        supported: false,
-        enabled: false,
-        active: false,
-      }
-    );
+    const target = getNativeShell();
+    if (!target) {
+      throw new Error("Native shell is not ready");
+    }
+    return target.setLiquidGlassEnabled(enabled);
   });
   handle("agentkib:shell:popup-action-menu", (event, request: unknown) => {
     if (event.senderFrame !== event.sender.mainFrame) return null;

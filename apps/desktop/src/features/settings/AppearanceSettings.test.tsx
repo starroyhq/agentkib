@@ -238,4 +238,53 @@ describe("AppearanceSettings", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(document.documentElement.dataset.liquidGlass).toBeUndefined();
   });
+
+  it("adopts the authoritative shell push on slow startup and ignores an earlier unready liquidGlass query arriving late (F1), while surfacing write failures (S4)", async () => {
+    const user = userEvent.setup();
+    const initialQuery = deferred<{ supported: boolean; enabled: boolean; active: boolean }>();
+    let pushListener:
+      | ((settings: { supported: boolean; enabled: boolean; active: boolean }) => void)
+      | undefined;
+    const setLiquidGlass = vi.fn(async () => {
+      throw new Error("Liquid Glass write failed");
+    });
+    (window as { agentkibDesktop?: unknown }).agentkibDesktop = {
+      events: {
+        onLiquidGlassChanged: (
+          listener: (settings: { supported: boolean; enabled: boolean; active: boolean }) => void,
+        ) => {
+          pushListener = listener;
+          return () => {
+            pushListener = undefined;
+          };
+        },
+      },
+      shell: {
+        liquidGlass: vi.fn(() => initialQuery.promise),
+        setLiquidGlass,
+      },
+    };
+
+    render(<AppearanceSettings runtime={runtime} onChanged={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Liquid Glass (Beta)" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // Shell finishes initializing and broadcasts authoritative macOS 26+ state before initial query settles.
+    pushListener?.({ supported: true, enabled: true, active: true });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(document.documentElement.dataset.liquidGlass).toBe("true");
+
+    // Earlier pre-shell query resolves late with all-false; store must not revert.
+    initialQuery.resolve({ supported: false, enabled: false, active: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.liquidGlass).toBe("true");
+
+    // Toggling off when persistence fails shows an error alert and preserves the checked state.
+    await user.click(toggle);
+    expect((await screen.findByRole("alert")).textContent).toContain("Liquid Glass write failed");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.liquidGlass).toBe("true");
+  });
 });

@@ -127,6 +127,7 @@ type LocalBridgeRequest =
 
 type DesktopSessionOperations = {
   isMacOS: boolean;
+  liquidGlassActive?: boolean;
   requestBridge(request: LocalBridgeRequest): Promise<unknown>;
   confirmWorkspaceResume?: ConfirmWorkspaceResume;
   readClipboardFiles?(): Promise<File[] | undefined>;

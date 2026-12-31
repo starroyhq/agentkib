@@ -62,22 +62,20 @@ function ScrollToBottomButton({
   jumpLabel: string;
   onResume: () => void;
 }) {
-  const [linger, setLinger] = useState(false);
+  const [present, setPresent] = useState(visible);
   const wasVisibleRef = useRef(false);
-  const mountedOpenRef = useRef(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
-  if (visible && linger) {
-    setLinger(false);
+  if (visible && !present) {
+    setPresent(true);
   }
 
   useLayoutEffect(() => {
     const reduced = prefersReducedMotion();
     if (visible) {
-      const enteringFresh = !wasVisibleRef.current && !mountedOpenRef.current;
+      const entering = !wasVisibleRef.current;
       wasVisibleRef.current = true;
-      mountedOpenRef.current = true;
-      if (enteringFresh && !reduced) {
+      if (entering && !reduced) {
         buttonRef.current?.animate?.(
           [
             { opacity: 0, transform: "translateY(6px) scale(0.92)" },
@@ -92,24 +90,32 @@ function ScrollToBottomButton({
     if (wasVisibleRef.current) {
       wasVisibleRef.current = false;
       if (reduced) {
-        mountedOpenRef.current = false;
-        setLinger(false);
+        setPresent(false);
         return;
       }
-      setLinger(true);
+      buttonRef.current?.animate?.(
+        [
+          { opacity: 1, transform: "translateY(0) scale(1)" },
+          { opacity: 0, transform: "translateY(6px) scale(0.92)" },
+        ],
+        { duration: SCROLL_BUTTON_TRANSITION_MS, easing: SCROLL_BUTTON_EASING },
+      );
     }
   }, [visible]);
 
   useEffect(() => {
-    if (!linger || visible) return;
+    if (visible || !present) return;
+    if (prefersReducedMotion()) {
+      setPresent(false);
+      return;
+    }
     const timer = window.setTimeout(() => {
-      mountedOpenRef.current = false;
-      setLinger(false);
+      setPresent(false);
     }, SCROLL_BUTTON_TRANSITION_MS);
     return () => window.clearTimeout(timer);
-  }, [linger, visible]);
+  }, [present, visible]);
 
-  const rendered = visible || (linger && !prefersReducedMotion());
+  const rendered = visible || (present && !prefersReducedMotion());
   if (!rendered) return null;
 
   const exiting = !visible;
@@ -135,8 +141,7 @@ function ScrollToBottomButton({
         }`}
         onTransitionEnd={(event) => {
           if (exiting && event.target === event.currentTarget) {
-            mountedOpenRef.current = false;
-            setLinger(false);
+            setPresent(false);
           }
         }}
         onClick={onResume}

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import {
   buildActionMenuTemplate,
   popupNativeActionMenu,
   registerNativeShellIpc,
+  resolveNativeMenuIcon,
 } from "./native-action-menu";
 
 const electronState = vi.hoisted(() => {
@@ -63,8 +64,7 @@ vi.mock("electron", () => ({
   },
   nativeImage: {
     createEmpty: () => electronState.createImage(""),
-    createMenuSymbol: (symbol: string) => electronState.createImage(`sf:${symbol}`),
-    createFromNamedImage: (name: string) => electronState.createImage(`named:${name}`),
+    createMenuSymbol: vi.fn((symbol: string) => electronState.createImage(`sf:${symbol}`)),
   },
 }));
 
@@ -124,6 +124,13 @@ describe("LiquidGlassPreferencesStore", () => {
         gpuCrashed: false,
       }),
     ).toEqual({ supported: true, enabled: true, active: false });
+
+    // S4: When userDataDir is occupied by a regular file, setEnabled throws without mutating stored state.
+    const blockedFile = path.join(userDataDir, "occupied-file");
+    writeFileSync(blockedFile, "occupied", "utf8");
+    const unpersisted = createLiquidGlassPreferencesStore({ userDataDir: () => blockedFile });
+    expect(() => unpersisted.setEnabled(false)).toThrow();
+    expect(unpersisted.isEnabled()).toBe(true);
   });
 });
 
@@ -237,5 +244,31 @@ describe("native-action-menu", () => {
       ),
     ).toEqual({ supported: true, enabled: false, active: false });
     expect(setLiquidGlassEnabled).toHaveBeenCalledExactlyOnceWith(false);
+
+    // Rejects mutation when nativeShell has not been created yet rather than reporting false success.
+    const unreadyHandlers = new Map<
+      string,
+      (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown
+    >();
+    registerNativeShellIpc(
+      (channel, listener) => unreadyHandlers.set(channel, listener),
+      () => undefined,
+      () => mainWin,
+    );
+    expect(() =>
+      unreadyHandlers.get("agentkib:shell:set-liquid-glass")!(
+        { sender: mainSender, senderFrame: mainFrame } as unknown as IpcMainInvokeEvent,
+        false,
+      ),
+    ).toThrow(/not ready/);
+
+    if (process.platform === "darwin") {
+      const symbolIcon = resolveNativeMenuIcon({ symbol: "doc.on.doc" }) as unknown as {
+        tag: string;
+        template: boolean;
+      };
+      expect(symbolIcon.tag).toBe("sf:doc.on.doc");
+      expect(symbolIcon.template).toBe(true);
+    }
   });
 });

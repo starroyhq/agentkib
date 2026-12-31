@@ -158,7 +158,11 @@ export class ElectronNativeShell {
   }
 
   create(): void {
-    this.#lastLiquidGlassSettings = this.liquidGlassSettings();
+    this.#lastLiquidGlassSettings = {
+      supported: false,
+      enabled: false,
+      active: false,
+    };
     this.#installApplicationMenu();
     this.#createTray();
     if (!this.#listeningNativeTheme && typeof nativeTheme.on === "function") {
@@ -169,6 +173,7 @@ export class ElectronNativeShell {
       app.on("child-process-gone", this.#onChildProcessGone);
       this.#listeningChildProcessGone = true;
     }
+    this.#broadcastLiquidGlassSettings();
   }
 
   #isLiquidGlassSupported(): boolean {

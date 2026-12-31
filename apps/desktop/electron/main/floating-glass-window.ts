@@ -413,15 +413,13 @@ export function createLiquidGlassPreferencesStore(
     },
     setEnabled(enabled: boolean): void {
       ensureLoaded();
-      storedEnabled = Boolean(enabled);
+      const next = Boolean(enabled);
       const file = filePath();
-      if (!file) return;
-      try {
+      if (file) {
         mkdirSync(path.dirname(file), { recursive: true });
-        writeFileSync(file, JSON.stringify({ enabled: storedEnabled }), "utf8");
-      } catch {
-        // Best-effort persistence when userData is read-only in sandboxed test runs.
+        writeFileSync(file, JSON.stringify({ enabled: next }), "utf8");
       }
+      storedEnabled = next;
     },
     resolve(state): LiquidGlassSettings {
       const enabled = state.supported ? this.isEnabled() : false;

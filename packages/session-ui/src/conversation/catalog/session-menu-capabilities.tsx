@@ -2,6 +2,168 @@ import { createContext, useContext } from "react";
 import type { SessionManagementFeatures } from "@agentkib/web-client";
 
 export const CAPABILITY_READ_TIMEOUT_MS = 15_000;
+export const MAX_CONCURRENT_MENU_PREWARMS = 2;
+
+interface SharedMenuFlight<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  consumers: number;
+  releasePrewarmSlot?: () => void;
+}
+
+interface MenuReadCoordinator {
+  inFlight: Map<string, SharedMenuFlight<unknown>>;
+  activePrewarms: number;
+  prewarmQueue: Array<{ cancelled: boolean; start: () => void }>;
+}
+
+const coordinators = new WeakMap<object, MenuReadCoordinator>();
+
+function getMenuReadCoordinator(scope: object): MenuReadCoordinator {
+  let current = coordinators.get(scope);
+  if (!current) {
+    current = { inFlight: new Map(), activePrewarms: 0, prewarmQueue: [] };
+    coordinators.set(scope, current);
+  }
+  return current;
+}
+
+function drainPrewarmQueue(coordinator: MenuReadCoordinator): void {
+  queueMicrotask(() => {
+    while (
+      coordinator.activePrewarms < MAX_CONCURRENT_MENU_PREWARMS &&
+      coordinator.prewarmQueue.length > 0
+    ) {
+      const next = coordinator.prewarmQueue.shift();
+      if (!next || next.cancelled) continue;
+      next.start();
+    }
+  });
+}
+
+export function runSharedMenuRead<T>(options: {
+  scope: object;
+  flightKey: string;
+  prewarm: boolean;
+  signal: AbortSignal;
+  timeoutMs?: number;
+  execute: (signal: AbortSignal) => Promise<T>;
+}): Promise<T> {
+  const {
+    scope,
+    flightKey,
+    prewarm,
+    signal,
+    timeoutMs = CAPABILITY_READ_TIMEOUT_MS,
+    execute,
+  } = options;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  const coordinator = getMenuReadCoordinator(scope);
+
+  const attachToFlight = (
+    flight: SharedMenuFlight<T>,
+    onAllAborted?: () => void,
+    promoteForeground = false,
+  ): Promise<T> => {
+    if (promoteForeground) {
+      flight.releasePrewarmSlot?.();
+    }
+    flight.consumers += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      flight.consumers -= 1;
+      if (flight.consumers <= 0) {
+        // Defer one microtask so a hover->open effect transition in the same commit re-attaches without aborting.
+        queueMicrotask(() => {
+          if (flight.consumers <= 0) {
+            if (coordinator.inFlight.get(flightKey) === flight) {
+              coordinator.inFlight.delete(flightKey);
+            }
+            flight.controller.abort();
+            onAllAborted?.();
+          }
+        });
+      }
+    };
+    signal.addEventListener("abort", release, { once: true });
+    return flight.promise.finally(() => {
+      signal.removeEventListener("abort", release);
+    });
+  };
+
+  const existing = coordinator.inFlight.get(flightKey) as SharedMenuFlight<T> | undefined;
+  if (existing) {
+    return attachToFlight(existing, undefined, !prewarm);
+  }
+
+  const launchFlight = (holdsPrewarmSlot: boolean): Promise<T> => {
+    let slotReleased = false;
+    const releasePrewarmSlot = () => {
+      if (!holdsPrewarmSlot || slotReleased) return;
+      slotReleased = true;
+      coordinator.activePrewarms = Math.max(0, coordinator.activePrewarms - 1);
+      drainPrewarmQueue(coordinator);
+    };
+
+    const joined = coordinator.inFlight.get(flightKey) as SharedMenuFlight<T> | undefined;
+    if (joined) {
+      releasePrewarmSlot();
+      return attachToFlight(joined, undefined, !prewarm);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException("Timed out", "TimeoutError"));
+    }, timeoutMs);
+
+    const rawPromise = execute(controller.signal).finally(() => {
+      clearTimeout(timer);
+      if (coordinator.inFlight.get(flightKey)?.controller === controller) {
+        coordinator.inFlight.delete(flightKey);
+      }
+      releasePrewarmSlot();
+    });
+
+    const flight: SharedMenuFlight<T> = {
+      promise: rawPromise,
+      controller,
+      consumers: 0,
+      releasePrewarmSlot,
+    };
+    coordinator.inFlight.set(flightKey, flight);
+    return attachToFlight(flight, releasePrewarmSlot, !prewarm);
+  };
+
+  if (!prewarm) {
+    return launchFlight(false);
+  }
+
+  if (coordinator.activePrewarms < MAX_CONCURRENT_MENU_PREWARMS) {
+    coordinator.activePrewarms += 1;
+    return launchFlight(true);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const entry = {
+      cancelled: false,
+      start: () => {
+        signal.removeEventListener("abort", onAbort);
+        coordinator.activePrewarms += 1;
+        launchFlight(true).then(resolve, reject);
+      },
+    };
+    const onAbort = () => {
+      entry.cancelled = true;
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    coordinator.prewarmQueue.push(entry);
+  });
+}
 
 export interface SessionMenuCapabilityCacheEntry {
   features?: SessionManagementFeatures;

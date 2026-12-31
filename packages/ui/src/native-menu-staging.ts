@@ -1,5 +1,11 @@
 import type { UiNativeActionMenuEntry } from "./config";
 
+export const NATIVE_MENU_MAX_ITEMS = 64;
+export const NATIVE_MENU_MAX_DEPTH = 3;
+export const NATIVE_MENU_MAX_LABEL_LENGTH = 240;
+export const NATIVE_MENU_MAX_ID_LENGTH = 160;
+export const NATIVE_MENU_MAX_ACCELERATOR_LENGTH = 64;
+
 const MAX_CACHED_ICONS = 128;
 const ICON_RASTER_TIMEOUT_MS = 45;
 const iconDataUrlCache = new Map<string, Promise<string | undefined>>();
@@ -103,18 +109,25 @@ function trimSeparators(items: UiNativeActionMenuEntry[]): UiNativeActionMenuEnt
   return result;
 }
 
-export async function collectStagedNativeMenuItems(
-  container: HTMLElement,
-): Promise<{ items: UiNativeActionMenuEntry[]; hasBusy: boolean }> {
+export async function collectStagedNativeMenuItems(container: HTMLElement): Promise<{
+  items: UiNativeActionMenuEntry[];
+  hasBusy: boolean;
+  exceedsBounds: boolean;
+}> {
   let hasBusy = false;
+  let exceedsBounds = false;
 
-  async function walkChildren(parent: Element): Promise<UiNativeActionMenuEntry[]> {
+  async function walkChildren(parent: Element, depth: number): Promise<UiNativeActionMenuEntry[]> {
+    if (depth > NATIVE_MENU_MAX_DEPTH) {
+      exceedsBounds = true;
+      return [];
+    }
     const collected: UiNativeActionMenuEntry[] = [];
     for (const child of Array.from(parent.children)) {
       if (!(child instanceof HTMLElement)) continue;
       const role = child.dataset.nativeMenu;
       if (!role) {
-        collected.push(...(await walkChildren(child)));
+        collected.push(...(await walkChildren(child, depth)));
         continue;
       }
       if (role === "separator") {
@@ -124,6 +137,7 @@ export async function collectStagedNativeMenuItems(
       if (role === "label") {
         const label = extractItemText(child);
         if (label) {
+          if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
           collected.push({ type: "normal", label, enabled: false });
         }
         continue;
@@ -134,9 +148,11 @@ export async function collectStagedNativeMenuItems(
         if (!triggerNode || !contentNode) continue;
         const label = extractItemText(triggerNode);
         if (!label) continue;
+        if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
         const svg = extractLeadingSvg(triggerNode);
         const iconDataUrl = svg ? await svgToTemplateDataUrl(svg) : undefined;
-        const submenu = trimSeparators(await walkChildren(contentNode));
+        const submenu = trimSeparators(await walkChildren(contentNode, depth + 1));
+        if (submenu.length > NATIVE_MENU_MAX_ITEMS) exceedsBounds = true;
         collected.push({
           type: "submenu",
           label,
@@ -149,10 +165,13 @@ export async function collectStagedNativeMenuItems(
       if (role === "item" || role === "checkbox") {
         const label = extractItemText(child);
         if (!label) continue;
+        if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
         const busy = child.dataset.busy === "true";
+        const capabilityError = child.dataset.capabilityError === "true";
         if (busy) hasBusy = true;
-        const disabled = child.dataset.disabled === "true" || busy;
+        const disabled = child.dataset.disabled === "true" || busy || capabilityError;
         const id = child.dataset.itemId;
+        if (id && id.length > NATIVE_MENU_MAX_ID_LENGTH) exceedsBounds = true;
         const shortcutAttr = child.dataset.shortcut?.trim();
         const shortcutSlot = child
           .querySelector('[data-slot="dropdown-menu-shortcut"]')
@@ -162,6 +181,9 @@ export async function collectStagedNativeMenuItems(
             ? shortcutAttr.toUpperCase()
             : shortcutAttr
           : shortcutSlot || undefined;
+        if (accelerator && accelerator.length > NATIVE_MENU_MAX_ACCELERATOR_LENGTH) {
+          exceedsBounds = true;
+        }
         const svg = extractLeadingSvg(child);
         const iconDataUrl = svg ? await svgToTemplateDataUrl(svg) : undefined;
         collected.push({
@@ -178,6 +200,10 @@ export async function collectStagedNativeMenuItems(
     return collected;
   }
 
-  const rawItems = await walkChildren(container);
-  return { items: trimSeparators(rawItems), hasBusy };
+  const rawItems = await walkChildren(container, 0);
+  const items = trimSeparators(rawItems);
+  if (items.length > NATIVE_MENU_MAX_ITEMS) {
+    exceedsBounds = true;
+  }
+  return { items, hasBusy, exceedsBounds };
 }

@@ -51,9 +51,9 @@ import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
 import { retryBusyRead, waitForSessionRead } from "../../session-read-retry";
 import {
-  CAPABILITY_READ_TIMEOUT_MS,
   MenuCapabilitySkeleton,
   createSessionMenuCapabilitiesCache,
+  runSharedMenuRead,
   sessionMenuCapabilityKey,
   useSessionMenuCapabilitiesCache,
   type SessionMenuCapabilitiesCache,
@@ -528,33 +528,31 @@ export function SessionManagementRowMenu({
     const cached = effectiveCache.get(capKey)?.features;
     if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
-    const requestAbort = new AbortController();
-    const onClose = () => requestAbort.abort();
-    closeAbort.signal.addEventListener("abort", onClose, { once: true });
-    const timer = setTimeout(() => {
-      requestAbort.abort(new DOMException("Timed out", "TimeoutError"));
-    }, CAPABILITY_READ_TIMEOUT_MS);
-    waitForSessionRead(
-      retryBusyRead(
-        () => sessionManagementFeatures(client, { id, agent }, requestAbort.signal),
-        requestAbort.signal,
-      ),
-      requestAbort.signal,
-    )
+    runSharedMenuRead({
+      scope: effectiveCache,
+      flightKey: `features:${capKey}`,
+      prewarm: !open,
+      signal: closeAbort.signal,
+      execute: (requestSignal) =>
+        waitForSessionRead(
+          retryBusyRead(
+            () => sessionManagementFeatures(client, { id, agent }, requestSignal),
+            requestSignal,
+          ),
+          requestSignal,
+        ),
+    })
       .then((value) => {
-        clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
         effectiveCache.setFeatures(capKey, value);
         setCapState({ key: capKey, status: "ready", features: value });
       })
       .catch(() => {
-        clearTimeout(timer);
-        if (closeAbort.signal.aborted) return;
+        if (closeAbort.signal.aborted || !open) return;
         if (cached) return;
         setCapState({ key: capKey, status: "error" });
       });
     return () => {
-      clearTimeout(timer);
       closeAbort.abort();
     };
   }, [
@@ -576,34 +574,32 @@ export function SessionManagementRowMenu({
     const cached = effectiveCache.get(capKey)?.resumeCommand;
     if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
-    const requestAbort = new AbortController();
-    const onClose = () => requestAbort.abort();
-    closeAbort.signal.addEventListener("abort", onClose, { once: true });
-    const timer = setTimeout(() => {
-      requestAbort.abort(new DOMException("Timed out", "TimeoutError"));
-    }, CAPABILITY_READ_TIMEOUT_MS);
-    waitForSessionRead(loadResume(client, id, requestAbort.signal), requestAbort.signal).then(
+    runSharedMenuRead({
+      scope: effectiveCache,
+      flightKey: `resume:${capKey}`,
+      prewarm: !open,
+      signal: closeAbort.signal,
+      execute: (requestSignal) =>
+        waitForSessionRead(loadResume(client, id, requestSignal), requestSignal),
+    }).then(
       (result) => {
-        clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
         const command = result.available && result.command.trim() ? result.command : null;
         effectiveCache.setResumeCommand(capKey, command);
         setResumeState({ key: capKey, status: "ready", command });
       },
       (error) => {
-        clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
         if (isResumeCommandScopeRefusal(error)) {
           effectiveCache.delete(capKey);
           setResumeState({ key: capKey, status: "ready", command: null });
           return;
         }
-        if (cached !== undefined) return;
+        if (!open || cached !== undefined) return;
         setResumeState({ key: capKey, status: "error" });
       },
     );
     return () => {
-      clearTimeout(timer);
       closeAbort.abort();
     };
   }, [open, warming, loadResume, hasClipboard, client, id, capKey, effectiveCache, resumeRetry]);
@@ -613,13 +609,24 @@ export function SessionManagementRowMenu({
     const button = trigger.current;
     const row = button?.closest<HTMLElement>("[data-session-menu-row]");
     const warm = () => setPrewarmKey(capKey);
+    const cool = () => setPrewarmKey((current) => (current === capKey ? undefined : current));
+    const coolButton = () => {
+      if (row?.matches?.(":hover")) return;
+      cool();
+    };
     row?.addEventListener("pointerenter", warm, { passive: true });
+    row?.addEventListener("pointerleave", cool, { passive: true });
     button?.addEventListener("pointerenter", warm, { passive: true });
+    button?.addEventListener("pointerleave", coolButton, { passive: true });
     button?.addEventListener("focus", warm, { passive: true });
+    button?.addEventListener("blur", coolButton, { passive: true });
     return () => {
       row?.removeEventListener("pointerenter", warm);
+      row?.removeEventListener("pointerleave", cool);
       button?.removeEventListener("pointerenter", warm);
+      button?.removeEventListener("pointerleave", coolButton);
       button?.removeEventListener("focus", warm);
+      button?.removeEventListener("blur", coolButton);
     };
   }, [prewarmOnHover, capKey]);
 

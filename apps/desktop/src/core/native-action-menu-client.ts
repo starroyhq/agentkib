@@ -3,18 +3,12 @@ import {
   type UiNativeActionMenuRequest,
   type UiNativeActionMenuSource,
 } from "@agentkib/ui/config";
-import type { DesktopApi } from "../../electron/api";
-import { getLiquidGlassSnapshot, subscribeLiquidGlass } from "./liquid-glass";
-
-function currentDesktopApi(): DesktopApi | undefined {
-  if (typeof window === "undefined") return undefined;
-  return window.agentkibDesktop;
-}
+import { getLiquidGlassSnapshot, optionalDesktopApi, subscribeLiquidGlass } from "./liquid-glass";
 
 export async function popupDesktopActionMenu(
   request: UiNativeActionMenuRequest,
 ): Promise<string | null> {
-  const popup = currentDesktopApi()?.shell?.popupActionMenu;
+  const popup = optionalDesktopApi()?.shell?.popupActionMenu;
   if (!popup) return null;
   return popup(request);
 }
@@ -22,7 +16,7 @@ export async function popupDesktopActionMenu(
 export const desktopNativeActionMenuSource: UiNativeActionMenuSource = {
   subscribe: subscribeLiquidGlass,
   isActive: () =>
-    Boolean(currentDesktopApi()?.shell?.popupActionMenu) && getLiquidGlassSnapshot().active,
+    Boolean(optionalDesktopApi()?.shell?.popupActionMenu) && getLiquidGlassSnapshot().active,
   popup: popupDesktopActionMenu,
 };
 

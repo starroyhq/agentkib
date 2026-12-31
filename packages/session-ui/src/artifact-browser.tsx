@@ -147,6 +147,7 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
           : undefined
       }
       isMacOS={desktop?.isMacOS}
+      liquidGlassActive={Boolean(desktop?.liquidGlassActive)}
       livePreview={
         preview.canOpen(access) ? (
           <preview.Panel
@@ -166,9 +167,8 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
 const DROPLET_OFFSET_PX = 34;
 const DROPLET_DURATION_MS = 260;
 
-function shouldAnimateLiquidDroplet(): boolean {
-  if (typeof document === "undefined" || typeof window === "undefined") return false;
-  if (document.documentElement.dataset.liquidGlass !== "true") return false;
+function shouldAnimateLiquidDroplet(liquidGlassActive: boolean): boolean {
+  if (!liquidGlassActive || typeof window === "undefined") return false;
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return false;
   if (window.matchMedia?.("(prefers-contrast: more)")?.matches) return false;
   return true;
@@ -176,10 +176,12 @@ function shouldAnimateLiquidDroplet(): boolean {
 
 function ModeBarControls({
   copy,
+  liquidGlassActive = false,
   Button,
   SheetClose,
 }: {
   copy: ReturnType<typeof artifactCopy>;
+  liquidGlassActive?: boolean;
   Button: ArtifactBrowserUI["Button"];
   SheetClose: ArtifactBrowserUI["SheetClose"];
 }) {
@@ -193,17 +195,17 @@ function ModeBarControls({
     active: boolean;
     collapsed: boolean;
   }>(() =>
-    canWiden && panelOpen && shouldAnimateLiquidDroplet()
+    canWiden && panelOpen && shouldAnimateLiquidDroplet(liquidGlassActive)
       ? { active: true, collapsed: true }
       : { active: false, collapsed: !panelOpen },
   );
   const prevOpenRef = useRef(panelOpen);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = panelOpen;
-    if (!canWiden || !shouldAnimateLiquidDroplet()) {
-      setMorphState({ active: false, collapsed: false });
+    if (!canWiden || !shouldAnimateLiquidDroplet(liquidGlassActive)) {
+      setMorphState({ active: false, collapsed: !panelOpen });
       return;
     }
 
@@ -232,7 +234,7 @@ function ModeBarControls({
       if (frameId !== undefined) cancelAnimationFrame(frameId);
       if (timerId !== undefined) clearTimeout(timerId);
     };
-  }, [canWiden, panelOpen]);
+  }, [canWiden, liquidGlassActive, panelOpen]);
 
   const filterActive = canWiden && morphState.active;
   const collapsed = canWiden && morphState.active && morphState.collapsed;
@@ -378,6 +380,7 @@ export function ArtifactBrowser({
   livePreview,
   nativeFileAction,
   isMacOS,
+  liquidGlassActive = false,
 }: ArtifactBrowserControls & {
   session: {
     client: WebClient;
@@ -392,6 +395,7 @@ export function ArtifactBrowser({
   livePreview?: ReactNode;
   nativeFileAction?: (action: "open" | "reveal", entry: ArtifactEntry) => void;
   isMacOS?: boolean;
+  liquidGlassActive?: boolean;
 }) {
   const { client, access, current, selected, locale, embedded } = session;
   const {
@@ -1020,7 +1024,12 @@ export function ArtifactBrowser({
                 );
               })}
             </TabsList>
-            <ModeBarControls copy={copy} Button={Button} SheetClose={SheetClose} />
+            <ModeBarControls
+              copy={copy}
+              liquidGlassActive={liquidGlassActive}
+              Button={Button}
+              SheetClose={SheetClose}
+            />
           </div>
           {(!fileView || !entry) && rootPicker && (
             <div

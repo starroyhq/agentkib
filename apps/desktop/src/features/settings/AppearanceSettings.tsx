@@ -400,8 +400,10 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
                   <Tooltip>
                     <TooltipTrigger
                       render={
-                        <button
+                        <Button
                           type="button"
+                          variant="bare"
+                          size="content"
                           aria-label={tr("settings.liquidGlass.tooltip")}
                           className="inline-flex size-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         />

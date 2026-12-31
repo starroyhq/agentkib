@@ -1,11 +1,7 @@
 import type { DesktopApi } from "../../electron/api";
 
-export function maybeDesktopApi(): DesktopApi | undefined {
-  return globalThis.window?.agentkibDesktop;
-}
-
 export function desktopApi(): DesktopApi {
-  const desktop = maybeDesktopApi();
+  const desktop = globalThis.window?.agentkibDesktop;
   if (!desktop) {
     throw new Error("Electron preload bridge is unavailable");
   }

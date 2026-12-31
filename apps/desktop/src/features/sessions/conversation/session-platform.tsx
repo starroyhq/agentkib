@@ -268,6 +268,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
       desktop: hasDesktopBridge
         ? {
             isMacOS,
+            liquidGlassActive: liquidGlass.active,
             requestBridge: api.claudeRequest,
             confirmWorkspaceResume: dialogs
               ? createWorkspaceResumeConfirmation(dialogs.confirm)

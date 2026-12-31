@@ -527,7 +527,7 @@ export function SessionUnavailableSlot({
       setResumeFailedRevision(undefined);
       let ok = false;
       try {
-        const fields = bindQueueAction("queue-resume", writeGrant, {}, intent);
+        const fields = bindQueueAction("queue-resume", writeGrant, undefined, intent);
         ok = Boolean(
           await (fields
             ? runSessionAction("queue-resume", fields)

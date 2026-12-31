@@ -15,13 +15,17 @@ type TurnAuthorization = {
 };
 const TURN_HISTORY_LIMIT = 32;
 
+function turnExecutionCurrent(continuity: { intact: boolean }, targetCurrent?: () => boolean) {
+  return () => continuity.intact && (targetCurrent?.() ?? true);
+}
+
 /** Correlate app-server evidence to the exact dispatch and native turn. */
 export class CodexModelTurnObservation {
   #completion?: Completion;
   #early = new Map<string, Completion>();
   #overflowed = false;
   #targetCurrent?: () => boolean;
-  #contradictory = false;
+  #continuity = { intact: true };
 
   constructor(
     readonly block: () => void,
@@ -43,18 +47,25 @@ export class CodexModelTurnObservation {
   }
 
   contradict() {
-    this.#contradictory = true;
+    this.#continuity.intact = false;
     this.#early.clear();
     this.authorization?.revoke();
     this.authorization?.invalidateBinding();
   }
 
-  #current = () => !this.#contradictory && (this.#targetCurrent?.() ?? true);
+  #current() {
+    return this.#continuity.intact && (this.#targetCurrent?.() ?? true);
+  }
 
   accept(turnId: string) {
     const early = this.#early.get(turnId);
     this.#early.clear();
-    this.authorization?.accepted(turnId, this.#current);
+    // The proof can outlive the connection. Keep just the two continuity checks,
+    // so the account catalog does not keep the observer and original runner alive.
+    this.authorization?.accepted(
+      turnId,
+      turnExecutionCurrent(this.#continuity, this.#targetCurrent),
+    );
     if (early) this.complete({ ...early, succeeded: early.succeeded && !this.#overflowed });
   }
 

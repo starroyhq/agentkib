@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.42.3
+
+### English
+
+- **Sending through state changes**: if the session state changes just before a message is sent, AgentKib checks again and uses the current send or queue path when it can do so safely. The original message is preserved for review if the outcome is uncertain.
+- **Quieter composer**: empty drafts no longer show redundant send status text. Context compaction keeps a shortcut to jump to the latest boundary.
+- **Sent video previews**: play supported video attachments directly in the conversation on desktop and paired Web.
+- **Active Worker snapshot**: the host can report which Workers are running, waiting for input or approval, or in an unknown state. If the snapshot cannot be verified, the host reports it as unavailable.
+- **Accurate queue resume results**: resume distinguishes a queue that actually resumed from one still held or blocked, and keeps the reason available for diagnosis.
+- **Clearer history read failures**: temporary failures can retry within a limit. Source changes, missing history, lost access, and invalid cursors retain their distinct reasons.
+
+### 简体中文
+
+- **发送时状态变化**：点击发送后遇到会话状态变化时，AgentKib 会重新核验，并在安全的情况下按当前状态发送或排队。结果未确认时保留原稿供复核。
+- **输入区降噪**：空草稿收起重复的发送状态文字。上下文压缩完成后保留跳到最新压缩边界的快捷按钮。
+- **已发送视频预览**：桌面与配对 Web 可在会话中直接播放支持的视频附件。
+- **活动 Worker 快照**：宿主可汇总运行中、等待输入或审批、状态未知的 Worker。无法核实快照时会明确返回不可用。
+- **暂停恢复结果更准确**：恢复队列时区分已恢复、仍暂停和受阻，并保留原因供诊断。
+- **历史读取失败分类**：瞬时故障可在限额内重试。来源变化、历史缺失、访问失效和游标无效分别保留对应拒因。
+
+### 繁體中文
+
+- **傳送時狀態變化**：按下傳送後若對話狀態改變，AgentKib 會重新核驗，在安全的情況下依目前狀態傳送或排入佇列。結果未確認時保留原稿供複核。
+- **精簡輸入區**：空白草稿會收起重複的傳送狀態文字。上下文壓縮完成後仍可快速跳到最新壓縮邊界。
+- **已傳送影片預覽**：桌面與配對 Web 可在對話中直接播放支援的影片附件。
+- **活動 Worker 快照**：主機可彙整執行中、等待輸入或核准、狀態未知的 Worker。無法核驗快照時會明確回報無法使用。
+- **暫停與恢復結果更準確**：恢復佇列時會區分已恢復、仍暫停及受阻，並保留原因供診斷。
+- **歷史讀取失敗分類**：暫時性故障可在限制內重試。來源變更、歷史缺失、存取失效及游標無效會各自保留對應原因。
+
+### 日本語
+
+- **送信直前の状態変化に対応**：送信直前にセッションの状態が変わった場合、AgentKib は再確認し、安全に処理できる場合は現在の状態に応じて送信またはキューに追加します。結果が確定しない場合は、確認用に元の下書きを保持します。
+- **入力欄の表示を整理**：下書きが空のときは重複する送信状況のテキストを隠します。コンテキスト圧縮後は、最新の圧縮境界に移動するボタンを残します。
+- **送信済み動画のプレビュー**：デスクトップとペアリング済み Web の会話で、対応する動画の添付ファイルを直接再生できます。
+- **アクティブな Worker のスナップショット**：ホストは実行中、入力や承認の待機中、状態不明の Worker を集計できます。検証できないスナップショットは利用不可として扱います。
+- **キュー再開結果の明確化**：キューの再開時に、再開済み、保留中、ブロック中を区別し、診断用に理由を保持します。
+- **履歴読み取りエラーの分類**：一時的なエラーは上限内で再試行できます。ソースの変更、履歴の欠落、アクセス権の失効、無効なカーソルは、それぞれの理由を保持します。
+
 ## 0.42.2
 
 ### English

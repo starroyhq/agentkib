@@ -1,3 +1,4 @@
+import type { WorkerQuotaAuthority } from "./sessions/lane-observer";
 import {
   enqueueLeadReportDraft,
   orderLeadReportDraft,
@@ -76,13 +77,13 @@ import {
   type RemoteErrorCode,
   type ProjectAgentLeadEligibility,
 } from "@agentkib/runtime-protocol";
-import type { ProviderRoleFacts, ProviderRolePurpose } from "./agents/project-agent-role-adapters";
+import type { ProviderRoleFacts } from "./agents/project-agent-role-adapters";
 import {
   boundRoleProbe,
   externalWorker,
   leadEligibility,
+  readWorkerEligibility,
   readWorkerRole,
-  workerEligibility,
 } from "./project-agent-eligibility";
 import { reviewLeadPause, type WorkerReview } from "./worker-review/model";
 import { WorkerReviewRuntime } from "./worker-review/runtime";
@@ -201,6 +202,7 @@ import {
   type WorkerStopResult,
 } from "./orchestration-tool-results";
 import { currentWorkerSendRequestId } from "./control-delivery-trace";
+import { assertWorkerDispatchProvider } from "./orchestration/worker-send-admission";
 import { preserveWorkerUnknown } from "./orchestration/worker-unknown-preservation";
 import {
   matchesAssignedWorkspace,
@@ -367,7 +369,7 @@ export class OrchestrationService {
         .finally(() => this.catchUp())
         .catch(() => undefined);
     });
-    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
+    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged, true);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
         this.#kickReports(id),
@@ -473,13 +475,6 @@ export class OrchestrationService {
     return leadEligibility(facts);
   }
 
-  #workerEligibility = async (
-    id: string,
-    agent: LaneAgent | undefined,
-    purpose: ProviderRolePurpose,
-    live?: Record<string, unknown> | null,
-  ) => workerEligibility(agent, await readWorkerRole(this.lanes, id, agent, purpose, live), live);
-
   designate(input: {
     sessionId: string;
     deviceId: string;
@@ -516,7 +511,7 @@ export class OrchestrationService {
       workspaceOf: (id) => this.lanes.session(id)?.workspaceId,
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
       workerEligibility: (id) =>
-        this.#workerEligibility(id, this.#workerSession(id).agent, "assign"),
+        readWorkerEligibility(this.lanes, id, this.#workerSession(id).agent, "assign"),
     });
   }
 
@@ -1152,6 +1147,7 @@ export class OrchestrationService {
     replyText?: string | null,
     occurredAt?: number,
     residentTerminal?: true,
+    quotaAuthority?: WorkerQuotaAuthority,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -1177,6 +1173,7 @@ export class OrchestrationService {
         historyTurnId,
         replyText,
         endedAt,
+        quotaAuthority,
       );
       return;
     }
@@ -1535,6 +1532,7 @@ export class OrchestrationService {
         for (const report of reports) {
           const lane = lanes.get(report.laneId);
           if (!lane || (!report.residentTerminal && !this.#enabledProvider(lane.agent))) continue;
+          if (report.quotaAuthority && !report.quotaAuthority(database)) continue;
           const turnKeys =
             report.turnKeys &&
             keys.turnKeys(
@@ -2355,6 +2353,7 @@ export class OrchestrationService {
     const lane = this.#lane(lead, input);
     const revalidate = () => {
       const current = this.#currentAssignment(lead, lane, true, !!review);
+      assertWorkerDispatchProvider(lane, current, this.lanes.session(lane.sessionId));
       if (review && !this.#reviews.canDispatch(current, review))
         throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
       return current;
@@ -2367,7 +2366,8 @@ export class OrchestrationService {
     const requestId = currentWorkerSendRequestId() ?? review?.delivery.requestId ?? randomUUID();
     let { live, reason: stateReason } = await this.#readState(lane.sessionId, "send");
     if (this.lanes.projectAgentRole) {
-      const { availability } = await this.#workerEligibility(
+      const { availability } = await readWorkerEligibility(
+        this.lanes,
         lane.sessionId,
         lane.agent,
         "dispatch",
@@ -2519,11 +2519,12 @@ export class OrchestrationService {
         const remember = this.#dispatches.registerTask(
           lead,
           assigned,
-          request,
+          receiptRequest,
           title,
           body.length,
           delivery,
           review ? revalidate : undefined,
+          this.lanes.acpWorkerRuntimeBootId,
         );
         if (!remember) return workerTaskRegistrationFailure;
         if (!resumeWait) remember();
@@ -3077,7 +3078,8 @@ export class OrchestrationService {
       return { accepted: true, requestId: wait.requestId, cancelled: true };
     }
     if (!live || typeof live.turnId !== "string" || live.stopEnabled !== true) {
-      const { availability } = await this.#workerEligibility(
+      const { availability } = await readWorkerEligibility(
+        this.lanes,
         lane.sessionId,
         lane.agent,
         "dispatch",

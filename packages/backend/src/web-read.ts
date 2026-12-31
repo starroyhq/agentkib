@@ -80,7 +80,7 @@ import {
   type ManagedControlOptions,
   type ManagedControlRequest,
 } from "./sessions/control-admission";
-import type { LaneObserver } from "./sessions/lane-observer";
+import { createAcpLaneTurnObserver, type LaneObserver } from "./sessions/lane-observer";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { ProviderPolicyControl } from "./sessions/provider-policy-control";
 import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
@@ -189,7 +189,7 @@ export class WebReadRequests {
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
-  #bootId = randomUUID();
+  readonly runtimeBootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
   readonly antigravityD4SessionObservation = createD4SessionObservationBuffer();
   readonly #antigravityWorkerAdmission = new AntigravityWorkerAdmission();
@@ -241,7 +241,7 @@ export class WebReadRequests {
       environment,
       sessionIndex,
       controlSessions: this.#controlSessions,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       isSessionObserved,
       hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
@@ -265,7 +265,7 @@ export class WebReadRequests {
       normalizeContextUsage,
       compactingRejection,
     });
-    sessions.setAntigravityRuntimeBootId?.(this.#bootId);
+    sessions.setAntigravityRuntimeBootId?.(this.runtimeBootId);
     this.#antigravity = new AntigravitySessionProvider({
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
       forgetSession,
@@ -275,7 +275,7 @@ export class WebReadRequests {
       sessions,
       dataDir,
       environment,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeD4Session: this.antigravityD4SessionObservation.sink,
@@ -283,26 +283,12 @@ export class WebReadRequests {
         observeD4Write: this.antigravityD4SessionObservation.writeSink,
         observeD4Root: this.antigravityD4SessionObservation.rootSink,
       },
-      observeTurn: (sessionId) => ({
-        watchActivity: (attemptId) =>
-          this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
-        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
-        waiting: (turnId) =>
-          this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
-        ended: (turnId, outcome, durationMs, replyText, endedAt) =>
-          this.#observeLane((observer) =>
-            observer.turnEnded(
-              sessionId,
-              turnId,
-              outcome,
-              durationMs,
-              undefined,
-              replyText,
-              endedAt,
-              true,
-            ),
-          ),
-      }),
+      observeTurn: (sessionId) =>
+        createAcpLaneTurnObserver(
+          sessionId,
+          (notify) => this.#observeLane(notify),
+          (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
+        ),
       launchRevision: () => providerPolicy.launchRevision("antigravity"),
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, antigravityManagedControlSchema, execute),
@@ -320,7 +306,7 @@ export class WebReadRequests {
       sessions,
       dataDir,
       environment,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       catalogChanged,
       indexGeneration,
@@ -372,7 +358,7 @@ export class WebReadRequests {
     );
     this.#serialQueue = new SerialSessionQueue(
       dataDir,
-      this.#bootId,
+      this.runtimeBootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
       (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
@@ -878,7 +864,13 @@ export class WebReadRequests {
             if (acp !== this.#antigravity)
               return this.#devin.control(direct, guard, restrictNativePolicy);
             const send = (check?: () => void) =>
-              this.#antigravity.control(direct, check, restrictNativePolicy);
+              this.#antigravity.control(
+                direct,
+                check,
+                restrictNativePolicy,
+                undefined,
+                report ? "report" : delegated || beforeWorkerDispatch ? "worker" : "personal",
+              );
             return delegated && beforeWorkerDispatch && guard
               ? antigravityWorkerDispatch(send, guard)
               : send(guard);
@@ -1303,7 +1295,7 @@ export class WebReadRequests {
       live,
       () => this.#antigravity.workerRefusal(sessionId),
       async (snapshot) => {
-        if (snapshot.sessionId !== sessionId || snapshot.runtimeBootId !== this.#bootId)
+        if (snapshot.sessionId !== sessionId || snapshot.runtimeBootId !== this.runtimeBootId)
           return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
         const summary = this.store.sessions.get(sessionId);
         if (

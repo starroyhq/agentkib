@@ -607,7 +607,6 @@ export function useInlineComposerSendPresentation({
     runningLabel,
     runningTitle,
     sendPresentation,
-    showDelayedPresentation,
     showSubmitProgress,
   };
 }

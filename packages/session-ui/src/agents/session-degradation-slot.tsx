@@ -81,7 +81,9 @@ export function SessionDegradationSlot({
   const replacement = state.kind === "replacement";
   return (
     <SessionStatusSlot
-      className="agy-degradation"
+      className={
+        state.kind === "usage" ? "agy-degradation agy-degradation-quota" : "agy-degradation"
+      }
       composerLock={replacement}
       tone={replacement && state.label === "viewOnly" ? "muted" : "amber"}
       label={label ?? (state.kind === "usage" ? copy.quota : copy[state.label])}

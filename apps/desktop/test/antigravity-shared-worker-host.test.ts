@@ -1,3 +1,4 @@
+import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -97,6 +98,8 @@ import {
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
+import { workerQuotaTurnKey } from "../../../packages/backend/src/orchestration-report-keys";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
@@ -171,6 +174,11 @@ type Frame = {
 };
 type PermissionOption = { optionId: string; name: string; kind: string };
 type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
+// Match the real shared transport's request budget; explicit expiry cases drive a test clock.
+const ACP_FIXTURE_TIMEOUT_MS = 10_000;
+const projectionWait = { timeout: 5_000 };
+const runCommand = Commands.prototype.run;
+
 const workspaceId = "work";
 const deviceId = "desktop-local";
 function protoVarint(value: number): Buffer {
@@ -216,6 +224,36 @@ function seedSharedHistoryIndex(
   } finally {
     database.close();
   }
+}
+
+function fixtureProcessTable(read = () => "1 0 /sbin/launchd\n") {
+  if (process.platform !== "darwin") vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  vi.spyOn(Commands.prototype, "run").mockImplementation(
+    function (this: Commands, executable, args, options) {
+      if (executable !== "/bin/ps") return runCommand.call(this, executable, args, options);
+      return Promise.resolve({
+        bytes: Buffer.from(read()),
+        success: true,
+        truncated: false,
+        error: "",
+        exitCode: 0,
+      });
+    },
+  );
+}
+
+function nextQueuedPrompt() {
+  const queued = Promise.withResolvers<void>();
+  const prompt = AntigravityAcp.prototype.prompt;
+  vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    const pending = prompt.apply(this, args);
+    queued.resolve();
+    return pending;
+  });
+  return queued.promise;
 }
 
 function fixture(
@@ -286,6 +324,7 @@ function fixture(
   let owner: AntigravitySharedProcess | undefined;
   let closeOwner: (() => boolean) | undefined;
   let disconnect: (() => void) | undefined;
+  let wakeAcpReader: (() => void) | undefined;
   let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
@@ -310,11 +349,9 @@ function fixture(
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
   let closeAfterHistory = false;
-  // The real-writer fixture must exercise the process probe on every CI host.
-  // AntigravityWriter.supported() is Darwin-only in production, while this
-  // fixture supplies the same isolated process evidence on Linux runners.
-  if (realWriter && process.platform !== "darwin")
-    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  // Exercise the real writer probe and its parser with a portable process table.
+  // Individual ownership tests can supply their own process evidence.
+  if (realWriter) fixtureProcessTable();
   const choices = [
     {
       id: "model",
@@ -398,6 +435,7 @@ function fixture(
           });
         };
         const input = new PassThrough();
+        wakeAcpReader = () => input.emit("readable");
         const closed = Promise.withResolvers<void>();
         hostClosed = closed.promise;
         respond = (frame: unknown) =>
@@ -596,7 +634,7 @@ function fixture(
         });
         const acp = new AntigravityAcp(input, sink, {
           sharedSessions: {},
-          timeout: 500,
+          timeout: ACP_FIXTURE_TIMEOUT_MS,
           traceRequest: traceAntigravityFrame,
         });
         disconnect = () => acp.shutdown();
@@ -655,7 +693,12 @@ function fixture(
       deviceId,
       workspaceId,
       prompt: "Synthetic first turn",
-    }) as Promise<{ sessionId: string; accepted: boolean }>;
+    }) as Promise<{
+      sessionId: string;
+      accepted: boolean;
+      reason?: string;
+      controlOutcome?: string;
+    }>;
   const live = (sessionId: string) =>
     web.request({ operation: "live", experimentalEnabled: true, sessionId }) as Promise<{
       status: string;
@@ -933,6 +976,19 @@ function fixture(
       expect(retireSharedSlotLease(data, lease)).toBe(true);
     },
     disconnect: () => disconnect?.(),
+    async expireHeldAcpRequest<T>(pending: Promise<T>): Promise<T> {
+      const now = performance.now.bind(performance);
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => now() + ACP_FIXTURE_TIMEOUT_MS + 1);
+      try {
+        // Wake the event pump after the held frame has been written, without replying to it.
+        wakeAcpReader!();
+        return await pending;
+      } finally {
+        clock.mockRestore();
+      }
+    },
     holdNextClose: () => {
       const started = Promise.withResolvers<() => void>();
       holdClose = started.resolve;
@@ -968,6 +1024,15 @@ function fixture(
     removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
     settings: (sessionId: string) =>
       web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+    async failPrompt(sessionId: string, message: string, code = -32603n) {
+      const idle = Promise.withResolvers<Record<string, unknown>>();
+      publish.mockImplementation((id, type, _payload, live) => {
+        if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve(live);
+      });
+      const frame = await waitForPromptReply(nativeId(sessionId));
+      respond({ id: frame.id, error: { code, message } });
+      return idle.promise;
+    },
     async finishTurn(sessionId: string, stopReason?: string) {
       const idle = Promise.withResolvers<void>();
       publish.mockImplementation((id, type, _payload, live) => {
@@ -1035,26 +1100,16 @@ function fixture(
 
 async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
   let externalWriter = false;
-  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
-  const run = Commands.prototype.run;
-  vi.spyOn(Commands.prototype, "run").mockImplementation(
-    function (this: Commands, executable, args, options) {
-      if (executable !== "/bin/ps") return run.call(this, executable, args, options);
-      return Promise.resolve({
-        bytes: Buffer.from(`1 0 /sbin/launchd\n${externalWriter ? "200 1 /fixture/agy\n" : ""}`),
-        success: true,
-        truncated: false,
-        error: "",
-        exitCode: 0,
-      });
-    },
-  );
+  fixtureProcessTable(() => `1 0 /sbin/launchd\n${externalWriter ? "200 1 /fixture/agy\n" : ""}`);
   const groups = [];
   for (const [index, count] of counts.entries()) {
     const workers = [];
     for (let lane = 0; lane < count; lane++) {
       const created = await f.create();
-      expect(created.accepted).toBe(true);
+      expect(
+        created.accepted,
+        `Lead ${index}, Worker ${lane}: ${created.controlOutcome ?? "no outcome"} / ${created.reason ?? "no reason"}`,
+      ).toBe(true);
       await f.finishTurn(created.sessionId);
       workers.push(created.sessionId);
     }
@@ -1074,11 +1129,12 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
   });
   const orchestration = new OrchestrationService(
     f.data,
-    provider.host.runtimeBootId,
+    "fixture-orchestration-boot",
     {
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => f.web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -1150,16 +1206,11 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
   const creatingOnExit = f.create();
   await heldOnExit.started;
   const createdOnExit = await creatingOnExit;
-  const finishingOnExit = f.finishTurn(createdOnExit.sessionId).then(
-    () => "resolved" as const,
-    () => "rejected" as const,
+  const finishingOnExit = expect(f.finishTurn(createdOnExit.sessionId)).rejects.toThrow(
+    "ACP host exited before prompt reply",
   );
   f.confirmExit();
-  const exitSettlement = await Promise.race([
-    finishingOnExit,
-    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
-  ]);
-  expect(exitSettlement).toBe("rejected");
+  await finishingOnExit;
 });
 
 it("feeds D4 prepared claims from the production create and control ledger paths", async () => {
@@ -1286,6 +1337,15 @@ it("persists the real session origin from the production create settlement", asy
   const f = fixture(false, false, undefined, true);
   const requestId = randomUUID();
   const created = await f.create(requestId);
+  // Assert outside the probe, which treats command failures as unavailable evidence.
+  const probes = vi
+    .mocked(Commands.prototype.run)
+    .mock.calls.filter(([file]) => file === "/bin/ps");
+  expect(probes.length).toBeGreaterThan(0);
+  for (const [, args, options] of probes) {
+    expect(args).toEqual(["-axww", "-o", "pid=", "-o", "ppid=", "-o", "comm="]);
+    expect(options).toMatchObject({ timeout: 1_000, limit: 1024 * 1024, allowFailure: true });
+  }
   expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
   const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
   try {
@@ -3140,7 +3200,16 @@ it("reports a busy first turn on expiry and replay without resending when capaci
     controlOutcome: "not-dispatched",
     reason: "session-busy",
   };
-  expect(await create()).toMatchObject(refusal);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const queued = nextQueuedPrompt();
+    const creating = create();
+    expect(await Promise.race([queued, creating])).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(ACP_FIXTURE_TIMEOUT_MS + 1);
+    expect(await creating).toMatchObject(refusal);
+  } finally {
+    vi.useRealTimers();
+  }
   expect(f.receipt(request.requestId)).toMatchObject({
     operation: "create",
     status: "not-dispatched",
@@ -3161,18 +3230,9 @@ it("admits a busy first turn when the running peer finishes beside a pending app
   const a = await f.create();
   const b = await f.create();
   await f.awaitApproval(a.sessionId, 901n);
-  const queued = Promise.withResolvers<void>();
-  const prompt = AntigravityAcp.prototype.prompt;
-  vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
-    this: AntigravityAcp,
-    ...args
-  ) {
-    const pending = prompt.apply(this, args);
-    queued.resolve();
-    return pending;
-  });
+  const queued = nextQueuedPrompt();
   const third = f.create();
-  expect(await Promise.race([queued.promise, third])).toBeUndefined();
+  expect(await Promise.race([queued, third])).toBeUndefined();
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
   await f.finishTurn(b.sessionId);
   const c = await third;
@@ -3219,7 +3279,10 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(f.commitsAtPrompt).toEqual(["active", "active"]);
   f.reply(aId, "A synthetic progress");
   f.done(bId);
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   expect(
     f.publish.mock.calls.some(([id, type]) => id === a.sessionId && type === "text-delta"),
@@ -3280,7 +3343,10 @@ it("registers both Workers before their first prompt and closes or restarts only
       { delegated: true },
     ),
   ).toMatchObject({ accepted: true });
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   const now = await f.live(b.sessionId);
   expect(
     await f.web.antigravitySessionProvider().managedDelete!({
@@ -3297,7 +3363,10 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(f.hasTrajectory(bId)).toBe(true);
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   f.done(aId);
-  await vi.waitFor(async () => expect(await f.live(a.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(a.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   expect(f.launches()).toBe(1);
   expect(f.writes.filter(({ method }) => method === "session/list")).toHaveLength(0);
   expect(
@@ -3458,7 +3527,10 @@ it("reads the idle session through the shared transport while leaving the runnin
   const b = await f.create();
   expect([a, b]).toMatchObject([{ accepted: true }, { accepted: true }]);
   f.done(f.nativeId(b.sessionId));
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   const page = await f.readers.events({ sessionId: b.sessionId, limit: 10 });
   expect(page.events).toMatchObject([{ kind: "agent-message", content: "Stored shared reply" }]);
   expect(
@@ -4214,24 +4286,26 @@ it.each(["none", "serial", "parallel"] as const)(
         hub.publish(key, type, payload, live),
       );
       f.reply(f.nativeId(sessionId), " on B", "assistant-row");
-      await vi.waitFor(() =>
-        expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
-          expect.objectContaining({
-            type: "snapshot",
-            payload: expect.objectContaining({
-              items: expect.arrayContaining([
-                expect.objectContaining({
-                  turn_id: first.turnId,
-                  content: expect.stringContaining("First answer"),
-                }),
-                expect.objectContaining({
-                  turn_id: second.turnId,
-                  content: "Still working on B",
-                }),
-              ]),
+      await vi.waitFor(
+        () =>
+          expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
+            expect.objectContaining({
+              type: "snapshot",
+              payload: expect.objectContaining({
+                items: expect.arrayContaining([
+                  expect.objectContaining({
+                    turn_id: first.turnId,
+                    content: expect.stringContaining("First answer"),
+                  }),
+                  expect.objectContaining({
+                    turn_id: second.turnId,
+                    content: "Still working on B",
+                  }),
+                ]),
+              }),
             }),
-          }),
-        ),
+          ),
+        projectionWait,
       );
       hub.unsubscribe(stillOpen.subscriptionId);
     } finally {
@@ -4314,6 +4388,302 @@ it.each(["session-busy", "stale-or-disabled-control"] as const)(
     }
   },
 );
+
+it("binds the AGY Worker send to the provider generation through managedControl", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const assignment = fleet.orchestration.registry.leadOfLane(sessionId);
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(runtimeBootId).not.toBe(fleet.orchestration.registry.bootId);
+  expect(assignment?.lane).toMatchObject({
+    sessionId,
+    workspaceId,
+  });
+  const writesBeforeSend = f.writes.length;
+  const managedControl = vi.spyOn(f.web, "managedControl");
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Provider generation production chain",
+  });
+  const receipt = JSON.parse(dispatch.text) as {
+    accepted?: boolean;
+    requestId?: string;
+    controlOutcome?: string;
+  };
+  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  const requestId = receipt.requestId!;
+  expect(managedControl).toHaveBeenCalledTimes(1);
+  const promptFrames = f.writes
+    .slice(writesBeforeSend)
+    .filter(({ method }) => method === "session/prompt");
+  expect(promptFrames).toHaveLength(1);
+  const expectNonEmpty = (value: unknown, label: string): asserts value is string => {
+    expect(typeof value, `${label} type`).toBe("string");
+    expect((value as string).length, `${label} non-empty`).toBeGreaterThan(0);
+  };
+
+  const database = openManagedLedger(f.data, false)!;
+  try {
+    const dispatchRow = database
+      .prepare(
+        `SELECT request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,status
+         FROM worker_dispatches WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          lead_id: string;
+          lane_id: string;
+          worker_id: string;
+          workspace_id: string;
+          device_id: string;
+          operation: string;
+          status: string;
+        }
+      | undefined;
+    expect(dispatchRow).toMatchObject({
+      request_id: requestId,
+      lead_id: lead,
+      lane_id: assignment!.lane.id,
+      worker_id: sessionId,
+      workspace_id: workspaceId,
+      device_id: deviceId,
+      operation: "send",
+      status: expect.any(String),
+    });
+    for (const field of [
+      "request_id",
+      "lead_id",
+      "lane_id",
+      "worker_id",
+      "workspace_id",
+      "device_id",
+    ] as const)
+      expectNonEmpty(dispatchRow?.[field], `dispatch ${field}`);
+
+    const command = database
+      .prepare(
+        `SELECT request_id,session_id,device_id,fingerprint,phase,evidence
+         FROM managed_commands WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          session_id: string;
+          device_id: string;
+          fingerprint: string;
+          phase: string;
+          evidence: string;
+        }
+      | undefined;
+    expect(command).toMatchObject({
+      request_id: requestId,
+      session_id: sessionId,
+      device_id: deviceId,
+      fingerprint: expect.any(String),
+      phase: expect.any(String),
+      evidence: expect.any(String),
+    });
+    const evidence = JSON.parse(command!.evidence) as Record<string, unknown>;
+    for (const [field, value] of Object.entries({
+      requestId,
+      sessionId,
+      deviceId,
+      workspaceId,
+      runtimeBootId,
+      operation: "send",
+    })) {
+      expectNonEmpty(value, field);
+      expectNonEmpty(evidence[field], `evidence ${field}`);
+      expect(evidence[field], `evidence ${field}`).toEqual(value);
+    }
+    expectNonEmpty(command!.fingerprint, "command fingerprint");
+  } finally {
+    database.close();
+  }
+
+  const storedReceipt = f.receipt(requestId) as Record<string, unknown> | null;
+  expect(storedReceipt).toMatchObject({ found: true, requestId, sessionId });
+  expect(storedReceipt?.requestId).toBe(requestId);
+  expect(receipt.controlOutcome).toBe("accepted");
+});
+
+it("refuses a persisted Worker provider mismatch before registration or a native frame", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  fleet.orchestration.registry.update(lead, (record) => {
+    record.lanes[0]!.agent = "devin";
+  });
+  expect(fleet.orchestration.registry.leadOfLane(sessionId)?.lane.agent).toBe("devin");
+  const writes = [...f.writes];
+  const register = vi.spyOn(WorkerDispatchLedger.prototype, "registerTask");
+
+  const reply = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Do not route with a mismatched provider",
+  });
+
+  expect.soft(JSON.parse(reply.text)).toMatchObject({
+    accepted: false,
+    reason: "worker-assignment-changed",
+    controlOutcome: "not-dispatched",
+  });
+  expect.soft(register).not.toHaveBeenCalled();
+  expect(f.writes).toEqual(writes);
+});
+
+it.each([
+  { scenario: "unchanged request" },
+  {
+    scenario: "stale runtimeBootId",
+    patch: { runtimeBootId: "stale-runtime-boot" },
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing sessionId",
+    omitSessionId: true,
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched laneId",
+    patch: { laneId: "wrong-lane" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched workspaceId",
+    patch: { workspaceId: "wrong-workspace" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "different host generation",
+    hostRuntime: "different-host-generation",
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing host generation",
+    hostRuntime: undefined,
+    reason: "stale-or-disabled-control",
+  },
+])("classifies $scenario at the real worker_send admission boundary", async (input) => {
+  const f = fixture();
+  const { orchestration, provider, groups } = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = groups[0]!;
+  const { lane } = orchestration.registry.leadOfLane(sessionId)!;
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(orchestration.lanes.acpWorkerRuntimeBootId?.()).toBe(runtimeBootId);
+  const hostRuntime = "hostRuntime" in input ? vi.fn(() => input.hostRuntime) : undefined;
+  if (hostRuntime) orchestration.lanes.acpWorkerRuntimeBootId = hostRuntime;
+
+  const original = WorkerDispatchLedger.prototype.registerTask;
+  const registration = vi
+    .spyOn(WorkerDispatchLedger.prototype, "registerTask")
+    .mockImplementation(function (this: WorkerDispatchLedger, ...args) {
+      const [lead, worker, request, ...rest] = args;
+      const amended = { ...request, ...input.patch };
+      if (input.omitSessionId) delete amended.sessionId;
+      return original.call(this, lead, worker, amended, ...rest);
+    });
+  const remember = vi.spyOn(orchestration.registry, "rememberWorkerTask");
+  const control = vi.spyOn(f.web, "managedControl");
+  const baselineFrames = f.writes.length;
+  const baselineLaunches = f.launches();
+  const ledgerCounts = () => {
+    const db = openManagedLedger(f.data, false)!;
+    try {
+      return ["orchestration_worker_tasks", "worker_dispatches", "managed_commands"].map((table) =>
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+          ? db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count
+          : 0,
+      );
+    } finally {
+      db.close();
+    }
+  };
+  const before = ledgerCounts();
+
+  const reply = JSON.parse(
+    (
+      await orchestration.call(lead, "worker_send", {
+        worker: "worker-1",
+        text: "Admission identity",
+      })
+    ).text,
+  );
+  expect(reply.requestId).toEqual(expect.stringMatching(/.+/));
+  expect(registration).toHaveBeenCalledOnce();
+  const receiptRequest = registration.mock.calls[0]![2];
+  expect(receiptRequest).toMatchObject({
+    requestId: reply.requestId,
+    sessionId,
+    deviceId,
+    laneId: lane.id,
+    workspaceId,
+    runtimeBootId,
+  });
+  if (hostRuntime) expect(hostRuntime).toHaveBeenCalledOnce();
+  const readReceipt = async () =>
+    JSON.parse(
+      (
+        await orchestration.call(lead, "worker_read", {
+          worker: "worker-1",
+          requestId: reply.requestId,
+        })
+      ).text,
+    ).receipt;
+  const dispatchFrames = f.writes.slice(baselineFrames);
+
+  if (!input.reason) {
+    expect(reply).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(remember).toHaveBeenCalledOnce();
+    expect(control).toHaveBeenCalledOnce();
+    expect(dispatchFrames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    expect(await readReceipt()).toMatchObject({
+      requestId: reply.requestId,
+      controlOutcome: "accepted",
+    });
+    return;
+  }
+
+  expect(remember).not.toHaveBeenCalled();
+  expect(control).not.toHaveBeenCalled();
+  expect(dispatchFrames).toEqual([]);
+  expect(f.launches()).toBe(baselineLaunches);
+
+  expect
+    .soft(reply)
+    .toMatchObject({ accepted: false, reason: input.reason, controlOutcome: "not-dispatched" });
+  expect.soft(reply).not.toHaveProperty("unknownSince");
+  expect.soft(orchestration.registry.get(lead)?.records).toContainEqual(
+    expect.objectContaining({
+      requestId: reply.requestId,
+      laneId: lane.id,
+      kind: "send",
+      outcome: "refused",
+    }),
+  );
+  expect
+    .soft(await readReceipt())
+    .toMatchObject({ requestId: reply.requestId, controlOutcome: "not-dispatched" });
+  orchestration.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  expect(await readReceipt()).toMatchObject({
+    requestId: reply.requestId,
+    controlOutcome: "not-dispatched",
+  });
+  expect(ledgerCounts()).toEqual(before);
+});
 
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();
@@ -4624,8 +4994,9 @@ it("does not expose the prior observed window for an online unknown turn", async
   await f.finishTurn(sessionId);
   await sendActivityPrompt(f, sessionId);
   f.badPromptReply(f.nativeId(sessionId));
-  await vi.waitFor(async () =>
-    expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+  await vi.waitFor(
+    async () => expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+    projectionWait,
   );
   const live = await f.live(sessionId);
   expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
@@ -5278,6 +5649,7 @@ it.each(["paused", "clear", "retired"] as const)(
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           session,
           workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
@@ -5483,31 +5855,40 @@ it.each([false, true])(
     const reading = f.readers.events({ sessionId, limit: 10 });
     const release = await started;
     const revalidate = vi.fn();
-    const pending = f.web.managedControl(
-      {
-        operation: "send",
-        sessionId,
-        requestId: randomUUID(),
-        deviceId,
-        runtimeBootId,
-        expectedRevision: revision,
-        experimentalEnabled: true,
-        text: "dispatch during replay",
-      },
-      false,
-      { delegated: true, beforeWorkerDispatch: revalidate },
-    );
-    // The synthetic transport still holds this session while the host handles another one.
-    const other = await f.create();
-    expect(other.accepted).toBe(true);
-    expect(revalidate).not.toHaveBeenCalled();
-    if (revoked)
-      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
-        "session-open-elsewhere",
+    let other: Awaited<ReturnType<typeof f.create>>;
+    let result: Awaited<ReturnType<typeof f.web.managedControl>>;
+    // Keep the overlap below the real 250 ms replay cap. A separate case advances past it.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId,
+          expectedRevision: revision,
+          experimentalEnabled: true,
+          text: "dispatch during replay",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: revalidate },
       );
-    release();
-    await reading;
-    const result = await pending;
+      // The synthetic transport still holds this session while the host handles another one.
+      other = await f.create();
+      expect(other.accepted).toBe(true);
+      expect(revalidate).not.toHaveBeenCalled();
+      if (revoked)
+        vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+          "session-open-elsewhere",
+        );
+      release();
+      await reading;
+      result = await pending;
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
     expect(result).toMatchObject(
       revoked
         ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
@@ -5808,6 +6189,16 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
   const reading = f.readers.events({ sessionId, limit: 10 });
   const release = await started;
   const revalidate = vi.fn();
+  const entered = Promise.withResolvers<void>();
+  const waitForReplay = AntigravityTargets.prototype.waitForIdleReplay;
+  vi.spyOn(AntigravityTargets.prototype, "waitForIdleReplay").mockImplementationOnce(function (
+    this: AntigravityTargets,
+    ...args
+  ) {
+    const waiting = waitForReplay.apply(this, args);
+    entered.resolve();
+    return waiting;
+  });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const pending = f.web.managedControl(
@@ -5824,6 +6215,7 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
       false,
       { delegated: true, beforeWorkerDispatch: revalidate },
     );
+    expect(await Promise.race([entered.promise, pending])).toBeUndefined();
     await vi.advanceTimersByTimeAsync(251);
     await expect(pending).resolves.toMatchObject({
       accepted: false,
@@ -6230,6 +6622,7 @@ async function assignedWorker(
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -8157,7 +8550,8 @@ it.each([
     const send = sendSharedFixture(f.web, sessionId);
     const respond = await held;
     if (shape === "on-time login") respond(code);
-    expect(await send).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    const result = shape === "on-time login" ? await send : await f.expireHeldAcpRequest(send);
+    expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
     if (shape === "retired lease") f.retireSlotLease();
     if (shape === "replaced database") f.replaceTrajectory(f.nativeId(sessionId));
     if (shape === "first answer success") respond(null);
@@ -8203,7 +8597,10 @@ it.each(["on time", "late"] as const)(
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
 
     if (timing === "late") {
-      expect(await result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(await f.expireHeldAcpRequest(result)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
       const newer = new LeadRegistry(f.data, "another-host");
       expect(newer.workerRestartWindow(sessionId, Date.now() + 3_600_001)).toMatchObject({
         retryAt: null,
@@ -8241,9 +8638,10 @@ it.each(["on time", "late"] as const)(
       expect(await result).toMatchObject({ accepted: true });
       await f.finishTurn(sessionId);
     } else {
-      await vi.waitFor(() => {
-        expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
-      });
+      await vi.waitFor(
+        () => expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined(),
+        projectionWait,
+      );
       expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
     }
     expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
@@ -8519,6 +8917,7 @@ it.each([
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
           session: (id) =>
@@ -13114,9 +13513,10 @@ async function originalWorkerTurn(
     antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
   };
   const first = f.writes.length;
-  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  const sent = await worker.send();
+  expect(sent).toMatchObject({ accepted: true, operation: "send", requestId: expect.any(String) });
   expect(f.writes.slice(first).map(({ method }) => method)).toEqual(["session/prompt"]);
-  if (!queue) return { worker };
+  if (!queue) return { worker, attemptId: sent.requestId as string };
 
   const queued = await worker.send();
   expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
@@ -13146,7 +13546,7 @@ async function originalWorkerTurn(
   expect(f.writes.slice(start)).toMatchObject([
     { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
   ]);
-  return { worker, queued, dispatch: fields };
+  return { worker, queued, dispatch: fields, attemptId: fields.requestId };
 }
 
 async function originalControlRequest(
@@ -15409,7 +15809,10 @@ it.each([
   const call = worker.send();
   const ack = reply ? await reply : null;
   if (shape === "refuse-on-time") ack!(-32002n);
-  const r = await call;
+  const r =
+    shape === "pause-late" || shape === "refuse-late"
+      ? await f.expireHeldAcpRequest(call)
+      : await call;
   if (shape === "pause-late") {
     worker.service.pause(lead);
     paused = true;
@@ -15496,7 +15899,7 @@ it.each(
     if (variant === "contradiction-then-right") ack(-32002n, 0n, target);
   };
   if (!late) sendError();
-  const sent = await sending;
+  const sent = late ? await f.expireHeldAcpRequest(sending) : await sending;
   expect(sent.accepted).toBe(false);
   if (late) {
     expect(sharedSlotRows(f).repairs[0].state).toBe("attaching");
@@ -15537,7 +15940,7 @@ it.each([
   const held = f.holdResume();
   const one = worker.send();
   const ack = await held;
-  const r = await one;
+  const r = await f.expireHeldAcpRequest(one);
   expect(r.accepted).toBe(false);
   const before = sharedSlotRows(f).repairs;
   expect(before).toHaveLength(1);
@@ -15905,3 +16308,1719 @@ it("rechecks production writer and turn state immediately before assignment comm
     promptBaselineAfterCreate,
   );
 });
+
+it("holds the original AGY quota terminal before idle, preserves FIFO and sends no more frames", async () => {
+  const f = fixture();
+  const createRequestId = randomUUID();
+  const target = await f.create(createRequestId);
+  const neighbor = await f.create();
+  expect([target, neighbor]).toMatchObject([{ accepted: true }, { accepted: true }]);
+  const live = await f.live(target.sessionId);
+  const queued = (await f.web.managedControl({
+    operation: "queue-add",
+    sessionId: target.sessionId,
+    text: "Original pending",
+    deviceId,
+    requestId: randomUUID(),
+    expectedRevision: live.revision,
+    runtimeBootId: live.runtimeBootId,
+    experimentalEnabled: true,
+  })) as { queuedSubmission: { id: string; requestId: string } };
+  expect(queued).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const idle = await f.failPrompt(target.sessionId, "RESOURCE_EXHAUSTED: quota exceeded");
+  expect(idle).toMatchObject({ sendEnabled: false, usageLimitPending: true });
+  await vi.waitFor(async () =>
+    expect(await f.live(target.sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota", continueAt: null, resetsAt: null },
+    }),
+  );
+  const after = await f.live(target.sessionId);
+  const [listed] = await f.web.serialScheduleList();
+  expect(listed).toMatchObject({
+    sessionId: target.sessionId,
+    pending: true,
+    paused: false,
+    next: null,
+  });
+  await expect(
+    f.web.serialSchedule({
+      operation: "schedule-prepare",
+      sessionId: target.sessionId,
+      deviceId,
+      requestId: queued.queuedSubmission.requestId,
+      itemId: queued.queuedSubmission.id,
+      expectedRevision: listed!.revision,
+      runtimeBootId: listed!.runtimeBootId,
+    }),
+  ).rejects.toThrow("session-busy");
+  const before = f.writes.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: target.sessionId,
+      text: "Personal attempt",
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+      allowQueue: true,
+    }),
+  ).resolves.toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: target.sessionId,
+      text: "Direct attempt",
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+    }),
+  ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  await expect(
+    f.web.managedControl({
+      operation: "queue-resume",
+      sessionId: target.sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+    }),
+  ).resolves.toMatchObject({ resumeOutcome: "held", reason: "antigravity-usage-limited" });
+  expect(
+    await f.web.managedQueueList({ operation: "queue-list", sessionId: target.sessionId }),
+  ).toMatchObject({ data: [{ text: "Original pending" }, { text: "Personal attempt" }] });
+  expect(f.writes).toHaveLength(before);
+  expect(f.receipt(createRequestId)).toMatchObject({
+    status: "unknown",
+    completionObserved: false,
+  });
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  await f.finishTurn(neighbor.sessionId);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
+  await f.web.closeAsync();
+  const restarted = f.restartProcess();
+  try {
+    const framesBeforeRestartRead = f.writes.length;
+    const cold = await restarted.web.request({ operation: "live", sessionId: target.sessionId });
+    expect(cold).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota" },
+    });
+    expect(await restarted.web.serialScheduleList()).toEqual([
+      expect.objectContaining({ sessionId: target.sessionId, pending: true, next: null }),
+    ]);
+    await expect(
+      restarted.web.managedControl({
+        operation: "send",
+        sessionId: target.sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        text: "Cold personal attempt",
+        runtimeBootId: cold.runtimeBootId,
+        expectedRevision: cold.revision,
+        experimentalEnabled: true,
+      }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      reason: "antigravity-usage-limited",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.writes).toHaveLength(framesBeforeRestartRead);
+  } finally {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  }
+}, 20_000);
+
+it.each([
+  ["quota exceeded; unauthenticated", -32603n, "antigravity-login-required"],
+  ["RESOURCE_EXHAUSTED", -32603n, "antigravity-run-failed"],
+  ["Not out of credits", -32603n, "antigravity-run-failed"],
+  ["quota exceeded", 429n, "antigravity-run-failed"],
+])("does not persist an AGY quota hold from %s (%s)", async (message, code, reason) => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  await f.failPrompt(created.sessionId, message, code);
+  const live = await f.live(created.sessionId);
+  expect(live.reason).toBe(reason);
+  expect(live.usageLimit).toBeUndefined();
+});
+
+it.each(["direct", "queued"])(
+  "holds quota from an AGY %s send through its own terminal receipt",
+  async (path) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    const live = await f.live(created.sessionId);
+    const action = {
+      sessionId: created.sessionId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      deviceId,
+      experimentalEnabled: true,
+    };
+    let attempt = randomUUID();
+    let parked: Record<string, unknown> | undefined;
+    if (path === "direct") {
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "queue-add",
+          requestId: randomUUID(),
+          text: "Preserved after old permit",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const [entry] = await f.web.serialScheduleList();
+      const candidate = entry!.next!;
+      const prepared = {
+        sessionId: created.sessionId,
+        deviceId,
+        requestId: candidate.requestId,
+        itemId: candidate.itemId,
+        runtimeBootId: entry!.runtimeBootId,
+        expectedRevision: entry!.revision,
+      };
+      const permit = await f.web.serialSchedule({ ...prepared, operation: "schedule-prepare" });
+      expect(permit.accepted).toBe(true);
+      parked = {
+        ...prepared,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: false,
+      };
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "send",
+          requestId: attempt,
+          text: "A direct attempt",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    } else {
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "queue-add",
+          requestId: attempt,
+          text: "A queued attempt",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const [entry] = await f.web.serialScheduleList();
+      expect(entry?.next).toBeTruthy();
+      attempt = entry!.next!.requestId;
+      const { experimentalEnabled: _, ...context } = action;
+      const scheduled = { ...context, requestId: attempt, itemId: entry!.next!.itemId };
+      const permit = await f.web.serialSchedule({ ...scheduled, operation: "schedule-prepare" });
+      expect(permit.accepted).toBe(true);
+      await expect(
+        f.web.serialSchedule({
+          ...scheduled,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: false,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    }
+    await f.failPrompt(created.sessionId, "out of credits");
+    await vi.waitFor(async () =>
+      expect(await f.live(created.sessionId)).toMatchObject({
+        sendEnabled: false,
+        usageLimit: { agent: "antigravity", kind: "credits" },
+      }),
+    );
+    expect(f.receipt(attempt)).toMatchObject({ status: "unknown", completionObserved: false });
+    if (parked) {
+      const frames = f.writes.length;
+      await expect(f.web.serialSchedule(parked)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(await f.web.serialScheduleList()).toMatchObject([{ pending: true, next: null }]);
+      expect(f.writes).toHaveLength(frames);
+    }
+    await f.web.closeAsync();
+    const restarted = f.restartProcess();
+    try {
+      const frames = f.writes.length;
+      const liveAfterRestart = await restarted.web.request({
+        operation: "live",
+        sessionId: created.sessionId,
+      });
+      expect(liveAfterRestart.runtimeBootId).not.toBe(action.runtimeBootId);
+      expect(liveAfterRestart).toMatchObject({
+        sendEnabled: false,
+        usageLimit: { agent: "antigravity", kind: "credits" },
+        usageLimitPending: false,
+      });
+      expect(f.writes).toHaveLength(frames);
+    } finally {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    }
+  },
+  20_000,
+);
+
+it.each(["early", "after acceptance"])(
+  "holds the dispatched AGY queue attachment when the quota terminal arrives %s",
+  async (timing) => {
+    const f = fixture(false, false, undefined, false, undefined, true);
+    const { sessionId } = await f.create();
+    const store = new AttachmentStore(path.join(f.data, "attachments"));
+    async function* image() {
+      yield Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1sAAAAASUVORK5CYII=",
+        "base64",
+      );
+    }
+    const upload = await store.upload(
+      image(),
+      { deviceId, sessionId },
+      "test.png",
+      "image/png",
+      () => {},
+    );
+    const origin = randomUUID();
+    const input = await store.inputForAgent(
+      deviceId,
+      sessionId,
+      [upload.id],
+      "Attached",
+      "acp",
+      origin,
+    );
+    const live = await f.live(sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "queue-add",
+        sessionId,
+        deviceId,
+        input,
+        requestId: origin,
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        experimentalEnabled: true,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    await f.finishTurn(sessionId);
+    const [entry] = await f.web.serialScheduleList();
+    const candidate = entry!.next!;
+    expect(candidate).toBeTruthy();
+    const schedule = {
+      sessionId,
+      deviceId,
+      requestId: candidate.requestId,
+      itemId: candidate.itemId,
+      expectedRevision: entry!.revision,
+      runtimeBootId: entry!.runtimeBootId,
+    };
+    const permit = await f.web.serialSchedule({ operation: "schedule-prepare", ...schedule });
+    expect(permit.accepted).toBe(true);
+    const early = timing === "early" ? f.failPrompt(sessionId, "quota exceeded") : undefined;
+    await expect(
+      f.web.serialSchedule({
+        ...schedule,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: false,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    await (early ?? f.failPrompt(sessionId, "quota exceeded"));
+    await vi.waitFor(async () =>
+      expect(await f.live(sessionId)).toMatchObject({
+        usageLimit: { agent: "antigravity", kind: "quota" },
+      }),
+    );
+    const db = openManagedLedger(f.data)!;
+    try {
+      const row = db
+        .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+        .get(origin);
+      expect(JSON.parse(String(row?.evidence)).queuedSubmission).toMatchObject({
+        id: candidate.itemId,
+        requestId: candidate.requestId,
+        status: "dispatched",
+      });
+      expect(f.receipt(candidate.requestId)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+      });
+    } finally {
+      db.close();
+    }
+  },
+);
+
+it("keeps the original AGY prompt fenced on cold read when the quota transaction could not commit", async () => {
+  const f = fixture();
+  const original = randomUUID();
+  const { sessionId } = await f.create(original);
+  const db = openManagedLedger(f.data)!;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    expect(await f.failPrompt(sessionId, "quota exceeded")).toMatchObject({
+      sendEnabled: false,
+      usageLimitPending: true,
+    });
+    await vi.waitFor(async () =>
+      expect(await f.live(sessionId)).toMatchObject({
+        sendEnabled: false,
+        usageLimitPending: true,
+      }),
+    );
+    // The writer refused the terminal transaction. Neither half is durable.
+    expect(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT json_type(evidence,'$.agyPromptTerminal') AS terminal FROM managed_commands WHERE request_id=?",
+        )
+        .get(original)?.terminal,
+    ).toBeNull();
+  } finally {
+    db.exec("ROLLBACK");
+    db.close();
+  }
+  await f.web.closeAsync();
+  const restarted = f.restartProcess();
+  try {
+    const frames = f.writes.length;
+    const live = await restarted.web.request({ operation: "live", sessionId });
+    expect(live).toMatchObject({ sendEnabled: false, usageLimitPending: true, usageLimit: null });
+    expect(f.writes).toHaveLength(frames);
+  } finally {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  }
+}, 20_000);
+
+it("keeps the quota terminal pending after the physical library changes", async () => {
+  const f = fixture();
+  const original = randomUUID();
+  const { sessionId } = await f.create(original);
+  const bound = f.binding(sessionId);
+  if (bound.status !== "active") throw new Error("Expected a bound session");
+  f.replaceTrajectory(bound.binding.nativeId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  await vi.waitFor(async () =>
+    expect(await f.live(sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimitPending: true,
+      usageLimit: null,
+    }),
+  );
+  const db = openManagedLedger(f.data)!;
+  try {
+    const row = db
+      .prepare(`SELECT preservation_state,settlement_state FROM managed_commands
+      WHERE request_id=?`)
+      .get(original);
+    expect(row).toMatchObject({
+      preservation_state: "unknown-unproven",
+      settlement_state: "withheld",
+    });
+    expect(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'").get(),
+    ).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});
+
+it("projects the AGY quota to the original Worker assignment only", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Worker task that hits quota",
+  });
+  const receipt = JSON.parse(dispatch.text);
+  expect(receipt).toMatchObject({ accepted: true });
+  await f.failPrompt(sessionId, "quota exceeded");
+  await vi.waitFor(async () =>
+    expect(await fleet.provider.workerLive(sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota" },
+    }),
+  );
+  await fleet.orchestration.release(lead);
+  expect(await fleet.provider.workerLive(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: null,
+    usageLimitPending: true,
+  });
+  expect(await f.live(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: { agent: "antigravity", kind: "quota" },
+  });
+});
+
+function observeQuotaTerminal(
+  requestId: string,
+  afterCommit?: (event: D4ReceiptObservation) => unknown | Promise<unknown>,
+) {
+  const terminal = Promise.withResolvers<D4ReceiptObservation>();
+  const restore = installD4ReceiptObserver((event) => {
+    if (event.source !== "prompt-terminal" || event.requestId !== requestId) return;
+    // Production emits this observation after closing its settlement transaction.
+    // A microtask changes authority before the runner can continue its awaited delivery.
+    void Promise.resolve()
+      .then(async () => {
+        await afterCommit?.(event);
+        terminal.resolve(event);
+      })
+      .catch(terminal.reject);
+  });
+  onTestFinished(restore);
+  return terminal.promise;
+}
+
+function observeQuotaWorker(
+  f: ReturnType<typeof fixture>,
+  service: OrchestrationService,
+  beforeWorkerDelivery?: (requestId: string) => void,
+) {
+  const provider = f.web.antigravitySessionProvider();
+  service.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  service.lanes.observe = (sessionId) => provider.workerLive(sessionId);
+  const observer = workerObserver(() => service);
+  const turnEnded = vi.fn<typeof observer.turnEnded>((...args) => {
+    beforeWorkerDelivery?.(args[1]);
+    observer.turnEnded(...args);
+  });
+  f.web.observeLanes({ ...observer, turnEnded });
+  onTestFinished(() => f.web.observeLanes(undefined));
+  return (requestId: string) =>
+    turnEnded.mock.calls.filter((call) => call[1] === requestId).map((call) => call[2]);
+}
+
+function persistedQuota(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  origin?: string,
+): { kind: unknown; owner: unknown } {
+  const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const hasLimits = db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'")
+      .get();
+    const limit =
+      hasLimits &&
+      db
+        .prepare(
+          "SELECT json_extract(record,'$.kind') AS kind FROM managed_usage_limits WHERE session_id=?",
+        )
+        .get(sessionId);
+    const owner =
+      origin && db.prepare("SELECT status FROM worker_dispatches WHERE request_id=?").get(origin);
+    return { kind: limit?.kind ?? null, owner: owner ? owner.status : null };
+  } finally {
+    db.close();
+  }
+}
+
+function hasQuotaTurnKey(
+  service: OrchestrationService,
+  sessionId: string,
+  requestId: string,
+): boolean {
+  const owner =
+    service.registry.observeWorkerAssignment(sessionId) ?? service.registry.leadOfLane(sessionId);
+  const key = workerQuotaTurnKey(requestId);
+  return !!owner && service.registry.reportedKeys(owner.lead, owner.lane, [key]).has(key);
+}
+
+async function readQuotaWorker(service: OrchestrationService, leadId: string, worker: string) {
+  const read = JSON.parse((await service.call(leadId, "worker_read", { worker })).text);
+  const list = JSON.parse((await service.call(leadId, "worker_list", {})).text);
+  return [read, list.workers.find((entry: { worker: string }) => entry.worker === worker)];
+}
+
+it.each(
+  [false, true].flatMap((queue) =>
+    (["delete", "release", "replace", "revoke"] as const).map((change) => ({ queue, change })),
+  ),
+)(
+  "keeps an AGY Worker quota pending if its dispatch authority changes (queued=$queue, $change)",
+  async ({ queue, change }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const { worker, queued, attemptId } = await originalWorkerTurn(f, sessionId, queue);
+    const service = worker.service;
+    const owner = service.registry.observeWorkerAssignment(sessionId)!;
+    expect(owner).toBeTruthy();
+    const origin = queued?.requestId ?? attemptId;
+    expect(persistedQuota(f, sessionId, origin).owner).toEqual(expect.any(String));
+    const ended = observeQuotaWorker(f, service);
+    if (change === "delete") await service.sessionGone(owner.lead.sessionId);
+    else if (change === "revoke") service.invalidateDevice(deviceId);
+    else await service.release(owner.lead.sessionId);
+    if (change === "replace") {
+      await service.assignWorkers({
+        sessionId: owner.lead.sessionId,
+        deviceId,
+        workspaceId,
+        workers: [sessionId],
+      });
+      expect(service.registry.observeWorkerAssignment(sessionId)?.lane.id).not.toBe(owner.lane.id);
+    } else expect(service.registry.observeWorkerAssignment(sessionId)).toBeNull();
+    expect(persistedQuota(f, sessionId, origin).owner).toEqual(
+      change === "delete" ? null : expect.any(String),
+    );
+    const terminal = observeQuotaTerminal(attemptId);
+    const frames = f.writes.length;
+    await f.failPrompt(sessionId, "quota exceeded");
+    const outcome = await terminal;
+    await service.catchUp();
+    expect.soft(persistedQuota(f, sessionId).kind).toBeNull();
+    expect.soft(outcome.outcome).toBe("failed");
+    expect.soft(ended(attemptId)).toEqual([]);
+    expect(f.receipt(attemptId)).toMatchObject({ status: "unknown", completionObserved: false });
+    expect(f.writes).toHaveLength(frames);
+  },
+);
+
+it.each(["create", "worker", "append"] as const)(
+  "checks the native workspace at the AGY quota terminal without requiring an unchanged file (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const original = randomUUID();
+    const { sessionId } = await f.create(original);
+    const nativeId = f.nativeId(sessionId);
+    const assigned =
+      scenario === "worker" ? await originalWorkerTurn(f, sessionId, false) : undefined;
+    const ended = assigned && observeQuotaWorker(f, assigned.worker.service);
+    const attemptId = assigned?.attemptId ?? original;
+    const file = f.trajectoryFile(nativeId);
+    const inode = statSync(file).ino;
+    if (scenario === "append") f.appendTrajectory(nativeId);
+    else f.moveSummary(nativeId);
+    expect(statSync(file).ino).toBe(inode);
+    const terminal = observeQuotaTerminal(attemptId);
+    await f.failPrompt(sessionId, "quota exceeded");
+    const evidence = await terminal;
+    if (assigned) {
+      const service = assigned.worker.service;
+      await service.catchUp();
+      await service.catchUp();
+      expect.soft(ended!(attemptId)).toEqual([]);
+      expect.soft(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+      const owner = service.registry.observeWorkerAssignment(sessionId)!;
+      expect.soft(owner.lane.lastReport?.preview ?? "").not.toMatch(/usage limit/i);
+    }
+    expect.soft(persistedQuota(f, sessionId).kind).toBe(scenario === "append" ? "quota" : null);
+    expect(evidence.outcome).toBe(scenario === "append" ? "usage-limit" : "failed");
+  },
+);
+
+it.each(["same Lead", "other Lead", "queued"] as const)(
+  "keeps the old AGY quota out of production Worker read and list after reassignment (%s)",
+  async (scenario) => {
+    const f = fixture();
+    let service: OrchestrationService;
+    let sessionId: string;
+    let attemptId: string;
+    let nextLead: string;
+    if (scenario === "queued") {
+      ({ sessionId } = await f.create());
+      const queued = await originalWorkerTurn(f, sessionId, true);
+      service = queued.worker.service;
+      attemptId = queued.attemptId;
+      nextLead = service.registry.observeWorkerAssignment(sessionId)!.lead.sessionId;
+    } else {
+      const fleet = await admissionFleet(f, [1, 1]);
+      service = fleet.orchestration;
+      const { lead, workers } = fleet.groups[0]!;
+      sessionId = workers[0]!;
+      nextLead = scenario === "same Lead" ? lead : fleet.groups[1]!.lead;
+      const send = JSON.parse(
+        (
+          await service.call(lead, "worker_send", {
+            worker: "worker-1",
+            text: "Task from the original assignment",
+          })
+        ).text,
+      );
+      expect(send).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      attemptId = send.requestId;
+    }
+    const original = service.registry.observeWorkerAssignment(sessionId)!;
+    const ended = observeQuotaWorker(f, service);
+    const terminal = observeQuotaTerminal(attemptId);
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+    // A real positive reads both tools and the immediate observation before any catch-up.
+    expect(ended(attemptId)).toEqual(["usage-limit"]);
+    expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(true);
+    for (const view of await readQuotaWorker(service, original.lead.sessionId, original.lane.name))
+      expect(view).toMatchObject({ usageLimit: { kind: "quota" } });
+
+    await service.release(original.lead.sessionId);
+    await service.assignWorkers({
+      sessionId: nextLead,
+      deviceId,
+      workspaceId,
+      workers: [sessionId],
+    });
+    const current = service.registry.observeWorkerAssignment(sessionId)!;
+    expect(current.lead.sessionId).toBe(nextLead);
+    expect(current.lane.id).not.toBe(original.lane.id);
+    for (const view of await readQuotaWorker(service, nextLead, current.lane.name)) {
+      expect(view).toBeDefined();
+      expect.soft(view).not.toHaveProperty("usageLimit");
+      expect.soft(view.reason).not.toBe("antigravity-usage-limited");
+    }
+    await service.catchUp();
+    await service.catchUp();
+    expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+    expect(await f.live(sessionId)).toMatchObject({ usageLimit: { kind: "quota" } });
+  },
+);
+
+it.each([
+  "stable",
+  "revoke",
+  "reauthorize same device",
+  "replace device",
+  "move native workspace",
+  "remove lane",
+] as const)(
+  "revalidates the original AGY Worker quota at post-commit report delivery (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+    const service = worker.service;
+    const original = service.registry.observeWorkerAssignment(sessionId)!;
+    const ended = observeQuotaWorker(f, service);
+    const terminal = observeQuotaTerminal(attemptId, async () => {
+      expect(persistedQuota(f, sessionId).kind).toBe("quota");
+      expect(f.receipt(attemptId)).toMatchObject({ status: "unknown", completionObserved: false });
+      expect(ended(attemptId)).toEqual([]);
+      expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+      if (scenario === "remove lane") {
+        service.removeWorker(original.lead.sessionId, sessionId);
+        return;
+      }
+      if (scenario === "move native workspace") {
+        f.moveSummary(f.nativeId(sessionId));
+        return;
+      }
+      if (scenario !== "stable") {
+        service.invalidateDevice(deviceId);
+        if (scenario === "replace device" || scenario === "reauthorize same device") {
+          const resumedDevice = scenario === "replace device" ? "replacement-device" : deviceId;
+          const resumed = service.resume(original.lead.sessionId, resumedDevice, [workspaceId]);
+          expect(resumed.deviceId).toBe(resumedDevice);
+          expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+        }
+      }
+    });
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+    expect.soft(ended(attemptId)).toEqual(scenario === "stable" ? ["usage-limit"] : []);
+    expect.soft(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(scenario === "stable");
+    await service.catchUp();
+    await service.catchUp();
+    const owner = service.registry.leadOfLane(sessionId);
+    if (scenario === "stable") expect(owner?.lane.lastReport?.preview).toMatch(/usage limit/i);
+    else expect(owner?.lane.lastReport?.preview ?? "").not.toMatch(/usage limit/i);
+  },
+);
+
+it("rechecks AGY quota authority inside the real report consumer after runner delivery", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+  const service = worker.service;
+  const original = service.registry.observeWorkerAssignment(sessionId)!;
+  const ended = observeQuotaWorker(f, service, (id) => {
+    if (id !== attemptId) return;
+    service.invalidateDevice(deviceId);
+    const resumed = service.resume(original.lead.sessionId, "replacement-device", [workspaceId]);
+    expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+  });
+  const terminal = observeQuotaTerminal(attemptId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+  expect(ended(attemptId)).toEqual(["usage-limit"]);
+  expect(service.registry.observeWorkerAssignment(sessionId)?.lead.deviceId).toBe(
+    "replacement-device",
+  );
+  expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+  await service.catchUp();
+  await service.catchUp();
+  expect(service.registry.leadOfLane(sessionId)?.lane.lastReport?.preview ?? "").not.toMatch(
+    /usage limit/i,
+  );
+});
+
+it.each(["empty", "busy on terminal"])(
+  "returns the AGY quota early refusal after a cold start (%s)",
+  async (mode) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const lock = mode === "busy on terminal" ? openManagedLedger(f.data)! : undefined;
+    lock?.exec("BEGIN IMMEDIATE");
+    try {
+      const terminal = Promise.withResolvers<void>();
+      const stop = installD4ReceiptObserver((event) => {
+        if (event.source === "prompt-terminal") terminal.resolve();
+      });
+      try {
+        await f.failPrompt(sessionId, "quota exceeded");
+        await terminal.promise;
+      } finally {
+        stop();
+      }
+    } finally {
+      lock?.exec("ROLLBACK");
+      lock?.close();
+    }
+    await f.web.closeAsync();
+    const restarted = f.restartProcess();
+    try {
+      const live = await restarted.web.request({ operation: "live", sessionId });
+      const frames = f.writes.length;
+      await expect(
+        restarted.web.managedControl({
+          operation: "send",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          text: "No new native frame",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: mode === "empty" ? "antigravity-usage-limited" : "control-outcome-unconfirmed",
+      });
+      expect(f.writes).toHaveLength(frames);
+    } finally {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    }
+  },
+);
+
+it.each(["stable", "late unreadable evidence"])(
+  "rechecks AGY quota inside ACP after a real queue permit (%s)",
+  async (mode) => {
+    const { f, permit } = await preparedSharedQueue();
+    const { sessionId } = permit;
+    const native = f.nativeId(sessionId);
+    const prompt = AntigravityAcp.prototype.prompt;
+    const verify = quotaWrite.assertAntigravityQuotaAllowsSend;
+    let insidePrompt = false;
+    const seen: string[] = [];
+    const scopeCheck = vi
+      .spyOn(quotaWrite, "assertAntigravityQuotaAllowsSend")
+      .mockImplementation((...args) => {
+        if (insidePrompt && args[1] === sessionId) seen.push("quota");
+        verify(...args);
+      });
+    const promptSpy = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args
+    ) {
+      if (args[0] !== native) return prompt.apply(this, args);
+      seen.push("prompt");
+      if (mode === "late unreadable evidence") {
+        // Simulate a protection row becoming unreadable after preflight. This
+        // injects counterevidence only. No valid hold, receipt or role is manufactured.
+        const db = openManagedLedger(f.data)!;
+        try {
+          db.exec(`CREATE TABLE IF NOT EXISTS managed_usage_limits(
+              session_id TEXT PRIMARY KEY, record TEXT NOT NULL, saved_at INTEGER NOT NULL
+            )`);
+          db.prepare("INSERT INTO managed_usage_limits VALUES(?,?,?)").run(
+            sessionId,
+            "unreadable",
+            Date.now(),
+          );
+        } finally {
+          db.close();
+        }
+      }
+      insidePrompt = true;
+      return prompt.apply(this, args).finally(() => {
+        insidePrompt = false;
+      });
+    });
+    const initial = f.writes.length;
+    try {
+      const reply = await permit.submit();
+      expect.soft(seen).toEqual(["prompt", "quota"]);
+      if (mode === "stable") {
+        expect(reply).toMatchObject({ accepted: true });
+        expect(f.writes.slice(initial).map(({ method }) => method)).toEqual(["session/prompt"]);
+        await f.finishTurn(sessionId);
+      } else {
+        expect.soft(reply).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "control-outcome-unconfirmed",
+        });
+        expect(f.writes.slice(initial)).toEqual([]);
+      }
+    } finally {
+      promptSpy.mockRestore();
+      scopeCheck.mockRestore();
+    }
+  },
+);
+
+it("drops the sampled AGY quota before a catch-up report commits if authorization changes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+  const service = worker.service;
+  const original = service.registry.observeWorkerAssignment(sessionId)!;
+  observeQuotaWorker(f, service);
+  const terminal = observeQuotaTerminal(attemptId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+  expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(true);
+
+  const update = service.registry.updateReports.bind(service.registry);
+  let changed = false;
+  const write = vi.spyOn(service.registry, "updateReports").mockImplementation((id, apply) => {
+    if (id === original.lead.sessionId && !changed) {
+      changed = true;
+      service.invalidateDevice(deviceId);
+      const resumed = service.resume(id, "replacement-device", [workspaceId]);
+      expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+    }
+    return update(id, apply);
+  });
+  try {
+    await service.catchUp();
+    expect(changed).toBe(true);
+    expect(service.registry.leadOfLane(sessionId)?.lane.lastReport?.preview ?? "").not.toMatch(
+      /usage limit/i,
+    );
+  } finally {
+    write.mockRestore();
+  }
+});
+
+const quotaEntries = ["create", "direct", "queued"] as const;
+type QuotaEntry = (typeof quotaEntries)[number];
+
+async function startQuotaAttempt(
+  f: ReturnType<typeof fixture>,
+  entry: QuotaEntry,
+  {
+    priorQueueReceipt = false,
+    edit,
+  }: { priorQueueReceipt?: boolean; edit?: "self" | "peer-first" } = {},
+) {
+  let requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const { sessionId } = created;
+  if (entry === "create") return { sessionId, requestId };
+
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const action = {
+    sessionId,
+    deviceId,
+    requestId: randomUUID(),
+    expectedRevision: live.revision,
+    runtimeBootId: live.runtimeBootId,
+    text: "Original quota prompt",
+    experimentalEnabled: true,
+  };
+  if (entry === "direct") {
+    await expect(f.web.managedControl({ ...action, operation: "send" })).resolves.toMatchObject({
+      accepted: true,
+    });
+    return { sessionId, requestId: action.requestId };
+  }
+  const admission = { ...action, operation: "queue-add" };
+  const added = await f.web.managedControl(admission);
+  expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const queued = added.queuedSubmission as { id: string };
+  if (priorQueueReceipt) {
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    let queueKey: string;
+    try {
+      queueKey = String(
+        db
+          .prepare(
+            "SELECT session_id FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+          )
+          .get(queued.id)?.session_id,
+      );
+    } finally {
+      db.close();
+    }
+    const oldAttempt = randomUUID();
+    seedQueueLedger(
+      f.data,
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),result=json_set(result,'$.queuedSubmission.requestId',?),fingerprint=? WHERE request_id=?",
+      oldAttempt,
+      scheduledRequestFingerprint(
+        claudeCommandFingerprintInput({ ...admission, serialQueueTarget: queueKey }),
+      ),
+      action.requestId,
+    );
+    seedQueueLedger(
+      f.data,
+      "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE session_id=?",
+      oldAttempt,
+      queueKey,
+    );
+  }
+  for (const editor of edit === "peer-first" ? [randomUUID(), deviceId] : edit ? [deviceId] : []) {
+    const current = await f.live(sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "queue-update",
+        sessionId,
+        deviceId: editor,
+        queuedSubmissionId: queued.id,
+        requestId: randomUUID(),
+        expectedRevision: current.revision,
+        runtimeBootId: current.runtimeBootId,
+        experimentalEnabled: true,
+        text: `Edition from ${editor}`,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+  }
+  const [queue] = await f.web.serialScheduleList();
+  expect(queue?.next).toBeTruthy();
+  requestId = queue!.next!.requestId;
+  expect(requestId).not.toBe(action.requestId);
+  const scheduled = {
+    sessionId,
+    deviceId,
+    requestId,
+    itemId: queue!.next!.itemId,
+    expectedRevision: queue!.revision,
+    runtimeBootId: queue!.runtimeBootId,
+  };
+  const permit = await f.web.serialSchedule({ operation: "schedule-prepare", ...scheduled });
+  expect(permit.accepted).toBe(true);
+  await expect(
+    f.web.serialSchedule({
+      operation: "schedule-dispatch",
+      ...scheduled,
+      permitId: permit.permitId,
+      restrictNativePolicy: false,
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  return { sessionId, requestId };
+}
+
+type QuotaFault = {
+  column: "result" | "evidence" | "submitted_intent_snapshot";
+  field: string;
+  replacement?: string | number | boolean;
+};
+
+function setQuotaFault(
+  f: ReturnType<typeof fixture>,
+  requestId: string,
+  { column, field, replacement }: QuotaFault,
+) {
+  const db = new DatabaseSync(f.ledgerFile);
+  try {
+    // Only the selected witness changes in this test ledger.
+    if (column === "submitted_intent_snapshot")
+      db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+    const changed =
+      replacement === undefined
+        ? db
+            .prepare(
+              `UPDATE managed_commands SET ${column}=json_remove(${column},?) WHERE request_id=?`,
+            )
+            .run(`$.${field}`, requestId)
+        : db
+            .prepare(
+              `UPDATE managed_commands SET ${column}=json_set(${column},?,json(?)) WHERE request_id=?`,
+            )
+            .run(`$.${field}`, JSON.stringify(replacement), requestId);
+    expect(changed.changes).toBe(1);
+  } finally {
+    db.close();
+  }
+}
+
+const quotaColdFaults = [
+  ["intact", undefined],
+  ["original lease superseded", undefined],
+  ["auth root moved to another slot", undefined],
+  ["missing receipt field", { column: "result", field: "fingerprint" }],
+  ["wrong request", { column: "result", field: "requestId", replacement: "other-request" }],
+  ["wrong session", { column: "result", field: "sessionId", replacement: "other-session" }],
+  ["wrong device", { column: "result", field: "deviceId", replacement: "other-device" }],
+  ["wrong operation", { column: "result", field: "operation", replacement: "stop" }],
+  [
+    "wrong fingerprint",
+    { column: "result", field: "fingerprint", replacement: "other-fingerprint" },
+  ],
+  [
+    "wrong alias fingerprint",
+    { column: "result", field: "requestFingerprint", replacement: "other-fingerprint" },
+  ],
+  ["wrong native session", { column: "result", field: "nativeId", replacement: "other-native" }],
+  ["wrong workspace", { column: "result", field: "workspaceId", replacement: "other-workspace" }],
+  [
+    "wrong physical library",
+    { column: "result", field: "cliDatabaseIdentity", replacement: "other-library" },
+  ],
+  [
+    "refused receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "not-dispatched" },
+  ],
+  [
+    "accepted receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "accepted" },
+  ],
+  [
+    "cancelled receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "cancelled" },
+  ],
+  ["missing completion flag", { column: "result", field: "completionObserved" }],
+  ["contradictory completion flag", { column: "result", field: "completed", replacement: true }],
+  [
+    "wrong receipt execution mode",
+    { column: "result", field: "executionMode", replacement: "other-mode" },
+  ],
+  ["wrong receipt boot", { column: "result", field: "runtimeBootId", replacement: "other-boot" }],
+  ["missing receipt boot", { column: "result", field: "runtimeBootId" }],
+  ["wrong command boot", { column: "evidence", field: "runtimeBootId", replacement: "other-boot" }],
+  ["missing command boot", { column: "evidence", field: "runtimeBootId" }],
+  [
+    "wrong terminal RPC",
+    { column: "evidence", field: "agyPromptTerminal.rpcId", replacement: "99999" },
+  ],
+  ["missing terminal", { column: "evidence", field: "agyPromptTerminal" }],
+  [
+    "wrong binding creation",
+    { column: "evidence", field: "agyLease.bindingCreatedAt", replacement: 1 },
+  ],
+  ["missing binding creation", { column: "evidence", field: "agyLease.bindingCreatedAt" }],
+  [
+    "wrong lease host",
+    { column: "evidence", field: "agyLease.hostInstanceId", replacement: "other-lease-host" },
+  ],
+  [
+    "impossible lease epoch",
+    { column: "evidence", field: "agyLease.leaseEpoch", replacement: 9000 },
+  ],
+] satisfies [string, QuotaFault | undefined][];
+
+it.each([
+  ...quotaEntries.flatMap((entry) =>
+    quotaColdFaults.map(([label, fault]) => ({ entry, label, fault })),
+  ),
+  ...([
+    {
+      entry: "create",
+      label: "wrong creation bridge",
+      fault: { column: "evidence", field: "agyCreateSessionId", replacement: "other-session" },
+    },
+    {
+      entry: "create",
+      label: "creation proof denies the first write",
+      fault: { column: "evidence", field: "agyFirstPromptWritten", replacement: false },
+    },
+    {
+      entry: "direct",
+      label: "contradictory submission target",
+      fault: {
+        column: "submitted_intent_snapshot",
+        field: "targetIdentity.deviceId",
+        replacement: "other-device",
+      },
+    },
+    {
+      entry: "queued",
+      label: "wrong queue dispatch proof",
+      fault: { column: "evidence", field: "queueProofV1.digest", replacement: "0".repeat(64) },
+    },
+    {
+      entry: "queued",
+      label: "missing queue dispatch proof",
+      fault: { column: "evidence", field: "queueProofV1" },
+    },
+  ] satisfies { entry: QuotaEntry; label: string; fault: QuotaFault }[]),
+])(
+  "recovers the AGY paused queue only with consistent historical quota evidence ($entry, $label)",
+  (testCase) => checkColdQuotaRecovery(testCase),
+);
+
+async function checkColdQuotaRecovery(
+  { entry, label, fault }: { entry: QuotaEntry; label: string; fault?: QuotaFault },
+  assurance?: AssuranceCold,
+) {
+  const f = fixture();
+  const { sessionId, requestId } = await startQuotaAttempt(f, entry, {
+    edit: assurance === "edited" ? "self" : assurance === "peer-edited" ? "peer-first" : undefined,
+  });
+  const hot = await f.live(sessionId);
+  const added = await f.web.managedControl({
+    operation: "queue-add",
+    sessionId,
+    deviceId,
+    requestId: randomUUID(),
+    text: "Keep this queued draft",
+    experimentalEnabled: true,
+    expectedRevision: hot.revision,
+    runtimeBootId: hot.runtimeBootId,
+  });
+  expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const itemId = (added.queuedSubmission as { id: string }).id;
+  const pauseScope = await f.live(sessionId);
+  await expect(
+    f.web.managedControl({
+      operation: "queue-pause",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      experimentalEnabled: true,
+      expectedRevision: pauseScope.revision,
+      runtimeBootId: pauseScope.runtimeBootId,
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  const terminal = observeQuotaTerminal(requestId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ outcome: "usage-limit", status: "recorded" });
+  expect(await f.live(sessionId)).toMatchObject({
+    usageLimit: { kind: "quota" },
+    sendEnabled: false,
+  });
+  await f.web.closeAsync();
+
+  if (label === "original lease superseded" || label === "auth root moved to another slot") {
+    const old = f.readSlotLease();
+    if (!old) throw new Error("Expected the original shared-slot lease");
+    if (old.state === "active") expect(retireSharedSlotLease(f.data, old)).toBe(true);
+    const next = beginSharedSlotLease(f.data, {
+      authBase: old.authBase,
+      slotId: label === "auth root moved to another slot" ? "subsequent-slot" : old.slotId,
+      bindingHostId:
+        label === "auth root moved to another slot" ? "new-binding-host" : old.bindingHostId,
+      hostInstanceId: "successor-host",
+    });
+    expect(next).toMatchObject({
+      status: "reserved",
+      lease: { leaseEpoch: old.leaseEpoch + 1 },
+    });
+  }
+  if (fault) setQuotaFault(f, requestId, fault);
+  if (assurance) setQuotaAssuranceCold(f, requestId, assurance);
+
+  const readback = () => {
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      return {
+        queue: db
+          .prepare(`SELECT
+            json_extract(record,'$.paused') AS paused,
+            json_extract(record,'$.reason') AS reason,
+            json_extract(item.value,'$.status') AS status,
+            json_extract(item.value,'$.input') AS input,
+            json_extract(item.value,'$.id') AS itemId
+            FROM claude_host_states, json_each(record,'$.work') AS item WHERE json_extract(item.value,'$.id')=?`)
+          .get(itemId),
+        original: db
+          .prepare(
+            "SELECT phase,ledger_row_state,preservation_state,evidence,result,submitted_intent_snapshot,settlement_state,fingerprint FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId),
+        quota: db
+          .prepare("SELECT record,saved_at FROM managed_usage_limits WHERE session_id=?")
+          .get(sessionId),
+      };
+    } finally {
+      db.close();
+    }
+  };
+
+  const atRest = readback();
+  const frames = f.writes.length;
+  const restarted = f.restartProcess();
+  try {
+    const [listed] = await restarted.web.serialScheduleList();
+    expect(listed).toMatchObject({ sessionId, paused: true, pending: true, next: null });
+    const before = readback();
+    expect(before.queue).toEqual({
+      paused: 1,
+      reason: "user-paused",
+      status: "pending",
+      input: "Keep this queued draft",
+      itemId,
+    });
+    expect(before.original).toEqual(atRest.original);
+    expect(before.original?.settlement_state).toBe("withheld");
+    expect(before.quota).toBeDefined();
+    expect(before.quota).toEqual(atRest.quota);
+
+    const live = await restarted.web.request({ operation: "live", sessionId });
+    expect(live.runtimeBootId).not.toBe(hot.runtimeBootId);
+    const recovered = await restarted.web.managedControl({
+      operation: "queue-resume",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      experimentalEnabled: true,
+      expectedRevision: live.revision,
+      runtimeBootId: live.runtimeBootId,
+    });
+    const after = readback();
+    const intact =
+      !fault && (!assurance || ["intact", "fenced", "edited", "peer-edited"].includes(assurance));
+    expect.soft(live).toMatchObject(
+      intact
+        ? { sendEnabled: false, usageLimit: { kind: "quota" } }
+        : {
+            sendEnabled: false,
+            usageLimit: null,
+            usageLimitPending: true,
+            reason: "control-outcome-unconfirmed",
+          },
+    );
+    expect.soft(recovered).toMatchObject(
+      intact
+        ? { accepted: true, resumeOutcome: "held", reason: "antigravity-usage-limited" }
+        : {
+            accepted: false,
+            resumeOutcome: "blocked",
+            reason: "control-outcome-unconfirmed",
+            recovery: "reconcile",
+          },
+    );
+    expect.soft(after.queue).toEqual({
+      ...before.queue,
+      paused: intact ? 0 : 1,
+      reason: intact ? null : "user-paused",
+    });
+    expect(after.original).toEqual(before.original);
+    expect(after.quota).toEqual(before.quota);
+    const latest = await restarted.web.request({ operation: "live", sessionId });
+    await expect(
+      restarted.web.managedControl({
+        operation: "send",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        text: "No write while the original needs review",
+        experimentalEnabled: true,
+        expectedRevision: latest.revision,
+        runtimeBootId: latest.runtimeBootId,
+      }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: intact ? "antigravity-usage-limited" : "control-outcome-unconfirmed",
+    });
+    expect(await restarted.web.serialScheduleList()).toMatchObject([
+      { sessionId, paused: !intact, pending: true, next: null },
+    ]);
+    expect(readback()).toEqual(after);
+    expect(f.writes).toHaveLength(frames);
+  } finally {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  }
+}
+
+it.each(
+  quotaEntries.flatMap((entry) =>
+    (["intact", "fingerprint", "nativeId", "deviceId", "operation", "controlOutcome"] as const).map(
+      (field) => ({
+        entry,
+        field,
+      }),
+    ),
+  ),
+)(
+  "checks the original AGY receipt before recording the quota terminal ($entry, $field)",
+  async ({ entry, field }) => {
+    const f = fixture();
+    const { requestId, sessionId } = await startQuotaAttempt(f, entry);
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+        .get(requestId);
+      const ack = JSON.parse(String(row?.result));
+      expect(ack).toMatchObject({ accepted: true, requestId, sessionId });
+      if (entry === "queued") expect(ack.fingerprint).toBeUndefined();
+    } finally {
+      db.close();
+    }
+    if (field !== "intact")
+      setQuotaFault(f, requestId, {
+        column: "result",
+        field,
+        replacement: field === "controlOutcome" ? "not-dispatched" : "contradictory-receipt-field",
+      });
+    const originalReceipt = field === "controlOutcome" ? f.receipt(requestId) : undefined;
+    const terminal = observeQuotaTerminal(requestId);
+    const frames = f.writes.length;
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({
+      status: field === "controlOutcome" ? "unverified" : "recorded",
+      outcome: field === "intact" ? "usage-limit" : "failed",
+    });
+    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      const table = ledger
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'")
+        .get();
+      const quota =
+        table &&
+        ledger.prepare("SELECT record FROM managed_usage_limits WHERE session_id=?").get(sessionId);
+      if (field === "intact") expect(quota).toBeDefined();
+      else expect(quota).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+    const live = await f.live(sessionId);
+    expect(live).toMatchObject({
+      sendEnabled: false,
+      usageLimit: field === "intact" ? { kind: "quota" } : null,
+      usageLimitPending: field !== "intact",
+    });
+    if (originalReceipt) {
+      expect(f.receipt(requestId)).toEqual(originalReceipt);
+      await expect(
+        f.web.managedControl({
+          operation: "send",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          expectedRevision: live.revision,
+          runtimeBootId: live.runtimeBootId,
+          experimentalEnabled: true,
+          text: "No send while the acceptance conflicts",
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
+    } else {
+      expect(f.receipt(requestId)).toMatchObject({ status: "unknown", completionObserved: false });
+    }
+    expect(f.writes).toHaveLength(frames);
+  },
+);
+
+it("keeps a dispatched AGY quota attempt pending when the older queue proof needs the redacted draft", async () => {
+  const f = fixture();
+  const { requestId, sessionId } = await startQuotaAttempt(f, "queued", {
+    priorQueueReceipt: true,
+  });
+  const terminal = observeQuotaTerminal(requestId);
+  const frames = f.writes.length;
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "failed" });
+  expect(await f.live(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: null,
+    usageLimitPending: true,
+  });
+  expect(f.receipt(requestId)).toMatchObject({ status: "unknown", completionObserved: false });
+  expect(f.writes).toHaveLength(frames);
+});
+
+const assuranceColdFaults = {
+  "wrong preservation": "preservation_state='not-applicable'",
+  "wrong ledger phase": "ledger_row_state='prepared'",
+  "wrong command phase": "phase='prepared'",
+  "wrong accepted type": "result=json_set(result,'$.accepted','wrong')",
+  "wrong attachment type":
+    "evidence=json_set(evidence,'$.agyPromptTerminal.quota.attachmentGeneration',json('true'))",
+  "old unwritten outcome": "result=json_set(result,'$.outcome','not-dispatched')",
+  "unwritten status": "result=json_set(result,'$.status','not-dispatched')",
+  "missing queue flag": "evidence=json_remove(evidence,'$.serialQueueBound')",
+  "missing dispatch proof": "evidence=json_remove(evidence,'$.queueProofV1')",
+  "missing both dispatch markers":
+    "evidence=json_remove(evidence,'$.serialQueueBound','$.queueProofV1')",
+  fenced:
+    "preservation_state='unknown-fenced',result=json_set(result,'$.accepted',json('false'),'$.outcome','unknown','$.workerUnknownPreserved',json('true'))",
+} as const;
+type AssuranceCold =
+  | keyof typeof assuranceColdFaults
+  | "intact"
+  | "edited"
+  | "peer-edited"
+  | "missing root tail";
+
+function setQuotaAssuranceCold(
+  f: ReturnType<typeof fixture>,
+  requestId: string,
+  fault: AssuranceCold,
+) {
+  if (fault === "intact" || fault === "edited" || fault === "peer-edited") return;
+  const db = new DatabaseSync(f.ledgerFile);
+  try {
+    const dispatchLinks = () =>
+      db
+        .prepare(`SELECT count(*) AS hits FROM managed_commands
+      WHERE request_id<>?1 AND json_extract(evidence,'$.queueTailV1.requestId')=?1
+      AND json_extract(result,'$.queuedSubmission.requestId')=?1`)
+        .get(requestId)?.hits;
+    if (fault === "missing root tail") {
+      expect(dispatchLinks()).toBe(1);
+      expect(
+        db
+          .prepare(`UPDATE managed_commands
+        SET evidence=json_remove(evidence,'$.queueTailV1')
+        WHERE json_extract(evidence,'$.queueTailV1.requestId')=?`)
+          .run(requestId).changes,
+      ).toBe(1);
+      return;
+    }
+    if (fault === "missing both dispatch markers") expect(dispatchLinks()).toBe(1);
+    expect(
+      db
+        .prepare(`UPDATE managed_commands SET ${assuranceColdFaults[fault]} WHERE request_id=?`)
+        .run(requestId).changes,
+    ).toBe(1);
+    if (fault === "missing both dispatch markers") expect(dispatchLinks()).toBe(1);
+  } finally {
+    db.close();
+  }
+}
+
+it.each([
+  ...quotaEntries.flatMap((entry) =>
+    (
+      [
+        "intact",
+        "fenced",
+        "unwritten status",
+        "wrong preservation",
+        "wrong ledger phase",
+        "wrong command phase",
+        "wrong accepted type",
+        "wrong attachment type",
+        "old unwritten outcome",
+      ] as const
+    ).map((label) => ({ entry, label })),
+  ),
+  ...(
+    [
+      "missing queue flag",
+      "missing dispatch proof",
+      "missing both dispatch markers",
+      "missing root tail",
+      "edited",
+      "peer-edited",
+    ] as const
+  ).map((label) => ({ entry: "queued" as const, label })),
+])("R4 assurance cold $entry $label", (testCase) =>
+  checkColdQuotaRecovery(testCase, testCase.label),
+);
+
+it.each(
+  quotaEntries.flatMap((entry) =>
+    (
+      [
+        "intact",
+        "unwritten status",
+        "completion conflict",
+        "old unwritten outcome",
+        "rejected settlement",
+      ] as const
+    ).map((fault) => ({ entry, fault })),
+  ),
+)("R4 assurance online $entry $fault", async ({ entry, fault }) => {
+  const f = fixture();
+  const { sessionId, requestId } = await startQuotaAttempt(f, entry);
+  const read = () => {
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      return {
+        command: db
+          .prepare(`SELECT evidence,result,submitted_intent_snapshot,phase,ledger_row_state,
+          preservation_state,settlement_state FROM managed_commands WHERE request_id=?`)
+          .get(requestId),
+        quota:
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'").get() &&
+          db
+            .prepare("SELECT record,saved_at FROM managed_usage_limits WHERE session_id=?")
+            .get(sessionId),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const faultUpdate = {
+    "unwritten status": "result=json_set(result,'$.status','not-dispatched')",
+    "completion conflict": `result=json_set(result,'$.completionObserved',json('${entry === "create" ? "false" : "true"}'))`,
+    "old unwritten outcome": "result=json_set(result,'$.outcome','not-dispatched')",
+    "rejected settlement": "settlement_state='rejected'",
+  };
+  if (fault !== "intact") {
+    const db = new DatabaseSync(f.ledgerFile);
+    try {
+      expect(
+        db
+          .prepare(`UPDATE managed_commands SET ${faultUpdate[fault]} WHERE request_id=?`)
+          .run(requestId).changes,
+      ).toBe(1);
+    } finally {
+      db.close();
+    }
+  }
+  const before = read();
+  expect(before.quota).toBeUndefined();
+  const terminal = observeQuotaTerminal(requestId);
+  const frames = f.writes.length;
+  await f.failPrompt(sessionId, "quota exceeded");
+  const after = read();
+  const writable = fault === "intact" || fault === "unwritten status";
+  expect.soft(await terminal).toMatchObject({
+    status: writable ? "recorded" : "unverified",
+    outcome: fault === "intact" ? "usage-limit" : "failed",
+  });
+  if (fault === "intact") {
+    expect(after.quota).toBeDefined();
+    expect(after.command).toMatchObject({
+      phase: "resolved",
+      ledger_row_state: "resolved",
+      preservation_state: "unknown-unproven",
+      settlement_state: "withheld",
+    });
+  } else {
+    expect.soft(after.quota).toBeUndefined();
+    if (!writable) expect.soft(after.command).toEqual(before.command);
+  }
+  expect(await f.live(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: fault === "intact" ? { kind: "quota" } : null,
+    usageLimitPending: fault !== "intact",
+  });
+  expect(f.writes).toHaveLength(frames);
+});
+
+it.each(["no terminal", "committed quota", "unverified source"] as const)(
+  "rechecks AGY quota at the actual resume transaction (%s)",
+  async (mode) => {
+    const f = fixture();
+    const { sessionId, requestId } = await startQuotaAttempt(f, "direct");
+    const control = async (operation: "queue-add" | "queue-pause" | "queue-resume") => {
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        operation,
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        ...(operation === "queue-add" ? { text: "Retain this draft" } : {}),
+      });
+    };
+    const added = await control("queue-add");
+    expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+    expect(await control("queue-pause")).toMatchObject({ accepted: true });
+    const item = (added.queuedSubmission as { id: string }).id;
+    const paused = () => {
+      const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+      try {
+        return db
+          .prepare(`SELECT json_extract(record,'$.paused') AS paused,
+          json_extract(record,'$.reason') AS reason, json_extract(work.value,'$.status') AS status,
+          json_extract(work.value,'$.input') AS input FROM claude_host_states,
+          json_each(record,'$.work') AS work WHERE json_extract(work.value,'$.id')=?`)
+          .get(item);
+      } finally {
+        db.close();
+      }
+    };
+    expect(paused()).toEqual({
+      paused: 1,
+      reason: "user-paused",
+      status: "pending",
+      input: "Retain this draft",
+    });
+    const live = await f.live(sessionId);
+    const provider = f.web.antigravitySessionProvider();
+    const providerLive = provider.live.bind(provider);
+    const captured = Promise.withResolvers<Record<string, unknown>>();
+    const release = Promise.withResolvers<void>();
+    const spy = vi.spyOn(provider, "live").mockImplementationOnce(async (id) => {
+      const sampled = await providerLive(id);
+      captured.resolve(sampled);
+      await release.promise;
+      return sampled;
+    });
+    const resumed = f.web.managedControl({
+      operation: "queue-resume",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      experimentalEnabled: true,
+      expectedRevision: live.revision,
+      runtimeBootId: live.runtimeBootId,
+    });
+    const frames = f.writes.length;
+    try {
+      const stale = await captured.promise;
+      expect(stale.usageLimit).toBeUndefined();
+      expect(stale.usageLimitPending).toBeUndefined();
+      if (mode !== "no terminal") {
+        if (mode === "unverified source") f.replaceTrajectory(f.nativeId(sessionId));
+        const terminal = observeQuotaTerminal(requestId);
+        await f.failPrompt(sessionId, "quota exceeded");
+        expect(await terminal).toMatchObject({
+          outcome: mode === "committed quota" ? "usage-limit" : "failed",
+          status: "recorded",
+        });
+        expect(paused()).toMatchObject({ paused: 1, reason: "user-paused" });
+      }
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+    }
+    const result = await resumed;
+    const blocked = mode === "unverified source";
+    expect
+      .soft(result)
+      .toMatchObject(
+        blocked
+          ? { accepted: false, resumeOutcome: "blocked", reason: "control-outcome-unconfirmed" }
+          : { accepted: true, resumeOutcome: mode === "committed quota" ? "held" : "applied" },
+      );
+    expect(paused()).toEqual({
+      paused: blocked ? 1 : 0,
+      reason: blocked ? "user-paused" : null,
+      status: "pending",
+      input: "Retain this draft",
+    });
+    expect(f.writes).toHaveLength(frames);
+  },
+);

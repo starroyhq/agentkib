@@ -488,7 +488,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-login-required":
       "Antigravity CLI 还没有登录。在终端运行一次 agy 并按提示登录，再发送。",
     "antigravity-usage-limited":
-      "Antigravity 的额度已用完或请求过于频繁，这一轮没有完成。稍后再发送，或在 Antigravity 中查看额度。",
+      "Antigravity 已达到额度上限，待发内容已保留。上次提交结果需要核对，当前会话尚不支持人工恢复。请先查看原会话记录。",
     "antigravity-run-failed":
       "Antigravity 没能完成这一轮。可以稍后重试，或在 Antigravity 中查看原因。",
     "devin-run-failed": "Devin 没能完成这一轮。可以稍后重试，或在终端运行 devin 查看原因。",
@@ -645,7 +645,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-login-required":
       "Antigravity CLI 尚未登入。在終端機執行一次 agy 並依提示登入，再傳送。",
     "antigravity-usage-limited":
-      "Antigravity 的額度已用完或請求過於頻繁，這一輪沒有完成。稍後再傳送，或在 Antigravity 中查看額度。",
+      "Antigravity 已達到額度上限，待傳內容已保留。上次提交結果需要核對，目前的工作階段尚不支援手動恢復。請先查看原工作階段記錄。",
     "antigravity-run-failed":
       "Antigravity 沒能完成這一輪。可以稍後重試，或在 Antigravity 中查看原因。",
     "devin-run-failed": "Devin 沒能完成這一輪。可以稍後重試，或在終端機執行 devin 查看原因。",
@@ -818,7 +818,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-login-required":
       "Antigravity CLI is not signed in. Run agy once in a terminal and sign in, then send again.",
     "antigravity-usage-limited":
-      "Antigravity hit its usage quota or rate limit, so this turn did not finish. Send again later, or check your quota in Antigravity.",
+      "Antigravity hit a usage limit. Queued messages are kept. Review the previous submission in the original session. Manual recovery for this session is unavailable.",
     "antigravity-run-failed":
       "Antigravity could not finish this turn. Try again later, or check Antigravity for the cause.",
     "devin-run-failed":
@@ -1001,7 +1001,7 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-login-required":
       "Antigravity CLI にサインインしていません。ターミナルで agy を一度実行してサインインしてから、もう一度送信してください。",
     "antigravity-usage-limited":
-      "Antigravity の使用量の上限またはレート制限に達したため、このターンは完了しませんでした。しばらくしてから再送信するか、Antigravity で使用量を確認してください。",
+      "Antigravity の使用量が上限に達しました。送信待ちの内容は保持されます。元のセッションで前回の送信結果を確認してください。このセッションでは手動復旧を利用できません。",
     "antigravity-run-failed":
       "Antigravity はこのターンを完了できませんでした。しばらくしてから再試行するか、Antigravity で原因を確認してください。",
     "devin-run-failed":

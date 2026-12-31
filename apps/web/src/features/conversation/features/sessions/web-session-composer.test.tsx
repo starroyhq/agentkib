@@ -135,6 +135,30 @@ describe("composer sending shortcuts", () => {
     };
   });
 
+  it("keeps the paired composer from giving a blocked draft its own status row", () => {
+    doubles.session.sendAdmissionPhase = "workspace";
+    doubles.session.canSend = false;
+    const { form, input } = renderComposer("");
+    const statusRow = () => form.querySelector('[data-slot="composer-send-state"]');
+    expect(statusRow()).toBeNull();
+
+    fireEvent.change(input, { target: { value: "保留的草稿" } });
+    expect(form).toHaveAttribute("data-send-substate", "workspace");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(form.querySelector('[data-slot="composer-primary-action-shell"]')).toHaveAttribute(
+      "title",
+      composerSendStateCopy["en-US"].blockedWorkspace,
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("保留的草稿");
+    expect(doubles.control).not.toHaveBeenCalled();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    expect(statusRow()).toBeNull();
+
+    fireEvent.change(input, { target: { value: "" } });
+    expect(statusRow()).toBeNull();
+  });
+
   it("keeps shallow direct send while fencing queue, steer, stop, and attachments", () => {
     doubles.session = {
       ...doubles.session,

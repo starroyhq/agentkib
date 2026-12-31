@@ -588,9 +588,9 @@ export class AntigravitySharedProcess {
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, (rpc) => {
+          return connection.client.prompt(id, input, (rpc, generation) => {
             if (!created) this.#assertAttachmentLease(connection);
-            verify?.(rpc);
+            verify?.(rpc, generation);
           });
         }),
       cancel: (verify?: () => void) =>

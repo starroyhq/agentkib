@@ -440,6 +440,7 @@ async function fixture(
       {
         projectAgentPlatform: "darwin",
         antigravityAcpEnabled: true,
+        acpWorkerRuntimeBootId: () => web.runtimeBootId,
         session,
         live: (id, intent) => (intent === "send" ? web.projectAgentWorkerSendLive(id) : live(id)),
         control: async (request, _intent, _interaction, check) => {

@@ -8,6 +8,7 @@ import type { PersonalQueueScope } from "./personal-queue-attempt-facts";
 export function applySerialQueueResume({
   state,
   codex,
+  providerQuota,
   scope,
   database,
   held,
@@ -15,11 +16,19 @@ export function applySerialQueueResume({
 }: {
   state: ClaudeHostState;
   codex: boolean;
+  providerQuota: "pending" | "held" | null;
   scope: PersonalQueueScope;
   database: DatabaseSync;
   held: (item: ClaudeHostWork) => boolean;
   assertNoSerialPreflight: () => void;
 }) {
+  if (providerQuota === "pending")
+    return {
+      ...refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed),
+      resumeOutcome: "blocked" as const,
+      pauseScope: "provider" as const,
+      recovery: "reconcile",
+    };
   if (state.work.some(({ status }) => status === "unknown" || status === "dispatched"))
     throw new Error("control-outcome-unconfirmed");
   assertNoSerialPreflight();
@@ -36,6 +45,13 @@ export function applySerialQueueResume({
   delete state.userScheduleStopped;
   for (const item of state.work)
     if (item.requiresUpgradeResume && !held(item)) delete item.requiresUpgradeResume;
+  if (providerQuota === "held")
+    return {
+      resumeOutcome: "held" as const,
+      pauseScope: "provider" as const,
+      reason: "antigravity-usage-limited",
+      recovery: "usage-limit",
+    };
   return {
     resumeOutcome: "applied" as const,
     pauseScope: "provider" as const,

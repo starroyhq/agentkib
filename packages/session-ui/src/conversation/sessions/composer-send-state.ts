@@ -361,8 +361,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
         : action === "steer"
           ? copy.progressSteering
           : copy.progressSending;
-    // Detached managed sends yield the inline text bar when the transcript row already owns
-    // the sending receipt, while keeping the in-progress state and delayed button indicator.
+    // Detached managed sends keep their in-progress state when the transcript owns the receipt.
     const yieldToTranscript = !submitted && sendReceiptInTranscript;
     return inProgress("sending", label, {
       tone: "info",
@@ -435,8 +434,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   if (hasUnavailableResources || hasInvalidHistoryReferences) {
     return blocked("draft-resource-invalid", copy.blockedResourceInvalid, {
       tone: "amber",
-      // ComposerFloatingNotices already shows resourceRemoved for workspace resources,
-      // while invalid history references need the inline composer status bar.
+      // Workspace resources already have a ComposerFloatingNotices message.
       showBar: !hasUnavailableResources,
     });
   }

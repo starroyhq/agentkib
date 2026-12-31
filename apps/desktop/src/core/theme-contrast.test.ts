@@ -1232,13 +1232,8 @@ describe("composer primary action resume and guard contrast (P31 / U313)", () =>
     }
 
     expect(
-      findRule('[data-slot="composer-send-state"]', "(prefers-reduced-motion: reduce)").transition,
-    ).toBe("none");
-    expect(
-      findRule(
-        '[data-slot="composer-send-state-dot"][data-pulse]',
-        "(prefers-reduced-motion: reduce)",
-      ).animation,
+      findRule('[data-slot="composer-primary-action"]', "(prefers-reduced-motion: reduce)")
+        .transition,
     ).toBe("none");
   });
 });

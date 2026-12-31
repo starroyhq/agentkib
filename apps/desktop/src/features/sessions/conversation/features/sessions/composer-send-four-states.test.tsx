@@ -2038,28 +2038,24 @@ describe("composer send four-state presentation", () => {
         "unlisted",
         { sendAdmissionPhase: "unlisted" as SendAdmissionPhase, canSend: false },
         "unlisted" as ComposerSendSubstate,
-        "red",
         composerSendStateCopy["zh-CN"].blockedUnlisted,
       ],
       [
         "workspace",
         { sendAdmissionPhase: "workspace" as SendAdmissionPhase, canSend: false },
         "workspace" as ComposerSendSubstate,
-        "amber",
         composerSendStateCopy["zh-CN"].blockedWorkspace,
       ],
       [
         "authority",
         { sendAdmissionPhase: "authority" as SendAdmissionPhase, canSend: false },
         "authority" as ComposerSendSubstate,
-        "amber",
         composerSendStateCopy["zh-CN"].blockedAuthority,
       ],
       [
         "inconsistent",
         { sendAdmissionPhase: "inconsistent" as SendAdmissionPhase, canSend: false },
         "inconsistent" as ComposerSendSubstate,
-        "amber",
         composerSendStateCopy["zh-CN"].blockedInconsistent,
       ],
       [
@@ -2070,19 +2066,19 @@ describe("composer send four-state presentation", () => {
           canSend: false,
         },
         "disconnected" as ComposerSendSubstate,
-        "amber",
         composerSendStateCopy["zh-CN"].blockedDisconnected,
       ],
     ])(
-      "renders send-admission fence %s with reason copy and hover tooltip on disabled send shell",
-      (_name, overrides, expectedSubstate, expectedTone, expectedCopy) => {
+      "shows the %s send-admission reason on the disabled control without adding a row",
+      (_name, overrides, expectedSubstate, expectedCopy) => {
         Object.assign(doubles.session, overrides);
-        const { form, statusBar, primaryButton, primaryShell } = renderComposer("被阻塞的草稿");
+        const { form, input, statusBar, primaryButton, primaryShell } =
+          renderComposer("被阻塞的草稿");
         expectMountedState(form, "blocked", expectedSubstate);
-        expect(statusBar()).toHaveAttribute("data-tone", expectedTone);
-        expect(statusBar()?.textContent).toBe("");
         expect(primaryButton()).toBeDisabled();
         expect(primaryShell()).toHaveAttribute("title", expectedCopy);
+        expect(input).toHaveValue("被阻塞的草稿");
+        expect(statusBar()).toBeNull();
       },
     );
 
@@ -2111,7 +2107,7 @@ describe("composer send four-state presentation", () => {
       };
       const providerView = renderComposer("停用提供方");
       expectMountedState(providerView.form, "blocked", "provider-disabled");
-      expect(providerView.statusBar()?.textContent).toBe("");
+      expect(providerView.statusBar()).toBeNull();
       cleanup();
 
       // 3. external-owner
@@ -2126,7 +2122,7 @@ describe("composer send four-state presentation", () => {
       };
       const externalView = renderComposer("外部占用草稿");
       expectMountedState(externalView.form, "blocked", "external-owner");
-      expect(externalView.statusBar()?.textContent).toBe("");
+      expect(externalView.statusBar()).toBeNull();
       cleanup();
 
       // 4. waiting-interaction
@@ -2165,7 +2161,7 @@ describe("composer send four-state presentation", () => {
       };
       const compactView = renderComposer("压缩期无队列");
       expectMountedState(compactView.form, "blocked", "compacting-no-queue");
-      expect(compactView.statusBar()?.textContent).toBe("");
+      expect(compactView.statusBar()).toBeNull();
       cleanup();
 
       // 6. running-no-queue
@@ -2192,7 +2188,7 @@ describe("composer send four-state presentation", () => {
       };
       const runningView = renderComposer("不能排队的运行态");
       expectMountedState(runningView.form, "blocked", "running-no-queue");
-      expect(runningView.statusBar()?.textContent).toBe("");
+      expect(runningView.statusBar()).toBeNull();
       expect(runningView.primaryButton()).toHaveAttribute("data-kind", "stop");
       cleanup();
 
@@ -2240,8 +2236,7 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(unsupportedQueue.form, "blocked", "queue-draft-unsupported");
-      expect(unsupportedQueue.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(unsupportedQueue.statusBar()?.textContent).toBe("");
+      expect(unsupportedQueue.statusBar()).toBeNull();
       expect(
         screen.queryByText(composerSendStateCopy["zh-CN"].blockedQueueDraftUnsupported),
       ).toBeNull();
@@ -2285,7 +2280,7 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(unavailableQueue.form, "blocked", "queue-unavailable");
-      expect(unavailableQueue.statusBar()?.textContent).toBe("");
+      expect(unavailableQueue.statusBar()).toBeNull();
       cleanup();
 
       // 9. access-denied
@@ -2313,7 +2308,7 @@ describe("composer send four-state presentation", () => {
       act(() => {
         vi.advanceTimersByTime(300);
       });
-      expect(busyView.statusBar()?.textContent).toBe("");
+      expect(busyView.statusBar()).toBeNull();
       vi.useRealTimers();
       cleanup();
 
@@ -2383,11 +2378,7 @@ describe("composer send four-state presentation", () => {
 
           const { form, statusBar, primaryButton } = renderComposer(draft);
           expectMountedState(form, "blocked", "access-denied");
-          if (draft) {
-            expect(statusBar()?.textContent).toBe("");
-          } else {
-            expect(statusBar()).toBeNull();
-          }
+          expect(statusBar()).toBeNull();
           expect(primaryButton()).toBeDisabled();
         }
       }
@@ -2405,8 +2396,7 @@ describe("composer send four-state presentation", () => {
       const over16k = "a".repeat(sixteenKibCharCap + 1);
       fireEvent.change(view16k.input, { target: { value: over16k } });
       expectMountedState(view16k.form, "blocked", "draft-too-long");
-      expect(view16k.statusBar()).toHaveAttribute("data-tone", "red");
-      expect(view16k.statusBar()?.textContent).toBe("");
+      expect(view16k.statusBar()).toBeNull();
       expect(view16k.input).toHaveValue(over16k);
       expect(view16k.primaryButton()).toBeDisabled();
       cleanup();
@@ -2416,7 +2406,7 @@ describe("composer send four-state presentation", () => {
       doubles.session.historyReferences = [longRef];
       const refBudgetView = renderComposer("a".repeat(15999));
       expectMountedState(refBudgetView.form, "blocked", "draft-too-long");
-      expect(refBudgetView.statusBar()).toHaveAttribute("data-tone", "red");
+      expect(refBudgetView.statusBar()).toBeNull();
       expect(refBudgetView.primaryButton()).toBeDisabled();
 
       // Removing reference restores ready-direct
@@ -2426,7 +2416,7 @@ describe("composer send four-state presentation", () => {
       expect(refBudgetView.primaryButton()).toBeEnabled();
       cleanup();
 
-      // 3. Invalid history reference (unreferenceable private archive tool output) -> draft-resource-invalid with visible bar
+      // 3. Invalid history reference (unreferenceable private archive tool output) -> draft-resource-invalid without a separate row
       doubles.session = defaultSession("zh-CN");
       doubles.session.historyReferences = [
         makeHistoryReference("已省略内部调度回执。", {
@@ -2437,8 +2427,7 @@ describe("composer send four-state presentation", () => {
       ];
       const invalidHistoryRefView = renderComposer("引用了不可引用历史");
       expectMountedState(invalidHistoryRefView.form, "blocked", "draft-resource-invalid");
-      expect(invalidHistoryRefView.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(invalidHistoryRefView.statusBar()?.textContent).toBe("");
+      expect(invalidHistoryRefView.statusBar()).toBeNull();
       cleanup();
 
       // 4. Unavailable workspace resource -> draft-resource-invalid deduplicated with ComposerFloatingNotices
@@ -2476,8 +2465,7 @@ describe("composer send four-state presentation", () => {
       });
       await flushMicrotasks();
       expectMountedState(failedView.form, "blocked", "draft-attachment-failed");
-      expect(failedView.statusBar()).toHaveAttribute("data-tone", "red");
-      expect(failedView.statusBar()?.textContent).toBe("");
+      expect(failedView.statusBar()).toBeNull();
       cleanup();
 
       // 6. draft-capability-blocked (uploaded attachment present when attachments capability turns off)
@@ -2507,8 +2495,7 @@ describe("composer send four-state presentation", () => {
       };
       capView.rerender(<SessionComposer />);
       expectMountedState(capView.form, "blocked", "draft-capability-blocked");
-      expect(capView.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(capView.statusBar()).not.toBeNull();
+      expect(capView.statusBar()).toBeNull();
       cleanup();
 
       // 7. draft-occupied (source session input currently claimed in flight on a degradation-registered agent)
@@ -2541,7 +2528,7 @@ describe("composer send four-state presentation", () => {
       expect(bound).toBe(true);
       const occupiedView = renderComposer(occupiedText);
       expectMountedState(occupiedView.form, "blocked", "draft-occupied");
-      expect(occupiedView.statusBar()?.textContent).toBe("");
+      expect(occupiedView.statusBar()).toBeNull();
       claim!.finish();
     });
 
@@ -3080,7 +3067,7 @@ describe("composer send four-state presentation", () => {
         doubles.session.canSend = false;
         doubles.session.sendAdmissionPhase = "workspace";
         const wsView = renderComposer("draft");
-        expect(wsView.statusBar()?.textContent).toBe("");
+        expect(wsView.statusBar()).toBeNull();
         cleanup();
 
         // 2. Idle paused queue empty draft (P31) rendered in SessionComposer

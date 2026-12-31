@@ -71,6 +71,7 @@ export function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBind
 }
 
 export type AntigravityRunnerRecord = AntigravityTarget & {
+  quotaWorkerAuthority?: import("./quota-terminal-ownership").AntigravityQuotaAuthority;
   runner: AntigravityManagedRunner;
   lease?: AntigravitySessionLease;
   /** The Project Agent worker tools this connection offered, if any. */

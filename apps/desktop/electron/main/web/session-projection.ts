@@ -97,6 +97,10 @@ export function projectUsageFields(
   device?: WebDevice,
 ) {
   const projected = { ...snapshot };
+  const limitProvider = sessionProviderDeclaration(snapshotField(snapshot.usageLimit, "agent"));
+  // Compatibility: Paired clients keep the previous usage limit agent enum.
+  if (limitProvider?.usageLimitNotice === "bundled-only" && device?.id !== "desktop-local")
+    delete projected.usageLimit;
   // The enclosing GET/SSE admission already checks the session's workspace.
   // Usage is an observation: it does not depend on send readiness or unknown outcomes.
   const permitted = svc.isFullAccess(device) && device?.advancedControl === true;

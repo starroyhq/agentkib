@@ -17,12 +17,18 @@ import { plainTerminalText } from "./conversation-tools";
 import { readPreferences } from "./preferences";
 import { usageLimitAccountChanged } from "./sessions/usage-limit-account";
 
-export type UsageLimitAgent = "claude-code" | "codex" | "deepseek-harness" | "devin";
+export type UsageLimitAgent =
+  | "claude-code"
+  | "codex"
+  | "deepseek-harness"
+  | "devin"
+  | "antigravity";
 const DURABLE_USAGE_LIMITS: Record<UsageLimitAgent, boolean> = {
   "claude-code": true,
   codex: true,
   "deepseek-harness": false,
   devin: false,
+  antigravity: false,
 };
 
 /** `model`: a model's own limit (`scope` names it); `credits`: usage credits; `quota`: an API balance. */

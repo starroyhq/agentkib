@@ -1,5 +1,4 @@
 import { pendingScope } from "./pending-controls";
-import { ComposerSendStatusBar } from "./composer-send-status-bar";
 import { sessionMessageLimit, sessionProviderDeclaration } from "@agentkib/web-client";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
@@ -1101,64 +1100,59 @@ export function ManagedSessionComposer({
     },
   });
   const showResuming = useDelayedBusy(resumingQueue);
-  const {
-    runningLabel,
-    runningTitle,
-    sendPresentation,
-    showDelayedPresentation,
-    showSubmitProgress,
-  } = useInlineComposerSendPresentation({
-    session,
-    display,
-    detachDirect,
-    directSendReady,
-    canSubmit,
-    directReady,
-    valid,
-    sendOutcomePending: false,
-    submitted,
-    showSending,
-    waitingForSettings,
-    resumingQueue,
-    cancelling: serialTurn?.kind === "cancelling" || live?.cancelling === true,
-    lastSendAction: lastSendAction.current,
-    followUp,
-    followUpRequired,
-    checkingFollowUp,
-    runningReady,
-    runningAction,
-    alternateAction,
-    alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
-    queueAddGranted,
-    queueAddReady,
-    queueDraftAllowed,
-    steerReady,
-    queueHeld: !!queueHeld,
-    queuePaused,
-    queuePauseState,
-    queuePendingCount,
-    showResumePrimary,
-    compacting,
-    draftEmpty,
-    draft,
-    limitBytes: limit,
-    draftReason,
-    occupiedDraft,
-    uploads,
-    resources,
-    localCommandReady,
-    localPanelBlocked,
-    writeLockLabel,
-    providerDisabled,
-    degradedWriteBlocked,
-    hasTerminalInteractionNotice: !!terminalInteraction,
-    connectionReasonShown: !!connectionReasonShown || connectionStatusInBanner,
-    workspaceResume,
-    isMacOS: desktop?.isMacOS,
-    queueAddLabel: copy.queueAdd,
-    steerLabel: copy.steer,
-    explainReason: reason,
-  });
+  const { runningLabel, runningTitle, sendPresentation, showSubmitProgress } =
+    useInlineComposerSendPresentation({
+      session,
+      display,
+      detachDirect,
+      directSendReady,
+      canSubmit,
+      directReady,
+      valid,
+      sendOutcomePending: false,
+      submitted,
+      showSending,
+      waitingForSettings,
+      resumingQueue,
+      cancelling: serialTurn?.kind === "cancelling" || live?.cancelling === true,
+      lastSendAction: lastSendAction.current,
+      followUp,
+      followUpRequired,
+      checkingFollowUp,
+      runningReady,
+      runningAction,
+      alternateAction,
+      alternateAvailable: followUp && steerOffered && canFollowUp(alternateAction),
+      queueAddGranted,
+      queueAddReady,
+      queueDraftAllowed,
+      steerReady,
+      queueHeld: !!queueHeld,
+      queuePaused,
+      queuePauseState,
+      queuePendingCount,
+      showResumePrimary,
+      compacting,
+      draftEmpty,
+      draft,
+      limitBytes: limit,
+      draftReason,
+      occupiedDraft,
+      uploads,
+      resources,
+      localCommandReady,
+      localPanelBlocked,
+      writeLockLabel,
+      providerDisabled,
+      degradedWriteBlocked,
+      hasTerminalInteractionNotice: !!terminalInteraction,
+      connectionReasonShown: !!connectionReasonShown || connectionStatusInBanner,
+      workspaceResume,
+      isMacOS: desktop?.isMacOS,
+      queueAddLabel: copy.queueAdd,
+      steerLabel: copy.steer,
+      explainReason: reason,
+    });
   const standardPrimaryAction = renderComposerPrimaryAction({
     sendState: sendPresentation.state,
     sendMode: sendPresentation.primaryMode,
@@ -1225,13 +1219,6 @@ export function ManagedSessionComposer({
         editorContextKey={selected}
         sendState={sendPresentation.state}
         sendSubstate={sendPresentation.substate}
-        statusBar={
-          <ComposerSendStatusBar
-            presentation={sendPresentation}
-            delayedVisible={showDelayedPresentation}
-            hideWhenDraftEmpty={draftEmpty}
-          />
-        }
         onSubmit={() => {
           if (canPromptForMessage) setPromptForMessage(true);
           else if (directReady) void send("send");

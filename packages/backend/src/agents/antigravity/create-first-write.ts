@@ -232,9 +232,13 @@ export function claimAntigravityCreate(
         host.runtimeBootId,
       );
     },
-    terminal(record: AntigravityRunnerRecord, terminal: AntigravityPromptTerminal) {
+    terminal(
+      record: AntigravityRunnerRecord,
+      terminal: AntigravityPromptTerminal,
+      verifyQuotaSource: () => boolean,
+    ) {
       if (dispatchedKey)
-        recordAntigravityPromptTerminal(
+        return recordAntigravityPromptTerminal(
           host.dataDir,
           {
             ...dispatchedKey,
@@ -243,6 +247,7 @@ export function claimAntigravityCreate(
           record,
           terminal,
           host.runtimeBootId,
+          verifyQuotaSource,
         );
     },
   };

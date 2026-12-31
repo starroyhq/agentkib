@@ -72,7 +72,7 @@ export const antigravityDegradationCopy = {
     cached: "仅显示本地已缓存记录",
     cold: "为防唤醒未确认的旧任务，暂未加载此记录",
     limited: "用量受限",
-    quota: "额度可用后发消息继续",
+    quota: "上次结果待核。请先查看原会话记录。人工恢复尚未开放。",
   },
   "zh-Hant": {
     stopped: "無法確認上次任務是否已停止 · 已暫停在此對話繼續",
@@ -91,7 +91,7 @@ export const antigravityDegradationCopy = {
     cached: "僅顯示本機已快取記錄",
     cold: "為防喚醒未確認的舊任務，暫未載入此記錄",
     limited: "用量受限",
-    quota: "額度可用後發訊息繼續",
+    quota: "上次結果尚待確認。請先查看原對話記錄。暫不提供手動復原。",
   },
   "ja-JP": {
     stopped: "前回のタスク停止を確認できないため、この会話での続行を一時停止しています",
@@ -110,7 +110,7 @@ export const antigravityDegradationCopy = {
     cached: "ローカルに保存済みの記録のみ表示中",
     cold: "未確認の旧タスク再稼働を防ぐため、この記録は読み込んでいません",
     limited: "使用量制限",
-    quota: "利用枠回復後にメッセージ送信で続行",
+    quota: "前回の結果は未確認です。元の会話履歴を確認してください。手動での再開はできません。",
   },
   "en-US": {
     stopped: "Can't confirm the last task stopped · Paused in this session",
@@ -129,7 +129,8 @@ export const antigravityDegradationCopy = {
     cached: "Showing locally cached history only",
     cold: "History not loaded to avoid waking unconfirmed prior work",
     limited: "Usage limited",
-    quota: "Send a message once quota is available",
+    quota:
+      "Previous result unconfirmed. Check the original conversation. Manual recovery is unavailable.",
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 

@@ -1,4 +1,5 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { assertEffectSources, type EffectSourceCheck } from "./effect-permission";
 
 type Connection = {
   epoch: number;
@@ -6,6 +7,7 @@ type Connection = {
   insert: StatementSync;
   exists: StatementSync;
   checks: { survives: () => boolean; verify: () => void }[];
+  effects: { survives: () => boolean; source: EffectSourceCheck; prepare?: () => void }[];
   savepoints: string[];
   root: "begin" | "savepoint" | null;
 };
@@ -47,6 +49,7 @@ export function installManagedWriteEpoch(
     epoch: 0,
     nextMarker: 0,
     checks: [],
+    effects: [],
     savepoints: [],
     root: null,
     insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
@@ -57,6 +60,7 @@ export function installManagedWriteEpoch(
   function resetRoot() {
     state.epoch++;
     state.checks = [];
+    state.effects = [];
     state.savepoints = [];
     state.root = null;
     exec("DELETE FROM temp.managed_write_markers");
@@ -114,6 +118,9 @@ export function installManagedWriteEpoch(
       // An applied effect survives every child operation except a rollback of its
       // marker. A failed COMMIT that leaves the transaction open keeps its checks.
       for (const check of state.checks) if (check.survives()) check.verify();
+      const effects = state.effects.filter((effect) => effect.survives());
+      for (const effect of effects) effect.prepare?.();
+      assertEffectSources(effects.map((effect) => effect.source));
     }
     let ran = false;
     try {
@@ -259,4 +266,19 @@ export function captureManagedWriteEffect(database: DatabaseSync): () => boolean
 export function requireManagedWriteOnCommit(database: DatabaseSync, verify: () => void): void {
   const survives = captureManagedWriteEffect(database);
   connections.get(database)!.checks.push({ survives, verify });
+}
+
+/** Check before the first change and retain its source through the outer commit. */
+export function stageEffectPermission(
+  database: DatabaseSync,
+  source: EffectSourceCheck,
+  prepare?: () => void,
+): void {
+  const { state, survives } = captureMarker(database);
+  assertEffectSources([source]);
+  state.effects.push({ survives, source, prepare });
+}
+
+export function hasStagedEffectPermissions(database: DatabaseSync): boolean {
+  return (connections.get(database)?.effects.length ?? 0) > 0;
 }

@@ -1,3 +1,5 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { offerDshCommands, type DshCommandWaiter } from "./dsh-command-delivery";
 import { observeScheduledPreflightRefusal } from "../../sessions/control-claim-observation";
 import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
@@ -523,14 +525,7 @@ function presetPresentation(option: DshPermissions["options"][number]): {
 }
 
 type Command = DshBridgeCommand;
-type CommandWaiter = {
-  command: Command;
-  delivered: boolean;
-  settle(result: { ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }): void;
-  timer: ReturnType<typeof setTimeout>;
-  onDelivered?: () => void;
-  idle?: DshIdleAdmission;
-};
+type CommandWaiter = DshCommandWaiter;
 const commandIssued = (waiter: CommandWaiter) => waiter.idle?.issued ?? waiter.delivered;
 type Runtime = {
   token: string;
@@ -2022,8 +2017,9 @@ export class DshBridge {
     runtime: Runtime,
     command: Command,
     timeoutMs = this.options.commandTimeoutMs ?? 12_000,
-    onDelivered?: () => void,
+    beforeOffer?: () => void,
     idle?: DshIdleAdmission,
+    source?: EffectSourceCheck,
   ): Promise<{ ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }> {
     if (runtime.managed && command.type !== "quit-queues") {
       this.#managedTouched = Date.now();
@@ -2038,8 +2034,9 @@ export class DshBridge {
       const waiter: CommandWaiter = {
         command,
         delivered: false,
-        onDelivered,
+        beforeOffer,
         idle,
+        source,
         settle: (result) => {
           runtime.commands.delete(command.commandId);
           resolve(result);
@@ -2765,7 +2762,7 @@ export class DshBridge {
   async request(
     value: Record<string, unknown>,
     queueSend?: DshPersonalSendQueue,
-    beforeControlDispatch?: () => void,
+    beforeControlDispatch?: EffectSourceCheck,
   ): Promise<unknown> {
     const { operation } = value;
     if (beforeControlDispatch || (queueSend && operation === "send")) {
@@ -4005,7 +4002,7 @@ export class DshBridge {
     beforeDispatch?: () => void,
     idleSource?: DshIdlePromptSource,
     queueSend?: DshPersonalSendQueue,
-    beforeControlDispatch?: () => void,
+    beforeControlDispatch?: EffectSourceCheck,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4497,6 +4494,10 @@ export class DshBridge {
               receipt.dispatch();
             })
           : undefined;
+      const source =
+        value.operation === "send" || value.operation === "steer"
+          ? beforeControlDispatch
+          : undefined;
       let result = await this.#command(
         runtime,
         command,
@@ -4504,10 +4505,11 @@ export class DshBridge {
         idle
           ? undefined
           : () => {
-              (beforeControlDispatch ?? beforeDispatch)?.();
-              receipt.dispatch();
+              if (!source) (beforeControlDispatch ?? beforeDispatch)?.();
+              receipt.dispatch(source);
             },
         idle,
+        source,
       );
       if (idle) result = idlePromptReply(idle.issued, result.ok ? result.value : null);
       // A command a person typed ran once DSH matched it; its answer is in the session's
@@ -4863,22 +4865,16 @@ export class DshBridge {
             }, this.options.disconnectGraceMs ?? DISCONNECT_GRACE_MS).unref();
             return;
           }
-          if (!this.#runtimes.has(runtime.token)) return;
-          const commands = runtime.queue.splice(0).filter((command) => {
-            const waiter = runtime.commands.get(command.commandId);
-            if (!waiter) return false;
-            try {
-              waiter.onDelivered?.();
-            } catch (error) {
-              clearTimeout(waiter.timer);
-              waiter.settle(dshUndelivered(command.type, error));
-              return false;
-            }
-            waiter.delivered = true;
-            return true;
-          });
-          runtime.lastSeen = Date.now();
-          reply(200, { commands, ...this.#leads(runtime) });
+          if (this.#runtimes.get(runtime.token) !== runtime) return;
+          offerDshCommands(
+            runtime,
+            response,
+            () => {
+              runtime.lastSeen = Date.now();
+              return this.#leads(runtime);
+            },
+            () => this.#runtimes.get(runtime.token) === runtime,
+          );
           return;
         }
         case DSH_BRIDGE_PATHS.leadCall: {

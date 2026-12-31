@@ -1,3 +1,4 @@
+import { stageEffectPermission } from "../managed/managed-write-epoch";
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
@@ -202,19 +203,24 @@ export class LeadResumeGuards {
 
     const { admission, deviceId } = authority;
     const paired = authority.paired && { ...authority.paired };
+    let current = true;
+    const assertCurrent = (clock = sampleLeadResumeClock()) => {
+      admission?.throwIfAborted();
+      if (generation !== this.#deviceGenerations.get(deviceId))
+        throw new Error(codes.accessChanged);
+      if (paired) this.#authorizationClock.require(deviceId, paired, clock, before);
+      if (!current || !affiliation.sourcesLiveAt(clock.wall, clock.monotonic))
+        throw new Error(codes.staleState);
+    };
+    stageEffectPermission(database, assertCurrent, () => {
+      current = affiliation.validateSources();
+    });
     let consumed = false;
     return (committing: DatabaseSync) => {
       if (consumed || committing !== database || !database.isTransaction)
         throw new Error(codes.staleState);
       consumed = true;
-      // Physical identity inspection must precede the final in-memory checks and clock sample.
-      const current = affiliation.validateSources();
-      admission?.throwIfAborted();
-      if (generation !== this.#deviceGenerations.get(deviceId))
-        throw new Error(codes.accessChanged);
-      const clock = sampleLeadResumeClock();
-      if (paired) this.#authorizationClock.require(deviceId, paired, clock, before);
-      if (!current || !affiliation.sourcesLiveAt(clock.wall)) throw new Error(codes.staleState);
+      assertCurrent();
     };
   }
 

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { pathIdentity } from "../paths";
+import { hasStagedEffectPermissions } from "../managed/managed-write-epoch";
 import type { ReadDeliveryAuthority, ReadDeliveryWrite } from "./read-delivery-coordination";
 
 const authorities = new Map<string, ReadDeliveryAuthority>();
@@ -47,7 +48,7 @@ export function commitReadDeliveryFacts(
 ): void {
   const authority =
     dataDir && authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;
-  const protectedWrite = !!settlement?.beforeCommit;
+  const protectedWrite = !!settlement?.beforeCommit || hasStagedEffectPermissions(database);
   const commit = (): ReadDeliveryWrite<{ error: unknown } | undefined> => {
     try {
       settlement?.beforeCommit?.(database);

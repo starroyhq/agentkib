@@ -15,6 +15,7 @@ import {
   withManagedLedgerReader,
 } from "../managed-ledger";
 import { captureManagedWriteEpoch } from "../managed/managed-write-epoch";
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import type { Lane, LaneAgent, Lead, LeadRegistry } from "../orchestration-registry";
 import { hasWorkerTasksTable, withUnsentWorkerTask } from "../orchestration-turn-sources";
 import { isObject } from "../orchestration-worker-state";
@@ -34,6 +35,7 @@ import {
 import { serialQueuePrefix } from "../sessions/serial-queue-requests";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
 import { assertWorkerDispatchRequest } from "./worker-send-admission";
+import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
 import {
   classifyWorkerReceipt,
   hasQueueCounterevidence,
@@ -512,6 +514,7 @@ export class WorkerDispatchLedger {
     delivery: WorkerRoleDelivery | undefined,
     revalidateReview?: () => void,
     providerRuntimeBootId?: () => string | undefined,
+    assertSource?: EffectSourceCheck,
   ) {
     if (this.enforceAdmission)
       assertWorkerDispatchRequest(request, lead, worker, providerRuntimeBootId);
@@ -526,8 +529,10 @@ export class WorkerDispatchLedger {
         title,
         source,
         delivery,
+        assertSource,
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof LeadCallerAbandonedError) throw error;
       return undefined;
     }
     const remember = () => this.#remember(lead, worker, request, title, bodyLength, source);

@@ -60,13 +60,9 @@ export function isSerialQueueControl(operation: unknown): boolean {
   return operations.some((candidate) => candidate === operation);
 }
 
-export function serialQueueCallerRefusal(assertEnqueue?: () => void) {
-  try {
-    assertEnqueue?.();
-  } catch (error) {
-    if (!(error instanceof LeadCallerAbandonedError)) throw error;
-    return refusal(error.reason);
-  }
+export function serialQueueCallerRefusal(error: unknown) {
+  if (!(error instanceof LeadCallerAbandonedError)) throw error;
+  return refusal(error.reason);
 }
 
 export function refusal(reason: RemoteErrorCode | "schedule-permit-unavailable") {

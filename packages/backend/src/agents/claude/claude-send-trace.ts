@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { localRuntimeTraceActive, recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { ClaudeSendRetireReason, ClaudeSendTimingTrace } from "../../local-runtime-trace";
 import type { spawnClaudeRunner } from "./claude-runner-spawn";
@@ -126,14 +127,23 @@ export function traceClaudeInitialized(child: SupervisedClaudeChild): void {
   finishInitialize.delete(child);
 }
 
+export type ClaudeInputWrite = {
+  prepare?: () => void;
+  started?: () => void;
+  source?: EffectSourceCheck;
+};
+
 export function writeClaudeStdin(
   stdin: Writable,
   data: Buffer,
   submitsUserMessage: boolean,
+  boundary?: ClaudeInputWrite,
 ): Promise<void> {
   const write = () =>
     new Promise<void>((resolve, reject) => {
+      if (boundary?.source) assertEffectSources([boundary.source]);
       stdin.write(data, (error) => (error ? reject(error) : resolve()));
+      boundary?.started?.();
     });
   return submitsUserMessage ? measureClaudeSendWait("stdinMs", write) : write();
 }

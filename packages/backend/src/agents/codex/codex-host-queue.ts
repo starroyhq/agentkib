@@ -1,3 +1,4 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
@@ -260,7 +261,7 @@ export class CodexHostQueue {
     delegated: boolean,
     assertEnqueue: () => void,
     report?: LeadReportDispatch,
-    beforeQueueAdd?: () => void,
+    beforeQueueAdd?: EffectSourceCheck,
   ) {
     if (
       typeof value.sessionId !== "string" ||
@@ -305,14 +306,15 @@ export class CodexHostQueue {
     }
     // Only account admission can reject here. A lost caller is settled with the
     // queue receipt inside the transaction, without appending an item.
-    const admit =
-      beforeQueueAdd && request.operation === "queue-add"
-        ? () => {
-            assertEnqueue();
-            beforeQueueAdd();
-          }
-        : assertEnqueue;
-    return this.serial.control(request, delegated, report, undefined, admit);
+    return this.serial.control(
+      request,
+      delegated,
+      report,
+      undefined,
+      assertEnqueue,
+      undefined,
+      beforeQueueAdd,
+    );
   }
 
   generation(id: string) {

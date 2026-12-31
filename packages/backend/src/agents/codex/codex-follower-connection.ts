@@ -6,6 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nativeBindings } from "../../native-files";
 import { versionAtLeast } from "../../native-version";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 
 const CLIENT_TYPE = "agentkib-codex-bridge";
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -206,6 +207,8 @@ export class CodexFollowerConnection {
     ownerClientId?: string,
     onNotification: (value: unknown) => void = () => {},
     onDispatch: () => void = () => {},
+    beforeWrite?: EffectSourceCheck,
+    writeStarted?: () => void,
   ): Promise<unknown> {
     if (this.#requestActive) throw new Error("Codex IPC connection is busy");
     const version = METHOD_VERSIONS[method];
@@ -223,7 +226,7 @@ export class CodexFollowerConnection {
         timeoutMs: 2500,
       };
       if (ownerClientId !== undefined) request.targetClientId = ownerClientId;
-      await this.#write(request, onDispatch);
+      await this.#write(request, onDispatch, beforeWrite, writeStarted);
       const deadline =
         Date.now() + (method === "thread-owner-discovery" ? 12_000 : READ_TIMEOUT_MS);
       while (Date.now() < deadline) {
@@ -288,7 +291,12 @@ export class CodexFollowerConnection {
     return null;
   }
 
-  async #write(value: JsonRecord, onDispatch: () => void = () => {}): Promise<void> {
+  async #write(
+    value: JsonRecord,
+    onDispatch: () => void = () => {},
+    beforeWrite?: EffectSourceCheck,
+    writeStarted?: () => void,
+  ): Promise<void> {
     if (!this.connected) throw this.#closed ?? new Error("Codex IPC disconnected");
     const bytes = Buffer.from(JSON.stringify(value), "utf8");
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_REQUEST_BYTES)
@@ -302,11 +310,19 @@ export class CodexFollowerConnection {
         this.disconnect();
         reject(new Error("Codex IPC write timed out; do not retry a mutation"));
       }, READ_TIMEOUT_MS);
+      try {
+        if (beforeWrite) assertEffectSources([beforeWrite]);
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+        return;
+      }
       this.#socket.write(frame, (error) => {
         clearTimeout(timer);
         if (error) reject(error);
         else resolve();
       });
+      writeStarted?.();
     });
   }
 

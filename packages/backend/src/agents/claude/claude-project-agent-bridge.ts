@@ -91,12 +91,6 @@ export function claudeProjectAgentBridge(
             addLeadRecord(current, "report-delivery", null, id, outcome);
       });
     },
-    reportPauseChanged: (sessionId, paused) => {
-      const orchestration = current();
-      const lead = orchestration?.status(sessionId);
-      if (!orchestration || !lead) return;
-      if (paused && !lead.paused) orchestration.pause(sessionId, "usage-limit");
-      else if (!paused && lead.reason === "usage-limit") return orchestration.limitEnded(sessionId);
-    },
+    reportUsageObserved: (sessionId, source) => current()?.terminalUsageObserved(sessionId, source),
   };
 }

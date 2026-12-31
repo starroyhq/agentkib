@@ -1,3 +1,4 @@
+import type { UsageRecovery } from "./lead-usage-cycles";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { withManagedLedgerReader } from "../managed-ledger";
 import {
@@ -67,7 +68,8 @@ type WorkerScan = {
     reports: LaneReport[];
   };
   report(id: string, reports: LaneReport[], now: number): void;
-  checkReportRecovery(id: string): Promise<void>;
+  usageRecovery(id: string): UsageRecovery | undefined;
+  checkReportRecovery(id: string, recovery: UsageRecovery | undefined): Promise<void>;
   maybeAutoAdoptTerminalLead(lead: Lead, observations: readonly WorkerObservation[]): Promise<void>;
   kickReports(id: string, now: number): void;
   workspaceFacts?(lane: Lane, live?: WorkerLive): WorkerWorkspaceIdentity | undefined;
@@ -156,6 +158,7 @@ export async function scanWorkers(
         continue;
       }
       if (!scan.enabledLead(lead.sessionId)) continue;
+      const recovery = scan.usageRecovery(lead.sessionId);
       const reports: LaneReport[] = [];
       const observations: WorkerObservation[] = [];
       const quotaEnds = new Map<string, LaneReport[]>();
@@ -358,7 +361,7 @@ export async function scanWorkers(
           );
         }
       }
-      await scan.checkReportRecovery(lead.sessionId);
+      await scan.checkReportRecovery(lead.sessionId, recovery);
       await scan.maybeAutoAdoptTerminalLead(lead, observations);
       scan.kickReports(lead.sessionId, now);
     }

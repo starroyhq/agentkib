@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ActiveAssignmentAdmissions } from "../../../packages/backend/src/orchestration-assignment";
@@ -28,6 +28,7 @@ const scenarios = [
   [true, "after-freeze", "authorization", "access_ended"],
   [true, "after-freeze", "dispatch", "stale_state"],
   [true, "during-sql", "dispatch", "stale_state"],
+  [true, "after-markers", "dispatch", "stale_state"],
   [true, "elapsed-before-transaction", "dispatch", "stale_state"],
   [true, "elapsed-after-proof", "dispatch", "stale_state"],
   [true, "wall-clock-backward", "dispatch", "stale_state"],
@@ -182,6 +183,20 @@ async function runResume(
       return prepare.apply(this, args);
     });
   }
+  if (point === "after-markers") {
+    const get = StatementSync.prototype.get;
+    vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+      this: StatementSync,
+      ...args
+    ) {
+      const result = get.apply(this, args);
+      if (proofPassed && !natural && this.sourceSQL.includes("FROM temp.managed_write_markers")) {
+        natural = true;
+        passMonotonicDeadline();
+      }
+      return result;
+    });
+  }
   const exec = DatabaseSync.prototype.exec;
   vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
     this: DatabaseSync,
@@ -200,7 +215,7 @@ async function runResume(
   const beforeCommit = point !== "before-proof" && point !== "elapsed-before-transaction";
   expect(proofPassed).toBe(beforeCommit);
   expect(frozen).toBe(coordinated && beforeCommit);
-  expect(natural).toBe(point === "during-sql");
+  expect(natural).toBe(point === "during-sql" || point === "after-markers");
   if (point === "commit-ack-lost" || point === "transport-timeout") {
     expect(response.status).toBe(point === "commit-ack-lost" ? 409 : 500);
     expect(await response.json()).toMatchObject({ error: expected });

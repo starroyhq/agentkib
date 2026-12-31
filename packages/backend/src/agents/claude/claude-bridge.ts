@@ -1,7 +1,9 @@
+import type { EffectClock } from "../../managed/effect-permission";
 import {
   assertBridgeSnapshot,
   observeToolsOnlyEvent,
   observeLeadSelfTurn,
+  observeTerminalLeadQuota,
   verifyToolsOnlyLease,
   type Connection,
   type ClaudeTerminalHandoverSource,
@@ -101,6 +103,7 @@ import {
 } from "./claude-bridge-input-readiness";
 import { claudeOwnershipPending } from "./claude-receipt-scope";
 import {
+  canOfferClaudeBridgeCommand,
   offerClaudeBridgeCommand,
   lateTerminalClaim,
   oldTerminalInflight,
@@ -130,7 +133,6 @@ import { projectSessionExecution } from "../../sessions/execution";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import { validHistoryControl } from "../../history-control-schema";
 import { claudeWorkerDispatchCheck, isClaudeWorkerControl } from "./claude-host-control-input";
-import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -2614,7 +2616,8 @@ export class ClaudeBridge {
         return;
       }
       const sessionId = row.target.sessionId;
-      const currentLease = () => this.#holdsConnectionLease(sessionId, connection);
+      const currentLease = (clock?: EffectClock) =>
+        this.#holdsConnectionLease(sessionId, connection, clock);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
         const { leadReportsPaused } = input;
@@ -2681,21 +2684,23 @@ export class ClaudeBridge {
         };
         connection.pollActive = true;
         try {
+          const quotaLead = this.options.lead;
           if (
             connection.leadTools &&
             leadReportsPaused !== undefined &&
-            connection.leadReportsPaused !== leadReportsPaused &&
-            this.options.lead?.tools(sessionId)
+            quotaLead?.tools(sessionId)
           ) {
             const previous = connection.leadReportsPaused;
-            connection.leadReportsPaused = leadReportsPaused;
-            try {
-              const recovery = this.options.lead.reportPauseChanged?.(sessionId, leadReportsPaused);
-              trackReportRecovery(connection, recovery);
-            } catch (error) {
-              connection.leadReportsPaused = previous;
-              throw error;
-            }
+            const observe = (source: NonNullable<Connection["leadQuota"]>) =>
+              quotaLead.reportUsageObserved
+                ? quotaLead.reportUsageObserved(sessionId, source)
+                : previous === source.paused
+                  ? undefined
+                  : quotaLead.reportPauseChanged?.(sessionId, source.paused);
+            trackReportRecovery(
+              connection,
+              observeTerminalLeadQuota(connection, leadReportsPaused, currentLease, observe),
+            );
           }
           const now = Date.now();
           const nextReportAt =
@@ -2728,24 +2733,24 @@ export class ClaudeBridge {
           if (!currentLease()) return reply(409, { error: "bridge-lease-expired" });
           const pending = connection.pending;
           if (
-            pending?.workerTask &&
+            pending &&
             !pending.delivered &&
-            !canWriteClaudeWorkerTask(
-              this.options.dataDir,
-              sessionId,
-              pending.requestId,
-              pending.deviceId,
-              pending.command.kind === "send",
-            )
+            !canOfferClaudeBridgeCommand(this.options.dataDir, sessionId, pending)
           )
             this.#refuseUnsent(row, connection, pending, "delegation-paused");
           if (pending && connection.pending === pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
             const offered = lead(pending.command.kind === "stop");
-            const dispatched = offerClaudeBridgeCommand(pending, connection, (reason) =>
-              this.#refuseUnsent(row, connection, pending, reason),
+            const delivered = offerClaudeBridgeCommand(
+              pending,
+              connection,
+              response,
+              offered,
+              currentLease,
+              (reason) => this.#refuseUnsent(row, connection, pending, reason),
+              () => this.#result(row, pending.requestId, "unknown"),
             );
-            reply(200, { commands: dispatched ? [pending.command] : [], ...offered });
+            if (!delivered) reply(200, { commands: [], ...offered });
           } else {
             const reloadPlugins = this.#pluginReloads.offer(
               row,
@@ -2765,7 +2770,8 @@ export class ClaudeBridge {
           value,
           response,
           reply,
-          current: () => !row.revoked && this.#bindings.get(sessionId) === row && currentLease(),
+          current: (clock) =>
+            !row.revoked && this.#bindings.get(sessionId) === row && currentLease(clock),
         });
       if (request.url === CLAUDE_BRIDGE_PATHS.results) {
         const input = bridgeResultSchema.parse(value);
@@ -2902,6 +2908,7 @@ export class ClaudeBridge {
       instanceId: identity.instanceId,
       identity,
       lastSeen: Date.now(),
+      lastSeenMonotonic: performance.now(),
       seq: 0,
       revision: ++this.#revision,
       snapshot: null,
@@ -2928,7 +2935,8 @@ export class ClaudeBridge {
   }
   #apply(row: Binding, connection: Connection, event: ClaudeBridgeEvent): void {
     const id = row.target.sessionId;
-    const assertSource = () => this.#assertConnectionLease(id, connection);
+    const assertSource = (clock?: EffectClock) =>
+      this.#assertConnectionLease(id, connection, clock);
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "snapshot") assertBridgeSnapshot(row.target, connection, event.snapshot);
     if (connection.leadOnly)
@@ -3090,16 +3098,21 @@ export class ClaudeBridge {
     this.#workerObserver = observer;
   }
 
-  #holdsConnectionLease(id: string, connection: Connection): boolean {
-    return !this.#closed && this.#connections.get(id) === connection && this.holdsLeadEndpoint(id);
+  #holdsConnectionLease(id: string, connection: Connection, clock?: EffectClock): boolean {
+    return (
+      !this.#closed &&
+      this.#connections.get(id) === connection &&
+      this.#affiliations.holdsLease(id, clock)
+    );
   }
-  #assertConnectionLease(id: string, connection: Connection): void {
-    if (!this.#holdsConnectionLease(id, connection)) throw new Error("bridge-lease-expired");
+  #assertConnectionLease(id: string, connection: Connection, clock?: EffectClock): void {
+    if (!this.#holdsConnectionLease(id, connection, clock)) throw new Error("bridge-lease-expired");
   }
 
   #leadSpoke(connection: Connection, sessionId: string): void {
     if (!connection.leadTools) return;
-    const assertSource = () => this.#assertConnectionLease(sessionId, connection);
+    const assertSource = (clock?: EffectClock) =>
+      this.#assertConnectionLease(sessionId, connection, clock);
     try {
       assertSource();
       this.options.lead?.userSpoke(sessionId, assertSource);

@@ -46,3 +46,27 @@ export function logClaudeRunnerDiagnostics(
     // A log line must never change what happens to the frame.
   }
 }
+
+export function assertClaudeUserWritePermission(
+  firstTurn: boolean,
+  terminalHandover: boolean | undefined,
+  wroteUserMessage: boolean,
+  expected: string | null,
+  observed: string | null,
+): void {
+  const resumesTerminal = terminalHandover && !wroteUserMessage;
+  const auto = expected === "auto" && !wroteUserMessage;
+  if (
+    (firstTurn || resumesTerminal || auto) &&
+    expected !== null &&
+    (auto || observed !== null) &&
+    observed !== expected
+  )
+    throw new ClaudeUndispatchedError(
+      resumesTerminal
+        ? "claude-terminal-handover-permission-unconfirmed"
+        : auto
+          ? "unsupported-permission-mode"
+          : "create-permission-unconfirmed",
+    );
+}

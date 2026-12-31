@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import spawn from "cross-spawn";
 import { windowsProcessTree, type NativeProcessTree } from "../../native-process";
 import { lexicalPathIdentity } from "../../paths";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 
 const REQUEST_FRAME_LIMIT = 4 * 1024 * 1024;
 // History-bearing replies can exceed the request budget even when paginated resume is used.
@@ -161,6 +162,7 @@ export class CodexAppServerSession extends EventEmitter {
     params: unknown,
     onDispatch?: () => void,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    beforeWrite?: EffectSourceCheck,
   ): Promise<unknown> {
     if (!this.connected)
       throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
@@ -183,7 +185,7 @@ export class CodexAppServerSession extends EventEmitter {
     });
     try {
       onDispatch?.();
-      this.#write(frame);
+      this.#write(frame, beforeWrite);
       const value = await response;
       if (value.error !== undefined) {
         if (value.error instanceof Error) throw value.error;
@@ -234,7 +236,7 @@ export class CodexAppServerSession extends EventEmitter {
     }
   }
 
-  #write(frame: Buffer): void {
+  #write(frame: Buffer, beforeWrite?: EffectSourceCheck): void {
     if (!this.connected)
       throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
     if (frame.length > REQUEST_FRAME_LIMIT)
@@ -242,6 +244,7 @@ export class CodexAppServerSession extends EventEmitter {
     const stdin = this.#child.stdin;
     if (!stdin?.writable)
       throw new CodexAppServerDisconnected("Codex app-server stdin is unavailable");
+    if (beforeWrite) assertEffectSources([beforeWrite]);
     stdin.write(frame);
   }
 

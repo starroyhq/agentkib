@@ -1,6 +1,11 @@
 import { isUtf8 } from "node:buffer";
-import { SESSION_MESSAGE_LIMITS, type ConversationBlockIdentity } from "@agentkib/runtime-protocol";
+import {
+  parseClaudeSlashCommand,
+  SESSION_MESSAGE_LIMITS,
+  type ConversationBlockIdentity,
+} from "@agentkib/runtime-protocol";
 import { truncateUtf8 } from "../../session-event-values";
+import { isAutoContinueText } from "../../usage-limit";
 
 export type JsonObject = Record<string, any>;
 
@@ -24,7 +29,16 @@ export type FinalizedClaudeTextBlock = {
   text: string;
 };
 
-export function claudeSubmittedUserItem(id: string, content: string, attachmentCount: number) {
+export function claudeSubmittedUserItem(id: string, item?: Record<string, unknown>) {
+  const content = item?.content;
+  // CLI history supplies authoritative slash invocation IDs and system continuations.
+  if (
+    !item ||
+    typeof content !== "string" ||
+    parseClaudeSlashCommand(content) ||
+    isAutoContinueText(content)
+  )
+    return;
   return {
     id,
     kind: "user-message" as const,
@@ -33,7 +47,7 @@ export function claudeSubmittedUserItem(id: string, content: string, attachmentC
     tool_name: null,
     tool_status: null,
     duration_ms: null,
-    attachment_count: attachmentCount,
+    attachment_count: Number(item.attachment_count),
     ...truncateUtf8(content),
   };
 }

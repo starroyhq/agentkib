@@ -11,12 +11,14 @@ import type { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import type { QueuedReport } from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
+import type { TerminalUsageObservation } from "../../orchestration/lead-usage-cycles";
 
 export type Connection = {
   identity: ClaudeBridgeIdentity;
   leaseId: string;
   instanceId: string;
   lastSeen: number;
+  lastSeenMonotonic?: number;
   seq: number;
   revision: number;
   snapshot: ClaudeBridgeSnapshot | null;
@@ -34,11 +36,36 @@ export type Connection = {
   leadToolsRegistration?: ClaudeLeadToolsRegistration;
   leadOptionalTools?: readonly string[];
   leadReportsPaused?: boolean;
+  leadQuota?: TerminalUsageObservation;
   leadReportsRecovery?: Promise<void>;
   nativeReportOffers?: Map<string, number>;
   returnedReports?: boolean;
   leadOnly?: VerifyClaudeTerminalLead;
 };
+/** Keep the observation through a refused/failed pause write so the previous cycle stays retired. */
+export function observeTerminalLeadQuota(
+  connection: Connection,
+  paused: boolean,
+  currentLease: TerminalUsageObservation["current"],
+  publish: (source: TerminalUsageObservation) => void | Promise<void>,
+): void | Promise<void> {
+  if (connection.leadReportsPaused === paused && connection.leadQuota) {
+    if (paused) return publish(connection.leadQuota);
+    return;
+  }
+  const recovered = connection.leadReportsPaused === true && !paused;
+  const observation: TerminalUsageObservation = {
+    paused,
+    recovered,
+    current: (clock) => connection.leadQuota === observation && currentLease(clock),
+  };
+  connection.leadQuota = observation;
+  // The prior completion must not wake a poll for a different quota cycle.
+  connection.leadReportsRecovery = undefined;
+  connection.leadReportsPaused = paused;
+  return publish(observation);
+}
+
 export function assertBridgeSnapshot(
   target: ClaudeBridgeTarget,
   connection: Connection,

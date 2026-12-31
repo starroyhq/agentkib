@@ -21,7 +21,11 @@ import {
   beginManagedLedgerWrite,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
-import { captureManagedWriteEpoch } from "../../../packages/backend/src/managed/managed-write-epoch";
+import {
+  captureManagedWriteEpoch,
+  requireManagedWriteOnCommit,
+  stageEffectPermission,
+} from "../../../packages/backend/src/managed/managed-write-epoch";
 import {
   beginQueueStoreCommit,
   queueCommandIntent,
@@ -213,6 +217,54 @@ it.each([
     database.close();
   }
 });
+
+it.each([
+  ["COMMIT", "BEGIN IMMEDIATE", false],
+  ["END", "BEGIN IMMEDIATE", true],
+  ["RELEASE outer", "SAVEPOINT outer", false],
+  ["RELEASE outer; SELECT 1", "SAVEPOINT outer", false],
+] as const)(
+  "checks surviving effects after ordinary validation at %s",
+  (commit, begin, prepared) => {
+    const database = openManagedLedger(fixtureRoot(), true)!;
+    try {
+      database.exec("CREATE TABLE local_effect (id INTEGER)");
+      const finish = () => (prepared ? database.prepare(commit).run() : database.exec(commit));
+      database.exec(begin);
+      let current = true;
+      stageEffectPermission(database, () => {
+        if (!current) throw new Error("source-ended");
+      });
+      database.exec("SAVEPOINT inner");
+      stageEffectPermission(database, () => {
+        if (!current) throw new Error("discarded-source-ended");
+      });
+      database.exec("ROLLBACK TO inner; RELEASE inner");
+      database.exec("INSERT INTO local_effect VALUES(1)");
+      requireManagedWriteOnCommit(database, () => {
+        current = false;
+      });
+      expect(finish).toThrow("source-ended");
+      expect(database.isTransaction).toBe(true);
+      database.exec("ROLLBACK");
+      expect(database.prepare("SELECT * FROM local_effect").all()).toEqual([]);
+      database.exec(begin);
+      database.exec("SAVEPOINT inner");
+      current = true;
+      stageEffectPermission(database, () => {
+        if (!current) throw new Error("discarded-source-ended");
+      });
+      database.exec("ROLLBACK TO inner; RELEASE inner");
+      current = false;
+      database.exec("INSERT INTO local_effect VALUES(2)");
+      finish();
+      expect(database.prepare("SELECT * FROM local_effect").all()).toEqual([{ id: 2 }]);
+    } finally {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      database.close();
+    }
+  },
+);
 
 it.each([
   "same transaction",

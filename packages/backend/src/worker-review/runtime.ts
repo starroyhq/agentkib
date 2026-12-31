@@ -8,6 +8,7 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import type { EndpointResult } from "../orchestration-endpoint";
 import { isReviewTurnLimited, type LaneReport } from "../orchestration-report-content";
 import { addLeadRecord, type Lane, type Lead, type LeadRegistry } from "../orchestration-registry";
@@ -403,6 +404,7 @@ export class WorkerReviewRuntime {
     lead: Lead,
     input: Record<string, unknown>,
     assignment: (name: unknown) => Lane,
+    assertSource?: EffectSourceCheck,
   ): EndpointResult {
     if (typeof input.exchange === "string" && /^x-[a-f0-9]{8}$/.test(input.exchange)) {
       const current = this.#read((ledger) => ledger.get(lead.sessionId, input.exchange as string));
@@ -445,7 +447,7 @@ export class WorkerReviewRuntime {
       lead.lanes.map(participant),
       Date.now(),
     );
-    return this.#write((ledger) => ledger.create(review))
+    return this.#write((ledger) => ledger.create(review, assertSource))
       ? result({ accepted: true, controlOutcome: "accepted", exchange: review.exchange })
       : workerRefusal("worker-action-failed");
   }

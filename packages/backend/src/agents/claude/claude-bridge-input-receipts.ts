@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import {
   REMOTE_ERROR_CODES,
   type ClaudeBridgeCommand,
@@ -36,7 +37,13 @@ import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { Connection } from "./claude-bridge-connection";
 import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import type { admitControlReceipt } from "../../sessions/control-receipts";
+import {
+  assertEffectSources,
+  type EffectClock,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 
 export type PendingBridgeCommand = {
   command: ClaudeBridgeCommand;
@@ -45,7 +52,7 @@ export type PendingBridgeCommand = {
   receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
   delivered: boolean;
   workerTask?: boolean;
-  beforeDispatch?: () => void;
+  beforeDispatch?: EffectSourceCheck;
   resolve(value: Record<string, unknown>): void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -66,23 +73,71 @@ export function claudeBridgeTranscriptValidator(
   };
 }
 
+export function canOfferClaudeBridgeCommand(
+  dataDir: string,
+  sessionId: string,
+  pending: PendingBridgeCommand,
+): boolean {
+  return (
+    !pending.workerTask ||
+    canWriteClaudeWorkerTask(
+      dataDir,
+      sessionId,
+      pending.requestId,
+      pending.deviceId,
+      pending.command.kind === "send",
+    )
+  );
+}
+
 export function offerClaudeBridgeCommand(
   pending: PendingBridgeCommand,
-  connection: Pick<Connection, "workerStarts">,
+  connection: Pick<Connection, "pending" | "workerStarts">,
+  response: ServerResponse,
+  offered: object,
+  current: (clock?: EffectClock) => boolean,
   refuse: (reason: string) => void,
+  withheld: () => Record<string, unknown>,
 ): boolean {
   try {
-    pending.beforeDispatch?.();
+    const source =
+      pending.command.kind === "send" || pending.command.kind === "steer"
+        ? pending.beforeDispatch
+        : undefined;
+    if (!source) pending.beforeDispatch?.();
+    pending.receipt.dispatch(source);
+    const body = JSON.stringify({ commands: [pending.command], ...offered });
+    if (response.destroyed || response.writableEnded)
+      throw new ClaudeUndispatchedError("not-dispatched");
+    response.statusCode = 200;
+    response.setHeader("content-type", "application/json");
+    response.setHeader("cache-control", "no-store");
+    const target = (clock?: EffectClock) => {
+      if (!current(clock)) throw new ClaudeUndispatchedError("bridge-lease-expired");
+    };
+    assertEffectSources(source ? [source, target] : [target]);
+    try {
+      response.end(body);
+    } finally {
+      pending.delivered = true;
+      traceClaudeBridgeDelivery(pending, "offered");
+      connection.workerStarts.remember(pending.command);
+    }
+    return true;
   } catch (error) {
-    if (!(error instanceof ClaudeUndispatchedError)) throw error;
-    refuse(error.message);
+    if (pending.delivered) throw error;
+    if (error instanceof ClaudeUndispatchedError) refuse(error.message);
+    else if (
+      error instanceof Error &&
+      error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+    ) {
+      connection.pending = null;
+      clearTimeout(pending.timer);
+      traceClaudeBridgeDelivery(pending, "unknown");
+      pending.resolve(withheld());
+    } else throw error;
     return false;
   }
-  pending.receipt.dispatch();
-  pending.delivered = true;
-  traceClaudeBridgeDelivery(pending, "offered");
-  connection.workerStarts.remember(pending.command);
-  return true;
 }
 
 type Binding = {

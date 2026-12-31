@@ -283,6 +283,7 @@ import {
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
@@ -3982,10 +3983,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
-      beforeWorkerDispatch?: () => void;
+      beforeWorkerDispatch?: EffectSourceCheck;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
+    const source = beforeWorkerDispatch ?? callerWait?.assertWaiting;
     if (!workerRestart && this.#restartingWorkers.has(request.sessionId))
       throw new Error("worker-restart-in-progress");
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -4212,7 +4214,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          callerWait?.assertWaiting ?? beforeDecisionDispatch,
+          beforeDecisionDispatch,
+          source,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4734,8 +4737,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
-        beforeWorkerDispatch?.();
-        dispatchManagedCommand(this.host.dataDir, request.requestId);
+        dispatchManagedCommand(this.host.dataDir, request.requestId, source);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);
       };
@@ -4804,6 +4806,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   params,
                   beforeDispatch,
                   workerRestart ? 4_000 : undefined,
+                  source,
                 );
         } catch (error) {
           if (
@@ -4992,6 +4995,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         };
         finishManagedCommand(this.host.dataDir, request.requestId, result);
         return result;
+      }
+      if (error instanceof LeadCallerAbandonedError) {
+        runner.state.settleTurnDispatch(request.requestId);
+        return refuse(error.reason);
       }
       const uncertain = workerRestart
         ? readUnknownManagedCommands(this.host.dataDir, request.sessionId).some(
@@ -5317,6 +5324,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     prepared = false,
     onUnavailable?: () => false | Record<string, unknown> | undefined,
     beforeDecisionDispatch?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<Record<string, unknown>> {
     let dispatched = false;
     let claimedHere = false;
@@ -5430,9 +5438,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           () => {
             this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
             beforeDecisionDispatch?.();
-            dispatchManagedCommand(this.host.dataDir, request.requestId);
+            dispatchManagedCommand(this.host.dataDir, request.requestId, source);
             dispatched = true;
           },
+          source,
         );
         if (request.operation === "stop") {
           if (!isObject(result) || result.ok !== true || result.interruptedTurnId !== turnId)
@@ -5451,6 +5460,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         release();
       }
     } catch (error) {
+      if (error instanceof LeadCallerAbandonedError) {
+        const refused = codexControlRefusal(request, this.host.runtimeBootId, error.reason);
+        finishManagedCommand(this.host.dataDir, request.requestId, refused);
+        return refused;
+      }
       const unknown = managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
       const result = unknown
         ? {

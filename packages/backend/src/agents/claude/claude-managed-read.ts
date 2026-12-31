@@ -96,6 +96,8 @@ import {
   appendClaudeQueuedInput,
   ClaudeWorkerSourceRefused,
   claudeNativeDispatch,
+  claudeNativeFailureReceipt,
+  claudeWorkerDispatchCheck,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
 import {
@@ -1339,9 +1341,9 @@ export class ClaudeManagedReadOwner {
     let dispatched = false;
     let nativeAccepted = false;
     let queuedUserInput = false;
-    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
+    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, (source) => {
       if (operation === "steer") this.#login.assertDispatch(record);
-      measureClaudeSendStage("receiptMs", receipt.dispatch);
+      measureClaudeSendStage("receiptMs", () => receipt.dispatch(source));
       dispatched = true;
     });
     let runner = existingRunner;
@@ -1413,6 +1415,7 @@ export class ClaudeManagedReadOwner {
                     requestId,
                   )
               : undefined,
+            claudeWorkerDispatchCheck(value),
           );
           try {
             await dispatch;
@@ -1432,6 +1435,7 @@ export class ClaudeManagedReadOwner {
             value.turnId,
             runner.snapshot().revision,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         case "stop":
@@ -1523,27 +1527,13 @@ export class ClaudeManagedReadOwner {
       } else {
         record.snapshot = previousSnapshot;
       }
-      const unknown =
-        nativeAccepted ||
-        dispatched ||
-        (operation === "send" &&
-          !(error instanceof ClaudeUndispatchedError) &&
-          current?.snapshot.status === "outcome-unknown");
-      const reason = error instanceof Error ? error.message : String(error);
-      const result = {
-        accepted: false,
-        completed: false,
-        requestId,
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        controlOutcome: unknown ? "unknown" : "not-dispatched",
-        error:
-          operation === "stop" && !dispatched && reason === "stale Claude turn"
-            ? "stale-Claude-revision"
-            : reason,
-        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
-      };
-      if (!unknown) measureClaudeSendStage("receiptMs", () => receipt.finish(result));
+      const result = claudeNativeFailureReceipt(id, requestId, this.bootId, value, error, {
+        dispatched,
+        nativeAccepted,
+        runnerUnknown: operation === "send" && current?.snapshot.status === "outcome-unknown",
+      });
+      if (result.controlOutcome === "not-dispatched")
+        measureClaudeSendStage("receiptMs", () => receipt.finish(result));
       if (rolledBackQuit) {
         const restored = await this.#live(id, true).catch(() => null);
         if (restored) this.publishLiveState(id, restored);

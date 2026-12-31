@@ -26,6 +26,8 @@ import {
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
 import { registerManagedRecordGuard } from "./managed/transition-write-sink";
+import type { EffectSourceCheck } from "./managed/effect-permission";
+import { stageEffectPermission } from "./managed/managed-write-epoch";
 import {
   LEAD_REPORT_SUBMIT_SCHEMA,
   writeLeadReportSubmitGate,
@@ -712,16 +714,16 @@ export class LeadRegistry {
     sessionId: string,
     fn: (lead: Lead) => T,
     deletedSessionId?: string,
-    assertSource?: () => void,
+    assertSource?: EffectSourceCheck,
   ): T {
     return this.#transaction(
       sessionId,
-      (lead) => {
+      (lead, database) => {
         if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-        assertSource?.();
+        if (assertSource) stageEffectPermission(database, assertSource);
         const value = fn(lead);
         lead.revision++;
-        return { lead, value, beforeCommit: assertSource };
+        return { lead, value };
       },
       deletedSessionId,
     );
@@ -735,10 +737,12 @@ export class LeadRegistry {
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
     roleDelivery?: WorkerRoleDelivery,
+    assertSource?: EffectSourceCheck,
   ): boolean {
     return this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      if (assertSource) stageEffectPermission(database, assertSource);
       const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source);
       if (source === "worker-send") {
         if (roleDelivery) lane.roleDelivery = roleDelivery;

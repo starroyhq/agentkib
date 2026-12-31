@@ -18,6 +18,7 @@ import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import { freezeQueuedProof } from "../../sessions/queue-private-evidence";
 import {
   serialQueuePrefix,
+  serialQueueCallerRefusal,
   type SerialQueuePreparation,
   type SerialQueueScope,
 } from "../../sessions/serial-queue-requests";
@@ -502,7 +503,15 @@ export class ClaudeHostStateStore {
 
   serialCommand(scope: SerialQueueScope, ...command: HostQueueCommand): Record<string, unknown> {
     assertSerialQueueScope(scope);
-    return this.#command(scope.key, command, scope);
+    try {
+      return this.#command(scope.key, command, scope);
+    } catch (error) {
+      if (command[0].operation !== "queue-add") throw error;
+      const refused = serialQueueCallerRefusal(error);
+      // The rejected write has rolled back; record only its original receipt.
+      command[2] = () => refused;
+      return this.#command(scope.key, command, scope);
+    }
   }
   #command(sessionId: string, command: HostQueueCommand, scope?: SerialQueueScope) {
     const currentBoot = hostQueueBoot(this.scheduling.currentSerialQueueBoot, scope, this.bootId);

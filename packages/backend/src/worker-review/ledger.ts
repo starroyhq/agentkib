@@ -1,5 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
+import type { EffectSourceCheck } from "../managed/effect-permission";
+import { stageEffectPermission } from "../managed/managed-write-epoch";
 import { withdrawWorkerQueue } from "../sessions/worker-queue-withdrawal";
 import type { Lane, Lead } from "../orchestration-registry";
 import type { WorkerReview } from "./model";
@@ -84,26 +86,28 @@ export class WorkerReviewLedger {
       .get();
   }
 
-  create(review: WorkerReview): boolean {
+  create(review: WorkerReview, assertSource?: EffectSourceCheck): boolean {
     if (review.finishedAt !== undefined) return false;
     return this.#write(() => {
-      const result = this.database
+      const insert = this.database
         .prepare(`INSERT INTO orchestration_worker_reviews (lead_id, exchange, revision, updated_at, record)
           SELECT ?, ?, ?, ?, ?
           WHERE EXISTS (SELECT 1 FROM orchestration_leads WHERE session_id = ?)
           AND (SELECT count(*) FROM orchestration_worker_reviews WHERE lead_id = ? AND finished_at IS NULL) < ?
-          ON CONFLICT (lead_id, exchange) DO NOTHING`)
-        .run(
-          review.leadId,
-          review.exchange,
-          review.revision,
-          review.updatedAt,
-          JSON.stringify(review),
-          review.leadId,
-          review.leadId,
-          MAX_ACTIVE_REVIEWS,
-        );
-      return Number(result.changes) === 1;
+          ON CONFLICT (lead_id, exchange) DO NOTHING`);
+      const record = JSON.stringify(review);
+      if (assertSource) stageEffectPermission(this.database, assertSource);
+      const written = insert.run(
+        review.leadId,
+        review.exchange,
+        review.revision,
+        review.updatedAt,
+        record,
+        review.leadId,
+        review.leadId,
+        MAX_ACTIVE_REVIEWS,
+      );
+      return Number(written.changes) === 1;
     });
   }
 

@@ -9,7 +9,7 @@ export type ClaudeWorkspaceWitness = {
   /** Recheck the captured physical source without acquiring another owner. */
   validate(): boolean;
   /** Check the captured generation and deadline without doing I/O. */
-  liveAt(now: number): boolean;
+  liveAt(now: number, monotonic?: number): boolean;
 };
 
 /** Retain the epoch of observed IDs, including after a binding disappears. */

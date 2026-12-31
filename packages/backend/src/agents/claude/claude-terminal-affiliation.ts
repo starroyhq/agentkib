@@ -1,3 +1,4 @@
+import { sampleEffectClock, type EffectClock } from "../../managed/effect-permission";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import path from "node:path";
@@ -9,7 +10,7 @@ import {
 } from "./claude-workspace-affiliation";
 
 const HEARTBEAT_MS = 35_000;
-type Lease = { leaseId: string; lastSeen: number };
+type Lease = { leaseId: string; lastSeen: number; lastSeenMonotonic?: number };
 type Source = {
   available(id: string): boolean;
   binding(id: string): TerminalBridgeBinding | undefined;
@@ -42,24 +43,35 @@ export class ClaudeTerminalAffiliation {
     this.#epochs.replacement(sessionId, this.#identity(sessionId))?.();
   }
 
-  #leaseCurrent(sessionId: string, lease: Lease, now: number): boolean {
+  #leaseCurrent(sessionId: string, lease: Lease, now: number, monotonic?: number): boolean {
     if (this.source.lease(sessionId) !== lease || this.#expired.has(lease)) return false;
-    if (now >= lease.lastSeen && now - lease.lastSeen <= HEARTBEAT_MS) return true;
+    if (
+      now >= lease.lastSeen &&
+      now - lease.lastSeen <= HEARTBEAT_MS &&
+      (monotonic === undefined ||
+        lease.lastSeenMonotonic === undefined ||
+        (monotonic >= lease.lastSeenMonotonic &&
+          monotonic - lease.lastSeenMonotonic <= HEARTBEAT_MS))
+    )
+      return true;
     this.#expired.add(lease);
     this.#epochs.renewLease(sessionId);
     return false;
   }
 
-  holdsLease(sessionId: string): boolean {
+  holdsLease(sessionId: string, clock: EffectClock = sampleEffectClock()): boolean {
     const lease = this.source.lease(sessionId);
-    return !!lease && this.#leaseCurrent(sessionId, lease, Date.now());
+    return !!lease && this.#leaseCurrent(sessionId, lease, clock.wall, clock.monotonic);
   }
 
   heartbeat(sessionId: string, lease: Lease): boolean {
     if (this.source.lease(sessionId) !== lease) return false;
-    const now = Date.now();
+    const clock = sampleEffectClock();
     // Late receipts can still settle against this connection without renewing its lease.
-    if (this.#leaseCurrent(sessionId, lease, now)) lease.lastSeen = now;
+    if (this.#leaseCurrent(sessionId, lease, clock.wall, clock.monotonic)) {
+      lease.lastSeen = clock.wall;
+      lease.lastSeenMonotonic = clock.monotonic;
+    }
     return true;
   }
 
@@ -109,8 +121,11 @@ export class ClaudeTerminalAffiliation {
       };
     }
     const lease = this.source.lease(sessionId);
-    if (!lease || !this.#leaseCurrent(sessionId, lease, Date.now())) return;
+    const clock = sampleEffectClock();
+    if (!lease || !this.#leaseCurrent(sessionId, lease, clock.wall, clock.monotonic)) return;
     const deadline = lease.lastSeen + HEARTBEAT_MS;
+    const monotonicDeadline =
+      lease.lastSeenMonotonic === undefined ? Infinity : lease.lastSeenMonotonic + HEARTBEAT_MS;
     const broker = this.#verifiedBroker();
     if (!broker) return;
     const workspace = this.#registeredWorkspace(row);
@@ -136,7 +151,11 @@ export class ClaudeTerminalAffiliation {
         this.#epochs.renewLease(sessionId);
         return false;
       },
-      liveAt: (now) => current() && this.#leaseCurrent(sessionId, lease, now) && now <= deadline,
+      liveAt: (now, monotonic) =>
+        current() &&
+        this.#leaseCurrent(sessionId, lease, now, monotonic) &&
+        now <= deadline &&
+        (monotonic === undefined || monotonic <= monotonicDeadline),
     };
   };
 

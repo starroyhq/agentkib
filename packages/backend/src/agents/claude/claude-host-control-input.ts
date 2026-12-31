@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { mapEffectRejection, type EffectSourceCheck } from "../../managed/effect-permission";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
@@ -142,25 +143,20 @@ export class ClaudeWorkerSourceRefused extends ClaudeUndispatchedError {
 
 export function claudeWorkerDispatchInput(
   value: Record<string, unknown>,
-  beforeDispatch: () => void,
+  beforeDispatch: EffectSourceCheck,
 ) {
   return {
     ...value,
-    [workerDispatch]: () => {
-      try {
-        beforeDispatch();
-      } catch (error) {
-        if (error instanceof LeadCallerAbandonedError) throw new ClaudeWorkerSourceRefused(error);
-        throw error;
-      }
-    },
+    [workerDispatch]: mapEffectRejection(beforeDispatch, (error) =>
+      error instanceof LeadCallerAbandonedError ? new ClaudeWorkerSourceRefused(error) : error,
+    ),
   };
 }
 
 export function claudeWorkerDispatchCheck(
   value: Record<string, unknown>,
-): (() => void) | undefined {
-  return (value as { [workerDispatch]?: () => void })[workerDispatch];
+): EffectSourceCheck | undefined {
+  return (value as { [workerDispatch]?: EffectSourceCheck })[workerDispatch];
 }
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
@@ -225,7 +221,6 @@ export function appendClaudeQueuedInput(
   validateClaudeContent(input);
   const deviceId = value.deviceId as string;
   assertClaudeCommandAllowed(input, deviceId, commands);
-  claudeWorkerDispatchCheck(value)?.();
   const originRequestId = value.requestId as string;
   const queuedSubmission = appendSessionQueueInput(
     host,
@@ -244,7 +239,7 @@ export function appendClaudeQueuedInput(
       input,
       requiresAttachments: Array.isArray(value.input),
     },
-    "queue-storage-limit",
+    { storageLimitReason: "queue-storage-limit", source: claudeWorkerDispatchCheck(value) },
   );
   if (
     isClaudeWorkerControl(value) &&
@@ -260,15 +255,46 @@ export function appendClaudeQueuedInput(
   return { completed: false, queuedSubmission };
 }
 
+export function claudeNativeFailureReceipt(
+  sessionId: string,
+  requestId: string,
+  runtimeBootId: string,
+  value: Record<string, unknown>,
+  error: unknown,
+  state: { nativeAccepted: boolean; dispatched: boolean; runnerUnknown: boolean },
+) {
+  const reason = error instanceof Error ? error.message : String(error);
+  const unknown =
+    state.nativeAccepted ||
+    reason === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed ||
+    (state.dispatched && !(error instanceof ClaudeWorkerSourceRefused)) ||
+    (state.runnerUnknown && !(error instanceof ClaudeUndispatchedError));
+  return {
+    accepted: false,
+    completed: false,
+    requestId,
+    sessionId,
+    runtimeBootId,
+    controlOutcome: unknown ? "unknown" : "not-dispatched",
+    error:
+      value.operation === "stop" && !state.dispatched && reason === "stale Claude turn"
+        ? "stale-Claude-revision"
+        : reason,
+    ...(error instanceof ClaudeWorkerSourceRefused && { reason: error.reason }),
+    ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
+  };
+}
+
 export function claudeNativeDispatch(
   dataDir: string,
   sessionId: string,
   value: Record<string, unknown>,
-  dispatch: () => void,
+  dispatch: (source?: EffectSourceCheck) => void,
 ) {
   const worker = isClaudeWorkerControl(value);
-  const beforeDispatch = claudeWorkerDispatchCheck(value);
-  if (!worker && !beforeDispatch) return dispatch;
+  const check = claudeWorkerDispatchCheck(value);
+  const source = value.operation === "send" || value.operation === "steer" ? check : undefined;
+  if (!worker && !check) return () => dispatch();
   return () => {
     if (worker)
       assertClaudeWorkerTaskWrite(
@@ -278,8 +304,8 @@ export function claudeNativeDispatch(
         value.deviceId,
         value.operation === "send",
       );
-    beforeDispatch?.();
-    dispatch();
+    if (!source) check?.();
+    dispatch(source);
   };
 }
 

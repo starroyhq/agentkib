@@ -163,6 +163,29 @@ describe("Codex app-server dispatch cleanup", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([false, true])(
+    "rechecks the source after dispatch recording (expired=%s)",
+    async (expired) => {
+      const f = await fixture();
+      const dispatch = vi.fn(() => {
+        vi.setSystemTime(expired ? 35_001 : 35_000);
+      });
+      vi.setSystemTime(34_990);
+      const result = f.session.request("turn/start", {}, dispatch, undefined, (clock) => {
+        if (clock!.wall > 35_000) throw new Error("lead-unavailable");
+      });
+      if (expired) {
+        await expect.soft(result).rejects.toThrow("lead-unavailable");
+        expect(f.frames).toEqual([]);
+      } else {
+        await expect(result).resolves.toEqual({ accepted: true });
+        expect(f.frames).toMatchObject([{ method: "turn/start" }]);
+      }
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("still rejects a dispatched request at the native response timeout", async () => {
     const f = await fixture();
     f.setRespond(false);

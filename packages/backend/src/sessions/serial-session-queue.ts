@@ -2,7 +2,6 @@ import {
   controlRequest,
   refusal,
   scheduleRequest,
-  serialQueueCallerRefusal,
   serialQueueKey,
   serialQueueReorder,
   serialQueueExecutionModes as executionModes,
@@ -81,6 +80,7 @@ import {
   type PersonalSendAdmission,
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import { messageText } from "../session-events";
 import { readyForSerialSend, requiresAcpQueue } from "./serial-send-replan";
 import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
@@ -621,6 +621,7 @@ export class SerialSessionQueue {
     blocksQueueAdd?: (sessionId: string) => boolean,
     assertEnqueue?: () => void,
     nativeReorderPrefix?: readonly string[] | null,
+    beforeAppend?: EffectSourceCheck,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
     const beforeQueueWithdrawal =
@@ -734,8 +735,7 @@ export class SerialSessionQueue {
             request,
             codex ? "native-app" : acpAdd ? "acp" : structured ? "structured" : "text",
           );
-          const noCaller = serialQueueCallerRefusal(assertEnqueue);
-          if (noCaller) return noCaller;
+          assertEnqueue?.();
           if (acpAdd) this.#verifyQueuedUploads(scope.sessionId, request, input);
           const id = randomUUID();
           const item: ClaudeHostWork = {
@@ -768,7 +768,7 @@ export class SerialSessionQueue {
           }
           this.#assertLive(scope, live, request.expectedRevision);
           const insertion = { ...request, currentRuntimeBootId };
-          if (!authorizeQueueInsertion(database, state, insertion, item))
+          if (!authorizeQueueInsertion(database, state, insertion, item, false, beforeAppend))
             return refusal(REMOTE_ERROR_CODES.invalidInput);
           state.work.push(item);
           addedItemId = item.id; // Compatibility: Ordinary non-delegated queue admissions do not require dispatch-card mapping.

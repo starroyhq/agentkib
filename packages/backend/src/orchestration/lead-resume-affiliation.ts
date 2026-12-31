@@ -74,7 +74,7 @@ export type LeadAffiliationProof = {
   workspaceId: string;
   stamp: string;
   validateSources(): boolean;
-  sourcesLiveAt(now: number): boolean;
+  sourcesLiveAt(now: number, monotonic?: number): boolean;
 };
 
 function affiliationStamp({ agent, workspaceId, dependencies }: Affiliation) {
@@ -358,8 +358,11 @@ export class LeadResumeAffiliations {
           return false;
         }
       },
-      sourcesLiveAt: (now) =>
-        sources.every(({ managed, terminal }) => managed.liveAt(now) && terminal.liveAt(now)),
+      sourcesLiveAt: (now, monotonic) =>
+        sources.every(
+          ({ managed, terminal }) =>
+            managed.liveAt(now, monotonic) && terminal.liveAt(now, monotonic),
+        ),
     };
   }
 }

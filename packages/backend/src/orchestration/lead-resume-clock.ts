@@ -1,6 +1,7 @@
+import { sampleEffectClock, type EffectClock } from "../managed/effect-permission";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 
-export type LeadResumeClockSample = Readonly<{ wall: number; monotonic: number }>;
+export type LeadResumeClockSample = EffectClock;
 
 export type PairedLeadResumeTime = {
   epoch: string;
@@ -9,10 +10,7 @@ export type PairedLeadResumeTime = {
   received?: LeadResumeClockSample;
 };
 
-export function sampleLeadResumeClock(): LeadResumeClockSample {
-  const monotonic = performance.now();
-  return { wall: Date.now(), monotonic };
-}
+export const sampleLeadResumeClock = sampleEffectClock;
 
 function monotonicDeadline(deadline: number, sample: LeadResumeClockSample): number {
   return sample.monotonic + (deadline - sample.wall);

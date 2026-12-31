@@ -1,3 +1,4 @@
+import type { EffectClock, EffectSourceCheck } from "../managed/effect-permission";
 import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
 import type { ServerResponse } from "node:http";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -7,19 +8,21 @@ import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../local-runtime-trace";
 /** In-process evidence for the synchronous native write fence. */
 export type LeadCallerWait = {
   abandoned(): boolean;
-  assertWaiting(): void;
+  assertWaiting: EffectSourceCheck;
   /** Additional transport authority, when dispatch depends on a live source lease. */
-  assertSource?(): void;
+  assertSource?: EffectSourceCheck;
   settle(): void;
 };
 
-export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWait {
+export function createLeadCallerWait(
+  isAbandoned?: (clock?: EffectClock) => boolean,
+): LeadCallerWait {
   const started = performance.now();
-  const abandoned = () => isAbandoned?.() === true;
+  const abandoned = (clock?: EffectClock) => isAbandoned?.(clock) === true;
   return {
     abandoned,
-    assertWaiting() {
-      if (!abandoned()) return;
+    assertWaiting(clock) {
+      if (!abandoned(clock)) return;
       recordLocalRuntimeTrace({
         kind: "request",
         method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -39,7 +42,7 @@ export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWai
 
 function leadCallerWaitForResponse(
   response: ServerResponse,
-  stillAuthorized?: () => boolean,
+  stillAuthorized?: (clock?: EffectClock) => boolean,
 ): LeadCallerWait {
   let disconnected = response.destroyed && !response.writableFinished;
   const onClose = () => {
@@ -47,7 +50,9 @@ function leadCallerWaitForResponse(
   };
   response.once("close", onClose);
   let detach: (() => void) | undefined = () => response.off("close", onClose);
-  const callerWait = createLeadCallerWait(() => disconnected || stillAuthorized?.() === false);
+  const callerWait = createLeadCallerWait(
+    (clock) => disconnected || stillAuthorized?.(clock) === false,
+  );
   return {
     ...callerWait,
     ...(stillAuthorized && { assertSource: callerWait.assertWaiting }),
@@ -73,7 +78,7 @@ async function withLeadCallerWait<T>(
 export function withLeadCallerWaitForResponse<T>(
   response: ServerResponse,
   action: (wait: LeadCallerWait) => Promise<T>,
-  stillAuthorized?: () => boolean,
+  stillAuthorized?: (clock?: EffectClock) => boolean,
 ): Promise<T> {
   return withLeadCallerWait(leadCallerWaitForResponse(response, stillAuthorized), action);
 }

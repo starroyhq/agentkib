@@ -6,7 +6,6 @@ import {
 import { mutateLeadReport } from "./orchestration/lead-report-commit";
 import {
   needsColdCodexProof,
-  recoverCodexLeadQuota,
   retainColdQuotaPause,
   type LeadUsageHold,
 } from "./orchestration/codex-quota-recovery";
@@ -14,6 +13,7 @@ import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
+import { withEffectPreparation } from "./managed/effect-permission";
 import {
   readActiveWorkerSnapshot,
   type ActiveWorkerSnapshot,
@@ -27,6 +27,7 @@ import {
   usesScopedWorkerRead,
 } from "./orchestration/worker-reads";
 import type { LeadCallerWait } from "./orchestration/caller-wait";
+import { LeadCallerAbandonedError } from "./orchestration/lead-caller-abandoned";
 export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
 import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
@@ -145,6 +146,12 @@ import { rememberWorkerReport } from "./worker-report-ledger";
 import { createLiveReportDetailsAppender } from "./orchestration/lead-report-live-details";
 import { findDeferredCodexAssignment } from "./orchestration/deferred-codex-assignment";
 import { readyReportKeysByLane, type reportKeyWriter } from "./orchestration-report-keys";
+import {
+  LeadUsageCycles,
+  type TerminalUsageObservation,
+  type UsageReadiness,
+  type UsageRecovery,
+} from "./orchestration/lead-usage-cycles";
 import { WorkerQuotaReports } from "./orchestration/worker-quota-reports";
 import { superviseWorker } from "./orchestration/worker-supervision-state";
 import {
@@ -334,8 +341,7 @@ export class OrchestrationService {
   #reportTransfers?: LeadReportTransfers;
   #dispatches: WorkerDispatchLedger;
   #reservingReportTurn = new Set<string>();
-  #readyUsageHolds = new Map<string, boolean>();
-  #endedUsageHolds = new Set<string>();
+  #usageCycles: LeadUsageCycles;
   #workerRestarts = new Set<string>();
   #closed = false;
   #catchUp: ReturnType<typeof setInterval> | undefined;
@@ -370,6 +376,7 @@ export class OrchestrationService {
     ) => boolean = () => false,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
+    this.#usageCycles = new LeadUsageCycles(this.registry);
     this.#workspaceRefusal = workerWorkspaceMismatchForLaneHost(lanes, bootId);
     this.workerAdmission = new WorkerAdmissionObservation(this.registry, lanes, () => {
       void (this.#catchingUp ?? Promise.resolve())
@@ -404,7 +411,9 @@ export class OrchestrationService {
       },
       (id) => this.#kickReports(id),
       (lead, keys, report) => this.#appendLiveReportDetails(lead, keys, report),
-      (lead) => this.#sortAvailableUsageReports(lead),
+      (lead) => {
+        if (this.#usageCycles.ready(lead.sessionId)) this.#sortUsageReports(lead);
+      },
     );
     this.#notifications = new OrchestrationNotifications({
       leads: () => this.registry.list(),
@@ -740,8 +749,7 @@ export class OrchestrationService {
 
   async #clearLeadState(sessionId: string) {
     this.#leadUsageHolds.delete(sessionId);
-    this.#readyUsageHolds.delete(sessionId);
-    this.#endedUsageHolds.delete(sessionId);
+    this.#usageCycles.remove(sessionId);
     this.#reportWake.schedule(sessionId);
     this.#notifications.remove(sessionId);
     this.workerAdmission.reset(sessionId);
@@ -845,8 +853,7 @@ export class OrchestrationService {
     if (reason !== "usage-limit") {
       if (this.#leadUsageHolds.get(sessionId)?.coldUntil === undefined)
         this.#leadUsageHolds.delete(sessionId);
-      this.#readyUsageHolds.delete(sessionId);
-      this.#endedUsageHolds.delete(sessionId);
+      this.#usageCycles.invalidate(sessionId);
     }
     return paused;
   }
@@ -919,12 +926,14 @@ export class OrchestrationService {
         )
       : update();
     this.#leadUsageHolds.delete(sessionId);
-    this.#readyUsageHolds.delete(sessionId);
-    this.#endedUsageHolds.delete(sessionId);
+    this.#usageCycles.invalidate(sessionId);
     this.workerAdmission.reset(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
-    if (recheckQuota) void this.#checkReportRecovery(sessionId).catch(() => undefined);
-    else this.#kickReports(sessionId, Date.now(), true, true);
+    if (recheckQuota)
+      void this.#checkReportRecovery(sessionId, this.#usageCycles.peekEnded(sessionId)).catch(
+        () => undefined,
+      );
+    else this.#kickReports(sessionId, Date.now(), true);
     this.#kickReviews();
     return committed ?? this.registry.get(sessionId)!;
   }
@@ -958,66 +967,49 @@ export class OrchestrationService {
     );
   }
 
+  terminalUsageObserved(sessionId: string, source: TerminalUsageObservation) {
+    if (this.#closed || !source.current()) return;
+    this.#usageCycles.observe(sessionId, source);
+    if (source.recovered) return this.limitEnded(sessionId, source);
+    if (!source.paused) return;
+    const lead = this.registry.observeLead(sessionId);
+    if (lead && !lead.paused) this.pause(sessionId, "usage-limit");
+  }
+
   /** Release eligible reports and resume collaboration after a native quota update. */
-  limitEnded(sessionId: string): Promise<void> | void {
+  limitEnded(sessionId: string, source?: TerminalUsageObservation): Promise<void> | void {
     const owner = this.registry.leadOfLane(sessionId);
-    if (owner) {
+    if (owner && !source) {
       const sample = this.#workerSamples.get(owner.lane.id);
       if (sample) sample.quotaEnded = true;
       this.#quotaReports.end(this.registry, owner);
       this.#kickReviews();
     }
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
-      this.#releaseUsageHold(sessionId, Date.now());
+      if (!source && !this.#usageCycles.hasTerminal(sessionId))
+        this.#kickReports(sessionId, Date.now(), false, true);
       return;
     }
-    // Native catch-up can discover earlier completions that were missed during the hold.
-    this.#endedUsageHolds.add(sessionId);
-    return this.catchUp().catch(() => undefined);
+    return this.#usageCycles
+      .scanEnded(sessionId, source, () => this.catchUp())
+      .catch(() => undefined);
   }
 
   #leadNeedsUser(sessionId: string): boolean {
     return this.#leadUsageHolds.get(sessionId)?.needsUser === true;
   }
 
-  async #checkReportRecovery(sessionId: string): Promise<void> {
-    const current = this.registry.get(sessionId);
-    void this.#reportTransfers?.recheck(current).catch(() => undefined);
-    if (current?.reason !== "usage-limit") return;
-    const hold = this.#leadUsageHolds.get(sessionId);
-    if (
-      this.#endedUsageHolds.delete(sessionId) &&
-      !needsColdCodexProof(this.lanes, sessionId, hold)
-    ) {
-      this.#releaseUsageHold(sessionId, Date.now());
-      return;
-    }
-    const live = await this.#state(sessionId);
-    if (this.#closed || this.#leadUsageHolds.get(sessionId) !== hold) return;
-    if (live?.executionMode === "dsh-follower") {
-      const ready = live.sendEnabled === true || live.queueEnabled === true;
-      if (
-        ready &&
-        live.status !== "unsupported" &&
-        live.status !== "outcome-unknown" &&
-        (live.usageLimit === null || hold?.resumeWhen === "native-ready")
-      )
-        this.#releaseUsageHold(sessionId, Date.now(), hold?.resumeWhen === "native-ready");
-      return;
-    }
-    if (
-      live?.executionMode === "claude-follower" &&
-      live.terminalSend === true &&
-      live.leadReportsPaused === false &&
-      live.status !== "unsupported" &&
-      live.status !== "outcome-unknown"
-    ) {
-      this.#releaseUsageHold(sessionId, Date.now());
-      return;
-    }
-    if (!(await recoverCodexLeadQuota(this, current, live, this.#leadUsageHolds))) return;
-    if (!this.#closed && !this.leadLimited(sessionId))
-      this.#releaseUsageHold(sessionId, Date.now());
+  #checkReportRecovery(id: string, recovery: UsageRecovery | undefined): Promise<void> {
+    const lead = this.registry.get(id);
+    void this.#reportTransfers?.recheck(lead).catch(() => undefined);
+    return this.#usageCycles.checkRecovery(
+      lead,
+      recovery,
+      this,
+      this.#leadUsageHolds,
+      () => this.#state(id),
+      (proof, manual) => this.#releaseUsageHold(id, proof, manual),
+    );
   }
 
   /**
@@ -1343,7 +1335,8 @@ export class OrchestrationService {
         isUpgradeInterruption: (id, turnId) => this.isUpgradeInterruption(id, turnId),
         supervise: (...args) => this.#supervise(...args),
         report: (id, reports, at) => this.#reportBatch(id, reports, at),
-        checkReportRecovery: (id) => this.#checkReportRecovery(id),
+        usageRecovery: (id) => this.#usageCycles.peekEnded(id),
+        checkReportRecovery: (id, cycle) => this.#checkReportRecovery(id, cycle),
         maybeAutoAdoptTerminalLead: (lead, observations) =>
           this.#maybeAutoAdoptTerminalLead(lead, observations),
         kickReports: (id, at) => this.#kickReports(id, at),
@@ -1638,7 +1631,7 @@ export class OrchestrationService {
         records.forEach(({ laneId, key }, index) =>
           addLeadRecord(lead, "report", laneId, batchIds[index] ?? null, key),
         );
-        if (parts.length) this.#sortAvailableUsageReports(lead);
+        if (parts.length && this.#usageCycles.ready(leadId, database)) this.#sortUsageReports(lead);
         return parts.length;
       });
     } catch (error) {
@@ -1652,17 +1645,12 @@ export class OrchestrationService {
     }
   }
 
-  #releaseUsageHold(leadId: string, now: number, allowManualUsage = false): void {
-    if (!this.#enabledLead(leadId)) return;
-    if (this.registry.get(leadId)?.reason === "usage-limit") {
-      this.registry.update(leadId, (lead) => this.#sortUsageReports(lead));
-      this.#readyUsageHolds.set(leadId, allowManualUsage);
-    }
-    this.#kickReports(leadId, now, allowManualUsage, true);
-  }
-  #sortAvailableUsageReports(lead: Lead): void {
-    if (lead.reason === "usage-limit" && this.#readyUsageHolds.has(lead.sessionId))
-      this.#sortUsageReports(lead);
+  #releaseUsageHold(id: string, proof: UsageRecovery, allowManualUsage = false): void {
+    if (this.#closed || !this.#enabledLead(id)) return;
+    const ready = this.#usageCycles.allow(proof, allowManualUsage, (lead) =>
+      this.#sortUsageReports(lead),
+    );
+    if (ready && this.#usageCycles.ready(id) === ready) this.#kickReports(id);
   }
   #sortUsageReports(lead: Lead): void {
     orderLeadReportDraft(
@@ -1681,21 +1669,10 @@ export class OrchestrationService {
     );
   }
 
-  #finishUsageHold(leadId: string): void {
-    if (
-      !this.#readyUsageHolds.delete(leadId) ||
-      this.registry.get(leadId)?.reason !== "usage-limit"
-    )
+  #finishUsageHold(id: string, ready: UsageReadiness | undefined): void {
+    if (!this.#usageCycles.finish(id, ready, (lead, entry) => this.#enabledReport(lead, entry)))
       return;
-    this.registry.update(leadId, (lead) => {
-      lead.paused = false;
-      lead.reason = null;
-      mutateLeadReport(lead, "resume", () =>
-        queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
-      );
-      addLeadRecord(lead, "resume", null, null, "usage-limit-reset");
-    });
-    this.#leadUsageHolds.delete(leadId);
+    this.#leadUsageHolds.delete(id);
     this.delegationChanged();
   }
 
@@ -1713,7 +1690,7 @@ export class OrchestrationService {
     registry: (id) => (!this.#closed && this.#enabledLead(id) ? this.registry : undefined),
     enabled: (lead, report) =>
       this.#enabledReport(lead, report) && this.#assignedReport(lead, report),
-    ready: (id) => this.#readyUsageHolds.has(id),
+    ready: (id, database) => !!this.#usageCycles.ready(id, database),
     wake: (id) => this.#kickReports(id),
   });
 
@@ -1721,28 +1698,34 @@ export class OrchestrationService {
     leadId: string,
     now = Date.now(),
     allowManualUsage = false,
-    usageReady = false,
+    retryUsageReports = allowManualUsage,
   ): void {
     if (this.#closed || this.#reportPumps.busy(leadId) || !this.#enabledLead(leadId)) return;
     const lead = this.registry.get(leadId);
     if (!lead || lead.reason === "authorization-changed") return;
+    const ready = this.#usageCycles.ready(leadId);
     if (!lead.reportDeliveries?.some((report) => this.#enabledReport(lead, report)))
-      return this.#finishUsageHold(leadId);
+      return this.#finishUsageHold(leadId, ready);
     this.#reportPumps.start(leadId);
-    void this.#drainReports(leadId, now, allowManualUsage, usageReady).catch(() => undefined);
+    void this.#drainReports(leadId, now, allowManualUsage, ready, retryUsageReports).catch(
+      () => undefined,
+    );
   }
 
   async #drainReports(
     leadId: string,
     now: number,
     allowManualUsage: boolean,
-    usageReady: boolean,
+    ready: UsageReadiness | undefined,
+    retryUsageReports: boolean,
   ): Promise<void> {
+    const currentRecovery = () => !!ready && this.#usageCycles.ready(leadId) === ready;
     try {
       while (!this.#closed && !this.#reportPumps.transferring(leadId)) {
         if (!this.#enabledLead(leadId)) return;
         const lead = this.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed") return;
+        if (ready && !currentRecovery()) return;
         const nowAt = Math.max(now, Date.now());
         const window = nextReportWindow(lead);
         if (window !== undefined && window <= nowAt) {
@@ -1759,18 +1742,18 @@ export class OrchestrationService {
         this.#reportWake.schedule(leadId, window);
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
-          usageReady: usageReady || this.#readyUsageHolds.has(leadId),
-          regular: leadReportPauseAllows(lead, {}, this.#readyUsageHolds.has(leadId)),
+          usageReady: !!ready || retryUsageReports,
+          regular: leadReportPauseAllows(lead, {}, !!ready),
           enabled: (entry) => this.#enabledReport(lead, entry),
           upgrading: (lane) =>
             this.isUpgradeDispatching(lane.sessionId, { leadId, laneId: lane.id }),
         });
-        if (!report) return this.#finishUsageHold(leadId);
+        if (!report) return this.#finishUsageHold(leadId, ready);
         const started = performance.now();
         let currentReport = report;
         const briefing = report.kind === "lead-briefing";
         const allowed = (current: Lead) =>
-          leadReportPauseAllows(current, currentReport, this.#readyUsageHolds.has(leadId)) &&
+          leadReportPauseAllows(current, currentReport, currentRecovery()) &&
           (briefing || this.#assignedReport(current, currentReport));
         if (!allowed(lead)) {
           if (!report.quitLaneId) {
@@ -1803,7 +1786,8 @@ export class OrchestrationService {
         const usageHold = () =>
           leadReportUsageHold(
             this.leadLimited(leadId),
-            allowManualUsage || this.#readyUsageHolds.get(leadId),
+            (allowManualUsage && !this.registry.pauseReason(leadId)) ||
+              (currentRecovery() && ready?.allowManualUsage),
           );
         const canSend = () => {
           const current = this.registry.get(leadId);
@@ -1811,6 +1795,7 @@ export class OrchestrationService {
             this.#closed ||
             !this.#enabledLead(leadId) ||
             !current ||
+            (ready && !currentRecovery()) ||
             !this.registry.ownsReportVersion(lead, currentReport, undefined, true) ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
@@ -1824,7 +1809,7 @@ export class OrchestrationService {
         try {
           const hold = usageHold();
           if (hold) {
-            this.#readyUsageHolds.delete(leadId);
+            this.#usageCycles.forgetReady(leadId, ready);
             const resumeWhen = hold.resumeWhen;
             const needsUser = resumeWhen === "user";
             const failure = reportFailure(hold);
@@ -1839,7 +1824,7 @@ export class OrchestrationService {
           }
         } catch (error) {
           this.#delayReport(lead, report, now, started, reportFailure(error, "availability"));
-          return this.#finishUsageHold(leadId);
+          return this.#finishUsageHold(leadId, ready);
         }
         let attempt: ReturnType<LeadRegistry["beginReportAttempt"]>;
         let attemptedReport = report;
@@ -1881,10 +1866,11 @@ export class OrchestrationService {
           if (!this.registry.ownsReportVersion(lead, attemptedReport)) return;
           if (attempt?.fresh && error instanceof LeadReportNotDispatched)
             this.registry.noteReportRefusal(attemptedReport, attempt.refusal(error));
+          if (ready && !currentRecovery()) return;
           const failure = reportFailure(error);
           this.#delayReport(lead, attemptedReport, now, started, failure);
           if (error instanceof LeadReportUsageLimit) {
-            this.#readyUsageHolds.delete(leadId);
+            this.#usageCycles.forgetReady(leadId, ready);
             if (!report.quitLaneId && !this.registry.get(leadId)?.paused) {
               this.pause(leadId, "usage-limit");
               this.#leadUsageHolds.set(leadId, {
@@ -1895,13 +1881,15 @@ export class OrchestrationService {
             }
             return;
           }
-          this.#finishUsageHold(leadId);
+          this.#finishUsageHold(leadId, ready);
         } finally {
           this.#reservingReportTurn.delete(leadId);
         }
       }
     } finally {
       this.#reportPumps.finish(leadId);
+      const next = this.#usageCycles.ready(leadId);
+      if (next && next !== ready) this.#kickReports(leadId);
     }
   }
 
@@ -2086,7 +2074,7 @@ export class OrchestrationService {
     this.#reportWake.clear();
     this.#notifications.clear();
     this.workerAdmission.clear();
-    this.#endedUsageHolds.clear();
+    this.#usageCycles.clear();
     await this.#endpoints.close();
   }
   // ---- tools -------------------------------------------------------------------------------
@@ -2135,7 +2123,12 @@ export class OrchestrationService {
       switch (name) {
         case "worker_review": {
           const call = async () =>
-            this.#reviews.tool(lead, input, (worker) => this.#lane(lead, { worker }));
+            this.#reviews.tool(
+              lead,
+              input,
+              (worker) => this.#lane(lead, { worker }),
+              options.callerWait?.assertSource,
+            );
           if (!mutating) return this.#authorizedWorkerRead(lead, name, call);
           const result = await call();
           if (!result.isError) this.#kickReviews();
@@ -2536,18 +2529,28 @@ export class OrchestrationService {
       this.registry.dataDir,
       receiptRequest,
       async () => {
-        const remember = this.#dispatches.registerTask(
-          lead,
-          assigned,
-          receiptRequest,
-          title,
-          body.length,
-          delivery,
-          review ? revalidate : undefined,
-          this.lanes.acpWorkerRuntimeBootId,
-        );
-        if (!remember) return workerTaskRegistrationFailure;
-        if (!resumeWait) remember();
+        let remember: ReturnType<WorkerDispatchLedger["registerTask"]>;
+        try {
+          remember = this.#dispatches.registerTask(
+            lead,
+            assigned,
+            receiptRequest,
+            title,
+            body.length,
+            delivery,
+            review ? revalidate : undefined,
+            this.lanes.acpWorkerRuntimeBootId,
+            beforeDispatch,
+          );
+          if (!remember) return workerTaskRegistrationFailure;
+          beforeDispatch?.();
+          if (!resumeWait) remember();
+          beforeDispatch?.();
+        } catch (error) {
+          if (error instanceof LeadCallerAbandonedError)
+            return { ...workerTaskRegistrationFailure, reason: error.reason };
+          throw error;
+        }
         if (defer)
           return defer.call(
             this.lanes,
@@ -2561,10 +2564,12 @@ export class OrchestrationService {
         if (intent) return this.lanes.control(request, intent, undefined, beforeDispatch);
         if (operation === "send" && queuesFollowupsOnly)
           return remember.dispatch(() =>
-            this.lanes.control(request, undefined, undefined, () => {
-              revalidate();
-              beforeDispatch?.();
-            }),
+            this.lanes.control(
+              request,
+              undefined,
+              undefined,
+              withEffectPreparation(revalidate, beforeDispatch),
+            ),
           );
         return beforeDispatch
           ? this.lanes.control(request, undefined, undefined, beforeDispatch)

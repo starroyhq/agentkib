@@ -1,3 +1,5 @@
+import type { EffectClock } from "../../managed/effect-permission";
+import type { TerminalUsageObservation } from "../../orchestration/lead-usage-cycles";
 import type { TerminalReportSubmissionAuthority } from "./claude-bridge-report-submit";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
@@ -41,6 +43,7 @@ export interface BridgeLead {
   paused?(sessionId: string): string | null;
   reportUnconfirmed?(sessionId: string, reportIds: readonly string[]): void;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  reportUsageObserved?(sessionId: string, source: TerminalUsageObservation): void | Promise<void>;
   ownedReportIds?(sessionId: string): ReadonlySet<string>;
   drainReturnedReports?(
     sessionId: string,
@@ -68,7 +71,7 @@ export async function callClaudeBridgeLead(
     value: unknown;
     response: ServerResponse;
     reply(status: number, value: unknown): void;
-    current(): boolean;
+    current(clock?: EffectClock): boolean;
   },
 ) {
   const input = bridgeLeadCallSchema.parse(value);

@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { once } from "node:events";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   DSH_BRIDGE_PATHS,
   DSH_BRIDGE_PLUGIN_VERSION,
@@ -78,6 +78,9 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { WorkerAdmissionObservation } from "../../../packages/backend/src/orchestration/worker-admission-observation";
+import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
@@ -4145,7 +4148,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     it
       .skipIf(process.platform !== "darwin")
-      .each(["at deadline", "expired", "clock rollback"] as const)(
+      .each([
+        "at deadline",
+        "expired",
+        "clock rollback",
+        "at deadline after lookup",
+        "expired after lookup",
+      ] as const)(
       "settles the Claude managed queue and retains the upstream terminal refusal: %s",
       async (mode) => {
         const start = Date.now();
@@ -4184,7 +4193,45 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             name: "worker_send",
             input: { worker: "worker-1", text: "Claude queued follow-up", mode: "queue" },
           });
-          const accepts = mode === "at deadline";
+          const accepts = mode === "at deadline" || mode === "at deadline after lookup";
+          const afterLookup =
+            mode === "at deadline after lookup" || mode === "expired after lookup";
+          let lookupReached = false;
+          let stagedQueueRows = 0;
+          if (afterLookup) {
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              if (
+                /^(?:INSERT INTO|UPDATE) claude_host_states/.test(this.sourceSQL) &&
+                args.some(
+                  (value) => typeof value === "string" && value.includes("Claude queued follow-up"),
+                )
+              )
+                stagedQueueRows += Number(result.changes);
+              return result;
+            });
+          }
+          if (afterLookup) {
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  !lookupReached &&
+                  sql === "SELECT 1 FROM managed_commands WHERE request_id=?" &&
+                  new Error().stack?.includes("authorizeQueueInsertion")
+                ) {
+                  lookupReached = true;
+                  clock.mockReturnValue(start + (accepts ? 35_000 : 35_001));
+                }
+                return statement;
+              },
+            );
+          }
           try {
             await expect(
               Promise.race([
@@ -4192,13 +4239,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 pending.then(() => "early reply"),
               ]),
             ).resolves.toBe("host entry");
-            clock.mockReturnValue(start + (accepts ? 35_000 : 35_001));
-            expect(await terminal.local("bridge-status")).toMatchObject({ connected: accepts });
+            clock.mockReturnValue(start + (afterLookup ? 34_990 : accepts ? 35_000 : 35_001));
+            expect(await terminal.local("bridge-status")).toMatchObject({
+              connected: afterLookup || accepts,
+            });
             if (mode === "clock rollback") clock.mockReturnValue(start + 34_990);
           } finally {
             proceed.resolve();
           }
           const reply = JSON.parse((await pending).text);
+          if (afterLookup) {
+            expect.soft(lookupReached).toBe(true);
+            expect.soft(stagedQueueRows > 0).toBe(accepts);
+          }
           const receipt = readControlReceipt(data, {
             requestId: reply.requestId,
             deviceId: "agentkib-local-owner",
@@ -4358,6 +4411,409 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
+    it.skipIf(process.platform !== "darwin").each([
+      ["review", "at the deadline"],
+      ["review", "after acquiring the writer"],
+      ["review", "after staging the row"],
+      ["review", "after committing the row"],
+      ["send", "at the deadline"],
+      ["send", "after acquiring the writer"],
+      ["send", "after staging the row"],
+      ["send", "after committing the row"],
+      ["send", "while recording dispatch history"],
+    ] as const)("checks the first terminal Worker %s %s", async (operation, stage) => {
+      const startedAt = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+      try {
+        const { sessionId, nativeId } = await terminalSession();
+        const worker = await create();
+        const review = operation === "review";
+        const workers = review ? [worker, await create()] : [worker];
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", {
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+          leadWorkerReview: true,
+        });
+        expect(await terminal.local("lead-assign-workers", { workers })).toMatchObject({
+          lead: { sessionId, paused: false },
+        });
+
+        const table = review ? "orchestration_worker_reviews" : "orchestration_worker_tasks";
+        const insert = review ? "INSERT INTO" : "INSERT OR IGNORE INTO";
+        const rowCount = (database: DatabaseSync) =>
+          database.prepare(`SELECT count(*) AS n FROM ${table} WHERE lead_id=?`).get(sessionId)?.n;
+        const originalFrames = nativeUserInputs();
+        const control = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+
+        let writing = false;
+        if (review) {
+          const createReview = WorkerReviewLedger.prototype.create;
+          vi.spyOn(WorkerReviewLedger.prototype, "create").mockImplementation(function (
+            this: WorkerReviewLedger,
+            ...args
+          ) {
+            writing = true;
+            try {
+              return createReview.apply(this, args);
+            } finally {
+              writing = false;
+            }
+          });
+        } else {
+          const register = LeadRegistry.prototype.rememberWorkerTask;
+          vi.spyOn(LeadRegistry.prototype, "rememberWorkerTask").mockImplementation(function (
+            this: LeadRegistry,
+            ...args
+          ) {
+            writing = true;
+            try {
+              return register.apply(this, args);
+            } finally {
+              writing = false;
+            }
+          });
+        }
+
+        const expired = () => clock.mockReturnValue(startedAt + 35_001);
+        const atDeadline = stage === "at the deadline";
+        const afterCommit = stage === "after committing the row";
+        const duringHistory = stage === "while recording dispatch history";
+        const accepted = atDeadline || (review && afterCommit);
+        let acquired = 0;
+        let inserted = 0;
+        let historyRows = 0;
+        const committedCounts: unknown[] = [];
+        const exec = DatabaseSync.prototype.exec;
+        vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+          function (this: DatabaseSync, sql) {
+            const committing = writing && sql === "COMMIT";
+            const acquiring = writing && sql === "BEGIN IMMEDIATE";
+            if (acquiring) clock.mockReturnValue(startedAt + 34_990);
+            exec.call(this, sql);
+            if (acquiring) {
+              acquired++;
+              if (atDeadline) clock.mockReturnValue(startedAt + 35_000);
+              if (stage === "after acquiring the writer") expired();
+            }
+            if (committing) {
+              const read = new DatabaseSync(managedLedgerPath(data), { readOnly: true });
+              try {
+                committedCounts.push(rowCount(read));
+              } finally {
+                read.close();
+              }
+              if (afterCommit) expired();
+            }
+          },
+        );
+
+        const run = StatementSync.prototype.run;
+        vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+          this: StatementSync,
+          ...args
+        ) {
+          const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+          if (writing && this.sourceSQL.startsWith(`${insert} ${table}`)) {
+            inserted += Number(result.changes);
+            if (stage === "after staging the row") expired();
+          }
+          if (duringHistory && this.sourceSQL.startsWith("INSERT INTO worker_dispatches(")) {
+            historyRows += Number(result.changes);
+            expired();
+          }
+          return result;
+        });
+
+        const inputText = "Accept the first Worker task only while its terminal lease is valid";
+        const call = async () => {
+          const reply = await terminal.postRaw(
+            "/v1/lead-call",
+            review
+              ? {
+                  name: "worker_review",
+                  input: {
+                    reviewer: "worker-1",
+                    author: "worker-2",
+                    subject: "Review",
+                    text: inputText,
+                  },
+                }
+              : {
+                  name: "worker_send",
+                  input: { worker: "worker-1", text: inputText, title: "Task" },
+                },
+          );
+          expect(reply.status).toBe(200);
+          const result = JSON.parse(reply.body.text);
+          if (accepted)
+            expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+          else
+            expect.soft(result).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: "lead-unavailable",
+            });
+        };
+        if (accepted) await awaitTurnResult(worker, call);
+        else await call();
+
+        expect(acquired).toBe(1);
+        expect.soft(inserted).toBe(stage === "after acquiring the writer" ? 0 : 1);
+        expect.soft(historyRows).toBe(duringHistory ? 1 : 0);
+        expect.soft(committedCounts).toEqual(atDeadline || afterCommit || duringHistory ? [1] : []);
+        expect.soft(withManagedLedgerReader(data, rowCount)).toBe(accepted ? 1 : 0);
+        expect
+          .soft(
+            control.mock.calls.filter(
+              ([request]) => request.operation === "send" && workers.includes(request.sessionId),
+            ),
+          )
+          .toHaveLength(accepted ? 1 : 0);
+        expect(nativeUserInputs()).toEqual(
+          accepted ? [...originalFrames, expect.stringContaining(inputText)] : originalFrames,
+        );
+        expect(await terminal.local("bridge-status")).toMatchObject({ connected: atDeadline });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(
+        [false, true].flatMap((reports) =>
+          (
+            [
+              "ends",
+              "pauses before return",
+              "pauses after recovery",
+              "ends a newer cycle",
+              "reconnects",
+              reports ? "reconnects before delivery" : "expires before commit",
+            ] as const
+          ).map((order) => ({ reports, order })),
+        ),
+      )(
+      "keeps terminal quota recovery tied to its cycle ($order, reports=$reports)",
+      async ({ reports, order }) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const worker = await create();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        const poll = (paused: boolean) =>
+          terminal.postRaw("/v1/commands", {
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+            leadReportsPaused: paused,
+          });
+        const task = async (text: string) => {
+          const response = await terminal.postRaw("/v1/lead-call", {
+            name: "worker_send",
+            input: { worker: "worker-1", text, title: "Check quota" },
+          });
+          return JSON.parse(response.body.text);
+        };
+        const read = () =>
+          withManagedLedgerReader(data, (database) => {
+            const row = database
+              .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+              .get(sessionId);
+            if (typeof row?.record !== "string") throw new Error("Missing persisted Lead");
+            return JSON.parse(row.record) as {
+              paused: boolean;
+              reason: string | null;
+              pendingReports: string[];
+              reportDeliveries?: { text: string }[];
+              records?: { outcome: string }[];
+            };
+          })!;
+        const offered = (response: Awaited<ReturnType<typeof poll>>) =>
+          (response.body.lead?.reports as Array<{ id: string; text: string }> | undefined) ?? [];
+        expect((await poll(false)).status).toBe(200);
+        expect(
+          (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
+        ).toMatchObject({ sessionId, paused: false });
+        expect((await poll(false)).status).toBe(200);
+        if (reports) {
+          writeFileSync(modeFile, "hold-worker");
+          expect(await task("Offline Worker task")).toMatchObject({ accepted: true });
+          await expect.poll(nativeUserInputs).toEqual(["Offline Worker task"]);
+        }
+        const initial = await poll(true);
+        expect(initial.status).toBe(200);
+        expect(offered(initial)).toEqual([]);
+        expect(read()).toMatchObject({ paused: true, reason: "usage-limit" });
+        if (reports) {
+          writeFileSync(modeFile, "ordinary");
+          await idle(worker);
+          await expect
+            .poll(() => {
+              const lead = read();
+              return [
+                ...lead.pendingReports,
+                ...(lead.reportDeliveries ?? []).map(({ text }) => text),
+              ].some((text) => text.includes("Offline response"));
+            })
+            .toBe(true);
+        }
+
+        const returned = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const scans: Array<Promise<void> | void> = [];
+        const beforeDelivery = Promise.withResolvers<void>();
+        const deliver = Promise.withResolvers<void>();
+        const deliveryDone = Promise.withResolvers<void>();
+        let restoreDelivery: (() => void) | undefined;
+        const clockAtRecovery = Date.now();
+        const clock =
+          order === "expires before commit"
+            ? vi.spyOn(Date, "now").mockReturnValue(clockAtRecovery)
+            : undefined;
+        let checkedCommit = false;
+        const run = StatementSync.prototype.run;
+        const writes =
+          order === "expires before commit"
+            ? vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+                this: StatementSync,
+                ...args: Parameters<StatementSync["run"]>
+              ) {
+                const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+                if (
+                  Number(result.changes) === 1 &&
+                  this.sourceSQL.startsWith("UPDATE orchestration_leads ") &&
+                  args[1] === sessionId &&
+                  typeof args[0] === "string" &&
+                  args[0].includes('"outcome":"usage-limit-reset"')
+                ) {
+                  checkedCommit = true;
+                  clock?.mockReturnValue(clockAtRecovery + 35_001);
+                }
+                return result;
+              })
+            : undefined;
+        const realLimitEnded = OrchestrationService.prototype.limitEnded;
+        const ended = vi
+          .spyOn(OrchestrationService.prototype, "limitEnded")
+          .mockImplementation(function (this: OrchestrationService, ...args) {
+            if (args[0] !== sessionId) return realLimitEnded.apply(this, args);
+            if (order === "reconnects before delivery") {
+              const send = this.sendReport;
+              const delivery = vi
+                .spyOn(this, "sendReport")
+                .mockImplementation(async (...params) => {
+                  beforeDelivery.resolve();
+                  await deliver.promise;
+                  try {
+                    return await send.apply(this, params);
+                  } finally {
+                    deliveryDone.resolve();
+                  }
+                });
+              restoreDelivery = () => delivery.mockRestore();
+            }
+            const result = realLimitEnded.apply(this, args);
+            scans.push(result);
+            return result;
+          });
+        const realSupervise = WorkerAdmissionObservation.prototype.supervise;
+        let observed = 0;
+        const supervision = vi
+          .spyOn(WorkerAdmissionObservation.prototype, "supervise")
+          .mockImplementation(async function (this: WorkerAdmissionObservation, lead, lane, read) {
+            const result = await realSupervise.call(this, lead, lane, read);
+            if (lead.sessionId === sessionId && lane.sessionId === worker && scans.length) {
+              observed += 1;
+              if (observed === 1) {
+                returned.resolve();
+                await release.promise;
+              }
+            }
+            return result;
+          });
+        let delivered: Array<{ id: string; text: string }> = [];
+        try {
+          expect((await poll(false)).status).toBe(200);
+          await Promise.race([
+            returned.promise,
+            Promise.resolve(scans[0]).then(() => {
+              throw new Error("Recovery did not await Worker supervision");
+            }),
+          ]);
+          expect(read()).toMatchObject({ paused: true, reason: "usage-limit" });
+          if (order === "pauses after recovery") {
+            release.resolve();
+            await scans[0];
+            delivered = offered(await poll(false));
+            expect(read()).toMatchObject({ paused: false, reason: null });
+          }
+          if (order === "reconnects") {
+            await terminal.reconnect();
+            expect((await poll(false)).status).toBe(200);
+          } else if (
+            order === "pauses before return" ||
+            order === "pauses after recovery" ||
+            order === "ends a newer cycle"
+          ) {
+            const next = await poll(true);
+            expect(next.status).toBe(200);
+            expect(offered(next)).toEqual([]);
+            if (order === "ends a newer cycle") expect((await poll(false)).status).toBe(200);
+          }
+          release.resolve();
+          await Promise.all(scans);
+          if (order === "reconnects before delivery") {
+            await beforeDelivery.promise;
+            await terminal.reconnect();
+            expect((await poll(false)).status).toBe(200);
+            deliver.resolve();
+            await deliveryDone.promise;
+            expect(offered(await poll(false))).toEqual([]);
+          }
+          if (order === "expires before commit") expect(checkedCommit).toBe(true);
+        } finally {
+          release.resolve();
+          deliver.resolve();
+          restoreDelivery?.();
+          clock?.mockRestore();
+          writes?.mockRestore();
+          supervision.mockRestore();
+          ended.mockRestore();
+        }
+
+        if (order === "ends a newer cycle") expect(observed).toBeGreaterThanOrEqual(2);
+        const shouldResume = order === "ends" || order === "ends a newer cycle";
+        expect(read()).toMatchObject({
+          paused: !shouldResume,
+          reason: shouldResume ? null : "usage-limit",
+        });
+        if (!shouldResume && order !== "pauses after recovery") {
+          expect(read().records?.some(({ outcome }) => outcome === "usage-limit-reset")).toBe(
+            false,
+          );
+        }
+        if (shouldResume || order === "reconnects") delivered = offered(await poll(false));
+        if (reports && (shouldResume || order === "pauses after recovery")) {
+          expect(delivered).toEqual([
+            { id: expect.any(String), text: expect.stringContaining("Offline response") },
+          ]);
+        } else expect(delivered).toEqual([]);
+        const before = reports ? ["Offline Worker task"] : [];
+        expect(nativeUserInputs()).toEqual(before);
+        if (order === "expires before commit") return;
+        const text = "Worker dispatch after terminal quota check";
+        const result = await task(text);
+        if (shouldResume) {
+          expect(result).toMatchObject({ accepted: true });
+          await expect.poll(nativeUserInputs).toEqual([...before, text]);
+        } else {
+          expect(result).toMatchObject({ accepted: false, reason: "delegation-paused" });
+          expect(nativeUserInputs()).toEqual(before);
+        }
+      },
+    );
+
     it.skipIf(process.platform !== "darwin").each(["registration", "native write"] as const)(
       "checks terminal Worker dispatch again at %s after the caller lease expires",
       async (stage) => {
@@ -4478,8 +4934,137 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.skipIf(process.platform !== "darwin").each([35_000, 35_001])(
-      "preserves the upstream terminal refusal through DSH prompt delivery at age %s ms",
+    function afterDispatchCommit(onCommit: () => void) {
+      const exec = DatabaseSync.prototype.exec;
+      let dispatch: DatabaseSync | undefined;
+      let commits = 0;
+      const observer = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql) {
+          if (
+            sql === "BEGIN IMMEDIATE" &&
+            !dispatch &&
+            new Error().stack?.includes("dispatchManagedCommand")
+          )
+            dispatch = this;
+          exec.call(this, sql);
+          if (this === dispatch && sql === "COMMIT") {
+            commits++;
+            onCommit();
+          }
+        });
+      return { restore: () => observer.mockRestore(), commits: () => commits };
+    }
+
+    it.skipIf(process.platform !== "darwin").each([
+      ["managed", "live"],
+      ["managed", "expired"],
+      ["terminal", "live"],
+      ["terminal", "expired"],
+    ] as const)(
+      "checks the lease after committing %s Claude dispatch (%s)",
+      async (workerType, lease) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const { sessionId, nativeId } = await terminalSession();
+          const lead = await connectTerminal(sessionId, nativeId);
+          await lead.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          // The receiver's lease stays current while the earlier Lead lease expires.
+          clock.mockReturnValue(start + 100);
+          const workerSession = workerType === "terminal" ? await terminalSession() : undefined;
+          const worker = workerSession?.sessionId ?? (await create());
+          const receiver = workerSession && (await connectTerminal(worker, workerSession.nativeId));
+          expect(await lead.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId, paused: false },
+          });
+          writeFileSync(modeFile, "hold-worker");
+          const original = nativeUserInputs();
+          const entered = Promise.withResolvers<void>();
+          const native = ClaudeSessionProvider.prototype.native;
+          const observeNative =
+            receiver &&
+            vi.spyOn(ClaudeSessionProvider.prototype, "native").mockImplementation(function (
+              this: ClaudeSessionProvider,
+              ...args
+            ) {
+              const pending = native.apply(this, args);
+              if (args[0].sessionId === worker && args[0].operation === "send") entered.resolve();
+              return pending;
+            });
+          const trace = afterDispatchCommit(() => {
+            if (lease === "expired") clock.mockReturnValue(start + 35_101);
+          });
+          const text = "Send Claude only while the originating terminal is live";
+          const pending = lead.postRaw("/v1/lead-call", {
+            name: "worker_send",
+            input: { worker: "worker-1", text },
+          });
+          let offered: unknown[] | undefined;
+          try {
+            if (receiver) {
+              await expect(
+                Promise.race([
+                  entered.promise.then(() => "Claude"),
+                  pending.then(() => "early reply"),
+                ]),
+              ).resolves.toBe("Claude");
+              clock.mockReturnValue(start + 200);
+              const { commands } = await receiver.post("/v1/commands", {
+                afterCommandId: null,
+                waitMs: 1000,
+              });
+              offered = commands;
+              if (commands.length)
+                await receiver.post("/v1/results", {
+                  commandId: commands[0].commandId,
+                  status: "accepted",
+                  revision: 1,
+                  turnId: randomUUID(),
+                });
+            }
+            const result = await pending;
+            expect(result.status).toBe(200);
+            const parsed = JSON.parse(result.body.text);
+            const active = lease === "live";
+            expect(trace.commits()).toBe(1);
+            expect.soft(parsed).toMatchObject({
+              accepted: active,
+              controlOutcome: active ? "accepted" : "not-dispatched",
+              ...(!active && { reason: "lead-unavailable" }),
+            });
+            const receipt = readControlReceipt(data, {
+              requestId: parsed.requestId,
+              deviceId: "agentkib-local-owner",
+            });
+            expect.soft(receipt).toMatchObject({
+              sessionId: worker,
+              status: active ? "accepted" : "not-dispatched",
+            });
+            if (receiver) {
+              expect(offered).toHaveLength(active ? 1 : 0);
+              if (active) expect(JSON.stringify(offered)).toContain(text);
+            } else if (active) {
+              await expect
+                .poll(nativeUserInputs)
+                .toEqual([...original, expect.stringContaining(text)]);
+            } else {
+              expect(nativeUserInputs()).toEqual(original);
+            }
+          } finally {
+            trace.restore();
+            observeNative?.mockRestore();
+          }
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([35_000, 35_001, "after commit", "after packing"] as const)(
+      "preserves the upstream terminal refusal through DSH prompt delivery at %s",
       async (age) => {
         const { sessionId, nativeId } = await terminalSession();
         const start = Date.now();
@@ -4564,12 +5149,36 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             Promise.race([entered.promise.then(() => "DSH"), pending.then(() => "early reply")]),
           ).resolves.toBe("DSH");
           const active = age === 35_000;
-          clock.mockReturnValue(start + age);
-          expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
-          if (!active) clock.mockReturnValue(start + 34_990);
-          const poll = await post(DSH_BRIDGE_PATHS.poll, { token });
-          expect(poll.commands).toHaveLength(active ? 1 : 0);
-          if (active) {
+          const trace =
+            age === "after commit"
+              ? afterDispatchCommit(() => clock.mockReturnValue(start + 35_001))
+              : undefined;
+          const stringify = JSON.stringify;
+          let packed = 0;
+          const packing =
+            age === "after packing" &&
+            vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+              const body = Reflect.apply(stringify, JSON, [value, ...args]);
+              const commands = (value as { commands?: unknown[] } | null)?.commands;
+              if (Array.isArray(commands) && commands.length && body?.includes(text)) {
+                packed++;
+                clock.mockReturnValue(start + 35_001);
+              }
+              return body;
+            });
+          if (typeof age === "number") {
+            clock.mockReturnValue(start + age);
+            expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
+            if (!active) clock.mockReturnValue(start + 34_990);
+          }
+          const poll = await post(DSH_BRIDGE_PATHS.poll, { token }).finally(() => {
+            trace?.restore();
+            if (packing) packing.mockRestore();
+          });
+          if (trace) expect(trace.commits()).toBe(1);
+          if (packing) expect(packed).toBe(1);
+          expect.soft(poll.commands).toHaveLength(active ? 1 : 0);
+          if (poll.commands.length) {
             expect(poll.commands[0]).toMatchObject({
               type: "prompt",
               sessionId: target,

@@ -1,4 +1,6 @@
 import { queueAttemptOwned, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { stageEffectPermission } from "../managed/managed-write-epoch";
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import { abortQueueWriteAction, beginQueueWriteAction } from "./queue-write-action";
 import {
   privateQueueFirstAttempt,
@@ -95,8 +97,15 @@ export function appendSessionQueueInput(
   > & {
     originRequestId: string;
   },
-  storageLimitReason?: string,
-  attemptId = randomUUID() as string,
+  {
+    storageLimitReason,
+    attemptId = randomUUID(),
+    source,
+  }: {
+    storageLimitReason?: string;
+    attemptId?: string;
+    source?: EffectSourceCheck;
+  } = {},
 ) {
   const work: ClaudeHostWork = {
     ...item,
@@ -114,7 +123,9 @@ export function appendSessionQueueInput(
       64 * 1024 * 1024
   )
     throw new Error(storageLimitReason);
-  if (!authorizeQueueInsertion(database, state, scope, work, work.id === work.originRequestId))
+  if (
+    !authorizeQueueInsertion(database, state, scope, work, work.id === work.originRequestId, source)
+  )
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
   state.work.push(work);
   return {
@@ -131,6 +142,7 @@ export function authorizeQueueInsertion(
   scope: QueueInsertionScope,
   proposed: ClaudeHostWork,
   itemIsOrigin = false,
+  source?: EffectSourceCheck,
 ): boolean {
   const ids = [
     proposed.id,
@@ -151,6 +163,7 @@ export function authorizeQueueInsertion(
   });
   if (decision.effect !== "allow-admit") return false;
   consumeTransitionPermit(decision.permit, "admit", subject, ["queue:item:insert"]);
+  if (source) stageEffectPermission(database, source);
   return true;
 }
 
@@ -250,8 +263,7 @@ export function enqueuePersonalSend(
       { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision },
       // Keep the admitted input independent of the mutable queue draft.
       { ...item, input: structuredClone(item.input) },
-      policy.storageLimitReason,
-      attemptId,
+      { storageLimitReason: policy.storageLimitReason, attemptId },
     );
     policy.afterQueue?.(state, wasPaused, database);
     state.revision++;

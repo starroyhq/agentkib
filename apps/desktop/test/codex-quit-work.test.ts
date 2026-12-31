@@ -17,7 +17,7 @@ import {
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   PROTOCOL_VERSION,
   RUNTIME_METHODS,
@@ -827,6 +827,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       it.each([
         "expires behind the writer",
         "expires after staging",
+        "expires during commit validation",
         "accepted before disconnect",
       ] as const)(
         "commits the first Codex owner wait only with live authority: %s",
@@ -855,6 +856,7 @@ describe("Codex quit continuation through the backend runtime", () => {
               });
             const behindWriter = mode === "expires behind the writer";
             const afterStaging = mode === "expires after staging";
+            const duringValidation = mode === "expires during commit validation";
             const accepts = mode === "accepted before disconnect";
             const writerState = new Int32Array(new SharedArrayBuffer(4));
             let writer: Worker | undefined;
@@ -903,6 +905,24 @@ describe("Codex quit continuation through the backend runtime", () => {
                 accepting = false;
               }
             });
+            let validatedAfterStaging = false;
+            let committedAt: number | undefined;
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  accepting &&
+                  staged &&
+                  !validatedAfterStaging &&
+                  sql.includes("WITH proposed AS (")
+                ) {
+                  validatedAfterStaging = true;
+                  if (duringValidation) clock.mockReturnValue(start + 35_001);
+                }
+                return statement;
+              },
+            );
             const exec = DatabaseSync.prototype.exec;
             vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
               function (this: DatabaseSync, sql) {
@@ -916,6 +936,7 @@ describe("Codex quit continuation through the backend runtime", () => {
                   clock.mockReturnValue(start + 35_001);
                   return;
                 }
+                if (accepting && sql === "COMMIT") committedAt = Date.now() - start;
                 exec.call(this, sql);
                 if (accepting && sql === "RELEASE managed_control_receipt") {
                   staged = true;
@@ -931,6 +952,8 @@ describe("Codex quit continuation through the backend runtime", () => {
             expect
               .soft(staged, "a caller lost behind the lock cannot stage an accepted receipt")
               .toBe(!behindWriter);
+            if (duringValidation) expect.soft(validatedAfterStaging).toBe(true);
+            expect.soft(committedAt).toBe(accepts ? 34_990 : undefined);
             expect.soft(result.accepted).toBe(accepts);
             expect.soft(wait()).toEqual(accepts ? { request_id: result.requestId } : undefined);
             expect.soft(receipt(result.requestId)).toMatchObject({
@@ -1017,6 +1040,17 @@ describe("Codex quit continuation through the backend runtime", () => {
             const active = mode === "at deadline" || mode === "expired after accepted";
             const expiresReopening = mode === "expires reopening the wait";
             let acquiredReopenWriter = false;
+            let reopenChanges = 0;
+            const runStatement = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = runStatement.apply(this, args);
+              if (this.sourceSQL.startsWith("UPDATE codex_owner_wait SET boot_id="))
+                reopenChanges += Number(result.changes);
+              return result;
+            });
             if (expiresReopening) {
               const resume = CodexOwnerWait.prototype.resume;
               let reopening = false;
@@ -1084,6 +1118,7 @@ describe("Codex quit continuation through the backend runtime", () => {
               }
               const attempt = await pending;
               expect.soft(acquiredReopenWriter).toBe(expiresReopening);
+              expect.soft(reopenChanges).toBe(active ? 1 : 0);
               reopened = attempt.accepted;
               expect(attempt.requestId).not.toBe(original.requestId);
               expect.soft(attempt.accepted).toBe(active);
@@ -1145,6 +1180,8 @@ describe("Codex quit continuation through the backend runtime", () => {
         "expired at host entry",
         "expired at queue entry",
         "expired before append",
+        "at deadline after lookup",
+        "expired after lookup",
         "rollback before append",
       ] as const)(
         "settles the protected Codex queue attempt without a phantom task: %s",
@@ -1157,7 +1194,47 @@ describe("Codex quit continuation through the backend runtime", () => {
           const proceed = Promise.withResolvers<void>();
           const atHostEntry = mode === "expired at host entry";
           const atQueueEntry = mode === "expired at queue entry";
-          const active = mode === "at deadline";
+          const active = mode === "at deadline" || mode === "at deadline after lookup";
+          const afterLookup =
+            mode === "at deadline after lookup" || mode === "expired after lookup";
+          let lookupReached = false;
+          let stagedQueueRows = 0;
+          if (afterLookup) {
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              if (
+                /^(?:INSERT INTO|UPDATE) claude_host_states/.test(this.sourceSQL) &&
+                args.some(
+                  (value) =>
+                    typeof value === "string" &&
+                    value.includes("Queue this only with a live terminal lease"),
+                )
+              )
+                stagedQueueRows += Number(result.changes);
+              return result;
+            });
+          }
+          if (afterLookup) {
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  !lookupReached &&
+                  sql === "SELECT 1 FROM managed_commands WHERE request_id=?" &&
+                  new Error().stack?.includes("authorizeQueueInsertion")
+                ) {
+                  lookupReached = true;
+                  clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                }
+                return statement;
+              },
+            );
+          }
           const control = SerialSessionQueue.prototype.control;
           const snapshot = ManagedCodexEventBridge.prototype.snapshot;
           let entered = false;
@@ -1200,15 +1277,19 @@ describe("Codex quit continuation through the backend runtime", () => {
                   pending.then(() => "early reply"),
                 ]),
               ).resolves.toBe("queue");
-              clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+              clock.mockReturnValue(start + (afterLookup ? 34_990 : active ? 35_000 : 35_001));
               expect(await host.terminal.local("bridge-status")).toMatchObject({
-                connected: active,
+                connected: afterLookup || active,
               });
               if (mode === "rollback before append") clock.mockReturnValue(start + 34_990);
             } finally {
               proceed.resolve();
             }
             const result = await pending;
+            if (afterLookup) {
+              expect.soft(lookupReached).toBe(true);
+              expect.soft(stagedQueueRows > 0).toBe(active);
+            }
             const queue = await host.runtime.session({
               operation: "queue-list",
               sessionId: f.sessionId,

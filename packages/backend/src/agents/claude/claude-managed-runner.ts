@@ -1,3 +1,4 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync } from "node:fs";
@@ -49,7 +50,6 @@ import {
 import {
   claudeModelOption,
   isClaudePermissionMode,
-  parseClaudeSlashCommand,
   type ClaudePermissionMode,
   type ClaudeCommandEntry,
   type SessionPlanProgress,
@@ -59,7 +59,7 @@ import { ClaudeSubagentState, type ClaudeSubagentSnapshot } from "./claude-subag
 import type { ConversationEvent } from "../../session-events";
 import { CLAUDE_CRON_LIFETIME_MS, ClaudeDurableJobs } from "./claude-durable-jobs";
 import { claudeManagedArgs, SCHEDULING_TOOLS } from "./claude-managed-launch";
-import { claudeUsageLimitHit, isAutoContinueText, type UsageLimitHit } from "../../usage-limit";
+import { claudeUsageLimitHit, type UsageLimitHit } from "../../usage-limit";
 import {
   claudeResultDetails,
   claudeResultError,
@@ -75,6 +75,7 @@ import {
 import * as sendTrace from "./claude-send-trace";
 import { claudeHandoverAutoRefusal } from "./claude-handover-auto-proof";
 import {
+  assertClaudeUserWritePermission,
   ClaudeUndispatchedError,
   claudeRunnerVersionNumber,
   errorMessage,
@@ -1886,7 +1887,7 @@ export class ClaudeManagedRunnerProcess {
   #fresh: boolean;
   #intentional = new WeakSet<ChildProcess>();
   #serializedTail: Promise<void> = Promise.resolve();
-  #pendingDispatch?: () => void;
+  #pendingDispatch?: sendTrace.ClaudeInputWrite;
   #verifyPendingDispatch?: () => Promise<void>;
   #startupFailure?: { code: ClaudeStartupFailureCode; reason: string };
   #startupRecoveryBlocked = false;
@@ -2242,6 +2243,7 @@ export class ClaudeManagedRunnerProcess {
     turnId: string,
     revision: number,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
     if (!this.#child || this.isRetiring || this.#configuring || this.#steeringIds.has(requestId))
@@ -2251,15 +2253,18 @@ export class ClaudeManagedRunnerProcess {
     this.#steeringIds.add(requestId);
     let dispatched = false;
     try {
-      await this.#write(user, () => {
-        this.state.steer(content, requestId, turnId, this.state.revision);
-        beforeDispatch?.();
-        // Persist the native input fence before writing to stdin. On failure the ledger
-        // still records an unconfirmed dispatch, even if the frame could not be written.
-        this.state.steeringDispatched(requestId);
-        dispatched = true;
-        this.state.revision++;
-        this.onSnapshot(this.state.snapshot());
+      await this.#write(user, {
+        prepare: () => {
+          this.state.steer(content, requestId, turnId, this.state.revision);
+          beforeDispatch?.();
+        },
+        source,
+        started: () => {
+          dispatched = true;
+          this.state.steeringDispatched(requestId);
+          this.state.revision++;
+          this.onSnapshot(this.state.snapshot());
+        },
       });
     } catch (error) {
       if (!dispatched) {
@@ -2401,6 +2406,7 @@ export class ClaudeManagedRunnerProcess {
     revision: number,
     beforeDispatch?: () => void,
     verifyDispatch?: () => Promise<void>,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
     if (this.options.catalogOnly) throw new Error("Claude catalog worker cannot send a turn");
@@ -2445,10 +2451,13 @@ export class ClaudeManagedRunnerProcess {
     // presence nor its later removal proves whether the user frame reached stdin.
     let dispatched = false;
     this.#verifyPendingDispatch = verifyDispatch;
-    this.#pendingDispatch = () => {
-      beforeDispatch?.();
-      dispatched = true;
-      this.#startupDispatched = true;
+    this.#pendingDispatch = {
+      prepare: beforeDispatch,
+      started: () => {
+        dispatched = true;
+        this.#startupDispatched = true;
+      },
+      source,
     };
     const child = this.#child;
     if (child) {
@@ -3440,7 +3449,10 @@ export class ClaudeManagedRunnerProcess {
     }
     return items;
   }
-  async #write(input: JsonObject | (() => JsonObject), beforeWrite?: () => void): Promise<void> {
+  async #write(
+    input: JsonObject | (() => JsonObject),
+    beforeWrite?: (() => void) | sendTrace.ClaudeInputWrite,
+  ): Promise<void> {
     const child = this.#child;
     if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
     if (++this.#writeCount > 32) {
@@ -3472,52 +3484,31 @@ export class ClaudeManagedRunnerProcess {
       if (frame.type === "user" && this.state.activity === "compacting")
         throw new ClaudeUndispatchedError();
       const firstTurn = this.#fresh && !this.options.forkSourceNativeId && submitsUserMessage;
-      const resumeTerminal = this.options.terminalHandover && !this.#wroteUserMessage;
-      const auto = this.#settings.permissionMode === "auto" && !this.#wroteUserMessage;
-      if (
-        submitsUserMessage &&
-        (firstTurn || resumeTerminal || auto) &&
-        this.#settings.permissionMode !== null &&
-        (auto || this.#observedPermissionMode !== null) &&
-        this.#observedPermissionMode !== this.#settings.permissionMode
-      )
-        throw new ClaudeUndispatchedError(
-          resumeTerminal
-            ? "claude-terminal-handover-permission-unconfirmed"
-            : auto
-              ? "unsupported-permission-mode"
-              : "create-permission-unconfirmed",
+      if (submitsUserMessage)
+        assertClaudeUserWritePermission(
+          firstTurn,
+          this.options.terminalHandover,
+          this.#wroteUserMessage,
+          this.#settings.permissionMode,
+          this.#observedPermissionMode,
         );
-      beforeWrite?.();
-      const opensTurn = submitsUserMessage && this.#pendingDispatch !== undefined;
-      if (submitsUserMessage) {
-        this.#pendingDispatch?.();
-        this.#pendingDispatch = undefined;
-      }
+      const pending = submitsUserMessage ? this.#pendingDispatch : undefined;
+      const write =
+        pending ?? (typeof beforeWrite === "function" ? { prepare: beforeWrite } : beforeWrite);
+      write?.prepare?.();
+      if (pending) this.#pendingDispatch = undefined;
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
-      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage);
+      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage, write);
       if (submitsUserMessage) this.#wroteUserMessage = true;
-      if (opensTurn) {
+      if (pending) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
         // replaces this event instead of showing a second bubble.
         try {
           const item = this.#conversationItems(frame).find(
             (entry) => entry.item.kind === "user-message",
           );
-          const content = item?.item.content;
-          // Claude supplies the authoritative invocation for slash commands, which can use
-          // a different UUID from the submitted frame.
-          if (
-            item &&
-            typeof content === "string" &&
-            !parseClaudeSlashCommand(content) &&
-            !isAutoContinueText(content)
-          ) {
-            const userItem = claudeSubmittedUserItem(
-              String(frame.uuid),
-              content,
-              Number(item.item.attachment_count),
-            );
+          const userItem = claudeSubmittedUserItem(String(frame.uuid), item?.item);
+          if (userItem) {
             if (firstTurn) this.#firstUserItem = userItem;
             this.#emit("item-upsert", userItem, this.state.snapshot());
             this.#publishedUserInput = userItem;

@@ -178,7 +178,7 @@ export function mergeQueuedReportRouting(
 export function queuedLeadReportAuthority(options: {
   registry(id: string): LeadRegistry | undefined;
   enabled(lead: Lead, report: QueuedReportRouting & { text: string }): boolean;
-  ready(id: string): boolean;
+  ready(id: string, database: DatabaseSync): boolean;
   wake(id: string): void;
 }): QueuedLeadReportAuthority {
   return {
@@ -198,7 +198,7 @@ export function queuedLeadReportAuthority(options: {
       if (!scope || (take && !database.isTransaction)) return "hold";
       const ready =
         lead.deviceId === deviceId &&
-        leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
+        leadReportPauseAllows(lead, routing, options.ready(sessionId, database)) &&
         options.enabled(lead, { ...routing, text });
       const custody = provenCustody || queuedReportCustody(database, report, scope);
       if (!custody) return "hold";

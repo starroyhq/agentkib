@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { EventEmitter, once } from "node:events";
 import { chmod, mkdtemp, realpath, rename, rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -211,6 +211,82 @@ describe("Codex desktop owner connection diagnostics", () => {
 });
 
 describe("resident native Codex follower stream", () => {
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "rechecks the source before Unix socket handoff (expired=%s)",
+    async (expired) => {
+      const dir = await mkdtemp(join(tmpdir(), "ak-codex-"));
+      const endpoint = join(dir, "router.sock");
+      const frames: JsonRecord[] = [];
+      const router = createServer((peer) => {
+        let buffered = Buffer.alloc(0);
+        peer.on("data", (chunk) => {
+          buffered = Buffer.concat([buffered, chunk]);
+          while (buffered.length >= 4) {
+            const size = buffered.readUInt32LE();
+            if (buffered.length < size + 4) break;
+            const frame: JsonRecord = JSON.parse(buffered.subarray(4, size + 4).toString());
+            buffered = buffered.subarray(size + 4);
+            frames.push(frame);
+            if (frame.type === "request") {
+              peer.write(
+                encode({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: "owner",
+                  method: frame.method,
+                  result: {},
+                }),
+              );
+            } else if (
+              frame.method === "thread-stream-following-changed" &&
+              (frame.params as JsonRecord).following === true
+            ) {
+              peer.write(
+                encode(change(1, { type: "snapshot", conversationState: conversation(false) }, 14)),
+              );
+            }
+          }
+        });
+      });
+      router.listen(endpoint);
+      await once(router, "listening");
+      const socket = createConnection(endpoint);
+      let bridge: CodexFollowerBridge | undefined;
+      try {
+        await once(socket, "connect");
+        const connection = Reflect.construct(CodexFollowerConnection, [
+          socket,
+          "26.930.51102",
+          endpoint,
+        ]) as CodexFollowerConnection;
+        vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue(connection);
+        bridge = await CodexFollowerBridge.connect(endpoint, threadId);
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start + 34_990);
+        const recorded = vi.fn(() => clock.mockReturnValue(start + (expired ? 35_001 : 35_000)));
+        const mutation = bridge.mutate("thread-follower-start-turn", {}, 1, recorded, (sample) => {
+          if (sample!.wall > start + 35_000) throw new Error("lead-unavailable");
+        });
+        if (expired) {
+          await expect.soft(mutation).rejects.toThrow("lead-unavailable");
+          expect.soft(bridge.selectedState?.revision).toBe(1);
+        } else {
+          await expect(mutation).resolves.toEqual({});
+        }
+        expect(recorded).toHaveBeenCalledOnce();
+        expect(frames.filter(({ method }) => method === "thread-follower-start-turn")).toHaveLength(
+          expired ? 0 : 1,
+        );
+      } finally {
+        bridge?.close();
+        socket.destroy();
+        await new Promise<void>((resolve) => router.close(() => resolve()));
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each([
     ["confirmed", false],
     ["confirmed", true],

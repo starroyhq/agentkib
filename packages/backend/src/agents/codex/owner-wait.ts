@@ -1,3 +1,5 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { stageEffectPermission } from "../../managed/managed-write-epoch";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -598,19 +600,18 @@ export class CodexOwnerWait {
   #writeAdmission(
     db: DatabaseSync,
     sessionId: string,
-    assertCaller: (() => void) | undefined,
+    assertCaller: EffectSourceCheck | undefined,
     write: () => boolean,
   ): boolean {
     beginManagedLedgerWrite(db);
     try {
       // SQLite can block on a competing writer after the caller was first checked.
-      assertCaller?.();
+      if (assertCaller) stageEffectPermission(db, assertCaller);
       const changed = write();
       commitReadDeliveryFacts(
         db,
         this.deps.dataDir,
         changed ? () => this.#queueReadChanged(sessionId) : undefined,
-        assertCaller && { beforeCommit: assertCaller },
       );
       return changed;
     } catch (error) {

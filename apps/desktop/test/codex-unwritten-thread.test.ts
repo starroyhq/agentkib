@@ -95,8 +95,11 @@ function fixture() {
     "2026-11-09T00:00:00Z",
   );
   // Codex's state database exists but has no row for a started thread until its first message.
-  const database = new DatabaseSync(path.join(home, "state_1.sqlite"));
-  cleanups.push(() => database.close());
+  const indexPath = path.join(home, "state_1.sqlite");
+  const database = new DatabaseSync(indexPath);
+  cleanups.push(() => {
+    if (database.isOpen) database.close();
+  });
   database.exec(
     "CREATE TABLE threads(id TEXT,rollout_path TEXT,cwd TEXT,title TEXT,source TEXT,thread_source TEXT)",
   );
@@ -197,6 +200,22 @@ function fixture() {
     web,
     create,
     writeThread,
+    async indexNativeHistory() {
+      const { sessions } = await readers.list("codex", workspace);
+      store.sessions.sync("workspace", "codex", sessions);
+      return store.sessions.id("codex", threadId);
+    },
+    removeNativeIndex(part: "database" | "row") {
+      if (part === "row") {
+        database.prepare("DELETE FROM threads WHERE id = ?").run(threadId);
+      } else {
+        database.close();
+        rmSync(indexPath);
+      }
+    },
+    readNativeEvents(sessionId: string) {
+      return readers.events({ sessionId, limit: 1 });
+    },
     appendRollout(entry: Record<string, unknown>) {
       appendFileSync(rollout, JSON.stringify(entry) + "\n");
     },
@@ -612,6 +631,30 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       events: [{ content: "New 1" }],
     });
   });
+
+  it.each(["database", "row"] as const)(
+    "returns a source refresh when the native index %s is missing",
+    async (part) => {
+      const f = fixture();
+      f.writeThread(threadId, [rolloutMessage("Old", 1)]);
+      const sessionId = await f.indexNativeHistory();
+      const read = () => readSessionHistory(() => f.readNativeEvents(sessionId));
+      expect(await read()).toMatchObject({ events: [{ content: "Old 1" }] });
+
+      f.removeNativeIndex(part);
+      const result = await read().catch((error: unknown) => rpcFailure("read", error));
+      expect(result).toMatchObject({
+        error: {
+          data: {
+            detail: REMOTE_ERROR_CODES.transcriptUnreadable,
+            historyClass: "source-missing-or-unreadable",
+            retryAction: "refresh-source",
+            historyReadAttempts: 1,
+          },
+        },
+      });
+    },
+  );
 
   it("fails promptly without retiring a cursor when the native index locks after directory verification", async () => {
     const f = fixture();

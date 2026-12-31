@@ -146,6 +146,7 @@ export function conversationHistoryFailure(error: unknown): ConversationHistoryF
         historyClass: error.historyClass,
       };
     }
+    // Compatibility: Older hosts return the history reason without classification.
     const code =
       historyEventReason(error.status, parseRemoteErrorCode(error.code), error.reason) ??
       error.code;

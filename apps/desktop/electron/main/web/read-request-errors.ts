@@ -218,6 +218,7 @@ export function historyReadFailure(error: unknown) {
   );
   const status = code ? historyFailures.get(code) : undefined;
   if (code && status !== undefined) {
+    // Compatibility: History search runtimes may omit classification.
     return { status, code, reason: code, ...(serialized ?? classifyHistoryReadReason(code)) };
   }
   if (!serialized) return undefined;
@@ -276,6 +277,7 @@ export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
       ? REMOTE_ERROR_CODES.dshHistoryUnavailable
       : sessionHistoryReadReason(detail);
   const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
+  // Compatibility: Events runtimes may omit classification.
   const { category, retry } =
     serializedHistoryReadFailure(error) ?? classifyHistoryReadReason(recognizedReason);
   return {

@@ -59,6 +59,19 @@ const LIMIT_OR_CURSOR = new Set([
   REMOTE_ERROR_CODES.historyReferenceRangeInvalid,
 ]);
 
+const CACHE_LIMIT_MESSAGE = "TRANSCRIPT_UNREADABLE: decompressed rollout exceeds the cache limit";
+
+// Compatibility: Map only the fixed legacy transcript messages.
+function fixedTranscriptReason(message: string | undefined) {
+  switch (message) {
+    case "Conversation transcript is no longer available":
+      return REMOTE_ERROR_CODES.transcriptUnreadable;
+    case CACHE_LIMIT_MESSAGE:
+    case "Transcript exceeds the 256 MiB read limit":
+      return REMOTE_ERROR_CODES.transcriptScanStateLimit;
+  }
+}
+
 function errorReason(error: unknown): string | undefined {
   if (error instanceof RpcFault && error.data && typeof error.data === "object") {
     const data = error.data as Record<string, unknown>;
@@ -77,7 +90,7 @@ export function classifySessionHistoryError(error: unknown): HistoryReadClassifi
   const reason =
     detail === REMOTE_ERROR_CODES.dshRuntimeOffline
       ? REMOTE_ERROR_CODES.dshHistoryUnavailable
-      : detail;
+      : (fixedTranscriptReason(detail) ?? detail);
   if (reason && RETRYABLE_TRANSIENT.has(reason as never))
     return { category: "retryable-transient", retryable: true, action: "after-backoff", reason };
   if (reason && SOURCE_CHANGED.has(reason as never))
@@ -142,16 +155,10 @@ export function sessionHistoryError(error: unknown): Error {
     (sessionHistoryReadReason(message) || message === REMOTE_ERROR_CODES.dshRuntimeOffline)
   )
     return error;
-  if (message === "TRANSCRIPT_UNREADABLE: decompressed rollout exceeds the cache limit")
-    return new TranscriptCacheLimitError(error);
-  if (message === "Transcript exceeds the 256 MiB read limit")
-    return new Error(REMOTE_ERROR_CODES.transcriptScanStateLimit, { cause: error });
-  return new Error(
-    message === "Conversation transcript is no longer available"
-      ? REMOTE_ERROR_CODES.transcriptUnreadable
-      : REMOTE_ERROR_CODES.historyReadFailed,
-    { cause: error },
-  );
+  if (message === CACHE_LIMIT_MESSAGE) return new TranscriptCacheLimitError(error);
+  return new Error(fixedTranscriptReason(message) ?? REMOTE_ERROR_CODES.historyReadFailed, {
+    cause: error,
+  });
 }
 
 export async function readSessionHistory<T>(
@@ -168,8 +175,10 @@ export async function readSessionHistory<T>(
       attempt += 1;
       const classification = classifySessionHistoryError(error);
       options.onAttempt?.({ attempt, ...classification });
+      // DSH has already waited up to 15 seconds. Another native wait can outlive the HTTP request.
       if (
         classification.retryable &&
+        classification.reason !== REMOTE_ERROR_CODES.dshHistoryTimeout &&
         !(error instanceof HistoryIndexLockedError) &&
         attempt <= maxTransparentRetries
       ) {

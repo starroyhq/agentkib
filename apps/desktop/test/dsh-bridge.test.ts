@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
+  REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SESSION_MESSAGE_LIMITS,
   SESSION_EVENT_NOTIFICATION,
@@ -88,6 +89,9 @@ import {
   createIdlePromptPermits,
   startIdlePrompt,
 } from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
+import { conversationHistoryFailure, decodeApiError } from "@agentkib/web-client";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
+import { WebAccessService } from "../electron/main/web/service";
 import { projectAgentFixture, projectAgentListFixture } from "./fixtures/project-agent";
 import { checkBridgeCallerWait } from "./fixtures/bridge-caller-wait";
 import activityProjections from "./fixtures/session-activities/dsh-projections.json";
@@ -3931,6 +3935,174 @@ describe("DeepSeek Harness bridge", () => {
     await expect(pending).resolves.toEqual({ ...page, warnings: ["dsh-history-timeout"] });
   });
 });
+
+it("returns the native DSH history timeout before the paired HTTP deadline", async () => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-dsh-history-deadline-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  const workspace = path.join(root, "workspace");
+  const agentkibHome = path.join(root, "agentkib-home");
+  mkdirSync(dataDir);
+  mkdirSync(workspace);
+  const store = new BackendStore(path.join(dataDir, "agentkib.db"));
+  store.sql.run(
+    "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+    "workspace",
+    workspace,
+    "DSH history fixture",
+    "healthy",
+    new Date().toISOString(),
+  );
+  const agent = "deepseek-harness";
+  const coldSession = store.sessions.id(agent, "cold");
+  const cachedSession = store.sessions.id(agent, "cached");
+  store.close();
+
+  vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+  vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+  vi.spyOn(DshBridge.prototype, "supported", "get").mockReturnValue(true);
+  const backend = new TypeScriptBackend({
+    HOME: root,
+    USERPROFILE: root,
+    AGENTKIB_HOME: agentkibHome,
+    AGENTKIB_DSH_PLUGIN_DIR: "",
+    CLAUDE_CONFIG_DIR: path.join(root, ".claude"),
+    CODEX_HOME: path.join(root, ".codex"),
+    DSH_HOME: path.join(root, ".dsh"),
+  });
+  cleanups.push(() => backend.closeAsync());
+  const rpc = async (method: string, params: unknown) => {
+    const reply = await backend.handleAsync({ jsonrpc: "2.0", id: randomUUID(), method, params });
+    const wire = JSON.parse(JSON.stringify(reply));
+    if (wire.error) throw new RuntimeRequestError(wire.error);
+    return wire.result;
+  };
+  await rpc("backend.initialize", { dataDir });
+  const dsh = fakeDsh(workspace);
+  for (const nativeId of ["cold", "cached"]) {
+    dsh.create(nativeId, nativeId);
+    dsh.append(nativeId, "user/message", {
+      role: "user",
+      id: nativeId,
+      content: [{ type: "text", text: `Body of ${nativeId}` }],
+      source: { kind: "user", rpcId: nativeId },
+    });
+  }
+  const plugin = createBridge(dsh.ctx, {
+    roots: [agentkibHome],
+    dshVersion: "0.2.2-rc.3",
+    discoveryMs: 50,
+    debounceMs: 10,
+  });
+  cleanups.push(() => {
+    plugin.close();
+    dsh.close();
+  });
+  await until(() =>
+    [...plugin.hosts.values()].some((host) => host.watch.has("cold") && host.watch.has("cached")),
+  );
+
+  const listener = createServer();
+  await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  const port = (listener.address() as { port: number }).port;
+  await new Promise<void>((resolve) => listener.close(() => resolve()));
+  const completed = new Set<unknown>();
+  const service = new WebAccessService({
+    dataDir,
+    staticDir: root,
+    runtimeRequest: (params) => rpc(RUNTIME_METHODS.webRequest, params),
+    sessionRequest: async (params) => {
+      const request = params.host.request;
+      try {
+        return await rpc(RUNTIME_METHODS.sessionRequest, params);
+      } finally {
+        if (request.operation === "events") completed.add(request.sessionId);
+      }
+    },
+    verifiedExperimental: true,
+    workspaceRequest: async () => [{ id: "workspace", name: "DSH fixture", path: workspace }],
+  });
+  cleanups.push(() => service.shutdown());
+  await service.initialize();
+  await service.request({
+    operation: "configure",
+    enabled: true,
+    port,
+    externalOrigin: "",
+    experimentalEnabled: true,
+    allowedWorkspaceIds: ["workspace"],
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  const url = `${origin}/api/web/v1`;
+  const headers = { Origin: origin, "X-AgentKib-Protocol": "2" };
+  const access = await fetch(`${url}/access`, { headers });
+  const cookie = access.headers.getSetCookie()[0]!.split(";")[0]!;
+  const { csrfToken } = await access.json();
+  const pairing = await service.request({ operation: "generate-code", access: "read" });
+  const paired = await fetch(`${url}/pair`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      Cookie: cookie,
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify({ code: pairing.code!.value, name: "DSH history reader" }),
+  });
+  expect(paired.status).toBe(200);
+  expect(await paired.json()).toMatchObject({ status: "approved", device: { send: false } });
+  const events = (sessionId: string) =>
+    fetch(`${url}/events?sessionId=${encodeURIComponent(sessionId)}`, {
+      headers: { ...headers, Cookie: cookie },
+    });
+
+  const nativeRead = dsh.ctx.sessionQuery.observeSession;
+  const observation = vi.spyOn(dsh.ctx.sessionQuery, "observeSession");
+  const readIds = () => observation.mock.calls.map(([id]) => id).sort();
+  observation.mockRejectedValueOnce(new Error("Temporary native query failure"));
+  const recovered = await events(cachedSession);
+  expect(recovered.status).toBe(200);
+  expect(await recovered.json()).toMatchObject({ events: [{ content: "Body of cached" }] });
+  expect(readIds()).toEqual(["cached", "cached"]);
+
+  const release = Promise.withResolvers<void>();
+  try {
+    completed.clear();
+    observation.mockClear();
+    observation.mockImplementation(async (id) => {
+      await release.promise;
+      return nativeRead(id);
+    });
+    const [cold, cached] = await Promise.all([events(coldSession), events(cachedSession)]);
+    const coldBody = await cold.json();
+    expect(coldBody).toEqual({
+      error: REMOTE_ERROR_CODES.requestFailed,
+      reason: REMOTE_ERROR_CODES.dshHistoryTimeout,
+      historyClass: "retryable-transient",
+      retryAction: "after-backoff",
+    });
+    expect(cold.status).toBe(500);
+    expect(completed.has(coldSession)).toBe(true);
+    expect(conversationHistoryFailure(decodeApiError(cold.status, coldBody, "events"))).toEqual({
+      reason: REMOTE_ERROR_CODES.dshHistoryTimeout,
+      historyClass: "retryable-transient",
+      retry: "after-backoff",
+    });
+    expect(cached.status).toBe(200);
+    expect(await cached.json()).toMatchObject({
+      events: [{ content: "Body of cached" }],
+      warnings: [REMOTE_ERROR_CODES.dshHistoryTimeout],
+    });
+    expect(readIds()).toEqual(["cached", "cold"]);
+  } finally {
+    release.resolve();
+  }
+
+  const nextRead = await events(coldSession);
+  expect(nextRead.status).toBe(200);
+  expect(await nextRead.json()).toMatchObject({ events: [{ content: "Body of cold" }] });
+  expect(readIds()).toEqual(["cached", "cold", "cold"]);
+}, 35_000);
 
 describe("DeepSeek Harness plugin projections", () => {
   it("bounds versions and history records", () => {

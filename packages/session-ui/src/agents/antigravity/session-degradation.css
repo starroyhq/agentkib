@@ -20,7 +20,8 @@
   flex-wrap: wrap;
 }
 
-.agy-degradation[data-session-composer-lock] [role="status"] {
+.agy-degradation[data-session-composer-lock] [role="status"],
+.agy-degradation-quota [role="status"] {
   white-space: normal;
 }
 

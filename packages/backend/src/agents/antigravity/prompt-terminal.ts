@@ -1,3 +1,4 @@
+import type { ScheduledQueueTerminalSource } from "../../sessions/control-claim-observation";
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import {
   beginManagedLedgerWrite,
@@ -18,7 +19,27 @@ import {
   isProvenAgySendCompletion,
 } from "../../managed/submitted-intent-replay";
 
-export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
+import {
+  isOwnedAntigravityQuotaTerminal,
+  type AntigravityQuotaAuthority,
+} from "./quota-terminal-ownership";
+import { recordAntigravityQuota } from "./usage-limit-state";
+import {
+  antigravityQuotaTerminal,
+  canRetainAntigravityQuotaTerminal,
+} from "./quota-terminal-state";
+import type { AntigravityQuotaKind } from "./antigravity-turn-failure";
+
+export type AntigravityPromptTerminal = {
+  rpcId: string;
+  outcome: string;
+  at: number;
+  quota?: { kind: AntigravityQuotaKind; attachmentGeneration: number };
+};
+
+function unverifiedTerminal({ rpcId, at }: AntigravityPromptTerminal): AntigravityPromptTerminal {
+  return { rpcId, at, outcome: "failed" };
+}
 
 const COMPLETED_TERMINAL_OUTCOMES = new Set(["completed", "max_tokens", "max_turn_requests"]);
 
@@ -232,13 +253,21 @@ function ownerDeathIsProven(
 export function recordAntigravityPromptTerminal(
   dataDir: string,
   claim: Claim,
-  { binding, runner, idleCliVersion, nativeId }: AntigravityRunnerRecord,
+  record: AntigravityRunnerRecord,
   terminal: AntigravityPromptTerminal,
   currentRuntimeBootId?: string,
-): void {
+  verifyQuotaSource?: () => boolean,
+  queuedTerminal?: ScheduledQueueTerminalSource,
+  quotaAuthority?: AntigravityQuotaAuthority,
+): boolean | void {
+  const { binding, runner, idleCliVersion, nativeId } = record;
   const runtimeBootId = claimRuntimeBootId(claim);
   if (ownerDeathIsProven(dataDir, binding, runner, runtimeBootId, currentRuntimeBootId)) {
-    recordLateTerminalAudit(dataDir, claim, terminal);
+    recordLateTerminalAudit(
+      dataDir,
+      claim,
+      terminal.quota ? unverifiedTerminal(terminal) : terminal,
+    );
     notifyD4ReceiptObserver({
       source: "prompt-terminal",
       requestId: claim.requestId,
@@ -253,6 +282,7 @@ export function recordAntigravityPromptTerminal(
   const lease = runner.sharedLease;
   const originalDatabase = idleCliVersion.cliDatabaseIdentity;
   if (binding?.storageScope !== "shared-slot") {
+    if (terminal.quota) terminal = unverifiedTerminal(terminal);
     let evidence: Record<string, unknown>;
     try {
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
@@ -336,7 +366,10 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id,fingerprint,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        `SELECT request_id,fingerprint,result,submitted_intent_snapshot,
+          phase,ledger_row_state,preservation_state,settlement_state
+          FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=?
+          AND claim_version=1 AND evidence=?`,
       )
       .get(
         claim.requestId,
@@ -359,6 +392,44 @@ export function recordAntigravityPromptTerminal(
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
     } catch {
       return;
+    }
+    let submittedIntentSnapshot: unknown;
+    try {
+      submittedIntentSnapshot = owner.submitted_intent_snapshot
+        ? JSON.parse(String(owner.submitted_intent_snapshot))
+        : null;
+    } catch {
+      submittedIntentSnapshot = null;
+    }
+    if (terminal.quota) {
+      if (
+        evidence.agyPromptTerminal !== undefined ||
+        (evidence.operation !== "create" && evidence.operation !== "send") ||
+        !canRetainAntigravityQuotaTerminal(
+          owner,
+          previousResult,
+          evidence.operation === "create" ? "create" : queuedTerminal ? "queued" : "direct",
+        )
+      ) {
+        terminal = unverifiedTerminal(terminal);
+        return;
+      }
+      if (
+        !antigravityQuotaTerminal.safeParse(terminal).success ||
+        !verifyQuotaSource?.() ||
+        !isOwnedAntigravityQuotaTerminal(
+          database,
+          claim,
+          record,
+          evidence,
+          submittedIntentSnapshot,
+          previousResult,
+          currentRuntimeBootId,
+          quotaAuthority,
+          queuedTerminal,
+        )
+      )
+        terminal = unverifiedTerminal(terminal);
     }
     const completionProven = provesTerminalCompletion(
       claim,
@@ -390,14 +461,6 @@ export function recordAntigravityPromptTerminal(
       previousResult,
       cancelledWithPendingDerived,
     );
-    let submittedIntentSnapshot: unknown;
-    try {
-      submittedIntentSnapshot = owner.submitted_intent_snapshot
-        ? JSON.parse(String(owner.submitted_intent_snapshot))
-        : null;
-    } catch {
-      submittedIntentSnapshot = null;
-    }
     const terminalIdentity = {
       requestId: claim.requestId,
       sessionId: claim.sessionId,
@@ -494,11 +557,28 @@ export function recordAntigravityPromptTerminal(
         lease.hostInstanceId,
         binding.sessionId,
       ).changes;
+    if (terminal.quota) {
+      if (
+        changed !== 1 ||
+        !recordAntigravityQuota(
+          database,
+          record,
+          originalDatabase,
+          claim.requestId,
+          terminal.rpcId,
+          terminal.at,
+          terminal.quota,
+        )
+      )
+        return;
+    }
     database.exec("COMMIT");
     if (changed === 1) outcome = "recorded";
+    return !!terminal.quota && outcome === "recorded";
   } catch {
     // No committed evidence means the upgrade guard keeps the command fenced.
   } finally {
+    if (database?.isTransaction) database.exec("ROLLBACK");
     database?.close();
     traceAntigravityAdmission({ stage: "prompt-terminal", result: outcome }, started);
     notifyD4ReceiptObserver({

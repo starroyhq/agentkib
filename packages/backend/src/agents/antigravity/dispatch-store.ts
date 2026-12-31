@@ -66,6 +66,22 @@ export class AntigravityDispatchStore {
     return version;
   }
 
+  quotaSourceCurrent(
+    target: Pick<AntigravityRunnerRecord, "nativeId" | "workspace" | "binding">,
+    library: string | null | undefined,
+  ): boolean {
+    try {
+      if (!library || target.binding?.storageScope !== "shared-slot") return false;
+      const source = this.shared(target.binding);
+      return (
+        source?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity ===
+        library
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async admitPrompt(nativeId: string, creating = false, binding?: ManagedBinding) {
     await this.checkWritable(binding?.storageScope === "shared-slot");
     // A published attachment does not prove ownership of the next default-library write.

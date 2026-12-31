@@ -3,6 +3,7 @@ import { queueAttemptOwned } from "./queue-evidence-snapshot";
 import { scheduledQueueProof, type FrozenQueueProof } from "./queue-private-evidence";
 import { queueClaimOwnership } from "./personal-queue-attempt-facts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import type { EvidenceAxis } from "./evidence-adjudication";
 
 export type ScheduledSourceProof = (
@@ -21,7 +22,47 @@ const claimObservation = new AsyncLocalStorage<{
   prepared: ObservedClaim;
   authorize?: () => void;
   dispatch?: ScheduledClaimIdentity;
+  terminal?: ScheduledQueueTerminalSource;
 }>();
+
+export type ScheduledQueueTerminalSource = Readonly<
+  Pick<ClaudeHostWork, "id" | "originRequestId" | "input" | "requiresAttachments"> & {
+    key: string;
+    dispatchedAt: number;
+    workerTaskRequestId?: string;
+  }
+>;
+
+/** Preserve the last write-authorized edition across the queue delivery acknowledgement. */
+export function observeScheduledQueueTerminal(
+  { item, workerTaskRequestId }: { item: ClaudeHostWork; workerTaskRequestId?: string },
+  dispatchedAt: number | undefined,
+) {
+  const current = claimObservation.getStore();
+  const dispatch = current?.dispatch;
+  if (
+    dispatchedAt === undefined ||
+    !current ||
+    current.requestId !== item.requestId ||
+    dispatch?.itemId !== item.id ||
+    dispatch.executionMode !== "antigravity-acp-managed"
+  )
+    return;
+  current.terminal = {
+    key: dispatch.key,
+    id: item.id,
+    originRequestId: item.originRequestId,
+    input: structuredClone(item.input),
+    requiresAttachments: item.requiresAttachments,
+    dispatchedAt,
+    workerTaskRequestId,
+  };
+}
+
+export function scheduledQueueTerminalSource(requestId: string) {
+  const scope = claimObservation.getStore();
+  return scope?.requestId === requestId ? scope.terminal : undefined;
+}
 
 type ScheduledClaimIdentity = {
   key: string;

@@ -1,3 +1,4 @@
+import { bindWorkerQuotaAuthority } from "../../sessions/lane-observer";
 import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
 import type { AntigravitySessionHost } from "./session-host";
 import { antigravityLiveState } from "./control-capabilities";
@@ -6,6 +7,8 @@ import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityOptions } from "./session-options";
 import { AntigravityTargets, readableRunner, type AntigravityTarget } from "./session-target";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { projectAntigravityQuota, recheckAntigravityQueueQuota } from "./usage-limit-state";
+import { bindSerialProviderQuota } from "../../sessions/serial-queue-provider-state";
 
 export async function antigravityLiveRead(
   host: AntigravitySessionHost,
@@ -18,6 +21,7 @@ export async function antigravityLiveRead(
   supervision: boolean,
   withAttachments = false,
   onTarget?: (target: AntigravityTarget) => void,
+  verifyQuotaSource?: (target: AntigravityTarget, library: string | null | undefined) => boolean,
 ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
   try {
     return await targets.read(sessionId, true, async (target) => {
@@ -34,8 +38,15 @@ export async function antigravityLiveRead(
         unknown,
         currentLaunch: cached?.launchRevision === host.launchRevision?.(),
       });
+      const library =
+        target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity;
+      const live = projectAntigravityQuota(host.dataDir, sessionId, target, library, snapshot, {
+        cold: !current,
+        verifySource: () => verifyQuotaSource?.(target, library) === true,
+        ...(supervision && { worker: cached?.quotaWorkerAuthority ?? null }),
+      });
       let promptAttachments: AcpPromptAttachmentSupport | undefined;
-      if (withAttachments && canAttach) {
+      if (withAttachments && canAttach && !live.usageLimit && live.usageLimitPending !== true) {
         if (current) promptAttachments = current.client.compatibility?.promptAttachments;
         else if (!cached?.runner.policyActiveTurn)
           promptAttachments = await options.probeAttachments(
@@ -43,13 +54,37 @@ export async function antigravityLiveRead(
             Boolean(target.binding?.slotId),
           );
       }
-      return {
-        ...snapshot,
+      const result = {
+        ...live,
         ...(promptAttachments && { promptAttachments }),
         sessionId,
         runtimeBootId: host.runtimeBootId,
         workspaceId: target.workspaceId,
       };
+      if (!supervision)
+        bindSerialProviderQuota(result, (database) =>
+          recheckAntigravityQueueQuota(
+            database,
+            sessionId,
+            target,
+            library,
+            () =>
+              host.store.sessions.get(sessionId)?.workspace_id === target.workspaceId &&
+              verifyQuotaSource?.(target, library) === true,
+            () => {
+              const resident = attachments.get(sessionId);
+              const current = readableRunner(resident, target)?.snapshot();
+              return (
+                live.usageLimit != null ||
+                current?.usageLimitPending === true ||
+                current?.usageLimit != null
+              );
+            },
+          ),
+        );
+      if (supervision && live.usageLimit && cached?.quotaWorkerAuthority)
+        bindWorkerQuotaAuthority(result, cached.quotaWorkerAuthority.current);
+      return result;
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : "open-in-original-client";

@@ -1,3 +1,4 @@
+import type { WorkerQuotaAuthority } from "./sessions/lane-observer";
 import {
   enqueueLeadReportDraft,
   orderLeadReportDraft,
@@ -1146,6 +1147,7 @@ export class OrchestrationService {
     replyText?: string | null,
     occurredAt?: number,
     residentTerminal?: true,
+    quotaAuthority?: WorkerQuotaAuthority,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -1171,6 +1173,7 @@ export class OrchestrationService {
         historyTurnId,
         replyText,
         endedAt,
+        quotaAuthority,
       );
       return;
     }
@@ -1529,6 +1532,7 @@ export class OrchestrationService {
         for (const report of reports) {
           const lane = lanes.get(report.laneId);
           if (!lane || (!report.residentTerminal && !this.#enabledProvider(lane.agent))) continue;
+          if (report.quotaAuthority && !report.quotaAuthority(database)) continue;
           const turnKeys =
             report.turnKeys &&
             keys.turnKeys(

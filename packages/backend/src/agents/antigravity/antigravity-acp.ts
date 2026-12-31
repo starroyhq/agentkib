@@ -1,3 +1,4 @@
+import { promptProgress } from "./acp-prompt-progress";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -206,55 +207,6 @@ type PendingRequest = {
   trace?: AcpRequestTrace;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
-
-// Tool content replaces the previous snapshot. Keep only the high-water mark,
-// never the output itself. Even a stream of growing snapshots is frame-size bounded.
-function toolOutputSize(content: unknown) {
-  if (!Array.isArray(content)) return 0;
-  let size = 0;
-  for (const block of content) {
-    if (!isRecord(block) || block.type !== "content" || !isRecord(block.content)) continue;
-    const { type, text } = block.content;
-    if (type === "text" && typeof text === "string")
-      size += text.replace(/\p{White_Space}/gu, "").length;
-  }
-  return size;
-}
-
-// Called only for accepted updates. Tool IDs have already passed the per-session cap.
-function promptProgress(prompt: PendingRequest, update: Record<string, unknown>) {
-  const { sessionUpdate, toolCallId, content, status } = update;
-  if (sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk")
-    return (
-      isRecord(content) &&
-      content.type === "text" &&
-      typeof content.text === "string" &&
-      hasText(content.text)
-    );
-  if (
-    (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") ||
-    typeof toolCallId !== "string" ||
-    !toolCallId
-  )
-    return false;
-  const states = (prompt.toolProgress ??= new Map());
-  const previous = states.get(toolCallId);
-  const rank =
-    status === "completed" || status === "failed"
-      ? 3
-      : status === "in_progress"
-        ? 2
-        : status === "pending"
-          ? 1
-          : status === undefined && sessionUpdate === "tool_call_update"
-            ? (previous?.rank ?? 0)
-            : 0;
-  if (previous && rank < previous.rank) return false;
-  const output = rank === 2 ? toolOutputSize(content) : 0;
-  if (previous?.rank === rank && output <= previous.output) return false;
-  states.set(toolCallId, { rank, output });
-  return true;
-}
 
 /** The leader can exit before the remaining members of its detached group. */
 async function confirmGroupExit(pid: number, afterExit: () => void, shared: boolean) {
@@ -605,7 +557,7 @@ export class AntigravityAcp {
   prompt(
     value: string,
     input: string | AcpPromptBlock[],
-    beforeDispatch?: (request: AcpId) => void,
+    beforeDispatch?: (request: AcpId, generation: number) => void,
   ): Promise<AcpId> {
     const shared = this.#shared;
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
@@ -644,7 +596,7 @@ export class AntigravityAcp {
             "session/prompt",
             { sessionId: value, prompt },
             value,
-            () => beforeDispatch?.(this.#nextId),
+            () => beforeDispatch?.(this.#nextId, generation ?? 0),
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -928,6 +880,10 @@ export class AntigravityAcp {
     let result = value.result;
     if (session !== null) {
       if (pending.method === "session/prompt") {
+        if (this.#shared && this.#shared.generation(session) !== pending.generation) {
+          if (this.#active.get(session) === responseId) this.#active.delete(session);
+          return;
+        }
         this.#active.delete(session);
         await this.#cancelPermissions(session);
         if (typeof responseId === "bigint") this.#shared?.settledPrompt(session, responseId);
@@ -965,8 +921,11 @@ export class AntigravityAcp {
       type: "response",
       id: responseId,
       method: pending.method,
-      ...(this.#shared &&
-        session !== null && { sessionId: session, generation: pending.generation }),
+      ...(session !== null &&
+        (this.#shared || pending.method === "session/prompt") && {
+          sessionId: session,
+          generation: pending.generation,
+        }),
       ...(error ? { error } : { result }),
     };
   }

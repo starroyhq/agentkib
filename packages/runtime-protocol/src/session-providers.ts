@@ -108,6 +108,9 @@ export interface SessionProjectAgentCapabilities {
 }
 
 interface SessionProviderIntegrationCapabilities {
+  /** Bundled clients can read provider enum values that older paired clients lack. */
+  usageLimitNotice?: "bundled-only";
+
   approvalRules?: ApprovalRuleCapability;
   commands?: { source: "built-in" | "reported" | "none" };
   /** Structured steps from observed native turns. A live snapshot may have no plan yet. */
@@ -422,6 +425,7 @@ const PROVIDERS = {
   },
   antigravity: {
     ...MANAGED_CAPABILITIES.antigravity,
+    usageLimitNotice: "bundled-only",
     planProgress: { executionModes: ["acp-managed"] },
     approvalRules: { list: true, revoke: false },
     commands: { source: "none" },

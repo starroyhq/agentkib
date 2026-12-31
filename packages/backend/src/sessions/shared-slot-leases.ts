@@ -273,6 +273,18 @@ export function withSharedSlotReader<T>(dataDir: string, read: (database: Databa
   );
 }
 
+/** Follow a historical slot to the root's latest lease, including after a slot change. */
+export function readSharedSlotLeaseForSlot(database: DatabaseSync, slotId: string) {
+  if (!schemaPresent(database)) return null;
+  const owner = database
+    .prepare(
+      "SELECT auth_base AS authBase, slot_id AS slotId FROM managed_shared_slots WHERE slot_id=?",
+    )
+    .get(slotId);
+  if (!owner) return null;
+  return readLease(database, ownerSchema.parse(owner).authBase);
+}
+
 /** Read lease evidence. Only explicit cleanup may bypass the target root's directory check. */
 export function readSharedSlotLease(
   dataDir: string,

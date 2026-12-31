@@ -18,6 +18,7 @@ import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { HostScopeReplica } from "./scope-replica";
 import { HOSTED_ORIGIN, WebAccessService, type HostSessionRequest } from "./service";
 import { SessionScopeShadow } from "./session-scope-shadow";
+import { projectUsageFields } from "./session-projection";
 import { scopedSessionReadsEnabled } from "./session-scope-rollout";
 import { prepareSessionSourceLinks } from "./session-source-links";
 
@@ -91,6 +92,8 @@ async function fixture(
     scopeReason: undefined as SessionScopeRefusalReason | undefined,
     nativeUnavailable: false,
     eventsFailure: undefined as string | undefined,
+    usageLimit: undefined as Record<string, unknown> | undefined,
+    executionMode: "codex-managed",
   };
   const peer = { workspaceId: alsoAllowed, registered: true };
   let events: unknown[] = [];
@@ -189,7 +192,11 @@ async function fixture(
         sessionId,
         workspaceId: row?.workspace_id,
         status: "idle",
-        executionMode: "codex-managed",
+        executionMode: state.executionMode,
+        ...(state.usageLimit && {
+          usageLimit: state.usageLimit,
+          reason: "antigravity-usage-limited",
+        }),
       },
       capabilities: {
         status: "idle",
@@ -1155,4 +1162,27 @@ it("keeps an old dispatch jump out of history when its peer moves after the scop
   expect(JSON.parse(retry.body).events).toEqual([
     { ...event, worker_dispatch: { ...card, peer: { label: "Worker" } } },
   ]);
+});
+
+it("keeps the AGY quota reason readable for paired clients with the legacy enum", async () => {
+  const host = await fixture("restricted");
+  const usageLimit = {
+    agent: "antigravity",
+    kind: "quota",
+    resetsAt: null,
+    continueAt: null,
+    scope: null,
+    message: "Manual recovery is unavailable.",
+    manual: "reset-unknown",
+    autoContinues: 0,
+  };
+  Object.assign(host.state, { agent: "antigravity", executionMode: "acp-managed", usageLimit });
+  const response = await host.get("live");
+  expect(response.status).toBe(200);
+  const remote = JSON.parse(response.body);
+  expect(remote).toMatchObject({ reason: "antigravity-usage-limited" });
+  expect(remote).not.toHaveProperty("usageLimit");
+  expect(projectUsageFields(host.service, { usageLimit }, host.service.localDevice)).toEqual({
+    usageLimit,
+  });
 });

@@ -1154,9 +1154,22 @@ it("drops work queued for a closed generation before it can target the reattache
   const resume = await f.client.resumeSession("A", cwd);
   f.reply(resume);
   expect(await f.client.nextEvent()).toMatchObject({ id: resume, generation: closed.generation });
+  let dispatch: { id: AcpId; generation: number } | undefined;
+  const current = await f.client.prompt("A", "current", (id, generation) => {
+    dispatch = { id, generation };
+  });
+  f.send({ id: a, error: { code: -32603n, message: "quota exceeded" } });
   f.reply(b, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ id: b });
-  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+  f.reply(current, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({
+    id: current,
+    sessionId: "A",
+    generation: closed.generation,
+    result: endTurn,
+  });
+  expect(dispatch).toEqual({ id: current, generation: closed.generation });
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(3);
 });
 
 async function fillClosedHistory(f: ReturnType<typeof peer>) {

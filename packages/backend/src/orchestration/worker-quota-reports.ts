@@ -1,3 +1,4 @@
+import { workerQuotaAuthority, type WorkerQuotaAuthority } from "../sessions/lane-observer";
 import { turnReport, workerReport, type LaneReport } from "../orchestration-report-content";
 import { latestWorkerQuotaHoldKey, workerQuotaTurnKey } from "../orchestration-report-keys";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
@@ -19,6 +20,19 @@ type StateCheck = { watch: WorkerWatch; reports: LaneReport[] };
 type HistoryReader = Pick<LaneHost, "events">;
 type ReadTerminal = (read: HistoryReader) => Promise<LaneReport | null>;
 
+function withQuotaAuthority(state: Record<string, unknown> | null, check: StateCheck): StateCheck {
+  const quotaAuthority = workerQuotaAuthority(state);
+  if (!quotaAuthority) return check;
+  return {
+    ...check,
+    reports: check.reports.map((report) =>
+      report.quotaEnd || report.meta?.kind === "usage-limit" || report.key?.startsWith("limit:")
+        ? { ...report, quotaAuthority }
+        : report,
+    ),
+  };
+}
+
 /** Hold the live reply until supervision can pair it with the account quota notice. */
 export class WorkerQuotaReports {
   #live = new Map<string, Map<string, ReadTerminal>>();
@@ -31,9 +45,11 @@ export class WorkerQuotaReports {
     historyTurnId: string | undefined,
     replyText: string | null | undefined,
     endedAt: number,
+    quotaAuthority?: WorkerQuotaAuthority,
   ): void {
     const { lead, lane } = owner;
-    const stored = registry.updateReports(lead.sessionId, (current, keys) => {
+    const stored = registry.updateReports(lead.sessionId, (current, keys, database) => {
+      if (quotaAuthority && !quotaAuthority(database)) return false;
       if (!current.lanes.some(({ id }) => id === lane.id) || keys.has(lane, turnId)) return false;
       return keys.rememberDurable(lane, workerQuotaTurnKey(turnId));
     });
@@ -101,7 +117,7 @@ export class WorkerQuotaReports {
         if (!completion) unverifiedTimes.add(id);
       }
     }
-    if (!candidates.size) return supervise(live);
+    if (!candidates.size) return withQuotaAuthority(live, supervise(live));
     // The terminal observer may have recorded a quota while the scan was reading history.
     const latest = await recheck();
     if (!latest || latest.usageLimitPending === true) return supervise(latest);
@@ -147,7 +163,7 @@ export class WorkerQuotaReports {
         },
       });
     }
-    return { ...result, reports };
+    return withQuotaAuthority(latest, { ...result, reports });
   }
 
   settled(reports: readonly LaneReport[]): void {

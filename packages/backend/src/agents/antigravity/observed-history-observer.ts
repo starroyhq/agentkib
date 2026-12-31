@@ -70,6 +70,9 @@ export function antigravityPromptTerminalHandler(
   identity: PromptTerminalIdentity,
   record: PromptTerminalRecord,
   currentRuntimeBootId?: string,
+  verifyQuotaSource?: () => boolean,
+  queuedTerminal?: () => Parameters<typeof recordAntigravityPromptTerminal>[6],
+  quotaAuthority?: () => Parameters<typeof recordAntigravityPromptTerminal>[7],
 ) {
   return (terminal: PromptTerminal) =>
     recordAntigravityPromptTerminal(
@@ -78,6 +81,9 @@ export function antigravityPromptTerminalHandler(
       record,
       terminal,
       currentRuntimeBootId,
+      verifyQuotaSource,
+      queuedTerminal?.(),
+      quotaAuthority?.(),
     );
 }
 

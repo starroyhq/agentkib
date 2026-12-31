@@ -490,10 +490,54 @@ function provenPriorAdmission(
 }
 
 /** Rebuild the whole path and compare every connected record, including older editions. */
-export function readQueuePrivateEvidence(
+export function readQueuePrivateEvidence(db: DatabaseSync, item: Facts, scope: Scope) {
+  return readQueueEvidenceChain(db, item, scope);
+}
+
+/** These references reserve an actual attempt. IDs for items and editions are separate. */
+export function hasQueueDispatchReference(db: DatabaseSync, requestId: string): boolean {
+  return !!db
+    .prepare(`SELECT 1 FROM managed_commands WHERE request_id<>?1 AND (
+      CASE WHEN json_valid(evidence) THEN
+        json_extract(evidence,'$.queueTailV1.requestId')=?1 OR
+        json_extract(evidence,'$.queuedSubmission.requestId')=?1 OR
+        json_extract(evidence,'$.queuedWithdrawal.attemptRequestId')=?1
+      END OR CASE WHEN json_valid(result) THEN json_extract(result,'$.queuedSubmission.requestId')=?1 END
+    ) LIMIT 1`)
+    .get(requestId);
+}
+
+// For quota retention only. Verify the dispatch's committed edition without using
+// current work or returning any authority to replay a prompt.
+export function hasHistoricalAgyQueueDispatch(
+  db: DatabaseSync,
+  claim: { requestId: string; sessionId: string; deviceId: string | null },
+  workspaceId: string,
+  witness: unknown,
+): boolean {
+  const dispatch = dispatchShape.safeParse(witness);
+  if (!dispatch.success || !claim.deviceId) return false;
+  const { itemId, editionRequestId } = dispatch.data;
+  const chain = readQueueEvidenceChain(
+    db,
+    {
+      id: itemId,
+      requestId: claim.requestId,
+      originRequestId: editionRequestId,
+      deviceId: claim.deviceId,
+      originDeviceId: claim.deviceId,
+    },
+    { sessionId: claim.sessionId, workspaceId, executionMode: "antigravity-acp-managed" },
+    true,
+  );
+  return chain.status === "verified" && chain.latestAttempt === claim.requestId;
+}
+
+function readQueueEvidenceChain(
   db: DatabaseSync,
   item: Facts,
   scope: Scope,
+  historicalQuota = false,
 ): QueuePrivateEvidence {
   if (typeof item.id !== "string" || typeof item.requestId !== "string") return invalid;
   const itemId = item.id;
@@ -512,7 +556,8 @@ export function readQueuePrivateEvidence(
   const priorFormatRow = decoded.find(
     ({ row, e }) => row.request_id === item.originRequestId && e?.queueProofV1 === undefined,
   );
-  const prior = priorFormatRow && provenPriorAdmission(db, decoded, item, scope);
+  const prior =
+    historicalQuota || !priorFormatRow ? undefined : provenPriorAdmission(db, decoded, item, scope);
   const historicalMigration =
     scope.executionMode === "dsh-follower" && item.dshQueueMigration !== undefined;
   if (!versioned.length && !prior) {
@@ -700,7 +745,7 @@ export function readQueuePrivateEvidence(
     seen.size !== events.length + 1 ||
     tail.requestId !== latestRequestId ||
     tail.digest !== latestDigest ||
-    editor !== item.editedByDeviceId ||
+    (!historicalQuota && editor !== item.editedByDeviceId) ||
     (!migration &&
       item.originRequestId !== editionRequestId &&
       !(scope.executionMode === "dsh-follower" && item.originRequestId === origin)) ||
@@ -709,7 +754,9 @@ export function readQueuePrivateEvidence(
       (!lastDispatch ||
         !unwritten(lastDispatch.row, lastDispatch.envelope) ||
         actualAttempt !== replacementDispatchId(itemId, attempt))) ||
-    (!migration && content !== inputDigest(item.input, item.requiresAttachments))
+    (!historicalQuota &&
+      !migration &&
+      content !== inputDigest(item.input, item.requiresAttachments))
   )
     return invalid;
   return {

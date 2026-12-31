@@ -12,6 +12,7 @@ export {
 export const DSH_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
 
 export const DSH_BRIDGE_PROTOCOL = 1 as const;
+export const DSH_HISTORY_COMMAND_TIMEOUT_MS = 15_000;
 export const DSH_BRIDGE_PLUGIN_VERSION: string = DSH_BRIDGE_COMPATIBILITY.pluginVersion;
 export const DSH_BRIDGE_PATHS = {
   register: "/v1/register",

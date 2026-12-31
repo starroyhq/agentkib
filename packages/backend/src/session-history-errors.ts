@@ -1,6 +1,8 @@
 import {
+  DSH_HISTORY_COMMAND_TIMEOUT_MS,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
+  RUNTIME_HTTP_REQUEST_TIMEOUT_MS,
   sessionHistoryReadReason,
 } from "@agentkib/runtime-protocol";
 import { RpcFault } from "./rpc";
@@ -125,6 +127,10 @@ export type ReadSessionHistoryOptions = {
 const sleep = (milliseconds: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
+// Reserve one second for local history and delivery of the RPC failure to the HTTP caller.
+const DSH_HISTORY_RETRY_WINDOW_MS =
+  RUNTIME_HTTP_REQUEST_TIMEOUT_MS - DSH_HISTORY_COMMAND_TIMEOUT_MS - 1_000;
+
 export class TranscriptPathChangedError extends Error {
   readonly reason = REMOTE_ERROR_CODES.transcriptCursorStale;
 
@@ -167,6 +173,9 @@ export async function readSessionHistory<T>(
 ): Promise<T> {
   const maxTransparentRetries = Math.max(0, Math.min(options.maxTransparentRetries ?? 1, 1));
   const wait = options.sleep ?? sleep;
+  const dshRetryUntil = performance.now() + DSH_HISTORY_RETRY_WINDOW_MS;
+  const hasRetryBudget = (reason: string | undefined) =>
+    reason !== REMOTE_ERROR_CODES.dshHistoryUnavailable || performance.now() < dshRetryUntil;
   let attempt = 0;
   while (true) {
     try {
@@ -180,14 +189,15 @@ export async function readSessionHistory<T>(
         classification.retryable &&
         classification.reason !== REMOTE_ERROR_CODES.dshHistoryTimeout &&
         !(error instanceof HistoryIndexLockedError) &&
-        attempt <= maxTransparentRetries
+        attempt <= maxTransparentRetries &&
+        hasRetryBudget(classification.reason)
       ) {
         const delay =
           typeof options.retryDelayMs === "function"
             ? options.retryDelayMs(attempt, classification)
             : (options.retryDelayMs ?? 50);
         if (delay > 0) await wait(delay);
-        continue;
+        if (hasRetryBudget(classification.reason)) continue;
       }
       let failure: Error;
       if (error instanceof TranscriptPathChangedError) {

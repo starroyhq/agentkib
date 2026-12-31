@@ -3956,6 +3956,7 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
   const agent = "deepseek-harness";
   const coldSession = store.sessions.id(agent, "cold");
   const cachedSession = store.sessions.id(agent, "cached");
+  const retrySession = store.sessions.id(agent, "retry");
   store.close();
 
   vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
@@ -3979,7 +3980,8 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
   };
   await rpc("backend.initialize", { dataDir });
   const dsh = fakeDsh(workspace);
-  for (const nativeId of ["cold", "cached"]) {
+  const nativeIds = ["cold", "cached", "retry"];
+  for (const nativeId of nativeIds) {
     dsh.create(nativeId, nativeId);
     dsh.append(nativeId, "user/message", {
       role: "user",
@@ -3999,7 +4001,7 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
     dsh.close();
   });
   await until(() =>
-    [...plugin.hosts.values()].some((host) => host.watch.has("cold") && host.watch.has("cached")),
+    [...plugin.hosts.values()].some((host) => nativeIds.every((id) => host.watch.has(id))),
   );
 
   const listener = createServer();
@@ -4065,15 +4067,58 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
   expect(await recovered.json()).toMatchObject({ events: [{ content: "Body of cached" }] });
   expect(readIds()).toEqual(["cached", "cached"]);
 
+  // A second full native wait after this refusal would outlive the HTTP request.
+  const releaseRetry = Promise.withResolvers<void>();
+  observation.mockClear();
+  completed.clear();
+  observation
+    .mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 6_000));
+      throw new Error("Delayed native history refusal");
+    })
+    .mockImplementation(async (id) => {
+      await releaseRetry.promise;
+      return nativeRead(id);
+    });
+  try {
+    const delayed = await events(coldSession);
+    const body = await delayed.json();
+    expect(body).toEqual({
+      error: REMOTE_ERROR_CODES.requestFailed,
+      reason: REMOTE_ERROR_CODES.dshHistoryUnavailable,
+      historyClass: "retryable-transient",
+      retryAction: "after-backoff",
+    });
+    expect(delayed.status).toBe(500);
+    expect(completed.has(coldSession)).toBe(true);
+    expect(readIds()).toEqual(["cold"]);
+    expect(conversationHistoryFailure(decodeApiError(delayed.status, body, "events"))).toEqual({
+      reason: REMOTE_ERROR_CODES.dshHistoryUnavailable,
+      historyClass: "retryable-transient",
+      retry: "after-backoff",
+    });
+  } finally {
+    releaseRetry.resolve();
+  }
+
   const release = Promise.withResolvers<void>();
   try {
     completed.clear();
     observation.mockClear();
+    let refusedRetrySession = false;
     observation.mockImplementation(async (id) => {
+      if (id === "retry" && !refusedRetrySession) {
+        refusedRetrySession = true;
+        throw new Error("Immediate native history refusal");
+      }
       await release.promise;
       return nativeRead(id);
     });
-    const [cold, cached] = await Promise.all([events(coldSession), events(cachedSession)]);
+    const [cold, cached, afterFastRefusal] = await Promise.all([
+      events(coldSession),
+      events(cachedSession),
+      events(retrySession),
+    ]);
     const coldBody = await cold.json();
     expect(coldBody).toEqual({
       error: REMOTE_ERROR_CODES.requestFailed,
@@ -4093,7 +4138,10 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
       events: [{ content: "Body of cached" }],
       warnings: [REMOTE_ERROR_CODES.dshHistoryTimeout],
     });
-    expect(readIds()).toEqual(["cached", "cold"]);
+    expect(afterFastRefusal.status).toBe(500);
+    expect(await afterFastRefusal.json()).toEqual(coldBody);
+    expect(completed.has(retrySession)).toBe(true);
+    expect(readIds()).toEqual(["cached", "cold", "retry", "retry"]);
   } finally {
     release.resolve();
   }
@@ -4101,7 +4149,7 @@ it("returns the native DSH history timeout before the paired HTTP deadline", asy
   const nextRead = await events(coldSession);
   expect(nextRead.status).toBe(200);
   expect(await nextRead.json()).toMatchObject({ events: [{ content: "Body of cold" }] });
-  expect(readIds()).toEqual(["cached", "cold", "cold"]);
+  expect(readIds()).toEqual(["cached", "cold", "cold", "retry", "retry"]);
 }, 35_000);
 
 describe("DeepSeek Harness plugin projections", () => {

@@ -1,6 +1,7 @@
 import {
   REMOTE_ERROR_CONTRACT,
   REMOTE_ERROR_CODES,
+  RUNTIME_HTTP_REQUEST_TIMEOUT_MS as RUNTIME_TIMEOUT_MS,
   type ScopeRegistry,
   type CatalogScopeProof,
 } from "@agentkib/runtime-protocol";
@@ -9,8 +10,6 @@ import type { CatalogReadCaller } from "@agentkib/backend/local-runtime-trace";
 import { catalogReadRequest } from "./catalog-stream";
 import { HttpError } from "./http-error";
 import { runtimeRequestDeadline } from "./read-request-errors";
-
-const RUNTIME_TIMEOUT_MS = 20_000;
 
 // The HTTP deadline does not cancel execution or settle the raw request.
 async function waitForRuntime<T>(

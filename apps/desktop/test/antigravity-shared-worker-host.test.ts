@@ -17227,18 +17227,185 @@ it("drops the sampled AGY quota before a catch-up report commits if authorizatio
   }
 });
 
+const quotaEntries = ["create", "direct", "queued"] as const;
+type QuotaEntry = (typeof quotaEntries)[number];
+
+async function startQuotaAttempt(f: ReturnType<typeof fixture>, entry: QuotaEntry) {
+  let requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created.accepted).toBe(true);
+  const { sessionId } = created;
+  if (entry === "create") return { sessionId, requestId };
+
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const action = {
+    sessionId,
+    deviceId,
+    requestId: randomUUID(),
+    expectedRevision: live.revision,
+    runtimeBootId: live.runtimeBootId,
+    text: "Original quota prompt",
+    experimentalEnabled: true,
+  };
+  if (entry === "direct") {
+    await expect(f.web.managedControl({ ...action, operation: "send" })).resolves.toMatchObject({
+      accepted: true,
+    });
+    return { sessionId, requestId: action.requestId };
+  }
+  await expect(f.web.managedControl({ ...action, operation: "queue-add" })).resolves.toMatchObject({
+    accepted: true,
+  });
+  const [queue] = await f.web.serialScheduleList();
+  expect(queue?.next).toBeTruthy();
+  requestId = queue!.next!.requestId;
+  expect(requestId).not.toBe(action.requestId);
+  const scheduled = {
+    sessionId,
+    deviceId,
+    requestId,
+    itemId: queue!.next!.itemId,
+    expectedRevision: queue!.revision,
+    runtimeBootId: queue!.runtimeBootId,
+  };
+  const permit = await f.web.serialSchedule({ operation: "schedule-prepare", ...scheduled });
+  expect(permit.accepted).toBe(true);
+  await expect(
+    f.web.serialSchedule({
+      operation: "schedule-dispatch",
+      ...scheduled,
+      permitId: permit.permitId,
+      restrictNativePolicy: false,
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  return { sessionId, requestId };
+}
+
+type QuotaFault = {
+  column: "result" | "evidence" | "submitted_intent_snapshot";
+  field: string;
+  replacement?: string | number;
+};
+
+function setQuotaFault(
+  f: ReturnType<typeof fixture>,
+  requestId: string,
+  { column, field, replacement }: QuotaFault,
+) {
+  const db = new DatabaseSync(f.ledgerFile);
+  try {
+    // Only the selected witness changes in this test ledger.
+    if (column === "submitted_intent_snapshot")
+      db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+    const changed =
+      replacement === undefined
+        ? db
+            .prepare(
+              `UPDATE managed_commands SET ${column}=json_remove(${column},?) WHERE request_id=?`,
+            )
+            .run(`$.${field}`, requestId)
+        : db
+            .prepare(
+              `UPDATE managed_commands SET ${column}=json_set(${column},?,?) WHERE request_id=?`,
+            )
+            .run(`$.${field}`, replacement, requestId);
+    expect(changed.changes).toBe(1);
+  } finally {
+    db.close();
+  }
+}
+
+const quotaColdFaults = [
+  ["intact", undefined],
+  ["original lease superseded", undefined],
+  ["auth root moved to another slot", undefined],
+  ["missing receipt field", { column: "result", field: "fingerprint" }],
+  ["wrong request", { column: "result", field: "requestId", replacement: "other-request" }],
+  ["wrong session", { column: "result", field: "sessionId", replacement: "other-session" }],
+  ["wrong device", { column: "result", field: "deviceId", replacement: "other-device" }],
+  ["wrong operation", { column: "result", field: "operation", replacement: "stop" }],
+  [
+    "wrong fingerprint",
+    { column: "result", field: "fingerprint", replacement: "other-fingerprint" },
+  ],
+  [
+    "wrong alias fingerprint",
+    { column: "result", field: "requestFingerprint", replacement: "other-fingerprint" },
+  ],
+  ["wrong native session", { column: "result", field: "nativeId", replacement: "other-native" }],
+  ["wrong workspace", { column: "result", field: "workspaceId", replacement: "other-workspace" }],
+  [
+    "wrong physical library",
+    { column: "result", field: "cliDatabaseIdentity", replacement: "other-library" },
+  ],
+  [
+    "refused receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "not-dispatched" },
+  ],
+  [
+    "wrong receipt execution mode",
+    { column: "result", field: "executionMode", replacement: "other-mode" },
+  ],
+  ["wrong receipt boot", { column: "result", field: "runtimeBootId", replacement: "other-boot" }],
+  ["missing receipt boot", { column: "result", field: "runtimeBootId" }],
+  ["wrong command boot", { column: "evidence", field: "runtimeBootId", replacement: "other-boot" }],
+  ["missing command boot", { column: "evidence", field: "runtimeBootId" }],
+  [
+    "wrong terminal RPC",
+    { column: "evidence", field: "agyPromptTerminal.rpcId", replacement: "99999" },
+  ],
+  ["missing terminal", { column: "evidence", field: "agyPromptTerminal" }],
+  [
+    "wrong binding creation",
+    { column: "evidence", field: "agyLease.bindingCreatedAt", replacement: 1 },
+  ],
+  ["missing binding creation", { column: "evidence", field: "agyLease.bindingCreatedAt" }],
+  [
+    "wrong lease host",
+    { column: "evidence", field: "agyLease.hostInstanceId", replacement: "other-lease-host" },
+  ],
+  [
+    "impossible lease epoch",
+    { column: "evidence", field: "agyLease.leaseEpoch", replacement: 9000 },
+  ],
+] satisfies [string, QuotaFault | undefined][];
+
 it.each([
-  ["intact", null, null],
-  ["missing runtime", "$.runtimeBootId", null],
-  ["contradictory runtime", "$.runtimeBootId", "other-historical-runtime"],
-  ["missing binding creation", "$.agyLease.bindingCreatedAt", null],
-  ["contradictory binding creation", "$.agyLease.bindingCreatedAt", 1],
-] as const)(
-  "recovers the AGY paused queue only with consistent historical quota evidence (%s)",
-  async (scenario, field, replacement) => {
+  ...quotaEntries.flatMap((entry) =>
+    quotaColdFaults.map(([label, fault]) => ({ entry, label, fault })),
+  ),
+  ...([
+    {
+      entry: "create",
+      label: "wrong creation bridge",
+      fault: { column: "evidence", field: "agyCreateSessionId", replacement: "other-session" },
+    },
+    {
+      entry: "direct",
+      label: "contradictory submission target",
+      fault: {
+        column: "submitted_intent_snapshot",
+        field: "targetIdentity.deviceId",
+        replacement: "other-device",
+      },
+    },
+    {
+      entry: "queued",
+      label: "wrong queue dispatch proof",
+      fault: { column: "evidence", field: "queueProofV1.digest", replacement: "0".repeat(64) },
+    },
+    {
+      entry: "queued",
+      label: "missing queue dispatch proof",
+      fault: { column: "evidence", field: "queueProofV1" },
+    },
+  ] satisfies { entry: QuotaEntry; label: string; fault: QuotaFault }[]),
+])(
+  "recovers the AGY paused queue only with consistent historical quota evidence ($entry, $label)",
+  async ({ entry, label, fault }) => {
     const f = fixture();
-    const requestId = randomUUID();
-    const { sessionId } = await f.create(requestId);
+    const { sessionId, requestId } = await startQuotaAttempt(f, entry);
     const hot = await f.live(sessionId);
     const added = await f.web.managedControl({
       operation: "queue-add",
@@ -17252,6 +17419,18 @@ it.each([
     });
     expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
     const itemId = (added.queuedSubmission as { id: string }).id;
+    const pauseScope = await f.live(sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "queue-pause",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        expectedRevision: pauseScope.revision,
+        runtimeBootId: pauseScope.runtimeBootId,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
     const terminal = observeQuotaTerminal(requestId);
     await f.failPrompt(sessionId, "quota exceeded");
     expect(await terminal).toMatchObject({ outcome: "usage-limit", status: "recorded" });
@@ -17261,22 +17440,23 @@ it.each([
     });
     await f.web.closeAsync();
 
-    if (field) {
-      const db = new DatabaseSync(f.ledgerFile);
-      try {
-        // Corrupt just one field of the already committed original. Neither
-        // the quota row nor the immutable submission is manufactured here.
-        expect(
-          db
-            .prepare(
-              "UPDATE managed_commands SET evidence=json_set(evidence,?,?) WHERE request_id=?",
-            )
-            .run(field, replacement, requestId).changes,
-        ).toBe(1);
-      } finally {
-        db.close();
-      }
+    if (label === "original lease superseded" || label === "auth root moved to another slot") {
+      const old = f.readSlotLease();
+      if (!old) throw new Error("Expected the original shared-slot lease");
+      if (old.state === "active") expect(retireSharedSlotLease(f.data, old)).toBe(true);
+      const next = beginSharedSlotLease(f.data, {
+        authBase: old.authBase,
+        slotId: label === "auth root moved to another slot" ? "subsequent-slot" : old.slotId,
+        bindingHostId:
+          label === "auth root moved to another slot" ? "new-binding-host" : old.bindingHostId,
+        hostInstanceId: "successor-host",
+      });
+      expect(next).toMatchObject({
+        status: "reserved",
+        lease: { leaseEpoch: old.leaseEpoch + 1 },
+      });
     }
+    if (fault) setQuotaFault(f, requestId, fault);
 
     const readback = () => {
       const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
@@ -17285,18 +17465,19 @@ it.each([
           queue: db
             .prepare(`SELECT
             json_extract(record,'$.paused') AS paused,
-            json_extract(record,'$.work[0].status') AS status,
-            json_extract(record,'$.work[0].input') AS input,
-            json_extract(record,'$.work[0].id') AS itemId
-            FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?`)
+            json_extract(record,'$.reason') AS reason,
+            json_extract(item.value,'$.status') AS status,
+            json_extract(item.value,'$.input') AS input,
+            json_extract(item.value,'$.id') AS itemId
+            FROM claude_host_states, json_each(record,'$.work') AS item WHERE json_extract(item.value,'$.id')=?`)
             .get(itemId),
           original: db
             .prepare(
-              "SELECT evidence,result,settlement_state FROM managed_commands WHERE request_id=?",
+              "SELECT evidence,result,submitted_intent_snapshot,settlement_state,fingerprint FROM managed_commands WHERE request_id=?",
             )
             .get(requestId),
           quota: db
-            .prepare("SELECT record FROM managed_usage_limits WHERE session_id=?")
+            .prepare("SELECT record,saved_at FROM managed_usage_limits WHERE session_id=?")
             .get(sessionId),
         };
       } finally {
@@ -17304,6 +17485,7 @@ it.each([
       }
     };
 
+    const frames = f.writes.length;
     const restarted = f.restartProcess();
     try {
       const [listed] = await restarted.web.serialScheduleList();
@@ -17311,6 +17493,7 @@ it.each([
       const before = readback();
       expect(before.queue).toEqual({
         paused: 1,
+        reason: "user-paused",
         status: "pending",
         input: "Keep this queued draft",
         itemId,
@@ -17320,7 +17503,6 @@ it.each([
 
       const live = await restarted.web.request({ operation: "live", sessionId });
       expect(live.runtimeBootId).not.toBe(hot.runtimeBootId);
-      const frames = f.writes.length;
       const recovered = await restarted.web.managedControl({
         operation: "queue-resume",
         sessionId,
@@ -17331,7 +17513,7 @@ it.each([
         runtimeBootId: live.runtimeBootId,
       });
       const after = readback();
-      const intact = scenario === "intact";
+      const intact = !fault;
       expect.soft(live).toMatchObject(
         intact
           ? { sendEnabled: false, usageLimit: { kind: "quota" } }
@@ -17352,7 +17534,11 @@ it.each([
               recovery: "reconcile",
             },
       );
-      expect.soft(after.queue).toEqual({ ...before.queue, paused: intact ? 0 : 1 });
+      expect.soft(after.queue).toEqual({
+        ...before.queue,
+        paused: intact ? 0 : 1,
+        reason: intact ? null : "user-paused",
+      });
       expect(after.original).toEqual(before.original);
       expect(after.quota).toEqual(before.quota);
       const latest = await restarted.web.request({ operation: "live", sessionId });
@@ -17375,11 +17561,73 @@ it.each([
       expect(await restarted.web.serialScheduleList()).toMatchObject([
         { sessionId, paused: !intact, pending: true, next: null },
       ]);
+      expect(readback()).toEqual(after);
       expect(f.writes).toHaveLength(frames);
     } finally {
       await restarted.web.closeAsync();
       restarted.readers.close();
       restarted.commands.close();
     }
+  },
+);
+
+it.each(
+  quotaEntries.flatMap((entry) =>
+    (["intact", "fingerprint", "nativeId", "deviceId", "operation", "controlOutcome"] as const).map(
+      (field) => ({
+        entry,
+        field,
+      }),
+    ),
+  ),
+)(
+  "checks the original AGY receipt before recording the quota terminal ($entry, $field)",
+  async ({ entry, field }) => {
+    const f = fixture();
+    const { requestId, sessionId } = await startQuotaAttempt(f, entry);
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+        .get(requestId);
+      const ack = JSON.parse(String(row?.result));
+      expect(ack).toMatchObject({ accepted: true, requestId, sessionId });
+      if (entry === "queued") expect(ack.fingerprint).toBeUndefined();
+    } finally {
+      db.close();
+    }
+    if (field !== "intact")
+      setQuotaFault(f, requestId, {
+        column: "result",
+        field,
+        replacement: field === "controlOutcome" ? "not-dispatched" : "contradictory-receipt-field",
+      });
+    const terminal = observeQuotaTerminal(requestId);
+    const frames = f.writes.length;
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({
+      status: "recorded",
+      outcome: field === "intact" ? "usage-limit" : "failed",
+    });
+    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      const table = ledger
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'")
+        .get();
+      const quota =
+        table &&
+        ledger.prepare("SELECT record FROM managed_usage_limits WHERE session_id=?").get(sessionId);
+      if (field === "intact") expect(quota).toBeDefined();
+      else expect(quota).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+    expect(await f.live(sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimit: field === "intact" ? { kind: "quota" } : null,
+      usageLimitPending: field !== "intact",
+    });
+    expect(f.receipt(requestId)).toMatchObject({ status: "unknown", completionObserved: false });
+    expect(f.writes).toHaveLength(frames);
   },
 );

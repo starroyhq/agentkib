@@ -490,10 +490,41 @@ function provenPriorAdmission(
 }
 
 /** Rebuild the whole path and compare every connected record, including older editions. */
-export function readQueuePrivateEvidence(
+export function readQueuePrivateEvidence(db: DatabaseSync, item: Facts, scope: Scope) {
+  return readQueueEvidenceChain(db, item, scope);
+}
+
+// For quota retention only. Verify the dispatch's committed edition without using
+// current work or returning any authority to replay a prompt.
+export function hasHistoricalAgyQueueDispatch(
+  db: DatabaseSync,
+  claim: { requestId: string; sessionId: string; deviceId: string | null },
+  workspaceId: string,
+  witness: unknown,
+): boolean {
+  const dispatch = dispatchShape.safeParse(witness);
+  if (!dispatch.success || !claim.deviceId) return false;
+  const { itemId, editionRequestId } = dispatch.data;
+  const chain = readQueueEvidenceChain(
+    db,
+    {
+      id: itemId,
+      requestId: claim.requestId,
+      originRequestId: editionRequestId,
+      deviceId: claim.deviceId,
+      originDeviceId: claim.deviceId,
+    },
+    { sessionId: claim.sessionId, workspaceId, executionMode: "antigravity-acp-managed" },
+    true,
+  );
+  return chain.status === "verified" && chain.latestAttempt === claim.requestId;
+}
+
+function readQueueEvidenceChain(
   db: DatabaseSync,
   item: Facts,
   scope: Scope,
+  historicalQuota = false,
 ): QueuePrivateEvidence {
   if (typeof item.id !== "string" || typeof item.requestId !== "string") return invalid;
   const itemId = item.id;
@@ -512,7 +543,8 @@ export function readQueuePrivateEvidence(
   const priorFormatRow = decoded.find(
     ({ row, e }) => row.request_id === item.originRequestId && e?.queueProofV1 === undefined,
   );
-  const prior = priorFormatRow && provenPriorAdmission(db, decoded, item, scope);
+  const prior =
+    historicalQuota || !priorFormatRow ? undefined : provenPriorAdmission(db, decoded, item, scope);
   const historicalMigration =
     scope.executionMode === "dsh-follower" && item.dshQueueMigration !== undefined;
   if (!versioned.length && !prior) {
@@ -700,7 +732,7 @@ export function readQueuePrivateEvidence(
     seen.size !== events.length + 1 ||
     tail.requestId !== latestRequestId ||
     tail.digest !== latestDigest ||
-    editor !== item.editedByDeviceId ||
+    (!historicalQuota && editor !== item.editedByDeviceId) ||
     (!migration &&
       item.originRequestId !== editionRequestId &&
       !(scope.executionMode === "dsh-follower" && item.originRequestId === origin)) ||
@@ -709,7 +741,9 @@ export function readQueuePrivateEvidence(
       (!lastDispatch ||
         !unwritten(lastDispatch.row, lastDispatch.envelope) ||
         actualAttempt !== replacementDispatchId(itemId, attempt))) ||
-    (!migration && content !== inputDigest(item.input, item.requiresAttachments))
+    (!historicalQuota &&
+      !migration &&
+      content !== inputDigest(item.input, item.requiresAttachments))
   )
     return invalid;
   return {

@@ -5,8 +5,14 @@ import { readRecordedWorkerDispatch } from "../../orchestration/worker-dispatch-
 import { hasAgyQueuedReport } from "../../orchestration/agy-report-custody";
 import { hasWorkerReportRequest } from "../../worker-report-ledger";
 import type { ScheduledQueueTerminalSource } from "../../sessions/control-claim-observation";
-import { readQueuePrivateEvidence } from "../../sessions/queue-private-evidence";
+import { hasMalformedCompletionEvidence } from "../../sessions/control-attempt-facts";
+import {
+  hasHistoricalAgyQueueDispatch,
+  readQueuePrivateEvidence,
+} from "../../sessions/queue-private-evidence";
 import { serialQueueKey } from "../../sessions/serial-queue-requests";
+import { readSharedSlotLeaseForSlot } from "../../sessions/shared-slot-leases";
+import { submittedIntentSnapshotIsProven } from "../../managed/submitted-intent-replay";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
@@ -199,6 +205,93 @@ type QuotaOrigin = Pick<AntigravityTarget, "nativeId" | "workspaceId"> & {
   runtimeBootId: string;
 };
 
+function matchesFields(record: Facts, expected: Facts, allowMissing = false) {
+  return Object.entries(expected).every(
+    ([key, value]) => record[key] === value || (allowMissing && record[key] === undefined),
+  );
+}
+
+/** The terminal writer fills the canonical identities. Only its input may be sparse. */
+function matchesQuotaReceipt(
+  result: Facts,
+  claim: OriginalClaim,
+  origin: QuotaOrigin,
+  operation: "create" | "send",
+  bindingProof: Facts,
+  stage: "before-terminal" | "historical",
+) {
+  const { binding, runtimeBootId, nativeId, workspaceId, physicalLibrary } = origin;
+  const create = operation === "create";
+  if (
+    hasMalformedCompletionEvidence(result) ||
+    (stage === "before-terminal"
+      ? result.controlOutcome !== undefined && result.controlOutcome !== "accepted"
+      : result.controlOutcome !== "unknown" &&
+        result.controlOutcome !== "cancelled" &&
+        result.controlOutcome !== "accepted") ||
+    result.status === "not-dispatched" ||
+    !matchesFields(result, {
+      requestId: claim.requestId,
+      sessionId: binding.sessionId,
+      runtimeBootId,
+      ...(create && { requestFingerprint: claim.fingerprint, nativeId, workspaceId }),
+    }) ||
+    !matchesFields(
+      result,
+      {
+        deviceId: claim.deviceId,
+        operation,
+        fingerprint: claim.fingerprint,
+        nativeId,
+        workspaceId,
+        cliDatabaseIdentity: physicalLibrary,
+      },
+      stage === "before-terminal",
+    ) ||
+    !matchesFields(
+      result,
+      { requestFingerprint: claim.fingerprint, executionMode: "acp-managed" },
+      true,
+    )
+  )
+    return false;
+  const receiptLease = result.agyLease;
+  return (
+    receiptLease === undefined ||
+    (isRecord(receiptLease) &&
+      matchesFields(receiptLease, {
+        bindingHostId: bindingProof.bindingHostId,
+        slotId: bindingProof.slotId,
+        hostInstanceId: bindingProof.hostInstanceId,
+        leaseEpoch: bindingProof.leaseEpoch,
+      }) &&
+      matchesFields(receiptLease, { bindingCreatedAt: binding.createdAt }, true))
+  );
+}
+
+function matchesHistoricalQuotaLease(db: DatabaseSync, evidence: Facts, binding: ManagedBinding) {
+  const proof = evidence.agyLease;
+  if (
+    binding.storageScope !== "shared-slot" ||
+    !binding.slotId ||
+    !isRecord(proof) ||
+    !exactBindingLease(evidence, binding)
+  )
+    return false;
+  const latest = readSharedSlotLeaseForSlot(db, binding.slotId);
+  if (!latest) return false;
+  // The lease ledger keeps only the most recent epoch per auth root.
+  // A surviving same-epoch row must still corroborate the actual writer.
+  return (
+    latest.leaseEpoch > Number(proof.leaseEpoch) ||
+    (latest.leaseEpoch === proof.leaseEpoch &&
+      latest.slotId === proof.slotId &&
+      latest.bindingHostId === proof.bindingHostId &&
+      latest.hostInstanceId === proof.hostInstanceId &&
+      latest.process !== null)
+  );
+}
+
 function matchesQuotaCommandOrigin(
   db: DatabaseSync,
   claim: OriginalClaim,
@@ -206,46 +299,59 @@ function matchesQuotaCommandOrigin(
   evidence: Facts,
   snapshot: unknown,
   result: Facts,
+  stage: "before-terminal" | "historical",
 ): boolean {
   const { binding, nativeId, workspaceId, physicalLibrary, runtimeBootId } = origin;
+  const operation = evidence.operation;
   const bindingProof = evidence.agyLease;
   if (
+    (operation !== "create" && operation !== "send") ||
     !isRecord(bindingProof) ||
+    !claim.deviceId ||
+    !claim.fingerprint ||
     !isRecord(snapshot) ||
+    !submittedIntentSnapshotIsProven(snapshot) ||
     !isRecord(snapshot.targetIdentity) ||
-    evidence.executionMode !== "antigravity-acp-managed" ||
-    evidence.fingerprint !== claim.fingerprint ||
-    evidence.workspaceId !== workspaceId ||
-    evidence.nativeId !== nativeId ||
-    evidence.cliDatabaseIdentity !== physicalLibrary ||
-    evidence.runtimeBootId !== runtimeBootId ||
-    result.requestId !== claim.requestId ||
-    result.sessionId !== binding.sessionId ||
-    result.runtimeBootId !== runtimeBootId ||
-    snapshot.version !== 1 ||
-    snapshot.operation !== evidence.operation ||
-    snapshot.requestId !== claim.requestId ||
-    snapshot.attemptId !== claim.requestId ||
-    snapshot.intentId !== claim.requestId ||
-    snapshot.fingerprint !== claim.fingerprint ||
-    snapshot.deviceId !== claim.deviceId ||
-    snapshot.workspaceId !== workspaceId ||
-    snapshot.sessionId !== claim.sessionId ||
-    snapshot.runtimeBootId !== runtimeBootId ||
-    snapshot.targetIdentity.sessionId !== claim.sessionId ||
-    snapshot.targetIdentity.deviceId !== claim.deviceId ||
-    snapshot.targetIdentity.workspaceId !== workspaceId ||
-    snapshot.targetIdentity.runtimeBootId !== runtimeBootId
+    !matchesFields(evidence, {
+      executionMode: "antigravity-acp-managed",
+      fingerprint: claim.fingerprint,
+      workspaceId,
+      nativeId,
+      cliDatabaseIdentity: physicalLibrary,
+      runtimeBootId,
+    }) ||
+    !matchesFields(snapshot, {
+      operation,
+      requestId: claim.requestId,
+      attemptId: claim.requestId,
+      intentId: claim.requestId,
+      fingerprint: claim.fingerprint,
+      deviceId: claim.deviceId,
+      workspaceId,
+      sessionId: claim.sessionId,
+      runtimeBootId,
+    }) ||
+    !matchesFields(snapshot.targetIdentity, {
+      sessionId: claim.sessionId,
+      deviceId: claim.deviceId,
+      workspaceId,
+      runtimeBootId,
+    }) ||
+    !matchesQuotaReceipt(result, claim, origin, operation, bindingProof, stage)
   )
     return false;
-  if (evidence.operation === "create")
+  if (operation === "create")
     return (
       claim.sessionId === `antigravity-create:${claim.requestId}` &&
       evidence.agyCreateSessionId === binding.sessionId &&
-      result.nativeId === nativeId &&
-      result.workspaceId === workspaceId &&
       snapshot.source === "antigravity-managed-create" &&
-      snapshot.text !== null &&
+      snapshot.productionEntry === "session-provider.create" &&
+      typeof snapshot.text === "string" &&
+      matchesFields(snapshot.targetIdentity, {
+        nativeId: null,
+        physicalLibraryIdentity: null,
+        leaseGeneration: null,
+      }) &&
       db
         .prepare(`SELECT 1 FROM managed_session_origins
         WHERE session_id=? AND create_request_id=? AND native_id=? AND device_id=? AND workspace_id=?
@@ -265,18 +371,23 @@ function matchesQuotaCommandOrigin(
     );
   const leaseGeneration = snapshot.targetIdentity.leaseGeneration;
   return (
-    evidence.operation === "send" &&
     claim.sessionId === binding.sessionId &&
     evidence.requestId === claim.requestId &&
     evidence.deviceId === claim.deviceId &&
     evidence.sessionId === binding.sessionId &&
     snapshot.source === "antigravity-managed-control" &&
+    snapshot.productionEntry === "session-provider.control" &&
     snapshot.targetIdentity.nativeId === nativeId &&
     snapshot.targetIdentity.physicalLibraryIdentity === physicalLibrary &&
     isRecord(leaseGeneration) &&
     leaseGeneration.bindingHostId === binding.hostId &&
     leaseGeneration.slotId === bindingProof.slotId &&
-    leaseGeneration.leaseEpoch === bindingProof.leaseEpoch
+    leaseGeneration.leaseEpoch === bindingProof.leaseEpoch &&
+    (stage === "before-terminal" ||
+      (evidence.serialQueueBound === undefined
+        ? evidence.queueProofV1 === undefined
+        : evidence.serialQueueBound === true &&
+          hasHistoricalAgyQueueDispatch(db, claim, workspaceId, evidence.queueProofV1)))
   );
 }
 
@@ -313,7 +424,7 @@ export function verifiesHistoricalAntigravityQuota(
   return (
     typeof runtimeBootId === "string" &&
     !!runtimeBootId &&
-    exactBindingLease(evidence, target.binding) &&
+    matchesHistoricalQuotaLease(db, evidence, target.binding) &&
     matchesQuotaCommandOrigin(
       db,
       claim,
@@ -321,6 +432,7 @@ export function verifiesHistoricalAntigravityQuota(
       evidence,
       JSON.parse(claim.snapshot),
       result,
+      "historical",
     )
   );
 }
@@ -362,6 +474,7 @@ export function isOwnedAntigravityQuotaTerminal(
       evidence,
       snapshot,
       result,
+      "before-terminal",
     )
   )
     return false;

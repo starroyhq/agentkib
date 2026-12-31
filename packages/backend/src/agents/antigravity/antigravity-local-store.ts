@@ -48,7 +48,8 @@ const MAX_TOTAL = 32 * 1024 * 1024;
 const MAX_RECORDS = 10_000;
 const MAX_TRAJECTORY_ENTRIES = MAX_RECORDS * 4;
 const TRAJECTORY_SCAN_BATCH = 512;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ANTIGRAVITY_NATIVE_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type Field = { number: number; value: Buffer | bigint };
 type Metadata = Omit<AntigravityLocalRecord, "surface" | "workspace" | "availability"> & {
@@ -138,7 +139,8 @@ function protoMetadata(data: Buffer, expectedId?: string): Metadata {
   // The summary's field 4 is another UUID, not the conversation identity.
   // Only the database primary key or the protobuf map key proves this identity.
   const id = expectedId;
-  if (!id || !UUID.test(id)) throw new Error("Invalid Antigravity summary identity");
+  if (!id || !ANTIGRAVITY_NATIVE_ID_PATTERN.test(id))
+    throw new Error("Invalid Antigravity summary identity");
   const title = first(values, 1);
   const workspaces = protoWorkspaces(values);
   let updated: string | null = null;
@@ -302,7 +304,9 @@ function databaseWorkspaces(row: Row): string[] {
 }
 
 function nativeId(value: unknown): string | undefined {
-  return typeof value === "string" && UUID.test(value) ? value.toLowerCase() : undefined;
+  return typeof value === "string" && ANTIGRAVITY_NATIVE_ID_PATTERN.test(value)
+    ? value.toLowerCase()
+    : undefined;
 }
 
 function workspaceProof(read: () => string[]): string[] {
@@ -372,7 +376,7 @@ function* cliTrajectoryStems(directory: string) {
       if (!entry) return;
       if (seen === MAX_TRAJECTORY_ENTRIES) throw new AntigravityTrajectoryScanLimit();
       const stem = entry.isFile() && entry.name.endsWith(".db") ? entry.name.slice(0, -3) : "";
-      if (UUID.test(stem)) {
+      if (ANTIGRAVITY_NATIVE_ID_PATTERN.test(stem)) {
         if (++candidates > MAX_RECORDS) throw new AntigravityTrajectoryScanLimit();
         yield stem;
       } else yield null;
@@ -506,7 +510,7 @@ export class AntigravityLocalStore {
     includeCli = true,
     requireUniqueCli = false,
   ): AntigravityTrajectoryVersion {
-    if (!UUID.test(id)) throw new Error("session-unavailable");
+    if (!ANTIGRAVITY_NATIVE_ID_PATTERN.test(id)) throw new Error("session-unavailable");
     const lower = id.toLowerCase();
     const root = includeCli ? this.#cliRoot() : null;
     const canonical = cliFileVersion(root, lower);
@@ -748,7 +752,12 @@ export class AntigravityLocalStore {
     cursor: string | null,
     limit: number,
   ): ConversationEventPage {
-    if (!UUID.test(id) || !Number.isInteger(limit) || limit < 1 || limit > 500)
+    if (
+      !ANTIGRAVITY_NATIVE_ID_PATTERN.test(id) ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 500
+    )
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
     const root = this.storage?.sharedSlot
       ? this.#cliRoot()

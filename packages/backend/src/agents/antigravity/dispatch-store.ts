@@ -11,12 +11,10 @@ import {
   type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
 import { observeAntigravityPromptSource } from "./control-command";
-import { needsPrivateCreateProof } from "./private-create-ledger";
 import type { AntigravityRunnerRecord } from "./session-target";
 
 export class AntigravityDispatchStore {
   constructor(
-    private readonly dataDir: string,
     private readonly local: AntigravityLocalStore,
     private readonly shared: (binding?: ManagedBinding) => AntigravityLocalStore | undefined,
     private readonly checkWritable: (
@@ -47,13 +45,12 @@ export class AntigravityDispatchStore {
       );
     };
     let version;
-    let needsOrigin;
+    const defaultBinding = binding?.storageScope === "provider-default";
     try {
-      needsOrigin = binding && needsPrivateCreateProof(this.dataDir, binding);
       version = (this.shared(binding) ?? this.local).trajectoryVersion(
         nativeId,
         true,
-        requireUniqueCli || needsOrigin,
+        requireUniqueCli || defaultBinding,
       );
     } catch (error) {
       throw unavailable(error);
@@ -71,7 +68,7 @@ export class AntigravityDispatchStore {
       throw new AcpUndispatchedError("session-read-only");
     }
     if (version.cli === null && !creating) throw unavailable();
-    if (binding && needsOrigin) {
+    if (defaultBinding) {
       try {
         this.verifyOrigin(binding, version);
       } catch (error) {
@@ -156,7 +153,7 @@ export class AntigravityDispatchStore {
     baseline: AntigravityTrajectoryVersion,
   ): boolean {
     try {
-      if (binding && !needsPrivateCreateProof(this.dataDir, binding)) return true;
+      if (binding && binding.storageScope !== "provider-default") return true;
       this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
       return true;
     } catch (error) {

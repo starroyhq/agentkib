@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
@@ -21,9 +22,16 @@ export function antigravityUpgradeBlocker(
   host: Host,
   binding: ManagedBinding,
   activeControl?: ActiveControl,
+  database?: DatabaseSync,
 ): AntigravityRecoveryBlocker | null {
   if (binding.storageScope !== "shared-slot") return null;
-  return withAntigravityUpgradeFacts(host, binding, antigravityUpgradeBlockerFrom, activeControl);
+  return withAntigravityUpgradeFacts(
+    host,
+    binding,
+    antigravityUpgradeBlockerFrom,
+    activeControl,
+    database,
+  );
 }
 
 export function antigravityUpgradeBlockerFrom({ facts }: AntigravityUpgradeSnapshot) {
@@ -127,9 +135,10 @@ export function assertAntigravityUpgradeAdmission(
   host: Host,
   binding: ManagedBinding,
   activeControl?: ActiveControl,
+  database?: DatabaseSync,
 ): void {
   const started = performance.now();
-  const blocker = antigravityUpgradeBlocker(host, binding, activeControl);
+  const blocker = antigravityUpgradeBlocker(host, binding, activeControl, database);
   if (!blocker) return;
   traceAntigravityRecoveryBlocker(
     { stage: "upgrade-admission", result: blocker.reason },
@@ -144,13 +153,14 @@ export function assertAntigravityIdleControl(
   sessionId: string,
   binding: ManagedBinding | undefined,
   active?: ActiveControl,
+  database?: DatabaseSync,
 ) {
   if (binding?.storageScope === "shared-slot")
-    assertAntigravityUpgradeAdmission(host, binding, active);
+    assertAntigravityUpgradeAdmission(host, binding, active, database);
   else if (
     active
       ? active.sessionId !== sessionId ||
-        !canContinueAntigravityDefaultControl(host.dataDir, active)
+        !canContinueAntigravityDefaultControl(host.dataDir, active, database)
       : managedSessionHasUnknownCommands(host.dataDir, sessionId)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");

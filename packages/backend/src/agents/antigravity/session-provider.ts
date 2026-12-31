@@ -202,12 +202,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       localStore,
       (binding) => this.#shared.source(binding),
       (shared, check) => this.#checkWritable(true, shared, check),
-      (binding, version) => verifyPrivateCreateOrigin(host, binding, version),
+      (binding, version, database) => verifyPrivateCreateOrigin(host, binding, version, database),
     );
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
-      verifyUnbound: (id, nativeId) =>
+      verifyUnbound: (id, nativeId, database) =>
         assertNoUnboundPrivateCreate(
           host.dataDir,
           { sessionId: id, nativeId, workspaceId: host.store.sessions.get(id)?.workspace_id },
@@ -230,6 +230,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             },
             trajectory: (native) => localStore.defaultTrajectory(native),
           },
+          database,
         ),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),

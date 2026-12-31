@@ -635,11 +635,16 @@ function nativeIdFromStoredRecord(value: unknown): string | undefined {
   }
 }
 
-export function dispatchManagedCommand(dataDir: string, requestId: string): void {
+export function dispatchManagedCommand(
+  dataDir: string,
+  requestId: string,
+  verifyAuthority?: (database: DatabaseSync) => void,
+): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
+    verifyAuthority?.(database);
     dispatchManagedCommandInTransaction(database, requestId);
     const session = database
       .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")

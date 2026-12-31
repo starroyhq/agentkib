@@ -581,7 +581,9 @@ function readActionProof(
   action: Action,
   sessionKey: (native: string) => string,
   trajectory: (native: string) => string | null,
+  dispatchDatabase?: DatabaseSync,
 ) {
+  if (dispatchDatabase) return classifyHistory(dispatchDatabase, action, sessionKey, trajectory);
   return withManagedLedgerReader(
     dataDir,
     (database) => {
@@ -606,6 +608,7 @@ export function assertNoUnboundPrivateCreate(
   trajectory: (native: string) => string | null,
   sessionKey: (native: string) => string,
   released: ReleasedCreateContext,
+  dispatchDatabase?: DatabaseSync,
 ) {
   const decision = readActionProof(
     dataDir,
@@ -618,6 +621,7 @@ export function assertNoUnboundPrivateCreate(
     },
     sessionKey,
     trajectory,
+    dispatchDatabase,
   );
   if (decision === "allowed" || (!target.nativeId && decision === "resolve-target")) return;
   // A fresh data root has no ledger before any managed action.
@@ -633,6 +637,7 @@ export function assertPrivateBindingAction(
   sessionKey: (native: string) => string,
   trajectory: (native: string) => string | null,
   verifyPrivateScope: (physicalIdentity: string) => void,
+  dispatchDatabase?: DatabaseSync,
 ) {
   if (
     readActionProof(
@@ -647,6 +652,7 @@ export function assertPrivateBindingAction(
       },
       sessionKey,
       trajectory,
+      dispatchDatabase,
     ) !== "allowed"
   )
     throw refuse();

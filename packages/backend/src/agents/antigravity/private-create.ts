@@ -212,6 +212,7 @@ export function verifyPrivateCreateOrigin(
   host: AntigravitySessionHost,
   binding: ManagedBinding,
   version: AntigravityTrajectoryVersion,
+  database?: DatabaseSync,
 ) {
   const local = new AntigravityLocalStore(host.environment);
   assertPrivateBindingAction(
@@ -231,5 +232,6 @@ export function verifyPrivateCreateOrigin(
       if (current.cliDatabaseIdentity !== physicalIdentity)
         throw new AcpUndispatchedError("session-unavailable");
     },
+    database,
   );
 }

@@ -313,27 +313,27 @@ export function withAntigravityUpgradeFacts<T>(
   binding: ManagedBinding,
   consume: (snapshot: AntigravityUpgradeSnapshot) => T,
   active?: ActiveControl,
+  dispatchDatabase?: DatabaseSync,
 ): T | Unavailable {
+  const read = (database: DatabaseSync): { value: T } | Unavailable => {
+    const ownSnapshot = !database.isTransaction;
+    if (ownSnapshot) database.exec("BEGIN");
+    try {
+      const current = readManagedBindingFrom(database, binding);
+      if (current.status !== "active" || !isDeepStrictEqual(current.binding, binding))
+        return { reason: "old-binding-unverified" };
+      const facts = [...antigravityCommandCandidates(database, current.binding)].map((candidate) =>
+        classify(candidate, current.binding, host, active),
+      );
+      return { value: consume({ database, facts: withSourceConflicts(facts, binding) }) };
+    } finally {
+      if (ownSnapshot) database.exec("ROLLBACK");
+    }
+  };
   try {
-    const result = withManagedLedgerReader<{ value: T } | Unavailable>(
-      host.dataDir,
-      (database) => {
-        const ownSnapshot = !database.isTransaction;
-        if (ownSnapshot) database.exec("BEGIN");
-        try {
-          const current = readManagedBindingFrom(database, binding);
-          if (current.status !== "active" || !isDeepStrictEqual(current.binding, binding))
-            return { reason: "old-binding-unverified" } as const;
-          const facts = [...antigravityCommandCandidates(database, current.binding)].map(
-            (candidate) => classify(candidate, current.binding, host, active),
-          );
-          return { value: consume({ database, facts: withSourceConflicts(facts, binding) }) };
-        } finally {
-          if (ownSnapshot) database.exec("ROLLBACK");
-        }
-      },
-      "no-wait",
-    );
+    const result = dispatchDatabase
+      ? read(dispatchDatabase)
+      : withManagedLedgerReader(host.dataDir, read, "no-wait");
     if (result && "value" in result) return result.value;
     return result ?? { reason: "ledger-unavailable" };
   } catch {

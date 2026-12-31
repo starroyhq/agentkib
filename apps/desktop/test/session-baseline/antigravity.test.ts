@@ -6,6 +6,7 @@ import {
   AcpSessionCommandQueue,
   AcpSharedSessions,
 } from "../../../../packages/backend/src/agents/antigravity/acp-shared-sessions";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
@@ -24,7 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
@@ -61,6 +62,7 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../../packages/backend/src/sessions/shared-slot-leases";
+import { observeSqliteLockAcquisition } from "../../../../packages/backend/src/sqlite-lock-timing";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
@@ -2935,30 +2937,94 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     }
   }
 
-  it.skipIf(process.platform === "win32").each([
-    ["prepared", "missing source before restart", "send", false],
-    ["pending", "missing source before restart", "send", false],
-    ["prepared", "missing source before frame", "send", false],
-    ["pending", "missing source before frame", "send", false],
-    ["pending", "intact", "settings", true],
-    ["pending", "disappears before frame", "settings", false],
-    ["pending", "aliases before frame", "settings", false],
-    ["pending", "disappears before frame", "send", false],
-  ] as const)(
-    "rechecks released %s with %s before %s",
-    async (shape, fault, operation, allowed) => {
+  const dispatchLockCases = (["send", "settings"] as const).flatMap((operation) =>
+    (
+      [
+        ["pending", "intact", true],
+        ["pending", "disappears", false],
+        ["pending", "aliases", false],
+        ["pending", "missing source", false],
+        ["prepared", "missing source", false],
+      ] as const
+    ).map(([shape, fault, allowed]) => [shape, fault, operation, allowed, true] as const),
+  );
+
+  type DispatchLockWitness = {
+    changeAt: number;
+    phases: object[];
+    sameFile: boolean | null;
+  };
+
+  function holdDispatchLock(
+    data: string,
+    requestId: string,
+    fault: string,
+    target: string,
+    previous?: string,
+  ) {
+    const worker = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./fixtures/agy-dispatch-lock.mjs", import.meta.url)),
+        join(data, "codex-managed", "executions.sqlite"),
+        requestId,
+        fault,
+        target,
+        previous ?? "",
+      ],
+      { stdio: ["ignore", "ignore", "pipe", "ipc"] },
+    );
+    let diagnostics = "";
+    worker.stderr.setEncoding("utf8").on("data", (chunk: string) => (diagnostics += chunk));
+    const finished = new Promise<DispatchLockWitness>((resolve, reject) => {
+      worker.on("message", (event: object) => {
+        if ("witness" in event) resolve(event.witness as DispatchLockWitness);
+      });
+      worker.on("error", reject);
+      worker.on("exit", (code) =>
+        reject(new Error(`Dispatch lock fixture exit ${code}: ${diagnostics}`)),
+      );
+    });
+    const locked = Promise.race([
+      new Promise<void>((resolve) => {
+        worker.on("message", (event: object) => {
+          if ("locked" in event) resolve();
+        });
+      }),
+      finished.then(() => {
+        throw new Error("The fixture released its writer lock before the request was resumed");
+      }),
+    ]);
+    return { locked, finished, stop: () => worker.kill() };
+  }
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      ["prepared", "missing source before restart", "send", false, false],
+      ["pending", "missing source before restart", "send", false, false],
+      ["prepared", "missing source before frame", "send", false, false],
+      ["pending", "missing source before frame", "send", false, false],
+      ["pending", "intact", "settings", true, false],
+      ["pending", "disappears before frame", "settings", false, false],
+      ["pending", "aliases before frame", "settings", false, false],
+      ["pending", "disappears before frame", "send", false, false],
+      ...dispatchLockCases,
+    ] as const)(
+    "rechecks released %s with %s before %s (allowed %s, dispatch lock %s)",
+    async (shape, fault, operation, allowed, duringLock) => {
       const support = operation === "settings" ? "ordinary" : "shallow";
       const data = await openReleasedLedger(shape, support);
       const old = privateLedger();
-      let previousId: string;
-      let previousNative: string | undefined;
-      try {
-        const row = old.prepare("SELECT request_id,evidence FROM managed_commands").get()!;
-        previousId = String(row.request_id);
-        previousNative = JSON.parse(String(row.evidence)).nativeId;
-      } finally {
-        old.close();
-      }
+      const original = (() => {
+        try {
+          return old.prepare("SELECT * FROM managed_commands").get()!;
+        } finally {
+          old.close();
+        }
+      })();
+      const previousId = String(original.request_id);
+      const previousNative: string | undefined = JSON.parse(String(original.evidence)).nativeId;
       if (previousNative) newPrivateNativeSession(previousNative);
       const targetWorkspace = join(root, "private", "other-project");
       await mkdir(targetWorkspace);
@@ -2967,7 +3033,6 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       const store = new BackendStore(join(data, "agentkib.db"));
       const session = store.sessions.id("antigravity", native);
       store.close();
-      const original = privateClaimRow(previousId);
       if (fault === "missing source before restart") alterOriginSource();
       await rediscoverPrivateSession(native, session, support, false, {
         workspaceId: targetWorkspaceId,
@@ -2984,7 +3049,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           ({ method }) => method === "session/prompt" || method === "session/set_config_option",
         );
       let injected = false;
-      if (fault.endsWith("before frame")) {
+      let worker: ReturnType<typeof holdDispatchLock> | undefined;
+      let dispatchLock: { waitMs: number; acquiredAt: number } | undefined;
+      if (duringLock || fault.endsWith("before frame")) {
         vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
         vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
         const run = Commands.prototype.run;
@@ -2993,14 +3060,23 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
             if (program !== "/bin/ps") return run.call(this, program, args, options);
             if (!injected && privateClaimRow(requestId)?.phase === "prepared") {
               expect(writes()).toHaveLength(0);
-              if (fault === "missing source before frame") alterOriginSource();
+              injected = true;
+              if (duringLock) {
+                worker = holdDispatchLock(
+                  data,
+                  requestId,
+                  fault,
+                  privateTrajectory(native),
+                  previousNative && privateTrajectory(previousNative),
+                );
+                await worker.locked;
+              } else if (fault === "missing source before frame") alterOriginSource();
               else {
                 expect(previousNative).toBeDefined();
                 const old = privateTrajectory(previousNative!);
                 await rename(old, old + ".offline");
                 if (fault === "aliases before frame") await link(privateTrajectory(native), old);
               }
-              injected = true;
             }
             return {
               bytes: Buffer.from("1 0 /sbin/launchd"),
@@ -3012,39 +3088,80 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           },
         );
       }
-      const sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
-        operation,
-        requestId,
-        sessionId: session,
-        deviceId: host.deviceId,
-        runtimeBootId: ready.result.runtimeBootId,
-        expectedRevision: ready.result.revision,
-        experimentalEnabled: true,
-        ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Continue B" }),
-      })) as SessionProviderResponse<"send" | "settings">;
-      expect(injected).toBe(fault.endsWith("before frame"));
-      expect(privateClaimRow(previousId)).toEqual(original);
-      if (fault.startsWith("missing source")) {
-        const check = privateLedger();
-        try {
+      const stopObservingLock = duringLock
+        ? observeSqliteLockAcquisition((event) => {
+            if (
+              event.database === "managed-ledger" &&
+              event.outcome === "acquired" &&
+              new Error().stack?.includes("dispatchManagedCommand")
+            )
+              dispatchLock = { waitMs: event.waitMs, acquiredAt: Date.now() };
+          })
+        : undefined;
+      let sent: SessionProviderResponse<"send" | "settings">;
+      try {
+        sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+          operation,
+          requestId,
+          sessionId: session,
+          deviceId: host.deviceId,
+          runtimeBootId: ready.result.runtimeBootId,
+          expectedRevision: ready.result.revision,
+          experimentalEnabled: true,
+          ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Continue B" }),
+        })) as SessionProviderResponse<"send" | "settings">;
+        if (duringLock) {
+          expect(worker).toBeDefined();
+          const witness = await worker!.finished;
+          expect(witness.phases).toEqual(
+            Array.from({ length: 3 }, () => ({
+              phase: "prepared",
+              ledger_row_state: "prepared",
+            })),
+          );
+          if (fault === "aliases" || fault === "intact")
+            expect(witness.sameFile).toBe(fault === "aliases");
+          expect(dispatchLock).toBeDefined();
+          expect(witness.changeAt).toBeGreaterThan(dispatchLock!.acquiredAt - dispatchLock!.waitMs);
+          expect(witness.changeAt).toBeLessThan(dispatchLock!.acquiredAt);
+        }
+      } finally {
+        stopObservingLock?.();
+        worker?.stop();
+      }
+      expect(injected).toBe(duringLock || fault.endsWith("before frame"));
+      const check = privateLedger();
+      try {
+        expect(
+          check.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(previousId),
+        ).toEqual(original);
+        if (fault.startsWith("missing source"))
           expect(
             check
               .prepare("SELECT name FROM sqlite_schema WHERE name='managed_session_origins'")
               .get(),
           ).toBeUndefined();
-        } finally {
-          check.close();
-        }
+      } finally {
+        check.close();
       }
       expect(writes()).toHaveLength(Number(allowed));
       if (allowed) {
         expect(writes()[0]).toMatchObject({
-          method: "session/set_config_option",
-          params: { sessionId: native, configId: "mode", value: "plan" },
+          method: operation === "settings" ? "session/set_config_option" : "session/prompt",
+          params:
+            operation === "settings"
+              ? { sessionId: native, configId: "mode", value: "plan" }
+              : { sessionId: native },
         });
         expect(sent.result).toMatchObject({ accepted: true, requestId });
       } else {
         expect(sent.result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (duringLock)
+          expect(privateClaimRow(requestId)).toMatchObject({
+            phase: "resolved",
+            ledger_row_state: "resolved",
+            settlement_state: "rejected",
+          });
       }
     },
   );

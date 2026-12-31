@@ -19,7 +19,7 @@ export type QueuePauseDiagnostic = {
 
 function queuePauseSource(reason: string | null | undefined): QueuePauseSource {
   if (reason === "user-paused" || reason === "cancelled") return "user";
-  if (reason === "usage-limit") return "usage";
+  if (reason === "usage-limit" || reason === "antigravity-usage-limited") return "usage";
   if (reason === "authorization-changed") return "authorization";
   if (
     reason === "control-outcome-unconfirmed" ||
@@ -75,9 +75,21 @@ export function recordProviderQueuePause(
   const before = operation === "queue-resume" ? observe() : null;
   return (result: Record<string, unknown>) => {
     const after = observe();
-    const reason = operation === "queue-pause" ? after?.reason : before?.reason;
-    const outcome =
-      result.accepted === true ? (operation === "queue-pause" ? "held" : "applied") : "blocked";
+    const reported = result.resumeOutcome;
+    const fromResume = reported === "held" || reported === "blocked" || reported === "applied";
+    const reason =
+      operation === "queue-pause"
+        ? after?.reason
+        : fromResume && typeof result.reason === "string"
+          ? result.reason
+          : before?.reason;
+    const outcome = fromResume
+      ? reported
+      : result.accepted === true
+        ? operation === "queue-pause"
+          ? "held"
+          : "applied"
+        : "blocked";
     emit(sessionId, queuePauseDiagnostic("provider", reason, after?.revision ?? null, outcome));
   };
 }

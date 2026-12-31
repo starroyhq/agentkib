@@ -5,6 +5,7 @@ import type {
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
 import type { QueuedAcpDispatch } from "../../acp-prompt-attachments";
+import type { AcpId } from "./antigravity-frame-value";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
 
 export type ReportableSend = {
@@ -12,10 +13,12 @@ export type ReportableSend = {
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
-  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
+  quotaAssignmentCurrent?: () => boolean;
+  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => boolean | void;
 };
 export type ReportableTurn = ReportableSend & {
   startedAt: number;
+  dispatch?: { rpcId: AcpId; generation: number };
   nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
   prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
   activity?: ReturnType<typeof watchAntigravityTurnActivity>;

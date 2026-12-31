@@ -66,6 +66,19 @@ export class AntigravityDispatchStore {
     return version;
   }
 
+  quotaSourceCurrent(record: AntigravityRunnerRecord): boolean {
+    try {
+      const library = record.idleCliVersion.cliDatabaseIdentity;
+      return (
+        !!library &&
+        this.version(record.nativeId, false, record.binding, "dispatch-check")
+          .cliDatabaseIdentity === library
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async admitPrompt(nativeId: string, creating = false, binding?: ManagedBinding) {
     await this.checkWritable(binding?.storageScope === "shared-slot");
     // A published attachment does not prove ownership of the next default-library write.

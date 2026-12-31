@@ -465,7 +465,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? {
               requestId: request.requestId,
               accepted: firstSend,
-              onNativeTerminal: (terminal) => claim.terminal(record!, terminal),
+              onNativeTerminal: (terminal) =>
+                claim.terminal(record!, terminal, () =>
+                  this.#dispatchStore.quotaSourceCurrent(record!),
+                ),
             }
           : undefined,
       );

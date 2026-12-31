@@ -1021,6 +1021,15 @@ function fixture(
     removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
     settings: (sessionId: string) =>
       web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+    async failPrompt(sessionId: string, message: string, code = -32603n) {
+      const idle = Promise.withResolvers<Record<string, unknown>>();
+      publish.mockImplementation((id, type, _payload, live) => {
+        if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve(live);
+      });
+      const frame = await waitForPromptReply(nativeId(sessionId));
+      respond({ id: frame.id, error: { code, message } });
+      return idle.promise;
+    },
     async finishTurn(sessionId: string, stopReason?: string) {
       const idle = Promise.withResolvers<void>();
       publish.mockImplementation((id, type, _payload, live) => {
@@ -16295,3 +16304,328 @@ it("rechecks production writer and turn state immediately before assignment comm
     promptBaselineAfterCreate,
   );
 });
+
+it("holds the original AGY quota terminal before idle, preserves FIFO and sends no more frames", async () => {
+  const f = fixture();
+  const createRequestId = randomUUID();
+  const target = await f.create(createRequestId);
+  const neighbor = await f.create();
+  expect([target, neighbor]).toMatchObject([{ accepted: true }, { accepted: true }]);
+  const live = await f.live(target.sessionId);
+  const queued = (await f.web.managedControl({
+    operation: "queue-add",
+    sessionId: target.sessionId,
+    text: "Original pending",
+    deviceId,
+    requestId: randomUUID(),
+    expectedRevision: live.revision,
+    runtimeBootId: live.runtimeBootId,
+    experimentalEnabled: true,
+  })) as { queuedSubmission: { id: string; requestId: string } };
+  expect(queued).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const idle = await f.failPrompt(target.sessionId, "RESOURCE_EXHAUSTED: quota exceeded");
+  expect(idle).toMatchObject({ sendEnabled: false, usageLimitPending: true });
+  await vi.waitFor(async () =>
+    expect(await f.live(target.sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota", continueAt: null, resetsAt: null },
+    }),
+  );
+  const after = await f.live(target.sessionId);
+  const [listed] = await f.web.serialScheduleList();
+  expect(listed).toMatchObject({
+    sessionId: target.sessionId,
+    pending: true,
+    paused: false,
+    next: null,
+  });
+  await expect(
+    f.web.serialSchedule({
+      operation: "schedule-prepare",
+      sessionId: target.sessionId,
+      deviceId,
+      requestId: queued.queuedSubmission.requestId,
+      itemId: queued.queuedSubmission.id,
+      expectedRevision: listed!.revision,
+      runtimeBootId: listed!.runtimeBootId,
+    }),
+  ).rejects.toThrow("session-busy");
+  const before = f.writes.length;
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: target.sessionId,
+      text: "Personal attempt",
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+      allowQueue: true,
+    }),
+  ).resolves.toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId: target.sessionId,
+      text: "Direct attempt",
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+    }),
+  ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  await expect(
+    f.web.managedControl({
+      operation: "queue-resume",
+      sessionId: target.sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: after.revision,
+      runtimeBootId: after.runtimeBootId,
+      experimentalEnabled: true,
+    }),
+  ).resolves.toMatchObject({ resumeOutcome: "held", reason: "antigravity-usage-limited" });
+  expect(
+    await f.web.managedQueueList({ operation: "queue-list", sessionId: target.sessionId }),
+  ).toMatchObject({ data: [{ text: "Original pending" }, { text: "Personal attempt" }] });
+  expect(f.writes).toHaveLength(before);
+  expect(f.receipt(createRequestId)).toMatchObject({
+    status: "unknown",
+    completionObserved: false,
+  });
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  await f.finishTurn(neighbor.sessionId);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
+  await f.web.closeAsync();
+  const restarted = f.restartProcess();
+  try {
+    const framesBeforeRestartRead = f.writes.length;
+    const cold = await restarted.web.request({ operation: "live", sessionId: target.sessionId });
+    expect(cold).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota" },
+    });
+    expect(await restarted.web.serialScheduleList()).toEqual([
+      expect.objectContaining({ sessionId: target.sessionId, pending: true, next: null }),
+    ]);
+    expect(f.writes).toHaveLength(framesBeforeRestartRead);
+  } finally {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  }
+}, 20_000);
+
+it.each([
+  ["quota exceeded; unauthenticated", -32603n, "antigravity-login-required"],
+  ["RESOURCE_EXHAUSTED", -32603n, "antigravity-run-failed"],
+  ["quota exceeded", 429n, "antigravity-run-failed"],
+])("does not persist an AGY quota hold from %s (%s)", async (message, code, reason) => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  await f.failPrompt(created.sessionId, message, code);
+  const live = await f.live(created.sessionId);
+  expect(live.reason).toBe(reason);
+  expect(live.usageLimit).toBeUndefined();
+});
+
+it.each(["direct", "queued"])(
+  "holds quota from an AGY %s send through its own terminal receipt",
+  async (path) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    const live = await f.live(created.sessionId);
+    const action = {
+      sessionId: created.sessionId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      deviceId,
+      experimentalEnabled: true,
+    };
+    let attempt = randomUUID();
+    if (path === "direct") {
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "send",
+          requestId: attempt,
+          text: "A direct attempt",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    } else {
+      await expect(
+        f.web.managedControl({
+          ...action,
+          operation: "queue-add",
+          requestId: attempt,
+          text: "A queued attempt",
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+      const [entry] = await f.web.serialScheduleList();
+      expect(entry?.next).toBeTruthy();
+      attempt = entry!.next!.requestId;
+      const { experimentalEnabled: _, ...context } = action;
+      const scheduled = { ...context, requestId: attempt, itemId: entry!.next!.itemId };
+      const permit = await f.web.serialSchedule({ ...scheduled, operation: "schedule-prepare" });
+      expect(permit.accepted).toBe(true);
+      await expect(
+        f.web.serialSchedule({
+          ...scheduled,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: false,
+        }),
+      ).resolves.toMatchObject({ accepted: true });
+    }
+    await f.failPrompt(created.sessionId, "out of credits");
+    await vi.waitFor(async () =>
+      expect(await f.live(created.sessionId)).toMatchObject({
+        sendEnabled: false,
+        usageLimit: { agent: "antigravity", kind: "credits" },
+      }),
+    );
+    expect(f.receipt(attempt)).toMatchObject({ status: "unknown", completionObserved: false });
+  },
+  20_000,
+);
+
+it.each(["early", "after acceptance"])(
+  "holds the dispatched AGY queue attachment when the quota terminal arrives %s",
+  async (timing) => {
+    const f = fixture(false, false, undefined, false, undefined, true);
+    const { sessionId } = await f.create();
+    const store = new AttachmentStore(path.join(f.data, "attachments"));
+    async function* image() {
+      yield Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1sAAAAASUVORK5CYII=",
+        "base64",
+      );
+    }
+    const upload = await store.upload(
+      image(),
+      { deviceId, sessionId },
+      "test.png",
+      "image/png",
+      () => {},
+    );
+    const origin = randomUUID();
+    const input = await store.inputForAgent(
+      deviceId,
+      sessionId,
+      [upload.id],
+      "Attached",
+      "acp",
+      origin,
+    );
+    const live = await f.live(sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "queue-add",
+        sessionId,
+        deviceId,
+        input,
+        requestId: origin,
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+        experimentalEnabled: true,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    await f.finishTurn(sessionId);
+    const [entry] = await f.web.serialScheduleList();
+    const candidate = entry!.next!;
+    expect(candidate).toBeTruthy();
+    const schedule = {
+      sessionId,
+      deviceId,
+      requestId: candidate.requestId,
+      itemId: candidate.itemId,
+      expectedRevision: entry!.revision,
+      runtimeBootId: entry!.runtimeBootId,
+    };
+    const permit = await f.web.serialSchedule({ operation: "schedule-prepare", ...schedule });
+    expect(permit.accepted).toBe(true);
+    const early = timing === "early" ? f.failPrompt(sessionId, "quota exceeded") : undefined;
+    await expect(
+      f.web.serialSchedule({
+        ...schedule,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: false,
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    await (early ?? f.failPrompt(sessionId, "quota exceeded"));
+    await vi.waitFor(async () =>
+      expect(await f.live(sessionId)).toMatchObject({
+        usageLimit: { agent: "antigravity", kind: "quota" },
+      }),
+    );
+    const db = openManagedLedger(f.data)!;
+    try {
+      const row = db
+        .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+        .get(origin);
+      expect(JSON.parse(String(row?.evidence)).queuedSubmission).toMatchObject({
+        id: candidate.itemId,
+        requestId: candidate.requestId,
+        status: "dispatched",
+      });
+      expect(f.receipt(candidate.requestId)).toMatchObject({
+        status: "unknown",
+        completionObserved: false,
+      });
+    } finally {
+      db.close();
+    }
+  },
+);
+
+it("keeps the original AGY prompt fenced on cold read when the quota transaction could not commit", async () => {
+  const f = fixture();
+  const original = randomUUID();
+  const { sessionId } = await f.create(original);
+  const db = openManagedLedger(f.data)!;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    expect(await f.failPrompt(sessionId, "quota exceeded")).toMatchObject({
+      sendEnabled: false,
+      usageLimitPending: true,
+    });
+    await vi.waitFor(async () =>
+      expect(await f.live(sessionId)).toMatchObject({
+        sendEnabled: false,
+        usageLimitPending: true,
+      }),
+    );
+    // The writer refused the terminal transaction. Neither half is durable.
+    expect(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'").get(),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT json_type(evidence,'$.agyPromptTerminal') AS terminal FROM managed_commands WHERE request_id=?",
+        )
+        .get(original)?.terminal,
+    ).toBeNull();
+  } finally {
+    db.exec("ROLLBACK");
+    db.close();
+  }
+  await f.web.closeAsync();
+  const restarted = f.restartProcess();
+  try {
+    const frames = f.writes.length;
+    const live = await restarted.web.request({ operation: "live", sessionId });
+    expect(live).toMatchObject({ sendEnabled: false, usageLimitPending: true, usageLimit: null });
+    expect(f.writes).toHaveLength(frames);
+  } finally {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  }
+}, 20_000);

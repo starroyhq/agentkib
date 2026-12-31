@@ -1,6 +1,23 @@
+export type AntigravityQuotaKind = "quota" | "credits";
+
+export function antigravityPromptQuota(error: {
+  code: bigint;
+  message: string;
+  data?: unknown;
+}): AntigravityQuotaKind | undefined {
+  // This version has evidence for this terminal envelope only. An opaque data
+  // payload may contradict the message and requires its own verified adapter.
+  if (error.code !== -32603n || error.data !== undefined) return;
+  switch (error.message.trim().toLowerCase().replace(/\s+/g, " ")) {
+    case "resource_exhausted: quota exceeded":
+    case "quota exceeded":
+      return "quota";
+    case "out of credits":
+      return "credits";
+  }
+}
+
 export function antigravityTurnFailure(message: string): string {
-  if (/quota|resource[ _-]?exhausted|rate[ _-]?limit|usage limit|out of credits/i.test(message))
-    return "antigravity-usage-limited";
   if (/unauthenticated|not (signed|logged) in|sign[ -]?in|log[ -]?in|credential/i.test(message))
     return "antigravity-login-required";
   return "antigravity-run-failed";

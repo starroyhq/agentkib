@@ -6,6 +6,7 @@ import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityOptions } from "./session-options";
 import { AntigravityTargets, readableRunner, type AntigravityTarget } from "./session-target";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { projectAntigravityQuota } from "./usage-limit-state";
 
 export async function antigravityLiveRead(
   host: AntigravitySessionHost,
@@ -34,8 +35,16 @@ export async function antigravityLiveRead(
         unknown,
         currentLaunch: cached?.launchRevision === host.launchRevision?.(),
       });
+      const live = projectAntigravityQuota(
+        host.dataDir,
+        sessionId,
+        target,
+        target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity,
+        snapshot,
+        !current,
+      );
       let promptAttachments: AcpPromptAttachmentSupport | undefined;
-      if (withAttachments && canAttach) {
+      if (withAttachments && canAttach && !live.usageLimit && live.usageLimitPending !== true) {
         if (current) promptAttachments = current.client.compatibility?.promptAttachments;
         else if (!cached?.runner.policyActiveTurn)
           promptAttachments = await options.probeAttachments(
@@ -44,7 +53,7 @@ export async function antigravityLiveRead(
           );
       }
       return {
-        ...snapshot,
+        ...live,
         ...(promptAttachments && { promptAttachments }),
         sessionId,
         runtimeBootId: host.runtimeBootId,

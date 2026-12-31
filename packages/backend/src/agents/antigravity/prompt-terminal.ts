@@ -1,3 +1,4 @@
+import type { ScheduledQueueTerminalSource } from "../../sessions/control-claim-observation";
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import {
   beginManagedLedgerWrite,
@@ -18,7 +19,16 @@ import {
   isProvenAgySendCompletion,
 } from "../../managed/submitted-intent-replay";
 
-export type AntigravityPromptTerminal = { rpcId: string; outcome: string; at: number };
+import { isOwnedAntigravityQuotaTerminal } from "./quota-terminal-ownership";
+import { recordAntigravityQuota } from "./usage-limit-state";
+import type { AntigravityQuotaKind } from "./antigravity-turn-failure";
+
+export type AntigravityPromptTerminal = {
+  rpcId: string;
+  outcome: string;
+  at: number;
+  quota?: { kind: AntigravityQuotaKind; attachmentGeneration: number };
+};
 
 const COMPLETED_TERMINAL_OUTCOMES = new Set(["completed", "max_tokens", "max_turn_requests"]);
 
@@ -232,13 +242,20 @@ function ownerDeathIsProven(
 export function recordAntigravityPromptTerminal(
   dataDir: string,
   claim: Claim,
-  { binding, runner, idleCliVersion, nativeId }: AntigravityRunnerRecord,
+  record: AntigravityRunnerRecord,
   terminal: AntigravityPromptTerminal,
   currentRuntimeBootId?: string,
-): void {
+  verifyQuotaSource?: () => boolean,
+  queuedTerminal?: ScheduledQueueTerminalSource,
+): boolean | void {
+  const { binding, runner, idleCliVersion, nativeId } = record;
   const runtimeBootId = claimRuntimeBootId(claim);
   if (ownerDeathIsProven(dataDir, binding, runner, runtimeBootId, currentRuntimeBootId)) {
-    recordLateTerminalAudit(dataDir, claim, terminal);
+    recordLateTerminalAudit(
+      dataDir,
+      claim,
+      terminal.quota ? { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at } : terminal,
+    );
     notifyD4ReceiptObserver({
       source: "prompt-terminal",
       requestId: claim.requestId,
@@ -253,6 +270,7 @@ export function recordAntigravityPromptTerminal(
   const lease = runner.sharedLease;
   const originalDatabase = idleCliVersion.cliDatabaseIdentity;
   if (binding?.storageScope !== "shared-slot") {
+    if (terminal.quota) terminal = { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at };
     let evidence: Record<string, unknown>;
     try {
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
@@ -398,6 +416,24 @@ export function recordAntigravityPromptTerminal(
     } catch {
       submittedIntentSnapshot = null;
     }
+    if (terminal.quota) {
+      if (evidence.agyPromptTerminal !== undefined) return;
+      if (
+        !verifyQuotaSource?.() ||
+        !isOwnedAntigravityQuotaTerminal(
+          database,
+          claim,
+          record,
+          evidence,
+          submittedIntentSnapshot,
+          previousResult,
+          currentRuntimeBootId,
+          dataDir,
+          queuedTerminal,
+        )
+      )
+        terminal = { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at };
+    }
     const terminalIdentity = {
       requestId: claim.requestId,
       sessionId: claim.sessionId,
@@ -494,11 +530,28 @@ export function recordAntigravityPromptTerminal(
         lease.hostInstanceId,
         binding.sessionId,
       ).changes;
+    if (terminal.quota) {
+      if (
+        changed !== 1 ||
+        !recordAntigravityQuota(
+          database,
+          record,
+          originalDatabase,
+          claim.requestId,
+          terminal.rpcId,
+          terminal.at,
+          terminal.quota,
+        )
+      )
+        return;
+    }
     database.exec("COMMIT");
     if (changed === 1) outcome = "recorded";
+    return !!terminal.quota && outcome === "recorded";
   } catch {
     // No committed evidence means the upgrade guard keeps the command fenced.
   } finally {
+    if (database?.isTransaction) database.exec("ROLLBACK");
     database?.close();
     traceAntigravityAdmission({ stage: "prompt-terminal", result: outcome }, started);
     notifyD4ReceiptObserver({

@@ -1,3 +1,5 @@
+import type { AntigravityPromptTerminal } from "./prompt-terminal";
+import { antigravityQuotaNotice } from "./usage-limit-state";
 import {
   antigravityAdoptNativeMode,
   antigravityConfigOptionsOf,
@@ -11,10 +13,14 @@ import {
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
 import { traceAntigravityApprovalRequested } from "./approval-trace";
-import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
+import { antigravityPermissionState, visible, type PermissionState } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
-import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
+import {
+  antigravityAttachFailure,
+  antigravityPromptQuota,
+  antigravityTurnFailure,
+} from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
 import { randomUUID } from "node:crypto";
@@ -37,7 +43,6 @@ import {
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { unambiguousAcpPermissionOption } from "../acp/permission-request";
-import { normalizeCliToolCall } from "./antigravity-cli-tool-call";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   antigravityAcpReportProof,
@@ -73,16 +78,7 @@ const PROMPT_STOP_REASONS = new Set([
   "cancelled",
 ]);
 type JsonRecord = Record<string, unknown>;
-type PermissionState = AcpPermission & {
-  id: AcpId;
-  turnId: string;
-  supported: boolean;
-  toolCall: JsonRecord;
-  agentDescription?: string;
-  rejectOnce?: string;
-  availableDecisions: string[];
-  unsupportedReason: string | null;
-};
+
 function acpIdText(value: AcpId): string {
   return typeof value === "bigint" ? value.toString() : value;
 }
@@ -132,6 +128,8 @@ export class AntigravityManagedRunner {
   #hasCompleteNativeHistory = false;
   #recoveringHistory = false;
   #reason: string | null = null;
+  #quotaPending = false;
+  #quotaKind?: NonNullable<AntigravityPromptTerminal["quota"]>["kind"];
   #cancellingAt: number | null = null;
   #closed = false;
   readonly #updates = new AntigravityRunnerUpdates();
@@ -752,7 +750,14 @@ export class AntigravityManagedRunner {
         { ...this.#updates.usage, reportGeneration: this.#usageGeneration },
         this.#revision,
       ),
-      sendEnabled: !this.#closed && this.#idleForWrite() && !this.#updates.liveCompactions.size,
+      sendEnabled:
+        !this.#closed &&
+        !this.#quotaPending &&
+        this.#idleForWrite() &&
+        !this.#updates.liveCompactions.size,
+      ...(this.#quotaKind
+        ? { usageLimit: antigravityQuotaNotice(this.#quotaKind) }
+        : this.#quotaPending && { usageLimitPending: true }),
       stopEnabled:
         !this.#closed &&
         this.#turnId !== null &&
@@ -805,6 +810,7 @@ export class AntigravityManagedRunner {
     if ((!text.trim() && !attachmentCount) || Buffer.byteLength(text) > MAX_ACP_PROMPT_BYTES)
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
+    if (this.#quotaPending) throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
     if (!this.#idleForWrite()) {
       if (this.#status === "waiting-approval")
@@ -832,7 +838,7 @@ export class AntigravityManagedRunner {
           ? { prompt: trackAcpWorkerReportPrompt(text, alreadyObserved) }
           : {}),
       };
-      const verify = (id: AcpId) => {
+      const verify = (id: AcpId, generation: number) => {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         reportableTurn?.queued?.started(acpIdText(id));
@@ -842,6 +848,7 @@ export class AntigravityManagedRunner {
             () => this.#reportableTurn === reportableTurn && this.#turnId === acpIdText(id),
             this.observeTurn?.watchActivity?.(reportableTurn.requestId),
           );
+        if (reportableTurn) reportableTurn.dispatch = { rpcId: id, generation };
         this.#reportableTurn = reportableTurn;
         if (this.#recordActivity && this.#shared)
           this.#promptActivity = new AntigravityPromptActivity(
@@ -1014,6 +1021,7 @@ export class AntigravityManagedRunner {
   #apply(event: AcpEvent, replay: boolean): void {
     let changed = false;
     let outcome: string | undefined;
+    let quota: AntigravityPromptTerminal["quota"];
     const previousStatus = this.#status;
     const previousCompacting = this.#updates.liveCompactions.size > 0;
     let settingsChanged = false;
@@ -1109,8 +1117,20 @@ export class AntigravityManagedRunner {
         throw new Error("Antigravity prompt response has no valid stop reason");
       if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
       if (event.error) {
-        this.#reason = antigravityTurnFailure(event.error.message);
-        outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
+        const kind = !replay && antigravityPromptQuota(event.error);
+        const dispatch = this.#reportableTurn?.dispatch;
+        if (kind) {
+          this.#quotaPending = true;
+          this.#reason = "control-outcome-unconfirmed";
+          if (
+            dispatch &&
+            dispatch.rpcId === event.id &&
+            dispatch.generation === event.generation &&
+            event.sessionId === this.sessionId
+          )
+            quota = { kind, attachmentGeneration: dispatch.generation };
+        } else this.#reason = antigravityTurnFailure(event.error.message);
+        outcome = "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       if (!replay) {
         if (!event.error && this.#turnId)
@@ -1121,7 +1141,7 @@ export class AntigravityManagedRunner {
             ["end_turn", "max_tokens", "max_turn_requests"].includes(String(result.stopReason)),
         );
         this.#discardActivity();
-        this.#reportableTurn?.queued?.ended(acpIdText(event.id));
+        if (!this.#quotaPending) this.#reportableTurn?.queued?.ended(acpIdText(event.id));
       }
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
@@ -1160,11 +1180,26 @@ export class AntigravityManagedRunner {
           const terminalOutcome = outcome,
             endedAt = Date.now();
           const terminalId = this.#completedTurn;
+          const quotaHit = this.#quotaPending;
           const nativeUserMessage = turn.prompt?.match();
           void turn.accepted.then(async (accepted) => {
             if (!accepted) return;
-            if (terminalId)
-              turn.onNativeTerminal?.({ rpcId: terminalId, outcome: terminalOutcome, at: endedAt });
+            const terminalRecorded =
+              terminalId &&
+              turn.onNativeTerminal?.({
+                rpcId: terminalId,
+                outcome: quota ? "usage-limit" : terminalOutcome,
+                at: endedAt,
+                ...(quota && { quota }),
+              });
+            if (quota && terminalRecorded) {
+              // The durable restriction now covers the idle window. Keep the
+              // runner's pending flag until the next attachment.
+              this.#quotaKind = quota.kind;
+              this.#reason = "antigravity-usage-limited";
+              this.#revision++;
+              this.#publishSnapshot();
+            }
             if (nativeUserMessage)
               turn.onNativeUserMessage?.(antigravityAcpReportProof(nativeUserMessage));
             if (replyText !== null && observer)
@@ -1175,7 +1210,14 @@ export class AntigravityManagedRunner {
               };
             // A Lead can dispatch as soon as this report arrives.
             await recovery;
-            observer?.ended(turn.requestId, terminalOutcome, durationMs, replyText, endedAt);
+            if (quotaHit && (!terminalRecorded || !turn.quotaAssignmentCurrent?.())) return;
+            observer?.ended(
+              turn.requestId,
+              quota && terminalRecorded ? "usage-limit" : terminalOutcome,
+              durationMs,
+              replyText,
+              endedAt,
+            );
           });
         } else if (previousStatus !== "waiting-approval" && this.#status === "waiting-approval") {
           void turn.accepted.then((accepted) => {
@@ -1342,69 +1384,10 @@ export class AntigravityManagedRunner {
     )
       throw new Error("reused or excessive ACP permission request");
     this.#seenPermissions.add(key);
-    // The tool name in ACP permission frames does not establish the originating MCP endpoint.
-    if (
-      request.options.some(
-        (option) =>
-          !option.name.trim() ||
-          Buffer.byteLength(option.name) > 512 ||
-          !option.kind.trim() ||
-          Buffer.byteLength(option.kind) > 256,
-      )
-    )
-      throw new Error("invalid Antigravity permission presentation");
-    const offered = this.#cli
-      ? ["allow_once", "reject_once"].flatMap(
-          (kind) => unambiguousAcpPermissionOption(request, kind) ?? [],
-        )
-      : request.options;
-    const projected = projectPermissionToolCall(
-      this.#cli ? normalizeCliToolCall(request.toolCall) : request.toolCall,
-      this.#cli,
+    this.#approvals.set(
+      key,
+      antigravityPermissionState(id, key, this.sessionId, this.#turnId, request, this.#cli),
     );
-    const toolCall = projected.value ?? { toolCallId: "[unavailable]" };
-    const idSupported =
-      typeof id === "bigint"
-        ? id >= -(1n << 53n) + 1n && id <= (1n << 53n) - 1n
-        : safeWebField(key);
-    const usable = idSupported
-      ? offered.filter(
-          ({ kind, optionId }) =>
-            safeWebField(optionId) && (projected.supported || kind === "reject_once"),
-        )
-      : [];
-    const supported = usable.length > 0;
-    const rejectOnce = unambiguousAcpPermissionOption(request, "reject_once")?.optionId;
-    const options = usable.map(({ optionId, name, kind }) => ({
-      optionId,
-      name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
-      kind: sanitizeHandoffExport(kind, "markdown").slice(0, 256),
-    }));
-    const originalTitle = request.toolCall.title;
-    this.#approvals.set(key, {
-      sessionId: this.sessionId,
-      options,
-      toolCall,
-      ...(typeof originalTitle === "string" &&
-      originalTitle.trim() &&
-      !originalTitle.includes("\0") &&
-      Buffer.byteLength(originalTitle, "utf8") <= 16 * 1024 &&
-      sanitizeHandoffExport(originalTitle, "markdown") === originalTitle
-        ? { agentDescription: originalTitle }
-        : {}),
-      id,
-      turnId: this.#turnId,
-      supported,
-      rejectOnce,
-      unsupportedReason: supported
-        ? null
-        : !projected.supported
-          ? "incomplete-operation-details"
-          : !idSupported
-            ? "unsupported-request-id"
-            : "unsupported-option-id",
-      availableDecisions: usable.map(({ optionId }) => optionId),
-    });
     this.#status = "waiting-approval";
     traceAntigravityApprovalRequested(request);
     this.#promptActivity?.waitingForApproval(key, request.toolCall);

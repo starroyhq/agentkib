@@ -13,7 +13,11 @@ import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
 import * as antigravityAdmission from "../../../../packages/backend/src/agents/antigravity/admission-trace";
-import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  AntigravityAcp,
+  type AcpEvent,
+} from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityDispatchStore } from "../../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { openManagedLedger } from "../../../../packages/backend/src/managed-ledger";
@@ -75,7 +79,14 @@ function fakeAcp(nativeMode = "default") {
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
   let listedSessions: { sessionId: string; cwd: string }[] | undefined;
-  const terminals = new Map<string, () => void>();
+  let pendingEvent: { matches(event: AcpEvent): boolean; consumed(): void } | undefined;
+  const receive = (frame: Omit<Frame, "jsonrpc">, matches: (event: AcpEvent) => boolean) => {
+    if (pendingEvent) throw new Error("Already waiting for an ACP event");
+    const event = Promise.withResolvers<void>();
+    pendingEvent = { matches, consumed: event.resolve };
+    notify(frame);
+    return event.promise;
+  };
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
   const config: Record<string, string> = {
@@ -143,28 +154,31 @@ function fakeAcp(nativeMode = "default") {
       });
       const client = new AntigravityAcp(fromAgent, toAgent, options);
       const nextEvent = client.nextEvent.bind(client);
-      let consumed: string | undefined;
+      let consumed: (() => void) | undefined;
       client.nextEvent = async (timeout) => {
-        if (consumed) {
-          terminals.get(consumed)?.();
-          terminals.delete(consumed);
-          consumed = undefined;
-        }
+        // Asking for the next event proves the reader applied the previous one.
+        consumed?.();
+        consumed = undefined;
         const event = await nextEvent(timeout);
-        if (event?.type === "response" && event.method === "session/prompt")
-          consumed = String(event.id);
+        if (event && pendingEvent?.matches(event)) {
+          consumed = pendingEvent.consumed;
+          pendingEvent = undefined;
+        }
         return event;
       };
       return client;
     });
   return {
     frames,
-    finish: (frame: Frame) => {
-      const completed = Promise.withResolvers<void>();
-      terminals.set(String(frame.id), completed.resolve);
-      notify({ id: frame.id, result: { stopReason: "end_turn" } });
-      return completed.promise;
-    },
+    receive,
+    finish: (frame: Frame) =>
+      receive(
+        { id: frame.id, result: { stopReason: "end_turn" } },
+        (event) =>
+          event.type === "response" &&
+          event.method === "session/prompt" &&
+          String(event.id) === String(frame.id),
+      ),
     notify: (frame: Omit<Frame, "jsonrpc">) => notify(frame),
     setPromptCapabilities: (value: Record<string, boolean> | undefined) => {
       promptCapabilities = value;
@@ -718,17 +732,56 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         },
       );
       const reply = "Private Worker first task completed.";
-      acp.notify({
-        method: "session/update",
-        params: {
-          sessionId: worker.native,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            messageId: "m5-first-reply",
-            content: { type: "text", text: reply },
+      const messageId = "m5-first-reply";
+      await acp.receive(
+        {
+          method: "session/update",
+          params: {
+            sessionId: worker.native,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId,
+              content: { type: "text", text: reply },
+            },
           },
         },
+        (event) =>
+          event.type === "session-update" &&
+          event.sessionId === worker.native &&
+          event.update.sessionUpdate === "agent_message_chunk" &&
+          event.update.messageId === messageId,
+      );
+      expect(await live(worker.session)).toMatchObject({
+        status: 200,
+        body: { status: "running", turnId: String(prompt?.id) },
       });
+      const inFlight = privateLedger();
+      try {
+        const command = inFlight
+          .prepare(
+            `SELECT result,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE request_id=? AND session_id=?`,
+          )
+          .get(result.requestId, worker.session);
+        expect(command?.settlement_state, "reply fragments cannot complete the command").toBe(
+          "withheld",
+        );
+        expect(command).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+        });
+        expect(JSON.parse(String(command?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: false,
+        });
+        expect(privateRowCount(inFlight, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(inFlight, "worker_report_lane_bindings")).toBe(0);
+      } finally {
+        inFlight.close();
+      }
+      expect(worker.queueReport).not.toHaveBeenCalled();
       await finishPrivateCreate(worker.session, prompt!);
       await reportFinished.promise;
       expect(worker.queueReport).toHaveBeenCalledTimes(1);
@@ -866,16 +919,24 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   ] as const)("refuses the first strict-private Worker send when %s", async (scenario, reason) => {
     const worker = await createAndAssignPrivateWorker();
     let enteredControl = false;
-    let processSamplesAfterControl = 0;
+    let enteredPromptAdmission = false;
+    let processSamplesAtPromptAdmission = 0;
+    const admitPrompt = AntigravityDispatchStore.prototype.admitPrompt;
+    const promptAdmission = vi
+      .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
+      .mockImplementation(function (this: AntigravityDispatchStore, ...args) {
+        if (enteredControl && args[0] === worker.native) enteredPromptAdmission = true;
+        return admitPrompt.apply(this, args);
+      });
     vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
     vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
     const run = Commands.prototype.run;
     vi.spyOn(Commands.prototype, "run").mockImplementation(
       function (this: Commands, program, args, options) {
         if (program !== "/bin/ps") return run.call(this, program, args, options);
-        if (enteredControl) processSamplesAfterControl++;
+        if (enteredPromptAdmission) processSamplesAtPromptAdmission++;
         const rows =
-          enteredControl && scenario.startsWith("writer")
+          enteredPromptAdmission && scenario.startsWith("writer")
             ? "80001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity"
             : "1 0 /sbin/launchd";
         return Promise.resolve({
@@ -914,7 +975,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(control.mock.calls.map(([request]) => request)).toEqual([
       expect.objectContaining({ sessionId: worker.session, requestId: result.requestId }),
     ]);
-    expect(processSamplesAfterControl).toBeGreaterThan(0);
+    expect(promptAdmission).toHaveBeenCalledExactlyOnceWith(
+      worker.native,
+      false,
+      expect.objectContaining({ sessionId: worker.session }),
+    );
+    expect(processSamplesAtPromptAdmission).toBeGreaterThan(0);
     if (scenario.startsWith("queue"))
       expect(queue.mock.results.some(({ value }) => value?.workerQueueBacklog === true)).toBe(true);
     const db = privateLedger();

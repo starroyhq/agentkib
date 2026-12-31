@@ -292,7 +292,7 @@ export function sessionActionConnectionReady(
   );
 }
 
-export function isModelRefusalReason(reason: NotDispatchedReason | undefined): boolean {
+export function isModelRefusalReason(reason: string | undefined): boolean {
   return (
     reason === "unsupported-model" ||
     reason === "unsupported-effort" ||

@@ -221,6 +221,7 @@ import {
   CODEX_AUTH_UNAVAILABLE,
   type CodexAccountStartupProbe,
 } from "./codex-send-auth";
+import { codexAccountUpdateChangesIdentity } from "./codex-app-server";
 import { legacySessionFields, sessionSettingsStateSchema } from "../../sessions/routing";
 import {
   runtimeWorkspaceMatches,
@@ -281,6 +282,11 @@ import {
   projectWorkerModelCatalog,
   type ManagedModelOption,
 } from "./codex-managed-models";
+import {
+  filterCodexModelsByAccount,
+  projectCodexAccountModelAccess,
+  type CodexAccountModelAccess,
+} from "./codex-account-model-access";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
@@ -566,6 +572,25 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     collaborationModes: CollaborationModeOption[];
   }>(3);
   #settingsCatalogNotifications = new Map<string, string>();
+  #accountModelAccess = new Map<string, CodexAccountModelAccess>();
+  #accountModelAccessReads = new Map<string, Promise<CodexAccountModelAccess>>();
+  async #readCodexAccountAccess(executable: string, home: string, cwd: string) {
+    const scope = JSON.stringify([executable, home, cwd]);
+    const cached = this.#accountModelAccess.get(scope);
+    if (cached) return cached;
+    const existing = this.#accountModelAccessReads.get(scope);
+    if (existing) return existing;
+    const read = this.#codex
+      .request(executable, cwd, home, CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS)
+      .then((response) => {
+        const access = projectCodexAccountModelAccess(response);
+        this.#accountModelAccess.set(scope, access);
+        return access;
+      })
+      .finally(() => this.#accountModelAccessReads.delete(scope));
+    this.#accountModelAccessReads.set(scope, read);
+    return read;
+  }
   #followerSettingsCatalog: CodexFollowerSettingsEvidence;
   #ownership: CodexWriterOwnership;
   /** Turns that the Codex app or CLI runs, for the catalog and live state to show. */
@@ -1947,65 +1972,75 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.host.environment.CODEX_HOME ??
           path.join(this.host.environment.HOME ?? homedir(), ".codex"),
       );
-      return await this.#optionsCatalog.read(codexCatalogKey(executable, home, home), async () => {
-        const [response, collaborationModes] = await this.#readCodexRawCatalog(
-          executable,
-          home,
-          home,
-        );
-        const rows = isObject(response) && Array.isArray(response.data) ? response.data : null;
-        if (!rows) throw new Error("invalid-model-catalog");
-        const catalogTiers = new Map<string, { id: string; name: string; description?: string }>();
-        const models = rows
-          .filter((model) => isObject(model) && model.hidden !== true)
-          .slice(0, 100)
-          .map((model) => {
-            const serviceTiers = Array.isArray(model.serviceTiers)
-              ? model.serviceTiers.slice(0, 16).flatMap((tier: unknown) => {
-                  if (!isObject(tier) || typeof tier.id !== "string" || !tier.id) return [];
-                  const entry = {
-                    id: tier.id,
-                    name: typeof tier.name === "string" ? tier.name : tier.id,
-                    ...(typeof tier.description === "string"
-                      ? { description: tier.description }
-                      : {}),
-                  };
-                  if (!catalogTiers.has(tier.id)) catalogTiers.set(tier.id, entry);
-                  return [entry];
-                })
-              : [];
-            return {
-              id: model.model,
-              name: model.displayName,
-              isDefault: model.isDefault,
-              defaultEffort: model.defaultReasoningEffort,
-              defaultServiceTier: model.defaultServiceTier,
-              efforts: Array.isArray(model.supportedReasoningEfforts)
-                ? model.supportedReasoningEfforts
-                    .filter(isObject)
-                    .map((effort: Record<string, unknown>) => effort.reasoningEffort)
-                : [],
-              serviceTiers,
-              serviceTierIds: serviceTiers.map(({ id }: { id: string }) => id),
-            };
-          });
-        const defaultModel = models.find((model) => model.isDefault === true);
-        return {
-          available: true,
-          executionMode: "codex-managed",
-          models,
-          serviceTiers: [...catalogTiers.values()],
-          defaults: {
-            model: defaultModel?.id ?? null,
-            effort: defaultModel?.defaultEffort ?? null,
-            serviceTier: defaultModel?.defaultServiceTier ?? null,
-          },
-          policies: managedPolicyCatalog(),
-          nativePlan: verifiedCollaborationModes(collaborationModes).length > 0,
-          // The goal methods are required by the minimum supported Codex writer protocol.
-          nativeGoals: true,
-        };
-      });
+      const [rawCatalog, accountResponse] = await this.#readCodexRawCatalogWithAccount(
+        executable,
+        home,
+        home,
+      );
+      const account = projectCodexAccountModelAccess(accountResponse);
+      const accountKey = account.scopeKey;
+      return await this.#optionsCatalog.read(
+        codexCatalogKey(executable, home, home, accountKey),
+        async () => {
+          const [response, collaborationModes] = rawCatalog;
+          const rows = isObject(response) && Array.isArray(response.data) ? response.data : null;
+          if (!rows) throw new Error("invalid-model-catalog");
+          const catalogTiers = new Map<
+            string,
+            { id: string; name: string; description?: string }
+          >();
+          const models = rows
+            .filter((model) => isObject(model) && model.hidden !== true)
+            .slice(0, 100)
+            .map((model) => {
+              const serviceTiers = Array.isArray(model.serviceTiers)
+                ? model.serviceTiers.slice(0, 16).flatMap((tier: unknown) => {
+                    if (!isObject(tier) || typeof tier.id !== "string" || !tier.id) return [];
+                    const entry = {
+                      id: tier.id,
+                      name: typeof tier.name === "string" ? tier.name : tier.id,
+                      ...(typeof tier.description === "string"
+                        ? { description: tier.description }
+                        : {}),
+                    };
+                    if (!catalogTiers.has(tier.id)) catalogTiers.set(tier.id, entry);
+                    return [entry];
+                  })
+                : [];
+              return {
+                id: model.model,
+                name: model.displayName,
+                isDefault: model.isDefault,
+                defaultEffort: model.defaultReasoningEffort,
+                defaultServiceTier: model.defaultServiceTier,
+                efforts: Array.isArray(model.supportedReasoningEfforts)
+                  ? model.supportedReasoningEfforts
+                      .filter(isObject)
+                      .map((effort: Record<string, unknown>) => effort.reasoningEffort)
+                  : [],
+                serviceTiers,
+                serviceTierIds: serviceTiers.map(({ id }: { id: string }) => id),
+              };
+            });
+          const filteredModels = filterCodexModelsByAccount(models, account);
+          const defaultModel = filteredModels.find((model) => model.isDefault === true);
+          return {
+            available: true,
+            executionMode: "codex-managed",
+            models: filteredModels,
+            serviceTiers: [...catalogTiers.values()],
+            defaults: {
+              model: defaultModel?.id ?? null,
+              effort: defaultModel?.defaultEffort ?? null,
+              serviceTier: defaultModel?.defaultServiceTier ?? null,
+            },
+            policies: managedPolicyCatalog(),
+            nativePlan: verifiedCollaborationModes(collaborationModes).length > 0,
+            // The goal methods are required by the minimum supported Codex writer protocol.
+            nativeGoals: true,
+          };
+        },
+      );
     } catch (error) {
       return {
         available: false,
@@ -3142,7 +3177,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (!executable || reason) return unavailable(reason);
       const cwd = this.#managedCwd(record);
       const home = this.#assertManagedHome(record);
-      const key = codexCatalogKey(executable, home, cwd);
+      const key = codexCatalogKey(executable, home, cwd, "unverified");
       const pending =
         !waitForCatalog && nativePolicy !== undefined && !this.#settingsCatalog.has(key);
       const catalog = pending
@@ -3201,7 +3236,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       throw new Error("session-workspace-mismatch");
     this.#assertManagedHome(record);
     this.#managedCwd(record);
-    const models = projectManagedModels(await runner.session.request("model/list", { limit: 100 }));
+    const access = await this.#readCodexAccountAccess(
+      this.#codexReader()!,
+      this.#assertManagedHome(record),
+      this.#managedCwd(record),
+    );
+    const models = filterCodexModelsByAccount(
+      projectManagedModels(await runner.session.request("model/list", { limit: 100 })),
+      access,
+    );
     let collaborationModes: CollaborationModeOption[] = [];
     if (runner.planVerified) {
       try {
@@ -3250,13 +3293,28 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   #readCodexSettingsCatalog(executable: string, home: string, cwd: string) {
-    const key = codexCatalogKey(executable, home, cwd);
+    return this.#readCodexSettingsCatalogWithAccount(executable, home, cwd, undefined);
+  }
+
+  async #readCodexSettingsCatalogWithAccount(
+    executable: string,
+    home: string,
+    cwd: string,
+    account?: CodexAccountModelAccess,
+  ) {
+    const access = account;
+    const key = codexCatalogKey(executable, home, cwd, access?.scopeKey ?? "unverified");
     return this.#settingsCatalog.read(key, async () => {
-      const catalog = await this.#readCodexRawCatalog(executable, home, cwd);
-      if (codexCatalogKey(executable, home, cwd) !== key)
+      const [catalog, accountResponse] = await this.#readCodexRawCatalogWithAccount(
+        executable,
+        home,
+        cwd,
+      );
+      const observedAccess = projectCodexAccountModelAccess(accountResponse);
+      if (access && codexCatalogKey(executable, home, cwd, observedAccess.scopeKey) !== key)
         throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
       return {
-        models: projectManagedModels(catalog[0]),
+        models: filterCodexModelsByAccount(projectManagedModels(catalog[0]), observedAccess),
         collaborationModes: verifiedCollaborationModes(catalog[1]),
       };
     });
@@ -3308,10 +3366,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     executable: string,
     home: string,
     cwd: string,
+    account?: CodexAccountModelAccess,
   ): void {
     if (this.host.isClosing() || this.#settingsCatalogNotifications.get(sessionId) === key) return;
     this.#settingsCatalogNotifications.set(sessionId, key);
-    void this.#readCodexSettingsCatalog(executable, home, cwd)
+    void this.#readCodexSettingsCatalogWithAccount(executable, home, cwd, account)
       .then(() => {
         if (!this.host.isClosing() && this.#settingsCatalogNotifications.get(sessionId) === key)
           this.host.publishConversationEvent?.(sessionId, "invalidate", { domains: ["settings"] });
@@ -3347,6 +3406,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         null,
       ];
     }
+  }
+
+  async #readCodexRawCatalogWithAccount(executable: string, home: string, cwd: string) {
+    const results = await this.#codex.requestMany(executable, cwd, home, [
+      ["model/list", { limit: 100 }],
+      ["collaborationMode/list", {}],
+      [CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS],
+    ]);
+    return [[results[0], results[1]], results[2]] as const;
   }
 
   async query(request: SessionQuery) {
@@ -5837,6 +5905,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       session.on("notification", (value: unknown) => {
         if (isObject(value) && value.method === "account/updated") {
           const reason = isObject(value.params) ? value.params.reason : undefined;
+          if (codexAccountUpdateChangesIdentity(reason)) {
+            this.#accountModelAccess.clear();
+            this.#accountModelAccessReads.clear();
+            this.#optionsCatalog.clear();
+            this.#settingsCatalog.clear();
+          }
           credentials.accountUpdated(this, session, reason, () =>
             this.#usageLimits.observeAccountUpdate(reason),
           );

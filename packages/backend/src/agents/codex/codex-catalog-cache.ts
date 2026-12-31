@@ -133,7 +133,12 @@ export class CodexCatalogCache<T> {
 }
 
 /** A catalog also belongs to the login generation under which the CLI listed it. */
-export function codexCatalogKey(executable: string, home: string, cwd: string): string {
+export function codexCatalogKey(
+  executable: string,
+  home: string,
+  cwd: string,
+  accountScope = "unverified",
+): string {
   const info = statSync(executable);
   const cwdProof = observeReadDeliveryDirectory("execution-directory", cwd);
   return JSON.stringify([
@@ -144,5 +149,6 @@ export function codexCatalogKey(executable: string, home: string, cwd: string): 
     cwd,
     cwdProof,
     codexCredentialVersion(home),
+    accountScope,
   ]);
 }

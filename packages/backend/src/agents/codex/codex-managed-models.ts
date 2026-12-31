@@ -1,6 +1,8 @@
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
+import type { ModelAvailability } from "@agentkib/runtime-protocol";
+
 export type ManagedModelOption = {
   id: string;
   name?: string;
@@ -10,6 +12,7 @@ export type ManagedModelOption = {
   efforts: string[];
   serviceTiers: string[];
   serviceTierOptions?: { id: string; name?: string; description?: string }[];
+  availability?: ModelAvailability;
 };
 
 export function projectWorkerModelCatalog(models?: ManagedModelOption[]) {

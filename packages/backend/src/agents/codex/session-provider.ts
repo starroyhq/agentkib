@@ -65,7 +65,9 @@ import {
   CodexNativeAttachment,
   assertLocalCodexEnvironments,
   attachedCodexTurnPage,
+  attachmentWriterLock,
   captureCodexHistory,
+  checkpointUnwrittenCodexThread,
   codexAttachedThread,
 } from "./codex-native-attachment";
 import {
@@ -314,7 +316,6 @@ import type {
 } from "../../orchestration-service";
 import {
   CodexOwnerWait,
-  codexWriterLockPath,
   isLocalCodexSender,
   OWNER_WAIT_PAUSED,
   OWNER_WAIT_REASON,
@@ -7029,17 +7030,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   #writerLock(record: ManagedRecord): string {
-    let transcript: string | undefined;
-    try {
-      transcript = this.host.sessions.verifiedCodexSubagentParent(
+    return attachmentWriterLock(record.home, record.native_id!, () =>
+      this.host.sessions.verifiedCodexSubagentParent(
         record.id,
         record.native_id!,
         record.workspace,
-      ).transcript;
-    } catch {
-      // Older or unpublished sessions can only prove the unaliased key.
-    }
-    return codexWriterLockPath(record.home, record.native_id!, transcript);
+      ),
+    );
   }
 
   #acceptOwnerWait(
@@ -7320,25 +7317,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       try {
         // Persist retirement while the lease still excludes a new runtime.
         beforeRelease?.();
-        if (runner.written === false && runner.state.turnsStarted === 0 && runner.state.nativeId) {
-          const record = readManagedRecord(this.host.dataDir, id);
-          if (
-            record?.adopted === false &&
-            record.archived !== true &&
-            !record.source_session_id &&
-            record.workspace_id === runner.state.record.workspace_id &&
-            record.home === runner.state.record.home &&
-            record.native_id === runner.state.nativeId &&
-            isObject(record.snapshot) &&
-            record.snapshot.revision === runner.state.revision &&
-            !managedSessionHasUnknownCommands(this.host.dataDir, id)
-          ) {
-            // thread/start allocated an ID, but Codex creates its durable state at
-            // the first turn. Record this before giving up the native process.
-            record.snapshot = { ...record.snapshot, unwrittenNativeThread: true };
-            saveManagedRecord(this.host.dataDir, record);
-          }
-        }
+        checkpointUnwrittenCodexThread(this.host.dataDir, id, runner);
         afterCheckpoint?.();
       } catch (error) {
         this.#publishRunnerChange(id, () => {

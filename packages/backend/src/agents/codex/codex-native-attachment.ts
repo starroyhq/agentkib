@@ -4,8 +4,51 @@ import {
   acknowledgeDispatchedManagedCommand,
   annotateManagedCommand,
   dispatchManagedCommand,
+  managedSessionHasUnknownCommands,
+  readManagedRecord,
   readUnknownManagedCommands,
+  saveManagedRecord,
 } from "../../managed-ledger";
+import type { ManagedCodexState } from "./managed-codex-state";
+import { codexWriterLockPath } from "./owner-wait";
+
+export function attachmentWriterLock(
+  home: string,
+  nativeId: string,
+  lookup: () => { transcript: string },
+) {
+  let transcript: string | undefined;
+  try {
+    transcript = lookup().transcript;
+  } catch {
+    // An unpublished native thread can only prove the unaliased key.
+  }
+  return codexWriterLockPath(home, nativeId, transcript);
+}
+
+export function checkpointUnwrittenCodexThread(
+  dataDir: string,
+  id: string,
+  { written, state }: { written?: boolean; state: ManagedCodexState },
+) {
+  if (written !== false || state.turnsStarted !== 0 || !state.nativeId) return;
+  const record = readManagedRecord(dataDir, id);
+  if (
+    record?.adopted !== false ||
+    record.archived === true ||
+    record.source_session_id ||
+    record.workspace_id !== state.record.workspace_id ||
+    record.home !== state.record.home ||
+    record.native_id !== state.nativeId ||
+    !isObject(record.snapshot) ||
+    record.snapshot.revision !== state.revision ||
+    managedSessionHasUnknownCommands(dataDir, id)
+  )
+    return;
+  // thread/start allocates an ID. The first turn writes the native record.
+  record.snapshot = { ...record.snapshot, unwrittenNativeThread: true };
+  saveManagedRecord(dataDir, record);
+}
 
 /** Only the exact native thread identified by the request can confirm a resume. */
 export function codexAttachedThread(response: unknown, expected: string | null | undefined) {

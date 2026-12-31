@@ -1924,7 +1924,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       const managed = join(data, "codex-managed");
       await mkdir(managed, { recursive: true });
       if (independent) {
-        // Preserve the modern target's own origin. The pending legacy row comes
+        // Preserve the modern target's own origin. The pending row comes
         // verbatim from the release database, including its frozen snapshot.
         const destination = privateLedger(false);
         try {

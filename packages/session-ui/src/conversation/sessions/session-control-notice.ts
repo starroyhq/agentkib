@@ -86,6 +86,13 @@ export type SessionControlNotice = {
   queueResumeObservation?: QueueResumeObservation;
 };
 
+type SetControlNotice = (
+  notice?: ControlNotice,
+  reason?: NotDispatchedReason,
+  source?: PendingControl["kind"],
+  queueResumeObservation?: QueueResumeObservation,
+) => void;
+
 export function useSessionControlNotice(
   client: WebClient,
   selected: string,
@@ -96,13 +103,8 @@ export function useSessionControlNotice(
     client,
     selected,
   );
-  const setNotice = useCallback(
-    (
-      notice?: ControlNotice,
-      reason?: NotDispatchedReason,
-      source?: PendingControl["kind"],
-      queueResumeObservation?: QueueResumeObservation,
-    ) => {
+  const setNotice = useCallback<SetControlNotice>(
+    (notice, reason, source, queueResumeObservation) => {
       if (notice === "notDispatched")
         rememberQueueResumeHold(client, queueResumeObservation, reason);
       if (notice !== "notDispatched") retryAction.clear();
@@ -136,7 +138,7 @@ export function useSessionControlNotice(
 
 function createActionNotice(
   client: WebClient,
-  setNotice: ReturnType<typeof useSessionControlNotice>["setNotice"],
+  setNotice: SetControlNotice,
   action: PendingControl["kind"],
   requestId: string,
   access: Parameters<typeof observeQueueResume>[1],

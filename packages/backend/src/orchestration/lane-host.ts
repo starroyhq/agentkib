@@ -126,6 +126,17 @@ export type LaneHost = {
     requestId: string,
   ): Promise<boolean | "dismissed">;
   live(sessionId: string, intent?: "send"): Promise<Record<string, unknown>>;
+  /** Read-only active Workers not represented by the assignment catalog, when available. */
+  activeWorkerSummary?(): Promise<
+    | ReadonlyArray<{
+        sessionId: string;
+        label: string;
+        status: "running" | "awaiting-approval" | "waiting-input" | "unknown";
+        workspaceId: string;
+        runtimeBootId: string;
+      }>
+    | undefined
+  >;
   /** Current host observation only. Never opens a provider or fetches native history. */
   workerReads?: Partial<
     Record<

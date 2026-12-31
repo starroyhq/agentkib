@@ -3224,6 +3224,8 @@ export class TypeScriptBackend {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
     }
+    if (params.operation === "active-workers")
+      return OrchestrationService.activeWorkerSnapshotRequest(this.#orchestration);
     if (isScopedSessionRead(params.operation))
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
@@ -3241,8 +3243,6 @@ export class TypeScriptBackend {
         this.#claudeManaged!.hasManagedSession(params.sessionId)
         ? this.#claudeManaged!.request(params)
         : this.#withWebRead((owner) => owner.request(params));
-    // Claude managed sessions run in their registered workspace root, so they have no
-    // narrower directory; every other session reads it from the index or Codex ledger.
     if (params.operation === "session-directory")
       return typeof params.sessionId === "string" &&
         this.#claudeManaged!.hasManagedSession(params.sessionId)

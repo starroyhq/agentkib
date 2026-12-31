@@ -97,7 +97,6 @@ export function filterCodexModelsByAccount(
   models: ManagedModelOption[],
   access: CodexAccountModelAccess,
 ): ManagedModelOption[] {
-  if (process.env.DEBUG_CODEX_ACCOUNT_CATALOG) console.log("filter", models, access);
   if (!access.verified)
     return models.map((model) => ({
       ...model,

@@ -15698,3 +15698,165 @@ it("REVIEW r3 rejects a production terminal when the submitted snapshot is missi
     controlOutcome: "unknown",
   });
 });
+
+it("records the AGY joint worker identity from the production assignment probe", async () => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  await f.finishTurn(created.sessionId);
+  const writesBeforeRole = f.writes.length;
+  const role = projectAgentRoleAdapters({
+    session: (id) =>
+      id === created.sessionId
+        ? { workspaceId, agent: "antigravity", title: null }
+        : id === "m2-lead"
+          ? { workspaceId, agent: "codex", title: null }
+          : null,
+    antigravityEnabled: true,
+    web: async (read) => read(f.web),
+  });
+  const facts = await role(created.sessionId, "worker", undefined, "assign");
+  expect(facts.reason).toBeUndefined();
+  expect(facts.identityFacts).toMatchObject({
+    sessionId: created.sessionId,
+    nativeId: f.nativeId(created.sessionId),
+    workspaceId,
+    registeredWorkspace: realpathSync(f.store.workspacePath(workspaceId)),
+    nativeCwd: realpathSync(f.store.workspacePath(workspaceId)),
+    cliDatabaseIdentity: expect.any(String),
+    runtimeBootId: expect.any(String),
+    launchRevision: expect.any(Number),
+    bindingCreatedAt: expect.any(Number),
+    writerOwnership: "agentkib-managed",
+    controlState: "idle",
+  });
+  expect(facts.liveProbeVerified).toBe(true);
+  expect(facts.bindAssignment?.(deviceId, "lane-generation-1")).toMatchObject({
+    deviceId,
+    laneId: "lane-generation-1",
+    assignmentGeneration: "lane-generation-1",
+  });
+  expect(
+    f.writes.slice(writesBeforeRole).filter((frame) => frame.method === "session/prompt"),
+  ).toHaveLength(0);
+});
+
+it.each(["physical library", "runtime boot", "unknown state"] as const)(
+  "refuses a production AGY assignment when %s evidence is missing",
+  async (missing) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    const role = projectAgentRoleAdapters({
+      session: (id) =>
+        id === created.sessionId
+          ? { workspaceId, agent: "antigravity", title: null }
+          : { workspaceId, agent: "codex", title: null },
+      antigravityEnabled: true,
+      web: async (read) => read(f.web),
+    });
+    const dispatchVersion = AntigravityDispatchStore.prototype.version;
+    const version = vi.spyOn(AntigravityDispatchStore.prototype, "version");
+    if (missing === "physical library")
+      version.mockImplementation(function (this: AntigravityDispatchStore, ...args) {
+        return { ...dispatchVersion.apply(this, args), cliDatabaseIdentity: null };
+      });
+    if (missing === "runtime boot") (provider.host as { runtimeBootId: string }).runtimeBootId = "";
+    if (missing === "unknown state") {
+      const requestId = randomUUID();
+      claimManagedCommand(f.data, requestId, created.sessionId, requestId, deviceId, {
+        operation: "send",
+        sessionId: created.sessionId,
+        deviceId,
+        runtimeBootId: provider.host.runtimeBootId,
+      });
+      dispatchManagedCommand(f.data, requestId);
+    }
+    try {
+      const facts = await role(created.sessionId, "worker", undefined, "assign");
+      expect(facts.reason).toBeDefined();
+      expect(facts.failureFields).toEqual(expect.arrayContaining([expect.any(String)]));
+      expect(facts.identityFacts).toBeUndefined();
+    } finally {
+      version.mockRestore();
+    }
+  },
+);
+
+it.each(["nativeId", "workspaceRoot", "writerGuard"] as const)(
+  "rejects a production AGY assignment when %s is mutated without a business frame",
+  async (mutation) => {
+    const f = fixture();
+    const created = await f.create();
+    expect(created.accepted).toBe(true);
+    await f.finishTurn(created.sessionId);
+    if (mutation === "writerGuard") {
+      vi.spyOn(f.readers.antigravityWriter, "sharedRefusal").mockResolvedValue(
+        "session-open-elsewhere",
+      );
+    } else {
+      const db = openManagedLedger(f.data, true)!;
+      try {
+        if (mutation === "nativeId")
+          db.prepare("UPDATE managed_bindings SET native_id=? WHERE session_id=?").run(
+            "wrong-native-id",
+            created.sessionId,
+          );
+        else
+          db.prepare("UPDATE managed_bindings SET workspace_root=? WHERE session_id=?").run(
+            path.join(path.dirname(f.store.workspacePath(workspaceId)), "outside-workspace"),
+            created.sessionId,
+          );
+      } finally {
+        db.close();
+      }
+    }
+    const before = f.writes.length;
+    const role = projectAgentRoleAdapters({
+      session: (id) =>
+        id === created.sessionId
+          ? { workspaceId, agent: "antigravity", title: null }
+          : { workspaceId, agent: "codex", title: null },
+      antigravityEnabled: true,
+      web: async (read) => read(f.web),
+    });
+    const facts = await role(created.sessionId, "worker", undefined, "assign");
+    expect(facts.reason).toBeDefined();
+    expect(facts.failureFields).toEqual(expect.arrayContaining([expect.any(String)]));
+    expect(facts.identityFacts).toBeUndefined();
+    expect(f.writes.slice(before).filter((frame) => frame.method === "session/prompt")).toEqual([]);
+  },
+);
+
+it("rechecks production writer and turn state immediately before assignment commit", async () => {
+  const f = fixture();
+  const created = await f.create();
+  expect(created.accepted).toBe(true);
+  await f.finishTurn(created.sessionId);
+  const promptBaselineAfterCreate = f.writes.filter(
+    (frame) => frame.method === "session/prompt",
+  ).length;
+  let reads = 0;
+  vi.spyOn(f.readers.antigravityWriter, "sharedRefusal").mockImplementation(async () => {
+    reads++;
+    return null;
+  });
+  const role = projectAgentRoleAdapters({
+    session: (id) =>
+      id === created.sessionId
+        ? { workspaceId, agent: "antigravity", title: null }
+        : { workspaceId, agent: "codex", title: null },
+    antigravityEnabled: true,
+    web: async (read) => read(f.web),
+  });
+  const initial = await role(created.sessionId, "worker", undefined, "assign");
+  expect(initial.reason).toBeUndefined();
+  vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue("session-open-elsewhere");
+  await expect(initial.verifyAssignment?.()).rejects.toThrow();
+  expect(reads).toBeGreaterThan(1);
+  expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(
+    promptBaselineAfterCreate,
+  );
+});

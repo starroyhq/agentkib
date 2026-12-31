@@ -64,6 +64,7 @@ export function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBind
     a.verifiedCwd === b.verifiedCwd &&
     a.storageScope === b.storageScope &&
     a.slotId === b.slotId &&
+    (a.originRequestId ?? null) === (b.originRequestId ?? null) &&
     a.ownershipMode === b.ownershipMode &&
     a.createdAt === b.createdAt
   );
@@ -159,6 +160,7 @@ export class AntigravityTargets {
     },
     private readonly checks: {
       enabled(): boolean;
+      verifyUnbound?(sessionId: string): void;
       runner(id: string): AntigravityRunnerRecord | undefined;
       checkWritable(
         binding: ManagedBinding | undefined,
@@ -455,11 +457,15 @@ export class AntigravityTargets {
         provider: "antigravity",
         hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
       });
-      if (result.status === "missing") return undefined;
+      if (result.status === "missing") {
+        this.checks.verifyUnbound?.(sessionId);
+        return undefined;
+      }
       if (result.status === "active" && eligibleAntigravityBinding(result.binding))
         return result.binding;
       if (result.status === "retired") evidence = "changed";
-    } catch {
+    } catch (error) {
+      if (error instanceof AcpUndispatchedError) throw error;
       // Older sessions also require a successful ledger read to prove they have no binding.
     }
     if (check) this.#traceBinding(check, evidence);

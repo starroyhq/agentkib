@@ -11,6 +11,7 @@ import {
   type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
 import { observeAntigravityPromptSource } from "./control-command";
+import { isPrivateCreateBinding } from "./private-create";
 import type { AntigravityRunnerRecord } from "./session-target";
 
 export class AntigravityDispatchStore {
@@ -21,6 +22,10 @@ export class AntigravityDispatchStore {
       shared: boolean,
       check?: AntigravityAdmissionCheck,
     ) => Promise<void>,
+    private readonly verifyOrigin: (
+      binding: ManagedBinding,
+      version: AntigravityTrajectoryVersion,
+    ) => void,
   ) {}
 
   version(
@@ -45,7 +50,7 @@ export class AntigravityDispatchStore {
       version = (this.shared(binding) ?? this.local).trajectoryVersion(
         nativeId,
         true,
-        requireUniqueCli,
+        requireUniqueCli || isPrivateCreateBinding(binding),
       );
     } catch (error) {
       throw unavailable(error);
@@ -63,6 +68,7 @@ export class AntigravityDispatchStore {
       throw new AcpUndispatchedError("session-read-only");
     }
     if (version.cli === null && !creating) throw unavailable();
+    if (binding && isPrivateCreateBinding(binding)) this.verifyOrigin(binding, version);
     return version;
   }
 
@@ -124,7 +130,7 @@ export class AntigravityDispatchStore {
     binding: ManagedBinding | undefined,
     baseline: AntigravityTrajectoryVersion,
   ): boolean {
-    if (binding) return true;
+    if (binding && !isPrivateCreateBinding(binding)) return true;
     try {
       this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
       return true;

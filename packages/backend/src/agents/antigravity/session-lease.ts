@@ -17,7 +17,7 @@ export function acquireAntigravitySessionLease(dataDir: string, sessionId: strin
   }
 }
 
-function acquireAntigravityDefaultLibraryLease(dataDir: string, fileId: string) {
+export function acquireAntigravityDefaultLibraryLease(dataDir: string, fileId: string) {
   if (!/^\d+:\d+$/.test(fileId)) throw new AcpUndispatchedError("session-unavailable");
   try {
     const root = path.join(dataDir, "codex-managed");
@@ -102,7 +102,11 @@ export async function closeBoundAntigravityRunners(
 
 export async function connectAntigravityWithLease(
   dataDir: string,
-  target: { sessionId: string | undefined; defaultLibraryId: string | null },
+  target: {
+    sessionId: string | undefined;
+    defaultLibraryId: string | null;
+    defaultLibraryLeaseRoot?: string;
+  },
   verify: () => void,
   ...args: Parameters<typeof AntigravityManagedRunner.connect>
 ) {
@@ -111,7 +115,10 @@ export async function connectAntigravityWithLease(
   let releaseLibrary: (() => void) | undefined;
   try {
     releaseLibrary = defaultLibraryId
-      ? acquireAntigravityDefaultLibraryLease(dataDir, defaultLibraryId)
+      ? acquireAntigravityDefaultLibraryLease(
+          target.defaultLibraryLeaseRoot ?? dataDir,
+          defaultLibraryId,
+        )
       : undefined;
   } catch (error) {
     releaseBinding?.();

@@ -2,9 +2,10 @@
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
@@ -63,6 +64,8 @@ type Frame = {
 
 function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
+  let createNativeSession: (() => string) | undefined;
+  let onPrompt: (() => void) | undefined;
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
   const config: Record<string, string> = {
@@ -113,8 +116,12 @@ function fakeAcp(nativeMode = "default") {
         if (frame.method === "session/new")
           answer({
             id: frame.id,
-            result: { sessionId: "options-probe", configOptions: configOptions() },
+            result: {
+              sessionId: createNativeSession?.() ?? "options-probe",
+              configOptions: configOptions(),
+            },
           });
+        if (frame.method === "session/prompt") onPrompt?.();
         if (frame.method === "session/set_config_option") {
           const { configId, value } = frame.params as { configId: string; value: string };
           config[configId] = value;
@@ -128,6 +135,12 @@ function fakeAcp(nativeMode = "default") {
     notify: (frame: Omit<Frame, "jsonrpc">) => notify(frame),
     setPromptCapabilities: (value: Record<string, boolean> | undefined) => {
       promptCapabilities = value;
+    },
+    onCreate: (create: () => string) => {
+      createNativeSession = create;
+    },
+    onPrompt: (callback: () => void) => {
+      onPrompt = callback;
     },
     spawn,
   };
@@ -144,13 +157,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   let localSessionId: string;
   const projectAgentPlatform = "darwin";
 
-  const openBackend = (reuseData = false, enableAcp = true) => {
-    const home = join(root, "home");
+  const openBackend = (reuseData = false, enableAcp = true, privateRoot?: string) => {
+    const home = join(privateRoot ?? root, "home");
     return startBackend({
-      data: join(root, "backend"),
+      data: join(privateRoot ?? root, "backend"),
       workspace,
       environment: {
         HOME: home,
+        ...(privateRoot && { AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT: privateRoot }),
         USERPROFILE: home,
         CODEX_HOME: join(home, ".codex"),
         PATH: root,
@@ -237,6 +251,399 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   });
 
   const live = (id = sessionId) => host.http(`/live?sessionId=${id}`);
+
+  async function openPrivateBackend(restart = false) {
+    await host.dispose();
+    await backend.close();
+    // The configuration must select the private path even on shared-capable hosts.
+    vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(true);
+    const privateRoot = join(root, "private");
+    if (!restart) await mkdir(privateRoot, { mode: 0o700 });
+    workspace = join(privateRoot, "workspace");
+    if (!restart) {
+      await mkdir(workspace);
+      await mkdir(join(privateRoot, "home", ".gemini", "antigravity-cli", "conversations"), {
+        recursive: true,
+      });
+    }
+    backend = await openBackend(restart, true, privateRoot);
+    host = await startHost({
+      root,
+      workspace,
+      rpc: backend.rpc,
+      enableClaudeScheduler: true,
+      projectAgentPlatform,
+    });
+  }
+
+  function newPrivateNativeSession(id: string, cwd = workspace) {
+    const library = join(root, "private", "home", ".gemini", "antigravity-cli");
+    new DatabaseSync(join(library, "conversations", id + ".db")).close();
+    const summaries = new DatabaseSync(join(library, "conversation_summaries.db"));
+    try {
+      summaries.exec(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
+      );
+      summaries
+        .prepare("INSERT INTO conversation_summaries VALUES(?,?)")
+        .run(id, JSON.stringify([pathToFileURL(cwd).href]));
+    } finally {
+      summaries.close();
+    }
+    return id;
+  }
+
+  const privateLedger = (readOnly = true) =>
+    new DatabaseSync(join(root, "private", "backend", "codex-managed", "executions.sqlite"), {
+      readOnly,
+    });
+
+  const privateRequest = () => ({
+    agent: "antigravity",
+    bootId: host.bootId,
+    workspaceId: "workspace",
+    requestId: randomUUID(),
+    prompt: "Start the private Worker",
+  });
+
+  function privateLead() {
+    const leadId = "offline-claude-lead";
+    vi.spyOn(ClaudeManagedReadOwner.prototype, "hasManagedSession").mockImplementation(
+      (id) => id === leadId,
+    );
+    vi.spyOn(ClaudeManagedReadOwner.prototype, "managedWorkspace").mockImplementation((id) =>
+      id === leadId ? "workspace" : null,
+    );
+    return (operation: string, fields: Record<string, unknown>) =>
+      backend.rpc("claude.managed", {
+        operation,
+        sessionId: leadId,
+        deviceId: "agentkib-local-owner",
+        ...fields,
+      });
+  }
+
+  const promptFrames = () => acp.frames.filter(({ method }) => method === "session/prompt");
+
+  it.skipIf(process.platform === "win32")(
+    "does not fall back to a shared owner when the private root is not isolated",
+    async () => {
+      await openPrivateBackend();
+      await chmod(join(root, "private"), 0o755);
+      expect(await host.http("/managed/create", privateRequest())).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched" },
+      });
+      expect(acp.spawn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "atomically binds a private session created through HTTP and assigns it as a Worker",
+    async () => {
+      await openPrivateBackend();
+      const id = randomUUID();
+      acp.onCreate(() => newPrivateNativeSession(id));
+      const request = privateRequest();
+      let beforeFrame;
+      acp.onPrompt(() => {
+        const ledger = privateLedger();
+        try {
+          beforeFrame = ledger
+            .prepare("SELECT phase, result FROM managed_commands WHERE request_id=?")
+            .get(request.requestId);
+        } finally {
+          ledger.close();
+        }
+      });
+      const created = await host.http("/managed/create", request);
+      expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+      expect(beforeFrame).toEqual({ phase: "dispatched", result: null });
+      const newSessionId = created.body.sessionId;
+      expect(newSessionId).toEqual(expect.any(String));
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      expect(acp.spawn.mock.calls[0]?.[2]).toBe(workspace);
+      expect(acp.spawn.mock.calls[0]?.[3].HOME).toBe(join(root, "private", "home"));
+      const db = privateLedger();
+      try {
+        expect(
+          db
+            .prepare(
+              "SELECT session_id,phase,settlement_state FROM managed_commands WHERE request_id=?",
+            )
+            .get(request.requestId),
+        ).toEqual({
+          session_id: `antigravity-create:${request.requestId}`,
+          phase: "resolved",
+          settlement_state: "completed",
+        });
+        expect(
+          db
+            .prepare(
+              "SELECT native_id,create_request_id,claim_id FROM managed_session_origins WHERE session_id=?",
+            )
+            .get(newSessionId),
+        ).toEqual({
+          native_id: id,
+          create_request_id: request.requestId,
+          claim_id: `antigravity-create:${request.requestId}`,
+        });
+        expect(
+          db
+            .prepare(
+              "SELECT native_id,storage_scope,slot_id,origin_request_id FROM managed_bindings WHERE session_id=?",
+            )
+            .get(newSessionId),
+        ).toEqual({
+          native_id: id,
+          storage_scope: "provider-default",
+          slot_id: null,
+          origin_request_id: request.requestId,
+        });
+      } finally {
+        db.close();
+      }
+      const [prompt] = promptFrames();
+      expect(prompt?.params).toMatchObject({ sessionId: id });
+      // A subsequent read must find the original hot runner's actual turn.
+      expect(await live(newSessionId)).toMatchObject({
+        status: 200,
+        body: { status: "running", turnId: String(prompt?.id) },
+      });
+      acp.notify({ id: prompt?.id, result: { stopReason: "end_turn" } });
+      await vi.waitFor(async () =>
+        expect(await live(newSessionId)).toMatchObject({ status: 200, body: { status: "idle" } }),
+      );
+      const lead = privateLead();
+      expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
+        { candidates: [{ sessionId: newSessionId, reason: null }] },
+      );
+      await lead("lead-assign-workers", { workers: [newSessionId] });
+      expect(await lead("lead-status", {})).toMatchObject({
+        lead: { workers: [{ name: "worker-1", sessionId: newSessionId }] },
+      });
+      const assignment = privateLedger();
+      try {
+        const stored = assignment.prepare("SELECT record FROM orchestration_leads").get();
+        expect(JSON.parse(String(stored?.record))).toMatchObject({
+          lanes: [{ id: expect.any(String), sessionId: newSessionId }],
+        });
+      } finally {
+        assignment.close();
+      }
+      expect(await host.http("/managed/create", request)).toMatchObject({
+        status: 409,
+        body: { error: "duplicate_request" },
+      });
+      expect(await host.http(`/requests/${request.requestId}`)).toMatchObject({
+        status: 200,
+        body: { status: "accepted", sessionId: newSessionId },
+      });
+      expect(promptFrames()).toHaveLength(1);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["missing native store", "mismatched workspace", "reused native ID"])(
+    "refuses a private create with %s before a business frame",
+    async (defect) => {
+      await openPrivateBackend();
+      const id = randomUUID();
+      if (defect === "reused native ID") newPrivateNativeSession(id);
+      acp.onCreate(() =>
+        defect === "mismatched workspace" ? newPrivateNativeSession(id, root) : id,
+      );
+      expect(await host.http("/managed/create", privateRequest())).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched" },
+      });
+      expect(acp.frames.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a library replacement between native create and the first prompt",
+    async () => {
+      await openPrivateBackend();
+      const id = randomUUID();
+      acp.onCreate(() => newPrivateNativeSession(id));
+      const writer = vi.mocked(AntigravityWriter.prototype.refusal);
+      let samplesAfterSessionNew = 0;
+      let replaced = false;
+      writer.mockImplementation(async () => {
+        if (
+          acp.frames.some(({ method }) => method === "session/new") &&
+          ++samplesAfterSessionNew === 2
+        ) {
+          const file = join(
+            root,
+            "private",
+            "home",
+            ".gemini",
+            "antigravity-cli",
+            "conversations",
+            id + ".db",
+          );
+          await rename(file, file + ".old");
+          new DatabaseSync(file).close();
+          replaced = true;
+        }
+        return null;
+      });
+      expect(await host.http("/managed/create", privateRequest())).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched" },
+      });
+      expect(replaced).toBe(true);
+      expect(promptFrames()).toHaveLength(0);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["binding INSERT failure", "binding COMMIT failure", "replaced native store"])(
+    "withholds a private create after the prompt when settlement encounters %s",
+    async (defect) => {
+      await openPrivateBackend();
+      const id = randomUUID();
+      const request = privateRequest();
+      acp.onCreate(() => newPrivateNativeSession(id));
+      let faultArmed = false;
+      acp.onPrompt(() => {
+        if (defect !== "replaced native store") {
+          const db = privateLedger(false);
+          try {
+            if (defect === "binding INSERT failure") {
+              db.exec(`CREATE TRIGGER fail_private_binding BEFORE INSERT ON managed_bindings
+                BEGIN SELECT RAISE(ABORT, 'private binding fault'); END;`);
+            } else {
+              db.exec(`
+                CREATE TABLE private_commit_parent(id TEXT PRIMARY KEY);
+                CREATE TABLE private_commit_witness(
+                  id TEXT REFERENCES private_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+                );
+                CREATE TRIGGER fail_private_commit AFTER INSERT ON managed_bindings
+                BEGIN INSERT INTO private_commit_witness(id) VALUES (NEW.session_id); END;
+              `);
+            }
+            faultArmed = true;
+          } finally {
+            db.close();
+          }
+        }
+      });
+      // Replacing the open conversation after its prompt still changes the physical identity.
+      if (defect === "replaced native store") {
+        const file = join(
+          root,
+          "private",
+          "home",
+          ".gemini",
+          "antigravity-cli",
+          "conversations",
+          id + ".db",
+        );
+        const writer = vi.mocked(AntigravityWriter.prototype.refusal);
+        writer.mockImplementation(async () => {
+          if (!faultArmed && promptFrames().length === 1) {
+            await rename(file, file + ".old");
+            new DatabaseSync(file).close();
+            faultArmed = true;
+          }
+          return null;
+        });
+      }
+      expect(await host.http("/managed/create", request)).toMatchObject({
+        status: 502,
+        body: { controlOutcome: "unknown" },
+      });
+      expect(faultArmed).toBe(true);
+      const db = privateLedger();
+      try {
+        expect(
+          db
+            .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+            .get(request.requestId),
+        ).toEqual({ phase: "dispatched", result: null });
+        expect(db.prepare("SELECT COUNT(*) AS count FROM managed_session_origins").get()).toEqual({
+          count: 0,
+        });
+        expect(db.prepare("SELECT COUNT(*) AS count FROM managed_bindings").get()).toEqual({
+          count: 0,
+        });
+      } finally {
+        db.close();
+      }
+      expect(await host.http("/managed/create", request)).toMatchObject({ status: 409 });
+      expect(promptFrames()).toHaveLength(1);
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["missing origin", "replaced database", "previous runtime"])(
+    "does not assign or send from a private binding with %s",
+    async (defect) => {
+      await openPrivateBackend();
+      const id = randomUUID();
+      acp.onCreate(() => newPrivateNativeSession(id));
+      const created = await host.http("/managed/create", privateRequest());
+      expect(created).toMatchObject({ status: 200 });
+      const newSessionId = created.body.sessionId;
+      const [first] = promptFrames();
+      expect(first).toBeDefined();
+      acp.notify({ id: first!.id, result: { stopReason: "end_turn" } });
+      await vi.waitFor(async () =>
+        expect(await live(newSessionId)).toMatchObject({ body: { status: "idle" } }),
+      );
+      const lead = privateLead();
+      expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
+        { candidates: [{ sessionId: newSessionId, reason: null }] },
+      );
+      if (defect === "missing origin") {
+        const db = privateLedger(false);
+        try {
+          expect(
+            db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(newSessionId)
+              .changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      } else if (defect === "previous runtime") {
+        await openPrivateBackend(true);
+      } else {
+        const file = join(
+          root,
+          "private",
+          "home",
+          ".gemini",
+          "antigravity-cli",
+          "conversations",
+          id + ".db",
+        );
+        await rename(file, file + ".old");
+        new DatabaseSync(file).close();
+      }
+      await expect(lead("lead-assign-workers", { workers: [newSessionId] })).rejects.toMatchObject({
+        data: { reason: "session-unavailable" },
+      });
+      const before = await live(newSessionId);
+      expect(
+        await host.http("/send", {
+          sessionId: newSessionId,
+          bootId: host.bootId,
+          requestId: randomUUID(),
+          expectedRevision: before.body.revision,
+          text: "Must not reach the native writer",
+        }),
+      ).toMatchObject({ status: 409 });
+      expect(promptFrames()).toHaveLength(1);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("starts a ninth resumed session while the earlier turns are still running", async () => {
     const others = Array.from({ length: 8 }, (_, index) => ({

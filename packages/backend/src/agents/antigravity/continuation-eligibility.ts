@@ -146,7 +146,11 @@ export function assertAntigravityShallowContinuation(
   throw refuse("session-unavailable", ["originBinding"]);
 }
 
-function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | undefined {
+export function readOriginBinding(
+  dataDir: string,
+  sessionId: string,
+  profile?: "private-create",
+): OriginBinding | undefined {
   return (
     withManagedLedgerReader(dataDir, (database) => {
       const origin = database
@@ -162,7 +166,9 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
       const claim = database
         .prepare(
           `SELECT request_id AS requestId,session_id AS sessionId,device_id AS deviceId,
-             fingerprint,phase,evidence,result
+             fingerprint,phase,evidence,result,
+             ledger_row_state AS ledgerRowState, preservation_state AS preservationState,
+             settlement_state AS settlementState
            FROM managed_commands WHERE request_id=? LIMIT 1`,
         )
         .get(origin.createRequestId) as
@@ -172,6 +178,9 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
             deviceId?: string;
             fingerprint?: string;
             phase?: string;
+            ledgerRowState?: string;
+            preservationState?: string;
+            settlementState?: string;
             evidence?: string | null;
             result?: string | null;
           }
@@ -185,6 +194,16 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
         if (claim.fingerprint !== origin.requestFingerprint)
           claimFailureFields.push("requestFingerprint");
         if (claim.phase !== "resolved") claimFailureFields.push("claimPhase");
+        if (profile === "private-create") {
+          if (origin.claimId !== `antigravity-create:${origin.createRequestId}`)
+            claimFailureFields.push("claimId");
+          if (
+            claim.ledgerRowState !== "resolved" ||
+            claim.preservationState !== "not-applicable" ||
+            claim.settlementState !== "completed"
+          )
+            claimFailureFields.push("claimSettlement");
+        }
         let evidence: Record<string, unknown> | undefined;
         try {
           const parsed = claim.evidence ? JSON.parse(claim.evidence) : undefined;
@@ -195,6 +214,11 @@ function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | 
         if (!evidence) claimFailureFields.push("claimEvidence");
         else {
           if (evidence.operation !== "create") claimFailureFields.push("claimOperation");
+          if (
+            profile === "private-create" &&
+            (evidence.agyPrivateCreate !== true || evidence.agyCreateSessionId !== origin.sessionId)
+          )
+            claimFailureFields.push("claimAssociation");
           if (evidence.workspaceId !== origin.workspaceId) claimFailureFields.push("workspaceId");
           if (evidence.runtimeBootId !== origin.runtimeBootId)
             claimFailureFields.push("runtimeBootId");

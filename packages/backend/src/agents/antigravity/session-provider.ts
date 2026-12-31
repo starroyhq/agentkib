@@ -100,6 +100,15 @@ import {
   antigravityWorkerAssignmentProbe as workerProbe,
   antigravityWorkerRefusalProbe as refusalProbe,
 } from "./worker-qualification";
+import {
+  assertNoUnboundPrivateCreate,
+  isPrivateCreateBinding,
+  preparePrivateCreate,
+  privateCreateConfigured,
+  privateCreateScope,
+  verifyPrivateCreateOrigin,
+} from "./private-create";
+import { projectAntigravityBinding } from "./binding-catalog";
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
@@ -130,6 +139,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   get supportTier() {
     return shallowSupport.shallowTier(this.host.environment);
   }
+  #strictPrivateCreate() {
+    return !this.supportTier && privateCreateConfigured(this.host.environment);
+  }
+  #useSharedCreate() {
+    return !this.supportTier && !this.#strictPrivateCreate() && this.#shared.supportsCreate;
+  }
   #unobserveRoles: () => void;
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
@@ -155,9 +170,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...host,
       enabled: () => this.acpEnabled,
       executable: () => host.sessions.antigravityControlExecutable(),
-      writerRefusal: () => this.#writerRefusal(true, this.#shared.supportsCreate),
-      checkWritable: () => this.#checkWritable(true, this.#shared.supportsCreate),
-      shared: (executable) => (this.supportTier ? undefined : this.#shared.connection(executable)),
+      writerRefusal: () =>
+        this.#writerRefusal(true, !this.#strictPrivateCreate() && this.#shared.supportsCreate),
+      checkWritable: () =>
+        this.#checkWritable(true, !this.#strictPrivateCreate() && this.#shared.supportsCreate),
+      shared: (executable) =>
+        this.#useSharedCreate() ? this.#shared.connection(executable) : undefined,
+      environmentForLaunch: () =>
+        this.#strictPrivateCreate() ? privateCreateScope(host) : undefined,
     });
     this.#settings = new AntigravitySessionSettings(host.dataDir);
     this.#deletion = new AntigravityBindingDeletion(host, {
@@ -181,10 +201,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       new AntigravityLocalStore(host.environment),
       (binding) => this.#shared.source(binding),
       (shared, check) => this.#checkWritable(true, shared, check),
+      (binding, version) => verifyPrivateCreateOrigin(host, binding, version),
     );
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
+      verifyUnbound: (id) => {
+        if (privateCreateConfigured(host.environment))
+          assertNoUnboundPrivateCreate(host.dataDir, id);
+      },
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
       checkTrajectory: (nativeId, binding, check, unique) =>
@@ -318,7 +343,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       antigravityPermissionRequiresFullAccess(request.permissionMode)
     )
       return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
-    const useShared = !this.supportTier && this.#shared.supportsCreate;
+    const useShared = this.#useSharedCreate();
+    let privateCreate: Awaited<ReturnType<typeof preparePrivateCreate>> | undefined;
+    let pendingPrivate: ReturnType<NonNullable<typeof privateCreate>["bind"]> | undefined;
     const refusal = await this.#writerRefusal(true, useShared);
     if (refusal) return result("not-dispatched", { reason: refusal });
     let workspace: string;
@@ -342,6 +369,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let dispatched = false;
     let registered = false;
     const launchRevision = this.host.launchRevision?.();
+    const verifyLaunch = () => {
+      if (
+        !this.acpEnabled ||
+        this.host.launchRevision?.() !== launchRevision ||
+        canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
+      )
+        throw new AcpUndispatchedError("stale-or-disabled-control");
+      privateCreate?.verify();
+    };
     let settleFirstSend!: (accepted: boolean) => void;
     const firstSend = new Promise<boolean>((resolve) => {
       settleFirstSend = resolve;
@@ -352,13 +388,19 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...(request.permissionMode ? { mode: request.permissionMode } : {}),
     };
     try {
+      if (this.#strictPrivateCreate()) {
+        if (launchRevision === undefined || !this.host.runtimeBootId)
+          throw new AcpUndispatchedError("session-unavailable");
+        privateCreate = await preparePrivateCreate(this.host, workspace);
+        claim.preparePrivateBinding();
+      }
       this.#settings.read();
       const shared = useShared ? this.#shared.connection(executable) : undefined;
       runner = await AntigravityManagedRunner.connect(
         executable,
         workspace,
         "",
-        { ...process.env, ...this.host.environment },
+        privateCreate?.environment ?? { ...process.env, ...this.host.environment },
         antigravityNativePublisher(this.host, () => created, request.workspaceId),
         undefined,
         this.#attachments.initialRevision,
@@ -366,6 +408,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         {
           create: true,
           shared,
+          lease: privateCreate?.lifecycle,
           config,
           observeSession: historyObserver.observeAntigravitySession(
             this.host.observeD4Session,
@@ -386,27 +429,30 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           },
           launchRevision: this.host.launchRevision,
           beforeAttach: () => this.#checkWritable(true, useShared),
-          verifyManagedWrite: useShared
-            ? (operation) => {
-                if (
-                  !this.acpEnabled ||
-                  this.host.launchRevision?.() !== launchRevision ||
-                  canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
-                )
-                  throw new AcpUndispatchedError("stale-or-disabled-control");
-                if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
-                  throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
-              }
-            : undefined,
+          verifyManagedWrite:
+            useShared || privateCreate
+              ? (operation) => {
+                  verifyLaunch();
+                  if (operation === "settings") pendingPrivate?.verify(true);
+                  if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
+                    throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
+                }
+              : undefined,
           beforeConfigure: async (id) => {
             await this.#checkWritable(true, useShared);
-            if (!useShared) this.#dispatchStore.version(id, true);
+            if (privateCreate) pendingPrivate = privateCreate.bind(request, id);
+            else if (!useShared) this.#dispatchStore.version(id, true);
           },
         },
       );
       if (request.requireInteractivePermission) requireInteractiveMode(runner);
       const nativeId = runner.sessionId;
-      const registeredShared = await this.#shared.register(runner, request.workspaceId, workspace);
+      const privateBinding = pendingPrivate;
+      if (privateCreate && !privateBinding) throw new AcpUndispatchedError("session-unavailable");
+      const activeRunner = runner;
+      const registeredShared = privateCreate
+        ? undefined
+        : await this.#shared.register(runner, request.workspaceId, workspace);
       const binding = registeredShared?.binding;
       let lease;
       if (binding) {
@@ -415,13 +461,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           acquireAntigravitySessionLease(this.host.dataDir, created),
         );
         runner.ownSharedLease(lease.confirmExit);
-        runner.observeSharedTurn(this.host.observeTurn(created));
+        runner.observeManagedTurn(this.host.observeTurn(created));
       }
-      const { version, verify } = await this.#dispatchStore.admitPrompt(
-        nativeId,
-        !binding,
-        binding,
-      );
+      const { version, verify } = privateBinding
+        ? { version: privateBinding.version, verify: () => privateBinding.verify(true) }
+        : await this.#dispatchStore.admitPrompt(nativeId, !binding, binding);
+      if (privateBinding) await this.#checkWritable(true);
       if (
         registeredShared &&
         registeredShared.version.cliDatabaseIdentity !== version.cliDatabaseIdentity
@@ -435,7 +480,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         registeredWorkspace: workspace,
         catalogWorkspace: created ? this.#targets.catalogWorkspace(created) : null,
         binding,
-        lease,
+        lease: lease ?? privateCreate?.lease,
         leadUrl: null,
         idleCliVersion: version,
         settingsScope: randomUUID(),
@@ -448,6 +493,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         request.prompt,
         Number(runner.snapshot().revision),
         () => {
+          if (privateBinding) verifyLaunch();
           verify();
           this.#settings.saved(nativeId);
           if (request.requireInteractivePermission) requireInteractiveMode(runner!);
@@ -457,8 +503,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#targets.verifyBinding(binding.sessionId, record!);
             assertAntigravityUpgradeAdmission(this.host, binding);
           }
-          observeCreateRoot(this.host, this.host.runtimeBootId, request, record!);
-          claim.dispatch(record!);
+          observeCreateRoot(
+            this.host,
+            this.host.runtimeBootId,
+            request,
+            record!,
+            privateBinding?.identity.sessionId,
+          );
+          claim.dispatch(record!, privateBinding?.identity.sessionId);
           dispatched = true;
         },
         binding
@@ -469,6 +521,40 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             }
           : undefined,
       );
+      if (privateBinding) {
+        await this.#checkWritable(true);
+        const privateRecord = record;
+        const sessionId = privateBinding.identity.sessionId;
+        const outcome = claim.settle(
+          "dispatched",
+          result("accepted", {
+            sessionId,
+            cliDatabaseIdentity: privateBinding.version.cliDatabaseIdentity,
+            nativeId,
+          }),
+          { ...privateRecord, idleCliVersion: privateBinding.version },
+          {
+            identity: privateBinding.identity,
+            verify: () => {
+              verifyLaunch();
+              if (!activeRunner.connected || !activeRunner.client.transportOpen)
+                throw new AcpUndispatchedError("session-unavailable");
+              privateBinding.verify(false);
+            },
+            publish: (binding) => {
+              projectAntigravityBinding(this.host.store.sessions, binding);
+              privateRecord.binding = binding;
+              privateRecord.catalogWorkspace = this.#targets.catalogWorkspace(sessionId);
+              activeRunner.observeManagedTurn(this.host.observeTurn(sessionId));
+              this.#attachments.register(sessionId, privateRecord);
+              created = sessionId;
+              registered = true;
+              activeRunner.publishAttachmentSnapshot();
+            },
+          },
+        );
+        return outcome ?? unconfirmed();
+      }
       void this.#dispatchStore.observeDispatch(record);
       for (let attempt = 0; attempt < 60 && !created; attempt++) {
         const listed = await this.host.sessions.list("antigravity", workspace);
@@ -517,9 +603,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             : claim.settle("prepared", refused)) ?? unconfirmed()
         );
       }
+      // If publication failed after COMMIT, recover the committed receipt by its
+      // original key. Never create a second native session to repair a lost reply.
+      if (privateCreate)
+        return (
+          replayManagedCommand(this.host.dataDir, request.requestId, fingerprint) ?? unconfirmed()
+        );
       return unconfirmed();
     } finally {
       claim.release();
+      privateCreate?.finish();
       settleFirstSend(false);
       if (!registered) {
         if (created) this.#attachments.forget(created, record);
@@ -926,6 +1019,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const unbound = !binding;
     const launchRevision = this.host.launchRevision?.();
     const shared = binding?.storageScope === "shared-slot";
+    const privateScope =
+      !shared && this.#strictPrivateCreate() ? privateCreateScope(this.host, workspace) : undefined;
     const executable = this.host.sessions.antigravityControlExecutable();
     const { version, verify } = await this.#dispatchStore.admitPrompt(nativeId, false, binding);
     if (attachmentVersion) traceAntigravityStoreCheck(attachmentVersion, version, "dispatch-check");
@@ -943,6 +1038,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     authorizeAttachment();
     const verifySource = (phase: "attach" | "attached" = "attached") => {
       this.#targets.verifyBinding(sessionId, target);
+      privateScope?.verify();
       if (
         !this.acpEnabled ||
         this.#deletion.active(sessionId) ||
@@ -974,13 +1070,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.host.dataDir,
       {
         sessionId: binding?.sessionId,
-        defaultLibraryId: !shared && attachmentVersion ? version.cliDatabaseIdentity : null,
+        defaultLibraryId:
+          !shared && (attachmentVersion || isPrivateCreateBinding(binding))
+            ? version.cliDatabaseIdentity
+            : null,
+        defaultLibraryLeaseRoot: privateScope?.home,
       },
       verifyAttachment,
       executable,
       workspace,
       nativeId,
-      { ...process.env, ...this.host.environment },
+      privateScope?.environment ?? { ...process.env, ...this.host.environment },
       antigravityNativePublisher(
         this.host,
         () =>

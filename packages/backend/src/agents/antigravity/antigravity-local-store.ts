@@ -426,8 +426,17 @@ export class AntigravityLocalStore {
   }
 
   proveSharedWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
-    if (!this.storage || !UUID.test(id)) throw new Error("session-unavailable");
-    const version = this.trajectoryVersion(id);
+    if (!this.storage) throw new Error("session-unavailable");
+    return this.#proveWorkspace(id, workspace, false);
+  }
+
+  provePrivateWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+    if (this.storage) throw new Error("session-unavailable");
+    return this.#proveWorkspace(id, workspace, true);
+  }
+
+  #proveWorkspace(id: string, workspace: string, requireUniqueCli: boolean) {
+    const version = this.trajectoryVersion(id, true, requireUniqueCli);
     if (!version.cliDatabaseIdentity || version.appIde)
       throw new Error(version.appIde ? "session-read-only" : "session-unavailable");
     const root = this.#cliRoot();
@@ -441,10 +450,12 @@ export class AntigravityLocalStore {
         )
         .get(id.toLowerCase());
       if (!row) throw new AntigravitySharedWorkspacePending("session-unavailable");
-      if (!databaseWorkspaces(row).some((cwd) => pathIdentity(cwd) === pathIdentity(workspace)))
+      const workspaces = new Set(databaseWorkspaces(row).map(pathIdentity));
+      if (!workspaces.has(pathIdentity(workspace)) || (requireUniqueCli && workspaces.size !== 1))
         throw new Error("session-unavailable");
       source.verify();
-      if (this.trajectoryVersion(id).cliDatabaseIdentity !== version.cliDatabaseIdentity)
+      const current = this.trajectoryVersion(id, true, requireUniqueCli);
+      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity || current.appIde)
         throw new Error("session-unavailable");
       return version;
     } finally {

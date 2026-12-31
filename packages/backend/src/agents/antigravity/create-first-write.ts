@@ -5,7 +5,13 @@ import {
   notifyManagedCommandResolution,
   openManagedLedger,
 } from "../../managed-ledger";
-import { readManagedBindingFrom } from "../../sessions/managed-bindings";
+import {
+  ensureManagedBindingSchema,
+  readManagedBindingFrom,
+  registerManagedCreateBinding,
+  type ManagedBinding,
+  type ManagedBindingIdentity,
+} from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { isRecord } from "./antigravity-frame-value";
@@ -37,6 +43,12 @@ export function antigravityCreateInProgress(dataDir: string, row: UpgradeCommand
       return true;
   return false;
 }
+
+type PrivateCreateSettlement = {
+  identity: ManagedBindingIdentity;
+  verify(): void;
+  publish(binding: ManagedBinding): void;
+};
 
 type CreateClaimKey = {
   requestId: string;
@@ -136,13 +148,23 @@ export function claimAntigravityCreate(
     previous,
     release: () => activeCreates.delete(key),
     submittedIntentSnapshot,
-    dispatch(record: AntigravityRunnerRecord) {
+    preparePrivateBinding() {
+      const database = openManagedLedger(host.dataDir);
+      if (!database) throw new Error("session-unavailable");
+      try {
+        ensureManagedBindingSchema(database);
+      } finally {
+        database.close();
+      }
+    },
+    dispatch(record: AntigravityRunnerRecord, privateSessionId?: string) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(
         host.dataDir,
         workspaceId,
         key,
         record,
+        privateSessionId,
       );
       dispatchedKey = { ...key, evidence: dispatchedEvidence };
     },
@@ -150,6 +172,7 @@ export function claimAntigravityCreate(
       phase: "prepared" | "dispatched",
       outcome: Record<string, unknown>,
       settledRecord?: AntigravityRunnerRecord,
+      privateSettlement?: PrivateCreateSettlement,
     ) {
       const expected = phase === "prepared" ? key : dispatchedKey;
       if (expected)
@@ -161,6 +184,7 @@ export function claimAntigravityCreate(
           undefined,
           settledRecord,
           host.runtimeBootId,
+          privateSettlement,
         );
     },
     settleBeforeFirstPrompt(outcome: Record<string, unknown>, record: AntigravityRunnerRecord) {
@@ -239,6 +263,7 @@ function dispatchAntigravityFirstWrite(
   workspaceId: string,
   key: CreateClaimKey,
   record: AntigravityRunnerRecord,
+  privateSessionId?: string,
 ): string {
   const { binding, nativeId, runner } = record;
   const shared = binding?.storageScope === "shared-slot";
@@ -261,6 +286,7 @@ function dispatchAntigravityFirstWrite(
     const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
     let association = JSON.stringify({
       nativeId,
+      ...(privateSessionId && { agyCreateSessionId: privateSessionId, agyPrivateCreate: true }),
       ...(cliDatabaseIdentity ? { cliDatabaseIdentity } : {}),
     });
     if (shared && lease) {
@@ -308,11 +334,15 @@ function settleAntigravityCreate(
   association?: Record<string, unknown>,
   record?: AntigravityRunnerRecord,
   expectedRuntimeBootId?: string,
+  privateSettlement?: PrivateCreateSettlement,
 ): Record<string, unknown> | undefined {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     const persistOrigin = outcome.accepted === true && !!record;
+    if (privateSettlement) {
+      if (!persistOrigin || phase !== "dispatched") throw new Error("create-binding-unverified");
+    }
     if (association || persistOrigin) {
       beginManagedLedgerWrite(database);
       const binding = record?.binding;
@@ -386,6 +416,18 @@ function settleAntigravityCreate(
               : undefined,
         },
       ).result;
+      if (
+        privateSettlement &&
+        (outcome.accepted !== true ||
+          outcome.completed !== true ||
+          outcome.completionObserved !== true ||
+          outcome.controlOutcome !== "accepted" ||
+          claimEvidence.agyPrivateCreate !== true ||
+          claimEvidence.agyCreateSessionId !== privateSettlement.identity.sessionId ||
+          outcome.sessionId !== privateSettlement.identity.sessionId ||
+          privateSettlement.identity.originRequestId !== key.requestId)
+      )
+        throw new Error("create-binding-unverified");
       if (outcome.accepted === true || outcome.controlOutcome === "accepted") {
         let persistedEvidence: unknown;
         try {
@@ -418,7 +460,8 @@ function settleAntigravityCreate(
           settlement: submittedSettlementState(outcome),
           ...(association && { association: JSON.stringify(association) }),
         });
-      if (database.isTransaction && outcome.accepted === true && record) {
+      if (privateSettlement && changes !== 1) throw new Error("create-binding-unverified");
+      if (changes === 1 && database.isTransaction && outcome.accepted === true && record) {
         const result = outcome;
         const evidence = JSON.parse(String(claim.evidence)) as Record<string, unknown>;
         const sessionId = typeof result.sessionId === "string" ? result.sessionId : "";
@@ -460,7 +503,13 @@ function settleAntigravityCreate(
             "accepted-completed",
           );
       }
-      if (database.isTransaction) database.exec("COMMIT");
+      if (privateSettlement) {
+        privateSettlement.verify();
+        const binding = registerManagedCreateBinding(database, privateSettlement.identity);
+        privateSettlement.verify();
+        database.exec("COMMIT");
+        privateSettlement.publish(binding);
+      } else if (database.isTransaction) database.exec("COMMIT");
       if (changes === 1) {
         notifyManagedCommandResolution(dataDir, key.requestId);
         notifyD4SettlementObserver({
@@ -471,6 +520,7 @@ function settleAntigravityCreate(
         return outcome;
       }
     }
+    if (privateSettlement) return;
     const prior = database
       .prepare(`SELECT result FROM managed_commands
         WHERE ${claimMatch} AND phase='resolved' AND json_valid(result)`)
@@ -479,6 +529,7 @@ function settleAntigravityCreate(
     const recorded: unknown = JSON.parse(prior.result);
     if (isRecord(recorded)) return recorded;
   } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
     database.close();
   }
 }

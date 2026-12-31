@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
   constants,
   lstatSync,
@@ -13,6 +14,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -67,6 +69,8 @@ import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/cl
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
+import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import { BackendStore } from "../../../packages/backend/src/store";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -173,6 +177,177 @@ async function fixture(mebibytes = 0) {
     head,
   };
 }
+
+describe("Claude history source failures", () => {
+  it.each([
+    ["missing transcript", "history-read-missing"],
+    ["non-regular transcript", "TRANSCRIPT_UNREADABLE"],
+    ["corrupt index", "TRANSCRIPT_UNREADABLE"],
+    ["unsupported index", "TRANSCRIPT_UNREADABLE"],
+    ["corrupt transcript", "TRANSCRIPT_UNREADABLE"],
+    ["changed session", "history-source-owner-changed"],
+  ] as const)("keeps the reason for a %s on the history routes", async (failure, reason) => {
+    const f = await fixture();
+    const index = path.join(path.dirname(f.file), "sessions-index.json");
+    if (failure === "changed session")
+      writeFileSync(f.file, f.head.replaceAll(f.nativeId, randomUUID()));
+    else if (failure === "corrupt transcript") writeFileSync(f.file, "{corrupt record}\n");
+    else {
+      rmSync(f.file);
+      if (failure === "non-regular transcript") mkdirSync(f.file);
+      if (failure === "corrupt index") writeFileSync(index, "{corrupt index");
+      if (failure === "unsupported index")
+        writeFileSync(index, JSON.stringify({ version: 99, entries: [] }));
+    }
+    for (const read of [
+      () => f.sessions.events({ sessionId: f.id }),
+      () => f.owner.events(f.id, null, 50),
+      () => f.sessions.document(f.id),
+    ])
+      await expect(readSessionHistory(read)).rejects.toMatchObject({ message: reason });
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "distinguishes a real permission failure from a missing transcript",
+    async () => {
+      const f = await fixture();
+      chmodSync(f.file, 0o000);
+      for (const read of [
+        () => f.sessions.events({ sessionId: f.id }),
+        () => f.owner.events(f.id, null, 50),
+        () => f.sessions.document(f.id),
+      ])
+        await expect(readSessionHistory(read)).rejects.toMatchObject({
+          message: "TRANSCRIPT_UNREADABLE",
+        });
+    },
+  );
+
+  it.each(["corrupt", "changed owner"] as const)(
+    "does not let a matching project index hide a transcript with %s evidence",
+    async (failure) => {
+      const f = await fixture();
+      writeFileSync(
+        path.join(path.dirname(f.file), "sessions-index.json"),
+        JSON.stringify({
+          version: 1,
+          entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
+        }),
+      );
+      writeFileSync(
+        f.file,
+        failure === "corrupt" ? "{corrupt record}\n" : f.head.replaceAll(f.nativeId, randomUUID()),
+      );
+      for (const read of [
+        () => f.sessions.events({ sessionId: f.id }),
+        () => f.owner.events(f.id, null, 50),
+        () => f.sessions.document(f.id),
+      ])
+        await expect(readSessionHistory(read)).rejects.toMatchObject({
+          message: failure === "corrupt" ? "TRANSCRIPT_UNREADABLE" : "history-source-owner-changed",
+        });
+    },
+  );
+
+  it.each(["indexed", "managed"] as const)(
+    "withdraws a %s page after an in-flight workspace change",
+    async (route) => {
+      const f = await fixture();
+      const original = sessionLog.openSessionLog;
+      vi.spyOn(sessionLog, "openSessionLog").mockImplementationOnce(async (file) => {
+        const log = await original(file);
+        f.store.sql.run(
+          "UPDATE workspaces SET canonical_path = ? WHERE id = ?",
+          f.root,
+          "workspace",
+        );
+        return log;
+      });
+      const read =
+        route === "indexed"
+          ? () => f.sessions.events({ sessionId: f.id })
+          : () => f.owner.events(f.id, null, 50);
+      await expect(readSessionHistory(read)).rejects.toMatchObject({
+        message: "history-source-owner-changed",
+      });
+    },
+  );
+
+  it("keeps verified history readable even if the optional project index is damaged", async () => {
+    const f = await fixture();
+    writeFileSync(path.join(path.dirname(f.file), "sessions-index.json"), "{corrupt index");
+    await f.commands.close();
+    await expect(f.owner.events(f.id, null, 50)).resolves.toMatchObject({
+      events: expect.arrayContaining([
+        expect.objectContaining({ content: "Synthetic message 99" }),
+      ]),
+    });
+  });
+
+  it("classifies a real oversized document independently of a damaged source", async () => {
+    const f = await fixture();
+    truncateSync(f.file, 256 * 1024 * 1024 + 1);
+    await expect(readSessionHistory(() => f.sessions.document(f.id))).rejects.toMatchObject({
+      message: "TRANSCRIPT_SCAN_STATE_LIMIT",
+    });
+  });
+
+  it.each([
+    ["EBUSY", "operation_busy"],
+    ["UNRECOGNIZED", "unclassified transcript I/O failure"],
+  ])(
+    "keeps the read boundary evidence when the transcript open reports %s",
+    async (code, message) => {
+      const f = await fixture();
+      const open = vi
+        .spyOn(sessionLog, "openSessionLog")
+        .mockRejectedValueOnce(
+          Object.assign(new Error("unclassified transcript I/O failure"), { code }),
+        );
+      await expect(f.owner.events(f.id, null, 50)).rejects.toMatchObject({ message });
+      expect(open).toHaveBeenCalledExactlyOnceWith(f.file);
+      await expect(f.owner.events(f.id, null, 50)).resolves.toMatchObject({
+        events: expect.arrayContaining([
+          expect.objectContaining({ content: "Synthetic message 99" }),
+        ]),
+      });
+    },
+  );
+
+  it("withdraws an in-flight page when its physical source is replaced", async () => {
+    const f = await fixture();
+    const original = sessionLog.openSessionLog;
+    const opened = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(sessionLog, "openSessionLog").mockImplementationOnce(async (file) => {
+      const log = await original(file);
+      opened.resolve();
+      await resume.promise;
+      return log;
+    });
+    const pending = readSessionHistory(() => f.owner.events(f.id, null, 50));
+    const rejected = expect(pending).rejects.toMatchObject({ message: "history-source-changed" });
+    try {
+      await opened.promise;
+      const replacement = f.file + ".replacement";
+      writeFileSync(replacement, f.head);
+      renameSync(replacement, f.file);
+    } finally {
+      resume.resolve();
+    }
+    await rejected;
+    await expect(f.owner.events(f.id, null, 50)).resolves.toMatchObject({
+      events: [{ content: "Synthetic first prompt" }],
+    });
+  });
+
+  it("keeps a bad cursor distinct from a missing or unreadable transcript", async () => {
+    const f = await fixture();
+    await expect(
+      readSessionHistory(() => f.owner.events(f.id, "invalid-cursor", 50)),
+    ).rejects.toMatchObject({ message: "TRANSCRIPT_CURSOR_INVALID" });
+  });
+});
 
 function bridgeWorktree(f: Awaited<ReturnType<typeof fixture>>, name = "orchestrator") {
   const candidate = path.join(f.workspace, ".claude", "worktrees", name),
@@ -579,7 +754,7 @@ describe("Claude read observation cost and identity boundaries", () => {
     utimesSync(replacement, stat.atime, stat.mtime);
     renameSync(replacement, f.file);
     await expect(f.owner.live(f.id, true)).rejects.toThrow("session-unavailable");
-    await expect(f.owner.events(f.id, null, 50)).rejects.toThrow("session-unavailable");
+    await expect(f.owner.events(f.id, null, 50)).rejects.toThrow("history-source-owner-changed");
     await expect(f.owner.historyVersion(f.id)).rejects.toThrow("session-unavailable");
   });
 
@@ -619,7 +794,7 @@ describe("Claude read observation cost and identity boundaries", () => {
       const headsBefore = io.headers.get(f.file) ?? 0;
       await expect(f.owner.live(f.id, true)).rejects.toThrow(reason);
       expect(io.headers.get(f.file)).toBeGreaterThan(headsBefore);
-      await expect(f.owner.events(f.id, null, 50)).rejects.toThrow(reason);
+      await expect(f.owner.events(f.id, null, 50)).rejects.toThrow("history-source-owner-changed");
       await expect(f.owner.historyVersion(f.id)).rejects.toThrow(reason);
     },
   );

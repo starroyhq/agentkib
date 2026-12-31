@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { sessionDocument, type DocumentOptions, type SessionDocument } from "./session-model";
 import { sanitizeSessionText } from "./session-handoff";
 import { jsonTimestamp } from "./session-history";
@@ -580,6 +581,8 @@ export function readClaudeDocument(
   options: DocumentOptions = {},
 ): SessionDocument {
   const snapshot = records(file);
+  if (snapshot.rows.length === 0 && snapshot.damaged > 0)
+    throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
   const lineage = claudeLineage(snapshot.rows, includeSidechain);
   const turns: Turn[] = [];
   const losses = new Map<LossCode, number>();

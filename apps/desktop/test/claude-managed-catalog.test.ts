@@ -35,6 +35,7 @@ import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import * as v0372Records from "./fixtures/claude-v0372-records";
@@ -312,6 +313,39 @@ describe.skipIf(process.platform === "win32")("Claude verified managed catalog m
     cleanups.push(() => vi.useRealTimers());
     return () => vi.setSystemTime(Date.now() + CLAUDE_HISTORY_ABSENCE_MS + 1);
   }
+
+  it("distinguishes a cold managed session awaiting history from a damaged first transcript", async () => {
+    const f = await fixture();
+    const { file, record } = persistColdOutcome(f, false);
+    writeFileSync(
+      file,
+      JSON.stringify({ ...record, adopted: false, terminalHandover: undefined, fingerprint: null }),
+    );
+    await f.owner.shutdown();
+    const owner = f.makeOwner();
+    rmSync(f.file);
+    await expect(owner.events(f.id, null, 50)).resolves.toMatchObject({ events: [] });
+    writeFileSync(f.file, "{damaged first transcript\n");
+    await expect(owner.events(f.id, null, 50)).rejects.toMatchObject({
+      message: "TRANSCRIPT_UNREADABLE",
+    });
+  });
+
+  it("withdraws a cold managed page if workspace registration changes during the read", async () => {
+    const f = await fixture();
+    persistColdOutcome(f);
+    await f.owner.shutdown();
+    const owner = f.makeOwner();
+    const original = sessionLog.openSessionLog;
+    vi.spyOn(sessionLog, "openSessionLog").mockImplementationOnce(async (file) => {
+      const log = await original(file);
+      f.store.sql.run("UPDATE workspaces SET canonical_path = ? WHERE id = ?", f.root, "workspace");
+      return log;
+    });
+    await expect(owner.events(f.id, null, 50)).rejects.toMatchObject({
+      message: "history-source-owner-changed",
+    });
+  });
 
   it.each([true, false])(
     "retires a vanished adopted transcript after repeated absence (recorded path %s)",

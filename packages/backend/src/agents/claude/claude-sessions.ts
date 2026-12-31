@@ -23,6 +23,7 @@ import { isClaudeEcho } from "../../session-document-providers";
 import type { NativeCatalogListing, NativeListing } from "../../sessions/history-provider";
 import { timestamp } from "../../timestamps";
 import { compareTimes, compareUtf8 } from "../../workspaces";
+import { claudeHistoryReadError } from "../../sessions/claude-history-errors";
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -60,7 +61,7 @@ function readable(file: string): boolean {
 }
 function scan(
   root: string,
-  errors: string[],
+  errors: unknown[],
   observeEntry?: (entry: Dirent, file: string) => void,
 ): string[] {
   const files: string[] = [];
@@ -70,7 +71,7 @@ function scan(
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch (error) {
-      errors.push(String(error));
+      errors.push(error);
       return;
     }
     for (const entry of entries) {
@@ -113,6 +114,7 @@ const DAEMON_SESSION_KINDS = new Set(["daemon", "daemon-worker"]);
 const LOOP_COMMAND = "<command-name>/loop</command-name>";
 interface TranscriptScan {
   nativeRef: string;
+  damaged: boolean;
   cwd: string | null;
   created: string | null;
   updated: string | null;
@@ -261,6 +263,7 @@ function scanTranscript(file: string): TranscriptScan {
   if (cached?.version === version) return cached.scan;
   const scan: TranscriptScan = {
     nativeRef: path.basename(file, ".jsonl"),
+    damaged: false,
     cwd: null,
     created: null,
     updated: fileTime(file),
@@ -275,7 +278,13 @@ function scanTranscript(file: string): TranscriptScan {
   };
   // Claude Code reads the session kind from the first message record, else from any record.
   let messageKind = false;
-  for (const { value } of jsonLines(file, { bytes: HEADER_BYTES, lines: HEADER_LINES })) {
+  for (const { value } of jsonLines(file, {
+    bytes: HEADER_BYTES,
+    lines: HEADER_LINES,
+    damaged: () => {
+      scan.damaged = true;
+    },
+  })) {
     const row = record(value);
     if (!row) continue;
     scan.entrypoint ??= text(row.entrypoint);
@@ -357,10 +366,23 @@ function indexEntries(file: string): unknown[] {
   const version = fileVersion(stat);
   const cached = indexes.get(file);
   if (cached?.version === version) return cached.entries;
-  const document = record(JSON.parse(readText(file, 16 * 1024 * 1024)));
-  if (document?.version !== 1)
-    throw new Error(`Unsupported Claude session index version in ${file}`);
-  const entries = Array.isArray(document.entries) ? document.entries : [];
+  if (stat.size > 16n * 1024n * 1024n) throw new Error(REMOTE_ERROR_CODES.transcriptScanStateLimit);
+  let document: ReturnType<typeof record>;
+  try {
+    document = record(JSON.parse(readText(file, 16 * 1024 * 1024)));
+  } catch (cause) {
+    if (
+      cause instanceof SyntaxError ||
+      (cause instanceof TypeError &&
+        "code" in cause &&
+        cause.code === "ERR_ENCODING_INVALID_ENCODED_DATA")
+    )
+      throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable, { cause });
+    throw cause;
+  }
+  if (document?.version !== 1 || !Array.isArray(document.entries))
+    throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+  const entries = document.entries;
   indexes.delete(file);
   // Retain the common small indexes used repeatedly by exact-file reads.
   if (stat.size <= 512n * 1024n && fileVersion(lstatSync(file, { bigint: true })) === version)
@@ -528,7 +550,7 @@ export class ClaudeSessions {
     workspace: string | null,
   ): NativeSessionSource | undefined {
     const matches = typeof id === "string" ? (nativeRef: string) => nativeRef === id : id;
-    const errors: string[] = [];
+    const errors: unknown[] = [];
     const paths = scan(this.projects(), errors).filter((file) => {
       if (path.extname(file).toLowerCase() !== ".jsonl") return false;
       const name = path.basename(file).slice(0, -6);
@@ -547,6 +569,115 @@ export class ClaudeSessions {
     } catch {
       // An incomplete or surprising match uses the existing complete listing.
     }
+  }
+
+  historySource<T>(
+    matches: (nativeRef: string) => boolean,
+    workspace: string | null,
+    read: () => T | undefined,
+  ): T {
+    let source: T | undefined;
+    let discoveryFailure: unknown;
+    try {
+      source = read();
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      discoveryFailure = error;
+    }
+    return source ?? this.#missingHistory(matches, workspace, discoveryFailure);
+  }
+
+  verifyIndexedHistory(source: NativeSessionSource, workspace: string | null): void {
+    const header = scanTranscript(source.transcript);
+    if (header.cwd === null)
+      throw new Error(
+        header.damaged ? REMOTE_ERROR_CODES.transcriptUnreadable : "unverified-session-identity",
+      );
+    if (
+      header.nativeRef !== source.session.native_ref ||
+      (workspace !== null && !within(header.cwd, workspace)) ||
+      (header.sidechain !== null && header.sidechain !== source.session.sidechain)
+    )
+      throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+  }
+
+  /** Slow-path proof for a known history target after ordinary lookup found no readable source. */
+  #missingHistory(
+    matches: (nativeRef: string) => boolean,
+    workspace: string | null,
+    discoveryFailure?: unknown,
+  ): never {
+    const errors: unknown[] = [];
+    const projects = this.projects();
+    const candidates: string[] = [];
+    const paths = scan(projects, errors, (entry, file) => {
+      if (entry.name.toLowerCase().endsWith(".jsonl") && matches(entry.name.slice(0, -6)))
+        candidates.push(file);
+    });
+    for (const file of candidates) {
+      try {
+        const scan = scanTranscript(file);
+        if (
+          scan.cwd &&
+          (!matches(scan.nativeRef) || (workspace !== null && !within(scan.cwd, workspace)))
+        )
+          throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+        // A file at the expected name without valid identity cannot prove a new owner.
+        throw new Error(
+          scan.cwd === null && scan.damaged
+            ? REMOTE_ERROR_CODES.transcriptUnreadable
+            : "unverified-session-identity",
+        );
+      } catch (error) {
+        const failure = claudeHistoryReadError(error);
+        if (
+          !(failure instanceof Error) ||
+          failure.message !== REMOTE_ERROR_CODES.historyReadMissing
+        )
+          throw failure;
+      }
+    }
+    const targetErrors: unknown[] = [];
+    for (const index of paths.filter((file) => path.basename(file) === "sessions-index.json")) {
+      let entries: unknown[];
+      try {
+        entries = indexEntries(index);
+      } catch (error) {
+        errors.push(error);
+        continue;
+      }
+      for (const entry of entries) {
+        const source = indexedSession(entry, index, isProbeWorkspace);
+        if (!source || !matches(source.session.native_ref)) continue;
+        try {
+          if (workspace !== null && !within(source.cwd, workspace))
+            throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+          if (!lstatSync(source.transcript).isFile())
+            throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+          throw new Error("unverified-session-identity");
+        } catch (error) {
+          targetErrors.push(claudeHistoryReadError(error));
+        }
+      }
+    }
+    if (targetErrors.length) {
+      const relevant = targetErrors.find(
+        (failure) =>
+          !(failure instanceof Error) || failure.message !== REMOTE_ERROR_CODES.historyReadMissing,
+      );
+      throw relevant ?? new Error(REMOTE_ERROR_CODES.historyReadMissing);
+    }
+    for (const error of errors) {
+      const failure = claudeHistoryReadError(error);
+      if (!(failure instanceof Error) || failure.message !== REMOTE_ERROR_CODES.historyReadMissing)
+        throw failure;
+    }
+    if (
+      discoveryFailure !== undefined &&
+      (errors.length === 0 || !(discoveryFailure instanceof AggregateError))
+    )
+      throw claudeHistoryReadError(discoveryFailure);
+    throw new Error(REMOTE_ERROR_CODES.historyReadMissing);
   }
 
   list(workspace: string | null, pendingNativeId?: string) {
@@ -572,7 +703,7 @@ export class ClaudeSessions {
     };
     const files = claudeConfigFiles(this.#config()),
       projects = files.projects,
-      errors: string[] = [],
+      errors: unknown[] = [],
       sessions = new Map<string, NativeSessionSource>();
     let paths: string[] = [];
     let hasTranscriptCandidate = false;
@@ -596,7 +727,7 @@ export class ClaudeSessions {
     } catch (error) {
       // An absent installation is a complete empty source. Unreadable or
       // malformed source roots cannot prove that previously indexed rows vanished.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(String(error));
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(error);
     }
     for (const index of paths.filter((file) => path.basename(file) === "sessions-index.json")) {
       try {
@@ -605,7 +736,7 @@ export class ClaudeSessions {
           if (source) sessions.set(source.session.native_ref, source);
         }
       } catch (error) {
-        errors.push(String(error));
+        errors.push(error);
       }
     }
     const update = (session: NativeSessionSource, file: string) => {
@@ -626,7 +757,7 @@ export class ClaudeSessions {
             if (programmatic(scan)) session.session.origin = "execution";
           }
         } catch (error) {
-          errors.push(String(error));
+          errors.push(error);
         }
       }
     };
@@ -643,7 +774,7 @@ export class ClaudeSessions {
         if (previous) update(previous, file);
         else sessions.set(session.session.native_ref, session);
       } catch (error) {
-        errors.push(String(error));
+        errors.push(error);
       }
     }
     const history = files.history;
@@ -657,10 +788,10 @@ export class ClaudeSessions {
           }
         }
       } catch (error) {
-        errors.push(String(error));
+        errors.push(error);
       }
     }
-    if (!sessions.size && errors.length) throw new Error(errors.join("; "));
+    if (!sessions.size && errors.length) throw new AggregateError(errors, errors.join("; "));
     return {
       sessions: [...sessions.entries()]
         .sort(([a], [b]) => compareUtf8(a, b))

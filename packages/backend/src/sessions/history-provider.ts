@@ -116,6 +116,7 @@ type NativeSubagentRead = HistorySource & {
 };
 
 export type SessionHistoryProvider = {
+  sourceOwnerChangedReason?: string;
   list(workspace: string, matches?: (nativeRef: string) => boolean): Awaitable<NativeListing>;
   reconcileCatalog?(store: SessionStore): void;
   assertCatalogReadable?(id: string, summary: HistorySummary): void;

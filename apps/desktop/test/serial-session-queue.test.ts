@@ -7465,7 +7465,7 @@ it.each(
       await expect(f.control()("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
     else {
       const resumed = await f.control()("queue-resume");
-      if (source === "missing origin")
+      if (source === "missing origin") {
         expect(resumed).toMatchObject({
           accepted: false,
           controlOutcome: "not-dispatched",
@@ -7473,7 +7473,16 @@ it.each(
           resumeOutcome: "blocked",
           recovery: "reconcile",
         });
-      else expect(resumed).toMatchObject({ accepted: true, resumeOutcome: "applied" });
+        expect(f.diagnostics).toContainEqual({
+          sessionId: f.sessionId,
+          scope: "provider",
+          reason: "unsupported-model",
+          source: "recovery",
+          queueRevision: before.revision,
+          pendingReports: null,
+          resumeOutcome: "blocked",
+        });
+      } else expect(resumed).toMatchObject({ accepted: true, resumeOutcome: "applied" });
     }
   }
   const after = f.queue.stateStore.peek(key)!;

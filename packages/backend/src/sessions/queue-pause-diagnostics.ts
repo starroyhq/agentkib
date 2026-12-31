@@ -13,7 +13,7 @@ export type QueuePauseDiagnostic = {
   reason: string | null;
   source: QueuePauseSource;
   queueRevision: number | null;
-  pendingReports: number | null;
+  pendingReports: null;
   resumeOutcome: QueueResumeOutcome;
 };
 
@@ -38,7 +38,6 @@ export function queuePauseDiagnostic(
   scope: QueuePauseScope,
   reason: string | null | undefined,
   queueRevision: number | null,
-  pendingReports: number | null,
   resumeOutcome: QueueResumeOutcome,
 ): QueuePauseDiagnostic {
   const source = queuePauseSource(reason);
@@ -52,7 +51,8 @@ export function queuePauseDiagnostic(
           : "unknown",
     source,
     queueRevision,
-    pendingReports,
+    // Shared frames have no workspace grant. Report counts come from the authorized Lead view.
+    pendingReports: null,
     resumeOutcome,
   };
 }
@@ -78,9 +78,6 @@ export function recordProviderQueuePause(
     const reason = operation === "queue-pause" ? after?.reason : before?.reason;
     const outcome =
       result.accepted === true ? (operation === "queue-pause" ? "held" : "applied") : "blocked";
-    emit(
-      sessionId,
-      queuePauseDiagnostic("provider", reason, after?.revision ?? null, null, outcome),
-    );
+    emit(sessionId, queuePauseDiagnostic("provider", reason, after?.revision ?? null, outcome));
   };
 }

@@ -960,7 +960,8 @@ export class SerialSessionQueue {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
-    diagnostic?.(result);
+    // Replayed receipts bypass the command callback and describe an earlier queue revision.
+    if (mutated) diagnostic?.(result);
     return result;
   }
 

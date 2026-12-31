@@ -108,7 +108,6 @@ import {
   leadReportPauseAllows,
   nextReportWindow,
   openReportBatch,
-  pendingReportCount,
   sealDueReportWindows,
   selectLeadReportForDispatch,
   queueHeldReports,
@@ -936,7 +935,6 @@ export class OrchestrationService {
       "lead",
       before?.reason ?? lead.reason,
       lead.revision,
-      pendingReportCount(lead),
       resumeOutcome,
     );
     this.lanes.leadPauseDiagnostic?.(sessionId, diagnostic);

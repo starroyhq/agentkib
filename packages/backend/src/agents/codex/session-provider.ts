@@ -5144,6 +5144,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (
         error instanceof Error &&
         (error.message === REMOTE_ERROR_CODES.accountRestricted ||
+          error.message === "unsupported-model" ||
           error.message === "model-unverified")
       )
         return refuse(error.message);

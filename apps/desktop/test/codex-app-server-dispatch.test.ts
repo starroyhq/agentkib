@@ -9,6 +9,8 @@ import {
   codexWriterBusy,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 
+import { LeadCallerAbandonedError } from "../../../packages/backend/src/orchestration/lead-caller-abandoned";
+
 const { spawn, tree } = vi.hoisted(() => ({
   spawn: vi.fn(),
   tree: { terminate: vi.fn(), close: vi.fn() },
@@ -199,6 +201,26 @@ describe("Codex app-server dispatch cleanup", () => {
     expect(vi.getTimerCount()).toBe(0);
     f.setRespond(true);
     await expect(f.session.request("thread/read", {})).resolves.toEqual({ accepted: true });
+  });
+
+  it("keeps a decision refusal distinct from an error after stdin receives the reply", async () => {
+    const f = await fixture();
+    const reason = new LeadCallerAbandonedError();
+    const reply = { decision: "accept" };
+    const authorize = () => {
+      throw reason;
+    };
+    expect(() => f.session.respond(65, reply, authorize)).toThrow(LeadCallerAbandonedError);
+    expect(f.frames).toEqual([]);
+
+    const write = f.child.stdin.write;
+    vi.spyOn(f.child.stdin, "write").mockImplementationOnce(function (...args) {
+      Reflect.apply(write, this, args);
+      throw reason;
+    });
+    expect(() => f.session.respond(65, reply)).toThrow("control-outcome-unconfirmed");
+    expect(f.frames).toEqual([{ id: 65, result: reply }]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("cleans up an unwritten request when stdin.write throws", async () => {

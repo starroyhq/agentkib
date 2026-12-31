@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import spawn from "cross-spawn";
 import { windowsProcessTree, type NativeProcessTree } from "../../native-process";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { lexicalPathIdentity } from "../../paths";
 import {
   deliverEffect,
@@ -252,7 +253,7 @@ export class CodexAppServerSession extends EventEmitter {
     try {
       deliverEffect(beforeWrite ? [beforeWrite] : [], () => stdin.write(frame), [permission]);
     } catch (error) {
-      if (permission.pending) throw error;
+      if (permission.pending || !(error instanceof LeadCallerAbandonedError)) throw error;
       throw new Error("control-outcome-unconfirmed", { cause: error });
     }
   }

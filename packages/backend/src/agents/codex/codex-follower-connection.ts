@@ -1,3 +1,4 @@
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { createConnection, type Socket } from "node:net";
 import { realpath, stat } from "node:fs/promises";
 import * as fs from "node:fs";
@@ -330,7 +331,9 @@ export class CodexFollowerConnection {
       } catch (error) {
         clearTimeout(timer);
         reject(
-          permission.pending ? error : new Error("control-outcome-unconfirmed", { cause: error }),
+          !permission.pending && error instanceof LeadCallerAbandonedError
+            ? new Error("control-outcome-unconfirmed", { cause: error })
+            : error,
         );
       } finally {
         if (!permission.pending) writeStarted?.();

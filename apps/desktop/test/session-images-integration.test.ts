@@ -3,6 +3,7 @@ import { SessionTranscript } from "@agentkib/session-ui";
 import { act, render } from "@testing-library/react";
 import { JSDOM } from "jsdom";
 import { resolveObjectURL } from "node:buffer";
+import { EventEmitter } from "node:events";
 import { createElement } from "react";
 import { RUNTIME_METHODS, type SessionSubscription } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
@@ -43,6 +44,8 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { SessionSnapshotHistory } from "../../../packages/backend/src/session-snapshot-history";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import type { ConversationHub } from "../electron/main/conversation-hub";
+import { registerConversationIpc } from "../electron/main/ipc/conversation";
 import { AttachmentStore } from "../electron/main/web/attachments";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { WebAccessService } from "../electron/main/web/service";
@@ -51,6 +54,16 @@ import {
   type DesktopConversationBridge,
 } from "../src/core/conversation-bridge";
 import { WebClient } from "@agentkib/web-client";
+
+const { ipcHandlers } = vi.hoisted(() => ({
+  ipcHandlers: new Map<string, (...args: unknown[]) => unknown>(),
+}));
+vi.mock("electron", () => ({
+  ipcMain: {
+    handle: (name: string, handler: (...args: unknown[]) => unknown) =>
+      ipcHandlers.set(name, handler),
+  },
+}));
 
 // A real one-pixel PNG, not a MIME label attached to arbitrary text bytes.
 const png =
@@ -290,7 +303,7 @@ async function sessionRuntime(f: Pick<ReturnType<typeof fixture>, "root" | "envi
   };
 }
 
-async function videoFixture() {
+async function videoFixture(afterMediaRead?: (media: unknown) => Promise<void>) {
   const f = fixture();
   const sessionId = f.ids[0]!;
   const bytes = Buffer.from(webm, "base64");
@@ -323,8 +336,12 @@ async function videoFixture() {
   const service = new WebAccessService({
     dataDir: path.join(f.root, "web"),
     staticDir,
-    sessionRequest: (params) =>
-      host((params as { host: { request: Record<string, unknown> } }).host.request),
+    sessionRequest: async (params) => {
+      const { request } = (params as { host: { request: Record<string, unknown> } }).host;
+      const result = await host(request);
+      if (request.operation === "session-media") await afterMediaRead?.(result);
+      return result;
+    },
     workspaceRequest: async () => [{ id: "workspace", name: "Synthetic", path: f.workspace }],
   });
   cleanups.push(() => service.dispose());
@@ -371,8 +388,27 @@ async function videoFixture() {
     headers.set("Origin", origin);
     return fetch(new URL(String(input), origin), { ...init, headers });
   };
-  const request: DesktopConversationBridge["request"] = (path, body) =>
-    service.localRequest(path, body);
+  const sender = Object.assign(new EventEmitter(), {
+    id: 1,
+    isDestroyed: () => false,
+    send: vi.fn(),
+  });
+  registerConversationIpc({
+    service,
+    hub: new EventEmitter() as ConversationHub,
+    assertTrustedRenderer: () => {},
+  });
+  cleanups.push(() => {
+    sender.emit("destroyed");
+    ipcHandlers.clear();
+  });
+  const event = { sender, senderFrame: {} };
+  const invoke = ipcHandlers.get("agentkib:conversation:request");
+  if (!invoke) throw new Error("missing conversation IPC request handler");
+  const request: DesktopConversationBridge["request"] = async (path, body, requestId) =>
+    (await invoke(event, path, body, requestId)) as Awaited<
+      ReturnType<DesktopConversationBridge["request"]>
+    >;
   const desktopBridge = createDesktopConversationAdapter(
     () => ({ request }) as DesktopConversationBridge,
   );
@@ -384,6 +420,8 @@ async function videoFixture() {
     origin,
     pairedFetch,
     revoke,
+    navigateDesktop: () =>
+      sender.emit("did-start-navigation", {}, "app://bundle/index.html", false, true),
     desktop: new WebClient(undefined, undefined, desktopBridge),
     web: new WebClient(pairedFetch),
   };
@@ -460,6 +498,44 @@ describe("sent video through the authenticated session runtime", () => {
     });
     expect(f.start).not.toHaveBeenCalled();
   });
+
+  it.each(["stable", "navigated"] as const)(
+    "checks desktop media delivery after the real host read on a %s main frame",
+    async (frame) => {
+      const hostRead = Promise.withResolvers<unknown>();
+      const release = Promise.withResolvers<void>();
+      const f = await videoFixture((media) => {
+        hostRead.resolve(media);
+        return release.promise;
+      });
+      const page = await f.desktop.events(f.sessionId);
+      const attachment = page.events.find(({ attachments }) => attachments?.length)
+        ?.attachments?.[0];
+      if (!attachment?.mediaId) throw new Error("missing projected media reference");
+
+      const delivery = f.desktop.sessionMedia(f.sessionId, attachment.mediaId, attachment.size);
+      const observed = delivery.then(
+        (media) => ({ bytes: Buffer.from(media.bytes) }),
+        (error: unknown) => ({ refusal: error instanceof Error ? error.message : error }),
+      );
+      try {
+        // Pause after the real host found and read the projected file, before the local response
+        // hands off those bytes to the requesting renderer.
+        const result = await Promise.race([hostRead.promise, observed]);
+        expect(result).toMatchObject({
+          mimeType: "video/webm",
+          base64: f.bytes.toString("base64"),
+        });
+        if (frame === "navigated") f.navigateDesktop();
+      } finally {
+        release.resolve();
+        await observed;
+      }
+      expect(await observed).toEqual(
+        frame === "navigated" ? { refusal: "access_ended" } : { bytes: f.bytes },
+      );
+    },
+  );
 
   it("serves a single authenticated range and rejects a malformed range", async () => {
     const f = await videoFixture();

@@ -5,9 +5,9 @@ import { readRecordedWorkerDispatch } from "../../orchestration/worker-dispatch-
 import { hasAgyQueuedReport } from "../../orchestration/agy-report-custody";
 import { hasWorkerReportRequest } from "../../worker-report-ledger";
 import type { ScheduledQueueTerminalSource } from "../../sessions/control-claim-observation";
-import { hasMalformedCompletionEvidence } from "../../sessions/control-attempt-facts";
 import {
   hasHistoricalAgyQueueDispatch,
+  hasQueueDispatchReference,
   readQueuePrivateEvidence,
 } from "../../sessions/queue-private-evidence";
 import { serialQueueKey } from "../../sessions/serial-queue-requests";
@@ -17,6 +17,11 @@ import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
 import { exactBindingLease } from "./upgrade-command-proof";
+import {
+  antigravityQuotaTerminal,
+  isRetainedAntigravityQuotaTerminal,
+  type QuotaLedgerState,
+} from "./quota-terminal-state";
 
 type Facts = Record<string, unknown>;
 type OriginalClaim = {
@@ -223,13 +228,7 @@ function matchesQuotaReceipt(
   const { binding, runtimeBootId, nativeId, workspaceId, physicalLibrary } = origin;
   const create = operation === "create";
   if (
-    hasMalformedCompletionEvidence(result) ||
-    (stage === "before-terminal"
-      ? result.controlOutcome !== undefined && result.controlOutcome !== "accepted"
-      : result.controlOutcome !== "unknown" ||
-        result.completed !== false ||
-        result.completionObserved !== false) ||
-    result.status === "not-dispatched" ||
+    (stage === "before-terminal" && result.status === "not-dispatched") ||
     !matchesFields(result, {
       requestId: claim.requestId,
       sessionId: binding.sessionId,
@@ -400,13 +399,22 @@ function matchesQuotaCommandOrigin(
     isRecord(leaseGeneration) &&
     leaseGeneration.bindingHostId === binding.hostId &&
     leaseGeneration.slotId === bindingProof.slotId &&
-    leaseGeneration.leaseEpoch === bindingProof.leaseEpoch &&
-    (stage === "before-terminal" ||
-      (evidence.serialQueueBound === undefined
-        ? evidence.queueProofV1 === undefined
-        : evidence.serialQueueBound === true &&
-          hasHistoricalAgyQueueDispatch(db, claim, workspaceId, evidence.queueProofV1)))
+    leaseGeneration.leaseEpoch === bindingProof.leaseEpoch
   );
+}
+
+function matchesQuotaDispatch(
+  db: DatabaseSync,
+  claim: OriginalClaim,
+  workspaceId: string,
+  evidence: Facts,
+  observedQueue?: boolean,
+) {
+  const queued = evidence.serialQueueBound === true;
+  if (observedQueue !== undefined && observedQueue !== queued) return false;
+  return queued
+    ? hasHistoricalAgyQueueDispatch(db, claim, workspaceId, evidence.queueProofV1)
+    : evidence.queueProofV1 === undefined && !hasQueueDispatchReference(db, claim.requestId);
 }
 
 export function verifiesHistoricalAntigravityQuota(
@@ -422,20 +430,31 @@ export function verifiesHistoricalAntigravityQuota(
 ): boolean {
   const claim = db
     .prepare(`SELECT request_id AS requestId, session_id AS sessionId, device_id AS deviceId,
-      fingerprint, evidence, result, submitted_intent_snapshot AS snapshot
-      FROM managed_commands WHERE request_id=? AND claim_version=1 AND settlement_state='withheld'
-      AND json_extract(evidence,'$.agyPromptTerminal.outcome')='usage-limit'
-      AND json_extract(evidence,'$.agyPromptTerminal.at')=?
-      AND json_extract(evidence,'$.agyPromptTerminal.rpcId')=?
-      AND json_extract(evidence,'$.agyPromptTerminal.quota.attachmentGeneration')=?
-      AND json_extract(evidence,'$.agyPromptTerminal.quota.kind')=?`)
-    .get(quota.requestId, quota.savedAt, quota.rpcId, quota.attachmentGeneration, quota.kind) as
-    | (OriginalClaim & { evidence: string; result: string | null; snapshot: string | null })
+      fingerprint,evidence,result,submitted_intent_snapshot AS snapshot,
+      phase,ledger_row_state,preservation_state,settlement_state
+      FROM managed_commands WHERE request_id=? AND claim_version=1`)
+    .get(quota.requestId) as
+    | (OriginalClaim &
+        QuotaLedgerState & { evidence: string; result: string | null; snapshot: string | null })
     | undefined;
   if (!claim?.result || !claim.snapshot) return false;
   const evidence: unknown = JSON.parse(claim.evidence);
   const result: unknown = JSON.parse(claim.result);
-  if (!isRecord(evidence) || !isRecord(result)) return false;
+  if (
+    !isRecord(evidence) ||
+    !isRecord(result) ||
+    !isRetainedAntigravityQuotaTerminal(claim, result)
+  )
+    return false;
+  const terminal = antigravityQuotaTerminal.safeParse(evidence.agyPromptTerminal);
+  if (
+    !terminal.success ||
+    terminal.data.at !== quota.savedAt ||
+    terminal.data.rpcId !== quota.rpcId ||
+    terminal.data.quota.kind !== quota.kind ||
+    terminal.data.quota.attachmentGeneration !== quota.attachmentGeneration
+  )
+    return false;
   // A restart may retire the original lease. Check the historical bind and boot
   // against the stored claim and immutable submission, never the current lease.
   const runtimeBootId = evidence.runtimeBootId;
@@ -451,7 +470,9 @@ export function verifiesHistoricalAntigravityQuota(
       JSON.parse(claim.snapshot),
       result,
       "historical",
-    )
+    ) &&
+    (evidence.operation === "create" ||
+      matchesQuotaDispatch(db, claim, target.workspaceId, evidence))
   );
 }
 
@@ -484,7 +505,6 @@ export function isOwnedAntigravityQuotaTerminal(
     bindingProof.leaseEpoch !== lease.leaseEpoch ||
     bindingProof.hostInstanceId !== lease.hostInstanceId ||
     lease.bindingHostId !== binding.hostId ||
-    result.accepted !== true ||
     !matchesQuotaCommandOrigin(
       db,
       claim,
@@ -497,9 +517,13 @@ export function isOwnedAntigravityQuotaTerminal(
   )
     return false;
   if (evidence.operation === "create") return true;
-  if (authority?.requestId !== claim.requestId || !authority.current(db)) return false;
-  if (evidence.serialQueueBound !== true)
-    return evidence.queueProofV1 === undefined && result.completed !== true;
+  if (
+    authority?.requestId !== claim.requestId ||
+    !authority.current(db) ||
+    !matchesQuotaDispatch(db, claim, workspaceId, evidence, queuedTerminal !== undefined)
+  )
+    return false;
+  if (!queuedTerminal) return true;
   // The serial queue key uses the catalog ID, while the prompt proof above
   // uses the provider's native ID.
   const queueScope = {
@@ -510,7 +534,7 @@ export function isOwnedAntigravityQuotaTerminal(
     executionMode: "antigravity-acp-managed",
   };
   const key = serialQueueKey(binding.sessionId, queueScope);
-  if (!queuedTerminal || queuedTerminal.key !== key) return false;
+  if (queuedTerminal.key !== key) return false;
   const row = db.prepare("SELECT record FROM claude_host_states WHERE session_id=?").get(key);
   if (typeof row?.record !== "string") return false;
   const state: unknown = JSON.parse(row.record);
@@ -545,10 +569,8 @@ export function isOwnedAntigravityQuotaTerminal(
     },
   );
   return (
-    result.completed !== true &&
     chain.status === "verified" &&
-    // The older root needs draft bytes to rebuild custody. A durable quota
-    // hold must be verifiable again after dispatch has redacted those bytes.
+    // Compatibility: Only restart-verifiable queue editions can own an AGY quota terminal.
     !chain.priorFormatRoot &&
     chain.latestAttempt === claim.requestId
   );

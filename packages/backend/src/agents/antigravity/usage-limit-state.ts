@@ -93,6 +93,24 @@ function readQuotaFrom(
   return parsed.data;
 }
 
+export function recheckAntigravityQueueQuota(
+  database: DatabaseSync,
+  sessionId: string,
+  target: AntigravityTarget,
+  library: string | null | undefined,
+  verifySource: () => boolean,
+  pending: () => boolean,
+): "pending" | "held" | null {
+  try {
+    const quota = readQuotaFrom(database, sessionId, target, library, { verifySource });
+    if (quota === "unverified") return "pending";
+    if (quota) return "held";
+    return pending() ? "pending" : null;
+  } catch {
+    return "pending";
+  }
+}
+
 function readQuota(
   dataDir: string,
   sessionId: string,

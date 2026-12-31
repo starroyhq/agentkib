@@ -24,6 +24,10 @@ import {
   type AntigravityQuotaAuthority,
 } from "./quota-terminal-ownership";
 import { recordAntigravityQuota } from "./usage-limit-state";
+import {
+  antigravityQuotaTerminal,
+  canRetainAntigravityQuotaTerminal,
+} from "./quota-terminal-state";
 import type { AntigravityQuotaKind } from "./antigravity-turn-failure";
 
 export type AntigravityPromptTerminal = {
@@ -362,7 +366,10 @@ export function recordAntigravityPromptTerminal(
     // of the session ID it allocated. Bind both identities before recording.
     const owner = database
       .prepare(
-        "SELECT request_id,fingerprint,result,submitted_intent_snapshot FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=? AND evidence=?",
+        `SELECT request_id,fingerprint,result,submitted_intent_snapshot,
+          phase,ledger_row_state,preservation_state,settlement_state
+          FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=?
+          AND claim_version=1 AND evidence=?`,
       )
       .get(
         claim.requestId,
@@ -385,6 +392,44 @@ export function recordAntigravityPromptTerminal(
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
     } catch {
       return;
+    }
+    let submittedIntentSnapshot: unknown;
+    try {
+      submittedIntentSnapshot = owner.submitted_intent_snapshot
+        ? JSON.parse(String(owner.submitted_intent_snapshot))
+        : null;
+    } catch {
+      submittedIntentSnapshot = null;
+    }
+    if (terminal.quota) {
+      if (
+        evidence.agyPromptTerminal !== undefined ||
+        (evidence.operation !== "create" && evidence.operation !== "send") ||
+        !canRetainAntigravityQuotaTerminal(
+          owner,
+          previousResult,
+          evidence.operation === "create" ? "create" : queuedTerminal ? "queued" : "direct",
+        )
+      ) {
+        terminal = unverifiedTerminal(terminal);
+        return;
+      }
+      if (
+        !antigravityQuotaTerminal.safeParse(terminal).success ||
+        !verifyQuotaSource?.() ||
+        !isOwnedAntigravityQuotaTerminal(
+          database,
+          claim,
+          record,
+          evidence,
+          submittedIntentSnapshot,
+          previousResult,
+          currentRuntimeBootId,
+          quotaAuthority,
+          queuedTerminal,
+        )
+      )
+        terminal = unverifiedTerminal(terminal);
     }
     const completionProven = provesTerminalCompletion(
       claim,
@@ -416,32 +461,6 @@ export function recordAntigravityPromptTerminal(
       previousResult,
       cancelledWithPendingDerived,
     );
-    let submittedIntentSnapshot: unknown;
-    try {
-      submittedIntentSnapshot = owner.submitted_intent_snapshot
-        ? JSON.parse(String(owner.submitted_intent_snapshot))
-        : null;
-    } catch {
-      submittedIntentSnapshot = null;
-    }
-    if (terminal.quota) {
-      if (evidence.agyPromptTerminal !== undefined) return;
-      if (
-        !verifyQuotaSource?.() ||
-        !isOwnedAntigravityQuotaTerminal(
-          database,
-          claim,
-          record,
-          evidence,
-          submittedIntentSnapshot,
-          previousResult,
-          currentRuntimeBootId,
-          quotaAuthority,
-          queuedTerminal,
-        )
-      )
-        terminal = unverifiedTerminal(terminal);
-    }
     const terminalIdentity = {
       requestId: claim.requestId,
       sessionId: claim.sessionId,

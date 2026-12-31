@@ -494,6 +494,19 @@ export function readQueuePrivateEvidence(db: DatabaseSync, item: Facts, scope: S
   return readQueueEvidenceChain(db, item, scope);
 }
 
+/** These references reserve an actual attempt. IDs for items and editions are separate. */
+export function hasQueueDispatchReference(db: DatabaseSync, requestId: string): boolean {
+  return !!db
+    .prepare(`SELECT 1 FROM managed_commands WHERE request_id<>?1 AND (
+      CASE WHEN json_valid(evidence) THEN
+        json_extract(evidence,'$.queueTailV1.requestId')=?1 OR
+        json_extract(evidence,'$.queuedSubmission.requestId')=?1 OR
+        json_extract(evidence,'$.queuedWithdrawal.attemptRequestId')=?1
+      END OR CASE WHEN json_valid(result) THEN json_extract(result,'$.queuedSubmission.requestId')=?1 END
+    ) LIMIT 1`)
+    .get(requestId);
+}
+
 // For quota retention only. Verify the dispatch's committed edition without using
 // current work or returning any authority to replay a prompt.
 export function hasHistoricalAgyQueueDispatch(

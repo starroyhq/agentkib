@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   serialQueueExecutionModes,
@@ -24,9 +25,28 @@ export const uploadSupport = z.object({
 export const nativeQueueEmpty = (scope: SerialQueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
 
-export function serialProviderQuota(mode: string, live: State): "pending" | "held" | null {
+type ProviderQuota = "pending" | "held" | null;
+const quotaRechecks = new WeakMap<State, (database: DatabaseSync) => ProviderQuota>();
+
+/** The provider can recheck the sampled quota in the transaction that changes the queue. */
+export function bindSerialProviderQuota(
+  live: State,
+  recheck: (database: DatabaseSync) => ProviderQuota,
+) {
+  quotaRechecks.set(live, recheck);
+}
+
+export function serialProviderQuota(
+  mode: string,
+  live: State,
+  database?: DatabaseSync,
+): ProviderQuota {
   if (mode !== serialQueueExecutionModes.antigravity) return null;
   if (live.usageLimitPending === true || (live.usageLimit && live.status === "outcome-unknown"))
     return "pending";
+  if (database) {
+    const recheck = quotaRechecks.get(live);
+    if (recheck) return recheck(database);
+  }
   return live.usageLimit ? "held" : null;
 }

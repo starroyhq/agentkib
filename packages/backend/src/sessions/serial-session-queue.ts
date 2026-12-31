@@ -791,7 +791,7 @@ export class SerialSessionQueue {
         }
         if (request.operation === "queue-resume") {
           return applySerialQueueResume({
-            providerQuota: serialProviderQuota(receipt.executionMode, live),
+            providerQuota: serialProviderQuota(receipt.executionMode, live, database),
             state,
             codex,
             scope: serialQueueReceiptScope(scope),

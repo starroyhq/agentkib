@@ -7,7 +7,8 @@ import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityOptions } from "./session-options";
 import { AntigravityTargets, readableRunner, type AntigravityTarget } from "./session-target";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
-import { projectAntigravityQuota } from "./usage-limit-state";
+import { projectAntigravityQuota, recheckAntigravityQueueQuota } from "./usage-limit-state";
+import { bindSerialProviderQuota } from "../../sessions/serial-queue-provider-state";
 
 export async function antigravityLiveRead(
   host: AntigravitySessionHost,
@@ -60,6 +61,27 @@ export async function antigravityLiveRead(
         runtimeBootId: host.runtimeBootId,
         workspaceId: target.workspaceId,
       };
+      if (!supervision)
+        bindSerialProviderQuota(result, (database) =>
+          recheckAntigravityQueueQuota(
+            database,
+            sessionId,
+            target,
+            library,
+            () =>
+              host.store.sessions.get(sessionId)?.workspace_id === target.workspaceId &&
+              verifyQuotaSource?.(target, library) === true,
+            () => {
+              const resident = attachments.get(sessionId);
+              const current = readableRunner(resident, target)?.snapshot();
+              return (
+                live.usageLimit != null ||
+                current?.usageLimitPending === true ||
+                current?.usageLimit != null
+              );
+            },
+          ),
+        );
       if (supervision && live.usageLimit && cached?.quotaWorkerAuthority)
         bindWorkerQuotaAuthority(result, cached.quotaWorkerAuthority.current);
       return result;

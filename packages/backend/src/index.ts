@@ -117,6 +117,7 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import { workerCatalogSession } from "./orchestration/lane-host";
+import { readActiveWorkerSummary } from "./orchestration/active-worker-snapshot";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2664,6 +2665,13 @@ export class TypeScriptBackend {
           ]);
         return readHostResourceSummary(running.size);
       },
+      activeWorkerSummary: () =>
+        readActiveWorkerSummary({
+          runningSessionIds: (inspect) =>
+            this.#withWebRead((owner) => owner.sessionProviders.runningSessionIds(inspect)),
+          live,
+          session,
+        }),
       session,
       live,
       workspacePath: (workspaceId) => store.workspacePath(workspaceId),

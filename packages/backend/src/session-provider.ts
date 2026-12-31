@@ -605,10 +605,10 @@ export class SessionProviderRegistry {
     return this.get(agent)?.restartWorker?.(request, verify) ?? unsupportedWorkerRestart();
   }
 
-  runningSessionIds(): Set<string> {
+  runningSessionIds(inspect?: (id: string) => void): Set<string> {
     const ids = new Set<string>();
     for (const provider of Object.values(this.#providers)) {
-      for (const id of provider.runningSessionIds?.() ?? []) ids.add(id);
+      for (const id of provider.runningSessionIds?.(inspect) ?? []) ids.add(id);
     }
     return ids;
   }

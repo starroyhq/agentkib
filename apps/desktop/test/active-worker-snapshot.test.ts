@@ -7,7 +7,10 @@ import {
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
 import type { LaneHost } from "../../../packages/backend/src/orchestration/lane-host";
-import { readActiveWorkerSnapshot } from "../../../packages/backend/src/orchestration/active-worker-snapshot";
+import {
+  readActiveWorkerSnapshot,
+  readActiveWorkerSummary,
+} from "../../../packages/backend/src/orchestration/active-worker-snapshot";
 
 const roots: string[] = [];
 
@@ -127,5 +130,41 @@ describe("active worker upgrade snapshot", () => {
       count: 1,
       workers: [{ label: "External worker", status: "running" }],
     });
+  });
+
+  it("projects resident provider activity outside the assignment catalog", async () => {
+    const source = {
+      runningSessionIds(inspect?: (id: string) => void) {
+        inspect?.("external-worker");
+        return [];
+      },
+      session: (id: string) =>
+        id === "external-worker" ? { workspaceId: "workspace", title: "External worker" } : null,
+      live: async () => ({
+        status: "awaiting-approval",
+        runtimeBootId: "runtime-1",
+      }),
+    };
+    await expect(readActiveWorkerSummary(source)).resolves.toEqual([
+      {
+        sessionId: "external-worker",
+        label: "External worker",
+        status: "awaiting-approval",
+        workspaceId: "workspace",
+        runtimeBootId: "runtime-1",
+      },
+    ]);
+  });
+
+  it("fails closed when a resident activity has no catalog identity", async () => {
+    const source = {
+      runningSessionIds(inspect?: (id: string) => void) {
+        inspect?.("uncatalogued-worker");
+        return [];
+      },
+      session: () => null,
+      live: async () => ({ status: "running", runtimeBootId: "runtime-1" }),
+    };
+    await expect(readActiveWorkerSummary(source)).rejects.toThrow("worker-catalog-unavailable");
   });
 });

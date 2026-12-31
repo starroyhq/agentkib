@@ -31,7 +31,7 @@ type ActiveWorkerObservation = ActiveWorkerView & { sessionId: string };
 
 const WAITING_STATUSES = new Set(["awaiting-approval", "waiting-approval", "waiting-input"]);
 
-function statusOf(live: Record<string, unknown>): ActiveWorkerStatus | null {
+export function activeWorkerStatus(live: Record<string, unknown>): ActiveWorkerStatus | null {
   const status = workerStatus(live, "panel");
   if (status === "running") return "running";
   if (status === "awaiting-approval" || status === "waiting-approval") return "awaiting-approval";
@@ -48,6 +48,39 @@ function statusOf(live: Record<string, unknown>): ActiveWorkerStatus | null {
     return "waiting-input";
   if (status === "idle") return null;
   return "unknown";
+}
+
+export type ActiveWorkerSummarySource = {
+  runningSessionIds(inspect?: (id: string) => void): Iterable<string> | Promise<Iterable<string>>;
+  live(sessionId: string): Promise<Record<string, unknown>>;
+  session(sessionId: string): { workspaceId: string; title: string | null } | null;
+};
+
+/** Read resident provider activity without opening a session or mutating any ledger. */
+export async function readActiveWorkerSummary(
+  source: ActiveWorkerSummarySource,
+): Promise<ReadonlyArray<ActiveWorkerObservation>> {
+  const ids = new Set<string>();
+  const inspect = (id: string) => ids.add(id);
+  for (const id of await source.runningSessionIds(inspect)) ids.add(id);
+  const workers: ActiveWorkerObservation[] = [];
+  for (const sessionId of ids) {
+    const current = source.session(sessionId);
+    if (!current || !current.workspaceId) throw new Error("worker-catalog-unavailable");
+    const live = await source.live(sessionId);
+    if (!isObject(live) || typeof live.runtimeBootId !== "string" || !live.runtimeBootId)
+      throw new Error("worker-runtime-unavailable");
+    const status = activeWorkerStatus(live);
+    if (!status) continue;
+    workers.push({
+      sessionId,
+      label: current.title?.trim() || sessionId,
+      status,
+      workspaceId: current.workspaceId,
+      runtimeBootId: live.runtimeBootId,
+    });
+  }
+  return workers;
 }
 
 function catalogGeneration(
@@ -85,7 +118,7 @@ export async function readActiveWorkerSnapshot(
           return { known: false, reason: "runtime-unavailable" };
         }
         runtimeBootIds.add(live.runtimeBootId);
-        const status = statusOf(live);
+        const status = activeWorkerStatus(live);
         if (!status) continue;
         observations.push({
           sessionId: lane.sessionId,

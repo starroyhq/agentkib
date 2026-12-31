@@ -1,4 +1,4 @@
-import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
+import { codexPromptEvidence, codexStopRecorded } from "../../native-control-evidence";
 import type { CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
 
@@ -10,17 +10,15 @@ export async function codexReceiptObserved(
 ): Promise<boolean> {
   if (transcript?.endsWith(".jsonl")) {
     const turnId = typeof receipt.turnId === "string" ? receipt.turnId : undefined;
-    const recorded =
-      receipt.operation === "stop"
-        ? !!turnId && codexStopRecorded(transcript, turnId)
-        : (receipt.operation !== "steer" || !!turnId) &&
-          codexPromptRecorded(
-            transcript,
-            nativeId,
-            receipt.requestId,
-            receipt.operation === "steer" ? turnId : undefined,
-          );
-    if (recorded) return true;
+    if (receipt.operation === "stop") return !!turnId && codexStopRecorded(transcript, turnId);
+    if (receipt.operation === "steer" && !turnId) return false;
+    const prompt = codexPromptEvidence(
+      transcript,
+      nativeId,
+      receipt.requestId,
+      receipt.operation === "steer" ? turnId : undefined,
+    );
+    if (prompt !== "missing") return prompt === "matched";
   }
   if (receipt.operation !== "queue-add") return false;
   const queue = await readManagedQueue({ request: readQueue }, nativeId, 100);

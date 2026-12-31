@@ -8,7 +8,7 @@ import {
   readUnknownManagedCommands,
   readUnknownManagedCommandsBySession,
 } from "../../managed-ledger";
-import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
+import { codexPromptEvidence, codexStopRecorded } from "../../native-control-evidence";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
 import { codexWriterLockPath } from "./owner-wait";
@@ -181,28 +181,33 @@ function retireClosedCodexExecutionReceipts(record: ManagedRecord, context: Cont
     const file = transcript(latest);
     if (!file?.endsWith(".jsonl")) return false;
     if (restart) return retireWorkerRestartLease(dataDir, restart);
-    const outcomes = eligible().map(({ requestId, evidence }) => {
+    const outcomes = eligible().flatMap(({ requestId, evidence }) => {
       const stop = evidence?.operation === "stop";
       const turnId = typeof evidence?.turnId === "string" ? evidence.turnId : undefined;
-      const proven = stop
-        ? !!turnId && codexStopRecorded(file, turnId)
-        : codexPromptRecorded(
+      const prompt = stop
+        ? undefined
+        : codexPromptEvidence(
             file,
             nativeId,
             requestId,
             evidence?.operation === "steer" ? turnId : undefined,
           );
-      return {
-        requestId,
-        sessionId: record.id,
-        runtimeBootId: evidence?.runtimeBootId,
-        accepted: proven,
-        completed: proven && stop,
-        controlOutcome: proven ? "accepted" : REMOTE_CONTROL_OUTCOMES.unknown,
-        ...(proven
-          ? { reconciled: true, ...(stop ? { turnId, completionObserved: true } : {}) }
-          : { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-      };
+      // The retired-writer absence rule cannot settle an explicitly conflicting delivery.
+      if (prompt === "conflict") return [];
+      const proven = stop ? !!turnId && codexStopRecorded(file, turnId) : prompt === "matched";
+      return [
+        {
+          requestId,
+          sessionId: record.id,
+          runtimeBootId: evidence?.runtimeBootId,
+          accepted: proven,
+          completed: proven && stop,
+          controlOutcome: proven ? "accepted" : REMOTE_CONTROL_OUTCOMES.unknown,
+          ...(proven
+            ? { reconciled: true, ...(stop ? { turnId, completionObserved: true } : {}) }
+            : { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
+        },
+      ];
     });
     if (outcomes.length === 0 || transcript(latest) !== file) return false;
 

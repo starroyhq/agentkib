@@ -13378,6 +13378,8 @@ describe("Codex automatic CLI continuation", () => {
 
   it.each([
     "proved",
+    "same-round-rollout",
+    "conflicting-rollout",
     "unconfirmed",
     "busy",
     "fork-writer",
@@ -13407,23 +13409,25 @@ describe("Codex automatic CLI continuation", () => {
     const rolloutId = previous === "fork-writer" ? `${forkId}_${nativeId}` : nativeId;
     const transcript = path.join(f.home, "sessions", `rollout-${rolloutId}.jsonl`);
     mkdirSync(path.dirname(transcript), { recursive: true });
-    writeFileSync(
-      transcript,
-      f.history +
-        JSON.stringify({
-          type: "event_msg",
-          payload: {
-            type: "item_completed",
-            thread_id: nativeId,
-            turn_id: "previous-turn",
-            item: {
-              type: "UserMessage",
-              client_id: previous === "proved" ? requestId : randomUUID(),
-            },
-          },
-        }) +
-        "\n",
-    );
+    const proved = previous === "proved" || previous === "same-round-rollout";
+    const round = (turnId: string, clientId: string) => ({
+      type: "event_msg",
+      payload: {
+        type: "item_completed",
+        thread_id: nativeId,
+        turn_id: turnId,
+        item: { type: "UserMessage", client_id: clientId },
+      },
+    });
+    const rows = [
+      round(
+        "previous-turn",
+        proved || previous === "conflicting-rollout" ? requestId : randomUUID(),
+      ),
+      ...(previous === "same-round-rollout" ? [round("previous-turn", requestId)] : []),
+      ...(previous === "conflicting-rollout" ? [round("another-turn", requestId)] : []),
+    ];
+    writeFileSync(transcript, f.history + rows.map((row) => JSON.stringify(row) + "\n").join(""));
     f.readers.verifiedCodexReadTranscript = () => transcript;
     const writerDirectory = path.join(f.home, "thread-writer-locks");
     mkdirSync(writerDirectory, { recursive: true });
@@ -13453,7 +13457,7 @@ describe("Codex automatic CLI continuation", () => {
       previous === "conversation"
         ? await provider.live(f.summary.id, true)
         : await provider.workerLive(f.summary.id, false);
-    const stillFenced = busy || previous === "native-queue";
+    const stillFenced = busy || previous === "native-queue" || previous === "conflicting-rollout";
     expect(next.reason).toBe(stillFenced ? "control-outcome-unconfirmed" : null);
     const calls =
       previous === "conversation"
@@ -13464,17 +13468,21 @@ describe("Codex automatic CLI continuation", () => {
     const receipt = () => readControlReceipt(f.root, { requestId, deviceId: "fixture" });
     expect(receipt()).toMatchObject({
       requestId,
-      status: previous === "proved" ? "accepted" : "unknown",
+      status: proved ? "accepted" : "unknown",
     });
     expect(readUnknownManagedCommands(f.root, f.summary.id).map((row) => row.requestId)).toEqual(
-      busy ? [requestId] : previous === "native-queue" ? [queuedId] : [],
+      busy || previous === "conflicting-rollout"
+        ? [requestId]
+        : previous === "native-queue"
+          ? [queuedId]
+          : [],
     );
     if (stillFenced) return;
 
     expect(await restarted.managedControl(request)).toMatchObject({
       requestId,
-      accepted: previous === "proved",
-      controlOutcome: previous === "proved" ? "accepted" : "unknown",
+      accepted: proved,
+      controlOutcome: proved ? "accepted" : "unknown",
     });
     expect(f.requests).toEqual(calls);
     const controls = await provider.workerLive(f.summary.id, true, "send");
@@ -13495,7 +13503,7 @@ describe("Codex automatic CLI continuation", () => {
         .filter(({ method }) => method === "turn/start")
         .map(({ params }) => (params as { clientUserMessageId: string }).clientUserMessageId),
     ).toEqual([requestId, nextId]);
-    expect(receipt()).toMatchObject({ status: previous === "proved" ? "accepted" : "unknown" });
+    expect(receipt()).toMatchObject({ status: proved ? "accepted" : "unknown" });
   });
 
   it("retains the legacy adoption fence if the native read returns another thread", async () => {

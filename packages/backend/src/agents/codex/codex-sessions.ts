@@ -9,7 +9,7 @@ import {
   statSync,
   type BigIntStats,
 } from "node:fs";
-import type { SessionCollection } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type SessionCollection } from "@agentkib/runtime-protocol";
 import { CodexSessionOwnership } from "./codex-session-ownership";
 import { isCompressedRollout, readRolloutPrefix, resolveRollout } from "./codex-rollout-files";
 import { CodexStateReader } from "./codex-state-reader";
@@ -595,10 +595,12 @@ export class CodexSessions {
     const home = this.home();
     // Listing replaces earlier rows with later rows for the same native ID.
     for (const file of this.#stateDatabases(home).reverse()) {
-      const row = this.#listingRows(file, { nativeRef }, undefined, 0)?.[0];
+      const rows = this.#listingRows(file, { nativeRef }, undefined, 0);
+      if (rows === null) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+      const row = rows[0];
       if (!row) continue;
       const recorded = nonempty(row.k1);
-      if (!recorded) return;
+      if (!recorded) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
       return resolveRollout(path.isAbsolute(recorded) ? recorded : path.join(home, recorded));
     }
   }

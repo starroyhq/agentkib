@@ -18,6 +18,7 @@ import { codexRollouts } from "../../../packages/backend/src/agents/codex/codex-
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import * as documents from "../../../packages/backend/src/session-document-providers";
+import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { Sql } from "../../../packages/backend/src/sql";
@@ -140,6 +141,79 @@ describe("Codex single-thread resolution", () => {
     expect(f.codex.list(f.workspace, { nativeRef: "thread-1" }).sessions).toHaveLength(1);
   });
 
+  it("reports the real SQLite writer lock through resolve and the public history read", async () => {
+    const f = fixture();
+    const sessionId = f.store.sessions.id("codex", "thread-0");
+    const read = () => readSessionHistory(() => f.readers.events({ sessionId }));
+    f.db.exec("BEGIN EXCLUSIVE");
+    try {
+      await expect(f.readers.resolve(sessionId)).rejects.toThrow("operation_busy");
+      await expect(read()).rejects.toThrow("operation_busy");
+    } finally {
+      f.db.exec("ROLLBACK");
+    }
+    await expect(read()).resolves.toMatchObject({ events: expect.any(Array) });
+  });
+
+  it("reports a removed index row even when the rollout still exists", async () => {
+    const f = fixture();
+    const sessionId = f.store.sessions.id("codex", "thread-0");
+    const read = () => readSessionHistory(() => f.readers.events({ sessionId }));
+    await expect(read()).resolves.toBeDefined();
+    f.db.prepare("DELETE FROM threads WHERE id=?").run("thread-0");
+    expect(readFileSync(path.join(f.home, "thread-0.jsonl"), "utf8")).toContain("session_meta");
+    await expect(read()).rejects.toThrow("history-read-missing");
+  });
+
+  it("reports an unreadable SQLite index separately from a removed row", async () => {
+    const f = fixture();
+    const sessionId = f.store.sessions.id("codex", "thread-0");
+    writeFileSync(path.join(f.home, "state_2.sqlite"), "not a SQLite database");
+    await expect(readSessionHistory(() => f.readers.events({ sessionId }))).rejects.toThrow(
+      "TRANSCRIPT_UNREADABLE",
+    );
+  });
+
+  it.each(["write lock", "removed row", "missing table"] as const)(
+    "classifies %s during managed history source revalidation",
+    async (change) => {
+      const f = fixture();
+      const nativeRef = "12345678-1234-4567-89ab-123456789abc";
+      f.add(nativeRef);
+      const verifyDirectory = f.readers.verifiedCodexControlDirectory.bind(f.readers);
+      const verify = vi.spyOn(f.readers, "verifiedCodexControlDirectory");
+      verify.mockImplementationOnce(verifyDirectory).mockImplementationOnce((ref) => {
+        const identity = verifyDirectory(ref);
+        if (change === "write lock") f.db.exec("BEGIN EXCLUSIVE");
+        else if (change === "removed row")
+          f.db.prepare("DELETE FROM threads WHERE id=?").run(nativeRef);
+        else f.db.exec("DROP TABLE threads");
+        return identity;
+      });
+      const verified = vi.fn();
+      try {
+        await expect(
+          readSessionHistory(() =>
+            f.readers.eventsForNative("codex", nativeRef, f.workspace, null, 50, {
+              codexDirectory: f.workspace,
+              codexRolloutVerified: verified,
+            }),
+          ),
+        ).rejects.toThrow(
+          {
+            "write lock": "operation_busy",
+            "removed row": "history-read-missing",
+            "missing table": "TRANSCRIPT_UNREADABLE",
+          }[change],
+        );
+        expect(verify).toHaveBeenCalledTimes(2);
+        expect(verified).not.toHaveBeenCalled();
+      } finally {
+        if (f.db.isTransaction) f.db.exec("ROLLBACK");
+      }
+    },
+  );
+
   it("revalidates a changed working directory and current workspace root", async () => {
     const f = fixture();
     const id = f.store.sessions.id("codex", "thread-0");
@@ -174,7 +248,7 @@ describe("Codex single-thread resolution", () => {
     writeFileSync(state, JSON.stringify({ "projectless-thread-ids": ["thread-0"] }));
     expect((await f.readers.resolve(id)).native.native_ref).toBe("thread-0");
     f.db.prepare("DELETE FROM threads WHERE id=?").run("thread-0");
-    await expect(f.readers.resolve(id)).rejects.toThrow("transcript is no longer available");
+    await expect(f.readers.resolve(id)).rejects.toThrow("history-read-missing");
   });
 
   it("uses the current Codex home and sqlite fallback rather than retaining transcript paths", async () => {
@@ -184,7 +258,7 @@ describe("Codex single-thread resolution", () => {
     const home = path.join(f.root, "next-home");
     const next = f.database(path.join(home, "sqlite"));
     f.environment.CODEX_HOME = home;
-    await expect(f.readers.resolve(id)).rejects.toThrow("transcript is no longer available");
+    await expect(f.readers.resolve(id)).rejects.toThrow("history-read-missing");
     const file = f.add("thread-0", next, path.join(home, "replacement.jsonl"));
     expect((await f.readers.resolve(id)).transcript).toBe(file);
   });

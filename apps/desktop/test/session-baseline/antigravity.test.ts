@@ -20,6 +20,10 @@ import {
 } from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
+import {
+  managedBindingHostId,
+  registerManagedBinding,
+} from "../../../../packages/backend/src/sessions/managed-bindings";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
@@ -488,6 +492,32 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   it.each(["phone", "desktop"])("runs the Worker queue after a %s edit", async (editor) => {
     const leadId = "offline-claude-lead";
     const deviceId = "agentkib-local-owner";
+    const dataDir = join(root, "backend");
+    const store = new BackendStore(join(dataDir, "agentkib.db"));
+    try {
+      store.sessions.sync(
+        "workspace",
+        "antigravity",
+        [{ ...nativeSessions[0]!, cwd: workspace }],
+        false,
+      );
+      expect(
+        registerManagedBinding(dataDir, {
+          provider: "antigravity",
+          sessionId,
+          nativeId,
+          slotId: null,
+          workspaceId: "workspace",
+          workspaceRoot: workspace,
+          verifiedCwd: workspace,
+          hostId: managedBindingHostId(store.sessions.identitySalt()),
+          storageScope: "provider-default",
+          ownershipMode: "agentkib-managed",
+        }).status,
+      ).toBe("created");
+    } finally {
+      store.close();
+    }
     const reports: string[] = [];
     vi.spyOn(ClaudeManagedReadOwner.prototype, "hasManagedSession").mockImplementation(
       (id) => id === leadId,

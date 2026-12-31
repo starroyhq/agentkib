@@ -1,7 +1,7 @@
 import { promptProgress } from "./acp-prompt-progress";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
-import { AcpPromptSourceRefused, AcpUndispatchedError } from "../acp/prompt-dispatch";
-import { writeAcpFrame, type AcpRequestTrace } from "../acp/frame-write";
+import { AcpPromptNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
+import { AcpFrameNotWritten, writeAcpFrame, type AcpRequestTrace } from "../acp/frame-write";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -1116,7 +1116,7 @@ export class AntigravityAcp {
       undefined,
       source,
     ).catch((error: unknown) => {
-      if (error instanceof AcpPromptSourceRefused) this.#pending.delete(request);
+      if (error instanceof AcpPromptNotWritten) this.#pending.delete(request);
       throw error;
     });
     return request;
@@ -1202,9 +1202,11 @@ export class AntigravityAcp {
   ): Promise<void> {
     let bytes: Buffer;
     let remaining: number;
+    let authorize: EffectSourceCheck;
     try {
       this.#check();
-      bytes = Buffer.from(stringifyAcpJson(value) + "\n");
+      const subject = stringifyAcpJson(value) + "\n";
+      bytes = Buffer.from(subject);
       if (bytes.length > MAX_ACP_FRAME_BYTES) {
         if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
         throw new Error("Outgoing ACP frame exceeds limit");
@@ -1215,8 +1217,7 @@ export class AntigravityAcp {
         this.options.deadline ?? Infinity,
         this.#operationDeadline,
       );
-      remaining = deadline - now;
-      if (remaining <= 0) {
+      if (deadline <= now) {
         if (this.#shared) throw new AcpUndispatchedError("operation-busy");
         const error = timeoutError();
         onTimeout?.();
@@ -1233,7 +1234,9 @@ export class AntigravityAcp {
         : undefined;
       permit?.consume();
       if (permit) observeD4Write(this.options.observeD4Write, "permit-consumed", value);
-      authorizeAntigravityFrame(bytes.toString("utf8"), deadline);
+      authorize = (clock) =>
+        authorizeAntigravityFrame(subject, deadline, clock?.monotonic ?? Infinity);
+      remaining = deadline - performance.now();
     } catch (error) {
       trace?.("not-written");
       throw error;
@@ -1251,13 +1254,17 @@ export class AntigravityAcp {
         },
         () => onWrite?.(this.#readBytes + this.reader.readableLength),
         () => observeD4Write(this.options.observeD4Write, "native-frame", value),
+        authorize,
         trace,
         source,
       );
       this.#check();
     } catch (error) {
-      if (error instanceof AcpPromptSourceRefused) trace?.("not-written");
-      else this.#poison(error as Error);
+      if (error instanceof AcpFrameNotWritten) {
+        trace?.("not-written");
+        throw source ? new AcpPromptNotWritten(error.failure) : error.failure;
+      }
+      this.#poison(error as Error);
       throw error;
     }
   }

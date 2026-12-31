@@ -2,11 +2,11 @@
 const permit = (anchor, file) => ({ anchor, ...(file && { file }) });
 const groups = [
   [
-    "agents/antigravity/antigravity-acp.ts",
-    "write",
+    "agents/acp/frame-write.ts",
+    "writeAcpFrame",
     "permit",
-    permit('authorizeAntigravityFrame(bytes.toString("utf8"), deadline)'),
-    ["this.writer.write(bytes,"],
+    permit("assertEffectSources(source ? [source, authorize] : [authorize])"),
+    ["writer.write(bytes,"],
   ],
   [
     "agents/antigravity/binding-deletion.ts",

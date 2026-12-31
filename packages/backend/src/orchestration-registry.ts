@@ -742,8 +742,7 @@ export class LeadRegistry {
     return this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      if (assertSource) stageEffectPermission(database, assertSource);
-      const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source);
+      const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source, assertSource);
       if (source === "worker-send") {
         if (roleDelivery) lane.roleDelivery = roleDelivery;
         else delete lane.roleDelivery;

@@ -1048,6 +1048,7 @@ describe("Codex quit continuation through the backend runtime", () => {
 
       it.each([
         "expires behind the writer",
+        "expires while preparing the wait",
         "expires after staging",
         "expires during commit validation",
         "accepted before disconnect",
@@ -1077,6 +1078,7 @@ describe("Codex quit continuation through the backend runtime", () => {
                 requestId,
               });
             const behindWriter = mode === "expires behind the writer";
+            const expiresPreparing = mode === "expires while preparing the wait";
             const afterStaging = mode === "expires after staging";
             const duringValidation = mode === "expires during commit validation";
             const accepts = mode === "accepted before disconnect";
@@ -1127,12 +1129,29 @@ describe("Codex quit continuation through the backend runtime", () => {
                 accepting = false;
               }
             });
+            let prepared = 0;
+            let firstChanges = 0;
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+              if (accepting && this.sourceSQL.startsWith("INSERT OR IGNORE INTO codex_owner_wait"))
+                firstChanges += Number(result.changes);
+              return result;
+            });
             let validatedAfterStaging = false;
             let committedAt: number | undefined;
             const prepare = DatabaseSync.prototype.prepare;
             vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
               function (this: DatabaseSync, sql) {
                 const statement = prepare.call(this, sql);
+                if (accepting && sql.startsWith("INSERT OR IGNORE INTO codex_owner_wait")) {
+                  prepared++;
+                  if (expiresPreparing || accepts)
+                    clock.mockReturnValue(start + (accepts ? 35_000 : 35_001));
+                }
                 if (
                   accepting &&
                   staged &&
@@ -1170,12 +1189,14 @@ describe("Codex quit continuation through the backend runtime", () => {
             const task = "First owner wait belongs to the terminal request";
             vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
             const result = await host.send(task);
+            expect.soft(prepared).toBe(1);
+            expect.soft(firstChanges).toBe(behindWriter || expiresPreparing ? 0 : 1);
             expect.soft(writerReached).toBe(behindWriter);
             expect
               .soft(staged, "a caller lost behind the lock cannot stage an accepted receipt")
-              .toBe(!behindWriter);
+              .toBe(!behindWriter && !expiresPreparing);
             if (duringValidation) expect.soft(validatedAfterStaging).toBe(true);
-            expect.soft(committedAt).toBe(accepts ? 34_990 : undefined);
+            expect.soft(committedAt).toBe(accepts ? 35_000 : undefined);
             expect.soft(result.accepted).toBe(accepts);
             expect.soft(wait()).toEqual(accepts ? { request_id: result.requestId } : undefined);
             expect.soft(receipt(result.requestId)).toMatchObject({
@@ -1222,6 +1243,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         "rollback",
         "expired after accepted",
         "expires reopening the wait",
+        "expires preparing the rehang",
       ] as const)(
         "binds the Codex same-text restart to the new caller: %s",
         async (mode) => {
@@ -1261,7 +1283,9 @@ describe("Codex quit continuation through the backend runtime", () => {
             expect(readOwner?.current()).toBe(true);
             const active = mode === "at deadline" || mode === "expired after accepted";
             const expiresReopening = mode === "expires reopening the wait";
+            const expiresPreparing = mode === "expires preparing the rehang";
             let acquiredReopenWriter = false;
+            let preparedReopen = false;
             let reopenChanges = 0;
             const runStatement = StatementSync.prototype.run;
             vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
@@ -1273,7 +1297,7 @@ describe("Codex quit continuation through the backend runtime", () => {
                 reopenChanges += Number(result.changes);
               return result;
             });
-            if (expiresReopening) {
+            if (active || expiresReopening || expiresPreparing) {
               const resume = CodexOwnerWait.prototype.resume;
               let reopening = false;
               vi.spyOn(CodexOwnerWait.prototype, "resume").mockImplementation(function (
@@ -1287,11 +1311,22 @@ describe("Codex quit continuation through the backend runtime", () => {
                   reopening = false;
                 }
               });
+              const prepare = DatabaseSync.prototype.prepare;
+              vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+                function (this: DatabaseSync, sql) {
+                  const statement = prepare.call(this, sql);
+                  if (reopening && sql.startsWith("UPDATE codex_owner_wait SET boot_id=")) {
+                    preparedReopen = true;
+                    if (expiresPreparing) clock.mockReturnValue(start + 70_001);
+                  }
+                  return statement;
+                },
+              );
               const exec = DatabaseSync.prototype.exec;
               vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
                 function (this: DatabaseSync, sql) {
                   exec.call(this, sql);
-                  if (reopening && sql === "BEGIN IMMEDIATE") {
+                  if (expiresReopening && reopening && sql === "BEGIN IMMEDIATE") {
                     acquiredReopenWriter = true;
                     clock.mockReturnValue(start + 70_001);
                   }
@@ -1329,7 +1364,7 @@ describe("Codex quit continuation through the backend runtime", () => {
                     pending.then(() => "early reply"),
                   ]),
                 ).resolves.toBe("live");
-                const liveAtRouting = active || expiresReopening;
+                const liveAtRouting = active || expiresReopening || expiresPreparing;
                 clock.mockReturnValue(start + (liveAtRouting ? 35_000 : 35_001));
                 expect(await host.terminal.local("bridge-status")).toMatchObject({
                   connected: liveAtRouting,
@@ -1340,6 +1375,7 @@ describe("Codex quit continuation through the backend runtime", () => {
               }
               const attempt = await pending;
               expect.soft(acquiredReopenWriter).toBe(expiresReopening);
+              expect.soft(preparedReopen).toBe(active || expiresReopening || expiresPreparing);
               expect.soft(reopenChanges).toBe(active ? 1 : 0);
               reopened = attempt.accepted;
               expect(attempt.requestId).not.toBe(original.requestId);

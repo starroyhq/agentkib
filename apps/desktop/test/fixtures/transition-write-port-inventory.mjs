@@ -224,9 +224,11 @@ export function findTransitionWritePorts(file, source) {
           reportProjectionSql.test(sql) ||
           workerDispatchSql.test(sql) ||
           (restrictedCommandSink && commandSql.test(sql)))) ||
-      (file.endsWith("/antigravity/antigravity-acp.ts") &&
-        call === "write" &&
-        property(receiver) === "writer")
+      (call === "write" &&
+        ((file === "agents/antigravity/antigravity-acp.ts" && property(receiver) === "writer") ||
+          (file === "agents/acp/frame-write.ts" &&
+            receiver?.type === "Identifier" &&
+            receiver.name === "writer")))
     ) {
       const member = [...parents].reverse().find((entry) => entry.type === "MethodDefinition");
       const fn = [...parents].reverse().find((entry) => entry.type === "FunctionDeclaration");

@@ -2514,8 +2514,22 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    const beforeDispatch = callerWait?.assertSource;
-    beforeDispatch?.();
+    const beforeDispatch = withEffectPreparation(() => {
+      try {
+        revalidate(true);
+      } catch (error) {
+        const reason = workerToolReason(error);
+        if (reason) throw new LeadCallerAbandonedError(reason);
+        throw error;
+      }
+    }, callerWait?.assertSource);
+    // An internal MCP caller is cancelled by its request. The provider owns the
+    // numbered refusal once it has opened the receipt for that request.
+    const deliverySource =
+      callerWait && !callerWait.assertSource
+        ? withEffectPreparation(() => beforeDispatch(), callerWait.assertWaiting)
+        : beforeDispatch;
+    beforeDispatch();
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result: controlResult } = await workerControl(
       this.registry.dataDir,
@@ -2535,9 +2549,8 @@ export class OrchestrationService {
             beforeDispatch,
           );
           if (!remember) return workerTaskRegistrationFailure;
-          beforeDispatch?.();
           if (!resumeWait) remember();
-          beforeDispatch?.();
+          beforeDispatch();
         } catch (error) {
           if (error instanceof LeadCallerAbandonedError)
             return { ...workerTaskRegistrationFailure, reason: error.reason };
@@ -2549,23 +2562,16 @@ export class OrchestrationService {
             request,
             codexWorkerSendOwner(lead, lane),
             desktopOwnerHandoff,
-            ...(resumeWait || callerWait
-              ? [{ beforeNewSend: resumeWait ? remember : undefined, callerWait }]
-              : []),
+            {
+              beforeNewSend: resumeWait ? remember : undefined,
+              callerWait,
+              beforeWorkerDispatch: deliverySource,
+            },
           );
-        if (intent) return this.lanes.control(request, intent, undefined, beforeDispatch);
-        if (operation === "send" && queuesFollowupsOnly)
-          return remember.dispatch(() =>
-            this.lanes.control(
-              request,
-              undefined,
-              undefined,
-              withEffectPreparation(() => revalidate(true), beforeDispatch),
-            ),
-          );
-        return beforeDispatch
-          ? this.lanes.control(request, undefined, undefined, beforeDispatch)
-          : this.lanes.control(request);
+        const dispatch = () => this.lanes.control(request, intent, undefined, deliverySource);
+        return !intent && operation === "send" && queuesFollowupsOnly
+          ? remember.dispatch(dispatch)
+          : dispatch();
       },
     );
     let result = controlResult;

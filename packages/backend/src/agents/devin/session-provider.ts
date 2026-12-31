@@ -1116,7 +1116,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       )
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
       commitAcpPromptDispatch(
-        () => dispatchManagedCommand(this.host.dataDir, request.requestId, source),
+        (check) => dispatchManagedCommand(this.host.dataDir, request.requestId, check),
         source,
       );
       dispatched = true;

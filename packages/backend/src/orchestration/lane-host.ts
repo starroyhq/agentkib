@@ -1,3 +1,4 @@
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import type { AntigravityUpgradeBlockerScope } from "../agents/antigravity/upgrade-blocker-evidence";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
@@ -31,6 +32,7 @@ export type CodexWorkerSendOptions = {
   /** Register the dispatch only if this creates a send instead of resuming one. */
   beforeNewSend?: () => void;
   callerWait?: LeadCallerWait;
+  beforeWorkerDispatch?: EffectSourceCheck;
 };
 
 export function codexWorkerSendOwner(

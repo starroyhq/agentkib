@@ -1,4 +1,5 @@
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { mapEffectRejection, type EffectSourceCheck } from "../../managed/effect-permission";
 
 /** The preflight and the originating permit follow different timing rules. */
 export type AcpDispatchGuard = (() => void) & { readonly promptSource?: EffectSourceCheck };
@@ -18,7 +19,7 @@ export class AcpUndispatchedError extends Error {
 }
 
 /** This request reached the transport guard, but the stream write was never entered. */
-export class AcpPromptSourceRefused extends AcpUndispatchedError {
+export class AcpPromptNotWritten extends AcpUndispatchedError {
   constructor(error: unknown) {
     super(error instanceof Error ? error.message : "control-preflight-rejected");
   }
@@ -26,11 +27,25 @@ export class AcpPromptSourceRefused extends AcpUndispatchedError {
 
 class AcpDispatchCommitUnconfirmed extends AcpUndispatchedError {}
 
-export function commitAcpPromptDispatch(commit: () => void, source?: EffectSourceCheck): void {
+class AcpDispatchSourceRefused extends AcpUndispatchedError {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : "control-preflight-rejected");
+  }
+}
+
+export function commitAcpPromptDispatch(
+  commit: (check?: EffectSourceCheck) => void,
+  source?: EffectSourceCheck,
+): void {
   try {
-    commit();
+    // A source refusal escapes the ledger only before its first change or after a known rollback.
+    commit(source && mapEffectRejection(source, (error) => new AcpDispatchSourceRefused(error)));
   } catch (error) {
-    if (source && error instanceof Error && error.message === "control-outcome-unconfirmed")
+    if (
+      source &&
+      error instanceof Error &&
+      error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+    )
       throw new AcpDispatchCommitUnconfirmed(error.message);
     throw error;
   }
@@ -42,7 +57,7 @@ export function acpPromptOutcomeUnknown(
   runnerUnknown = false,
 ) {
   return (
-    !(error instanceof AcpPromptSourceRefused) &&
+    !(error instanceof AcpPromptNotWritten) &&
     (dispatched ||
       error instanceof AcpDispatchCommitUnconfirmed ||
       (runnerUnknown && !(error instanceof AcpUndispatchedError)))

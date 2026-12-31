@@ -1,5 +1,9 @@
 import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
-import { acpWorkerLifetimeCases, expectAcpWorkerLifetime } from "./fixtures/acp-worker-lifetime";
+import {
+  acpWorkerLifetimeCases,
+  agyNativeDeadlineCases,
+  expectAcpWorkerLifetime,
+} from "./fixtures/acp-worker-lifetime";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -3310,24 +3314,36 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(authorize).toHaveBeenCalled();
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   const ready = await f.live(b.sessionId);
-  const beforeDispatch = vi.fn();
+  const requestId = randomUUID();
+  const text = "Synthetic Worker dispatch";
+  const offset = f.writes.length;
+  const prompts = () => f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+  const beforeDispatch = vi.fn(() => expect(prompts()).toHaveLength(0));
   expect(
     await f.web.managedControl(
       {
         operation: "send",
         sessionId: b.sessionId,
-        requestId: randomUUID(),
+        requestId,
         deviceId,
         runtimeBootId,
         expectedRevision: ready.revision,
         experimentalEnabled: true,
-        text: "Synthetic Worker dispatch",
+        text,
       },
       false,
       { delegated: true, beforeWorkerDispatch: beforeDispatch },
     ),
-  ).toMatchObject({ accepted: true });
-  expect(beforeDispatch).toHaveBeenCalledTimes(1);
+  ).toMatchObject({ accepted: true, requestId, sessionId: b.sessionId });
+  expect(beforeDispatch).toHaveBeenCalled();
+  expect(prompts()).toMatchObject([
+    { params: { sessionId: bId, prompt: [{ type: "text", text }] } },
+  ]);
+  expect(f.receipt(requestId)).toMatchObject({
+    requestId,
+    sessionId: b.sessionId,
+    status: "unknown",
+  });
   const running = await f.live(b.sessionId);
   expect(
     await f.web.managedControl(
@@ -5856,7 +5872,17 @@ it.each([false, true])(
     const started = f.holdNextLoad();
     const reading = f.readers.events({ sessionId, limit: 10 });
     const release = await started;
-    const revalidate = vi.fn();
+    const requestId = randomUUID();
+    const text = "dispatch during replay";
+    const nativeId = f.nativeId(sessionId);
+    const offset = f.writes.length;
+    const prompts = () =>
+      f.writes
+        .slice(offset)
+        .filter(
+          ({ method, params }) => method === "session/prompt" && params.sessionId === nativeId,
+        );
+    const revalidate = vi.fn(() => expect(prompts()).toHaveLength(0));
     let other: Awaited<ReturnType<typeof f.create>>;
     let result: Awaited<ReturnType<typeof f.web.managedControl>>;
     // Keep the overlap below the real 250 ms replay cap. A separate case advances past it.
@@ -5866,12 +5892,12 @@ it.each([false, true])(
         {
           operation: "send",
           sessionId,
-          requestId: randomUUID(),
+          requestId,
           deviceId,
           runtimeBootId,
           expectedRevision: revision,
           experimentalEnabled: true,
-          text: "dispatch during replay",
+          text,
         },
         false,
         { delegated: true, beforeWorkerDispatch: revalidate },
@@ -5893,16 +5919,22 @@ it.each([false, true])(
     }
     expect(result).toMatchObject(
       revoked
-        ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
-        : { accepted: true },
+        ? {
+            accepted: false,
+            requestId,
+            controlOutcome: "not-dispatched",
+            reason: "session-open-elsewhere",
+          }
+        : { accepted: true, requestId, sessionId },
     );
-    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
-    expect(
-      f.writes.filter(
-        (frame) =>
-          frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId),
-      ),
-    ).toHaveLength(revoked ? 1 : 2);
+    if (revoked) expect(revalidate).not.toHaveBeenCalled();
+    else expect(revalidate).toHaveBeenCalled();
+    expect(prompts()).toMatchObject(
+      revoked ? [] : [{ params: { prompt: [{ type: "text", text }] } }],
+    );
+    expect(f.receipt(requestId)).toMatchObject(
+      revoked ? { requestId, found: false } : { requestId, sessionId, status: "unknown" },
+    );
     if (!revoked) await f.finishTurn(sessionId);
     await f.finishTurn(other.sessionId);
   },
@@ -6268,7 +6300,9 @@ it("dispatches the first task to B after its history refresh restores the same c
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   f.done(f.nativeId(a.sessionId));
   await aIdle.promise;
-  const revalidate = vi.fn();
+  const offset = f.writes.length;
+  const prompts = () => f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+  const revalidate = vi.fn(() => expect(prompts()).toHaveLength(0));
   const delegated = { delegated: true, beforeWorkerDispatch: revalidate };
   await expect(
     f.web.managedControl(
@@ -6283,8 +6317,20 @@ it("dispatches the first task to B after its history refresh restores the same c
   });
   expect(revalidate).not.toHaveBeenCalled();
   const receipt = await f.web.managedControl(request, false, delegated);
-  expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
-  expect(revalidate).toHaveBeenCalledOnce();
+  expect(receipt, JSON.stringify(receipt)).toMatchObject({
+    accepted: true,
+    requestId: request.requestId,
+    sessionId: b.sessionId,
+  });
+  expect(revalidate).toHaveBeenCalled();
+  expect(prompts()).toMatchObject([
+    { params: { sessionId: bId, prompt: [{ type: "text", text: request.text }] } },
+  ]);
+  expect(f.receipt(request.requestId)).toMatchObject({
+    requestId: request.requestId,
+    sessionId: b.sessionId,
+    status: "unknown",
+  });
   expect(
     f.writes
       .filter(({ method }) => method === "session/prompt")
@@ -18028,7 +18074,7 @@ it.each(["no terminal", "committed quota", "unverified source"] as const)(
   },
 );
 
-it.each(acpWorkerLifetimeCases)(
+it.each([...acpWorkerLifetimeCases, ...agyNativeDeadlineCases])(
   "checks the Antigravity Worker source at $boundary ($age ms)",
   async (testCase) => {
     const f = fixture();

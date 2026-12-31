@@ -105,6 +105,7 @@ import { claudeOwnershipPending } from "./claude-receipt-scope";
 import {
   canOfferClaudeBridgeCommand,
   offerClaudeBridgeCommand,
+  replyClaudeBridgePoll,
   lateTerminalClaim,
   oldTerminalInflight,
   persistTerminalInputIdentity,
@@ -2658,6 +2659,7 @@ export class ClaudeBridge {
           bridgeReportCandidates(connection, nativeReceipts, reason, () =>
             this.#reportQueue(sessionId),
           );
+        const deliverPoll = replyClaudeBridgePoll(response, currentLease, reply);
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
           const tools = connectedBridgeLeadTools(this.options.lead, sessionId, connection);
@@ -2680,6 +2682,7 @@ export class ClaudeBridge {
                     this.#reportQueue(sessionId),
                     reportCandidates(paused),
                     nativeOffers,
+                    deliverPoll.provisional,
                   );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
         };
@@ -2734,7 +2737,7 @@ export class ClaudeBridge {
               (reason) => this.#refuseUnsent(row, connection, pending, reason),
               () => this.#result(row, pending.requestId, "unknown"),
             );
-            if (!delivered) reply(200, { commands: [], ...offered });
+            if (!delivered) deliverPoll.send({ commands: [], ...offered });
           } else {
             const reloadPlugins = this.#pluginReloads.offer(
               row,
@@ -2742,7 +2745,7 @@ export class ClaudeBridge {
               () => this.#pluginReloadAllowed(row),
               () => this.options.pluginUpdate?.status(),
             );
-            reply(200, { commands: [], ...(reloadPlugins ? { reloadPlugins } : lead()) });
+            deliverPoll.send({ commands: [], ...(reloadPlugins ? { reloadPlugins } : lead()) });
           }
         } finally {
           connection.pollActive = false;

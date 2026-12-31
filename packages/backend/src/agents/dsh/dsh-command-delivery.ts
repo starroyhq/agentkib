@@ -56,25 +56,30 @@ export function offerDshCommands(
   response.statusCode = 200;
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
+  const pollEnded = new Error("DSH poll ended");
+  const assertPoll = () => {
+    if (response.destroyed || response.writableEnded || !current()) throw pollEnded;
+  };
   for (;;) {
     const body = JSON.stringify({ commands: offered.map(({ command }) => command), ...leads });
     try {
-      assertEffectSources(
-        offered.flatMap((waiter) =>
+      assertEffectSources([
+        ...offered.flatMap((waiter) =>
           waiter.source
             ? [mapEffectRejection(waiter.source, (error) => new DshOfferRejected(waiter, error))]
             : [],
         ),
-      );
+        assertPoll,
+      ]);
     } catch (error) {
+      if (error === pollEnded) {
+        for (const waiter of offered) refuse(waiter, undefined);
+        return;
+      }
       if (!(error instanceof DshOfferRejected)) throw error;
       refuse(error.waiter, error.cause);
       offered = offered.filter((waiter) => waiter !== error.waiter);
       continue;
-    }
-    if (response.destroyed || response.writableEnded || !current()) {
-      for (const waiter of offered) refuse(waiter, undefined);
-      return;
     }
     try {
       response.end(body);

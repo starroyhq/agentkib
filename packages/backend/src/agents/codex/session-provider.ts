@@ -3983,11 +3983,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
-      beforeWorkerDispatch?: EffectSourceCheck;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
-    const source = beforeWorkerDispatch ?? callerWait?.assertWaiting;
+    const effectSource =
+      beforeWorkerDispatch ?? callerWait?.assertSource ?? callerWait?.assertWaiting;
     if (!workerRestart && this.#restartingWorkers.has(request.sessionId))
       throw new Error("worker-restart-in-progress");
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -4129,11 +4129,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (prior) return prior;
         let resumed: boolean;
         try {
-          resumed = this.#ownerWait.resume(
-            waiting,
-            restrictNativePolicy,
-            callerWait?.assertWaiting,
-          );
+          resumed = this.#ownerWait.resume(waiting, restrictNativePolicy, effectSource);
         } catch (error) {
           // Settle this attempt separately from the original wait and its request.
           return waitWriteFailure(error);
@@ -4215,7 +4211,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           claimed,
           waitAfterFollower,
           beforeDecisionDispatch,
-          source,
+          effectSource,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4239,14 +4235,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         )
           return false;
         try {
-          callerWait?.assertWaiting();
+          effectSource?.();
           return this.#acceptOwnerWait(
             inactive,
             request,
             fingerprint,
             restrictNativePolicy,
             workerOwner,
-            callerWait?.assertWaiting,
+            effectSource,
           );
         } catch (error) {
           return waitWriteFailure(error);
@@ -4737,7 +4733,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
-        dispatchManagedCommand(this.host.dataDir, request.requestId, source);
+        dispatchManagedCommand(this.host.dataDir, request.requestId, effectSource);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);
       };
@@ -4806,7 +4802,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   params,
                   beforeDispatch,
                   workerRestart ? 4_000 : undefined,
-                  source,
+                  effectSource,
                 );
         } catch (error) {
           if (

@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { performance } from "node:perf_hooks";
 import { expect, vi } from "vitest";
 import { claudeProjectAgentBridge } from "../../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
 import { readControlReceipt } from "../../../../packages/backend/src/control-receipt";
@@ -9,12 +10,22 @@ import { createClaudeBridgeFixture } from "./claude-bridge";
 
 export const acpWorkerLifetimeCases = [
   { boundary: "provider entry", age: 35_001 },
+  { boundary: "dispatch write lock", age: 35_000 },
+  { boundary: "dispatch write lock", age: 35_001 },
+  { boundary: "dispatch mark update", age: 35_000 },
+  { boundary: "dispatch mark update", age: 35_001 },
   { boundary: "dispatch commit", age: 35_000 },
   { boundary: "dispatch commit", age: 35_001 },
+  { boundary: "unconfirmed dispatch commit", age: 35_000 },
+  { boundary: "unconfirmed dispatch rollback", age: 35_001 },
   { boundary: "queue ID lookup", age: 35_000 },
   { boundary: "queue ID lookup", age: 35_001 },
 ] as const;
-type LifetimeCase = (typeof acpWorkerLifetimeCases)[number];
+export const agyNativeDeadlineCases = [
+  { boundary: "native frame before deadline", age: 35_000 },
+  { boundary: "native frame at deadline", age: 35_000 },
+] as const;
+type LifetimeCase = (typeof acpWorkerLifetimeCases | typeof agyNativeDeadlineCases)[number];
 
 export async function expectAcpWorkerLifetime(
   { boundary, age }: LifetimeCase,
@@ -46,6 +57,13 @@ export async function expectAcpWorkerLifetime(
   })(10_000, lead);
   const connectedAt = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(connectedAt);
+  const nativeExpired = boundary === "native frame at deadline";
+  const nativeDeadline = nativeExpired || boundary === "native frame before deadline";
+  const startedAt = performance.now();
+  let monotonic = startedAt;
+  const nativeClock = nativeDeadline
+    ? vi.spyOn(performance, "now").mockImplementation(() => monotonic)
+    : undefined;
   try {
     const poll = await terminal.post("/v1/commands", {
       afterCommandId: null,
@@ -88,6 +106,13 @@ export async function expectAcpWorkerLifetime(
     });
     let dispatch: DatabaseSync | undefined;
     let commits = 0;
+    let rollbacks = 0;
+    let marks = 0;
+    const unconfirmedCommit = boundary === "unconfirmed dispatch commit";
+    const unconfirmedRollback = boundary === "unconfirmed dispatch rollback";
+    const unconfirmed = unconfirmedCommit || unconfirmedRollback;
+    const afterMark = boundary === "dispatch mark update" || unconfirmedRollback;
+    const afterCommit = boundary === "dispatch commit" || unconfirmedCommit;
     const exec = DatabaseSync.prototype.exec;
     const dispatchObserver = vi
       .spyOn(DatabaseSync.prototype, "exec")
@@ -99,17 +124,34 @@ export async function expectAcpWorkerLifetime(
         )
           dispatch = this;
         exec.call(this, sql);
-        if (this === dispatch && sql === "COMMIT") {
+        if (this !== dispatch) return;
+        if (sql === "BEGIN IMMEDIATE" && boundary === "dispatch write lock") ageNow();
+        if (sql === "ROLLBACK") {
+          rollbacks++;
+          if (unconfirmedRollback) throw new Error("Dispatch ROLLBACK acknowledgement was lost");
+        }
+        if (sql === "COMMIT") {
           commits++;
-          if (boundary === "dispatch commit") ageNow();
+          if (afterCommit) ageNow();
+          if (unconfirmedCommit) throw new Error("Dispatch COMMIT acknowledgement was lost");
         }
       });
     let lookups = 0;
+    let finalAssignmentReads = 0;
     const prepare = DatabaseSync.prototype.prepare;
     const queueObserver = vi
       .spyOn(DatabaseSync.prototype, "prepare")
       .mockImplementation(function (this: DatabaseSync, sql) {
         const statement = prepare.call(this, sql);
+        if (this === dispatch && sql.startsWith("UPDATE managed_commands SET phase='dispatched'")) {
+          const run = statement.run.bind(statement);
+          statement.run = (...args: Parameters<typeof run>) => {
+            const result = run(...args);
+            marks += Number(result.changes);
+            if (afterMark) ageNow();
+            return result;
+          };
+        }
         if (
           queue &&
           sql === "SELECT 1 FROM managed_commands WHERE request_id=?" &&
@@ -125,6 +167,22 @@ export async function expectAcpWorkerLifetime(
             return result;
           };
         }
+        if (
+          nativeDeadline &&
+          commits === 1 &&
+          sql === "SELECT record FROM orchestration_leads WHERE session_id=?"
+        ) {
+          const get = statement.get.bind(statement);
+          statement.get = (...args: Parameters<typeof get>) => {
+            const result = get(...args);
+            if (new Error().stack?.includes("assertEffectSources")) {
+              finalAssignmentReads++;
+              monotonic = startedAt + (nativeExpired ? 10_000 : 9_999);
+              ageNow();
+            }
+            return result;
+          };
+        }
         return statement;
       });
 
@@ -135,15 +193,31 @@ export async function expectAcpWorkerLifetime(
       provider.mockRestore();
     });
     const active = age === 35_000;
-    const awaitingCompletion = active && !queue && context.requiresNativeCompletion;
+    const accepted = active && !unconfirmed && !nativeExpired;
+    const outcome = unconfirmed ? "unknown" : accepted ? "accepted" : "not-dispatched";
+    const awaitingCompletion = accepted && !queue && context.requiresNativeCompletion;
+    const checksDispatch =
+      afterCommit || afterMark || nativeDeadline || boundary === "dispatch write lock";
+    const reason = unconfirmed
+      ? "control-outcome-unconfirmed"
+      : nativeExpired
+        ? "operation_busy"
+        : "lead-unavailable";
     expect(authorityChecks).toBe(1);
-    expect(commits).toBe(boundary === "dispatch commit" ? 1 : 0);
+    expect.soft(!!dispatch).toBe(checksDispatch);
+    expect
+      .soft(marks)
+      .toBe(checksDispatch && (active || boundary !== "dispatch write lock") ? 1 : 0);
+    expect.soft(commits).toBe(afterCommit || (checksDispatch && active) ? 1 : 0);
+    if (boundary !== "dispatch write lock" || active)
+      expect.soft(rollbacks).toBe(!active && afterMark ? 1 : 0);
     if (queue) expect(lookups).toBe(1);
+    if (nativeDeadline) expect(finalAssignmentReads).toBe(1);
     expect.soft(result).toMatchObject({
       operation: queue ? "queue-add" : "send",
-      accepted: active,
-      controlOutcome: active ? "accepted" : "not-dispatched",
-      ...(!active && { reason: "lead-unavailable" }),
+      accepted,
+      controlOutcome: outcome,
+      ...(!accepted && { reason }),
     });
     expect.soft((await terminal.manage("bridge-status")).connected).toBe(active);
     expect
@@ -151,24 +225,35 @@ export async function expectAcpWorkerLifetime(
       .toMatchObject({
         requestId: result.requestId,
         sessionId: workerSessionId,
-        status: awaitingCompletion ? "unknown" : active ? "accepted" : "not-dispatched",
-        ...(!active && { ack: { reason: "lead-unavailable" } }),
+        status: awaitingCompletion ? "unknown" : outcome,
+        ...(!accepted && !unconfirmed && { ack: { reason } }),
       });
-    if (awaitingCompletion)
-      expect(
-        withManagedLedgerReader(dataDir, (db) =>
-          db
-            .prepare(
-              "SELECT phase,settlement_state,json_extract(result,'$.accepted') AS accepted,json_extract(result,'$.completed') AS completed FROM managed_commands WHERE request_id=?",
-            )
-            .get(result.requestId),
-        ),
-      ).toMatchObject({
-        phase: "resolved",
-        settlement_state: "withheld",
-        accepted: 1,
-        completed: 0,
-      });
+    if (!queue && (context.requiresNativeCompletion || unconfirmed)) {
+      const evidence = unconfirmed
+        ? {
+            phase: unconfirmedCommit ? "resolved" : "prepared",
+            ledger_row_state: "resolved",
+            preservation_state: "unknown-unproven",
+            settlement_state: "withheld",
+          }
+        : accepted
+          ? { phase: "resolved", settlement_state: "withheld", accepted: 1, completed: 0 }
+          : { phase: "resolved", settlement_state: "rejected", accepted: 0, completed: 0 };
+      expect
+        .soft(
+          withManagedLedgerReader(dataDir, (db) =>
+            db
+              .prepare(
+                `SELECT phase,ledger_row_state,preservation_state,settlement_state,
+             json_extract(result,'$.accepted') AS accepted,
+             json_extract(result,'$.completed') AS completed
+             FROM managed_commands WHERE request_id=?`,
+              )
+              .get(result.requestId),
+          ),
+        )
+        .toMatchObject(evidence);
+    }
     expect
       .soft(
         withManagedLedgerReader(dataDir, (db) =>
@@ -178,9 +263,9 @@ export async function expectAcpWorkerLifetime(
         ),
       )
       .toMatchObject(
-        active
+        accepted
           ? { status: queue ? "queued" : "sent", reason: null }
-          : { status: "not-dispatched", reason: "lead-unavailable" },
+          : { status: outcome, reason },
       );
     if (queue) {
       const queued = withManagedLedgerReader(dataDir, (db) =>
@@ -201,8 +286,13 @@ export async function expectAcpWorkerLifetime(
       );
       expect(queued).toHaveLength(active ? 1 : 0);
     }
-    expect(delivered(text)).toBe(active && !queue ? 1 : 0);
+    expect(delivered(text)).toBe(accepted && !queue ? 1 : 0);
+    if (!accepted && !queue && !unconfirmed && context.requiresNativeCompletion)
+      expect(await web.projectAgentWorkerSendLive(workerSessionId)).toMatchObject({
+        status: "idle",
+      });
   } finally {
+    nativeClock?.mockRestore();
     clock.mockRestore();
     for (const cleanup of cleanups.reverse()) await cleanup();
   }

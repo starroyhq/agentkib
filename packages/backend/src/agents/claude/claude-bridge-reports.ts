@@ -544,23 +544,48 @@ export class ClaudeBridgeReportStore {
     queue: QueuedReport[],
     candidates: QueuedReport[],
     nativeOffers?: Map<string, number>,
+    onProvisional?: (undo: () => void) => void,
   ): Array<Pick<QueuedReport, "id" | "text" | "independent">> {
     const now = Date.now();
     const offered = candidates
       .filter(({ id, protectedOffer }) => !protectedOffer && (nativeOffers?.get(id) ?? 0) <= now)
       .slice(0, 4);
+    if (!offered.length) return [];
+    const ids = new Set(offered.map(({ id }) => id));
+    const originals = new Map<QueuedReport, QueuedReport>();
     if (offered.some((report) => !report.offered)) {
-      const ids = new Set(offered.map(({ id }) => id));
       this.saveQueue(
         bindingId,
-        queue.map((report) =>
-          ids.has(report.id)
-            ? { ...report, offered: true, ...(nativeOffers && { nativeReceipt: true }) }
-            : report,
-        ),
+        queue.map((report) => {
+          if (!ids.has(report.id)) return report;
+          const marked: QueuedReport = {
+            ...report,
+            offered: true,
+            ...(nativeOffers && { nativeReceipt: true }),
+          };
+          originals.set(marked, report);
+          return marked;
+        }),
       );
     }
-    for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
+    const retryAt = now + NATIVE_REPORT_RETRY_MS;
+    const previous = offered.map(({ id }) => [id, nativeOffers?.get(id)] as const);
+    for (const { id } of offered) nativeOffers?.set(id, retryAt);
+    onProvisional?.(() => {
+      // The body never entered the response primitive. Keep all earlier delivery evidence.
+      for (const [id, retry] of previous) {
+        if (nativeOffers?.get(id) !== retryAt) continue;
+        if (retry === undefined) nativeOffers.delete(id);
+        else nativeOffers.set(id, retry);
+      }
+      if (!originals.size) return;
+      const latest = this.queue(bindingId);
+      if (latest.some((report) => originals.has(report)))
+        this.saveQueue(
+          bindingId,
+          latest.map((report) => originals.get(report) ?? report),
+        );
+    });
     return offered.map(({ id, text, independent }) => ({
       id,
       text,

@@ -7174,7 +7174,7 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
 });
 
 describe("DeepSeek Harness sessions as Project Agents", () => {
-  it.each([45_000, 45_001])(
+  it.each([35_000, 35_001])(
     "keeps DSH source authority through Worker registration at %i ms",
     async (age) => {
       const sessionId = "ak-session-a";
@@ -7215,7 +7215,7 @@ describe("DeepSeek Harness sessions as Project Agents", () => {
           input: { worker: "worker-1", text: "Check the originating DSH lease" },
         });
         expect(locks).toHaveBeenCalledTimes(1);
-        const active = age === 45_000;
+        const active = age === 35_000;
         expect
           .soft(JSON.parse(reply.text))
           .toMatchObject(

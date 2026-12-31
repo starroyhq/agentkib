@@ -1,5 +1,5 @@
 import type { EffectSourceCheck } from "../../managed/effect-permission";
-import { stageEffectPermission } from "../../managed/managed-write-epoch";
+import { applyManagedEffect } from "../../managed/managed-write-epoch";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -215,28 +215,32 @@ export class CodexOwnerWait {
     };
     const stored = this.#withTable(true, (db) =>
       this.#writeAdmission(db, request.sessionId, beforeAccept, () => {
-        const inserted = db
-          .prepare(
-            "INSERT OR IGNORE INTO codex_owner_wait(session_id, request_id, device_id, boot_id, entry) SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM codex_owner_wait) < ?",
-          )
-          .run(
+        const insert = db.prepare(
+          "INSERT OR IGNORE INTO codex_owner_wait(session_id, request_id, device_id, boot_id, entry) SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM codex_owner_wait) < ?",
+        );
+        const deviceId = request.deviceId ?? "";
+        const bootId = this.deps.bootId;
+        const record = JSON.stringify(entry);
+        return () => {
+          const inserted = insert.run(
             request.sessionId,
             request.requestId,
-            request.deviceId ?? "",
-            this.deps.bootId,
-            JSON.stringify(entry),
+            deviceId,
+            bootId,
+            record,
             MAX_SESSIONS,
           );
-        if (inserted.changes === 1)
-          finishControlReceiptInTransaction(db, {
-            requestId: request.requestId,
-            sessionId: request.sessionId,
-            fingerprint,
-            deviceId: request.deviceId ?? "",
-            evidence,
-            result,
-          });
-        return inserted.changes === 1;
+          if (inserted.changes === 1)
+            finishControlReceiptInTransaction(db, {
+              requestId: request.requestId,
+              sessionId: request.sessionId,
+              fingerprint,
+              deviceId,
+              evidence,
+              result,
+            });
+          return inserted.changes === 1;
+        };
       }),
     );
     if (!stored) return;
@@ -287,23 +291,16 @@ export class CodexOwnerWait {
       restrictNativePolicy: entry.restrictNativePolicy || restrictNativePolicy,
     };
     const saved = this.#withTable(false, (db) =>
-      this.#writeAdmission(
-        db,
-        request.sessionId,
-        beforeResume,
-        () =>
-          db
-            .prepare(
-              "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-            )
-            .run(
-              this.deps.bootId,
-              JSON.stringify(resumed),
-              request.sessionId,
-              request.requestId,
-              bootId,
-            ).changes === 1,
-      ),
+      this.#writeAdmission(db, request.sessionId, beforeResume, () => {
+        const update = db.prepare(
+          "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
+        );
+        const nextBootId = this.deps.bootId;
+        const record = JSON.stringify(resumed);
+        return () =>
+          update.run(nextBootId, record, request.sessionId, request.requestId, bootId).changes ===
+          1;
+      }),
     );
     if (!saved) return false;
     this.#arm(resumed, POLL_MS);
@@ -601,13 +598,12 @@ export class CodexOwnerWait {
     db: DatabaseSync,
     sessionId: string,
     assertCaller: EffectSourceCheck | undefined,
-    write: () => boolean,
+    prepare: () => () => boolean,
   ): boolean {
     beginManagedLedgerWrite(db);
     try {
-      // SQLite can block on a competing writer after the caller was first checked.
-      if (assertCaller) stageEffectPermission(db, assertCaller);
-      const changed = write();
+      const write = prepare();
+      const changed = applyManagedEffect(db, assertCaller, write);
       commitReadDeliveryFacts(
         db,
         this.deps.dataDir,

@@ -92,7 +92,7 @@ import { bridgeWorkerReadReply } from "../../orchestration/worker-read-delivery"
 import {
   callDshProjectAgent,
   dshHeartbeat,
-  dshSourceFresh,
+  DshLeadSourceContinuity,
   type DshProjectAgentBridge,
 } from "./dsh-project-agent-bridge";
 import type { UsageLimitView } from "../../usage-limit";
@@ -797,6 +797,7 @@ type DshSessionScope = {
 export class DshBridge {
   readonly root: string;
   #runtimes = new Map<string, Runtime>();
+  #leadSources = new DshLeadSourceContinuity();
   #catalog = new Map<string, CatalogRow>();
   #sideSessions = new Set<string>();
   #localTurns = new Map<
@@ -1816,6 +1817,7 @@ export class DshBridge {
   }
   #drop(runtime: Runtime): void {
     if (!this.#runtimes.delete(runtime.token)) return;
+    this.#leadSources.changed();
     runtime.waiting?.();
     for (const waiter of runtime.commands.values()) {
       clearTimeout(waiter.timer);
@@ -1968,6 +1970,7 @@ export class DshBridge {
       if (previous?.status === "running" || previous?.activity === "compacting")
         refreshContext.add(state.sessionId);
     }
+    this.#leadSources.changed();
     if (runtime.managed && queueChanged.size) this.#queueSampling.reset();
     if (report.interactions) {
       const next = new Map(
@@ -4743,7 +4746,7 @@ export class DshBridge {
   #runtimeFor(token: string, refresh = true): Runtime {
     const runtime = this.#runtimes.get(token);
     if (!runtime) throw new BridgeHttpError(401, "unknown-runtime");
-    if (refresh) Object.assign(runtime, dshHeartbeat());
+    if (refresh) this.#leadSources.renew(runtime);
     return runtime;
   }
 
@@ -4871,7 +4874,7 @@ export class DshBridge {
             runtime,
             response,
             () => {
-              Object.assign(runtime, dshHeartbeat());
+              this.#leadSources.renew(runtime);
               return this.#leads(runtime);
             },
             () => this.#runtimes.get(runtime.token) === runtime,
@@ -4886,18 +4889,20 @@ export class DshBridge {
           if (!lead || runtime.services.leadTools !== true)
             throw new BridgeHttpError(409, "dsh-bridge-feature-unavailable");
           const target = this.#catalog.get(sessionId);
-          const here = runtime.summaries.has(sessionId) || runtime.states.has(sessionId);
-          if (!target || !here || runtime.services.sessionController !== true)
-            throw new BridgeHttpError(403, "not-a-project-agent");
+          if (!target) throw new BridgeHttpError(403, "not-a-project-agent");
           const id = this.options.sessionId(sessionId);
           const originalCwd = target.cwd;
           const workspace = this.options.workspaceFor(originalCwd);
+          const owns = () =>
+            runtime.services.leadTools === true &&
+            runtime.services.sessionController === true &&
+            this.#catalog.get(sessionId)?.cwd === originalCwd &&
+            this.#controlRuntime(sessionId, true) === runtime;
           const prepare = () => {
             const scope = this.#catalog.get(sessionId);
             const current = scope && this.options.workspaceFor(scope.cwd);
             const scopedId = this.options.sessionId(sessionId);
             const registeredLead = lead.registered?.(id) ?? lead.sessions().includes(id);
-            const controller = this.#state(sessionId, true).runtime;
             return !(
               this.#closed ||
               response.destroyed ||
@@ -4906,9 +4911,8 @@ export class DshBridge {
               current?.path !== workspace?.path ||
               scopedId !== id ||
               !registeredLead ||
-              runtime.services.leadTools !== true ||
-              runtime.services.sessionController !== true ||
-              controller !== runtime
+              !owns() ||
+              this.#state(sessionId, true).runtime !== runtime
             );
           };
           if (
@@ -4919,13 +4923,10 @@ export class DshBridge {
             // The plugin's debounced loading report may still be in flight.
             await delay(350);
           if (!prepare()) throw new BridgeHttpError(403, "not-a-project-agent");
-          Object.assign(runtime, dshHeartbeat());
-          const answer = await callDshProjectAgent(lead, id, call, response, {
-            prepare,
-            current: (clock) =>
-              this.#runtimes.get(call.token) === runtime &&
-              dshSourceFresh(runtime, OFFLINE_MS, clock),
-          });
+          this.#leadSources.renew(runtime);
+          const answer = await this.#leadSources.use(runtime, owns, prepare, (source) =>
+            callDshProjectAgent(lead, id, call, response, source),
+          );
           if (workerToolReadOnly(call.name, call.input)) {
             this.#runtimeFor(call.token, false);
             if (!prepare()) throw new BridgeHttpError(403, "not-a-project-agent");

@@ -90,6 +90,58 @@ export function canOfferClaudeBridgeCommand(
   );
 }
 
+function writeClaudePoll(
+  response: ServerResponse,
+  value: object,
+  current: (clock?: EffectClock) => boolean,
+  source?: EffectSourceCheck,
+  handedOff?: () => void,
+): void {
+  const body = JSON.stringify(value);
+  if (response.destroyed || response.writableEnded)
+    throw new ClaudeUndispatchedError("not-dispatched");
+  response.statusCode = 200;
+  response.setHeader("content-type", "application/json");
+  response.setHeader("cache-control", "no-store");
+  const target = (clock?: EffectClock) => {
+    if (response.destroyed || response.writableEnded)
+      throw new ClaudeUndispatchedError("not-dispatched");
+    if (!current(clock)) throw new ClaudeUndispatchedError("bridge-lease-expired");
+  };
+  assertEffectSources(source ? [source, target] : [target]);
+  try {
+    response.end(body);
+  } finally {
+    handedOff?.();
+  }
+}
+
+export function replyClaudeBridgePoll(
+  response: ServerResponse,
+  current: (clock?: EffectClock) => boolean,
+  reply: (status: number, value: unknown) => void,
+) {
+  let undoOffer: (() => void) | undefined;
+  const send = (value: object) => {
+    let entered = false;
+    try {
+      writeClaudePoll(response, value, current, undefined, () => {
+        entered = true;
+      });
+    } catch (error) {
+      if (entered || !(error instanceof ClaudeUndispatchedError)) throw error;
+      undoOffer?.();
+      reply(409, { error: "bridge-lease-expired" });
+    }
+  };
+  return {
+    send,
+    provisional(undo: () => void) {
+      undoOffer = undo;
+    },
+  };
+}
+
 export function offerClaudeBridgeCommand(
   pending: PendingBridgeCommand,
   connection: Pick<Connection, "pending" | "workerStarts">,
@@ -108,23 +160,11 @@ export function offerClaudeBridgeCommand(
         : undefined;
     if (!source) pending.beforeDispatch?.();
     pending.receipt.dispatch(source);
-    const body = JSON.stringify({ commands: [pending.command], ...offered });
-    if (response.destroyed || response.writableEnded)
-      throw new ClaudeUndispatchedError("not-dispatched");
-    response.statusCode = 200;
-    response.setHeader("content-type", "application/json");
-    response.setHeader("cache-control", "no-store");
-    const target = (clock?: EffectClock) => {
-      if (!current(clock)) throw new ClaudeUndispatchedError("bridge-lease-expired");
-    };
-    assertEffectSources(source ? [source, target] : [target]);
-    try {
-      response.end(body);
-    } finally {
+    writeClaudePoll(response, { commands: [pending.command], ...offered }, current, source, () => {
       pending.delivered = true;
       traceClaudeBridgeDelivery(pending, "offered");
       connection.workerStarts.remember(pending.command);
-    }
+    });
     return true;
   } catch (error) {
     if (pending.delivered) throw error;

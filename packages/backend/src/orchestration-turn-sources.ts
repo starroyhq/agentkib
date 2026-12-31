@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { EffectSourceCheck } from "./managed/effect-permission";
+import { applyManagedEffect } from "./managed/managed-write-epoch";
 import type { Lane } from "./orchestration-registry";
 
 export const WORKER_TURN_SOURCES_TABLES = `
@@ -82,13 +84,15 @@ export function rememberWorkerTask(
   laneId: string,
   requestId: string,
   source: WorkerTaskSource["source"],
+  assertSource?: EffectSourceCheck,
 ): boolean {
-  return Boolean(
-    database
-      .prepare(
-        "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
-      )
-      .run(leadId, laneId, requestId, source).changes,
+  const insert = database.prepare(
+    "INSERT OR IGNORE INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,?)",
+  );
+  return applyManagedEffect(
+    database,
+    assertSource,
+    () => insert.run(leadId, laneId, requestId, source).changes === 1,
   );
 }
 

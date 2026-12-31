@@ -279,6 +279,16 @@ export function stageEffectPermission(
   state.effects.push({ survives, source, prepare });
 }
 
+/** Run a prepared statement only after checking its source. Root commit checks it again. */
+export function applyManagedEffect<T>(
+  database: DatabaseSync,
+  source: EffectSourceCheck | undefined,
+  apply: () => T,
+): T {
+  if (source) stageEffectPermission(database, source);
+  return apply();
+}
+
 export function hasStagedEffectPermissions(database: DatabaseSync): boolean {
   return (connections.get(database)?.effects.length ?? 0) > 0;
 }

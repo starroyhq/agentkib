@@ -284,7 +284,7 @@ export async function executeControl(
     record.controlStarted = true;
     if (!dispatched)
       commitAcpPromptDispatch(
-        () => dispatchManagedCommand(context.host.dataDir, request.requestId, promptSource),
+        (check) => dispatchManagedCommand(context.host.dataDir, request.requestId, check),
         promptSource,
       );
     dispatched = true;

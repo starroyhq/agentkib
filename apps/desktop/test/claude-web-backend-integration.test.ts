@@ -38,6 +38,7 @@ import {
   SCOPE_CHANGED_NOTIFICATION,
   sessionProviderCapabilities,
   type ScopeStamp,
+  type DshBridgeServices,
 } from "@agentkib/runtime-protocol";
 import {
   createConversationStore,
@@ -45,7 +46,7 @@ import {
   type ConversationItem,
   type SessionStreamEvent,
 } from "@agentkib/conversation-state";
-import { post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
+import { callLeadTool, post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
@@ -4416,10 +4417,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it.skipIf(process.platform !== "darwin").each([
       ["review", "at the deadline"],
       ["review", "after acquiring the writer"],
+      ["review", "after preparing the statement"],
       ["review", "after staging the row"],
       ["review", "after committing the row"],
       ["send", "at the deadline"],
       ["send", "after acquiring the writer"],
+      ["send", "after preparing the statement"],
       ["send", "after staging the row"],
       ["send", "after committing the row"],
       ["send", "while recording dispatch history"],
@@ -4511,6 +4514,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           },
         );
 
+        const afterPrepare = stage === "after preparing the statement";
+        let prepared = 0;
+        const prepare = DatabaseSync.prototype.prepare;
+        vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+          function (this: DatabaseSync, sql) {
+            const statement = prepare.call(this, sql);
+            if (writing && sql.startsWith(`${insert} ${table}`)) {
+              prepared++;
+              if (afterPrepare) expired();
+            }
+            return statement;
+          },
+        );
+
         const run = StatementSync.prototype.run;
         vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
           this: StatementSync,
@@ -4562,7 +4579,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         else await call();
 
         expect(acquired).toBe(1);
-        expect.soft(inserted).toBe(stage === "after acquiring the writer" ? 0 : 1);
+        if (stage !== "after acquiring the writer") expect(prepared).toBe(1);
+        expect.soft(inserted).toBe(stage === "after acquiring the writer" || afterPrepare ? 0 : 1);
         expect.soft(historyRows).toBe(duringHistory ? 1 : 0);
         expect.soft(committedCounts).toEqual(atDeadline || afterCommit || duringHistory ? [1] : []);
         expect.soft(withManagedLedgerReader(data, rowCount)).toBe(accepted ? 1 : 0);
@@ -4582,33 +4600,46 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
-    it
-      .skipIf(process.platform !== "darwin")
-      .each(
-        [false, true].flatMap((reports) =>
-          (
-            [
-              "ends",
-              "pauses before return",
-              "pauses after recovery",
-              "ends a newer cycle",
-              "reconnects",
-              reports ? "reconnects before delivery" : "expires before commit",
-              ...(reports
-                ? [
-                    "replays at deadline",
-                    "expires during replay",
-                    "publishes at deadline",
-                    "expires before publish",
-                  ]
-                : []),
-              ...(!reports ? ["retries after a busy write"] : []),
-            ] as const
-          ).map((order) => ({ reports, order })),
-        ),
-      )(
-      "keeps terminal quota recovery tied to its cycle ($order, reports=$reports)",
-      async ({ reports, order }) => {
+    it.skipIf(process.platform !== "darwin").each([
+      ...[false, true].flatMap((reports) =>
+        (
+          [
+            "ends",
+            "pauses before return",
+            "pauses after recovery",
+            "ends a newer cycle",
+            "reconnects",
+            reports ? "reconnects before delivery" : "expires before commit",
+            ...(reports
+              ? [
+                  "replays at deadline",
+                  "expires during replay",
+                  "publishes at deadline",
+                  "expires before publish",
+                ]
+              : []),
+            ...(!reports ? ["retries after a busy write"] : []),
+          ] as const
+        ).map((order) => ({
+          reports,
+          order,
+          deliveryAt: undefined,
+          deliveryStage: undefined,
+          pollCase: "",
+        })),
+      ),
+      ...(["offer preparation", "response serialization"] as const).flatMap((deliveryStage) =>
+        [35_000, 35_001].map((deliveryAt) => ({
+          reports: true,
+          order: "ends" as const,
+          deliveryAt,
+          deliveryStage,
+          pollCase: ` at ${deliveryStage} age ${deliveryAt}`,
+        })),
+      ),
+    ])(
+      "keeps terminal quota recovery tied to its cycle ($order, reports=$reports)$pollCase",
+      async ({ reports, order, deliveryAt, deliveryStage }) => {
         const { sessionId, nativeId } = await terminalSession();
         const worker = await create();
         const terminal = await connectTerminal(sessionId, nativeId);
@@ -4920,6 +4951,67 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(read().records?.some(({ outcome }) => outcome === "usage-limit-reset")).toBe(
             false,
           );
+        }
+        if (deliveryAt !== undefined) {
+          const now = Date.now();
+          const deliveryClock = vi.spyOn(Date, "now").mockReturnValue(now);
+          const stringify = JSON.stringify;
+          let original: { id: string; text: string } | undefined;
+          let checkOffer: (() => unknown) | undefined;
+          let assembled = 0;
+          const offer = ClaudeBridgeReportStore.prototype.offer;
+          const preparation = vi
+            .spyOn(ClaudeBridgeReportStore.prototype, "offer")
+            .mockImplementation(function (this: ClaudeBridgeReportStore, ...args) {
+              const result = offer.apply(this, args);
+              const report = result.find(({ text }) => text.includes("Offline response"));
+              if (report) {
+                checkOffer = () => this.queue(args[0]).find(({ id }) => id === report.id)?.offered;
+                if (deliveryStage === "offer preparation")
+                  deliveryClock.mockReturnValue(now + deliveryAt);
+              }
+              return result;
+            });
+          const serialize = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+            const result = Reflect.apply(stringify, JSON, [value, ...args]) as string;
+            const report = value?.lead?.reports?.find((item: { text: string }) =>
+              item.text.includes("Offline response"),
+            );
+            if (Array.isArray(value?.commands) && report) {
+              assembled++;
+              original = report;
+              if (deliveryStage === "response serialization")
+                deliveryClock.mockReturnValue(now + deliveryAt);
+            }
+            return result;
+          });
+          try {
+            const response = await poll(false);
+            expect(assembled).toBe(1);
+            expect(original).toBeDefined();
+            expect(checkOffer).toBeTypeOf("function");
+            expect(response.body.commands ?? []).toEqual([]);
+            if (deliveryAt === 35_000) {
+              expect(response.status).toBe(200);
+              expect(offered(response)).toEqual([original]);
+              expect(checkOffer?.()).toBe(true);
+            } else {
+              expect(response.status).toBe(409);
+              expect(response.body.error).toBe("bridge-lease-expired");
+              expect(offered(response)).toEqual([]);
+              expect(checkOffer?.()).toBeUndefined();
+            }
+          } finally {
+            serialize.mockRestore();
+            preparation.mockRestore();
+            deliveryClock.mockRestore();
+          }
+          if (deliveryAt === 35_001) {
+            await terminal.reconnect();
+            expect(offered(await poll(false))).toEqual([original]);
+          }
+          expect(nativeUserInputs()).toEqual(["Offline Worker task"]);
+          return;
         }
         if (shouldResume || order === "reconnects") delivered = offered(await poll(false));
         if (reports && (shouldResume || order === "pauses after recovery")) {
@@ -5290,7 +5382,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    async function registerDshWorker(start: number, running: boolean, idlePrompt = false) {
+    function dshTestClient() {
       const discovery = JSON.parse(
         readFileSync(
           join(environment.HOME!, ".agentkib", "dsh-bridge", "discovery-v1.json"),
@@ -5299,57 +5391,295 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const post = (route: string, body: object) =>
         postDshBridge(discovery.socketPath, route, body);
-      const { token } = await post(DSH_BRIDGE_PATHS.register, {
-        key: discovery.key,
-        protocol: DSH_BRIDGE_PROTOCOL,
-        pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
-        dshVersion: "0.2.3-alpha.3",
-        runtimeId: randomUUID(),
-        pid: process.pid,
-        services: {
-          sessionController: true,
-          sessionQuery: true,
-          approvals: true,
-          questions: true,
-          ...(idlePrompt && { idlePrompt: true }),
-        },
-      });
+      const services = {
+        sessionController: true,
+        sessionQuery: true,
+        approvals: true,
+        questions: true,
+      };
+      const register = async (runtimeId = randomUUID(), options?: Partial<DshBridgeServices>) => {
+        const { token } = await post(DSH_BRIDGE_PATHS.register, {
+          key: discovery.key,
+          protocol: DSH_BRIDGE_PROTOCOL,
+          pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
+          dshVersion: "0.2.3-alpha.3",
+          runtimeId,
+          pid: process.pid,
+          services: { ...services, ...options },
+        });
+        return token as string;
+      };
+      const report = (
+        token: string,
+        sessionId: string,
+        now: number,
+        running: boolean,
+        live = true,
+      ) =>
+        post(DSH_BRIDGE_PATHS.report, {
+          token,
+          sessions: [
+            {
+              sessionId,
+              cwd: workspace,
+              title: "DSH conversation",
+              updatedAt: now,
+              running,
+              live,
+              blank: false,
+              parentSessionId: null,
+              origin: null,
+            },
+          ],
+          states: [
+            {
+              sessionId,
+              live,
+              status: running ? "running" : "idle",
+              turn: running ? 1 : null,
+              cursor: -1,
+              queue: [],
+              streamText: "",
+              streamTruncated: false,
+              pending: 0,
+            },
+          ],
+        });
+      return { socketPath: discovery.socketPath as string, post, register, report, services };
+    }
+
+    async function registerDshWorker(start: number, running: boolean, idlePrompt = false) {
+      const { post, register, report } = dshTestClient();
+      const token = await register(undefined, idlePrompt ? { idlePrompt: true } : undefined);
       const target = "native-dsh-worker";
-      await post(DSH_BRIDGE_PATHS.report, {
-        token,
-        sessions: [
-          {
-            sessionId: target,
-            cwd: workspace,
-            title: "DSH Worker",
-            updatedAt: start,
-            running,
-            live: true,
-            blank: false,
-            parentSessionId: null,
-            origin: null,
-          },
-        ],
-        states: [
-          {
-            sessionId: target,
-            live: true,
-            status: running ? "running" : "idle",
-            turn: running ? 1 : null,
-            cursor: -1,
-            queue: [],
-            streamText: "",
-            streamTruncated: false,
-            pending: 0,
-          },
-        ],
-      });
+      await report(token, target, start, running);
       const store = new BackendStore(join(data, "agentkib.db"));
       const worker = store.sessions.id("deepseek-harness", target);
       store.close();
       if (!worker) throw new Error("Missing DSH Worker session");
       return { worker, target, token, post };
     }
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([
+        "stable",
+        "unrelated session",
+        "35-second boundary",
+        "35-second expiry",
+        "45-second presence boundary",
+        "45-second presence expiry",
+        "timely heartbeat",
+        "late heartbeat",
+        "late heartbeat after visible offline",
+        "session unloaded",
+        "session reloaded",
+        "different controller",
+        "original controller restored",
+        "ambiguity resolved",
+        "runtime replaced",
+        "lead tools restored",
+      ] as const)(
+      "preserves the original DSH caller through Worker supervision ($0)",
+      async (change) => {
+        writeFileSync(join(data, "preferences.json"), '{"session_index_enabled":true}');
+        const worker = await create();
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const { socketPath, post, register, report, services } = dshTestClient();
+        const native = "dsh-project-agent";
+        const runtimeId = randomUUID();
+        const capabilities = { ...services, leadTools: true };
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const workerLive = ClaudeSessionProvider.prototype.workerLive;
+        const wait = vi
+          .spyOn(ClaudeSessionProvider.prototype, "workerLive")
+          .mockImplementation(async function (this: ClaudeSessionProvider, ...args) {
+            if (args[0] === worker && args[1] === "send") {
+              entered.resolve();
+              await release.promise;
+            }
+            return workerLive.apply(this, args);
+          });
+        const control = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+        const controls = () =>
+          control.mock.calls.filter(
+            ([request]) => request.sessionId === worker && request.operation === "send",
+          );
+        try {
+          const first = await register(runtimeId, capabilities);
+          const setLive = (token: string, live: boolean, sessionId = native) =>
+            report(token, sessionId, start, live, live);
+          await setLive(first, true);
+          const store = new BackendStore(join(data, "agentkib.db"));
+          const lead = store.sessions.id("deepseek-harness", native);
+          store.close();
+          if (!lead) throw new Error("Missing indexed DSH Lead");
+          const local = (operation: string, input: object = {}) =>
+            rpc("claude.managed", {
+              operation,
+              sessionId: lead,
+              deviceId: "agentkib-local-owner",
+              ...input,
+            });
+          expect(await local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId: lead, paused: false },
+          });
+          const readDispatches = () =>
+            withManagedLedgerReader(data, (db) => {
+              const exists = db
+                .prepare(
+                  "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'",
+                )
+                .get();
+              if (!exists) return [];
+              return db
+                .prepare("SELECT request_id,status,reason FROM worker_dispatches WHERE worker_id=?")
+                .all(worker);
+            }) ?? [];
+          const issue = async (text: string) => {
+            const reply = await callLeadTool(
+              { socketPath, token: first },
+              DSH_BRIDGE_PATHS.leadCall,
+              {
+                sessionId: native,
+                name: "worker_send",
+                input: { worker: "worker-1", text },
+              },
+            ).catch((error: unknown) => {
+              if (!(error instanceof Error)) throw error;
+              return error.message;
+            });
+            return JSON.parse(reply);
+          };
+          const before = nativeUserInputs();
+          expect(readDispatches()).toEqual([]);
+          const text = "DSH delegation started before the controller changes";
+          const action = issue(text);
+          await expect(
+            Promise.race([entered.promise.then(() => "supervision"), action]),
+          ).resolves.toBe("supervision");
+          expect(readDispatches()).toEqual([]);
+          expect(controls()).toHaveLength(0);
+          const heartbeat = () =>
+            post(DSH_BRIDGE_PATHS.report, { token: first, services: capabilities });
+          const online = async () => (await local("dsh-bridge-status")).runtimes.length;
+          switch (change) {
+            case "35-second boundary":
+            case "35-second expiry":
+              clock.mockReturnValue(start + (change === "35-second boundary" ? 35_000 : 35_001));
+              expect(await online()).toBe(1);
+              break;
+            case "45-second presence boundary":
+            case "45-second presence expiry":
+              clock.mockReturnValue(
+                start + (change === "45-second presence boundary" ? 45_000 : 45_001),
+              );
+              expect(await online()).toBe(change === "45-second presence boundary" ? 1 : 0);
+              break;
+            case "timely heartbeat":
+              clock.mockReturnValue(start + 29_000);
+              await heartbeat();
+              clock.mockReturnValue(start + 46_000);
+              break;
+            case "late heartbeat":
+              clock.mockReturnValue(start + 35_001);
+              await heartbeat();
+              break;
+            case "late heartbeat after visible offline":
+              clock.mockReturnValue(start + 45_001);
+              expect(await online()).toBe(0);
+              await heartbeat();
+              expect(await online()).toBe(1);
+              break;
+            case "session unloaded":
+              await setLive(first, false);
+              break;
+            case "session reloaded":
+              await setLive(first, false);
+              await setLive(first, true);
+              break;
+            case "different controller":
+            case "original controller restored":
+            case "ambiguity resolved":
+            case "unrelated session": {
+              if (change === "different controller" || change === "original controller restored")
+                await setLive(first, false);
+              const second = await register(undefined, capabilities);
+              await setLive(second, true, change === "unrelated session" ? "unrelated" : native);
+              if (change === "ambiguity resolved") {
+                await expect(
+                  post(DSH_BRIDGE_PATHS.leadCall, {
+                    token: first,
+                    sessionId: native,
+                    name: "worker_list",
+                    input: {},
+                  }),
+                ).rejects.toMatchObject({ status: 403, code: "not-a-project-agent" });
+              }
+              if (change === "ambiguity resolved" || change === "original controller restored")
+                await setLive(second, false);
+              if (change === "original controller restored") await setLive(first, true);
+              break;
+            }
+            case "runtime replaced": {
+              const replacement = await register(runtimeId, capabilities);
+              await setLive(replacement, true);
+              break;
+            }
+            case "lead tools restored":
+              await post(DSH_BRIDGE_PATHS.report, {
+                token: first,
+                services: { ...capabilities, leadTools: false },
+              });
+              await heartbeat();
+              break;
+          }
+          release.resolve();
+          const result = await action;
+          const accepted = [
+            "stable",
+            "unrelated session",
+            "35-second boundary",
+            "timely heartbeat",
+          ].includes(change);
+          expect
+            .soft(result)
+            .toMatchObject(
+              accepted
+                ? { accepted: true, controlOutcome: "accepted" }
+                : { accepted: false, controlOutcome: "not-dispatched", reason: "lead-unavailable" },
+            );
+          expect.soft(controls()).toHaveLength(Number(accepted));
+          if (accepted) {
+            await expect.poll(nativeUserInputs).toEqual([...before, text]);
+            expect(readDispatches()).toEqual([
+              { request_id: result.requestId, status: "sent", reason: null },
+            ]);
+          } else {
+            expect.soft(nativeUserInputs()).toEqual(before);
+            expect.soft(readDispatches()).toEqual([]);
+          }
+          if (change === "late heartbeat") {
+            const freshText = "Fresh DSH delegation after the previous source expires";
+            const fresh = await issue(freshText);
+            expect(fresh).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            if (result.requestId) expect(fresh.requestId).not.toBe(result.requestId);
+            await expect.poll(nativeUserInputs).toEqual([...before, freshText]);
+            expect(controls()).toHaveLength(1);
+            expect(readDispatches()).toEqual([
+              { request_id: fresh.requestId, status: "sent", reason: null },
+            ]);
+          }
+        } finally {
+          release.resolve();
+          wait.mockRestore();
+          control.mockRestore();
+          clock.mockRestore();
+        }
+      },
+    );
 
     it.skipIf(process.platform !== "darwin").each([
       { via: "send", age: 35_000 },
@@ -5359,10 +5689,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       { via: "queue", age: 35_000 },
       { via: "queue", age: "after commit" },
       { via: "queue", age: "after packing" },
+      { via: "send", age: "without delegation pause" },
+      { via: "send", age: "after delegation pause" },
+      { via: "queue", age: "without delegation pause" },
+      { via: "queue", age: "after delegation pause" },
+      { via: "send", age: "delegation pause after packing" },
+      { via: "queue", age: "delegation pause after packing" },
     ] as const)(
       "preserves the upstream terminal refusal through DSH $via delivery at $age",
       async ({ via, age }) => {
         const queued = via === "queue";
+        const pauseBeforePoll = age === "after delegation pause";
+        const pauseAfterPacking = age === "delegation pause after packing";
+        const paused = pauseBeforePoll || pauseAfterPacking;
+        const pauseControl = paused || age === "without delegation pause";
+        const refusal = paused ? "delegation-paused" : "lead-unavailable";
         const { sessionId, nativeId } = await terminalSession();
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start);
@@ -5375,9 +5716,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
             lead: { sessionId, paused: false },
           });
+          let orchestration: OrchestrationService | undefined;
+          if (pauseAfterPacking) {
+            const overview = OrchestrationService.prototype.overview;
+            const capture = vi
+              .spyOn(OrchestrationService.prototype, "overview")
+              .mockImplementation(function (this: OrchestrationService, ...args) {
+                if (args[0] === sessionId) orchestration = this;
+                return overview.apply(this, args);
+              });
+            try {
+              expect((await terminal.local("lead-status")).lead).toMatchObject({ paused: false });
+            } finally {
+              capture.mockRestore();
+            }
+            expect(orchestration).toBeInstanceOf(OrchestrationService);
+          }
           const entered = Promise.withResolvers<void>();
           const original = DshBridge.prototype.request;
-          vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
+          const native = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
             this: DshBridge,
             ...args
           ) {
@@ -5397,21 +5754,72 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await expect(
             Promise.race([entered.promise.then(() => "DSH"), pending.then(() => "early reply")]),
           ).resolves.toBe("DSH");
-          const active = age === 35_000;
+          const active = age === 35_000 || age === "without delegation pause";
+          let originalRequestId: string | undefined;
+          if (pauseControl) {
+            const prepared = withManagedLedgerReader(data, (db) =>
+              db
+                .prepare("SELECT request_id,phase FROM managed_commands WHERE session_id=?")
+                .all(worker),
+            );
+            expect(prepared).toEqual([{ request_id: expect.any(String), phase: "prepared" }]);
+            originalRequestId = String(prepared![0].request_id);
+            if (pauseBeforePoll) {
+              await terminal.local("lead-pause");
+              expect((await terminal.local("lead-status")).lead).toMatchObject({
+                paused: true,
+                reason: "user-paused",
+              });
+              const next = await terminal.postRaw("/v1/lead-call", {
+                name: "worker_send",
+                input: { worker: "worker-1", text: "New task while delegation is paused" },
+              });
+              expect(next.status).toBe(200);
+              expect(JSON.parse(next.body.text)).toMatchObject({
+                accepted: false,
+                reason: "delegation-paused",
+              });
+              expect(
+                native.mock.calls.filter(
+                  ([input]) =>
+                    input.sessionId === worker &&
+                    input.operation === (queued ? "queue-add" : "send"),
+                ),
+              ).toHaveLength(1);
+            }
+          }
           const trace =
-            age === "after commit" || (queued && age === 35_000)
-              ? afterDispatchCommit(() => clock.mockReturnValue(start + (active ? 35_000 : 35_001)))
+            age === "after commit" || (queued && age === 35_000) || pauseAfterPacking
+              ? afterDispatchCommit(() => {
+                  if (!pauseAfterPacking) clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                })
               : undefined;
           const stringify = JSON.stringify;
           let packed = 0;
+          let commitsAtPacking: number | undefined;
+          let phaseAtPacking: unknown;
+          let pauseAtPacking: ReturnType<OrchestrationService["pause"]> | undefined;
           const packing =
-            age === "after packing" &&
+            (age === "after packing" || pauseAfterPacking) &&
             vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
               const body = Reflect.apply(stringify, JSON, [value, ...args]);
               const commands = (value as { commands?: unknown[] } | null)?.commands;
               if (Array.isArray(commands) && commands.length && body?.includes(text)) {
                 packed++;
-                clock.mockReturnValue(start + 35_001);
+                if (pauseAfterPacking) {
+                  commitsAtPacking = trace?.commits();
+                  phaseAtPacking = withManagedLedgerReader(
+                    data,
+                    (db) =>
+                      db
+                        .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+                        .get(originalRequestId!)?.phase,
+                  );
+                  if (!orchestration) throw new Error("Missing Project Agent runtime");
+                  pauseAtPacking = orchestration.pause(sessionId);
+                } else {
+                  clock.mockReturnValue(start + 35_001);
+                }
               }
               return body;
             });
@@ -5424,8 +5832,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             trace?.restore();
             if (packing) packing.mockRestore();
           });
-          if (trace) expect(trace.commits()).toBe(1);
+          if (trace && !pauseAfterPacking) expect(trace.commits()).toBe(1);
           if (packing) expect(packed).toBe(1);
+          if (pauseAfterPacking) {
+            expect(commitsAtPacking).toBe(1);
+            expect(phaseAtPacking).toBe("dispatched");
+            expect(pauseAtPacking).toMatchObject({ paused: true, reason: "user-paused" });
+          }
           expect.soft(poll.commands).toHaveLength(active ? 1 : 0);
           if (poll.commands.length) {
             expect(poll.commands[0]).toMatchObject({
@@ -5444,8 +5857,24 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const result = await pending;
           expect(result.status).toBe(200);
           const reply = JSON.parse(result.body.text);
-          if (queued)
-            expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
+          if (queued || pauseControl)
+            expect(await terminal.local("bridge-status")).toMatchObject({
+              connected: pauseControl || active,
+            });
+          if (pauseControl) {
+            expect(reply.requestId).toBe(originalRequestId);
+            const resolved = withManagedLedgerReader(data, (db) =>
+              db
+                .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+                .get(originalRequestId!),
+            );
+            expect(resolved).toEqual({ phase: "resolved" });
+          }
+          if (paused)
+            expect((await terminal.local("lead-status")).lead).toMatchObject({
+              paused: true,
+              reason: "user-paused",
+            });
           if (poll.commands.length) expect(poll.commands[0].requestId).toBe(reply.requestId);
           const receipt = readControlReceipt(data, {
             requestId: reply.requestId,
@@ -5454,7 +5883,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect.soft(reply).toMatchObject({
             accepted: active,
             controlOutcome: active ? "accepted" : "not-dispatched",
-            ...(!active && { reason: "lead-unavailable" }),
+            ...(!active && { reason: refusal }),
           });
           const card = withManagedLedgerReader(data, (db) =>
             db
@@ -5466,7 +5895,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               ? { status: queued ? "queued" : "sent", reason: null }
               : {
                   status: "not-dispatched",
-                  reason: "lead-unavailable",
+                  reason: refusal,
                 },
           );
           expect(receipt).toMatchObject({
@@ -5474,7 +5903,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             ...(queued && { operation: "queue-add" }),
             status: active ? "accepted" : "not-dispatched",
             ...(!active && {
-              ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              ack: { reason: refusal, controlOutcome: "not-dispatched" },
             }),
           });
         } finally {

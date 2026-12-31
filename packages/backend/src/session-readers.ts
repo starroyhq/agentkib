@@ -540,9 +540,21 @@ export class SessionReaders {
     count: number,
     retain: boolean,
   ): Promise<ConversationEventPage | null> {
-    const source = readClaudeHistorySource(() =>
-      this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true),
-    );
+    const source = readClaudeHistorySource(() => {
+      try {
+        return this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true);
+      } catch (error) {
+        if (
+          error instanceof AggregateError ||
+          (error instanceof Error &&
+            ["session-workspace-mismatch", "unverified-session-identity"].includes(error.message))
+        ) {
+          // The first-read verifier also serves controls. Recover read evidence only here.
+          this.#verifiedClaudeNativeReadSource(nativeRef, workspace);
+        }
+        throw error;
+      }
+    });
     return source
       ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
       : null;

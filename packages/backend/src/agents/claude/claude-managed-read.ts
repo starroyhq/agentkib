@@ -6448,7 +6448,6 @@ export class ClaudeManagedReadOwner {
       record && !record.fresh && !record.released ? { activeTurnId: activeTurn } : undefined;
     return readClaudeWorkerEndedTurns(this.dataDir, home, nativeId, transcript, managed);
   }
-
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {
     return !record.adopted && !record.forkSourceNativeId && record.fingerprint === null;
   }
@@ -6475,6 +6474,7 @@ export class ClaudeManagedReadOwner {
               undefined,
               retain,
             );
+      readClaudeHistorySource(() => this.#validate(record));
       const runner = typeof cursor !== "string" ? this.#runners.get(id) : undefined;
       return projectClaudeManagedHistory(
         runner,

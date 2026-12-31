@@ -18,13 +18,23 @@ AgentKib v0.3.1 was the first release with the in-app updater. Install a newer o
 
 Only the latest stable release is actively supported. Back up the AgentKib application-data directory before moving between distant versions or testing preview packages. Do not copy or merge the isolated `ai.agentkib.dev` development data into the stable `ai.agentkib` directory.
 
+<a id="updating-to-0423"></a>
+
+### Updating to 0.42.3
+
+Use the normal desktop update path from 0.42.2. If Worker assignment is unavailable, check the current reason in the assignment dialog. Review the original conversation or receipt before resending a task with an unconfirmed outcome.
+
+Antigravity (AGY) Worker recovery in the verified tier remains gated in 0.42.3. Recovery work is deferred to the 0.42.4 release window and remains subject to separate acceptance. Existing supported conversation paths remain available within their current scope.
+
+Codex model selection based on the signed-in account’s catalog and the queue pause reason display are scheduled for 0.42.4.
+
 <a id="updating-to-0422"></a>
 
 ### Updating to 0.42.2
 
 Use the normal desktop update path from 0.42.1. No manual data migration is required. This fix release improves Antigravity continuation binding, session and Worker ownership checks, stop admission, interruption handoff, fenced history reads, and refusal explanations. It also refreshes the session, Insights, model-availability, login-management, and Markdown-panel surfaces.
 
-AGY Worker verified-tier recovery is not included in this release. Its authentication and production evidence work continues in 0.42.3. Sessions that do not meet the supported private-path checks remain unavailable for Worker actions and continue to show their refusal state.
+AGY Worker verified-tier recovery is not included in this release. See the [0.42.3 upgrade notes](#updating-to-0423) for the current schedule. Sessions that do not meet the supported private-path checks remain unavailable for Worker actions and continue to show their refusal state.
 
 <a id="updating-to-0421"></a>
 
@@ -377,6 +387,16 @@ If an update fails, record the installed version, target version, operating syst
 
 ## 简体中文
 
+<a id="更新至-0423"></a>
+
+### 更新至 0.42.3
+
+从 0.42.2 使用正常的桌面更新路径。若会话无法指派为 Worker，请在指派弹窗查看当前拒因。派工结果尚未确认时，请先核对原会话或回执，再决定是否重发。
+
+Antigravity（AGY）Worker 的 verified 档恢复在 0.42.3 继续受门禁限制。恢复工作顺延至 0.42.4 版本窗口，仍须单独通过验收。当前已支持的会话入口按既有范围提供。
+
+按登录账号目录筛选 Codex 模型，以及在界面上显示队列暂停原因，计划随 0.42.4 提供。
+
 <a id="更新至-0421"></a>
 
 <a id="更新至-0422"></a>
@@ -385,7 +405,7 @@ If an update fails, record the installed version, target version, operating syst
 
 从 0.42.1 使用正常的桌面更新路径，无需手动迁移数据。本修复版本改善 Antigravity 续聊绑定、会话与 Worker 归属核验、停止准入、中断交接、fenced 历史读取和拒因说明，同时更新会话、Insights、模型可用性、登录管理和 Markdown 右栏表面。
 
-AGY Worker verified 档恢复不包含在本版中，相关认证与生产证据工作顺延至 0.42.3。不满足受支持私有路径核验条件的会话继续保持 Worker 动作不可用，并显示相应拒因。
+AGY Worker verified 档恢复仍受限制，最新排期见 [0.42.3 升级说明](#更新至-0423)。不满足受支持私有路径核验条件的会话继续保持 Worker 动作不可用，并显示相应拒因。
 
 ### 更新至 0.42.1
 

@@ -51,13 +51,16 @@ export async function requireCodexTurnMode(
 export function codexSettingsMutation(
   request: SettingsControl,
   record: ManagedRecord,
-  models: ManagedModelOption[],
+  catalog: { models: ManagedModelOption[]; complete: boolean; denied(model: string): boolean },
 ) {
+  const { models, complete, denied } = catalog;
   const model = request.resetDefaults ? record.default_model : (request.model ?? record.model);
+  if (model && denied(model)) throw new Error(REMOTE_ERROR_CODES.accountRestricted);
   const selected = model
     ? models.find((item) => item.id === model)
     : models.find((item) => item.isDefault);
-  if (!selected) throw new Error("unsupported-model");
+  if (!selected)
+    throw new Error(model && !complete ? REMOTE_ERROR_CODES.modelUnverified : "unsupported-model");
   const effort = request.resetDefaults
     ? record.default_effort
     : request.effort === undefined
@@ -107,6 +110,29 @@ export function changesCodexModel(request: SettingsControl): boolean {
   );
 }
 
+export function codexModelDefaultsProjection(models: ManagedModelOption[]) {
+  const defaults = models.find((model) => model.isDefault);
+  return {
+    model: defaults?.id ?? null,
+    effort: defaults?.defaultEffort ?? null,
+    serviceTier: defaults?.defaultServiceTier ?? null,
+  };
+}
+
+export function precheckedCodexDefaults(models: ManagedModelOption[]) {
+  return codexModelDefaultsProjection(
+    models.filter(
+      (model) =>
+        model.availability?.available === true && model.availability.verification === "prechecked",
+    ),
+  );
+}
+
+export function codexModelDefaults(models: ManagedModelOption[]) {
+  const { model, effort, serviceTier } = codexModelDefaultsProjection(models);
+  return { default_model: model, default_effort: effort, default_service_tier: serviceTier };
+}
+
 export function codexPolicyOnly(request: SettingsControl): SettingsControl["policyId"] {
   return request.operation === "settings" &&
     request.mode === undefined &&
@@ -136,7 +162,7 @@ export function verifiedCodexAttachedMode(mode: unknown, model: string, effort: 
   return mode;
 }
 
-function nativeModelSettings(value: unknown) {
+export function nativeModelSettings(value: unknown) {
   if (!isObject(value)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
   const model = boundedText(value.model, 256);
   const effort = value.effort == null ? null : boundedText(value.effort, 64);
@@ -155,12 +181,19 @@ function nativeModelSettings(value: unknown) {
   };
 }
 
-function nativeModelKey(settings: ReturnType<typeof nativeModelSettings>) {
+type NativeModelTarget = {
+  model?: string | null;
+  effort?: string | null;
+  mode?: string | null;
+  service_tier?: string | null;
+};
+
+function nativeModelKey(settings: NativeModelTarget) {
   return JSON.stringify([
     settings.model,
-    settings.effort,
+    settings.effort ?? null,
     settings.mode ?? "default",
-    settings.service_tier,
+    settings.service_tier ?? null,
   ]);
 }
 
@@ -206,10 +239,22 @@ export class CodexNativeModelSettings {
     const revision = this.#revision;
     return {
       settings,
+      nativeSettings: this.#known,
       recheck: () => {
         if (revision !== this.#revision) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       },
     };
+  }
+
+  observeExecution(target: NativeModelTarget) {
+    const revision = this.#revision;
+    const previous = this.#lastObserved;
+    const expected = nativeModelKey(target);
+    // An explicit turn may apply the selected settings once. A conflicting change,
+    // including a later return to the same values, cannot certify that turn's target.
+    return () =>
+      (previous != null && this.#revision === revision) ||
+      (previous !== expected && this.#lastObserved === expected && this.#revision === revision + 1);
   }
 
   assertAttachment(value: unknown) {

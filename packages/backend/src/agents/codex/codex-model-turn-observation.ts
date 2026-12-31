@@ -1,3 +1,5 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { UnknownManagedCommands } from "../../managed-ledger";
 import { codexTurnAccountModelRejected } from "./codex-turn-error";
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -5,6 +7,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 type Completion = { rejected: boolean; succeeded: boolean };
+type TurnAuthorization = {
+  accepted: (turnId: string, current: () => boolean) => void;
+  confirm: () => void;
+  revoke: () => void;
+  invalidateBinding: () => void;
+};
 const TURN_HISTORY_LIMIT = 32;
 
 /** Correlate app-server evidence to the exact dispatch and native turn. */
@@ -12,16 +20,41 @@ export class CodexModelTurnObservation {
   #completion?: Completion;
   #early = new Map<string, Completion>();
   #overflowed = false;
+  #targetCurrent?: () => boolean;
+  #contradictory = false;
 
   constructor(
     readonly block: () => void,
-    private readonly confirm?: () => void,
-    private readonly revoke?: () => void,
+    readonly requestId?: string,
+    private readonly observeTarget?: () => () => boolean,
+    private readonly authorization?: TurnAuthorization,
   ) {}
+
+  dispatched() {
+    this.#targetCurrent = this.observeTarget?.();
+  }
+
+  get finished() {
+    return this.#completion !== undefined;
+  }
+
+  sawEarlyCompletion(turnId: string) {
+    return this.#early.has(turnId);
+  }
+
+  contradict() {
+    this.#contradictory = true;
+    this.#early.clear();
+    this.authorization?.revoke();
+    this.authorization?.invalidateBinding();
+  }
+
+  #current = () => !this.#contradictory && (this.#targetCurrent?.() ?? true);
 
   accept(turnId: string) {
     const early = this.#early.get(turnId);
     this.#early.clear();
+    this.authorization?.accepted(turnId, this.#current);
     if (early) this.complete({ ...early, succeeded: early.succeeded && !this.#overflowed });
   }
 
@@ -45,9 +78,10 @@ export class CodexModelTurnObservation {
     const prior = this.#completion;
     const current = mergeCompletion(prior, completion);
     this.#completion = current;
-    if (current.rejected && !prior?.rejected) this.block();
-    if (current.succeeded && !prior && !this.#overflowed) this.confirm?.();
-    if (prior?.succeeded && !current.succeeded) this.revoke?.();
+    if (current.rejected && !prior?.rejected && this.#current()) this.block();
+    if (current.succeeded && !prior && !this.#overflowed && this.#current())
+      this.authorization?.confirm();
+    if (prior?.succeeded && !current.succeeded) this.authorization?.revoke();
   }
 }
 
@@ -68,6 +102,9 @@ export class CodexModelTurns {
   #maintenance?: CodexModelTurnObservation;
   #maintenanceAcknowledged = false;
   #unconfirmedMaintenance = false;
+  #active?: { id: string; observation: CodexModelTurnObservation };
+  #reportedActive?: string;
+  #conflict?: CodexModelTurnObservation;
 
   start(observation: CodexModelTurnObservation | undefined, maintenance = false) {
     if (this.#maintenance) {
@@ -78,10 +115,24 @@ export class CodexModelTurns {
     this.#pendingStarted = undefined;
     this.#maintenanceAcknowledged = false;
     if (maintenance) this.#maintenance = observation;
+    observation?.dispatched();
   }
 
   assertMaintenanceSettled() {
-    if (this.#maintenance || this.#unconfirmedMaintenance) throw new Error("model-unverified");
+    if (this.#maintenance || this.#unconfirmedMaintenance || this.#conflict)
+      throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+  }
+
+  permitsStop(turnId: unknown, pending: UnknownManagedCommands) {
+    return (
+      typeof turnId === "string" &&
+      this.#reportedActive === turnId &&
+      this.#conflict?.requestId !== undefined &&
+      pending.length === 1 &&
+      pending[0]?.requestId === this.#conflict.requestId &&
+      pending[0].evidence?.operation === "send" &&
+      pending[0].evidence.executionMode === "codex-managed"
+    );
   }
 
   acceptMaintenance(observation: CodexModelTurnObservation | undefined) {
@@ -107,18 +158,24 @@ export class CodexModelTurns {
     this.start(undefined);
     if (!started) return;
     // A started turn can carry a denial after a lost RPC acknowledgement. It cannot confirm X.
-    this.#remember(started, new CodexModelTurnObservation(observation.block));
     observation.rejectEarly(started);
+    this.#remember(started, observation);
   }
 
   accept(observation: CodexModelTurnObservation | undefined, turnId: string) {
-    if (!observation || this.#pending !== observation) return;
+    if (!observation || this.#pending !== observation) return false;
     const started = this.#pendingStarted;
     this.#maintenance = undefined;
     this.start(undefined);
+    if (started !== undefined && started !== turnId) {
+      this.#conflict = observation;
+      observation.contradict();
+      return false;
+    }
     this.#remember(turnId, observation);
-    if (started === undefined || started === turnId) observation.accept(turnId);
-    else observation.rejectEarly(turnId);
+    observation.accept(turnId);
+    if (!observation.finished) this.#active = { id: turnId, observation };
+    return true;
   }
 
   #remember(turnId: string, observation: CodexModelTurnObservation) {
@@ -142,10 +199,22 @@ export class CodexModelTurns {
     const turn = params.turn;
     if (typeof turn.id !== "string") return;
     if (event.method === "turn/started") {
-      if (this.#pending && turn.status === "inProgress" && !this.#accepted.has(turn.id)) {
+      if (turn.status !== "inProgress") return;
+      if (this.#accepted.has(turn.id) && this.#active?.id !== turn.id) return;
+      this.#reportedActive = turn.id;
+      if (this.#pending) {
         if (this.#pendingStarted === undefined) this.#pendingStarted = turn.id;
-        else if (this.#pendingStarted !== turn.id) this.#pendingStarted = null;
+        else if (
+          this.#pendingStarted !== null &&
+          this.#pendingStarted !== turn.id &&
+          !this.#pending.sawEarlyCompletion(this.#pendingStarted)
+        )
+          this.#pendingStarted = null;
         this.#bindMaintenance();
+      } else if (this.#active && this.#active.id !== turn.id) {
+        this.#conflict = this.#active.observation;
+        this.#conflict.contradict();
+        this.#active = undefined;
       }
       return;
     }
@@ -156,6 +225,11 @@ export class CodexModelTurns {
       rejected,
       succeeded: !rejected && turn.status === "completed" && turn.error == null,
     });
+    if (this.#active?.id === turn.id) this.#active = undefined;
+    if (this.#reportedActive === turn.id) {
+      this.#reportedActive = undefined;
+      this.#conflict = undefined;
+    }
   }
 
   observe(turnId: string, completion: Completion) {

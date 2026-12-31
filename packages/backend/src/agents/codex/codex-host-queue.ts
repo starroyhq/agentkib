@@ -15,6 +15,7 @@ import {
   codexHostQueueSettingsMatch,
   ensureCodexHostQueueSettings,
 } from "./codex-host-queue-settings";
+import type { CodexNativeModelSettings } from "./codex-model-settings";
 import { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
@@ -383,8 +384,10 @@ export class CodexHostQueue {
     recheckModel,
     attempt,
     flush,
-    currentRecord,
+    nativeSettings,
+    observeNativeSettings,
     beforeTurnStart,
+    confirmTurn,
     onModelRejection,
     onTurn,
     idle,
@@ -403,13 +406,16 @@ export class CodexHostQueue {
     recheckModel: () => Promise<void>;
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
-    currentRecord: () => ManagedRecord;
+    nativeSettings: ReturnType<CodexNativeModelSettings["current"]>;
+    observeNativeSettings: CodexNativeModelSettings["current"];
     beforeTurnStart?: () => void;
+    confirmTurn: (turnId: string) => boolean;
     onModelRejection?: () => void;
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
     let dispatched = false;
+    const checkNativeSettings = () => nativeSettings.recheck();
     const begin = () => {
       attempt.beforeWrite();
       // A queued draft becomes account activity once this dispatch owns a native write.
@@ -417,6 +423,12 @@ export class CodexHostQueue {
       dispatched = true;
     };
     const started = (id: string, turn: Record<string, unknown>) => {
+      if (!confirmTurn(id))
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        };
       attempt.started(id);
       onTurn({ id, status: turn.status });
       if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
@@ -455,6 +467,7 @@ export class CodexHostQueue {
           () => {
             guard();
             if (!idle()) throw new Error("session-busy");
+            checkNativeSettings();
             consumeModelPermission("turn/start");
             begin();
           },
@@ -480,16 +493,26 @@ export class CodexHostQueue {
       cwd,
       () => {
         guard();
+        checkNativeSettings();
         consumeModelPermission("thread/settings/update");
       },
       onModelRejection,
+      {
+        current: nativeSettings.nativeSettings,
+        confirm: () => {
+          const confirmed = observeNativeSettings();
+          if (!codexHostQueueSettingsMatch(record, cwd, confirmed.nativeSettings))
+            throw new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
+          nativeSettings = confirmed;
+        },
+      },
     );
     await flush();
     await recheckModel();
     const checkSettings = () => {
-      guard();
-      if (!codexHostQueueSettingsMatch(currentRecord(), cwd))
-        throw new Error("native-policy-unconfirmed");
+      checkNativeSettings();
+      if (!codexHostQueueSettingsMatch(record, cwd, observeNativeSettings().nativeSettings))
+        throw new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
     };
     const generation = this.generation(id);
     const guardedSession = {
@@ -502,6 +525,7 @@ export class CodexHostQueue {
     };
     const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
       beforeAdd: () => {
+        guard();
         checkSettings();
         consumeModelPermission("thread/queue/add");
         begin();
@@ -509,6 +533,7 @@ export class CodexHostQueue {
       },
       recheckBeforeStart: recheckModel,
       beforeStart: () => {
+        guard();
         checkSettings();
         consumeModelPermission("thread/queue/start");
       },

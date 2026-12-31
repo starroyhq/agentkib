@@ -15,12 +15,13 @@ export type ModelLogin = {
   retired: boolean;
   transferable: boolean;
   transferEpoch: number;
-  latestVerifiedSample: number;
+  latestEvidence: number;
 };
 
 type Source = {
   login?: ModelLogin;
-  revision: number;
+  latestEvidence?: number;
+  latestLoss?: number;
 };
 
 type Binding = {
@@ -41,35 +42,50 @@ export class CodexModelIdentity {
   >();
   #residents = new Map<ModelLogin, Set<CodexAppServerSession>>();
   #epoch = 0;
-  #sampleSequence = 0;
+  #evidenceSequence = 0;
 
   invalidate(session: CodexAppServerSession) {
     const binding = this.#bindings.get(session);
     if (binding) {
-      if (!binding.uncertain) {
-        binding.uncertain = true;
-        binding.connectionEpoch++;
-        binding.login.transferEpoch++;
-      }
+      binding.login.latestEvidence = ++this.#evidenceSequence;
+      if (binding.source.login === binding.login)
+        binding.source.latestLoss = binding.login.latestEvidence;
+      this.#invalidateBinding(binding);
       return;
     }
     const sample = this.#sampling.get(session);
-    if (sample?.login && sample.source.login === sample.login) this.#suspendTransfers(sample.login);
+    if (sample?.login && sample.source.login === sample.login) {
+      sample.login.latestEvidence = ++this.#evidenceSequence;
+      sample.source.latestLoss = sample.login.latestEvidence;
+      this.#suspendTransfers(sample.login);
+    }
   }
 
   begin(home: string, session: CodexAppServerSession, resident: boolean) {
-    const source = this.#sources.get(home) ?? { revision: 0 };
+    const source = this.#sources.get(home) ?? {};
     this.#sources.set(home, source);
-    const revision = source.revision;
-    const sequence = ++this.#sampleSequence;
+    const sequence = ++this.#evidenceSequence;
     const sample = { source, login: source.login };
     this.#sampling.set(session, sample);
-    const canRevoke = (login: ModelLogin) => login.latestVerifiedSample <= sequence;
+    const latest = (binding?: Binding) =>
+      Math.max(
+        binding?.login.latestEvidence ?? 0,
+        source.login?.latestEvidence ?? 0,
+        source.latestEvidence ?? 0,
+      );
+    const publish = (login: ModelLogin) => {
+      login.latestEvidence = Math.max(login.latestEvidence, sequence);
+      if (source.login === login)
+        source.latestEvidence = Math.max(source.latestEvidence ?? 0, sequence);
+    };
+    const lose = (login: ModelLogin) => {
+      publish(login);
+      if (source.login === login) source.latestLoss = Math.max(source.latestLoss ?? 0, sequence);
+    };
     const finish = () => {
       if (this.#sampling.get(session) === sample) this.#sampling.delete(session);
     };
-    const commit = (fingerprint: string, evidence: ModelAccountEvidence) => {
-      finish();
+    const evaluate = (fingerprint: string, evidence: ModelAccountEvidence) => {
       const binding = this.#bindings.get(session);
       const prior = source.login;
       const sameBinding =
@@ -87,24 +103,31 @@ export class CodexModelIdentity {
         evidence === "unscoped-chatgpt" &&
         (losesIdentity(oldLogin) || (!sameBinding && losesIdentity(prior)));
       const verified = evidence !== "invalid" && evidence !== "signed-out" && !lostChatgptIdentity;
+      const sameSource = !!prior && prior.fingerprint === fingerprint;
       if (
-        source.revision !== revision &&
-        (!prior || prior.retired || prior.fingerprint !== fingerprint || !verified) &&
-        !(verified && sameBinding)
+        latest(binding) > sequence &&
+        !(
+          verified &&
+          ((sameSource && (source.latestLoss ?? 0) <= sequence) ||
+            (binding?.resident && sameBinding && !binding.uncertain && !sameSource))
+        )
       )
         throw new Error("session-retiring");
+      return { binding, prior, sameBinding, oldLogin, verified, sameSource };
+    };
+    const commit = (fingerprint: string, evidence: ModelAccountEvidence) => {
+      finish();
+      const { binding, prior, sameBinding, oldLogin, verified } = evaluate(fingerprint, evidence);
       if (!verified) {
-        if (!resident && evidence !== "signed-out" && prior && !canRevoke(prior))
-          throw new Error("session-retiring");
         const alreadyUncertain = binding?.uncertain;
-        this.invalidate(session);
+        this.#invalidateBinding(binding);
         // A failed sample revokes cross-connection use; the last known login and its
         // denials remain the comparison point until a confirmed identity change.
         if (prior && (!oldLogin || oldLogin === prior)) {
+          lose(prior);
           if (evidence === "signed-out" && (oldLogin === prior || !this.#hasResident(prior))) {
             this.#retire(prior);
             source.login = undefined;
-            source.revision++;
           } else this.#suspendTransfers(prior, oldLogin !== prior || alreadyUncertain === true);
         }
         return {
@@ -115,12 +138,12 @@ export class CodexModelIdentity {
           retired: true,
           transferable: false,
           transferEpoch: 0,
-          latestVerifiedSample: 0,
+          latestEvidence: sequence,
         };
       }
-      if (sameBinding) {
+      if (binding && sameBinding) {
         binding.uncertain = false;
-        binding.login.latestVerifiedSample = Math.max(binding.login.latestVerifiedSample, sequence);
+        publish(binding.login);
         if (binding.login === prior) prior.transferable = true;
         return binding.login;
       }
@@ -142,13 +165,12 @@ export class CodexModelIdentity {
           retired: false,
           transferable: true,
           transferEpoch: 0,
-          latestVerifiedSample: sequence,
+          latestEvidence: sequence,
         };
         source.login = login;
-        source.revision++;
       }
       login.transferable = true;
-      login.latestVerifiedSample = Math.max(login.latestVerifiedSample, sequence);
+      publish(login);
       this.#bindings.set(session, {
         source,
         login,
@@ -165,23 +187,51 @@ export class CodexModelIdentity {
     };
     // A failed read from an older source must not invalidate a newer observation.
     return {
+      needsConfirmation: (fingerprint: string, evidence: ModelAccountEvidence) => {
+        try {
+          const { prior, sameBinding, sameSource, verified } = evaluate(fingerprint, evidence);
+          if (!verified || !prior || sameBinding || sameSource) return false;
+          // A changed first sample revokes transferable authorization, but cannot choose the
+          // new public login or discard its predecessor's denials until the account agrees.
+          lose(prior);
+          this.#suspendTransfers(prior);
+          return true;
+        } catch (error) {
+          finish();
+          throw error;
+        }
+      },
       commit,
       finish,
       confirmed: (login: ModelLogin) => {
         finish();
-        if (this.current(session, login))
-          login.latestVerifiedSample = Math.max(login.latestVerifiedSample, sequence);
+        if (this.current(session, login)) publish(login);
       },
       fail: () => {
         if (this.#sampling.get(session) !== sample) return;
         const binding = this.#bindings.get(session);
         const login = binding?.login ?? sample.login;
         finish();
-        if (binding?.resident) this.invalidate(session);
-        else if (source.revision === revision && login && canRevoke(login))
+        if (binding?.resident) {
+          if (source.login === login) lose(binding.login);
+          this.#invalidateBinding(binding);
+        } else if (login && source.login === login && latest(binding) <= sequence) {
+          lose(login);
           this.#suspendTransfers(login);
+        }
       },
     };
+  }
+
+  #invalidateBinding(binding: Binding | undefined) {
+    if (!binding || binding.uncertain) return;
+    binding.uncertain = true;
+    binding.connectionEpoch++;
+    binding.login.transferEpoch++;
+  }
+
+  recordDenial(login: ModelLogin) {
+    login.latestEvidence = ++this.#evidenceSequence;
   }
 
   connectionEpoch(session: CodexAppServerSession) {

@@ -31,6 +31,7 @@ import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { withCodexWorkspaceResume } from "../../../packages/backend/src/agents/codex/workspace-resume";
 import { confirmCodexWorkspaceRoles } from "../../../packages/backend/src/agents/codex/workspace-role-resume";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
@@ -887,9 +888,25 @@ it.each(["unchanged", "rollout", "writer", "draft", "native-policy"] as const)(
         expect(await read()).not.toHaveProperty("workspaceResumeRestriction");
         f.commandFailure("touch: /tmp/m383-fixture: Operation not permitted");
         expect(await read()).toMatchObject({ workspaceResumeRestriction: "temporary-directory" });
+      } else if (change === "native-policy") {
+        const outcome = {
+          accepted: false,
+          requestId,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+        const receipt = () => readControlReceipt(f.data, { requestId, deviceId: request.deviceId });
+        expect(result).toMatchObject(outcome);
+        expect(receipt()).toMatchObject({ found: true, requestId, status: "unknown" });
+        expect(await f.request(request, undefined, undefined, consent)).toMatchObject(outcome);
+        expect(receipt()).toMatchObject({ found: true, requestId, status: "unknown" });
+        expect(
+          f.nativeCalls.filter(({ method }) => /^thread\/resume$|^turn\/start$/.test(method)),
+        ).toMatchObject([{ method: "thread/resume", params: { threadId: f.nativeId } }]);
+        expect(readManagedRecord(f.data, f.workerId)).toBeNull();
       } else {
         expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-        if (change !== "native-policy") expect(f.writer).not.toHaveBeenCalled();
+        expect(f.writer).not.toHaveBeenCalled();
         expect(f.nativeCalls.some(({ method }) => method === "turn/start")).toBe(false);
         expect(readManagedRecord(f.data, f.workerId)).toBeNull();
       }

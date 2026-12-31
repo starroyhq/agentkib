@@ -50,6 +50,14 @@ const id = process.env.FIXTURE_NATIVE_ID;
 const cwd = process.cwd();
 const frame = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const thread = () => ({ id, cwd, turns: [], status: { type: 'idle' } });
+const originalTurn = { id: '01900000-0000-7000-8000-000000000001', status: 'inProgress', items: [] };
+const otherTurn = { ...originalTurn, id: '01900000-0000-7000-8000-000000000002' };
+const notifyTurn = (method, turn) => frame({ method, params: { threadId: id, turn } });
+const notifySettings = (model, threadId = id, nested = model) => frame({
+  method: 'thread/settings/updated',
+  params: { threadId, threadSettings: { model, effort: null, serviceTier: null,
+    collaborationMode: { mode: 'default', settings: { model: nested, reasoning_effort: null } } } },
+});
 const input = readline.createInterface({ input: process.stdin });
 input.on('close', () => {
   if (process.env.FIXTURE_DELAY_EXIT === '1') setTimeout(() => {
@@ -64,8 +72,19 @@ input.on('line', (line) => {
   let result;
   switch (request.method) {
     case 'initialize': result = {}; break;
-    case 'account/read': result = { account: { type: 'apiKey' }, requiresOpenaiAuth: true }; break;
-    case 'model/list': result = { data: [{ id: 'offline-model', model: 'offline-model', displayName: 'Offline model', description: 'Fixture model', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] }], nextCursor: null }; break;
+    case 'account/read':
+      if (fs.readFileSync(process.env.FIXTURE_MODE, 'utf8') === 'report-late-turn') {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'respond');
+        notifyTurn('turn/started', originalTurn);
+      }
+      result = { account: { type: 'apiKey' }, requiresOpenaiAuth: true };
+      break;
+    case 'model/list': {
+      const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      const models = mode === 'narrowed' ? ['other-model'] : mode === 'offer-other' ? ['offline-model', 'other-model'] : ['offline-model'];
+      result = { data: models.map((model) => ({ id: model, model, displayName: model, description: 'Fixture model', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] })), nextCursor: null };
+      break;
+    }
     case 'thread/start':
     case 'thread/resume': result = { thread: thread(), cwd, model: 'offline-model', reasoningEffort: null, serviceTier: null,
       approvalPolicy: 'on-request', approvalsReviewer: 'user',
@@ -77,6 +96,30 @@ input.on('line', (line) => {
       // Close after recording the actual received native frame, before any ack.
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       if (mode === 'disconnect') process.exit(0);
+      if (mode.startsWith('turn-identity-')) {
+        if (mode.endsWith('late')) {
+          frame({ id: request.id, result: { turn: otherTurn } });
+        } else {
+          notifyTurn('turn/started', originalTurn);
+          if (mode.endsWith('completed'))
+            notifyTurn('turn/completed', { ...originalTurn, status: 'completed' });
+          frame({ id: request.id, result: { turn: mode.endsWith('same') ? originalTurn : otherTurn } });
+        }
+        return;
+      }
+      if (mode.startsWith('target-')) {
+        notifyTurn('turn/started', originalTurn);
+        frame({ id: request.id, result: { turn: originalTurn } });
+        if (mode === 'target-wait') return;
+        if (mode === 'target-unchanged') notifySettings('offline-model');
+        else if (mode === 'target-other-thread') notifySettings('other-model', 'different-thread');
+        else if (mode === 'target-nested-conflict') notifySettings('offline-model', id, 'other-model');
+        else notifySettings('other-model');
+        if (mode === 'target-returned') notifySettings('offline-model');
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'narrowed');
+        notifyTurn('turn/completed', { ...originalTurn, status: mode === 'target-failed' ? 'failed' : 'completed' });
+        return;
+      }
       if (mode === 'terminal-restrict' || mode === 'terminal-busy') {
         const turn = { id: '01900000-0000-7000-8000-000000000002', status: 'inProgress', items: [] };
         frame({ method: 'turn/started', params: { threadId: id, turn } });
@@ -102,7 +145,13 @@ input.on('line', (line) => {
       break;
     }
     case 'thread/queue/list': result = { data: [], nextCursor: null }; break;
-    case 'turn/interrupt': result = {}; break;
+    case 'turn/interrupt': {
+      const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      if (mode.startsWith('turn-identity-'))
+        notifyTurn('turn/completed', { ...originalTurn, status: 'interrupted' });
+      result = {};
+      break;
+    }
     default: frame({ id: request.id, error: { code: -32601, message: 'unexpected-offline-method' } }); return;
   }
   frame({ id: request.id, result });
@@ -384,6 +433,7 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
     failNativeAdd: (restricted: boolean) =>
       fs.writeFile(modeFile, restricted ? "queue-denied" : "queue-busy"),
     respond: () => fs.writeFile(modeFile, "respond"),
+    setNativeCase: (name: string) => fs.writeFile(modeFile, name),
     restart: async () => {
       await router.stop();
       await start();
@@ -392,6 +442,93 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 }
 
 describe("history references through the real Backend and native protocol", () => {
+  it.each(["same", "conflicting", "completed", "late"] as const)(
+    "keeps native turn ownership separate from the original receipt (%s)",
+    async (variant) => {
+      const f = await fixture();
+      await f.setNativeCase(`turn-identity-${variant}`);
+      const first = await f.input("Start an identified native turn");
+      const opened = await f.local("/send", first);
+      const matching = variant === "same";
+      const accepted = matching || variant === "late";
+      expect(opened).toMatchObject(
+        accepted ? { status: 200, body: { accepted: true } } : { status: 502 },
+      );
+      const originalTurn = "01900000-0000-7000-8000-000000000001";
+      if (variant === "late") {
+        expect(await f.live()).toMatchObject({
+          status: "running",
+          turnId: "01900000-0000-7000-8000-000000000002",
+        });
+        await f.setNativeCase("report-late-turn");
+        await f.local(`/managed/settings?sessionId=${first.sessionId}`);
+      }
+      const live = await f.live();
+      if (variant !== "completed")
+        expect(live).toMatchObject({ status: "running", turnId: originalTurn });
+      const additional = {
+        ...(await f.input("Continue the active native turn")),
+        turnId: originalTurn,
+      };
+      const result = await f.local("/codex/steer", additional);
+      expect(result.status).toBe(matching ? 200 : 409);
+      expect((await f.mutationFrames()).map((row) => row.method)).toEqual(
+        matching ? ["turn/start", "turn/steer"] : ["turn/start"],
+      );
+      expect(await f.receipt(first.requestId)).toMatchObject({
+        body: { status: accepted ? "accepted" : "unknown" },
+      });
+      expect((await f.local("/send", first)).status).toBe(accepted ? 200 : 409);
+      if (variant === "conflicting") {
+        expect(live).toMatchObject({ stopEnabled: true });
+        const { historyReferences: _references, text: _text, ...stop } = await f.input();
+        expect(await f.local("/stop", { ...stop, turnId: originalTurn })).toMatchObject({
+          status: 200,
+        });
+        expect((await f.frames()).filter((row) => row.method === "turn/interrupt")).toEqual([
+          expect.objectContaining({ params: expect.objectContaining({ turnId: originalTurn }) }),
+        ]);
+        expect(await f.receipt(first.requestId)).toMatchObject({ body: { status: "unknown" } });
+      }
+    },
+    25_000,
+  );
+
+  it.each([
+    "unchanged",
+    "other-thread",
+    "swapped",
+    "returned",
+    "nested-conflict",
+    "failed",
+  ] as const)(
+    "only continues an unlisted model after success on the same operative target (%s)",
+    async (variant) => {
+      const f = await fixture();
+      await f.setNativeCase(`target-${variant}`);
+      const first = await f.input("Establish the original model target");
+      expect(await f.local("/send", first)).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const next = await f.input("Check independent evidence for reusing the model");
+      const supported = variant === "unchanged" || variant === "other-thread";
+      expect(await f.local("/send", next)).toMatchObject(
+        supported
+          ? { status: 200, body: { accepted: true } }
+          : { status: 409, body: { error: "model-unverified", controlOutcome: "not-dispatched" } },
+      );
+      const starts = (await f.mutationFrames()).filter((row) => row.method === "turn/start");
+      expect(starts.map((row) => row.params.clientUserMessageId)).toEqual(
+        supported ? [first.requestId, next.requestId] : [first.requestId],
+      );
+      expect(starts.every((row) => row.params.model === "offline-model")).toBe(true);
+      expect(await f.receipt(first.requestId)).toMatchObject({ body: { status: "accepted" } });
+    },
+    25_000,
+  );
+
   it.each([true, false])(
     "updates model options only for a catalog rejection on an accepted turn (%s)",
     async (restricted) => {

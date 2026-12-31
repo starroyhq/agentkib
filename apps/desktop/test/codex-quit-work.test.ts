@@ -130,6 +130,7 @@ async function fixture({
   signOutOnReorder = false,
   notify,
   observeNativeRequest,
+  settingsBeforeNativeWrite,
   account = "quit-fixture",
   routing,
   initialProvider = "openai",
@@ -142,6 +143,10 @@ async function fixture({
   signOutOnReorder?: boolean;
   notify?: (method: string, params: unknown) => void;
   observeNativeRequest?: (method: string, params: Body) => void;
+  settingsBeforeNativeWrite?: (
+    method: string,
+    current: Body,
+  ) => { threadId: string; settings: Body } | undefined;
   account?: string;
   routing?: string;
   initialProvider?: string;
@@ -358,6 +363,12 @@ async function fixture({
       dispatch?: () => void,
       timeoutMs?: number,
     ): Promise<unknown> {
+      const changed = dispatch && settingsBeforeNativeWrite?.(method, this.settings);
+      if (changed)
+        this.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: changed.threadId, threadSettings: changed.settings },
+        });
       dispatch?.();
       requests.push({ method, params });
       observeNativeRequest?.(method, params);
@@ -686,6 +697,11 @@ async function fixture({
     },
     notifyAccountUpdate: () =>
       owner!.emit("notification", { method: "account/updated", params: { reason: "unknown" } }),
+    notifyNativeModel: (target: string, thread: string) =>
+      owner!.emit("notification", {
+        method: "thread/settings/updated",
+        params: { threadId: thread, threadSettings: { ...owner!.settings, model: target } },
+      }),
     setAccountRead: (read: typeof accountRead) => {
       accountRead = read;
     },
@@ -1591,6 +1607,31 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(nativeWrites(f.requests.slice(before))).toEqual([]);
   });
 
+  it.each(["stable", "other-thread", "target-round-trip"] as const)(
+    "preserves the original upgrade work without minting a witness from a changed native target (%s)",
+    async (change) => {
+      const f = await fixture({ account: "account-a", routing: "routing-a" });
+      if (change !== "stable") {
+        f.notifyNativeModel("other-model", change === "other-thread" ? randomUUID() : threadId);
+        if (change === "target-round-trip") f.notifyNativeModel(model, threadId);
+      }
+      await f.before.update();
+      const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+      expect(entry).toMatchObject({ phase: "manual", evidence: { manualOnly: true } });
+      if (change === "target-round-trip") expect(entry).not.toHaveProperty("sourceWitness");
+      else expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      const from = f.requests.length;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+        change === "target-round-trip" ? openForModelConfirmation(f, entry.id) : [],
+      );
+      expect(nativeWrites(f.requests.slice(from)).map(({ method }) => method)).toEqual(
+        change === "target-round-trip" ? [] : ["thread/resume", "turn/start"],
+      );
+    },
+  );
+
   it("keeps the original queue unopened if the execution connection no longer matches the read-only preflight", async () => {
     const f = await fixture({ account: "account-a", routing: "routing-a" });
     await f.enqueueNativeBeforeUpgrade("Queued item");
@@ -1832,6 +1873,81 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(nativeWrites(f.requests.slice(written))).toEqual([]);
     expect(f.nativeRuns).toEqual(["Original task"]);
   });
+
+  it.each([
+    ["thread/queue/add", "matching"],
+    ["thread/queue/add", "model"],
+    ["thread/queue/reorder", "effort"],
+    ["thread/queue/start", "model"],
+    ["thread/queue/start", "other-thread"],
+  ] as const)(
+    "revalidates witnessed FIFO native settings before %s (%s)",
+    async (stage, change) => {
+      let active = false;
+      let observed = 0;
+      const f = await fixture({
+        account: "account-a",
+        routing: "routing-a",
+        settingsBeforeNativeWrite(method, current) {
+          if (!active || method !== stage) return;
+          observed++;
+          return {
+            threadId: change === "other-thread" ? randomUUID() : threadId,
+            settings: {
+              ...current,
+              collaborationMode:
+                change === "matching"
+                  ? null
+                  : {
+                      mode: "default",
+                      settings: {
+                        model:
+                          change === "model" || change === "other-thread" ? "other-model" : model,
+                        reasoning_effort: effort,
+                        ...(change === "effort" && { reasoningEffort: "other-effort" }),
+                      },
+                    },
+            },
+          };
+        },
+      });
+      await f.enqueueNativeBeforeUpgrade("First queued");
+      await f.enqueueNativeBeforeUpgrade("Second queued");
+      const original = structuredClone(f.queued);
+      await f.before.update();
+      const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+      const from = f.requests.length;
+      expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      active = true;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      const healthy = change === "matching" || change === "other-thread";
+      const request = { requestId: entry.id, deviceId };
+      const writes = [
+        "thread/resume",
+        "thread/queue/add",
+        "thread/queue/reorder",
+        "thread/queue/start",
+      ];
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+        healthy
+          ? []
+          : stage === "thread/queue/add"
+            ? openForModelConfirmation(f, entry.id)
+            : [expect.objectContaining({ id: entry.id, status: "unknown", resumable: false })],
+      );
+      expect(observed).toBe(1);
+      expect(nativeWrites(f.requests.slice(from)).map(({ method }) => method)).toEqual(
+        healthy ? writes : writes.slice(0, writes.indexOf(stage)),
+      );
+      expect(readControlReceipt(f.data, request)).toMatchObject({
+        status: healthy ? "accepted" : stage === "thread/queue/add" ? "not-dispatched" : "unknown",
+      });
+      expect(
+        f.queued.filter(({ clientUserMessageId }) => clientUserMessageId !== entry.id),
+      ).toEqual(original);
+    },
+  );
 
   it.each([
     ["thread/queue/add", "model"],

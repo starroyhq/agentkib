@@ -4,22 +4,39 @@
  * `task_complete.error {message}`; both become the same conversation row.
  */
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import {
-  codexAccountModelRejectionDetails,
-  codexAccountModelRejectionText,
-} from "./codex-account-model-access";
 
 type JsonObject = Record<string, unknown>;
 export const CODEX_TURN_START_REJECTED = REMOTE_ERROR_CODES.codexTurnStartRejected;
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const ACCOUNT_MODEL_REJECTED = "model_not_in_accessible_catalog";
+
+export function codexAccountModelRejection(value: unknown, ...legacyText: unknown[]): boolean {
+  const data = isObject(value) ? value : undefined;
+  const nested = isObject(data?.error) ? data.error : undefined;
+  // A specific native subreason outranks the broader error code. If both layers
+  // provide a subreason, require them to agree about what was rejected.
+  const reasons = [data?.subreason, nested?.subreason].filter((part) => part != null);
+  if (reasons.length) return reasons.every((part) => part === ACCOUNT_MODEL_REJECTED);
+  const codes = [data?.code, nested?.code].filter((part) => part != null);
+  if (codes.length) return codes.every((part) => part === ACCOUNT_MODEL_REJECTED);
+  // Native TurnError's modelNotFound remains broader than this explicit subtype.
+  if (data?.codexErrorInfo != null && data.codexErrorInfo !== "modelNotFound") return false;
+  // Compatibility: Some App Server releases carry the catalog marker only in the failure text.
+  return legacyText.some(
+    (part) => typeof part === "string" && part.trim() === ACCOUNT_MODEL_REJECTED,
+  );
+}
+
 export function codexTurnAccountModelRejected(error: unknown): boolean {
   return (
     isObject(error) &&
-    (codexAccountModelRejectionDetails(error) ||
-      codexAccountModelRejectionText(error.message) ||
-      codexAccountModelRejectionText(error.additionalDetails ?? error.additional_details))
+    codexAccountModelRejection(
+      error,
+      error.message,
+      error.additionalDetails ?? error.additional_details,
+    )
   );
 }
 

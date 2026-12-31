@@ -38,6 +38,7 @@ function quitWorkStatus(reason: RemoteErrorCode | undefined) {
       return "home.quitWork.queueRestoreFailed";
     case codes.quitWorkCandidateUnavailable:
     case codes.quitWorkPlanUnavailable:
+    case codes.codexOwnerCheckUnavailable:
       return "home.quitWork.verificationUnavailable";
     case codes.modelUnverified:
       return "home.quitWork.accountModelUnverified";

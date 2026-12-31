@@ -1224,12 +1224,15 @@ it("preserves a released Worker's model and does not send when the account catal
 
   expect(outcome).toMatchObject({
     accepted: false,
-    controlOutcome: "not-dispatched",
-    reason: "model-unverified",
+    controlOutcome: "unknown",
+    reason: "control-outcome-unconfirmed",
     operation: "send",
     requestId: expect.any(String),
   });
   expect(f.nativeCalls.map(({ method }) => method)).toContain("model/list");
+  expect(f.nativeCalls.filter(({ method }) => method === "thread/resume")).toEqual([
+    expect.objectContaining({ params: expect.objectContaining({ threadId: f.nativeId }) }),
+  ]);
   expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([]);
   expect(f.follow).not.toHaveBeenCalled();
 });

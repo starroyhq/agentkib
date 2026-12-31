@@ -6,7 +6,8 @@
 
 ## Tracked branches
 
-| `packages/backend/src/agents/codex/codex-account-model-access.ts` | `Compatibility: Some App Server releases carry the catalog marker only in the failure text.` | 在响应或轮次错误缺结构化 `subreason` 时，识别固定的目录限制标记。向客户端和账本只投影稳定拒因。 | 仍支持将限制标记放在错误正文的 Codex App Server 版本。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化 `subreason` 后，删除文本分支并复跑实际 RPC 回执测试。 |
+| `packages/backend/src/agents/codex/codex-turn-error.ts` | `legacyText` | 没有更具体的结构化分类时，仅接受完整字段等于固定目录限制标记。同步 RPC 另需错误码 400、−32600 或 −32602。标准 TurnError 的 `modelNotFound` 本身为宽分类，仍须核对独立的完整标记。 | 使用固定标记的受支持 Codex CLI 0.147.0 及以后版本。新版本优先使用结构化原因。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化原因后，删除文本分支并复跑实际 RPC 和终态测试。 |
+| `packages/backend/src/agents/codex/codex-turn-error.ts` | `Compatibility: Some App Server releases carry the catalog marker only in the failure text.` | 同一固定文本兼容分支的代码注释。 | 同上。 | 与上条一并移除。 |
 
 | `apps/desktop/test/session-scope-routes.test.ts` | `legacy` | 验证 `active-workers` 只走 canonical `session.request`，原 Claude、Codex 和 Web 方法继续拒绝。 | 仍保留这三个旧方法的受支持宿主。 | 三个旧方法均下线后，随旧方法拒绝用例一并移除。 |
 | `apps/desktop/test/antigravity-a3.test.ts` | `restoreLegacyAssignment` | 将旧版已登记的无绑定 Worker lane 写入测试账本，继续通过生产派工和原生接管入口核对目录、写者、停止及回执行为。 | M2 资格探针上线前已登记的 AGY Worker lane。 | 旧 lane 的迁移和回退窗口结束且已无受支持的无绑定 lane 后，随原生目录兼容路径移除此夹具。 |

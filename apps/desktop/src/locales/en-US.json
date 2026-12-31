@@ -947,7 +947,7 @@
   "home.quitWork.runtimeOffline": "Runner unavailable",
   "home.quitWork.verificationUnavailable": "Session verification unavailable",
   "home.quitWork.continuationUnavailable": "Continuation unavailable",
-  "home.quitWork.accountModelUnverified": "The account used before the interruption could not be verified. Open the original session and check the current account and model before continuing.",
+  "home.quitWork.accountModelUnverified": "The account or model settings used before the interruption could not be verified. Open the original session and check the current account and model before continuing.",
   "home.quitWork.accountUnavailable": "The current Codex sign-in is unavailable. Open the original session and check your sign-in before continuing.",
   "home.quitWork.accountRestricted": "The current account cannot use the model from the original session. Open that session and select an available model.",
   "home.quitWork.evidenceChanged": "Session changed",

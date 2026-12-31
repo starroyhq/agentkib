@@ -155,3 +155,29 @@ it("clears the cached account when workspace routing becomes ready", async () =>
   await expect(assertCodexSendAccount(scope, home, read)).rejects.toThrow("account_unavailable");
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it("preserves a model observation refusal after a successful runner login read", async () => {
+  const { home, rows } = await probe();
+  const runner = {
+    request: vi
+      .fn()
+      .mockResolvedValueOnce(account)
+      .mockResolvedValueOnce(account)
+      .mockResolvedValueOnce({
+        account: null,
+        requiresOpenaiAuth: true,
+      }),
+  };
+  const rejectObservation = vi.fn(() => {
+    throw new Error("model-unverified");
+  });
+  // A populated login cache must not skip a check that has its own model evidence.
+  await assertCodexRunnerAccount(runner, home);
+  await expect(
+    assertCodexRunnerAccount(runner, home, { startupProbe: "quit-work" }, rejectObservation),
+  ).rejects.toThrow("model-unverified");
+  expect(rows()).toEqual([]);
+  await expect(assertCodexRunnerAccount(runner, home)).rejects.toThrow("account_unavailable");
+  expect(runner.request).toHaveBeenCalledTimes(3);
+  expect(rejectObservation).toHaveBeenCalledExactlyOnceWith(account);
+});

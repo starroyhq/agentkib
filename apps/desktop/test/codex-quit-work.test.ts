@@ -54,6 +54,32 @@ import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
 
+const writerProbe = vi.hoisted(() => ({
+  entry: "",
+  failures: 0,
+  limit: 0,
+  whileClaimed: undefined as (() => boolean) | undefined,
+}));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    lstatSync: (...args: Parameters<typeof fs.lstatSync>) => {
+      if (
+        args[0] === writerProbe.entry &&
+        writerProbe.failures < writerProbe.limit &&
+        (writerProbe.whileClaimed?.() ?? true)
+      ) {
+        writerProbe.failures++;
+        throw Object.assign(new Error("test writer lock temporarily unreadable"), {
+          code: "EBUSY",
+        });
+      }
+      return Reflect.apply(fs.lstatSync, fs, args);
+    },
+  };
+});
+
 type Body = Record<string, unknown>;
 type Turn = { id: string; status: "completed" | "interrupted" | "inProgress"; items: Body[] };
 const threadId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -66,6 +92,10 @@ afterEach(async () => {
   try {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   } finally {
+    writerProbe.entry = "";
+    writerProbe.failures = 0;
+    writerProbe.limit = 0;
+    writerProbe.whileClaimed = undefined;
     vi.restoreAllMocks();
   }
 });
@@ -77,9 +107,11 @@ async function fixture({
   finishContinuationImmediately = false,
   signOutOnReorder = false,
   notify,
+  observeNativeRequest,
   account = "quit-fixture",
   routing,
   initialProvider = "openai",
+  plan = false,
 }: {
   cannotReorder?: boolean;
   incompleteQueue?: boolean;
@@ -87,9 +119,11 @@ async function fixture({
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
   notify?: (method: string, params: unknown) => void;
+  observeNativeRequest?: (method: string, params: Body) => void;
   account?: string;
   routing?: string;
   initialProvider?: string;
+  plan?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -156,6 +190,7 @@ async function fixture({
   const runSettings: Body[] = [];
   let signedIn = true;
   let configuredProvider = initialProvider;
+  let planAvailable = plan;
   let offered = true;
   let accountRead: ((timeoutMs: number | undefined) => unknown) | undefined;
   let queueRejection: { method: string; message: string } | undefined;
@@ -301,6 +336,7 @@ async function fixture({
     ): Promise<unknown> {
       dispatch?.();
       requests.push({ method, params });
+      observeNativeRequest?.(method, params);
       if (queueRejection?.method === method)
         throw new CodexAppServerError({ code: 400, message: queueRejection.message });
       switch (method) {
@@ -333,7 +369,14 @@ async function fixture({
             nextCursor: null,
           };
         case "collaborationMode/list":
-          return { data: [] };
+          return {
+            data: planAvailable
+              ? [
+                  { mode: "plan", name: "Plan" },
+                  { mode: "default", name: "Default" },
+                ]
+              : [],
+          };
         case "thread/goal/get":
           return { goal: null };
         case "account/rateLimits/read":
@@ -364,6 +407,10 @@ async function fixture({
             ...this.settings,
             reasoningEffort: this.settings.effort,
             sandbox,
+            ...(plan &&
+              method === "thread/resume" && {
+                collaborationMode: { mode: "plan", settings: { model, reasoning_effort: effort } },
+              }),
           };
         }
         case "thread/read":
@@ -430,6 +477,18 @@ async function fixture({
           return { deleted: true };
         }
         case "turn/start":
+          if (params.collaborationMode)
+            this.emit("notification", {
+              method: "thread/settings/updated",
+              params: {
+                threadId,
+                threadSettings: {
+                  ...this.settings,
+                  reasoningEffort: this.settings.effort,
+                  collaborationMode: params.collaborationMode,
+                },
+              },
+            });
           this.queueHeld = false;
           starts.push(params);
           return { turn: this.start(params) };
@@ -550,6 +609,10 @@ async function fixture({
   expect(created.accepted, JSON.stringify(created)).toBe(true);
   expect(created.sessionId).toEqual(expect.any(String));
   const sessionId = String(created.sessionId);
+  if (plan)
+    expect(await before.control(sessionId, "settings", { mode: "plan" })).toMatchObject({
+      accepted: true,
+    });
   expect(await before.control(sessionId, "send", { text: "Original task" })).toMatchObject({
     accepted: true,
   });
@@ -590,6 +653,9 @@ async function fixture({
     removeModelFromCatalog: () => {
       offered = false;
     },
+    setPlanAvailability: (available: boolean) => {
+      planAvailable = available;
+    },
     notifyAccountUpdate: () =>
       owner!.emit("notification", { method: "account/updated", params: { reason: "unknown" } }),
     setAccountRead: (read: typeof accountRead) => {
@@ -605,6 +671,7 @@ async function fixture({
     },
     before,
     data,
+    lock,
     workspace,
     sessionId,
     firstTurn,
@@ -1540,6 +1607,116 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.nativeRuns).toEqual(["Original task"]);
   });
 
+  it.each([false, true])(
+    "blocks a witnessed continuation when its last login check sees another account (FIFO: %s)",
+    async (withQueue) => {
+      let checking = false;
+      let nextAccountChanged = false;
+      let observedOther = 0;
+      const f = await fixture({
+        account: "account-a",
+        routing: "routing-a",
+        observeNativeRequest(method, params) {
+          if (checking && method === "thread/queue/list" && params.limit === 100) {
+            checking = false;
+            vi.advanceTimersByTime(2_110);
+            nextAccountChanged = true;
+          }
+        },
+      });
+      if (withQueue) {
+        await f.enqueueNativeBeforeUpgrade("First queued");
+        await f.enqueueNativeBeforeUpgrade("Second queued");
+      }
+      const original = structuredClone(f.queued);
+      await f.before.update();
+      const journal = join(f.data, "quit-work.json");
+      const [entry] = JSON.parse(readFileSync(journal, "utf8")).entries;
+      expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      f.setAccountRead(() => {
+        if (nextAccountChanged) {
+          nextAccountChanged = false;
+          observedOther++;
+          return chatgptAccount("account-b", "routing-a");
+        }
+        return chatgptAccount("account-a", "routing-a");
+      });
+      vi.useFakeTimers({ toFake: ["performance"] });
+      try {
+        const before = f.requests.length;
+        checking = true;
+        const after = await f.boot();
+        after.backend.activateQuitWork();
+        expect
+          .soft(await after.rpc(RUNTIME_METHODS.quitWorkList))
+          .toEqual(openForModelConfirmation(f, entry.id));
+        expect(observedOther).toBe(1);
+        expect
+          .soft(nativeWrites(f.requests.slice(before)).map(({ method }) => method))
+          .toEqual(["thread/resume"]);
+        expect(f.queued).toEqual(original);
+        expect(f.nativeRuns).toEqual(["Original task"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["thread/queue/add", "thread/queue/reorder"] as const)(
+    "stops a witnessed native FIFO before its next write when the model disappears after %s",
+    async (withdrawAfter) => {
+      let withdraw = false;
+      const f = await fixture({
+        account: "account-a",
+        routing: "routing-a",
+        observeNativeRequest(method) {
+          if (withdraw && method === withdrawAfter) f.removeModelFromCatalog();
+        },
+      });
+      await f.enqueueNativeBeforeUpgrade("First queued");
+      await f.enqueueNativeBeforeUpgrade("Second queued");
+      const original = structuredClone(f.queued);
+      await f.before.update();
+      const journal = join(f.data, "quit-work.json");
+      const [entry] = JSON.parse(readFileSync(journal, "utf8")).entries;
+      expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      const before = f.requests.length;
+      withdraw = true;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      const waiting = [
+        expect.objectContaining({ id: entry.id, status: "unknown", resumable: false }),
+      ];
+      expect.soft(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(waiting);
+      const requested = f.requests.slice(before).map(({ method }) => method);
+      expect.soft(requested.slice(requested.indexOf(withdrawAfter) + 1)).toContain("model/list");
+      const writes = nativeWrites(f.requests.slice(before)).map(({ method }) => method);
+      expect
+        .soft(writes)
+        .toEqual([
+          "thread/resume",
+          "thread/queue/add",
+          ...(withdrawAfter === "thread/queue/reorder" ? ["thread/queue/reorder"] : []),
+        ]);
+      expect(
+        f.queued.filter(({ clientUserMessageId }) => clientUserMessageId !== entry.id),
+      ).toEqual(original);
+      expect(
+        f.queued.filter(({ clientUserMessageId }) => clientUserMessageId === entry.id),
+      ).toHaveLength(1);
+      expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+        status: "unknown",
+      });
+      await after.backend.closeAsync();
+      const written = f.requests.length;
+      const reopened = await f.boot();
+      reopened.backend.activateQuitWork();
+      expect(await reopened.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(waiting);
+      expect(nativeWrites(f.requests.slice(written))).toEqual([]);
+      expect(f.nativeRuns).toEqual(["Original task"]);
+    },
+  );
+
   it("keeps the original witnessed claim after a lost native add reply across a second restart", async () => {
     const f = await fixture({
       account: "account-a",
@@ -1834,6 +2011,151 @@ describe("Codex quit continuation through the backend runtime", () => {
       await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
       expect(f.starts).toHaveLength(1);
       expect(f.follower).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["manual quit", false, false, false],
+    ["auto quit without a route", false, true, false],
+    ["upgrade without a route", true, true, false],
+    ["witnessed upgrade", true, true, true],
+    ["witnessed upgrade after the claim", true, true, true, true],
+  ] as const)(
+    "keeps %s when the first writer observation is unavailable",
+    async (_label, upgrade, resume, witnessed, waitForClaim = false) => {
+      const f = await fixture(
+        witnessed ? { account: "stable-account", routing: "stable-route" } : {},
+      );
+      await f.enqueueNativeBeforeUpgrade("First queued");
+      await f.enqueueNativeBeforeUpgrade("Second queued");
+      const queue = structuredClone(f.queued);
+      if (upgrade) await f.before.update();
+      else await f.before.quit((await f.before.preview()).ticket, resume);
+      const file = join(f.data, "quit-work.json");
+      const journal = () => JSON.parse(readFileSync(file, "utf8")).entries[0];
+      const original = journal();
+      if (witnessed) expect(original.sourceWitness).toMatchObject({ version: 1 });
+      const start = f.requests.length;
+      const after = await f.boot();
+      writerProbe.entry = f.lock;
+      writerProbe.limit = 1;
+      if (waitForClaim) writerProbe.whileClaimed = () => journal().phase === "claimed";
+      after.backend.activateQuitWork();
+
+      const openOnly = [
+        expect.objectContaining({
+          id: original.id,
+          sessionId: f.sessionId,
+          status: "interrupted",
+          openSession: true,
+          resumable: false,
+        }),
+      ];
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(openOnly);
+      expect(writerProbe.failures).toBe(1);
+      expect(journal()).toMatchObject({
+        id: original.id,
+        phase: "manual",
+        evidence: original.evidence,
+      });
+      expect(journal()).not.toHaveProperty("sourceWitness");
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(openOnly);
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkResume, { id: original.id })).toMatchObject({
+        outcome: "manual-required",
+      });
+      await after.backend.closeAsync();
+      const reopened = await f.boot();
+      reopened.backend.activateQuitWork();
+      expect(await reopened.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(openOnly);
+      expect(readControlReceipt(f.data, { requestId: original.id, deviceId })).toMatchObject({
+        found: false,
+      });
+      expect(nativeWrites(f.requests.slice(start))).toEqual([]);
+      expect(f.queued).toEqual(queue);
+    },
+  );
+
+  it("keeps an unavailable writer visibly pending, then rechecks the owner without sending", async () => {
+    const f = await fixture();
+    await f.before.quit((await f.before.preview()).ticket, false);
+    const file = join(f.data, "quit-work.json");
+    const [original] = JSON.parse(readFileSync(file, "utf8")).entries;
+    const start = f.requests.length;
+    const after = await f.boot();
+    writerProbe.entry = f.lock;
+    writerProbe.limit = Infinity;
+    after.backend.activateQuitWork();
+    const openOnly = {
+      id: original.id,
+      sessionId: f.sessionId,
+      status: "interrupted",
+      openSession: true,
+      resumable: false,
+    };
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual([
+      expect.objectContaining({
+        ...openOnly,
+        reason: REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
+      }),
+    ]);
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkResume, { id: original.id })).toEqual({
+      outcome: "manual-required",
+      reason: REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
+    });
+    writerProbe.entry = "";
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toMatchObject([openOnly]);
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual([
+      expect.not.objectContaining({ reason: REMOTE_ERROR_CODES.codexOwnerCheckUnavailable }),
+    ]);
+    expect(nativeWrites(f.requests.slice(start))).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "checks Plan support before opening a witnessed continuation (supported: %s)",
+    async (supported) => {
+      const f = await fixture({ account: "stable-account", routing: "stable-route", plan: true });
+      await f.before.update();
+      const file = join(f.data, "quit-work.json");
+      const [original] = JSON.parse(readFileSync(file, "utf8")).entries;
+      expect(original.sourceWitness).toMatchObject({ version: 1 });
+      f.setPlanAvailability(supported);
+      const start = f.requests.length;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      const expected = supported
+        ? []
+        : [
+            expect.objectContaining({
+              id: original.id,
+              sessionId: f.sessionId,
+              status: "interrupted",
+              openSession: true,
+              resumable: false,
+              reason: REMOTE_ERROR_CODES.modelUnverified,
+            }),
+          ];
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(expected);
+      const writes = nativeWrites(f.requests.slice(start));
+      expect(writes.map(({ method }) => method)).toEqual(
+        supported ? ["thread/resume", "turn/start"] : [],
+      );
+      const receipt = readControlReceipt(f.data, { requestId: original.id, deviceId });
+      if (supported) {
+        expect(writes[1]?.params).toHaveProperty("collaborationMode.mode", "plan");
+        expect(receipt).toMatchObject({ found: true, status: "accepted" });
+      } else {
+        expect(receipt).toMatchObject({ found: false });
+        expect(await after.rpc(RUNTIME_METHODS.quitWorkResume, { id: original.id })).toEqual({
+          outcome: "manual-required",
+          reason: REMOTE_ERROR_CODES.modelUnverified,
+        });
+        await after.backend.closeAsync();
+        f.setPlanAvailability(true);
+        const reopened = await f.boot();
+        reopened.backend.activateQuitWork();
+        expect(await reopened.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(expected);
+        expect(nativeWrites(f.requests.slice(start))).toEqual([]);
+      }
     },
   );
 

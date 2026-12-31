@@ -99,3 +99,20 @@ export function codexPolicyOnly(request: SettingsControl): SettingsControl["poli
 export function hasStagedCodexModelSettings(record: ManagedRecord): boolean {
   return record.snapshot?.settingsStaged === true && record.snapshot.policyOnlyStaged !== true;
 }
+
+/** Native mode settings, when present, must describe the same model and effort as the reply. */
+export function verifiedCodexAttachedMode(mode: unknown, model: string, effort: string | null) {
+  if (mode == null) return null;
+  if (!isObject(mode) || (mode.mode !== "default" && mode.mode !== "plan"))
+    throw new Error("model-unverified");
+  const settings = mode.settings;
+  if (
+    settings !== undefined &&
+    (!isObject(settings) ||
+      (Object.hasOwn(settings, "model") && settings.model !== model) ||
+      (Object.hasOwn(settings, "reasoning_effort") && settings.reasoning_effort !== effort) ||
+      (Object.hasOwn(settings, "reasoningEffort") && settings.reasoningEffort !== effort))
+  )
+    throw new Error("model-unverified");
+  return mode;
+}

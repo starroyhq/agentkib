@@ -5934,6 +5934,226 @@ describe("Codex local in-place registration", () => {
 });
 
 describe("Codex Plan mode", () => {
+  it.each([
+    ["send", "same"],
+    ["send", "switched"],
+    ["send", "reselected"],
+    ["compact", "same"],
+    ["compact", "switched"],
+    ["compact", "reselected"],
+  ] as const)(
+    "r7 first import keeps a saved model tied to the choosing account for %s (%s)",
+    async (operation, identity) => {
+      const f = fixture();
+      let account = chatgptAccount("account-a", "same-workspace");
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
+      expect(await control(f, "settings", { model: "model-b" })).toMatchObject({ accepted: true });
+      if (identity !== "same") account = chatgptAccount("account-b", "same-workspace");
+      if (identity === "reselected")
+        expect(await control(f, "settings", { model: "model-b" })).toMatchObject({
+          accepted: true,
+        });
+      const from = f.requests.length;
+      const result = await control(f, operation);
+      const frames = f.requests
+        .slice(from)
+        .filter(({ method }) =>
+          ["thread/resume", "turn/start", "thread/compact/start"].includes(method),
+        );
+      if (identity === "switched") {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "model-unverified",
+        });
+        expect(frames).toEqual([]);
+      } else {
+        expect(result).toMatchObject({ accepted: true });
+        expect(frames[0]).toMatchObject({ method: "thread/resume", params: { model: "model-b" } });
+        expect(frames.map(({ method }) => method)).toEqual([
+          "thread/resume",
+          operation === "send" ? "turn/start" : "thread/compact/start",
+        ]);
+      }
+    },
+  );
+
+  it.each(["send", "compact", "resume"] as const)(
+    "r7 %s keeps the original attach outcome when native settings conflict",
+    async (operation) => {
+      for (const difference of ["matching", "model", "effort", "tier"]) {
+        const f = fixture();
+        const account = chatgptAccount("account-a");
+        f.intercept((method) => (method === "account/read" ? account : undefined));
+        f.setModels([{ ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] }]);
+        f.setPolicyReply({ reasoningEffort: "low", serviceTier: "priority" });
+        expect(await f.send()).toMatchObject({ accepted: true });
+        f.servers.at(-1)!.complete({ status: "failed" });
+        expect(await f.live()).toMatchObject({ status: "idle" });
+        await f.web.managedLifecycle({
+          operation: "release",
+          sessionId: f.summary.id,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+        });
+        f.setPolicyReply({
+          reasoningEffort: "low",
+          serviceTier: difference === "tier" ? null : "priority",
+          collaborationMode: {
+            mode: "default",
+            settings: {
+              model: difference === "model" ? "model-b" : "model-a",
+              reasoning_effort: difference === "effort" ? "high" : "low",
+            },
+          },
+        });
+        const live = await f.live();
+        const request = {
+          operation,
+          sessionId: f.summary.id,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" && { text: "Continue the same task" }),
+        };
+        const run = () =>
+          operation === "resume" ? f.web.managedResume(request) : f.web.managedControl(request);
+        const from = f.requests.length;
+        const result = await run();
+        const frames = () =>
+          f.requests
+            .slice(from)
+            .map(({ method }) => method)
+            .filter((method) =>
+              ["thread/resume", "thread/compact/start", "turn/start"].includes(method),
+            );
+        if (difference === "matching") {
+          expect(result).toMatchObject({ accepted: true });
+          expect(frames()).toEqual(
+            operation === "resume"
+              ? ["thread/resume"]
+              : ["thread/resume", operation === "send" ? "turn/start" : "thread/compact/start"],
+          );
+        } else {
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "unknown",
+            reason: "control-outcome-unconfirmed",
+          });
+          expect(await run()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+          expect(
+            readControlReceipt(f.root, {
+              requestId: request.requestId,
+              deviceId: request.deviceId,
+            }),
+          ).toMatchObject({
+            found: true,
+            status: "unknown",
+            requestId: request.requestId,
+          });
+          expect(frames()).toEqual(["thread/resume"]);
+        }
+      }
+    },
+  );
+
+  it.each([
+    "late-rejection",
+    "noticed-same",
+    "noticed-different",
+    "other-turn",
+    "stable-success",
+    "contrary-failure",
+    "start-rpc-lost",
+  ] as const)(
+    "r7 keeps delayed completion evidence with the accepted turn (%s)",
+    async (scenario) => {
+      const f = fixture();
+      const a = chatgptAccount("account-a", "same-workspace");
+      let account: unknown = a;
+      let nextTurn = "initial-turn";
+      const denial = {
+        status: "failed",
+        error: {
+          message: "Native refused the model",
+          codexErrorInfo: "modelNotFound",
+          additionalDetails: "model_not_in_accessible_catalog",
+        },
+      };
+      f.intercept((method, _params, server) => {
+        if (method === "account/read") return account;
+        if (method !== "turn/start") return;
+        const turn = { id: nextTurn, status: "inProgress" };
+        if (scenario === "start-rpc-lost" && nextTurn === "initial-turn") {
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn },
+          });
+          return new CodexAppServerError({ code: -32603, message: "missing turn acknowledgment" });
+        }
+        return { turn };
+      });
+      const requestId = randomUUID();
+      const first = await control(f, "send", { requestId });
+      expect(first).toMatchObject(
+        scenario === "start-rpc-lost"
+          ? { accepted: false, controlOutcome: "unknown" }
+          : { accepted: true },
+      );
+      const server = f.servers.at(-1)!;
+      const finish = (turn: Record<string, unknown> = {}) =>
+        server.complete({ id: "initial-turn", ...turn });
+      if (
+        ["late-rejection", "other-turn", "stable-success", "contrary-failure"].includes(scenario)
+      ) {
+        finish();
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
+      if (scenario.startsWith("noticed")) {
+        server.emit("notification", { method: "account/updated", params: { reason: "unknown" } });
+        if (scenario === "noticed-different") {
+          account = chatgptAccount("account-b", "same-workspace");
+          await f.web.sessionProviderOptions("codex");
+        }
+      }
+      if (scenario === "other-turn") finish({ ...denial, id: "different-turn" });
+      else if (scenario === "contrary-failure")
+        finish({ status: "failed", error: { message: "server_busy" } });
+      else if (scenario !== "stable-success") finish(denial);
+      await f.live();
+      const blocked = ["late-rejection", "noticed-same", "start-rpc-lost"].includes(scenario);
+      expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
+        models: [
+          {
+            id: "model-a",
+            availability: blocked
+              ? { available: false, reason: "account-restricted" }
+              : { available: true, verification: "on-use" },
+          },
+        ],
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: scenario === "start-rpc-lost" ? "unknown" : "accepted",
+      });
+      if (["stable-success", "contrary-failure", "late-rejection"].includes(scenario)) {
+        f.setModels([listedCodexModel("model-b")]);
+        nextTurn = "next-turn";
+        const from = f.requests.length;
+        const result = await control(f, "send");
+        expect(result).toMatchObject(
+          scenario === "stable-success"
+            ? { accepted: true }
+            : { accepted: false, controlOutcome: "not-dispatched" },
+        );
+        expect(f.requests.slice(from).filter(({ method }) => method === "turn/start")).toHaveLength(
+          scenario === "stable-success" ? 1 : 0,
+        );
+      }
+    },
+  );
   async function control(
     f: ReturnType<typeof fixture>,
     operation: "send" | "settings",
@@ -6262,6 +6482,359 @@ describe("Codex Plan mode", () => {
       expect(await control(f, "settings", { model: "model-a" })).toMatchObject({ accepted: true });
       expect(await control(f, "send")).toMatchObject({ accepted: true });
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(3);
+    },
+  );
+
+  it.each(["malformed before release", "malformed after release", "known account switch"])(
+    "keeps the last denial until a verified account change (%s)",
+    async (scenario) => {
+      const f = fixture();
+      const a = chatgptAccount("account-a", "same-workspace");
+      let account: unknown = a;
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      f.setTurnFailure(
+        new CodexAppServerError({ code: 400, message: "model_not_in_accessible_catalog" }),
+      );
+      const requestId = randomUUID();
+      expect(await control(f, "send", { requestId })).toMatchObject({
+        reason: "account-restricted",
+      });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "account-restricted" },
+      });
+      f.setTurnFailure(undefined);
+      const options = () => f.web.sessionProviderOptions("codex");
+      const denied = { available: false, reason: "account-restricted" };
+      const offered = { available: true, verification: "on-use" };
+      expect(await options()).toMatchObject({ models: [{ id: "model-a", availability: denied }] });
+      const release = async () =>
+        expect(
+          await f.web.managedLifecycle({
+            operation: "release",
+            sessionId: f.summary.id,
+            requestId: randomUUID(),
+            deviceId: "fixture",
+          }),
+        ).toMatchObject({ accepted: true });
+      if (scenario !== "malformed before release") await release();
+      const switched = scenario === "known account switch";
+      account = switched ? chatgptAccount("account-b", "same-workspace") : {};
+      expect(await options()).toMatchObject({
+        models: [
+          {
+            id: "model-a",
+            availability: switched ? offered : { available: false, reason: "model-unverified" },
+          },
+        ],
+      });
+      account = a;
+      if (scenario === "malformed before release") await release();
+      expect(await options()).toMatchObject({
+        models: [{ id: "model-a", availability: switched ? offered : denied }],
+      });
+      const first = f.requests.length;
+      expect(
+        await f.web.sessionProviderCreate("codex", {
+          workspaceId: "workspace",
+          policyId: "workspace-write-on-request",
+          model: "model-a",
+          requestId: randomUUID(),
+          deviceId: "fixture",
+        }),
+      ).toMatchObject(
+        switched ? { accepted: true } : { accepted: false, reason: "account-restricted" },
+      );
+      expect(
+        f.requests.slice(first).filter(({ method }) => method === "thread/start"),
+      ).toHaveLength(switched ? 1 : 0);
+    },
+  );
+
+  it("records a resident account's rejection independently of the cold account", async () => {
+    const f = fixture();
+    const a = chatgptAccount("account-a", "same-workspace");
+    const b = chatgptAccount("account-b", "same-workspace");
+    f.intercept((method) => (method === "account/read" ? a : undefined));
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const resident = f.servers.at(-1)!;
+    resident.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    f.intercept((method, _params, server) =>
+      method === "account/read" ? (server === resident ? a : b) : undefined,
+    );
+    const options = () => f.web.sessionProviderOptions("codex");
+    const offered = { available: true, verification: "on-use" };
+    const denied = { available: false, reason: "account-restricted" };
+    expect(await options()).toMatchObject({ models: [{ id: "model-a", availability: offered }] });
+
+    f.setTurnFailure(
+      new CodexAppServerError({
+        code: 400,
+        message: "Account fixture detail",
+        data: { error: { subreason: "model_not_in_accessible_catalog" } },
+      }),
+    );
+    const requestId = randomUUID();
+    expect(await control(f, "send", { requestId })).toMatchObject({ reason: "account-restricted" });
+    f.setTurnFailure(undefined);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "not-dispatched",
+      ack: { reason: "account-restricted" },
+    });
+    expect(await settingsState(f)).toMatchObject({
+      models: [{ id: "model-a", availability: denied }],
+    });
+    const first = f.requests.length;
+    expect(await control(f, "send")).toMatchObject({
+      accepted: false,
+      reason: "account-restricted",
+    });
+    expect(await options()).toMatchObject({ models: [{ id: "model-a", availability: offered }] });
+    expect(
+      await f.web.sessionProviderCreate("codex", {
+        workspaceId: "workspace",
+        policyId: "workspace-write-on-request",
+        model: "model-a",
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(
+      f.requests
+        .slice(first)
+        .filter(({ method }) => method === "turn/start" || method === "thread/start")
+        .map(({ method }) => method),
+    ).toEqual(["thread/start"]);
+  });
+
+  it("restores fresh cold options and explicit settings after one malformed account sample", async () => {
+    const f = fixture();
+    const a = chatgptAccount("account-a", "same-workspace");
+    let account: unknown = a;
+    f.intercept((method) => (method === "account/read" ? account : undefined));
+    const options = () => f.web.sessionProviderOptions("codex");
+    const offered = { available: true, verification: "on-use" };
+    expect(await options()).toMatchObject({ models: [{ id: "model-a", availability: offered }] });
+    account = {};
+    expect(await options()).toMatchObject({
+      models: [
+        {
+          id: "model-a",
+          availability: { available: false, reason: "model-unverified" },
+        },
+      ],
+    });
+    account = a;
+    for (let i = 0; i < 2; i++) {
+      expect(await options()).toMatchObject({ models: [{ id: "model-a", availability: offered }] });
+    }
+    expect(await control(f, "settings", { model: "model-a" })).toMatchObject({ accepted: true });
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    expect(f.requests.filter(({ method }) => method === "turn/start")).toMatchObject([
+      { params: { model: "model-a" } },
+    ]);
+  });
+
+  it.each(["stable", "malformed", "notification before its first reply"])(
+    "rechecks cross-connection execution proof after a cold sample is %s",
+    async (scenario) => {
+      const f = fixture();
+      const a = chatgptAccount("account-a", "same-workspace");
+      let account: unknown = a;
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const options = () => f.web.sessionProviderOptions("codex");
+      if (scenario === "malformed") {
+        account = {};
+        expect(await options()).toMatchObject({
+          models: [
+            {
+              id: "model-a",
+              availability: { available: false, reason: "model-unverified" },
+            },
+          ],
+        });
+        account = a;
+      } else if (scenario !== "stable") {
+        let delivered = false;
+        f.intercept((method, _params, server) => {
+          if (method !== "account/read") return;
+          if (!delivered) {
+            delivered = true;
+            server.emit("notification", {
+              method: "account/updated",
+              params: { reason: "unknown" },
+            });
+          }
+          return a;
+        });
+        expect(await options()).toMatchObject({ available: false, reason: "session-retiring" });
+        expect(delivered).toBe(true);
+      }
+      expect(
+        await f.web.managedLifecycle({
+          operation: "release",
+          sessionId: f.summary.id,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+        }),
+      ).toMatchObject({ accepted: true });
+      f.setModels([listedCodexModel("model-b")]);
+      expect(await options()).toMatchObject({
+        models: [{ id: "model-b", availability: { available: true } }],
+      });
+      const first = f.requests.length;
+      const stillCurrent = scenario === "stable";
+      expect(await control(f, "send")).toMatchObject(
+        stillCurrent
+          ? { accepted: true }
+          : {
+              accepted: false,
+              reason: "model-unverified",
+              controlOutcome: "not-dispatched",
+            },
+      );
+      expect(
+        f.requests
+          .slice(first)
+          .filter(({ method }) => method === "thread/resume" || method === "turn/start")
+          .map(({ method }) => method),
+      ).toEqual(stillCurrent ? ["thread/resume", "turn/start"] : []);
+    },
+  );
+
+  it.each([
+    [
+      "RPC busy overrides fixed text",
+      false,
+      false,
+      "model_not_in_accessible_catalog",
+      "server_busy",
+    ],
+    [
+      "RPC busy with an echoed marker",
+      false,
+      false,
+      "invalid task, sample input: model_not_in_accessible_catalog",
+      "server_busy",
+    ],
+    [
+      "RPC unrelated text",
+      false,
+      false,
+      "invalid task, sample input: model_not_in_accessible_catalog",
+      undefined,
+    ],
+    ["RPC fixed text", false, true, "model_not_in_accessible_catalog", undefined],
+    [
+      "RPC structured denial",
+      false,
+      true,
+      "Account fixture detail",
+      "model_not_in_accessible_catalog",
+    ],
+    [
+      "terminal busy overrides fixed text",
+      true,
+      false,
+      "model_not_in_accessible_catalog",
+      "serverOverloaded",
+    ],
+    [
+      "terminal unrelated text",
+      true,
+      false,
+      "invalid task, sample input: model_not_in_accessible_catalog",
+      undefined,
+    ],
+    ["terminal fixed text", true, true, "model_not_in_accessible_catalog", undefined],
+    [
+      "terminal model-not-found with exact catalog detail",
+      true,
+      true,
+      "Account fixture detail",
+      "modelNotFound",
+    ],
+  ] as const)(
+    "authorizes a native account refusal only from its explicit evidence (%s)",
+    async (_label, terminal, restricted, message, classification) => {
+      const f = fixture();
+      const account = chatgptAccount("account-a", "same-workspace");
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      if (!terminal)
+        f.setTurnFailure(
+          new CodexAppServerError({
+            code: 400,
+            message,
+            data: classification && {
+              error: { code: "model_not_found", subreason: classification },
+            },
+          }),
+        );
+      const requestId = randomUUID();
+      const result = await control(f, "send", { requestId });
+      f.setTurnFailure(undefined);
+      if (terminal) {
+        expect(result).toMatchObject({ accepted: true });
+        resident.complete({
+          status: "failed",
+          error: {
+            message,
+            codexErrorInfo: classification ?? null,
+            additionalDetails:
+              classification === "modelNotFound" ? "model_not_in_accessible_catalog" : null,
+          },
+        });
+        expect(await f.live()).toMatchObject({ status: "idle" });
+        expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+          status: "accepted",
+        });
+      } else if (restricted) {
+        expect(result).toMatchObject({
+          accepted: false,
+          reason: "account-restricted",
+          controlOutcome: "not-dispatched",
+        });
+      } else {
+        expect(result).toMatchObject({ accepted: false });
+        expect(result.reason).not.toBe("account-restricted");
+      }
+      const options = await f.web.sessionProviderOptions("codex");
+      expect(options).toMatchObject({
+        models: [
+          {
+            id: "model-a",
+            availability: restricted
+              ? { available: false, reason: "account-restricted" }
+              : { available: true, verification: "on-use" },
+          },
+        ],
+      });
+      const first = f.requests.length;
+      expect(
+        await f.web.sessionProviderCreate("codex", {
+          workspaceId: "workspace",
+          policyId: "workspace-write-on-request",
+          model: "model-a",
+          requestId: randomUUID(),
+          deviceId: "fixture",
+        }),
+      ).toMatchObject(
+        restricted ? { accepted: false, reason: "account-restricted" } : { accepted: true },
+      );
+      expect(
+        f.requests.slice(first).filter(({ method }) => method === "thread/start"),
+      ).toHaveLength(restricted ? 0 : 1);
     },
   );
 

@@ -148,9 +148,17 @@ async function verifyCodexSendAccount(
     (!account || account === "external") && !sameCredentials()
       ? { reason: "credentials-changed" }
       : account;
-  const readWithObservation = async (timeout?: number) => {
-    const value = await read(timeout);
-    if (sameCredentials()) acceptObservation?.(value);
+  let rejectedObservation: { error: unknown } | undefined;
+  const readWithObservation = async (...args: Parameters<typeof read>) => {
+    const value = await read(...args);
+    if (acceptObservation && sameCredentials()) {
+      try {
+        acceptObservation(value);
+      } catch (error) {
+        // A trusted suitability check can reject an otherwise successful account read.
+        rejectedObservation = { error };
+      }
+    }
     return value;
   };
   const started = performance.now();
@@ -200,6 +208,7 @@ async function verifyCodexSendAccount(
     invalidateCodexSendAccount(scope);
     throw new Error(CODEX_AUTH_UNAVAILABLE);
   }
+  if (rejectedObservation) throw rejectedObservation.error;
   // An external provider's exemption applies to this read of the writer.
   if (account === undefined && version !== undefined)
     verified.set(scope, { version, until: performance.now() + 2_000 });
@@ -247,13 +256,15 @@ export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
   options: CodexStartupAccountCheck = {},
+  acceptObservation?: (value: unknown) => void,
 ): Promise<void> {
-  return assertCodexSendAccount(
+  return verifyCodexSendAccount(
     session,
     home,
     (timeoutMs = 2_500) =>
       session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
     options.startupProbe,
     options.allowExternal,
+    acceptObservation,
   );
 }

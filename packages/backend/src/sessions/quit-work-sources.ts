@@ -1,7 +1,11 @@
 import { REMOTE_ERROR_CODES as codes, type QuitWorkOutcome } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { readControlReceipt } from "../control-receipt";
-import { quitWorkReason, type NoteQuitWorkReason } from "./quit-work-result";
+import {
+  codexQuitConfirmationReason,
+  quitWorkReason,
+  type NoteQuitWorkReason,
+} from "./quit-work-result";
 import { recordQuitQueueRestoreFailure } from "./quit-work-trace";
 
 export function quitWorkSessions(catalog: unknown) {
@@ -86,14 +90,18 @@ export function resolveQuitWorkReceipt(
       ? ("reason" in ack && ack.reason) || ("error" in ack && ack.error)
       : undefined,
   );
-  if (reason)
-    note(reason === codes.quitWorkManualRequired ? codes.quitWorkQueueUnconfirmed : reason);
-  return reason === codes.quitWorkManualRequired ||
-    reason === codes.accountUnavailable ||
-    (mode === "codex-managed" &&
-      (reason === codes.modelUnverified ||
-        reason === codes.accountRestricted ||
-        reason === codes.sessionRetiring))
-    ? "manual-required"
-    : "skipped";
+  const manualReason =
+    reason === codes.quitWorkManualRequired
+      ? codes.quitWorkQueueUnconfirmed
+      : mode === "codex-managed"
+        ? codexQuitConfirmationReason(reason)
+        : reason === codes.accountUnavailable
+          ? reason
+          : undefined;
+  if (manualReason) {
+    note(manualReason);
+    return "manual-required";
+  }
+  if (reason) note(reason);
+  return "skipped";
 }

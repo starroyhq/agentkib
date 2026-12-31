@@ -3,7 +3,7 @@ import type {
   QuitWorkSource,
   QuitWorkSourceWitness,
 } from "../../sessions/quit-work-source-witness";
-import { stableJson } from "../../sessions/control-admission";
+import { stableJson } from "../../sessions/control-fingerprint";
 import { observeReadDeliveryDirectory } from "../../sessions/read-delivery-source";
 import type { CodexAppServerSession } from "./codex-app-server";
 

@@ -116,7 +116,7 @@ export interface QuitWorkDependencies {
   beforeDispatch?: (
     entry: Checkpoint,
     note: NoteQuitWorkReason,
-  ) => Promise<"skipped" | "manual-required" | undefined>;
+  ) => Promise<"skipped" | "manual-required" | "owner-unverified" | undefined>;
   dispatch: (entry: Checkpoint, text: string, note: NoteQuitWorkReason) => Promise<QuitWorkOutcome>;
   receipt: (entry: Checkpoint, note: NoteQuitWorkReason) => QuitWorkOutcome;
   report: (entry: Checkpoint, assignment: Assignment, outcome: QuitWorkReportOutcome) => void;
@@ -136,7 +136,8 @@ export class QuitWork {
       verified?: QuitWorkNativeQueue | null;
     }
   >();
-  readonly #verifiedManual = new Map<string, "continue" | "open-session">();
+  readonly #verifiedManual = new Map<string, "continue" | "open-session" | "verify-owner">();
+  readonly #manualChecks = new Map<string, Promise<QuitWorkResult>>();
   readonly #inFlight = new Set<Promise<unknown>>();
   readonly #dispatching = new Set<string>();
   readonly #lateReceipts = new Set<string>();
@@ -543,7 +544,15 @@ export class QuitWork {
     }
   }
 
-  async #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
+  #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
+    const pending = this.#manualChecks.get(entry.id);
+    if (pending) return pending;
+    const check = this.#readManual(entry).finally(() => this.#manualChecks.delete(entry.id));
+    this.#manualChecks.set(entry.id, check);
+    return check;
+  }
+
+  async #readManual(entry: Checkpoint): Promise<QuitWorkResult> {
     if (entry.nativeQueueCount !== undefined) {
       this.#verifiedManual.set(entry.id, "open-session");
       return { outcome: "manual-required", reason: codes.quitWorkQueueUnconfirmed };
@@ -570,11 +579,10 @@ export class QuitWork {
     }
     if (!check) {
       const refused = reason ?? codes.quitWorkEvidenceChanged;
+      if (refused === codes.codexOwnerCheckUnavailable) return this.#waitForOwner(entry);
       if (
         entry.reason === codes.modelUnverified &&
-        (refused === codes.quitWorkCandidateUnavailable ||
-          refused === codes.codexOwnerBusy ||
-          refused === codes.codexOwnerCheckUnavailable)
+        (refused === codes.quitWorkCandidateUnavailable || refused === codes.codexOwnerBusy)
       ) {
         this.#verifiedManual.set(entry.id, "open-session");
         return { outcome: "manual-required", reason: entry.reason };
@@ -656,6 +664,7 @@ export class QuitWork {
       });
       if (this.#stopping || this.#entries.find(({ id }) => id === entry.id) !== entry)
         return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
+      if (preflight === "owner-unverified") return this.#waitForOwner(entry);
       if (preflight === "manual-required") return this.#requireManual(entry, reason);
       if (preflight === "skipped") return this.#finish(entry, preflight, reason);
     }
@@ -689,7 +698,7 @@ export class QuitWork {
       }
       const result =
         outcome === "manual-required"
-          ? await this.#requireManual(claimed, reason)
+          ? await this.#manualOutcome(claimed, reason)
           : this.#finish(claimed, outcome, this.#resultReason(outcome, reason));
       return recordQuitWorkOutcome("quit-work-dispatch", started, result);
     } finally {
@@ -725,7 +734,7 @@ export class QuitWork {
     const unwritten = this.#unwritten.get(entry.id);
     if (unwritten && unwritten.outcome !== "unknown") {
       const { outcome } = unwritten;
-      if (outcome === "manual-required") return this.#requireManual(entry, unwritten.reason);
+      if (outcome === "manual-required") return this.#manualOutcome(entry, unwritten.reason);
       return this.#finish(
         entry,
         outcome,
@@ -750,12 +759,34 @@ export class QuitWork {
     }
     const result =
       outcome === "manual-required"
-        ? await this.#requireManual(entry, reason)
+        ? await this.#manualOutcome(entry, reason)
         : this.#finish(entry, outcome, this.#resultReason(outcome, reason));
     return recordQuitWorkOutcome("quit-work-reconcile", started, result);
   }
 
-  async #requireManual(entry: Checkpoint, reason?: RemoteErrorCode): Promise<QuitWorkResult> {
+  #manualOutcome(entry: Checkpoint, reason?: RemoteErrorCode) {
+    return reason === codes.codexOwnerCheckUnavailable
+      ? this.#waitForOwner(entry)
+      : this.#requireManual(entry, reason);
+  }
+
+  #waitForOwner(entry: Checkpoint): Promise<QuitWorkResult> {
+    if (entry.phase !== "manual" || entry.evidence.manualOnly !== true || entry.sourceWitness)
+      return this.#requireManual(entry, entry.reason, true);
+    return Promise.resolve(this.#showWaitingForOwner(entry));
+  }
+
+  #showWaitingForOwner(entry: Checkpoint): QuitWorkResult {
+    this.#verifiedManual.set(entry.id, "verify-owner");
+    this.#report(entry, "not-continued");
+    return { outcome: "manual-required", reason: codes.codexOwnerCheckUnavailable };
+  }
+
+  async #requireManual(
+    entry: Checkpoint,
+    reason?: RemoteErrorCode,
+    verifyOwner = false,
+  ): Promise<QuitWorkResult> {
     const started = performance.now();
     const manualReason = reason ?? entry.reason ?? codes.quitWorkManualRequired;
     let manual: Checkpoint;
@@ -774,7 +805,7 @@ export class QuitWork {
       );
     }
     this.#unwritten.delete(entry.id);
-    return this.#checkManual(manual);
+    return verifyOwner ? this.#showWaitingForOwner(manual) : this.#checkManual(manual);
   }
 
   #listEntry(entry: Checkpoint, includeTerminalResults: boolean): InterruptedQuitWork | undefined {
@@ -810,13 +841,14 @@ export class QuitWork {
         reason: codes.controlOutcomeUnconfirmed,
       };
     const action = outcome === "manual" ? this.#verifiedManual.get(id) : undefined;
+    const manualReason = action === "verify-owner" ? codes.codexOwnerCheckUnavailable : reason;
     if (action)
       return {
         ...fields,
         status: "interrupted",
         resumable: action === "continue",
-        ...(reason && { reason }),
-        ...(action === "open-session" && { openSession: true }),
+        ...(manualReason && { reason: manualReason }),
+        ...(action !== "continue" && { openSession: true }),
       };
     if (
       outcome === "manual-required" &&
@@ -844,6 +876,12 @@ export class QuitWork {
     for (const { id } of this.#entries) {
       const entry = this.#entries.find((candidate) => candidate.id === id);
       if (entry && this.#canReconcile(entry)) await this.#reconcile(entry);
+      else if (
+        !this.#stopping &&
+        entry?.phase === "manual" &&
+        this.#verifiedManual.get(id) === "verify-owner"
+      )
+        await this.#run(this.#checkManual(entry));
     }
     return this.#results(includeTerminalResults);
   }
@@ -856,6 +894,8 @@ export class QuitWork {
       return { outcome: "skipped", reason: entry.reason };
     const action = this.#verifiedManual.get(id);
     if (entry?.phase !== "manual" || !action) return { outcome: "skipped" };
+    if (action === "verify-owner")
+      return { outcome: "manual-required", reason: codes.codexOwnerCheckUnavailable };
     if (action === "open-session")
       return { outcome: "manual-required", ...(entry.reason && { reason: entry.reason }) };
     return this.#run(this.#dispatch(entry));

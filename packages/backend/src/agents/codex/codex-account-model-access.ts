@@ -6,6 +6,7 @@ import {
   codexAccountUpdateChangesIdentity,
   type CodexAppServerSession,
 } from "./codex-app-server";
+import { codexAccountModelRejection } from "./codex-turn-error";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
 import {
   codexQuitModelWitness,
@@ -195,54 +196,6 @@ function readCatalogSnapshot(response: unknown): CatalogSnapshot {
   return { models, complete, ambiguous: [...ambiguous] };
 }
 
-/** A terminal notice can precede the reply that binds this dispatch to its turn. */
-export class CodexModelTurnObservation {
-  #turnId?: string;
-  #earlyCompletions = new Map<string, { rejected: boolean; succeeded: boolean }>();
-  #overflowed = false;
-  finished = false;
-
-  constructor(
-    readonly block: () => void,
-    readonly confirm: () => void,
-  ) {}
-
-  accept(turnId: string) {
-    this.#turnId = turnId;
-    const completion = this.#earlyCompletions.get(turnId);
-    this.#earlyCompletions.clear();
-    if (completion)
-      this.complete(turnId, {
-        ...completion,
-        succeeded: completion.succeeded && !this.#overflowed,
-      });
-  }
-
-  complete(turnId: string, completion: { rejected: boolean; succeeded: boolean }) {
-    if (this.finished) return;
-    if (this.#turnId === turnId) {
-      this.finished = true;
-      if (completion.rejected) this.block();
-      else if (completion.succeeded) this.confirm();
-    } else if (this.#turnId === undefined) {
-      const previous = this.#earlyCompletions.get(turnId);
-      if (!previous && this.#earlyCompletions.size >= 8) {
-        this.#overflowed = true;
-        return;
-      }
-      this.#earlyCompletions.set(
-        turnId,
-        previous
-          ? {
-              rejected: previous.rejected || completion.rejected,
-              succeeded: previous.succeeded && completion.succeeded,
-            }
-          : completion,
-      );
-    }
-  }
-}
-
 /** Observations and explicit native denials are scoped to the current login and home. */
 export class CodexAccountModelCatalog {
   #identity = new CodexModelIdentity();
@@ -322,6 +275,7 @@ export class CodexAccountModelCatalog {
       access.loggedOut,
     );
     const transferEpoch = generation.transferEpoch;
+    const connectionEpoch = this.#identity.connectionEpoch(session);
     const sameScope = () =>
       sameTransport() &&
       generation.transferEpoch === transferEpoch &&
@@ -337,7 +291,14 @@ export class CodexAccountModelCatalog {
     };
     const denied = generation.denied;
     const block = (model: string) => {
-      if (generation.retired || !this.#identity.current(session, generation) || denied.has(model))
+      if (
+        codexCredentialVersion(home) !== credentials ||
+        !(
+          this.#identity.current(session, generation) ||
+          this.#identity.recognizes(session, generation)
+        ) ||
+        denied.has(model)
+      )
         return false;
       denied.add(model);
       return true;
@@ -360,14 +321,19 @@ export class CodexAccountModelCatalog {
             : { available: true as const, verification: "on-use" as const },
         };
       });
+    const sampleScope = () => {
+      const commit = this.#identity.begin(home, session, resident);
+      return (after: AccountScope) => {
+        assertCurrent();
+        if (after.scopeKey !== access.scopeKey) {
+          commit(JSON.stringify([credentials, after.scopeKey]), after.verified, after.loggedOut);
+          throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+        }
+      };
+    };
     const recheck = async (timeout?: number) => {
-      const next = this.#identity.begin(home, session, resident);
-      const after = await readScope(session, timeout);
-      assertCurrent();
-      if (after.scopeKey !== access.scopeKey) {
-        next(JSON.stringify([credentials, after.scopeKey]), after.verified, after.loggedOut);
-        throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
-      }
+      const accept = sampleScope();
+      accept(await readScope(session, timeout));
     };
     const readModels = async () => {
       try {
@@ -389,7 +355,9 @@ export class CodexAccountModelCatalog {
         proof.target.native_id === target.native_id) &&
       (basis ? proof.target.model === target.model : sameCombination(proof.target, target)) &&
       proof.generation === generation &&
-      proof.transferEpoch === transferEpoch &&
+      (proof.session.deref() === session
+        ? proof.connectionEpoch === connectionEpoch
+        : proof.transferEpoch === transferEpoch) &&
       isCurrentGeneration();
     const transferable = (proof: CodexModelExecutionProof | undefined, target: ModelTarget) =>
       generation.transferable &&
@@ -407,6 +375,21 @@ export class CodexAccountModelCatalog {
       assertScope,
       assertCurrent,
       block,
+      prepareAccountObservation: () => {
+        const accept = sampleScope();
+        return (value: unknown) => {
+          const after = accountScope(value);
+          try {
+            accept(after);
+          } catch (error) {
+            if (after.loggedOut || !after.verified)
+              throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+            if (error instanceof Error && error.message === REMOTE_ERROR_CODES.sessionRetiring)
+              throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+            throw error;
+          }
+        };
+      },
       denied: (model: string) => denied.has(model),
       origin: async (target: ModelTarget): Promise<CodexQuitModelOrigin | undefined> => {
         if (!access.comparable || credentials === undefined) return;
@@ -428,6 +411,7 @@ export class CodexAccountModelCatalog {
               session: new WeakRef(session),
               generation,
               transferEpoch,
+              connectionEpoch,
               config: configurationStamp(target.home, target.cwd),
             }
           : undefined,
@@ -829,6 +813,7 @@ export class CodexAccountModelCatalog {
     };
     validate();
     const consumed = new Set<string>();
+    let confirmedExecution: CodexModelExecutionProof | undefined;
     return {
       models: catalog.models,
       consume: (step: string) => {
@@ -890,9 +875,23 @@ export class CodexAccountModelCatalog {
           }
         };
       },
+      prepareAccountObservation: catalog.prepareAccountObservation,
       recheck: async () => {
-        await catalog.recheck();
+        if (quitSource) {
+          const fresh = await this.read(session, home, cwd, startup);
+          const reason = this.#compareQuitSource(
+            fresh,
+            target,
+            quitSource,
+            await fresh.origin(target),
+          );
+          if (reason) throw new Error(reason);
+        } else await catalog.recheck();
         validate();
+      },
+      revoke: () => {
+        if (confirmedExecution && this.#executions.get(id) === confirmedExecution)
+          this.#executions.delete(id);
       },
       confirm: () => {
         if (
@@ -904,7 +903,10 @@ export class CodexAccountModelCatalog {
         )
           return;
         const proof = catalog.prove(target);
-        if (proof) this.#executions.set(id, proof);
+        if (proof) {
+          this.#executions.set(id, proof);
+          confirmedExecution = proof;
+        }
       },
     };
   }
@@ -915,26 +917,16 @@ type CodexModelExecutionProof = {
   session: WeakRef<CodexAppServerSession>;
   generation: ModelLogin;
   transferEpoch: number;
+  connectionEpoch: number | undefined;
   config?: string;
 };
-
-export function codexAccountModelRejectionDetails(value: unknown): boolean {
-  const data = record(value);
-  const nested = record(data?.error);
-  const marker = "model_not_in_accessible_catalog";
-  return [data?.code, data?.subreason, nested?.code, nested?.subreason].includes(marker);
-}
-
-// Compatibility: Some App Server releases carry the catalog marker only in the failure text.
-export function codexAccountModelRejectionText(value: unknown): boolean {
-  return typeof value === "string" && /\bmodel_not_in_accessible_catalog\b/.test(value);
-}
 
 export function isCodexAccountModelRejection(error: unknown): boolean {
   return (
     error instanceof CodexAppServerError &&
-    (codexAccountModelRejectionDetails(error.data) ||
-      ([400, -32600, -32602].includes(error.code ?? 0) &&
-        codexAccountModelRejectionText(error.message)))
+    codexAccountModelRejection(
+      error.data,
+      [400, -32600, -32602].includes(error.code ?? 0) ? error.message : undefined,
+    )
   );
 }

@@ -81,7 +81,7 @@ input.on('line', (line) => {
         const turn = { id: '01900000-0000-7000-8000-000000000002', status: 'inProgress', items: [] };
         frame({ method: 'turn/started', params: { threadId: id, turn } });
         frame({ id: request.id, result: { turn } });
-        frame({ method: 'turn/completed', params: { threadId: id, turn: { ...turn, status: 'failed', error: { message: mode === 'terminal-restrict' ? 'private-fixture@example.invalid model_not_in_accessible_catalog' : 'server_busy', codexErrorInfo: null, additionalDetails: null } } } });
+        frame({ method: 'turn/completed', params: { threadId: id, turn: { ...turn, status: 'failed', error: { message: mode === 'terminal-restrict' ? 'private-fixture@example.invalid' : 'server_busy', codexErrorInfo: mode === 'terminal-restrict' ? 'modelNotFound' : 'serverOverloaded', additionalDetails: mode === 'terminal-restrict' ? 'model_not_in_accessible_catalog' : null } } } });
         return;
       }
       if (mode === 'restrict' || mode === 'restrict-after-start') {

@@ -3,6 +3,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { stableJson } from "../../sessions/control-admission";
 import {
+  codexQuitConfirmationReason,
   quitWorkBlocked,
   quitWorkReason,
   type NoteQuitWorkReason,
@@ -146,8 +147,12 @@ export class CodexQuitRecovery {
           note,
           REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
         );
-      const ready = this.ready(id, evidence, upgrade, note);
-      if (!ready) return "skipped" as const;
+      let unverifiedOwner = false;
+      const ready = this.ready(id, evidence, upgrade, (reason) => {
+        unverifiedOwner = reason === REMOTE_ERROR_CODES.codexOwnerCheckUnavailable;
+        note(reason);
+      });
+      if (!ready) return unverifiedOwner ? ("owner-unverified" as const) : ("skipped" as const);
       if (source) {
         const model = modelSourceForQuit(source, evidence, upgrade);
         const reason = model
@@ -203,8 +208,15 @@ export class CodexQuitRecovery {
         REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
       );
     try {
-      const ready = this.ready(id, interruption, upgrade, note);
-      if (!ready) return "skipped" as const;
+      let readinessReason: ReturnType<typeof quitWorkReason>;
+      const ready = this.ready(id, interruption, upgrade, (reason) => {
+        readinessReason = reason;
+        note?.(reason);
+      });
+      if (!ready)
+        return readinessReason === REMOTE_ERROR_CODES.codexOwnerCheckUnavailable
+          ? ("manual-required" as const)
+          : ("skipped" as const);
       const { record, evidence } = ready;
       if (!modelSource && !this.canReopen(id, evidence))
         return quitWorkBlocked(
@@ -214,18 +226,20 @@ export class CodexQuitRecovery {
         );
       const guard = () => {
         checkAssignment?.();
-        if (!this.ready(id, evidence, false, note))
-          throw new Error(REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
+        let reason: ReturnType<typeof quitWorkReason>;
+        if (!this.ready(id, evidence, false, (code) => (reason = code)))
+          throw new Error(reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
       };
       checkAssignment?.();
       return codexQuitSendOutcome(await dispatch(record, evidence, guard, modelSource), note);
     } catch (error) {
       if (hasUnknown()) return "unknown" as const;
       const reason = quitWorkReason(error);
+      const confirmationReason = codexQuitConfirmationReason(reason);
       return quitWorkBlocked(
-        quitModelNeedsConfirmation(reason) ? ("manual-required" as const) : ("skipped" as const),
+        confirmationReason ? ("manual-required" as const) : ("skipped" as const),
         note,
-        reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+        confirmationReason ?? reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
       );
     }
   }
@@ -360,27 +374,13 @@ export function codexQuitSettingsProof(
     .digest("hex");
 }
 
-export function quitModelNeedsConfirmation(
-  reason: ReturnType<typeof quitWorkReason>,
-): reason is
-  | typeof CODEX_AUTH_UNAVAILABLE
-  | typeof REMOTE_ERROR_CODES.accountRestricted
-  | typeof REMOTE_ERROR_CODES.modelUnverified
-  | typeof REMOTE_ERROR_CODES.sessionRetiring {
-  return (
-    reason === CODEX_AUTH_UNAVAILABLE ||
-    reason === REMOTE_ERROR_CODES.accountRestricted ||
-    reason === REMOTE_ERROR_CODES.modelUnverified ||
-    reason === REMOTE_ERROR_CODES.sessionRetiring
-  );
-}
-
 export function codexQuitSendOutcome(result: unknown, note?: NoteQuitWorkReason) {
   if (isObject(result) && result.accepted === true) return "continued" as const;
   const reason = quitWorkReason(isObject(result) && (result.reason ?? result.error));
   if (isObject(result) && result.controlOutcome === "unknown") return "unknown" as const;
-  if (quitModelNeedsConfirmation(reason))
-    return quitWorkBlocked("manual-required" as const, note, reason);
+  const confirmationReason = codexQuitConfirmationReason(reason);
+  if (confirmationReason)
+    return quitWorkBlocked("manual-required" as const, note, confirmationReason);
   if (reason === REMOTE_ERROR_CODES.quitWorkManualRequired)
     return quitWorkBlocked(
       "manual-required" as const,
@@ -417,9 +417,11 @@ export async function dispatchCodexQuitContinuation(
   consumeModelPermission: (step: string) => void,
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
+  recheckBeforeFirstWrite = false,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
   await auth("quit-work");
+  if (recheckBeforeFirstWrite) await recheckModel();
   if (!queued.length)
     return session.request("turn/start", params, () => {
       claimDispatch("turn/start");

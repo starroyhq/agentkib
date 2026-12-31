@@ -12,15 +12,28 @@ export function codexControlReason(error: unknown): RemoteErrorCode {
   );
 }
 
+export function isCodexAttachedModelMismatch(error: unknown) {
+  return (
+    error instanceof Error &&
+    [
+      "model-unverified",
+      "native-model-unconfirmed",
+      "native-effort-unconfirmed",
+      "codex-service-tier-mismatch",
+    ].includes(error.message)
+  );
+}
+
 export function codexControlRefusal(
   { sessionId, requestId }: { sessionId: string; requestId: string },
   runtimeBootId: string,
   reason: string,
+  outcome: "not-dispatched" | "unknown" = REMOTE_CONTROL_OUTCOMES.notDispatched,
 ) {
   return {
     accepted: false,
     completed: false,
-    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+    controlOutcome: outcome,
     reason,
     sessionId,
     requestId,

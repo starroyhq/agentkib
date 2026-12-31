@@ -1494,8 +1494,7 @@ export function ManagedSessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || (degradedReadOnly && !draftEmpty && (shallow || shallowPending))) &&
-        composer}
+      {(!degradedReadOnly || (!draftEmpty && (shallow || shallowPending))) && composer}
     </div>
   );
 }

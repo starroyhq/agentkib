@@ -284,6 +284,7 @@ import {
 } from "./codex-managed-models";
 import {
   filterCodexModelsByAccount,
+  isCodexAccountModelRejection,
   projectCodexAccountModelAccess,
   type CodexAccountModelAccess,
 } from "./codex-account-model-access";
@@ -4823,6 +4824,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   workerRestart ? 4_000 : undefined,
                 );
         } catch (error) {
+          if (isCodexAccountModelRejection(error)) throw new Error("unsupported-model");
           if (
             error instanceof CodexQuitQueueManual ||
             (error instanceof CodexAppServerError &&

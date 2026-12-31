@@ -66,6 +66,7 @@ export function projectCodexAccountModelAccess(value: unknown): CodexAccountMode
     id: identity.id ?? identity.accountId ?? identity.account_id,
     email: identity.email,
     planType: identity.planType,
+    workspace: response.workspaceRouting,
     models: accessibleModels ? [...accessibleModels].sort() : undefined,
   };
   const scopeKey = createHash("sha256").update(JSON.stringify(scopeSource)).digest("hex");
@@ -107,5 +108,11 @@ export function filterCodexModelsByAccount(
     (model) =>
       (!access.accessibleModels || access.accessibleModels.has(model.id)) &&
       !access.deniedModels?.has(model.id),
+  );
+}
+
+export function isCodexAccountModelRejection(error: unknown): boolean {
+  return (
+    error instanceof Error && /model[_-]not[_-]in[_-]accessible[_-]catalog/i.test(error.message)
   );
 }

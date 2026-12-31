@@ -343,9 +343,19 @@ export function matchSessionMedia(
     const scoped = pending && (await pending);
     let result: unknown;
     if (scoped) {
-      const reply = await scoped.execute((claim) => svc.runtime(request, undefined, claim));
-      reply.assertCurrent();
-      result = reply.result;
+      try {
+        const reply = await scoped.execute((claim) => svc.runtime(request, undefined, claim));
+        reply.assertCurrent();
+        result = reply.result;
+      } catch (error) {
+        sessionReads.mapSessionMediaFailure(
+          sessionReads.mapScopeFailure(
+            error,
+            sessionReads.imageScopeChanged(),
+            svc.options.mode !== "lan" && !svc.isFullAccess(svc.grant(hash)),
+          ),
+        );
+      }
     } else {
       result = (
         await sessionReads.legacySessionMedia(sessionReadAccess(svc, hash, sessionId), request)

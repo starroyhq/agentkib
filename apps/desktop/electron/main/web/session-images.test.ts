@@ -7,6 +7,7 @@ import { createServer, request, Server, type IncomingHttpHeaders } from "node:ht
 import { WebAccessService, createWebControlState, HOSTED_ORIGIN } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { RuntimeRequestError } from "../runtime-host";
+import { AttachmentStore } from "./attachments";
 
 describe("session image read boundary", () => {
   let directory: string;
@@ -248,6 +249,43 @@ describe("session image read boundary", () => {
     expect(response.headers["content-range"]).toBe("bytes 0-12/13");
     expect(response.headers["content-type"]).toBe("video/mp4");
     expect(response.body.toString()).toBe("video-fixture");
+  });
+
+  it("maps an unknown media id to the media contract without provider fallback", async () => {
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media")
+        throw new RuntimeRequestError({
+          code: -32000,
+          message: "unknown media",
+          data: { detail: "session-media-unavailable" },
+        });
+      return implementation(params);
+    });
+    const response = await http("/session-media?sessionId=s&mediaId=opaque-media");
+    expect(response.status).toBe(404);
+    expect(response.data).toEqual({ error: "session-media-unavailable" });
+    expect(runtime).toHaveBeenCalledTimes(2);
+    expect(runtime).toHaveBeenLastCalledWith({
+      operation: "session-media",
+      sessionId: "s",
+      mediaId: "opaque-media",
+    });
+  });
+
+  it.each([
+    ["session-media-unavailable", 404],
+    ["session-media-changed", 409],
+    ["session-media-invalid", 400],
+    ["session-media-unsupported", 415],
+  ] as const)("maps %s through the media contract", async (detail, status) => {
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media")
+        throw new RuntimeRequestError({ code: -32000, message: detail, data: { detail } });
+      return implementation(params);
+    });
+    const response = await http("/session-media?sessionId=s&mediaId=opaque-media");
+    expect(response.status).toBe(status);
+    expect(response.data).toEqual({ error: detail });
   });
 
   it("exposes the image GET through the trusted desktop conversation whitelist", async () => {

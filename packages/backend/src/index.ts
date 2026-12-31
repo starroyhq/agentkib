@@ -2936,7 +2936,12 @@ export class TypeScriptBackend {
       return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
-    const attachment = this.#sentAttachments?.image(params) ?? this.#sentAttachments?.media(params);
+    if (params.operation === "session-media") {
+      const attachment = this.#sentAttachments?.media(params);
+      if (attachment) return attachment;
+      throw new Error(REMOTE_ERROR_CODES.sessionMediaUnavailable);
+    }
+    const attachment = this.#sentAttachments?.image(params);
     if (attachment) return attachment;
     if (!target && params.operation === "approval-audit-list") {
       const input = parameters(approvalAuditListSchema, params);

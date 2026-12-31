@@ -151,6 +151,24 @@ export function mapSessionImageFailure(error: unknown): never {
   throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed);
 }
 
+const mediaErrors = new Map<unknown, Parameters<typeof HttpError.fromContract>[0]>([
+  [REMOTE_ERROR_CODES.sessionMediaUnavailable, REMOTE_ERROR_CONTRACT.sessionMediaUnavailable],
+  [REMOTE_ERROR_CODES.sessionMediaChanged, REMOTE_ERROR_CONTRACT.sessionMediaChanged],
+  [REMOTE_ERROR_CODES.sessionMediaInvalid, REMOTE_ERROR_CONTRACT.sessionMediaInvalid],
+  [REMOTE_ERROR_CODES.sessionMediaUnsupported, REMOTE_ERROR_CONTRACT.sessionMediaUnsupported],
+]);
+
+export function mapSessionMediaFailure(error: unknown): never {
+  const detail =
+    error instanceof RuntimeRequestError ? snapshotField(error.data, "detail") : undefined;
+  const mapped = mediaErrors.get(
+    typeof detail === "string" ? detail : error instanceof Error ? error.message : undefined,
+  );
+  if (mapped) throw HttpError.fromContract(mapped);
+  if (error instanceof HttpError) throw error;
+  throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed);
+}
+
 export function imageScopeChanged() {
   return new HttpError(
     REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
@@ -194,7 +212,7 @@ export async function legacySessionMedia<Device extends { id: string }>(
     result = await access.request(request);
   } catch (error) {
     check();
-    throw error;
+    mapSessionMediaFailure(error);
   }
   check();
   if (workspace !== (await access.workspace())) throw imageScopeChanged();

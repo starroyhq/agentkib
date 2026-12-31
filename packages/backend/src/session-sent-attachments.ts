@@ -251,13 +251,11 @@ export class SessionSentAttachments {
 
   media(params: Record<string, unknown>) {
     const { operation, sessionId, mediaId } = params;
-    if (
-      operation !== "session-media" ||
-      typeof sessionId !== "string" ||
-      typeof mediaId !== "string" ||
-      !mediaId.startsWith("sent-media-v1-")
-    )
-      return;
+    if (operation !== "session-media") return;
+    if (typeof sessionId !== "string" || typeof mediaId !== "string")
+      throw new Error(REMOTE_ERROR_CODES.sessionMediaInvalid);
+    if (!mediaId.startsWith("sent-media-v1-"))
+      throw new Error(REMOTE_ERROR_CODES.sessionMediaUnavailable);
     const reference = this.#mediaReferences.get(mediaId);
     if (
       !reference ||

@@ -1026,10 +1026,6 @@ export class OrchestrationService {
    * or that concern device authorization wait for the panel.
    */
   userSpoke(sessionId: string, assertSource?: () => void): void {
-    this.#resumeOnMessage(sessionId, assertSource);
-  }
-
-  #resumeOnMessage(sessionId: string, assertSource?: () => void): void {
     if (!this.#enabledLead(sessionId)) return;
     let resumeAfterStop = false;
     const hold = this.#leadUsageHolds.get(sessionId);

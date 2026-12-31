@@ -66,7 +66,7 @@ class DispatchedTurn {
     readonly observation: CodexModelTurnObservation,
     readonly excluded: Set<string>,
     readonly completeCut: boolean,
-    readonly exclusive: boolean,
+    public exclusive: boolean,
     readonly maintenance: boolean,
     readonly target: { execution?: () => boolean; refusal: () => boolean },
   ) {
@@ -209,6 +209,13 @@ export class CodexModelTurns {
     this.#maintenanceAcknowledged = false;
     this.#pending = undefined;
     if (!observation) return;
+    // A later opening on this same writer invalidates only the old inference
+    // that depended on a single opening. Exact old customer evidence still works.
+    for (const prior of this.#unresolved.values()) {
+      if (!prior.exclusive) continue;
+      prior.exclusive = false;
+      prior.flush();
+    }
     const target = observation.captureTarget();
     this.#pending = new DispatchedTurn(
       observation,
@@ -235,7 +242,9 @@ export class CodexModelTurns {
   isTurnPosition(turnId: string | null) {
     return (
       this.turnOwnershipSettled() &&
-      (turnId === null ? this.#occupancy.openIds.size === 0 : this.#occupancy.isOpen(turnId))
+      (turnId === null
+        ? this.#occupancy.openIds.size === 0
+        : this.#occupancy.isOpen(turnId) && this.#accepted.get(turnId)?.relationIntact !== false)
     );
   }
 
@@ -362,7 +371,12 @@ export class CodexModelTurns {
     )
       return;
     const turn = value.turn;
-    if (typeof turn.id !== "string" || !turn.id) return;
+    if (
+      typeof turn.id !== "string" ||
+      !turn.id ||
+      !["inProgress", "completed", "failed", "interrupted"].includes(String(turn.status))
+    )
+      return;
     pending.acknowledge(turn, ++this.#arrival);
     if (turn.status === "inProgress" && !pending.candidates.get(turn.id)?.terminal)
       this.#startTurn(turn.id);
@@ -455,13 +469,17 @@ export class CodexModelTurns {
 
   #report(report: TurnReport) {
     const owner = this.#accepted.get(report.id);
+    const stagedOwner = this.#pending?.acknowledgment?.id === report.id ? this.#pending : undefined;
     if (owner) {
       owner.report(report);
       owner.flush();
     }
     for (const unresolved of this.#unresolved.values()) {
       if (unresolved === owner) continue;
-      if (!unresolved.candidates.has(report.id) && (owner || this.#occupancy.isClosed(report.id)))
+      if (
+        !unresolved.candidates.has(report.id) &&
+        (owner || stagedOwner || this.#occupancy.isClosed(report.id))
+      )
         continue;
       // A final error can precede the first report that identifies its owner.
       // Capture its original model here, without giving an unowned error a scope.

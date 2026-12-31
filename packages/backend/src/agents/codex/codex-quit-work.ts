@@ -311,8 +311,24 @@ export async function codexExclusiveOpen(
   // Compatibility: Codex 0.147.0 has no native queue for direct-open attribution.
   if (!runner.queueVerified)
     return codexServerVersion(runner.session.userAgent) === MINIMUM_CODEX_WRITER_VERSION;
-  const queue = await readManagedQueue(runner.session, threadId, 1).catch(() => undefined);
-  return queue?.complete === true && queue.data.length === 0;
+  try {
+    // The weak inference is optional. Do not give ordinary sending the native
+    // request's full timeout or make a second request when the queue is paged.
+    const queue = await runner.session.request(
+      "thread/queue/list",
+      { threadId, cursor: null, limit: 100 },
+      undefined,
+      650,
+    );
+    return (
+      isObject(queue) &&
+      queue.nextCursor === null &&
+      Array.isArray(queue.data) &&
+      !queue.data.length
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function interruptedCodexEvidence(

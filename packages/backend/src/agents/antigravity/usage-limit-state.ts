@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { UsageLimitView } from "../../usage-limit";
+import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import type { AntigravityQuotaAuthority } from "./quota-terminal-ownership";
+import {
+  verifiesHistoricalAntigravityQuota,
+  type AntigravityQuotaAuthority,
+} from "./quota-terminal-ownership";
 import type { AntigravityTarget } from "./session-target";
 
 const usageLimitRecord = z.object({
@@ -42,56 +47,70 @@ function targetSource(
     .digest("hex");
 }
 
+type QuotaProjection = { verifySource(): boolean; worker?: AntigravityQuotaAuthority | null };
+
+function readQuotaFrom(
+  db: DatabaseSync,
+  sessionId: string,
+  target: AntigravityTarget,
+  physicalLibrary: string | null | undefined,
+  projection: QuotaProjection | undefined,
+): State {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_usage_limits'").get())
+    return null;
+  const row = db
+    .prepare("SELECT record,saved_at FROM managed_usage_limits WHERE session_id=?")
+    .get(sessionId);
+  if (!row) return null;
+  const parsed = usageLimitRecord.safeParse(JSON.parse(String(row.record)));
+  const { binding, nativeId, workspaceId } = target;
+  if (
+    !parsed.success ||
+    !binding ||
+    binding.sessionId !== sessionId ||
+    !physicalLibrary ||
+    typeof row.saved_at !== "number" ||
+    parsed.data.source !== targetSource(target, physicalLibrary)
+  )
+    return "unverified";
+  const current = readManagedBindingFrom(db, binding);
+  if (
+    current.status !== "active" ||
+    !isDeepStrictEqual(current.binding, binding) ||
+    !verifiesHistoricalAntigravityQuota(
+      db,
+      { binding: current.binding, nativeId, workspaceId, physicalLibrary },
+      { ...parsed.data, savedAt: row.saved_at },
+    ) ||
+    (projection && !projection.verifySource())
+  )
+    return "unverified";
+  if (
+    projection?.worker !== undefined &&
+    (projection.worker?.requestId !== parsed.data.requestId || !projection.worker.current(db))
+  )
+    return "unverified";
+  return parsed.data;
+}
+
 function readQuota(
   dataDir: string,
   sessionId: string,
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
-  projection?: { verifySource(): boolean; worker?: AntigravityQuotaAuthority | null },
+  projection?: QuotaProjection,
 ): State {
   try {
     return withManagedLedgerReader(
       dataDir,
       (db) => {
-        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_usage_limits'").get())
-          return null;
-        const row = db
-          .prepare("SELECT record FROM managed_usage_limits WHERE session_id=?")
-          .get(sessionId);
-        if (!row) return null;
-        const parsed = usageLimitRecord.safeParse(JSON.parse(String(row.record)));
-        if (
-          !parsed.success ||
-          !physicalLibrary ||
-          parsed.data.source !== targetSource(target, physicalLibrary)
-        )
-          return "unverified";
-        const { requestId, rpcId, attachmentGeneration, kind } = parsed.data;
-        const original = db
-          .prepare(`SELECT 1 FROM managed_commands WHERE request_id=?
-        AND (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)
-        AND json_extract(evidence,'$.nativeId')=?
-        AND json_extract(evidence,'$.cliDatabaseIdentity')=?
-        AND json_extract(evidence,'$.agyPromptTerminal.rpcId')=?
-        AND json_extract(evidence,'$.agyPromptTerminal.quota.attachmentGeneration')=?
-        AND json_extract(evidence,'$.agyPromptTerminal.quota.kind')=?`)
-          .get(
-            requestId,
-            sessionId,
-            sessionId,
-            target.nativeId,
-            physicalLibrary,
-            rpcId,
-            attachmentGeneration,
-            kind,
-          );
-        if (!original || (projection && !projection.verifySource())) return "unverified";
-        if (
-          projection?.worker !== undefined &&
-          (projection.worker?.requestId !== requestId || !projection.worker.current(db))
-        )
-          return "unverified";
-        return parsed.data;
+        const ownSnapshot = !db.isTransaction;
+        if (ownSnapshot) db.exec("BEGIN");
+        try {
+          return readQuotaFrom(db, sessionId, target, physicalLibrary, projection);
+        } finally {
+          if (ownSnapshot) db.exec("ROLLBACK");
+        }
       },
       "no-wait",
     );

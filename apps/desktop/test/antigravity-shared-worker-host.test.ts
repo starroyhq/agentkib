@@ -16547,6 +16547,26 @@ it.each(["direct", "queued"])(
       expect(await f.web.serialScheduleList()).toMatchObject([{ pending: true, next: null }]);
       expect(f.writes).toHaveLength(frames);
     }
+    await f.web.closeAsync();
+    const restarted = f.restartProcess();
+    try {
+      const frames = f.writes.length;
+      const liveAfterRestart = await restarted.web.request({
+        operation: "live",
+        sessionId: created.sessionId,
+      });
+      expect(liveAfterRestart.runtimeBootId).not.toBe(action.runtimeBootId);
+      expect(liveAfterRestart).toMatchObject({
+        sendEnabled: false,
+        usageLimit: { agent: "antigravity", kind: "credits" },
+        usageLimitPending: false,
+      });
+      expect(f.writes).toHaveLength(frames);
+    } finally {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    }
   },
   20_000,
 );
@@ -17206,3 +17226,160 @@ it("drops the sampled AGY quota before a catch-up report commits if authorizatio
     write.mockRestore();
   }
 });
+
+it.each([
+  ["intact", null, null],
+  ["missing runtime", "$.runtimeBootId", null],
+  ["contradictory runtime", "$.runtimeBootId", "other-historical-runtime"],
+  ["missing binding creation", "$.agyLease.bindingCreatedAt", null],
+  ["contradictory binding creation", "$.agyLease.bindingCreatedAt", 1],
+] as const)(
+  "recovers the AGY paused queue only with consistent historical quota evidence (%s)",
+  async (scenario, field, replacement) => {
+    const f = fixture();
+    const requestId = randomUUID();
+    const { sessionId } = await f.create(requestId);
+    const hot = await f.live(sessionId);
+    const added = await f.web.managedControl({
+      operation: "queue-add",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      text: "Keep this queued draft",
+      experimentalEnabled: true,
+      expectedRevision: hot.revision,
+      runtimeBootId: hot.runtimeBootId,
+    });
+    expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+    const itemId = (added.queuedSubmission as { id: string }).id;
+    const terminal = observeQuotaTerminal(requestId);
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({ outcome: "usage-limit", status: "recorded" });
+    expect(await f.live(sessionId)).toMatchObject({
+      usageLimit: { kind: "quota" },
+      sendEnabled: false,
+    });
+    await f.web.closeAsync();
+
+    if (field) {
+      const db = new DatabaseSync(f.ledgerFile);
+      try {
+        // Corrupt just one field of the already committed original. Neither
+        // the quota row nor the immutable submission is manufactured here.
+        expect(
+          db
+            .prepare(
+              "UPDATE managed_commands SET evidence=json_set(evidence,?,?) WHERE request_id=?",
+            )
+            .run(field, replacement, requestId).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
+
+    const readback = () => {
+      const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+      try {
+        return {
+          queue: db
+            .prepare(`SELECT
+            json_extract(record,'$.paused') AS paused,
+            json_extract(record,'$.work[0].status') AS status,
+            json_extract(record,'$.work[0].input') AS input,
+            json_extract(record,'$.work[0].id') AS itemId
+            FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?`)
+            .get(itemId),
+          original: db
+            .prepare(
+              "SELECT evidence,result,settlement_state FROM managed_commands WHERE request_id=?",
+            )
+            .get(requestId),
+          quota: db
+            .prepare("SELECT record FROM managed_usage_limits WHERE session_id=?")
+            .get(sessionId),
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const restarted = f.restartProcess();
+    try {
+      const [listed] = await restarted.web.serialScheduleList();
+      expect(listed).toMatchObject({ sessionId, paused: true, pending: true, next: null });
+      const before = readback();
+      expect(before.queue).toEqual({
+        paused: 1,
+        status: "pending",
+        input: "Keep this queued draft",
+        itemId,
+      });
+      expect(before.original?.settlement_state).toBe("withheld");
+      expect(before.quota).toBeDefined();
+
+      const live = await restarted.web.request({ operation: "live", sessionId });
+      expect(live.runtimeBootId).not.toBe(hot.runtimeBootId);
+      const frames = f.writes.length;
+      const recovered = await restarted.web.managedControl({
+        operation: "queue-resume",
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        expectedRevision: live.revision,
+        runtimeBootId: live.runtimeBootId,
+      });
+      const after = readback();
+      const intact = scenario === "intact";
+      expect.soft(live).toMatchObject(
+        intact
+          ? { sendEnabled: false, usageLimit: { kind: "quota" } }
+          : {
+              sendEnabled: false,
+              usageLimit: null,
+              usageLimitPending: true,
+              reason: "control-outcome-unconfirmed",
+            },
+      );
+      expect.soft(recovered).toMatchObject(
+        intact
+          ? { accepted: true, resumeOutcome: "held", reason: "antigravity-usage-limited" }
+          : {
+              accepted: false,
+              resumeOutcome: "blocked",
+              reason: "control-outcome-unconfirmed",
+              recovery: "reconcile",
+            },
+      );
+      expect.soft(after.queue).toEqual({ ...before.queue, paused: intact ? 0 : 1 });
+      expect(after.original).toEqual(before.original);
+      expect(after.quota).toEqual(before.quota);
+      const latest = await restarted.web.request({ operation: "live", sessionId });
+      await expect(
+        restarted.web.managedControl({
+          operation: "send",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          text: "No write while the original needs review",
+          experimentalEnabled: true,
+          expectedRevision: latest.revision,
+          runtimeBootId: latest.runtimeBootId,
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: intact ? "antigravity-usage-limited" : "control-outcome-unconfirmed",
+      });
+      expect(await restarted.web.serialScheduleList()).toMatchObject([
+        { sessionId, paused: !intact, pending: true, next: null },
+      ]);
+      expect(f.writes).toHaveLength(frames);
+    } finally {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    }
+  },
+);

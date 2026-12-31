@@ -2936,8 +2936,8 @@ export class TypeScriptBackend {
       return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
-    const image = this.#sentAttachments?.image(params);
-    if (image) return image;
+    const attachment = this.#sentAttachments?.image(params) ?? this.#sentAttachments?.media(params);
+    if (attachment) return attachment;
     if (!target && params.operation === "approval-audit-list") {
       const input = parameters(approvalAuditListSchema, params);
       return this.#approvalAudit!.list({

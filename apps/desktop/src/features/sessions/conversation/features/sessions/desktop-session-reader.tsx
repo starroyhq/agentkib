@@ -22,6 +22,7 @@ import {
 } from "../../../read-state-scope";
 import { useConversationDisplayLive } from "../../../DesktopConversationWindow";
 import { applyDesktopReadState } from "../../../conversation-catalog";
+import { useCallback } from "react";
 
 function ReaderContextUsage({ source, capacity }: ReaderContextUsageProps) {
   return <ContextUsageGauge source={source} limit={capacity} />;
@@ -52,6 +53,11 @@ export function SessionReader({
     scopeKey: desktopRead.key,
     getScope: currentDesktopReadScope,
   });
+  const mediaLoader = useCallback(
+    (mediaId: string, size: number, signal: AbortSignal) =>
+      client.sessionMedia(selected, mediaId, size, signal),
+    [client, selected],
+  );
   const banner = sessionConnectionBanner(session);
   return (
     <SharedSessionReader
@@ -73,6 +79,7 @@ export function SessionReader({
           applyDesktopReadState(desktopRead.key, sessionId, state, catalogVersionAtDispatch),
       }}
       imageLoader={imageLoader}
+      mediaLoader={mediaLoader}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={onOpenSession}

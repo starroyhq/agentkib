@@ -364,6 +364,50 @@ describe("sent message attachments", () => {
     expect(screen.queryByRole("button", { name: "Copy message" })).toBeNull();
   });
 
+  it("renders readable video attachments with a native player and retries failed media reads", async () => {
+    const mediaLoader = vi.fn().mockResolvedValue({
+      mimeType: "video/mp4",
+      base64: btoa("video-fixture"),
+      start: 0,
+      end: 13,
+      total: 14,
+    });
+    const event: ConversationEvent = {
+      id: "video-attachment",
+      kind: "user-message",
+      content: "Watch this",
+      attachment_count: 1,
+      attachments: [
+        {
+          name: "recording.mp4",
+          kind: "file",
+          mimeType: "video/mp4",
+          size: 14,
+          available: true,
+          mediaId: "sent-media-v1-fixture",
+        },
+      ],
+      truncated: false,
+    };
+
+    render(<SessionTranscript {...props} events={[event]} mediaLoader={mediaLoader} />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-slot="sent-attachment-video"]')).toBeInTheDocument(),
+    );
+    const player = document.querySelector(
+      '[data-slot="sent-attachment-video"]',
+    ) as HTMLVideoElement;
+    expect(player).toBeInTheDocument();
+    expect(player).toHaveAttribute("controls");
+    expect(player).toHaveAttribute("preload", "metadata");
+    expect(player).toHaveAttribute("playsinline");
+    expect(mediaLoader).toHaveBeenCalledWith("sent-media-v1-fixture", 14, expect.any(AbortSignal));
+    fireEvent.error(player);
+    const retry = await screen.findByRole("button", { name: "Retry: recording.mp4" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(mediaLoader).toHaveBeenCalledTimes(2));
+  });
+
   it("keeps filename as a retryable file card on image load failure and retries only on click", async () => {
     const observers: IntersectionObserverCallback[] = [];
     vi.stubGlobal(

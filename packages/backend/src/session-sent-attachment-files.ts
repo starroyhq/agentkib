@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES, SESSION_ATTACHMENT_RASTER_TYPES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  SESSION_ATTACHMENT_RASTER_TYPES,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
+} from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -134,5 +138,49 @@ export function readSentAttachmentImage(file: SentAttachmentFile): {
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("session-image-")) throw error;
     throw new Error(REMOTE_ERROR_CODES.sessionImageUnavailable);
+  }
+}
+
+export function readSentAttachmentMediaRange(
+  file: SentAttachmentFile,
+  start: number,
+  end: number,
+): { mimeType: string; base64: string; start: number; end: number; total: number } {
+  if (!SESSION_ATTACHMENT_VIDEO_TYPES.includes(file.mimeType))
+    throw new Error(REMOTE_ERROR_CODES.sessionMediaUnsupported);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end < start ||
+    end >= file.size
+  )
+    throw new Error(REMOTE_ERROR_CODES.sessionMediaInvalid);
+  try {
+    const bytes = withAttachmentFile(file, (fd, verify) => {
+      const full = Buffer.allocUnsafe(file.size);
+      let offset = 0;
+      while (offset < full.length) {
+        const count = readSync(fd, full, offset, full.length - offset, offset);
+        if (!count) throw new Error(REMOTE_ERROR_CODES.sessionMediaChanged);
+        offset += count;
+      }
+      verify();
+      if (createHash("sha256").update(full).digest("hex") !== file.digest)
+        throw new Error(REMOTE_ERROR_CODES.sessionMediaChanged);
+      return full.subarray(start, end + 1);
+    });
+    return {
+      mimeType: file.mimeType,
+      base64: bytes.toString("base64"),
+      start,
+      end,
+      total: file.size,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("session-media-")) throw error;
+    if (error instanceof Error && error.message.includes("session-image-changed"))
+      throw new Error(REMOTE_ERROR_CODES.sessionMediaChanged);
+    throw new Error(REMOTE_ERROR_CODES.sessionMediaUnavailable);
   }
 }

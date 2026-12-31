@@ -1763,6 +1763,10 @@
             "imageId": {
               "type": "string",
               "description": "Opaque session-images reference for a readable raster image."
+            },
+            "mediaId": {
+              "type": "string",
+              "description": "Opaque session-media reference for a readable video attachment."
             }
           }
         }
@@ -3308,6 +3312,14 @@
       },
       "sessionImages": {
         "path": "/session-images",
+        "methods": {
+          "GET": {
+            "lan": true
+          }
+        }
+      },
+      "sessionMedia": {
+        "path": "/session-media",
         "methods": {
           "GET": {
             "lan": true
@@ -8291,6 +8303,54 @@
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "session-image-unsupported"
+      }
+    },
+    "sessionMediaChanged": {
+      "code": "session-media-changed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-media-changed"
+      }
+    },
+    "sessionMediaInvalid": {
+      "code": "session-media-invalid",
+      "retry": "after-refresh",
+      "http": {
+        "status": 400
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-media-invalid"
+      }
+    },
+    "sessionMediaUnavailable": {
+      "code": "session-media-unavailable",
+      "retry": "after-refresh",
+      "http": {
+        "status": 404
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-media-unavailable"
+      }
+    },
+    "sessionMediaUnsupported": {
+      "code": "session-media-unsupported",
+      "retry": "after-user-action",
+      "http": {
+        "status": 415
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "session-media-unsupported"
       }
     },
     "sessionIndexStale": {

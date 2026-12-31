@@ -176,6 +176,7 @@ import {
   matchHistoryPost,
   matchApprovalRead,
   matchSessionImage,
+  matchSessionMedia,
   matchHistoryStatus,
   matchSessionRead,
 } from "./routes/session-reads";
@@ -1487,6 +1488,7 @@ export class WebAccessService {
       matchApprovalRead(this, route) ??
       matchReadState(this, route) ??
       matchSessionImage(this, route) ??
+      matchSessionMedia(this, route) ??
       matchHistoryStatus(this, route) ??
       matchAttachmentList(this, route) ??
       matchSessionRead(this, route);

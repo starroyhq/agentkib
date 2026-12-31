@@ -49,6 +49,7 @@ const sessionReads = new Set([
   "resources",
   "session-directory",
   "session-image",
+  "session-media",
   "read-state",
   "subagents",
   "subagent-events",

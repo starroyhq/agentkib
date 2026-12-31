@@ -370,6 +370,7 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
         "events",
         "desktop-events",
         "session-image",
+        "session-media",
         "context",
         "resume-command",
         "usage",

@@ -23,12 +23,14 @@ import type {
   ConversationEvent,
   ConversationEventPage,
   ConversationImageData,
+  ConversationMediaData,
 } from "./conversation-event";
 export type {
   ConversationEvent,
   ConversationEventPage,
   ConversationImage,
   ConversationImageData,
+  ConversationMediaData,
 } from "./conversation-event";
 export type {
   BlockedModelSelection,
@@ -260,6 +262,7 @@ export {
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   SESSION_ATTACHMENT_RASTER_TYPES,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
   sessionDetailCapabilities,
   type LiveSessionAgent,
   type SessionProviderCapabilities,
@@ -1821,6 +1824,20 @@ export class WebClient {
   sessionImage(sessionId: string, imageId: string, signal?: AbortSignal) {
     return this.request<ConversationImageData>(
       `${REMOTE_REQUEST_PATH.sessionImages}?${new URLSearchParams({ sessionId, imageId })}`,
+      undefined,
+      signal,
+    );
+  }
+  sessionMedia(sessionId: string, mediaId: string, size: number, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(size) || size <= 0)
+      return Promise.reject(new ApiError(400, REMOTE_ERROR_CODES.sessionMediaInvalid));
+    return this.request<ConversationMediaData>(
+      `${REMOTE_REQUEST_PATH.sessionMedia}?${new URLSearchParams({
+        sessionId,
+        mediaId,
+        range: `bytes=0-${size - 1}`,
+        format: "json",
+      })}`,
       undefined,
       signal,
     );

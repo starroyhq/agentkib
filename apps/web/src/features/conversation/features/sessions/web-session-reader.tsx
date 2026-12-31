@@ -1,5 +1,5 @@
 import { AgentMark, agentName } from "@agentkib/agent-identity";
-import { use } from "react";
+import { use, useCallback } from "react";
 import { NewSessionEntryContext } from "@/features/sessions/new-session/new-session-pane";
 import {
   SessionReader as SharedSessionReader,
@@ -32,6 +32,11 @@ export function SessionReader() {
     indexEnabled,
     requestVersion: imageRequestVersion,
   });
+  const mediaLoader = useCallback(
+    (mediaId: string, size: number, signal: AbortSignal) =>
+      client.sessionMedia(selected, mediaId, size, signal),
+    [client, selected],
+  );
   const banner = sessionConnectionBanner(session, "web");
   return (
     <SharedSessionReader
@@ -44,6 +49,7 @@ export function SessionReader() {
       composerBanner={sessionBannerAtComposer(banner)}
       connectionNoticeInToolbar={!!(banner?.connection && panels?.statusOutsideComposer)}
       imageLoader={imageLoader}
+      mediaLoader={mediaLoader}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={(sessionId) => navigate({ to: "/sessions/$sessionId", params: { sessionId } })}

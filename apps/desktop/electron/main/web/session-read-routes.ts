@@ -182,6 +182,30 @@ export async function legacySessionImage<Device extends { id: string }>(
   return { result, assertCurrent };
 }
 
+export async function legacySessionMedia<Device extends { id: string }>(
+  access: SessionReadAccess<Device>,
+  request: Record<string, unknown>,
+) {
+  const { check } = verifySameGrant(access);
+  const workspace = await access.workspace();
+  check();
+  let result: unknown;
+  try {
+    result = await access.request(request);
+  } catch (error) {
+    check();
+    throw error;
+  }
+  check();
+  if (workspace !== (await access.workspace())) throw imageScopeChanged();
+  const assertCurrent = () => {
+    if (!access.allowed(workspace, check()))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  };
+  assertCurrent();
+  return { result, assertCurrent };
+}
+
 export function sessionImage(result: unknown) {
   const image = result as { mimeType?: unknown; base64?: unknown } | null;
   if (

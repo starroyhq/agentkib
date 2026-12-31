@@ -68,6 +68,7 @@ import {
 import { projectAgent } from "../session-actions";
 import type { RouteContext, PostRouteContext, RouteHandler } from "../service-types";
 import type { WebAccessService } from "../service";
+import { ServerResponse } from "node:http";
 
 export function shadowSessionRead(
   svc: WebAccessService,
@@ -313,6 +314,75 @@ export function matchSessionImage(
         svc.field(url.searchParams.get("imageId"), 512),
       );
     };
+}
+
+export function matchSessionMedia(
+  svc: WebAccessService,
+  { req, res, url, path, hash }: RouteContext,
+): RouteHandler | undefined {
+  if (path !== REMOTE_ROUTE.sessionMedia) return;
+  return async () => {
+    if (
+      [...url.searchParams.keys()].some(
+        (key) => !["sessionId", "mediaId", "range", "format"].includes(key),
+      ) ||
+      url.searchParams.getAll("sessionId").length !== 1 ||
+      url.searchParams.getAll("mediaId").length !== 1
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaInvalid);
+    const sessionId = svc.field(url.searchParams.get("sessionId"));
+    const mediaId = svc.field(url.searchParams.get("mediaId"), 512);
+    const range = req.headers.range ?? url.searchParams.get("range") ?? undefined;
+    const request = {
+      operation: "session-media",
+      sessionId,
+      mediaId,
+      ...(range ? { range } : {}),
+    };
+    const pending = svc.scopedSessionRead(res, hash, sessionId);
+    const scoped = pending && (await pending);
+    let result: unknown;
+    if (scoped) {
+      const reply = await scoped.execute((claim) => svc.runtime(request, undefined, claim));
+      reply.assertCurrent();
+      result = reply.result;
+    } else {
+      result = (
+        await sessionReads.legacySessionMedia(sessionReadAccess(svc, hash, sessionId), request)
+      ).result;
+    }
+    if (!result || typeof result !== "object" || Array.isArray(result))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaUnavailable);
+    const body = result as {
+      mimeType?: unknown;
+      base64?: unknown;
+      start?: unknown;
+      end?: unknown;
+      total?: unknown;
+    };
+    if (
+      typeof body.mimeType !== "string" ||
+      typeof body.base64 !== "string" ||
+      !Number.isSafeInteger(body.start) ||
+      !Number.isSafeInteger(body.end) ||
+      !Number.isSafeInteger(body.total)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaUnavailable);
+    if (url.searchParams.get("format") === "json" || !(res instanceof ServerResponse))
+      return svc.json(res, 200, result, { maxBytes: 36 * 1024 * 1024 });
+    const bytes = Buffer.from(body.base64, "base64");
+    const start = body.start as number;
+    const end = body.end as number;
+    const total = body.total as number;
+    res.writeHead(start === 0 && end === total - 1 ? 200 : 206, {
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "Content-Length": String(bytes.length),
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      "Content-Type": body.mimeType,
+    });
+    res.end(bytes);
+  };
 }
 
 export function matchHistoryStatus(

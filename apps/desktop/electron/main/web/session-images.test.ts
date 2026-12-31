@@ -96,6 +96,35 @@ describe("session image read boundary", () => {
     });
   }
 
+  async function httpRaw(path: string, headers: Record<string, string> = {}) {
+    return new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>(
+      (resolve, reject) => {
+        const req = request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: `/api/web/v1${path}`,
+            headers: { Origin: origin, Cookie: cookie, ...headers },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("error", reject);
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode!,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      },
+    );
+  }
+
   beforeEach(async () => {
     cookie = "";
     csrf = "";
@@ -172,6 +201,53 @@ describe("session image read boundary", () => {
     expect(control.active.size).toBe(0);
     expect(control.receiptObservation.size).toBe(0);
     expect(control.admission).toBe(true);
+  });
+
+  it("reads a session-bound video range through the authenticated session-read route", async () => {
+    const media = {
+      mimeType: "video/mp4",
+      base64: Buffer.from("video-fixture").toString("base64"),
+      start: 0,
+      end: 12,
+      total: 13,
+    };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media") return media;
+      return implementation(params);
+    });
+    const response = await http(
+      "/session-media?sessionId=s&mediaId=opaque-media&range=bytes%3D0-12&format=json",
+    );
+    expect(response.status).toBe(200);
+    expect(response.data).toEqual(media);
+    expect(runtime).toHaveBeenCalledWith({
+      operation: "session-media",
+      sessionId: "s",
+      mediaId: "opaque-media",
+      range: "bytes=0-12",
+    });
+  });
+
+  it("serves a single binary media range with the expected response headers", async () => {
+    const media = {
+      mimeType: "video/mp4",
+      base64: Buffer.from("video-fixture").toString("base64"),
+      start: 0,
+      end: 12,
+      total: 13,
+    };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media") return media;
+      return implementation(params);
+    });
+    const response = await httpRaw("/session-media?sessionId=s&mediaId=opaque-media", {
+      Range: "bytes=0-12",
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers["accept-ranges"]).toBe("bytes");
+    expect(response.headers["content-range"]).toBe("bytes 0-12/13");
+    expect(response.headers["content-type"]).toBe("video/mp4");
+    expect(response.body.toString()).toBe("video-fixture");
   });
 
   it("exposes the image GET through the trusted desktop conversation whitelist", async () => {

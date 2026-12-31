@@ -37,6 +37,7 @@ const io = vi.hoisted(() => ({
   beforePageStat: undefined as { file: string; replace: () => void } | undefined,
   appendProbe: undefined as { file: string; release: Promise<void> } | undefined,
   matchingMetadata: undefined as { file: string; previous: BigIntStats } | undefined,
+  retirement: undefined as { file: string; complete: () => void } | undefined,
 }));
 
 function withMatchingMetadata<T extends Stats | BigIntStats | undefined>(
@@ -65,6 +66,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       )) as typeof fs.lstat,
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
+      const close = handle.close.bind(handle);
+      handle.close = async () => {
+        await close();
+        const retirement = io.retirement;
+        if (retirement && retirement.file === args[0]) retirement.complete();
+      };
       const read = handle.read.bind(handle);
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
         const probe = io.appendProbe;
@@ -91,6 +98,7 @@ afterEach(() => {
   io.beforePageStat = undefined;
   io.appendProbe = undefined;
   io.matchingMetadata = undefined;
+  io.retirement = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -710,51 +718,120 @@ it.each(["distinct metadata", "matching metadata"])(
   },
 );
 
-it("starts a fresh cursor when a replacement reuses metadata after its old reader retires", async () => {
-  const opening = assistant(uuid(2), text, 0);
-  const latest = assistant(uuid(3), text, 1);
-  const { dir, file, read } = setup([
-    opening,
-    assistant(uuid(3), { ...text, text: "Synthetic nope" }, 1),
-  ]);
-  const previous = lstatSync(file, { bigint: true });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+async function retireReader<T>(
+  dir: string,
+  file: string,
+  mode: "idle" | "LRU",
+  read: () => Promise<T>,
+) {
+  const closed = Promise.withResolvers<void>();
+  io.retirement = { file, complete: closed.resolve };
+  if (mode === "idle") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    expect((await read()).events.at(-1)?.content).toBe("Synthetic nope");
-    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await read();
+    if (mode === "idle") await vi.advanceTimersByTimeAsync(1_000);
+    else {
+      for (let index = 0; index < 8; index++) {
+        const other = join(dir, `evict-reader-${index}.jsonl`);
+        writeFileSync(other, "{}\n");
+        await (await openSessionLog(other)).close();
+      }
+    }
+    await closed.promise;
+    return result;
   } finally {
-    vi.useRealTimers();
+    if (mode === "idle") vi.useRealTimers();
+    io.retirement = undefined;
   }
+}
 
+function replaceWithMatchingMetadata(dir: string, file: string, ...rows: unknown[]) {
+  const previous = lstatSync(file, { bigint: true });
   const replacement = join(dir, "replacement.jsonl");
-  writeFileSync(replacement, encode(opening, latest));
-  expect(lstatSync(replacement, { bigint: true }).size).toBe(previous.size);
+  writeFileSync(replacement, encode(...rows));
+  const current = lstatSync(replacement, { bigint: true });
+  expect(current.size).toBe(previous.size);
+  if (previous.ino && current.ino) expect(current.ino).not.toBe(previous.ino);
   renameSync(replacement, file);
   io.matchingMetadata = { file, previous };
+}
 
-  const first = await read("fixture", file, 1);
-  expect.soft(first.events[0]?.content).toBe(text.text);
-  expect(first.next_cursor).toEqual(expect.any(String));
-  appendFileSync(file, encode(assistant(uuid(4), text, 2)));
-  expect((await read("fixture", file, 1, first.next_cursor)).events[0]?.id).toBe(uuid(2));
+it.each([
+  { retirement: "idle", changedOpening: false },
+  { retirement: "idle", changedOpening: true },
+  { retirement: "LRU", changedOpening: true },
+] as const)(
+  "anchors new cursors on a replacement with matching metadata ($retirement, changed opening=$changedOpening)",
+  async ({ retirement, changedOpening }) => {
+    const opening = assistant(uuid(2), text, 0);
+    const latest = assistant(uuid(3), text, 1);
+    const { dir, file, read } = setup([
+      opening,
+      assistant(uuid(3), { ...text, text: "Synthetic nope" }, 1),
+    ]);
+    const old = await retireReader(dir, file, retirement, () => read("fixture", file, 1));
+    expect(old.events[0]?.content).toBe("Synthetic nope");
+    expect(old.next_cursor).toEqual(expect.any(String));
+    const newOpening = changedOpening
+      ? assistant(uuid(2), { ...text, text: "Synthetic edit" }, 0)
+      : opening;
+    replaceWithMatchingMetadata(dir, file, newOpening, latest);
+
+    const first = await read("fixture", file, 1);
+    expect(first.events[0]?.content).toBe(text.text);
+    expect(first.next_cursor).toEqual(expect.any(String));
+    expect.soft(first.block_source_scope === old.block_source_scope).toBe(!changedOpening);
+    appendFileSync(file, encode(assistant(uuid(4), text, 2)));
+    const continued = await read("fixture", file, 1, first.next_cursor);
+    expect(continued.events[0]).toMatchObject({
+      id: uuid(2),
+      content: changedOpening ? "Synthetic edit" : text.text,
+    });
+    expect(continued.block_source_scope).toBe(first.block_source_scope);
+    await expect(read("fixture", file, 1, old.next_cursor)).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+  },
+);
+
+it("revalidates a live proof from the first record after reopening with matching metadata", async () => {
+  const latest = assistant(uuid(3), text, 1);
+  const { dir, file, paging, read } = setup([assistant(uuid(2), text, 0), latest]);
+  const proof = await retireReader(dir, file, "idle", async () => {
+    await read();
+    return paging.claudeBlocks.prove("fixture");
+  });
+  expect(proof?.isCurrent()).toBe(true);
+  replaceWithMatchingMetadata(
+    dir,
+    file,
+    assistant(uuid(2), { ...text, text: "Synthetic edit" }, 0),
+    latest,
+  );
+  expect(await proof?.revalidate()).toBe(false);
+  expect(proof?.isCurrent()).toBe(false);
 });
 
 it("rejects an older cursor when an append follows a change to its original prefix", async () => {
   const opening = assistant(uuid(2), text, 0);
   const latest = assistant(uuid(3), text, 1);
-  const { file, read } = setup([opening, latest]);
-  const first = await read("fixture", file, 1);
-  expect(first.next_cursor).toEqual(expect.any(String));
-
+  // The changed row is in the cursor sample but outside both append witnesses.
+  const padding = { type: "fixture-padding", text: "x".repeat(2 * 1024) };
+  const { file, read } = setup([opening, padding, latest, padding]);
   const changed = assistant(uuid(3), { ...text, text: "Synthetic edit" }, 1);
   expect(encode(changed)).toHaveLength(encode(latest).length);
-  writeFileSync(file, encode(opening, changed, assistant(uuid(4), text, 2)));
-  const current = await read();
-  expect(current.block_source_scope).toBe(first.block_source_scope);
-  expect(current.events[1]?.content).toBe("Synthetic edit");
-  await expect(read("fixture", file, 1, first.next_cursor)).rejects.toThrow(
-    REMOTE_ERROR_CODES.transcriptCursorStale,
-  );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const first = await read("fixture", file, 1);
+    expect(first.events[0]?.content).toBe(text.text);
+    expect(first.next_cursor).toEqual(expect.any(String));
+    writeFileSync(file, encode(opening, padding, changed, padding, assistant(uuid(4), text, 2)));
+    await expect(read("fixture", file, 1, first.next_cursor)).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([

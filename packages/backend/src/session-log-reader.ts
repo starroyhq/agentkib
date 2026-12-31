@@ -10,6 +10,7 @@ const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
 
 type Block = { position: number; bytes: Buffer };
+/** The generation object belongs to an open descriptor; its metadata stamp can recur. */
 export type SessionLogGeneration = { fileVersion: string; stat: BigIntStats };
 type Version = {
   stat: BigIntStats;
@@ -125,6 +126,10 @@ class SessionLog {
     readonly id: string,
     readonly cacheKey?: string,
   ) {}
+
+  matchesGeneration(generation: SessionLogGeneration, stat: BigIntStats): boolean {
+    return this.#version?.generation === generation && sameVersion(generation.stat, stat);
+  }
 
   async acquire(file: string): Promise<SessionLogSnapshot> {
     clearTimeout(this.#idle);
@@ -303,13 +308,25 @@ class SessionLog {
 
 const active = new Map<string, SessionLog>();
 const cached = new Map<string, SessionLog>();
+const sessionLogCacheKey = (file: string, identity: string) => JSON.stringify([file, identity]);
+
+/** A path stat can confirm continuity only while the descriptor that witnessed it is open. */
+export async function isOpenSessionLogGeneration(
+  file: string,
+  generation: SessionLogGeneration,
+): Promise<boolean> {
+  const stat = await logStat(file);
+  if (!stat.ino) return false;
+  const reader = active.get(sessionLogCacheKey(file, sessionLogIdentity(stat)));
+  return reader?.matchesGeneration(generation, stat) ?? false;
+}
 
 export async function openSessionLog(file: string): Promise<SessionLogSnapshot> {
   const info = await logStat(file);
   const id = sessionLogIdentity(info);
   // Compatibility: Without an inode each reader needs its own descriptor.
   if (!info.ino) return new SessionLog(id).acquire(file);
-  const key = JSON.stringify([file, id]);
+  const key = sessionLogCacheKey(file, id);
   const reader = active.get(key) ?? new SessionLog(id, key);
   active.set(key, reader);
   cached.delete(key);

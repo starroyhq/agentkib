@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import {
+  isOpenSessionLogGeneration,
   isSessionLogVersion,
   openSessionLog,
   sessionLogIdentity,
@@ -164,7 +165,7 @@ export class ClaudeBlockSources {
     const generation = await log.generation();
     const cached = this.#sources.get(key);
     const { nativeScope, recordUnverified } =
-      cached?.generation.fileVersion === generation.fileVersion
+      cached?.generation === generation
         ? cached
         : await nativeSource(log, generation.stat, key, namespace);
     const previous = this.#sources.get(key);
@@ -219,7 +220,7 @@ export class ClaudeBlockSources {
       if (
         current &&
         current.stat.size >= source.generation.stat.size &&
-        (current.fileVersion === source.generation.fileVersion ||
+        (current === source.generation ||
           ((await nativeSource(log, current.stat, source.key, source.namespace)).nativeScope ===
             source.nativeScope &&
             (await isSessionLogVersion(source.file, current.stat))))
@@ -247,13 +248,13 @@ export class ClaudeBlockSources {
       const current = this.#sources.get(key);
       return !source.invalidated && current?.scope === source.scope && !current.invalidated;
     };
-    const readVersion = async () => {
+    const readGeneration = async () => {
       try {
         const log = await openSessionLog(source.file);
         try {
           const current = this.#sources.get(key);
           if (current && isCurrent() && (await this.verify(current, log)) && isCurrent())
-            return log.opened;
+            return current.generation;
         } finally {
           await log.close();
         }
@@ -261,21 +262,21 @@ export class ClaudeBlockSources {
         this.withdraw(source);
       }
     };
-    let version = await readVersion();
-    if (!version) return;
+    let generation = await readGeneration();
+    if (!generation) return;
     return {
       scope: source.scope,
       isCurrent,
       revalidate: async () => {
         if (!isCurrent()) return false;
         try {
-          if (!version || !(await isSessionLogVersion(source.file, version)))
-            version = await readVersion();
+          if (!generation || !(await isOpenSessionLogGeneration(source.file, generation)))
+            generation = await readGeneration();
         } catch {
           this.withdraw(source);
           return false;
         }
-        return !!version && isCurrent();
+        return !!generation && isCurrent();
       },
     };
   }

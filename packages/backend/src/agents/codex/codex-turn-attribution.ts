@@ -135,7 +135,6 @@ export function projectTurnAttribution(
 
   const ack = facts.acknowledgment;
   let pending = false;
-  let freeze = false;
   for (const turn of facts.candidates.values()) {
     if (
       facts.excluded.has(turn.id) ||
@@ -147,13 +146,14 @@ export function projectTurnAttribution(
     const reason = turn.terminal ? inferredTurnRefusal(turn) : turn.finalRefusal;
     if (!(reason & 1)) continue;
     if (!rpcFinished || turn.clients.has(facts.requestId) || ack) pending = true;
-    else if (turn.terminal) freeze = true;
+    // A fully closed but unassigned round does not revoke independent choices.
+    // Loss of previously attributed evidence is handled by that dispatch.
   }
   return {
     relation,
     associated,
     refusal,
     denial: pending ? ("pending" as const) : undefined,
-    freeze,
+    freeze: false,
   };
 }

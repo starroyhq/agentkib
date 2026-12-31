@@ -96,6 +96,9 @@ class DispatchedTurn {
       const clients = report.kind === "error" ? [] : report.client;
       const own = clients.includes(this.requestId);
       if (!own && (previous || clients.length)) {
+        // A proved foreign start does not compete with a named ACK, but it
+        // rules out this writer's one-opening inference when no ACK exists.
+        if (report.kind === "started" || previous?.started) this.exclusive = false;
         const foreign = previous ?? emptyTurnEvidence(report.id);
         this.#accumulate(foreign, report);
         this.foreign.set(report.id, foreign);

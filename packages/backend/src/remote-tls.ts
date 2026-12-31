@@ -70,6 +70,15 @@ const LEGACY_HISTORY_ERROR_CODES: Partial<Record<SessionHistoryReadReason, strin
   [REMOTE_ERROR_CODES.dshHistoryTimeout]: "request-failed",
   [REMOTE_ERROR_CODES.dshHistoryUnavailable]: "request-failed",
   [REMOTE_ERROR_CODES.antigravityAcpDisabled]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceBusy]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceChanged]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceCorrupt]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceDenied]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceLimit]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceRecord]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceUnavailable]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceUnsafe]: "request-failed",
+  [REMOTE_ERROR_CODES.devinSourceUnsupported]: "request-failed",
 };
 
 type StoredIdentity = { certificate: number[]; private_key: number[] };
@@ -229,7 +238,7 @@ export async function exchangeRemotePeer(
     if (
       error instanceof Error &&
       (/^(REMOTE_|TRANSCRIPT_)/.test(error.message) ||
-        (body.op === "events" && sessionHistoryReadReason(error.message)) ||
+        (body.op === "events" && sessionHistoryReadReason(error)) ||
         (body.op === "catalog" && error.message === REMOTE_ERROR_CODES.catalogStaleDetail))
     )
       throw error;
@@ -727,7 +736,7 @@ function historyErrorFrame(error: unknown) {
       ? error.code
       : error instanceof TranscriptPathChangedError
         ? error.reason
-        : error.message,
+        : error,
   );
   if (!reason) return { error: primary };
   // The same limit already has a primary wire code when scanning a plain transcript.

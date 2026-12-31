@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import {
   REMOTE_ERROR_CODES,
+  sessionHistoryReadReason,
   type ConversationReadResult,
   type SubagentCatalog,
 } from "@agentkib/runtime-protocol";
@@ -50,6 +51,23 @@ type Turn = SessionDocument["turns"][number];
 type Block = Turn["blocks"][number];
 type LossCode = SessionDocument["losses"][number]["code"];
 type ReadOutcome = ConversationReadResult["outcome"];
+
+function historyReasonError(reason: string, message: string): Error {
+  const error = new Error(message) as Error & { reason: string };
+  error.reason = reason;
+  return error;
+}
+
+function isDatabaseFailure(error: unknown): boolean {
+  const failure = error as NodeJS.ErrnoException & { errcode?: number };
+  return (
+    typeof failure?.errcode === "number" ||
+    (typeof failure?.code === "string" &&
+      /^SQLITE_|^(EACCES|EPERM|EBUSY|EAGAIN|ENOENT|ENOTDIR)$/.test(failure.code)) ||
+    (error instanceof Error &&
+      /SQLITE|database (?:is )?(?:locked|busy|corrupt)|not a database/i.test(error.message))
+  );
+}
 
 const MAX_SESSIONS = 10_000;
 /** Nodes walked for one history read, across every compaction it follows. */
@@ -141,11 +159,23 @@ function openSource(file: string, revision: SourceRevision): Source {
   }
 }
 function readSource<T>(file: string, revision: SourceRevision, read: (source: Source) => T): T {
-  const source = openSource(file, revision);
+  let source: Source | undefined;
+  try {
+    source = openSource(file, revision);
+  } catch (error) {
+    throw error instanceof SourceError
+      ? error
+      : new SourceError(sourceIssue(file, error), "Devin session history could not be read");
+  }
   try {
     const value = read(source);
     source.verify();
     return value;
+  } catch (error) {
+    if (error instanceof SourceError || sessionHistoryReadReason(error)) throw error;
+    if (isDatabaseFailure(error))
+      throw new SourceError(sourceIssue(file, error), "Devin session history could not be read");
+    throw error;
   } finally {
     source.db.close();
   }
@@ -235,7 +265,10 @@ function ownedSession(source: Source, ref: string, workspace: string): Session {
     .get(ref);
   const session = row ? sessionRow(row) : null;
   if (!session || !within(session.cwd, workspace))
-    throw new Error("Devin session is no longer available in this workspace");
+    throw historyReasonError(
+      REMOTE_ERROR_CODES.historyReadMissing,
+      "Devin session is no longer available in this workspace",
+    );
   return session;
 }
 
@@ -771,8 +804,28 @@ export class DevinSessions {
   }
   #read<T>(read: (source: Source) => T): T | null {
     const file = this.database();
-    const revision = sourceRevision(file);
+    let revision: SourceRevision | null;
+    try {
+      revision = sourceRevision(file);
+    } catch (error) {
+      throw new SourceError(sourceIssue(file, error), "Devin session source could not be opened");
+    }
     return revision ? readSource(file, revision, read) : null;
+  }
+  #readRequired<T>(read: (source: Source) => T): T {
+    const file = this.database();
+    let revision: SourceRevision | null;
+    try {
+      revision = sourceRevision(file);
+    } catch (error) {
+      throw new SourceError(sourceIssue(file, error), "Devin session source could not be opened");
+    }
+    if (!revision)
+      throw new SourceError(
+        REMOTE_ERROR_CODES.devinSourceUnavailable,
+        "Devin session source is unavailable",
+      );
+    return readSource(file, revision, read);
   }
   #history<T>(
     ref: string,
@@ -780,17 +833,19 @@ export class DevinSessions {
     read: (source: Source, session: Session, history: History) => T,
     head?: number,
   ): T {
-    const value = this.#read((source) => {
+    const value = this.#readRequired((source) => {
       const session = this.#ownedHistory(source, ref, workspace, head);
       const history = this.#cachedHistory(source, session);
       return read(source, session, history);
     });
-    if (value === null) throw new Error("Devin session history is no longer available");
     return value;
   }
   #ownedHistory(source: Source, ref: string, workspace: string, head?: number): Session {
     if (!source.history)
-      throw new Error("This Devin version stores history in a format AgentKib cannot read yet");
+      throw new SourceError(
+        REMOTE_ERROR_CODES.devinSourceUnsupported,
+        "This Devin version stores history in a format AgentKib cannot read yet",
+      );
     const owned = ownedSession(source, ref, workspace);
     // A subagent's messages are another chain of the same session's tree.
     const session = head === undefined ? owned : { ...owned, head };
@@ -936,9 +991,17 @@ export class DevinSessions {
         phases(items);
         let end = items.length;
         if (cursor !== null) {
-          if (!cursor.startsWith(CURSOR)) throw new Error("Invalid Devin history cursor");
+          if (!cursor.startsWith(CURSOR))
+            throw historyReasonError(
+              REMOTE_ERROR_CODES.transcriptCursorInvalid,
+              "Invalid Devin history cursor",
+            );
           end = items.findIndex((item) => item.id === cursor.slice(CURSOR.length));
-          if (end < 0) throw new Error("Devin history changed while it was being read");
+          if (end < 0)
+            throw historyReasonError(
+              REMOTE_ERROR_CODES.transcriptCursorStale,
+              "Devin history changed while it was being read",
+            );
         }
         const slice = items.slice(Math.max(0, end - Math.min(100, Math.max(1, limit))), end);
         const context: ToolContext = { workspace, cwd: session.cwd };
@@ -1193,9 +1256,25 @@ export class DevinSessions {
     emit: (record: DevinSearchRecord) => void | Promise<void>,
   ): Promise<string> {
     const file = this.database();
-    const revision = sourceRevision(file);
-    if (!revision) throw new Error("Devin session history is no longer available");
-    const source = openSource(file, revision);
+    let revision: SourceRevision | null;
+    try {
+      revision = sourceRevision(file);
+    } catch (error) {
+      throw new SourceError(sourceIssue(file, error), "Devin session source could not be opened");
+    }
+    if (!revision)
+      throw new SourceError(
+        REMOTE_ERROR_CODES.devinSourceUnavailable,
+        "Devin session source is unavailable",
+      );
+    let source: Source;
+    try {
+      source = openSource(file, revision);
+    } catch (error) {
+      throw error instanceof SourceError
+        ? error
+        : new SourceError(sourceIssue(file, error), "Devin session history could not be read");
+    }
     try {
       const session = this.#ownedHistory(source, ref, workspace);
       const history = this.#cachedHistory(source, session);
@@ -1266,6 +1345,11 @@ export class DevinSessions {
       }
       source.verify();
       return digest.digest("hex");
+    } catch (error) {
+      if (error instanceof SourceError || sessionHistoryReadReason(error)) throw error;
+      if (isDatabaseFailure(error))
+        throw new SourceError(sourceIssue(file, error), "Devin session history could not be read");
+      throw error;
     } finally {
       source.db.close();
     }
@@ -1276,7 +1360,7 @@ export class DevinSessions {
     if (!match) throw new Error(REMOTE_ERROR_CODES.sessionImageUnavailable);
     const node = Number(match[1]),
       index = Number(match[2]);
-    const value = this.#read((source) => {
+    const value = this.#readRequired((source) => {
       if (!source.history) throw new Error(REMOTE_ERROR_CODES.sessionImageUnavailable);
       const session = ownedSession(source, ref, workspace);
       // Paths are built from the validated integer index; a bound number arrives as a real.

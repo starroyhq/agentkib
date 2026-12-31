@@ -103,13 +103,14 @@ export function assertCatalogReadable(revision: SourceRevision): void {
   }
 }
 
-export function verifySourceRevision(file: string, { main, closed }: SourceRevision): void {
-  const current = lstatSync(file, { bigint: true });
-  if (
-    fileIdentity(current) !== fileIdentity(main) ||
-    (closed &&
-      (stamp(current) !== stamp(main) || SIDECARS.some((suffix) => regular(file + suffix))))
-  ) {
+export function verifySourceRevision(file: string, revision: SourceRevision): void {
+  let current: SourceRevision | null;
+  try {
+    current = sourceRevision(file);
+  } catch (error) {
+    throw new SourceError(sourceIssue(file, error), "Devin session database changed during read");
+  }
+  if (!current || current.closed !== revision.closed || current.identity !== revision.identity) {
     throw new SourceError(
       REMOTE_ERROR_CODES.devinSourceChanged,
       "Devin session database changed during read",

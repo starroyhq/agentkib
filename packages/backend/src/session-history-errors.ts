@@ -23,10 +23,10 @@ export function sessionHistoryError(error: unknown): Error {
   if (error instanceof RpcFault || (error instanceof Error && error.name === "AbortError"))
     return error;
   const message = error instanceof Error ? error.message : undefined;
-  if (
-    error instanceof Error &&
-    (sessionHistoryReadReason(message) || message === REMOTE_ERROR_CODES.dshRuntimeOffline)
-  )
+  const reason = sessionHistoryReadReason(error);
+  if (reason && error instanceof Error && error.message !== reason)
+    return new Error(reason, { cause: error });
+  if (error instanceof Error && (reason || message === REMOTE_ERROR_CODES.dshRuntimeOffline))
     return error;
   if (message === "TRANSCRIPT_UNREADABLE: decompressed rollout exceeds the cache limit")
     return new TranscriptCacheLimitError(error);

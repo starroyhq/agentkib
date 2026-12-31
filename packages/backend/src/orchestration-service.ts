@@ -94,6 +94,7 @@ import {
 } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import { PROJECT_AGENT_LOCAL_OWNER } from "./orchestration-request";
 import {
   settledWorkerRestart,
   unknownWorkerRestart,
@@ -147,6 +148,7 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
+import { queuePauseDiagnostic, type QueueResumeOutcome } from "./sessions/queue-pause-diagnostics";
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
@@ -858,10 +860,12 @@ export class OrchestrationService {
     deviceId: string,
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
+    assertAuthorization?: (lead: Lead) => void,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
     const recheckQuota = this.registry.updateReports(sessionId, (lead, keys) => {
+      assertAuthorization?.(lead);
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
       lead.scope = scope;
@@ -902,6 +906,55 @@ export class OrchestrationService {
     else this.#kickReports(sessionId, Date.now(), true, true);
     this.#kickReviews();
     return this.registry.get(sessionId)!;
+  }
+
+  resumeResult(
+    sessionId: string,
+    deviceId: string,
+    authorizedWorkspaceIds?: readonly string[],
+    workspaceId?: string,
+  ) {
+    const before = this.registry.observeLead(sessionId);
+    const revoked = new Error(REMOTE_ERROR_CODES.authorizationChanged);
+    let lead: Lead;
+    let resumeOutcome: QueueResumeOutcome;
+    try {
+      lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId, (current) => {
+        if (
+          current.reason === REMOTE_ERROR_CODES.authorizationChanged &&
+          deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
+          authorizedWorkspaceIds === undefined
+        )
+          throw revoked;
+      });
+      resumeOutcome = lead.paused ? "held" : "applied";
+    } catch (error) {
+      if (error !== revoked) throw error;
+      const current = this.registry.observeLead(sessionId);
+      if (!current || current.reason !== REMOTE_ERROR_CODES.authorizationChanged) throw error;
+      lead = current;
+      resumeOutcome = "blocked";
+    }
+    const diagnostic = queuePauseDiagnostic(
+      "lead",
+      before?.reason ?? lead.reason,
+      lead.revision,
+      resumeOutcome,
+    );
+    this.lanes.leadPauseDiagnostic?.(sessionId, diagnostic);
+    return {
+      resumeOutcome,
+      pauseScope: "lead" as const,
+      reason: lead.reason,
+      recovery:
+        resumeOutcome === "applied"
+          ? "dispatch-after-turn"
+          : resumeOutcome === "blocked"
+            ? "reauthorize"
+            : lead.reason === "usage-limit"
+              ? "wait-for-quota"
+              : "resolve-pause",
+    };
   }
 
   /** Release eligible reports and resume collaboration after a native quota update. */

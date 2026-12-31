@@ -123,6 +123,10 @@ export function workerLaneObservations({
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  leadPauseDiagnostic?(
+    id: string,
+    event: import("../sessions/queue-pause-diagnostics").QueuePauseDiagnostic,
+  ): void;
   workerReceipt?(receipt: unknown, deviceId: string): Promise<unknown> | undefined;
   reportTransfer?: LeadReportTransferAdapter;
   leadTransferred?(source: string, target: string): void;

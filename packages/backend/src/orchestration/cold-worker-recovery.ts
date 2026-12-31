@@ -109,7 +109,10 @@ export async function readProjectAgentOverview(
 ) {
   const statusRequest = params.operation === "lead-status";
   const eligibility = await host.leadEligibility(scope.sessionId, workspaceId);
-  const workspaces = statusRequest ? authorizedLeadWorkspaces(params) : scope.assignmentWorkspaces;
+  const workspaces =
+    statusRequest || params.operation === "lead-resume"
+      ? authorizedLeadWorkspaces(params)
+      : scope.assignmentWorkspaces;
   const overview = () => host.overview(scope.sessionId, workspaceId, workspaces);
   const lead = statusRequest
     ? await projectLocalWorkerRecovery(host, scope, overview)

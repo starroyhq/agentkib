@@ -14,6 +14,7 @@ import { workerContinuation } from "./worker-continue";
 import { hasUnknownWorkerCommand } from "./worker-unknown-preservation";
 import { workerNoticeView } from "./worker-notice";
 import { sameWorker } from "./worker-reads";
+import type { LeadResumeGuards } from "./lead-resume-guard";
 
 type Live = Record<string, unknown> | null;
 
@@ -34,6 +35,9 @@ type OverviewSource = {
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
   scope(lead: Lead, workspaceId?: string): unknown;
   reviews(lead: Lead, workers: ReadonlySet<string>): object;
+  resumeObservation?: (
+    workspace: () => string | undefined,
+  ) => ReturnType<LeadResumeGuards["observe"]>;
 };
 
 export async function leadOverview(
@@ -100,7 +104,8 @@ export async function leadOverview(
       };
     }),
   );
-  const current = registry.observeLead(sessionId);
+  const observation = enabled ? source.resumeObservation?.(resolveWorkspace) : undefined;
+  const current = observation ? observation.lead : registry.observeLead(sessionId);
   if (
     !current ||
     current.createdAt !== lead.createdAt ||
@@ -134,6 +139,7 @@ export async function leadOverview(
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return withWorkerAdmissionClock({
     sessionId,
+    ...(observation?.guard && { resumeGuard: observation.guard }),
     ...(enabled &&
       current.paused &&
       lanes.terminalReportPause && {

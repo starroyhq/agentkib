@@ -1,4 +1,8 @@
-import { REMOTE_ERROR_CODES as codes, projectAgentRoleReason } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES as codes,
+  REMOTE_ERROR_CONTRACT as errors,
+  projectAgentRoleReason,
+} from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
 
 const conflicts = new Set<string>([
@@ -13,11 +17,28 @@ const conflicts = new Set<string>([
   codes.workerNotRunning,
 ]);
 
+const projectAgentErrorData = (error: unknown) =>
+  error instanceof RuntimeRequestError && error.data && typeof error.data === "object"
+    ? (error.data as Record<string, unknown>)
+    : undefined;
+
+const protectedResumeRefusals = [
+  errors.staleState,
+  errors.accessChanged,
+  errors.accessEnded,
+  errors.permissionDenied,
+  errors.workspaceNotAuthorized,
+  errors.capabilityUnavailable,
+] as const;
+
+export function protectedProjectAgentResumeRefusal(error: unknown) {
+  const data = projectAgentErrorData(error);
+  const evidence = [data?.detail, data?.reason, error instanceof Error ? error.message : undefined];
+  return protectedResumeRefusals.find(({ code }) => evidence.includes(code));
+}
+
 export function projectAgentResponseError(error: unknown, editingRole: boolean) {
-  const data =
-    error instanceof RuntimeRequestError && error.data && typeof error.data === "object"
-      ? (error.data as Record<string, unknown>)
-      : undefined;
+  const data = projectAgentErrorData(error);
   const code = projectAgentRoleReason(
     data?.detail ?? (error instanceof Error ? error.message : undefined),
   );

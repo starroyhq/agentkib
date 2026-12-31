@@ -139,6 +139,14 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 已落盘的可见摘要是 `kind: "agent-message"`、`message_phase: "commentary"`、`claude_update_summary: true` 的独立行。旧客户端未声明能力时省略这些行，沿用原游标。若某条摘要独立作为流事件发出，旧客户端收到同序号的空失效帧。新客户端接旧宿主时，字段可缺席。摘要使用已完成的原生记录，终端流与托管流上的思考增量不提供正文。 [共享样例](../../packages/runtime-protocol/test/fixtures/claude-visible-updates.json)
 
+## 项目 Agent 委派的暂停恢复
+
+配对 `/access` 的可选 `projectAgentResumeGuardVersion: 1` 表示桌面桥和当前运行时都支持有条件恢复。`lead-status` 在支持时附 `resumeGuardVersion: 1`。获准操作、且宿主能核实当前暂停时，`lead.resumeGuard` 附 `version: 1`、`pauseId` 和不透明的 `context`。客户端在呈现恢复入口时绑定原字段，点击后的重读只用于撤销已经失效的入口。
+
+`POST /managed/project-agent` 接受独立的 `resume-if-paused`（解除手动暂停）和 `reauthorize-if-paused`（明确重新授权），必带 `sessionId`、`expectedPauseId` 和 `expectedContext`。两个动作分别映射至桌面 IPC 和运行时的 `lead-resume-if-paused`、`lead-reauthorize-if-paused`。暂停凭据须原样回传，失配返回 HTTP 409 `stale_state` 或 IPC 的 `result.error = stale_state`。只有宿主提交的 `resumeOutcome: "applied"` 表示恢复成功，之后重新读取状态。响应未知时只读回，重新提交需要重新呈现并由用户确认。
+
+缺少协商版本时，新客户端仍可读取暂停状态并提示升级。请求受保护操作失败后，禁止回落无凭据的 `resume`。受支持的旧客户端继续用既有 `resume` 入口。取消旧入口须由主控单独批准，并同步通知仍调用该入口的配对客户端。
+
 ## 配对设备指派 Worker
 
 通过 `GET /api/web/v1/access` 的可选字段 `projectAgentAssignmentVersion: 1` 启用指派入口。配对设备按现有目录授权读取工作区。指派需要完整访问以及 `device.send`、`device.manage`、`device.advancedControl` 和 `device.settings`。项目 Agent 已委派审批时还需要 `device.approve`。

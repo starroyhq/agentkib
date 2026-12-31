@@ -14,6 +14,7 @@ export {
   REMOTE_WORKER_ROLE_CONTRACT,
   parseRemoteErrorCode,
   projectAgentRoleReason,
+  parseProjectAgentResumeGuard,
 } from "@agentkib/runtime-protocol";
 export type {
   ProjectAgentExecutionSide,
@@ -22,6 +23,8 @@ export type {
   ProjectAgentReviewSummary,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
+  ProjectAgentResumeGuard,
+  ProjectAgentProtectedResumeInput,
   ProjectAgentWorkerAction,
   ProjectAgentTeamCoverInput,
   ProjectAgentTeamOverview,
@@ -51,6 +54,8 @@ import type {
   ProjectAgentWorkerContinuation,
   ProjectAgentAutoTurnWarning,
   ProjectAgentTeamOverview,
+  ProjectAgentResumeGuard,
+  ProjectAgentProtectedResumeInput,
 } from "@agentkib/runtime-protocol";
 
 /** A session's part in delegation (docs/agents/project-agent.md). */
@@ -92,7 +97,7 @@ export type {
   ProjectAgentAssignWorkersInput,
 } from "@agentkib/runtime-protocol";
 
-export interface ManageProjectAgentInput {
+interface UnguardedProjectAgentInput {
   sessionId: string;
   operation:
     | "designate"
@@ -109,6 +114,8 @@ export interface ManageProjectAgentInput {
   /** Required for worker-role; null clears the role. */
   role?: WorkerRoleInput | null;
 }
+
+export type ManageProjectAgentInput = UnguardedProjectAgentInput | ProjectAgentProtectedResumeInput;
 
 export interface ContinueProjectAgentWorkerInput extends ProjectAgentWorkerContinuation {
   operation: "continue-worker";
@@ -151,6 +158,8 @@ export interface ProjectAgentStatus {
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;
+  resumeGuardVersion?: 1;
+  resumeOutcome?: "applied" | "held" | "blocked";
 }
 
 export type ProjectAgentAssignWorkersResult = ProjectAgentStatus & {
@@ -227,6 +236,8 @@ export interface ProjectAgentState {
   team?: ProjectAgentTeamOverview;
   paused: boolean;
   terminalReportPause?: "checking" | "confirmed";
+  /** One witness for the currently presented pause, available only to an authorized caller. */
+  resumeGuard?: ProjectAgentResumeGuard;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
   reason: string | null;

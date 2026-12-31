@@ -1,6 +1,7 @@
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import {
   approvalRequiresFullCard,
+  isProjectAgentProtectedResumeOperation,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
@@ -147,6 +148,7 @@ export async function handleControlPost(
   }
   if (path === REMOTE_ROUTE.managedProjectAgent) {
     const assigning = isProjectAgentAssignmentControl(req.method, path, body.operation);
+    if (isProjectAgentProtectedResumeOperation(body.operation)) requireConversationProtocol(req);
     if (control.request && !assigning)
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
     if (assigning) {

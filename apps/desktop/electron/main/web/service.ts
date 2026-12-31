@@ -2,6 +2,7 @@ import type { LocalReadDelivery } from "./local-desktop";
 import { completeConversationJson } from "./read-delivery";
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import { unwrapPinnedSend } from "./send-scope-admission";
+import { projectAgentAccess } from "./project-agent-resume-authorization";
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
 import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
@@ -1331,12 +1332,7 @@ export class WebAccessService {
                 REMOTE_FEATURE_VERSIONS.readStateMarkVersion,
             }
           : {}),
-        ...(device && !lan && !browser.ended && this.claudeSessionRequest
-          ? {
-              [REMOTE_CAPABILITIES.access.projectAgentAssignmentVersion]:
-                REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion,
-            }
-          : {}),
+        ...projectAgentAccess(this, !!device && !lan && !browser.ended),
         ...(device && !trustedLocal && !browser.ended
           ? {
               [REMOTE_CAPABILITIES.access.pendingInteractions]: {

@@ -46,6 +46,8 @@ export type ProjectAgentCopy = {
   pause: string;
   resume: string;
   resumeStateChanged: string;
+  resumeUpgradeHost: string;
+  reauthorizeDelegation: string;
   pausedBadge: string;
   reviewsTitle: string;
   reviewStatus: Record<"reviewing" | "fixing" | "waiting-limit", string>;
@@ -140,6 +142,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "暂停委派",
     resume: "恢复委派",
     resumeStateChanged: "委派状态已变化。请查看当前委派状态。",
+    resumeUpgradeHost: "请更新宿主的 AgentKib，再恢复委派。",
+    reauthorizeDelegation: "重新授权委派",
     pausedBadge: "已暂停",
     reviewsTitle: "审查闭环",
     reviewStatus: { reviewing: "审查中", fixing: "修改中", "waiting-limit": "等额度" },
@@ -254,6 +258,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "暫停委派",
     resume: "恢復委派",
     resumeStateChanged: "委派狀態已變更。請查看目前的委派狀態。",
+    resumeUpgradeHost: "請更新主機上的 AgentKib，再恢復委派。",
+    reauthorizeDelegation: "重新授權委派",
     pausedBadge: "已暫停",
     reviewsTitle: "審查閉環",
     reviewStatus: { reviewing: "審查中", fixing: "修改中", "waiting-limit": "等額度" },
@@ -370,6 +376,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "委任を一時停止",
     resume: "委任を再開",
     resumeStateChanged: "委任の状態が変わりました。確認してから操作してください。",
+    resumeUpgradeHost: "委任を再開するには、ホストの AgentKib を更新してください。",
+    reauthorizeDelegation: "委任を再承認",
     pausedBadge: "一時停止中",
     reviewsTitle: "レビューループ",
     reviewStatus: { reviewing: "レビュー中", fixing: "修正中", "waiting-limit": "上限待ち" },
@@ -491,6 +499,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     pause: "Pause delegation",
     resume: "Resume delegation",
     resumeStateChanged: "Delegation state changed. Check it before trying again.",
+    resumeUpgradeHost: "Update AgentKib on the host to resume delegation here.",
+    reauthorizeDelegation: "Reauthorize delegation",
     pausedBadge: "Paused",
     reviewsTitle: "Review loops",
     reviewStatus: { reviewing: "Reviewing", fixing: "Fixing", "waiting-limit": "Waiting on limit" },

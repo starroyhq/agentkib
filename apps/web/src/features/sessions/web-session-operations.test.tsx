@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionOperations } from "@agentkib/session-ui";
 import { sessionProviderDeclaration } from "@agentkib/web-client";
@@ -200,17 +200,24 @@ describe("Web SessionOperations quota delegation", () => {
     "shows the permitted recovery for $label",
     async ({ agent, mode, reason, currentLive, resumes }) => {
       const selected = "lead";
+      const resumeGuard = {
+        version: 1,
+        pauseId: "d8eabc7e-e63c-4966-8a4c-91cdd9db13cc",
+        context: "a".repeat(64),
+      };
       const projectAgentClient = {
         projectAgent: vi.fn(async () => ({
+          resumeGuardVersion: 1,
           lead: {
             sessionId: selected,
             paused: true,
             reason,
             scope: { workspaceIds: ["w1"], policies: [], maxLanes: 4, maxAutoTurns: 25 },
             workers: [],
+            ...(resumes && { resumeGuard }),
           },
         })),
-        manageProjectAgent: vi.fn(async () => ({ lead: null })),
+        manageProjectAgent: vi.fn(async () => ({ resumeOutcome: "applied" })),
       };
       const session = makeSession({
         selected,
@@ -247,13 +254,13 @@ describe("Web SessionOperations quota delegation", () => {
         expect(projectAgentClient.manageProjectAgent).not.toHaveBeenCalled();
       } else {
         expect(button).toBeEnabled();
-        fireEvent.click(button!);
-        await waitFor(() =>
-          expect(projectAgentClient.manageProjectAgent).toHaveBeenCalledWith({
-            sessionId: selected,
-            operation: "resume",
-          }),
-        );
+        await act(async () => fireEvent.click(button!));
+        expect(projectAgentClient.manageProjectAgent).toHaveBeenCalledExactlyOnceWith({
+          sessionId: selected,
+          operation: "resume-if-paused",
+          expectedPauseId: resumeGuard.pauseId,
+          expectedContext: resumeGuard.context,
+        });
       }
     },
   );

@@ -160,7 +160,7 @@ describe("Project Agent from a paired device", () => {
     verifiedClaudeManaged = true,
     options?: Pick<
       ConstructorParameters<typeof WebAccessService>[0],
-      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform"
+      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform" | "scopeRuntime"
     >,
   ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
@@ -242,6 +242,182 @@ describe("Project Agent from a paired device", () => {
   );
 
   const assignmentPath = `managed/project-agent?sessionId=claude-session&operation=${assignment.optionsOperation}`;
+  const resumeGuard = {
+    version: 1,
+    pauseId: "c9c25310-3109-422e-b534-a5c94cf3119d",
+    context: "658d5f32".repeat(8),
+  } as const;
+  const protectedResume = {
+    operation: "resume-if-paused",
+    sessionId: "claude-session",
+    expectedPauseId: resumeGuard.pauseId,
+    expectedContext: resumeGuard.context,
+  } as const;
+  const guardRuntime = () => ({ boot: "runtime", capabilities: ["project-agent-resume-guard-v1"] });
+
+  it("advertises guarded recovery and delivers its witness only to a qualified reader", async () => {
+    await startService(true, { scopeRuntime: guardRuntime });
+    const full = await phone();
+    const read = await phone("read");
+    const projection = { ...lead, paused: true, reason: "user-paused", resumeGuard };
+    managed.mockResolvedValueOnce({ lead: projection, resumeGuardVersion: 1 });
+    expect(await full.api("access")).toMatchObject({
+      status: 200,
+      data: { projectAgentResumeGuardVersion: 1 },
+    });
+    const path = "managed/project-agent?sessionId=claude-session";
+    expect(await full.api(path)).toMatchObject({
+      status: 200,
+      data: { resumeGuardVersion: 1, lead: { resumeGuard } },
+    });
+    expect(leadCalls().at(-1)).toMatchObject({
+      deviceId: full.id,
+      resumeAuthorizationEpoch: expect.any(String),
+      resumeAuthorizationExpiresAt: expect.any(Number),
+      resumeMayDelegateApprovals: true,
+    });
+    managed.mockResolvedValueOnce({ lead: projection, resumeGuardVersion: 1 });
+    const status = await read.api(path);
+    expect(status).toMatchObject({ status: 200, data: { resumeGuardVersion: 1 } });
+    expect(status.data.lead.resumeGuard).toBeUndefined();
+    expect(leadCalls().at(-1)).not.toHaveProperty("resumeAuthorizationEpoch");
+  });
+
+  it("withholds a late pause witness across a downgrade and return to the same grants", async () => {
+    await startService(true, { scopeRuntime: guardRuntime });
+    const device = await phone();
+    const entered = deferred();
+    const finish = deferred();
+    managed.mockImplementationOnce(async () => {
+      entered.release();
+      await finish.ready;
+      return {
+        lead: { ...lead, paused: true, reason: "user-paused", resumeGuard },
+        resumeGuardVersion: 1,
+      };
+    });
+    const read = device.api("managed/project-agent?sessionId=claude-session");
+    try {
+      await expect(Promise.race([entered.ready, read])).resolves.toBeUndefined();
+      await service.request({ operation: "set-access", id: device.id, access: "read" });
+      await service.request({ operation: "set-access", id: device.id, access: "full" });
+    } finally {
+      finish.release();
+    }
+    const result = await read;
+    expect(result).toMatchObject({ status: 200, data: { resumeGuardVersion: 1 } });
+    expect(result.data.lead.resumeGuard).toBeUndefined();
+  });
+
+  it.each(["resume-if-paused", "reauthorize-if-paused"] as const)(
+    "passes the clicked %s witness through and returns the runtime conflict unchanged",
+    async (operation) => {
+      await startService(true, { scopeRuntime: guardRuntime });
+      const device = await phone();
+      const refusal = new RuntimeRequestError({
+        code: -32000,
+        message: "AgentKib command failed",
+        data: { detail: "stale_state" },
+      });
+      managed.mockRejectedValueOnce(refusal);
+      const response = await device.api("managed/project-agent", { ...protectedResume, operation });
+      expect(response).toEqual({ status: 409, data: { error: "stale_state" } });
+      expect(leadCalls()).toEqual([
+        expect.objectContaining({
+          operation: `lead-${operation}`,
+          deviceId: device.id,
+          sessionId: "claude-session",
+          expectedPauseId: resumeGuard.pauseId,
+          expectedContext: resumeGuard.context,
+          resumeAuthorizationEpoch: expect.any(String),
+          resumeAuthorizationExpiresAt: expect.any(Number),
+          resumeAuthorizationDispatchUntil: expect.any(Number),
+          resumeMayDelegateApprovals: true,
+          authorizedWorkspaceIds: ["first", "second"],
+        }),
+      ]);
+    },
+  );
+
+  it("lets a downgrade reach the runtime while guarded dispatch is awaiting admission", async () => {
+    await startService(true, { scopeRuntime: guardRuntime });
+    const device = await phone();
+    const entered = deferred();
+    const resume = deferred();
+    const operations: string[] = [];
+    const original = managed.getMockImplementation()!;
+    managed.mockImplementation(async (input) => {
+      const { operation, deviceId } = input as { operation: string; deviceId?: string };
+      operations.push(operation);
+      if (operation === "lead-resume-if-paused") {
+        entered.release();
+        await resume.ready;
+        if (operations.includes("schedule-invalidate"))
+          throw new RuntimeRequestError({
+            code: -32000,
+            message: "AgentKib command failed",
+            data: { detail: "access_changed" },
+          });
+        return { resumeOutcome: "applied" };
+      }
+      if (operation === "schedule-invalidate") expect(deviceId).toBe(device.id);
+      return original(input);
+    });
+    const response = device.api("managed/project-agent", protectedResume);
+    let downgrade: Promise<unknown> | undefined;
+    try {
+      await expect(Promise.race([entered.ready, response])).resolves.toBeUndefined();
+      downgrade = service.request({ operation: "set-access", id: device.id, access: "read" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(operations).toEqual(["lead-resume-if-paused", "schedule-invalidate"]);
+    } finally {
+      resume.release();
+      await Promise.allSettled([downgrade, response]);
+      managed.mockImplementation(original);
+    }
+    expect(await response).toEqual({ status: 403, data: { error: "permission_denied" } });
+  });
+
+  it("rejects incomplete protected requests and leaves old runtimes on the status-only path", async () => {
+    await startService();
+    const device = await phone();
+    expect((await device.api("access")).data.projectAgentResumeGuardVersion).toBeUndefined();
+    const path = "managed/project-agent";
+    expect(await device.api(path, protectedResume)).toMatchObject({
+      status: 409,
+      data: { error: "capability_unavailable" },
+    });
+    await expect(
+      service.localClaude({ ...protectedResume, operation: "lead-resume-if-paused" }),
+    ).resolves.toEqual({ error: "capability_unavailable" });
+    for (const request of [
+      { ...protectedResume, expectedContext: undefined },
+      { ...protectedResume, expectedPauseId: [] },
+      { ...protectedResume, resumeAuthorizationEpoch: "forged" },
+    ])
+      expect(await device.api(path, request)).toEqual({
+        status: 400,
+        data: { error: "invalid_input" },
+      });
+    expect(leadCalls()).toEqual([]);
+  });
+
+  it("keeps the former wire operation separate and denies guarded writes from read-only devices", async () => {
+    await startService(true, { scopeRuntime: guardRuntime });
+    const read = await phone("read");
+    const full = await phone();
+    expect(await read.api("managed/project-agent", protectedResume)).toEqual({
+      status: 403,
+      data: { error: "permission_denied" },
+    });
+    expect(leadCalls()).toEqual([]);
+    currentLead = lead;
+    expect(
+      await full.api("managed/project-agent", { sessionId: "claude-session", operation: "resume" }),
+    ).toMatchObject({ status: 200 });
+    expect(leadCalls().map(({ operation }) => operation)).toEqual(["lead-status", "lead-resume"]);
+    expect(leadCalls().at(-1)).not.toHaveProperty("expectedPauseId");
+  });
   const assignWorkers = (workers: string[]) => ({
     sessionId: "claude-session",
     operation: assignment.assignOperation,

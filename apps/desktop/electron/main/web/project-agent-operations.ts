@@ -1,5 +1,6 @@
 import {
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
+  REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT as resume,
   REMOTE_WORKER_ROLE_CONTRACT,
 } from "@agentkib/runtime-protocol";
 
@@ -25,6 +26,11 @@ export const projectAgentOperations: Record<string, ProjectAgentOperation> = {
   designate: { backend: "lead-designate", grants: settingsGrants },
   update: { backend: "lead-update", grants: settingsGrants, checkCurrent: true },
   resume: { backend: "lead-resume", grants: settingsGrants, checkCurrent: true },
+  [resume.resumeOperation]: { backend: resume.resumeControlOperation, grants: settingsGrants },
+  [resume.reauthorizeOperation]: {
+    backend: resume.reauthorizeControlOperation,
+    grants: settingsGrants,
+  },
   "remove-worker": { backend: "lead-worker-remove", grants: ["manage"], needsWorker: true },
   "continue-worker": { backend: "lead-worker-continue", grants: ["send"], needsWorker: true },
   "stop-worker": { backend: "lead-worker-stop", grants: ["send"], needsWorker: true },

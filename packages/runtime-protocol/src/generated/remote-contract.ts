@@ -27,6 +27,7 @@ export const REMOTE_VERSIONS = {
     readStateMarkVersion: 1,
     sessionStateVersion: 1,
     projectAgentAssignmentVersion: 1,
+    projectAgentResumeGuardVersion: 1,
     projectAgentTeamTemplateVersion: 1,
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
@@ -51,6 +52,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   readStateMarkVersion: 1,
   sessionStateVersion: 1,
   projectAgentAssignmentVersion: 1,
+  projectAgentResumeGuardVersion: 1,
   projectAgentTeamTemplateVersion: 1,
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
@@ -82,6 +84,7 @@ export const REMOTE_CAPABILITIES = {
     sessionStateVersion: "sessionStateVersion",
     sessionStateProviders: "sessionStateProviders",
     projectAgentAssignmentVersion: "projectAgentAssignmentVersion",
+    projectAgentResumeGuardVersion: "projectAgentResumeGuardVersion",
     projectAgentTeamTemplateVersion: "projectAgentTeamTemplateVersion",
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
@@ -139,6 +142,7 @@ export const REMOTE_CAPABILITIES = {
     "session-scope-http-refusals",
     "claude-send-admission-v1",
     "claude-send-admission-phases",
+    "project-agent-resume-guard-v1",
     "memory",
     "native-memory",
     "git",
@@ -864,6 +868,58 @@ export const REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT = {
   optionsOperation: "lead-assignment-options",
   assignOperation: "lead-assign-workers",
   assignSuccessOutcome: "accepted",
+} as const;
+
+export const REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT = {
+  runtimeCapability: "project-agent-resume-guard-v1",
+  statusField: "resumeGuardVersion",
+  guardField: "resumeGuard",
+  resumeOperation: "resume-if-paused",
+  resumeControlOperation: "lead-resume-if-paused",
+  reauthorizeOperation: "reauthorize-if-paused",
+  reauthorizeControlOperation: "lead-reauthorize-if-paused",
+  staleRefusal: "stale_state",
+  proof: {
+    type: "object",
+    additionalProperties: false,
+    required: ["version", "pauseId", "context"],
+    properties: {
+      version: {
+        const: 1,
+      },
+      pauseId: {
+        type: "string",
+        pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+      },
+      context: {
+        type: "string",
+        pattern: "^[a-f0-9]{64}$",
+      },
+    },
+  },
+  input: {
+    type: "object",
+    additionalProperties: false,
+    required: ["operation", "sessionId", "expectedPauseId", "expectedContext"],
+    properties: {
+      operation: {
+        enum: ["resume-if-paused", "reauthorize-if-paused"],
+      },
+      sessionId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      expectedPauseId: {
+        type: "string",
+        pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+      },
+      expectedContext: {
+        type: "string",
+        pattern: "^[a-f0-9]{64}$",
+      },
+    },
+  },
 } as const;
 
 export const REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT = {
@@ -10693,6 +10749,19 @@ export type ProjectAgentNotice = {
   text: string;
   /** Expiry as Unix epoch milliseconds. */
   expiresAt: number;
+};
+
+export type ProjectAgentResumeGuard = {
+  version: 1;
+  pauseId: string;
+  context: string;
+};
+
+export type ProjectAgentProtectedResumeInput = {
+  operation: "resume-if-paused" | "reauthorize-if-paused";
+  sessionId: string;
+  expectedPauseId: string;
+  expectedContext: string;
 };
 
 export type ProjectAgentWorkerContinuation = {

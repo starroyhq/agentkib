@@ -870,6 +870,12 @@ export { SessionActivitiesProvider, SessionActivityButton } from "./session-acti
 export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 export { canResumeManualPause } from "./conversation/sessions/queue-pause-recovery";
+export {
+  readDelegationPause,
+  sameDelegationPause,
+  submitDelegationResume,
+  type DelegationPauseEvidence,
+} from "./conversation/sessions/delegation-resume";
 
 export {
   formatShortRelativeTime,

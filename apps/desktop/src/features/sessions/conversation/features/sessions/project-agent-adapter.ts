@@ -8,7 +8,8 @@ const operations = {
   designate: "lead-designate",
   update: "lead-update",
   pause: "lead-pause",
-  resume: "lead-resume",
+  "resume-if-paused": "lead-resume-if-paused",
+  "reauthorize-if-paused": "lead-reauthorize-if-paused",
   release: "lead-release",
   "remove-worker": "lead-worker-remove",
   "stop-worker": "lead-worker-stop",
@@ -47,6 +48,7 @@ export const desktopProjectAgentClient: ProjectAgentPanelClient = {
     });
   },
   manageProjectAgent({ operation, ...params }) {
+    if (operation === "resume") return Promise.reject(new Error("invalid-lead-request"));
     return request({ ...params, operation: operations[operation] });
   },
   designateWithWorkspaceResume({ sessionId, scope }, workspaceResumeTickets) {

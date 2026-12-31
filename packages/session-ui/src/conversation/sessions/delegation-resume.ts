@@ -1,47 +1,130 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiError,
+  REMOTE_CONTROL_OUTCOMES,
+  parseProjectAgentResumeGuard,
+  parseRemoteErrorCode,
+  type ProjectAgentResumeGuard,
+} from "@agentkib/web-client";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
-import { canResumeManualPause } from "./queue-pause-recovery";
 
 type ResumeClient = Pick<ProjectAgentPanelClient, "projectAgent" | "manageProjectAgent">;
+type DelegationResumeIntent = "resume-if-paused" | "reauthorize-if-paused";
+export type DelegationPauseEvidence = {
+  intent: DelegationResumeIntent;
+  guard?: ProjectAgentResumeGuard;
+  requiresHostUpdate: boolean;
+};
 
 const inFlight = new WeakMap<ResumeClient, Set<string>>();
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 
-function provesManualPause(status: unknown, sessionId: string): boolean {
-  if (!status || typeof status !== "object" || !("lead" in status)) return false;
-  if ("capable" in status && status.capable === false) return false;
-  const lead = status.lead;
-  return (
-    !!lead &&
-    typeof lead === "object" &&
-    "sessionId" in lead &&
-    lead.sessionId === sessionId &&
-    "paused" in lead &&
-    lead.paused === true &&
-    "reason" in lead &&
-    lead.reason === "user-paused" &&
-    !("recovering" in lead && lead.recovering === true)
+export function readDelegationPause(
+  status: unknown,
+  sessionId: string,
+): DelegationPauseEvidence | undefined {
+  const overview = object(status);
+  const lead = object(overview?.lead);
+  if (
+    !lead ||
+    overview?.capable === false ||
+    lead.sessionId !== sessionId ||
+    lead.paused !== true ||
+    lead.recovering === true ||
+    lead.requiresReconcile === true
+  )
+    return;
+  const intent =
+    lead.reason === "user-paused"
+      ? "resume-if-paused"
+      : lead.reason === "authorization-changed"
+        ? "reauthorize-if-paused"
+        : undefined;
+  if (!intent) return;
+  // Compatibility: Older hosts omit protected delegation resume support.
+  const requiresHostUpdate = overview?.resumeGuardVersion === undefined;
+  const guard =
+    overview?.resumeGuardVersion === 1 ? parseProjectAgentResumeGuard(lead.resumeGuard) : undefined;
+  return { intent, guard, requiresHostUpdate };
+}
+
+export function sameDelegationPause(
+  expected: DelegationPauseEvidence | undefined,
+  current: DelegationPauseEvidence | undefined,
+): boolean {
+  return !!(
+    expected?.guard &&
+    current?.guard &&
+    expected.intent === current.intent &&
+    expected.guard.pauseId === current.guard.pauseId &&
+    expected.guard.context === current.guard.context
   );
 }
 
-/**
- * Bind the click to the rendered manual pause and re-read the host before dispatch.
- * A change observed by the current UI or the preflight retires the rendered grant.
- */
-export function useDelegationResume(
-  client: ResumeClient,
-  sessionId: string,
-  scope: string | object,
-  manualPause: Parameters<typeof canResumeManualPause>[0],
-  allowed: boolean,
-) {
-  const mayResume = allowed && canResumeManualPause(manualPause);
-  const grant = useMemo(
-    () => ({ client, sessionId, scope, mayResume }),
-    [client, sessionId, scope, mayResume],
+export async function submitDelegationResume(dispatch: () => Promise<unknown>) {
+  const unconfirmed = () => new ApiError(502, "control-outcome-unconfirmed", "unknown");
+  let result: Record<string, unknown> | undefined;
+  try {
+    result = object(await dispatch());
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status < 500 || error.controlOutcome) throw error;
+    } else if (error instanceof Error && parseRemoteErrorCode(error.message)) {
+      throw error;
+    }
+    throw unconfirmed();
+  }
+  if (typeof result?.error === "string") throw new Error(result.error);
+  if (
+    result?.resumeOutcome !== "applied" ||
+    result.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
+  )
+    throw unconfirmed();
+}
+
+/** The guard shown with the button survives preflight unchanged. A fresh read can only veto it. */
+export function useDelegationResume({
+  client,
+  sessionId,
+  scope,
+  allowed,
+  evidence,
+  readForDisplay = false,
+}: {
+  client: ResumeClient;
+  sessionId: string;
+  scope: string | object;
+  allowed: boolean;
+  evidence?: DelegationPauseEvidence;
+  readForDisplay?: boolean;
+}) {
+  const visit = useMemo(
+    () => ({ client, sessionId, scope, allowed, readForDisplay }),
+    [client, sessionId, scope, allowed, readForDisplay],
   );
+  const [read, setRead] = useState<{ visit: typeof visit; evidence?: DelegationPauseEvidence }>();
+  const [readRevision, refreshEvidence] = useState(0);
+  const observed = readForDisplay ? (read?.visit === visit ? read.evidence : undefined) : evidence;
+  const intent = observed?.intent;
+  const pauseId = observed?.guard?.pauseId;
+  const context = observed?.guard?.context;
+  const grant = useMemo(() => {
+    if (
+      !allowed ||
+      !intent ||
+      !pauseId ||
+      !context ||
+      (readForDisplay && intent !== "resume-if-paused")
+    )
+      return;
+    return { intent, guard: { version: 1 as const, pauseId, context }, requiresHostUpdate: false };
+  }, [visit, allowed, intent, pauseId, context, readForDisplay]);
   const [retired, retire] = useState<typeof grant>();
-  const canSubmit = mayResume && retired !== grant;
-  const active = useRef<typeof grant | undefined>(undefined);
+  const canSubmit = !!grant && retired !== grant;
+  const active = useRef<typeof grant>(undefined);
   useLayoutEffect(() => {
     active.current = canSubmit ? grant : undefined;
     return () => {
@@ -49,27 +132,67 @@ export function useDelegationResume(
     };
   }, [grant, canSubmit]);
 
+  useEffect(() => {
+    if (!readForDisplay || !allowed || !sessionId) return;
+    let current = true;
+    void client.projectAgent(sessionId).then(
+      (status) => {
+        if (current) setRead({ visit, evidence: readDelegationPause(status, sessionId) });
+      },
+      () => {
+        if (current) setRead({ visit });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [visit, allowed, client, readForDisplay, sessionId, readRevision]);
+
   async function resume() {
     const pending = inFlight.get(client) ?? new Set<string>();
-    if (active.current !== grant || pending.has(sessionId))
+    if (!grant || active.current !== grant || pending.has(sessionId))
       return { outcome: "superseded" } as const;
     inFlight.set(client, pending);
     pending.add(sessionId);
+    const retireClick = () => {
+      active.current = undefined;
+      retire(grant);
+    };
     try {
       const status = await client.projectAgent(sessionId);
       if (active.current !== grant) return { outcome: "superseded" } as const;
-      if (!provesManualPause(status, sessionId)) {
-        active.current = undefined;
-        retire(grant);
+      const current = readDelegationPause(status, sessionId);
+      if (!sameDelegationPause(grant, current)) {
+        retireClick();
+        if (readForDisplay) setRead({ visit, evidence: current });
         return { outcome: "changed", status } as const;
       }
-      return {
-        outcome: "submitted",
-        status: await client.manageProjectAgent({ sessionId, operation: "resume" }),
-      } as const;
+      try {
+        await submitDelegationResume(() =>
+          client.manageProjectAgent({
+            sessionId,
+            operation: grant.intent,
+            expectedPauseId: grant.guard.pauseId,
+            expectedContext: grant.guard.context,
+          }),
+        );
+        return { outcome: "submitted" } as const;
+      } finally {
+        if (active.current === grant) {
+          retireClick();
+          if (readForDisplay) refreshEvidence((revision) => revision + 1);
+        }
+      }
     } finally {
       pending.delete(sessionId);
     }
   }
-  return { canSubmit, resume };
+  const key = grant ? `${grant.guard.pauseId}:${grant.guard.context}` : undefined;
+  return {
+    canSubmit,
+    intent,
+    key,
+    requiresHostUpdate: allowed && observed?.requiresHostUpdate === true,
+    resume,
+  };
 }

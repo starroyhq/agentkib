@@ -126,12 +126,14 @@ import {
   authorizedLeadWorkspaces,
   assignmentOptionsInput,
   assignedWorkersInput,
+  isProtectedLeadResume,
   scopedProjectAgentRequest,
   type ProjectAgentRequestScope,
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
 import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
+import { resumeLeadRequest } from "./orchestration/lead-resume-request";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { workerEndedTurns } from "./orchestration/worker-ended-turns";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
@@ -2400,7 +2402,7 @@ export class TypeScriptBackend {
             confirm,
           )
         : confirm();
-    let resume: ReturnType<OrchestrationService["resumeResult"]> | undefined;
+    let resume: ReturnType<typeof resumeLeadRequest> | undefined;
     let toolsChanged = false;
     switch (operation) {
       case "lead-status":
@@ -2441,9 +2443,10 @@ export class TypeScriptBackend {
       case "lead-pause":
         orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
-      case "lead-resume": {
-        const resumeWorkspaces = authorizedLeadWorkspaces(params);
-        resume = orchestration.resumeResult(sessionId, deviceId, resumeWorkspaces, workspaceId);
+      case "lead-resume":
+      case "lead-resume-if-paused":
+      case "lead-reauthorize-if-paused": {
+        resume = resumeLeadRequest(orchestration, scope, workspaceId, params);
         break;
       }
       case "lead-update": {
@@ -2498,6 +2501,7 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
+    if (isProtectedLeadResume(operation)) return resume;
     if (
       operation === "lead-pause" &&
       params.terminalReportPauseVersion !== 1 &&

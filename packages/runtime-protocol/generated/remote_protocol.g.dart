@@ -32,6 +32,7 @@ abstract final class AgentKibRemoteContract {
       "readStateMarkVersion": 1,
       "sessionStateVersion": 1,
       "projectAgentAssignmentVersion": 1,
+      "projectAgentResumeGuardVersion": 1,
       "projectAgentTeamTemplateVersion": 1,
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
@@ -56,6 +57,7 @@ abstract final class AgentKibRemoteContract {
     "readStateMarkVersion": 1,
     "sessionStateVersion": 1,
     "projectAgentAssignmentVersion": 1,
+    "projectAgentResumeGuardVersion": 1,
     "projectAgentTeamTemplateVersion": 1,
     "taskSummaryVersion": 1,
     "sendAdmissionVersion": 1,
@@ -87,6 +89,7 @@ abstract final class AgentKibRemoteContract {
       "sessionStateVersion": "sessionStateVersion",
       "sessionStateProviders": "sessionStateProviders",
       "projectAgentAssignmentVersion": "projectAgentAssignmentVersion",
+      "projectAgentResumeGuardVersion": "projectAgentResumeGuardVersion",
       "projectAgentTeamTemplateVersion": "projectAgentTeamTemplateVersion",
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
@@ -144,6 +147,7 @@ abstract final class AgentKibRemoteContract {
       "session-scope-http-refusals",
       "claude-send-admission-v1",
       "claude-send-admission-phases",
+      "project-agent-resume-guard-v1",
       "memory",
       "native-memory",
       "git",
@@ -999,6 +1003,70 @@ abstract final class AgentKibRemoteContract {
     "optionsOperation": "lead-assignment-options",
     "assignOperation": "lead-assign-workers",
     "assignSuccessOutcome": "accepted",
+  };
+
+  static const remoteProjectAgentResumeGuardContract = {
+    "runtimeCapability": "project-agent-resume-guard-v1",
+    "statusField": "resumeGuardVersion",
+    "guardField": "resumeGuard",
+    "resumeOperation": "resume-if-paused",
+    "resumeControlOperation": "lead-resume-if-paused",
+    "reauthorizeOperation": "reauthorize-if-paused",
+    "reauthorizeControlOperation": "lead-reauthorize-if-paused",
+    "staleRefusal": "stale_state",
+    "proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "pauseId",
+        "context",
+      ],
+      "properties": {
+        "version": {
+          "const": 1,
+        },
+        "pauseId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\$",
+        },
+        "context": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}\$",
+        },
+      },
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "sessionId",
+        "expectedPauseId",
+        "expectedContext",
+      ],
+      "properties": {
+        "operation": {
+          "enum": [
+            "resume-if-paused",
+            "reauthorize-if-paused",
+          ],
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "expectedPauseId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\$",
+        },
+        "expectedContext": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}\$",
+        },
+      },
+    },
   };
 
   static const remoteProjectAgentTeamTemplateContract = {

@@ -26,6 +26,37 @@ export type LeadScope = {
   answers?: boolean;
 };
 
+export function leadScopePolicy(scope: LeadScope) {
+  return [
+    [...new Set(scope.workspaceIds)].sort(),
+    [...new Set(scope.policies)].sort(),
+    scope.maxLanes,
+    scope.maxAutoTurns,
+    scope.stallMinutes ?? LEAD_DEFAULTS.stallMinutes,
+    [...new Set(scope.approvals ?? [])].sort(),
+    scope.answers === true,
+  ];
+}
+
+/** Changes to durable authorization/strategy advance the pause generation even through an ABA. */
+export function leadResumePolicy(
+  lead: Pick<Lead, "scope" | "resumeOnMessage"> & { lanes: readonly unknown[] },
+) {
+  const laneWorkspaces = lead.lanes.flatMap((lane) =>
+    lane &&
+    typeof lane === "object" &&
+    "workspaceId" in lane &&
+    typeof lane.workspaceId === "string"
+      ? [lane.workspaceId]
+      : [],
+  );
+  return JSON.stringify([
+    lead.resumeOnMessage === true,
+    leadScopePolicy(lead.scope),
+    [...new Set(laneWorkspaces)].sort(),
+  ]);
+}
+
 export function defaultLeadScope(workspaceIds: string[]): LeadScope {
   return {
     workspaceIds,

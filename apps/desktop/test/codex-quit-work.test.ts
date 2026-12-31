@@ -45,6 +45,7 @@ import { MessageLeadReports } from "../../../packages/backend/src/message-lead-r
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
@@ -1130,6 +1131,344 @@ describe("Codex quit continuation through the backend runtime", () => {
       resumeOutcome: "applied",
       lead: { paused: false, reason: null },
     });
+  });
+
+  it.each([
+    "authorization",
+    "pause ABA",
+    "stop policy",
+    "scope ABA",
+    "registration",
+    "runtime",
+    "caller",
+    "caller during admission",
+  ] as const)(
+    "rejects a guarded Lead resume after %s changes without touching the paused registry row",
+    async (changed) => {
+      const f = await fixture();
+      const { lead: sessionId, leadDevice } = await f.assignLead();
+      let client = f.before;
+      const owner = { sessionId, deviceId: leadDevice };
+      const paired = {
+        sessionId,
+        deviceId: "paired-resume-device",
+        authorizedWorkspaceIds: ["workspace"],
+        resumeAuthorizationEpoch: "paired-grant-generation",
+        resumeAuthorizationExpiresAt: Date.now() + 60_000,
+        resumeMayDelegateApprovals: false,
+      };
+      const actor = changed === "authorization" || changed.startsWith("caller") ? paired : owner;
+      const status = () => client.session({ ...actor, operation: "lead-status" }, "claude-code");
+      const pause = (input: Body = {}, subject: Body = actor) =>
+        client.session({ ...subject, ...input, operation: "lead-pause" }, "claude-code");
+      const write = (operation: string, proof: Body, subject: Body = actor) =>
+        client.backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: RUNTIME_METHODS.sessionRequest,
+          params: {
+            host: {
+              request: {
+                resumeAuthorizationDispatchUntil: Date.now() + 2_000,
+                ...subject,
+                operation,
+                ...proof,
+              },
+              target: "claude-code",
+            },
+          },
+        });
+      const raw = () =>
+        withManagedLedgerReader(
+          f.data,
+          (db) =>
+            db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(sessionId)
+              ?.record,
+        );
+      const readGuard = async () => {
+        const response = await status();
+        expect(response).toMatchObject({
+          resumeGuardVersion: 1,
+          lead: {
+            sessionId,
+            resumeGuard: { version: 1, pauseId: expect.any(String), context: expect.any(String) },
+          },
+        });
+        const { pauseId, context } = (response.lead as Body).resumeGuard as Body;
+        return { expectedPauseId: pauseId, expectedContext: context };
+      };
+      if (changed === "authorization")
+        await client.session({ ...paired, operation: "lead-resume" }, "claude-code");
+      await pause({ ...(changed === "stop policy" && { resumeOnMessage: true }) });
+      const observed = await readGuard();
+      if (changed === "authorization" || changed === "caller") {
+        await client.rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "schedule-invalidate",
+          deviceId: paired.deviceId,
+        });
+        expect(await status()).toMatchObject({
+          lead: {
+            paused: true,
+            reason: changed === "authorization" ? "authorization-changed" : "user-paused",
+          },
+        });
+      } else if (changed === "pause ABA") {
+        expect(await write("lead-resume-if-paused", observed)).toMatchObject({
+          result: { resumeOutcome: "applied" },
+        });
+        await pause();
+      } else if (changed === "stop policy") {
+        await pause();
+      } else if (changed === "scope ABA") {
+        for (const maxAutoTurns of [17, 25])
+          await client.session(
+            { ...owner, operation: "lead-update", scope: { maxAutoTurns } },
+            "claude-code",
+          );
+      } else if (changed === "registration") {
+        await client.session({ ...owner, operation: "lead-release" }, "claude-code");
+        await f.assignLead();
+        await pause();
+      } else if (changed === "runtime") {
+        await client.update();
+        client = await f.boot();
+      }
+      const before = raw();
+      const nativeRuns = [...f.nativeRuns];
+      const waitForRefusal = async () => {
+        if (changed !== "caller during admission") return write("lead-resume-if-paused", observed);
+        let entered!: () => void;
+        let proceed!: () => void;
+        const started = new Promise<void>((resolve) => (entered = resolve));
+        const release = new Promise<void>((resolve) => (proceed = resolve));
+        const readiness = WebReadRequests.prototype.codexLeadReadiness;
+        vi.spyOn(WebReadRequests.prototype, "codexLeadReadiness").mockImplementationOnce(
+          async function (this: WebReadRequests, id) {
+            entered();
+            await release;
+            return readiness.call(this, id);
+          },
+        );
+        const pending = write("lead-resume-if-paused", observed);
+        try {
+          await started;
+          await client.rpc(RUNTIME_METHODS.claudeManaged, {
+            operation: "schedule-invalidate",
+            deviceId: paired.deviceId,
+          });
+        } finally {
+          proceed();
+        }
+        return pending;
+      };
+      const refused = await waitForRefusal();
+      expect(refused.error?.data).toMatchObject({
+        reason: changed === "caller during admission" ? "access_changed" : "stale_state",
+      });
+      expect(raw()).toEqual(before);
+      expect(f.nativeRuns).toEqual(nativeRuns);
+      const fresh = await readGuard();
+      if (changed === "authorization") {
+        expect((await write("lead-resume-if-paused", fresh)).error?.data).toMatchObject({
+          reason: "stale_state",
+        });
+        const { authorizedWorkspaceIds: _, ...unverified } = paired;
+        expect(
+          (await write("lead-reauthorize-if-paused", fresh, unverified)).error?.data,
+        ).toMatchObject({
+          reason: "workspace_not_authorized",
+        });
+        expect(raw()).toEqual(before);
+      }
+      expect(
+        await write(
+          changed === "authorization" ? "lead-reauthorize-if-paused" : "lead-resume-if-paused",
+          fresh,
+        ),
+      ).toMatchObject({
+        result: { resumeOutcome: "applied" },
+      });
+    },
+  );
+
+  it("consumes a guarded Lead pause only once across two devices after an incidental report", async () => {
+    const f = await fixture();
+    const lead = await f.assignLead();
+    const owner = { sessionId: lead.lead, deviceId: lead.leadDevice };
+    const paired = {
+      sessionId: lead.lead,
+      deviceId: "paired-resume-device",
+      authorizedWorkspaceIds: ["workspace"],
+      resumeAuthorizationEpoch: "current-pairing",
+      resumeAuthorizationExpiresAt: Date.now() + 60_000,
+      resumeMayDelegateApprovals: false,
+    };
+    const status = (actor: Body) =>
+      f.before.session({ ...actor, operation: "lead-status" }, "claude-code");
+    const proof = (value: Body) => {
+      const { pauseId, context } = (value.lead as Body).resumeGuard as Body;
+      return { expectedPauseId: pauseId, expectedContext: context };
+    };
+    const resume = (actor: Body, evidence: Body) =>
+      f.before.backend.handleAsync({
+        jsonrpc: "2.0",
+        id: randomUUID(),
+        method: RUNTIME_METHODS.sessionRequest,
+        params: {
+          host: {
+            target: "claude-code",
+            request: {
+              resumeAuthorizationDispatchUntil: Date.now() + 2_000,
+              ...actor,
+              ...evidence,
+              operation: "lead-resume-if-paused",
+            },
+          },
+        },
+      });
+    await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+    const observed = await status(owner);
+    const pairedProof = proof(await status(paired));
+    expect(pairedProof.expectedPauseId).toBe(proof(observed).expectedPauseId);
+    expect(pairedProof.expectedContext).not.toBe(proof(observed).expectedContext);
+    expect((await status({ ...owner, deviceId: paired.deviceId })).lead).not.toHaveProperty(
+      "resumeGuard",
+    );
+
+    f.finish();
+    await vi.waitFor(async () =>
+      expect((await status(owner)).lead).toMatchObject({
+        paused: true,
+        pendingReports: 1,
+        resumeGuard: (observed.lead as Body).resumeGuard,
+      }),
+    );
+    expect(lead.report).not.toHaveBeenCalled();
+    const wrongCaller = await resume(paired, proof(observed));
+    expect(wrongCaller.error?.data).toMatchObject({ reason: "stale_state" });
+    const expired = { ...paired, resumeAuthorizationExpiresAt: Date.now() - 1 };
+    expect((await status(expired)).lead).not.toHaveProperty("resumeGuard");
+    expect((await resume(expired, pairedProof)).error?.data).toMatchObject({
+      reason: "access_ended",
+    });
+    expect(
+      (await resume({ ...paired, resumeAuthorizationDispatchUntil: Date.now() - 1 }, pairedProof))
+        .error?.data,
+    ).toMatchObject({
+      reason: "stale_state",
+    });
+    expect(
+      (await resume({ ...paired, resumeAuthorizationExpiresAt: Date.now() + 120_000 }, pairedProof))
+        .error?.data,
+    ).toMatchObject({
+      reason: "stale_state",
+    });
+    const contenders = await Promise.all([
+      resume(owner, proof(observed)),
+      resume(paired, pairedProof),
+    ]);
+    expect(
+      contenders.filter(({ result }) => (result as Body)?.resumeOutcome === "applied"),
+    ).toHaveLength(1);
+    expect(contenders.flatMap(({ error }) => error?.data ?? [])).toEqual([
+      expect.objectContaining({ reason: "stale_state" }),
+    ]);
+    expect((await status(owner)).lead).toMatchObject({ paused: false, reason: null });
+  });
+
+  it.each(["missing", "invalid"] as const)(
+    "does not grant or recreate a %s pause observation on Lead status",
+    async (damage) => {
+      const f = await fixture();
+      const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
+      const owner = { sessionId, deviceId };
+      await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+      const status = () => f.before.session({ ...owner, operation: "lead-status" }, "claude-code");
+      const { pauseId, context } = ((await status()).lead as Body).resumeGuard as Body;
+      const db = new DatabaseSync(managedLedgerPath(f.data));
+      try {
+        const gate = db.prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?");
+        const change =
+          damage === "missing"
+            ? "DELETE FROM lead_report_submit_gates WHERE session_id=?"
+            : "UPDATE lead_report_submit_gates SET registration_id='invalid' WHERE session_id=?";
+        db.prepare(change).run(sessionId);
+        const oldRow = gate.get(sessionId);
+        const response = await status();
+        expect(response).toMatchObject({ resumeGuardVersion: 1, lead: { paused: true } });
+        expect(response.lead).not.toHaveProperty("resumeGuard");
+        expect(gate.get(sessionId)).toEqual(oldRow);
+        const refused = await f.before.backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: RUNTIME_METHODS.sessionRequest,
+          params: {
+            host: {
+              target: "claude-code",
+              request: {
+                ...owner,
+                operation: "lead-resume-if-paused",
+                expectedPauseId: pauseId,
+                expectedContext: context,
+              },
+            },
+          },
+        });
+        expect(refused.error?.data).toMatchObject({ reason: "stale_state" });
+        expect(gate.get(sessionId)).toEqual(oldRow);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("seeds a persisted pre-gate manual Lead pause only on trusted runtime startup", async () => {
+    const f = await fixture();
+    const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
+    const owner = { sessionId, deviceId };
+    await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+    await f.before.update();
+    const ledger = new DatabaseSync(managedLedgerPath(f.data));
+    let registered: unknown;
+    try {
+      registered = ledger
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(sessionId)?.record;
+      ledger.prepare("DELETE FROM lead_report_submit_gates WHERE session_id=?").run(sessionId);
+    } finally {
+      ledger.close();
+    }
+
+    const after = await f.boot();
+    const observed = await after.session({ ...owner, operation: "lead-status" }, "claude-code");
+    expect(observed).toMatchObject({
+      resumeGuardVersion: 1,
+      lead: {
+        paused: true,
+        reason: "user-paused",
+        resumeGuard: { version: 1, pauseId: expect.any(String) },
+      },
+    });
+    expect(
+      withManagedLedgerReader(
+        f.data,
+        (db) =>
+          db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(sessionId)
+            ?.record,
+      ),
+    ).toEqual(registered);
+    const { pauseId, context } = (observed.lead as { resumeGuard: Body }).resumeGuard;
+    expect(
+      await after.session(
+        {
+          ...owner,
+          operation: "lead-resume-if-paused",
+          expectedPauseId: pauseId,
+          expectedContext: context,
+        },
+        "claude-code",
+      ),
+    ).toMatchObject({ resumeOutcome: "applied" });
   });
 
   it.each([

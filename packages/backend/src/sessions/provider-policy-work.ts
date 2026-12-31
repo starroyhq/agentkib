@@ -36,7 +36,7 @@ import {
   retireScheduleWork,
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
-import { addLeadRecord, syncLeadReportSubmitGate, type Lead } from "../orchestration-registry";
+import { addLeadRecord, type Lead } from "../orchestration-registry";
 import { leadReportIdentityKeys, leadReportRequestId } from "../orchestration/report-request-id";
 import {
   matchesHistoricalAgyReportCommand,
@@ -665,7 +665,6 @@ function parkProviderWorkChanges(
     );
     lead.revision++;
     saveLeadWithReportCommit(db, lead.sessionId, storedRows[index]!.record, lead, lead);
-    syncLeadReportSubmitGate(db, lead.sessionId, lead);
   }
   const matches = (id: string) => assigned.has(id) || session(id)?.agent === agent;
   if (hasTable(db, "claude_host_states")) {

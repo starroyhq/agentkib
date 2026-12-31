@@ -25,7 +25,10 @@ import {
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
 import { registerManagedRecordGuard } from "./managed/transition-write-sink";
-import { writeLeadReportSubmitGate } from "./orchestration/lead-report-submit-ledger";
+import {
+  LEAD_REPORT_SUBMIT_SCHEMA,
+  writeLeadReportSubmitGate,
+} from "./orchestration/lead-report-submit-store";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -294,27 +297,6 @@ type ReportRefusal = {
   unclaimed: boolean;
 };
 
-export function syncLeadReportSubmitGate(
-  database: DatabaseSync,
-  sessionId: string,
-  lead: Lead | null,
-): void {
-  writeLeadReportSubmitGate(
-    database,
-    sessionId,
-    lead
-      ? {
-          version: 1,
-          createdAt: lead.createdAt,
-          bootId: lead.bootId,
-          deviceId: lead.deviceId,
-          paused: lead.paused === true,
-          reason: lead.reason ?? null,
-        }
-      : null,
-  );
-}
-
 type ReportAttemptCommit = {
   afterCommit?: () => void;
   commitUnknown?: () => void;
@@ -424,7 +406,6 @@ export class LeadRegistry {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
           saveLeadWithReportCommit(database, sessionId, row.record, null, stored!.lead, "release");
-          syncLeadReportSubmitGate(database, sessionId, null);
         }
       } else {
         compactLeadReportDraft(lead, MAX_PENDING_REPORTS);
@@ -464,7 +445,6 @@ export class LeadRegistry {
           },
           lead,
         );
-        syncLeadReportSubmitGate(database, sessionId, lead);
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       const publishReadRoles = prepareRoleReadPublication(
@@ -649,6 +629,51 @@ export class LeadRegistry {
   /** Every lead, with any restart migration projected without writing it back. */
   list(): Lead[] {
     return this.#listRecords().map(({ lead }) => lead);
+  }
+
+  /** Startup may attest a trusted persisted pre-gate pause without updating its Lead row. */
+  syncMissingResumeGates(): void {
+    const database = this.#open();
+    try {
+      beginManagedLedgerWrite(database);
+      database.exec(LEAD_REPORT_SUBMIT_SCHEMA);
+      const missing = database
+        .prepare(`
+        SELECT lead.session_id,lead.record FROM orchestration_leads AS lead
+        WHERE NOT EXISTS (
+          SELECT 1 FROM lead_report_submit_gates AS gate WHERE gate.session_id=lead.session_id
+        )
+      `)
+        .all();
+      for (const { session_id: id, record } of missing) {
+        if (typeof id !== "string" || typeof record !== "string") continue;
+        let lead: Lead;
+        try {
+          const observed = this.#readRecord(record, true);
+          if (observed.unsupportedLanes.length) continue;
+          lead = observed.lead;
+        } catch {
+          continue;
+        }
+        if (
+          lead.sessionId !== id ||
+          lead.paused !== true ||
+          (lead.reason !== "user-paused" &&
+            lead.reason !== REMOTE_ERROR_CODES.authorizationChanged) ||
+          !Number.isFinite(Date.parse(lead.createdAt)) ||
+          !Array.isArray(lead.scope.workspaceIds) ||
+          !Array.isArray(lead.scope.policies)
+        )
+          continue;
+        writeLeadReportSubmitGate(database, id, lead, "registration");
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    } finally {
+      database.close();
+    }
   }
 
   /** Workers hidden from the projection still occupy slots in the assignment ledger. */
@@ -897,9 +922,10 @@ export class LeadRegistry {
   updateReports<T>(
     sessionId: string,
     fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
+    missingReason: string = REMOTE_ERROR_CODES.leadUnavailable,
   ): T {
     return this.#transaction(sessionId, (lead, database) => {
-      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      if (!lead) throw new Error(missingReason);
       const value = fn(lead, reportKeyWriter(database, sessionId), database);
       lead.revision++;
       return { lead, value };
@@ -990,7 +1016,6 @@ export class LeadRegistry {
       },
       lead,
     );
-    syncLeadReportSubmitGate(database, sessionId, lead);
     return true;
   }
 

@@ -1,7 +1,6 @@
 import type {
   ProjectAgentLeadEligibility,
   ProjectAgentState as ProjectAgent,
-  WebClient,
 } from "@agentkib/web-client";
 import { ChevronRight, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -17,9 +16,8 @@ import {
 } from "./operation-layout";
 import { requestOpenPendingCenter } from "./pending-center";
 import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
+import type { ProjectAgentPanelCommand } from "./project-agent-panel";
 import { ProjectAgentReviewLoops, projectReviewLoops } from "./project-agent-review-loops";
-
-type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 
 const DEFAULT_STALL_MINUTES = 10;
 const MIN_STALL_MINUTES = 3;
@@ -137,11 +135,14 @@ export function ProjectAgentNarrowedPanel({
   agent,
   noticeClock,
   pauseDetails,
+  resumeNotice,
   leadStatusBadges,
   choose,
   formatCatalogTime,
   busy,
   resumeBusy,
+  resumeLabel = text.resume,
+  resumeKey,
   showResumeSpinner,
   providerDisabled,
   mayToggle,
@@ -159,12 +160,15 @@ export function ProjectAgentNarrowedPanel({
   agent: ProjectAgent;
   noticeClock?: ProjectAgentNoticeClock;
   pauseDetails: string;
+  resumeNotice?: string;
   leadStatusBadges?: ReactNode;
   leadEligibility?: ProjectAgentLeadEligibility;
   choose(sessionId: string): Promise<void> | void;
   formatCatalogTime(value: string): string;
   busy: boolean;
   resumeBusy: boolean;
+  resumeLabel?: string;
+  resumeKey?: string;
   showResumeSpinner: boolean;
   providerDisabled: boolean;
   mayToggle: boolean;
@@ -173,7 +177,7 @@ export function ProjectAgentNarrowedPanel({
   mayRelease: boolean;
   todoSourceId?: string;
   failureNotice: ReactNode;
-  onRun(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean>;
+  onRun(params: Omit<ProjectAgentPanelCommand, "sessionId">): Promise<boolean>;
   onOpenWorkerDrawer?: () => void;
   onOpenTodos?: () => void;
 }) {
@@ -247,9 +251,11 @@ export function ProjectAgentNarrowedPanel({
             {leadStatusBadges}
             {agent.pendingReports > 0 && <p>{text.pendingReportsLine(agent.pendingReports)}</p>}
             {showPaused && <p className="project-agent-paused-reason">{pauseReasonText}</p>}
+            {resumeNotice && <p>{resumeNotice}</p>}
           </OperationCopy>
           {mayToggle && (
             <Button
+              key={resumeKey}
               type="button"
               variant={showPaused ? "default" : "outline"}
               size="sm"
@@ -264,7 +270,7 @@ export function ProjectAgentNarrowedPanel({
             >
               <span className="inline-grid place-items-center">
                 <span className={`col-start-1 row-start-1${showResumeSpinner ? " opacity-0" : ""}`}>
-                  {agent.paused ? text.resume : text.pause}
+                  {agent.paused ? resumeLabel : text.pause}
                 </span>
                 {showResumeSpinner && (
                   <span

@@ -44,6 +44,12 @@ import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
+import {
+  LeadResumeGuards,
+  type LeadResumeAuthority,
+  type ProtectedLeadResume,
+} from "./orchestration/lead-resume-guard";
+import { resumeLeadResult } from "./orchestration/lead-resume-request";
 import { dispatchContinuation } from "./orchestration/worker-continue";
 import {
   WorkerDispatchLedger,
@@ -94,7 +100,6 @@ import {
 } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
-import { PROJECT_AGENT_LOCAL_OWNER } from "./orchestration-request";
 import {
   settledWorkerRestart,
   unknownWorkerRestart,
@@ -148,7 +153,6 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
-import { queuePauseDiagnostic, type QueueResumeOutcome } from "./sessions/queue-pause-diagnostics";
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
@@ -309,6 +313,7 @@ export class OrchestrationService {
   readonly workerAdmission: WorkerAdmissionObservation;
   #reviews: WorkerReviewRuntime;
   readonly assignmentAdmissions = new ActiveAssignmentAdmissions();
+  #resumeGuards = new LeadResumeGuards();
   #endpoints = new LeadEndpointRegistry();
   #interventions = new Map<string, number>();
   #workerWatch = new Map<string, WorkerWatch>();
@@ -418,6 +423,11 @@ export class OrchestrationService {
     });
     this.#catchUp = setInterval(() => void this.catchUp().catch(() => undefined), CATCH_UP_MS);
     this.#catchUp.unref?.();
+    try {
+      this.registry.syncMissingResumeGates();
+    } catch {
+      // An unverified persisted pause gets a guard only after a trusted registry write.
+    }
     try {
       for (const lead of this.registry.list()) {
         if (!lead.paused) this.#reportWake.schedule(lead.sessionId, nextReportWindow(lead));
@@ -855,42 +865,63 @@ export class OrchestrationService {
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
     assertAuthorization?: (lead: Lead) => void,
+    protectedResume?: ProtectedLeadResume,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
-    const recheckQuota = this.registry.updateReports(sessionId, (lead, keys) => {
-      assertAuthorization?.(lead);
-      const scope = this.#effectiveScope(lead, workspaceId);
-      requireLeadWorkspaces(scope, authorizedWorkspaceIds);
-      lead.scope = scope;
-      if (
-        (lead.reason === "usage-limit" || hold?.coldUntil !== undefined) &&
-        needsColdCodexProof(this.lanes, sessionId, hold)
-      ) {
-        lead.deviceId = deviceId;
-        return retainColdQuotaPause(lead);
-      }
-      const report = openReportBatch(lead);
-      if (report && lead.paused)
-        sealLeadReportDraft(lead, report, (batch) =>
-          this.#appendLiveReportDetails(lead, keys, batch),
-        );
-      mutateLeadReport(lead, "resume", () =>
-        restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent)),
-      );
-      if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
-      else
+    let committed: Lead | undefined;
+    const recheckQuota = this.registry.updateReports(
+      sessionId,
+      (lead, keys, database) => {
+        assertAuthorization?.(lead);
+        const workspace = protectedResume
+          ? (this.lanes.session(sessionId)?.workspaceId ?? workspaceId)
+          : workspaceId;
+        const scope = this.#effectiveScope(lead, workspace);
+        if (protectedResume) {
+          const current = this.#resumeWorkspace(lead, workspace);
+          this.#resumeGuards.require(
+            database,
+            this.registry.bootId,
+            lead,
+            current,
+            scope,
+            protectedResume,
+          );
+        }
+        requireLeadWorkspaces(scope, authorizedWorkspaceIds);
+        lead.scope = scope;
+        if (
+          (lead.reason === "usage-limit" || hold?.coldUntil !== undefined) &&
+          needsColdCodexProof(this.lanes, sessionId, hold)
+        ) {
+          lead.deviceId = deviceId;
+          return retainColdQuotaPause(lead);
+        }
+        const report = openReportBatch(lead);
+        if (report && lead.paused)
+          sealLeadReportDraft(lead, report, (batch) =>
+            this.#appendLiveReportDetails(lead, keys, batch),
+          );
         mutateLeadReport(lead, "resume", () =>
-          queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+          restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent)),
         );
-      lead.paused = false;
-      lead.reason = null;
-      delete lead.resumeOnMessage;
-      mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
-      // Whoever resumes now answers for what the lead does.
-      lead.deviceId = deviceId;
-      addLeadRecord(lead, "resume", null, null, "resumed");
-    });
+        if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
+        else
+          mutateLeadReport(lead, "resume", () =>
+            queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+          );
+        lead.paused = false;
+        lead.reason = null;
+        delete lead.resumeOnMessage;
+        mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
+        // Whoever resumes now answers for what the lead does.
+        lead.deviceId = deviceId;
+        addLeadRecord(lead, "resume", null, null, "resumed");
+        if (protectedResume) committed = structuredClone({ ...lead, revision: lead.revision + 1 });
+      },
+      protectedResume ? REMOTE_ERROR_CODES.staleState : undefined,
+    );
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -899,7 +930,19 @@ export class OrchestrationService {
     if (recheckQuota) void this.#checkReportRecovery(sessionId).catch(() => undefined);
     else this.#kickReports(sessionId, Date.now(), true, true);
     this.#kickReviews();
-    return this.registry.get(sessionId)!;
+    return committed ?? this.registry.get(sessionId)!;
+  }
+
+  #resumeWorkspace(lead: Lead, workspace: string | undefined) {
+    const hold = this.#leadUsageHolds.get(lead.sessionId);
+    if (
+      !workspace ||
+      !this.#enabledLead(lead.sessionId) ||
+      (hold?.coldUntil !== undefined && needsColdCodexProof(this.lanes, lead.sessionId, hold)) ||
+      lead.lanes.some((lane) => !matchesAssignedWorkspace(this.lanes, lane))
+    )
+      return;
+    return workspace;
   }
 
   resumeResult(
@@ -907,48 +950,16 @@ export class OrchestrationService {
     deviceId: string,
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
+    protectedResume?: ProtectedLeadResume,
   ) {
-    const before = this.registry.observeLead(sessionId);
-    const revoked = new Error(REMOTE_ERROR_CODES.authorizationChanged);
-    let lead: Lead;
-    let resumeOutcome: QueueResumeOutcome;
-    try {
-      lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId, (current) => {
-        if (
-          current.reason === REMOTE_ERROR_CODES.authorizationChanged &&
-          deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
-          authorizedWorkspaceIds === undefined
-        )
-          throw revoked;
-      });
-      resumeOutcome = lead.paused ? "held" : "applied";
-    } catch (error) {
-      if (error !== revoked) throw error;
-      const current = this.registry.observeLead(sessionId);
-      if (!current || current.reason !== REMOTE_ERROR_CODES.authorizationChanged) throw error;
-      lead = current;
-      resumeOutcome = "blocked";
-    }
-    const diagnostic = queuePauseDiagnostic(
-      "lead",
-      before?.reason ?? lead.reason,
-      lead.revision,
-      resumeOutcome,
+    return resumeLeadResult(
+      this,
+      sessionId,
+      deviceId,
+      authorizedWorkspaceIds,
+      workspaceId,
+      protectedResume,
     );
-    this.lanes.leadPauseDiagnostic?.(sessionId, diagnostic);
-    return {
-      resumeOutcome,
-      pauseScope: "lead" as const,
-      reason: lead.reason,
-      recovery:
-        resumeOutcome === "applied"
-          ? "dispatch-after-turn"
-          : resumeOutcome === "blocked"
-            ? "reauthorize"
-            : lead.reason === "usage-limit"
-              ? "wait-for-quota"
-              : "resolve-pause",
-    };
   }
 
   /** Release eligible reports and resume collaboration after a native quota update. */
@@ -1918,6 +1929,7 @@ export class OrchestrationService {
     deviceId: string,
     source: DelegationAuthorizationSource = "legacy-device-invalidation",
   ): void {
+    this.#resumeGuards.invalidate(deviceId);
     this.assignmentAdmissions.invalidate(deviceId);
     for (const lead of this.registry.list()) {
       if (lead.deviceId !== deviceId || lead.reason === "authorization-changed") continue;
@@ -1966,6 +1978,20 @@ export class OrchestrationService {
     return this.#notifications.authorizedReportWait(sessionId, workspaceIds);
   }
 
+  observeResumeGuard(
+    sessionId: string,
+    workspaceId: string | undefined,
+    authority: LeadResumeAuthority,
+  ) {
+    return this.#resumeGuards.observe(this.registry, sessionId, authority, (lead) => {
+      const bound = this.#resumeWorkspace(
+        lead,
+        this.lanes.session(sessionId)?.workspaceId ?? workspaceId,
+      );
+      if (bound) return { workspaceId: bound, scope: this.#effectiveScope(lead, bound) };
+    });
+  }
+
   /**
    * The lead as the desktop shows it: its scope and state, and each worker's live status;
    * no report text leaves the registry.
@@ -1974,6 +2000,7 @@ export class OrchestrationService {
     sessionId: string,
     workspaceId?: string,
     authorizedWorkspaceIds?: readonly string[],
+    resumeAuthority?: LeadResumeAuthority,
   ): Promise<Record<string, unknown> | null> {
     return leadOverview(
       this.registry,
@@ -1989,6 +2016,9 @@ export class OrchestrationService {
         reportWait: (lead, ids) => this.#notifications.reportWait(lead, ids),
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
+        resumeObservation:
+          resumeAuthority &&
+          ((workspace) => this.observeResumeGuard(sessionId, workspace(), resumeAuthority)),
       },
       sessionId,
       workspaceId,

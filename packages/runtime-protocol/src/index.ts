@@ -22,6 +22,7 @@ export * from "./session-plan-progress";
 export * from "./session-interactions";
 export * from "./session-notification-interactions";
 export * from "./project-agent-notifications";
+export * from "./project-agent-resume-guard";
 export * from "./worker-dispatch-receipt";
 export * from "./public-content-protection";
 export * from "./claude-commands";

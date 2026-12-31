@@ -36,6 +36,10 @@ import {
   type SessionActionSnapshot,
 } from "./session-control-reasons";
 import { requestProjectAgent } from "./project-agent-request";
+import {
+  projectAgentResumeAuthorization,
+  supportsProjectAgentResumeGuard,
+} from "./project-agent-resume-authorization";
 import { traceHostControlReceived, traceHostQueueAdmission } from "./request-trace";
 import {
   beginSendScopeAdmission,
@@ -923,6 +927,8 @@ export async function projectAgent(
     local: hash === "desktop-local",
     grant: (permission) => svc.grant(hash, permission),
     fullAccess: () => svc.fullAccess(hash),
+    supportsResumeGuard: () => supportsProjectAgentResumeGuard(svc),
+    resumeAuthorization: () => projectAgentResumeAuthorization(svc, hash),
     workspaceAllowed: (id, device) => svc.workspaceAllowed(id, device),
     scope: () => historyAccessScope(svc, hash),
     catalog: () => svc.scopeCatalog(),

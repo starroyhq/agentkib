@@ -442,6 +442,7 @@ export interface Access extends SessionStateAccessFields {
   readStateVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateVersion;
   readStateMarkVersion?: typeof REMOTE_FEATURE_VERSIONS.readStateMarkVersion;
   projectAgentAssignmentVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentAssignmentVersion;
+  projectAgentResumeGuardVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentResumeGuardVersion;
   projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
   sendAdmissionVersion?: number;
   sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;

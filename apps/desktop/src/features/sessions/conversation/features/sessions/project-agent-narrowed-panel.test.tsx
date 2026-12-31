@@ -58,6 +58,7 @@ const sampleWorkers = [
 
 function sampleLeadResponse(overrides: Record<string, unknown> = {}) {
   return {
+    resumeGuardVersion: 1,
     lead: {
       sessionId: "lead-1",
       paused: false,
@@ -297,6 +298,13 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
         sampleLeadResponse({
           paused: true,
           reason,
+          ...(reason === "user-paused" && {
+            resumeGuard: {
+              version: 1,
+              pauseId: "07e38ecc-b66f-4c8d-b019-6aa891f32a18",
+              context: "a".repeat(64),
+            },
+          }),
           workers: sampleWorkers.map((w) => ({ ...w, status: "idle" })),
         }),
       );

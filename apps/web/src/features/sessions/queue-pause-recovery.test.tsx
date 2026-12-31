@@ -1,5 +1,7 @@
 // @vitest-environment node
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -18,6 +20,9 @@ import { CodexHostQueue } from "../../../../../packages/backend/src/agents/codex
 import { LeadReportUsageLimit } from "../../../../../packages/backend/src/message-lead-reports";
 import { projectCatalogRoles } from "../../../../../packages/backend/src/orchestration-notifications";
 import { OrchestrationService } from "../../../../../packages/backend/src/orchestration-service";
+import { RUNTIME_METHODS } from "../../../../../packages/runtime-protocol/src/index";
+import { WebAccessService } from "../../../../desktop/electron/main/web/service";
+import { createProtectedLeadFixture } from "../../../../desktop/test/fixtures/protected-lead-resume";
 // Run the real host in Node, and install DOM globals before importing the renderer.
 const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
 window.ResizeObserver = class ResizeObserver {
@@ -116,10 +121,12 @@ async function mountReader(
     send = true,
     capabilities,
     manualNavigation = false,
+    hostRequest,
   }: {
     send?: boolean;
     capabilities?: SessionCapabilities | (() => SessionCapabilities);
     manualNavigation?: boolean;
+    hostRequest?: (path: string, body?: unknown) => Promise<unknown>;
   } = {},
 ) {
   const writes = vi.fn<(operation: string, input: unknown) => void>();
@@ -129,6 +136,8 @@ async function mountReader(
     if (route === "live" || route.endsWith("/queue")) readBack(route);
     if (route === "managed/action" || (route === "managed/project-agent" && body))
       writes(route, body);
+    if (hostRequest && (route === "access" || route === "managed/project-agent"))
+      return (await hostRequest(path, body)) as T;
     const response =
       route === "access"
         ? {
@@ -220,6 +229,275 @@ async function tempDirectory() {
   return directory;
 }
 
+type LeadProjection = {
+  lead: {
+    paused: boolean;
+    reason: string | null;
+    resumeGuard?: { version: 1; pauseId: string; context: string };
+  };
+  resumeGuardVersion?: 1;
+  resumeOutcome?: string;
+};
+type Json = Record<string, unknown>;
+
+function enabledButton(name: string, root = document.body) {
+  return new Promise<HTMLButtonElement>((resolve) => {
+    const observe = () => {
+      const element = within(root).queryByRole<HTMLButtonElement>("button", { name });
+      if (!element || element.disabled || element.getAttribute("aria-disabled") === "true") return;
+      observer.disconnect();
+      resolve(element);
+    };
+    const observer = new MutationObserver(observe);
+    onTestFinished(() => observer.disconnect());
+    observer.observe(root, { subtree: true, childList: true, attributes: true });
+    observe();
+  });
+}
+
+async function pairedLeadHost(
+  live: Live,
+  beforeResume: (
+    request: Json,
+    leadRequest: <T>(body: Json) => Promise<T>,
+    revokeCaller: () => Promise<void>,
+  ) => Promise<void>,
+) {
+  const { directory, workspace, handshake, rpc, leadRequest } = await createProtectedLeadFixture({
+    sessionId: id,
+    workspaceId,
+    live,
+  });
+
+  const listener = createServer();
+  await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  const bound = listener.address();
+  if (!bound || typeof bound === "string") throw new Error("expected a loopback listener");
+  await new Promise<void>((resolve) => listener.close(() => resolve()));
+  const port = bound.port;
+  const origin = `http://127.0.0.1:${port}`;
+  const httpPath = `${origin}/api/web/v1`;
+  let pairedDeviceId: string | undefined;
+  const service = new WebAccessService({
+    dataDir: join(directory, "web"),
+    staticDir: directory,
+    scopeRuntime: () => handshake,
+    runtimeRequest: (params) => rpc(RUNTIME_METHODS.webRequest, params),
+    claudeManagedRequest: async (params) => {
+      const request = params as Json;
+      if (
+        request.operation === "lead-resume" ||
+        request.operation === "lead-resume-if-paused" ||
+        request.operation === "lead-reauthorize-if-paused"
+      )
+        await beforeResume(request, leadRequest, async () => {
+          if (!pairedDeviceId) throw new Error("Expected an approved paired device");
+          await service.request({ operation: "revoke", id: pairedDeviceId });
+        });
+      return rpc(RUNTIME_METHODS.claudeManaged, params);
+    },
+    workspaceRequest: async () => [{ id: workspaceId, name: "Fixture workspace", path: workspace }],
+    verifiedClaudeManaged: true,
+  });
+  onTestFinished(() => service.dispose());
+  await service.initialize();
+  await service.request({
+    operation: "configure",
+    enabled: true,
+    port,
+    externalOrigin: "",
+    experimentalEnabled: true,
+    allowedWorkspaceIds: [workspaceId],
+  });
+  const firstAccess = await fetch(`${httpPath}/access`);
+  const cookie = firstAccess.headers.getSetCookie()[0]!.split(";")[0]!;
+  const { csrfToken } = await firstAccess.json();
+  const headers = {
+    Cookie: cookie,
+    Origin: origin,
+    "X-CSRF-Token": csrfToken,
+    "X-AgentKib-Protocol": "2",
+    "Content-Type": "application/json",
+  };
+  const pairing = await service.request({ operation: "generate-code", access: "full" });
+  const paired = await fetch(`${httpPath}/pair`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ code: pairing.code!.value, name: "Fixture browser" }),
+  });
+  const approval = await paired.json();
+  expect(approval).toMatchObject({
+    status: "approved",
+    device: { accessMode: "full", id: expect.any(String) },
+  });
+  pairedDeviceId = approval.device.id;
+  const delivered: Array<{ status: number; value: unknown }> = [];
+  const displayed: LeadProjection[] = [];
+  const commandWaiters = new Map<number, () => void>();
+  let settledCommands = 0;
+  const commandFinished = (count: number) => {
+    if (settledCommands >= count) return Promise.resolve();
+    return new Promise<void>((resolve) => commandWaiters.set(count, resolve));
+  };
+  const pairedClient = new WebClient(async (target, options) => {
+    if (typeof target !== "string") throw new Error("Expected an HTTP route");
+    const requestHeaders = new Headers(options?.headers);
+    requestHeaders.set("Cookie", cookie);
+    requestHeaders.set("Origin", origin);
+    const response = await fetch(new URL(target, origin), { ...options, headers: requestHeaders });
+    if (target.startsWith("/api/web/v1/managed/project-agent")) {
+      const value: unknown = await response.clone().json();
+      if (options?.method === "POST") {
+        delivered.push({ status: response.status, value });
+      } else if (response.ok) {
+        displayed.push(value as LeadProjection);
+      }
+    }
+    return response;
+  });
+  await pairedClient.access();
+  const request = async (path: string, body?: unknown) => {
+    try {
+      return await pairedClient.request(path, body);
+    } finally {
+      if (body !== undefined && path === "managed/project-agent") {
+        settledCommands++;
+        commandWaiters.get(settledCommands)?.();
+        commandWaiters.delete(settledCommands);
+      }
+    }
+  };
+  return { request, delivered, displayed, leadRequest, commandFinished };
+}
+
+it.each([
+  "same reason re-pause",
+  "new authorization pause",
+  "caller revoked",
+  "same pause",
+  "before click",
+] as const)("only consumes the rendered Lead pause over paired HTTP after %s", async (change) => {
+  const live = idle("claude-managed");
+  const observations: LeadProjection[] = [];
+  const host = await pairedLeadHost(live, async (request, leadRequest, revokeCaller) => {
+    if (request.operation === "lead-reauthorize-if-paused") return;
+    if (change === "same reason re-pause") {
+      await leadRequest({ operation: "lead-resume", authorizedWorkspaceIds: [workspaceId] });
+      await leadRequest({ operation: "lead-pause" });
+    } else if (change === "new authorization pause") {
+      await leadRequest({ operation: "schedule-invalidate" });
+    } else if (change === "caller revoked") {
+      await revokeCaller();
+    }
+    observations.push(await leadRequest<LeadProjection>({ operation: "lead-status" }));
+  });
+  const catalog = (await host.request("catalog")) as { sessions: ConversationSessionSummary[] };
+  expect(catalog).toMatchObject({
+    sessions: [
+      expect.objectContaining({
+        id,
+        availability: "readable",
+        orchestration: expect.objectContaining({ paused: true }),
+      }),
+    ],
+  });
+  const { writes } = await mountReader(
+    live,
+    () => catalog.sessions,
+    async () => ({ available: false, data: [] }),
+    { hostRequest: host.request },
+  );
+  const resume = await enabledButton("Resume delegation");
+  const displayedGuard = host.displayed.at(-1)?.lead.resumeGuard;
+  if (change === "before click") {
+    await host.leadRequest({ operation: "lead-resume", authorizedWorkspaceIds: [workspaceId] });
+    await host.leadRequest({ operation: "lead-pause" });
+    fireEvent.click(resume);
+    await view().findByText(/Delegation state changed/);
+    expect(writes).not.toHaveBeenCalled();
+    expect(view().getByText(/Delegation state changed/)).toBeVisible();
+    expect(observations).toHaveLength(0);
+    expect(await host.leadRequest({ operation: "lead-status" })).toMatchObject({
+      lead: { paused: true, reason: "user-paused" },
+    });
+    const newResume = await enabledButton("Resume delegation");
+    expect(host.displayed.at(-1)?.lead.resumeGuard?.pauseId).not.toBe(displayedGuard?.pauseId);
+    await act(async () => {
+      fireEvent.click(newResume);
+      await host.commandFinished(1);
+    });
+    expect(writes).toHaveBeenCalledOnce();
+    expect(await host.leadRequest({ operation: "lead-status" })).toMatchObject({
+      lead: { paused: false, reason: null },
+    });
+    return;
+  }
+  await act(async () => {
+    fireEvent.click(resume);
+    await host.commandFinished(1);
+  });
+  const final = await host.leadRequest<LeadProjection>({ operation: "lead-status" });
+  expect(observations).toHaveLength(1);
+  expect(writes).toHaveBeenCalledOnce();
+  expect(writes).toHaveBeenCalledExactlyOnceWith("managed/project-agent", {
+    sessionId: id,
+    operation: "resume-if-paused",
+    expectedPauseId: displayedGuard?.pauseId,
+    expectedContext: displayedGuard?.context,
+  });
+  expect(displayedGuard).toBeDefined();
+  if (change === "same pause") {
+    expect(final.lead).toMatchObject({ paused: false, reason: null });
+    expect(host.delivered).toEqual([
+      expect.objectContaining({
+        status: 200,
+        value: expect.objectContaining({ resumeOutcome: "applied" }),
+      }),
+    ]);
+    return;
+  }
+  expect(final.lead).toMatchObject({
+    paused: true,
+    reason: change === "new authorization pause" ? "authorization-changed" : "user-paused",
+  });
+  if (change === "caller revoked") {
+    expect(host.delivered).toMatchObject([{ status: 401, value: { error: "access_ended" } }]);
+    await expect(host.request("access")).resolves.toMatchObject({ status: "ended" });
+    return;
+  }
+  expect(host.delivered).toEqual([
+    expect.objectContaining({
+      status: 409,
+      value: expect.objectContaining({ error: "stale_state" }),
+    }),
+  ]);
+  await view().findByText(/Delegation state changed/);
+  expect(view().getByText(/Delegation state changed/)).toBeVisible();
+  if (change === "new authorization pause") {
+    fireEvent.click(view().getByRole("button", { name: "Session actions" }));
+    const dialog = await view().findByRole("dialog");
+    const reauthorize = await enabledButton("Reauthorize delegation", dialog);
+    const authorizationGuard = host.displayed.at(-1)?.lead.resumeGuard;
+    expect(authorizationGuard).toBeDefined();
+    expect(authorizationGuard?.pauseId).not.toBe(displayedGuard?.pauseId);
+    await act(async () => {
+      fireEvent.click(reauthorize);
+      await host.commandFinished(2);
+    });
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(writes).toHaveBeenLastCalledWith("managed/project-agent", {
+      sessionId: id,
+      operation: "reauthorize-if-paused",
+      expectedPauseId: authorizationGuard?.pauseId,
+      expectedContext: authorizationGuard?.context,
+    });
+    expect(host.delivered[1]).toMatchObject({ status: 200, value: { resumeOutcome: "applied" } });
+    expect(await host.leadRequest({ operation: "lead-status" })).toMatchObject({
+      lead: { paused: false, reason: null },
+    });
+  }
+});
+
 it.each([
   ["manual", "1 Worker reports waiting for delivery"],
   ["revoked-after-catalog", "1 Worker reports waiting for delivery"],
@@ -301,11 +579,19 @@ it.each([
     }
     const catalog = () => projectCatalogRoles([row("claude-code")], service).sessions;
     const observedStatus = vi.fn();
+    const resumeGuard = { version: 1, pauseId: randomUUID(), context: "a".repeat(64) };
     const { writes } = await mountReader(live, catalog, async (path, input) => {
       if (path === "managed/project-agent") {
-        if (input && "operation" in Object(input)) service.resume(id, deviceId);
+        const action = !!input && "operation" in Object(input);
+        if (action) service.resume(id, deviceId);
         else observedStatus(service.status(id)?.reason);
-        return { lead: service.status(id), capable: true };
+        const lead = service.status(id);
+        return {
+          lead: lead && { ...lead, ...(lead.reason === "user-paused" && { resumeGuard }) },
+          capable: true,
+          resumeGuardVersion: 1,
+          ...(action && { resumeOutcome: "applied" }),
+        };
       }
       return { available: false, data: [] };
     });
@@ -318,18 +604,20 @@ it.each([
       expect(view().queryByText("16 Worker reports waiting for delivery")).toBeNull();
     const resume = view().queryByRole("button", { name: "Resume delegation" });
     if (mode === "manual") {
-      expect(resume).toBeEnabled();
-      await act(async () => fireEvent.click(resume!));
+      const button = await enabledButton("Resume delegation");
+      await act(async () => fireEvent.click(button));
       expect(writes).toHaveBeenCalledExactlyOnceWith("managed/project-agent", {
         sessionId: id,
-        operation: "resume",
+        operation: "resume-if-paused",
+        expectedPauseId: resumeGuard.pauseId,
+        expectedContext: resumeGuard.context,
       });
       expect(service.status(id)?.paused).toBe(false);
     } else if (mode === "revoked-after-catalog") {
-      expect(resume).toBeEnabled();
+      const button = await enabledButton("Resume delegation");
       service.invalidateDevice(deviceId);
       expect(service.status(id)?.reason).toBe("authorization-changed");
-      await act(async () => fireEvent.click(resume!));
+      await act(async () => fireEvent.click(button));
       expect(writes).not.toHaveBeenCalled();
       expect(observedStatus).toHaveBeenCalledWith("authorization-changed");
       expect(service.status(id)?.reason).toBe("authorization-changed");

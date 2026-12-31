@@ -19,6 +19,7 @@ import {
   REMOTE_MODEL_AVAILABILITY_CONTRACT,
   REMOTE_NOTIFICATION_POLICY_CONTRACT,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
+  REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
   REMOTE_PROJECT_AGENT_TRANSFER_CONTRACT,
@@ -47,6 +48,8 @@ import {
   parseSessionState,
   type ConversationBlockIdentity,
   type ProjectAgentNotice,
+  type ProjectAgentProtectedResumeInput,
+  type ProjectAgentResumeGuard,
   type QueuedSendAck,
   type SendQueueRequestFields,
   type RemoteErrorRetry,
@@ -89,6 +92,50 @@ import type { ConversationTaskSummary } from "../../web-client/src/task-summary.
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/remote-contract.json", import.meta.url), "utf8"),
 );
+
+test("negotiates protected delegation operations and preserves the displayed pause witness", () => {
+  const contract = REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT;
+  const access: Pick<Access, "projectAgentResumeGuardVersion"> =
+    fixture.access.approvedWithProjectAgentResumeGuard;
+  const accessField = REMOTE_CAPABILITIES.access.projectAgentResumeGuardVersion;
+  assert.equal(access[accessField], REMOTE_FEATURE_VERSIONS.projectAgentResumeGuardVersion);
+  assert.equal(fixture.access.approved[accessField], undefined);
+  assert.ok(REMOTE_CAPABILITIES.runtime.includes(contract.runtimeCapability));
+
+  const example: {
+    status: {
+      resumeGuardVersion: 1;
+      lead: { sessionId: string; resumeGuard: ProjectAgentResumeGuard };
+    };
+    resume: ProjectAgentProtectedResumeInput;
+    conflict: { error: typeof REMOTE_ERROR_CODES.staleState };
+  } = fixture.projectAgentResumeGuard;
+  const guard = example.status.lead[contract.guardField];
+  assert.equal(example.status[contract.statusField], guard.version);
+  assert.match(guard.pauseId, new RegExp(contract.proof.properties.pauseId.pattern));
+  assert.match(guard.context, new RegExp(contract.proof.properties.context.pattern));
+  assert.equal(
+    contract.input.properties.expectedPauseId.pattern,
+    contract.proof.properties.pauseId.pattern,
+  );
+  assert.equal(
+    contract.input.properties.expectedContext.pattern,
+    contract.proof.properties.context.pattern,
+  );
+  assert.deepEqual(contract.input.properties.operation.enum, [
+    contract.resumeOperation,
+    contract.reauthorizeOperation,
+  ]);
+  assert.deepEqual(example.resume, {
+    sessionId: example.status.lead.sessionId,
+    operation: contract.resumeOperation,
+    expectedPauseId: guard.pauseId,
+    expectedContext: guard.context,
+  });
+  assert.equal(example.conflict.error, contract.staleRefusal);
+  assert.equal(REMOTE_ERROR_CONTRACT.staleState.http.status, 409);
+  assert.equal(REMOTE_ERROR_CONTRACT.staleState.ipc.field, "error");
+});
 
 test("only host queues with the declared stop behavior opt into the P31 controls", () => {
   const samples = JSON.parse(

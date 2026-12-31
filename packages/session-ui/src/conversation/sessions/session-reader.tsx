@@ -741,13 +741,13 @@ function SessionReaderContent({
         device.advancedControl === true));
   const delegationState = delegationStates[selected] ?? { busy: false };
   const delegationClient = projectAgentClient ?? client;
-  const delegationResume = useDelegationResume(
-    delegationClient,
-    selected,
-    JSON.stringify([fileScope, selectedLive?.runtimeBootId]),
-    leadPause,
-    mayResumeDelegation,
-  );
+  const delegationResume = useDelegationResume({
+    client: delegationClient,
+    sessionId: selected,
+    scope: JSON.stringify([fileScope, selectedLive?.runtimeBootId]),
+    allowed: mayResumeDelegation,
+    readForDisplay: true,
+  });
   if (!access || !selected) return null;
   const resumeDelegation = () => {
     const target = selected;
@@ -766,8 +766,18 @@ function SessionReaderContent({
         if (result.outcome === "superseded") return;
         return session.refresh(true, true);
       },
-      (error: unknown) =>
-        update({ busy: false, failure: extractProjectAgentFailure(error, locale).phrase }),
+      (error: unknown) => {
+        const failure = extractProjectAgentFailure(error, locale);
+        update({
+          busy: false,
+          failure:
+            failure.code === "stale_state"
+              ? projectAgentCopy(locale).resumeStateChanged
+              : failure.phrase,
+        });
+        if (failure.code === "stale_state" || failure.outcomeUnknown)
+          return session.refresh(true, true);
+      },
     );
   };
   const sessionProvider = resolveSessionProvider(
@@ -1214,13 +1224,17 @@ function SessionReaderContent({
               />
             ) : delegationPaused ? (
               <DelegationPausedSlot
+                key={delegationResume.key}
                 locale={locale}
                 delegation={{
                   onResume: delegationResume.canSubmit ? resumeDelegation : undefined,
-                  hideResume: hideDelegationResume,
+                  hideResume: hideDelegationResume || delegationResume.requiresHostUpdate,
                   busy: delegationState.busy,
                   detail: [
                     delegationState.failure,
+                    delegationResume.requiresHostUpdate
+                      ? projectAgentCopy(locale).resumeUpgradeHost
+                      : undefined,
                     leadPause?.reason && hideDelegationResume
                       ? projectAgentPauseDetail(
                           projectAgentCopy(locale),

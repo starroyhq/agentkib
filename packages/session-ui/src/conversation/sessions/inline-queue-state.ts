@@ -325,7 +325,14 @@ export function resolveComposerQueueResume({
   const snapshotFresh = !queueReadableNow || activeSnapshot?.fresh === true;
   const hasConfirmedSnapshot =
     Boolean(activeSnapshot?.queue) || selectedSchedule?.reason === "scheduled-input-unconfirmed";
+  const pauseReason = selectedSchedule?.paused === true ? selectedSchedule.reason : undefined;
+  const honestPause =
+    pauseReason === "usage-limit" ||
+    pauseReason === "authorization-changed" ||
+    pauseReason === "control-outcome-unconfirmed" ||
+    pauseReason === "scheduled-input-unconfirmed";
   const queueResumable =
+    !honestPause &&
     stopPausesQueue &&
     !providerDisabled &&
     composerRendered &&

@@ -95,7 +95,7 @@ export function SessionHeaderSchedulingStatus({
     arm(deadline);
     return () => clearTimeout(timer);
   }, [deadline, sessionId]);
-  const delegationLabel = catalogCopy[locale].delegationPaused;
+  const delegationLabel = sessionAgentCopy[locale].projectAgentDelegationPaused;
   const turnLabel = sessionTurnStatusLabel(locale, live, { mayContinue });
   const quotaDuringTurn = live?.status !== "idle" && hasUsageLimitHold(live?.usageLimit);
   // The host can still require a resume when the expired reservation left no queued work.
@@ -125,12 +125,17 @@ export function SessionHeaderSchedulingStatus({
       )}
       {queuePaused && (
         <span role="status" className={style}>
-          {sessionAgentCopy[locale].queuePaused}
+          {sessionAgentCopy[locale].sessionQueuePaused}
         </span>
       )}
       {delegation && !quotaDelegation && (
         <span role="status" className={style}>
           {delegationLabel}
+        </span>
+      )}
+      {delegation?.reports && delegation.reports > 0 && (
+        <span role="status" className={style}>
+          {sessionAgentCopy[locale].pendingReports(delegation.reports)}
         </span>
       )}
     </>

@@ -458,6 +458,12 @@ export function SessionSendQueue({
     panel?.readBindingRefusals,
   ]);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
+  const honestPause =
+    schedule?.paused === true &&
+    (schedule.reason === "usage-limit" ||
+      schedule.reason === "authorization-changed" ||
+      schedule.reason === "control-outcome-unconfirmed" ||
+      schedule.reason === "scheduled-input-unconfirmed");
   const hasActiveQueueData = !!queue?.data.some((item) => !isArchivedQueueItem(item));
   const queueHeld =
     !blocked && serial && (queuePaused || hasActiveQueueData || schedule?.paused === true);
@@ -482,18 +488,20 @@ export function SessionSendQueue({
     if (manualRead) requestManual();
     else refreshQueue();
   };
-  const resumeQueue = isQueueResumable({
-    sessionId: selected,
-    access,
-    live,
-    capabilities,
-    queue,
-    queueActionAllowed: stopPausesQueue
-      ? queueResumeAccessGranted(panel, access)
-      : queueActionGranted(panel, "resume", access),
-    readError: !queueWrite,
-    requireExperimental: stopPausesQueue,
-  });
+  const resumeQueue =
+    !honestPause &&
+    isQueueResumable({
+      sessionId: selected,
+      access,
+      live,
+      capabilities,
+      queue,
+      queueActionAllowed: stopPausesQueue
+        ? queueResumeAccessGranted(panel, access)
+        : queueActionGranted(panel, "resume", access),
+      readError: !queueWrite,
+      requireExperimental: stopPausesQueue,
+    });
   const queueAction = resumeQueue ? "resume" : "pause";
   const toggleQueue =
     !stopPausesQueue &&
@@ -650,7 +658,7 @@ export function SessionSendQueue({
       {hasRows && queuePaused && (
         <>
           {released ? " · " : ""}
-          {agentCopy.queuePaused}
+          {agentCopy.workerDispatchPaused}
         </>
       )}
     </p>

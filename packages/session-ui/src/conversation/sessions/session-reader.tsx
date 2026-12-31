@@ -599,7 +599,7 @@ function SessionReaderContent({
   ]);
   const queuedNotice = acceptedQueueAppend
     ? (currentQueueEvidence?.paused ?? showsPausedSessionQueue(queueSchedule, selectedLive))
-      ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
+      ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].sessionQueuePaused}`
       : queuedSendLabel[locale]
     : undefined;
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);

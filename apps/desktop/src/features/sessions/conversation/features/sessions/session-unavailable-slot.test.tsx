@@ -284,7 +284,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
 
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
@@ -345,7 +345,43 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(0);
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["usage-limit", "等待额度恢复", undefined],
+    ["authorization-changed", "需要重新授权", "重新授权"],
+    ["scheduled-input-unconfirmed", "需要核对未确认操作", "核对"],
+    ["control-outcome-unconfirmed", "需要核对未确认操作", "核对"],
+  ] as const)("shows an honest %s pause without ordinary resume", (reason, label, action) => {
+    const refresh = vi.fn(async () => undefined);
+    render(
+      <SessionUnavailableSlot
+        hasPendingQueue
+        sessionId="s-1"
+        access={baseAccess}
+        live={baseLive({ schedule: { paused: true, reason, revision: 2 } })}
+        capabilities={baseCaps({
+          schedule: { paused: true, reason, revision: 2 },
+          features: { "queue-resume": { available: true } },
+        })}
+        client={{} as unknown as WebClient}
+        online
+        controlReady
+        busy={false}
+        locale="zh-CN"
+        refresh={refresh}
+        runSessionAction={vi.fn(async () => ({ accepted: true }))}
+      />,
+    );
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    if (action) {
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      expect(refresh).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    }
   });
 
   it("keeps a resume in progress visible and offers retry when it fails", async () => {
@@ -408,7 +444,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
 
-    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByText("会话队列已暂停")).toBeVisible();
     const resume = screen.getByRole("button", { name: "恢复" });
     expect(resume).toBeEnabled();
     expect(resume).not.toHaveAttribute("title");
@@ -436,7 +472,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
 
     // A quota continuation does not clear a user pause.
     view.rerender(
@@ -468,7 +504,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
         runSessionAction={runSessionAction}
       />,
     );
-    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByText("会话队列已暂停")).toBeVisible();
     expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
   });
 
@@ -889,7 +925,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     },
   );
@@ -925,7 +961,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
       />,
     );
 
-    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByText("会话队列已暂停")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
     await waitFor(() => expect(runSessionAction).toHaveBeenCalledWith("queue-resume"));
   });
@@ -974,11 +1010,16 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      if (requiresReconcile || (reason === "usage-limit" && scheduled)) {
-        expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      if (reason === "usage-limit") {
+        expect(screen.getByText(/等待额度恢复/)).toBeVisible();
+        expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
         return;
       }
-      expect(screen.getByText("排队已暂停")).toBeVisible();
+      if (requiresReconcile) {
+        expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
+        return;
+      }
+      expect(screen.getByText("会话队列已暂停")).toBeVisible();
       const resume = screen.getByRole("button", { name: "恢复" });
       expect(resume).toBeEnabled();
       fireEvent.click(resume);
@@ -1023,7 +1064,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     );
     expect(container.querySelectorAll('[data-session-status-slot="B"]')).toHaveLength(1);
     expect(screen.getByText("占用中")).toBeVisible();
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "结束进程" }));

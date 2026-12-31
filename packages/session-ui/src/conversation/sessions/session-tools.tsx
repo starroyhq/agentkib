@@ -56,7 +56,11 @@ import { nativeAppControlsSession } from "../../agents/codex/settings-ownership"
 import { composerSettingsStatus } from "./composer-layout-copy";
 import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
 import { blockedWhileCompacting } from "./session-activity";
-import { sessionStopPausesQueue, nextInlineQueueReadVersion } from "./inline-queue-state";
+import {
+  latestSessionSchedule,
+  sessionStopPausesQueue,
+  nextInlineQueueReadVersion,
+} from "./inline-queue-state";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { archiveQueueCopy } from "./archive-queue-copy";
 import {
@@ -633,6 +637,13 @@ export function SessionTools({
     return loadQueueRef.current ? loadQueueRef.current() : Promise.resolve({ status: "failed" });
   };
   const queuePaused = queue?.requiresResume === true || queue?.paused === true;
+  const schedule = latestSessionSchedule(selected, live, capabilities);
+  const honestPause =
+    schedule?.paused === true &&
+    (schedule.reason === "usage-limit" ||
+      schedule.reason === "authorization-changed" ||
+      schedule.reason === "control-outcome-unconfirmed" ||
+      schedule.reason === "scheduled-input-unconfirmed");
   const queuePauseAction = queuePaused ? "resume" : "pause";
   // A follower write requires a fresh privileged settings read from the current owner.
   const followerModelReadOnly = nativeAppControlsSession(live, selected);
@@ -864,10 +875,11 @@ export function SessionTools({
                       role="status"
                       className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
                     >
-                      {agentCopy.queuePaused}
+                      {agentCopy.workerDispatchPaused}
                     </span>
                   )}
-                  {!queueReleased &&
+                  {!honestPause &&
+                    !queueReleased &&
                     !stopPausesQueue &&
                     actionButton(
                       `queue-${queuePauseAction}`,

@@ -17,6 +17,12 @@ export function installReadDeliveryWriteAuthority(
   };
 }
 
+/** The local owner witness is usable for a synchronous operation without yielding. */
+export function readDeliveryWriteOwner(dataDir: string): string | undefined {
+  const authority = authorities.get(pathIdentity(dataDir));
+  return authority?.observe()() ? authority.instance : undefined;
+}
+
 /** Fence one synchronous publication whose outcome is unknown if its callback throws. */
 export function writeReadDeliveryFacts<T>(dataDir: string, write: () => T): T {
   const authority = authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;

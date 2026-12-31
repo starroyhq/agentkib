@@ -143,6 +143,7 @@ import {
   writeClaudeRecord,
   type ClaudeRecord,
 } from "./claude-managed-record";
+import { ClaudeManagedAffiliation } from "./claude-managed-affiliation";
 import {
   claudeAcceptedReceipt,
   claudeHasPendingOwnership,
@@ -216,7 +217,6 @@ import {
   type ClaudeResumeProof,
 } from "./claude-transcript-proof";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
-import type { ReadStateTarget } from "../../conversation-read-state";
 import {
   ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
@@ -419,6 +419,14 @@ type ClaudeManagedOperationScope = {
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
   #sendAdmissions = new ClaudeSendAdmissions();
+  readonly #affiliations = new ClaudeManagedAffiliation({
+    available: () => !this.#shuttingDown,
+    file: (id) => this.#path(id),
+    load: (id) => this.#load(id),
+    validate: (record) => this.#validate(record),
+    transcript: ({ nativeId, workspace }) =>
+      this.sessions.verifiedClaudeControlTarget(nativeId, workspace),
+  });
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
   #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
@@ -3955,6 +3963,7 @@ export class ClaudeManagedReadOwner {
       this.#automaticReconciliation.forget(sessionId);
       try {
         unlinkSync(this.#path(sessionId));
+        this.#affiliations.removed(sessionId);
         this.#attributionChanged?.({ sessions: [sessionId], nativeIds: [nativeId] });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -4916,33 +4925,16 @@ export class ClaudeManagedReadOwner {
     return this.#hostState.projectLocalTitles(rows);
   }
 
-  /** The workspace a managed session belongs to, also before its first turn is indexed. */
   managedWorkspace(id: string): string | null {
-    if (!sessionIdPattern.test(id)) return null;
-    const record = this.#load(id);
-    return record && !record.released ? record.workspaceId : null;
+    return this.#affiliations.workspace(id);
   }
+  readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
+  readonly observeWorkspaceAffiliation = this.#affiliations.observe;
   recordPersonStop = (id: string) =>
     preserveWorkerOutcome(() => this.managedWorkspace(id) && this.#hostState.stopUserSchedule(id));
 
-  readStateTarget(id: string): ReadStateTarget | null {
-    if (!sessionIdPattern.test(id)) return null;
-    const record = this.#load(id);
-    if (!record || (record.released && record.adopted)) return null;
-    this.#validate(record);
-    let transcript: string | null = null;
-    try {
-      transcript = this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-    } catch {
-      /* A fresh turn may not have a transcript yet. */
-    }
-    return {
-      provider: "claude-code",
-      home: record.home,
-      nativeId: record.nativeId,
-      workspace: record.workspace,
-      transcript,
-    };
+  readStateTarget(id: string) {
+    return this.#affiliations.readStateTarget(id);
   }
 
   managedNativeIds(): Set<string> {
@@ -4973,11 +4965,15 @@ export class ClaudeManagedReadOwner {
   #save(record: ClaudeRecord, attributionChanged = false): void {
     pruneClaudeWriterCleanup(record);
     const runner = this.#runners.get(record.id);
+    const stored = runner?.state.contextReading?.forStorage(record, runner) ?? record;
     this.#privateDirectory(true);
     writeClaudeRecord(
       this.#path(record.id),
-      runner?.state.contextReading?.forStorage(record, runner) ?? record,
-      attributionChanged ? this.#attributionChanged : undefined,
+      stored,
+      this.#affiliations.replacement(
+        stored,
+        attributionChanged ? this.#attributionChanged : undefined,
+      ),
     );
     if (
       hasUnconfirmedClaudeSnapshot(record) &&

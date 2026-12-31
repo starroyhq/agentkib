@@ -13,7 +13,7 @@ import {
   RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
 import { RuntimeRequestError } from "../runtime-host";
-import { WebAccessService, type WebAccessLevel } from "./service";
+import { WebAccessService, type HostSessionRequest, type WebAccessLevel } from "./service";
 import { approveLegacyBrowser, readGrantEpochs } from "./legacy-pairing-fixture";
 
 // A Project Agent set up, read and managed from Web or a phone: what each device may do, and
@@ -160,7 +160,11 @@ describe("Project Agent from a paired device", () => {
     verifiedClaudeManaged = true,
     options?: Pick<
       ConstructorParameters<typeof WebAccessService>[0],
-      "disabledSessionProviders" | "historyRequest" | "projectAgentPlatform" | "scopeRuntime"
+      | "disabledSessionProviders"
+      | "historyRequest"
+      | "projectAgentPlatform"
+      | "scopeRuntime"
+      | "sessionRequest"
     >,
   ) {
     directory = await mkdtemp(join(tmpdir(), "ak-project-agent-route-"));
@@ -199,6 +203,7 @@ describe("Project Agent from a paired device", () => {
   beforeEach(() => {
     runtime.mockClear();
     managed.mockClear();
+    guardBridge.mockClear();
     currentLead = null;
     registered = ["first", "second"];
     indexedWorkerId = undefined;
@@ -254,9 +259,13 @@ describe("Project Agent from a paired device", () => {
     expectedContext: resumeGuard.context,
   } as const;
   const guardRuntime = () => ({ boot: "runtime", capabilities: ["project-agent-resume-guard-v1"] });
+  const guardBridge = vi.fn(({ host }: HostSessionRequest) =>
+    host.target ? managed(host.request) : runtime(host.request),
+  );
+  const guardSupport = { scopeRuntime: guardRuntime, sessionRequest: guardBridge };
 
   it("advertises guarded recovery and delivers its witness only to a qualified reader", async () => {
-    await startService(true, { scopeRuntime: guardRuntime });
+    await startService(true, guardSupport);
     const full = await phone();
     const read = await phone("read");
     const projection = { ...lead, paused: true, reason: "user-paused", resumeGuard };
@@ -284,7 +293,7 @@ describe("Project Agent from a paired device", () => {
   });
 
   it("withholds a late pause witness across a downgrade and return to the same grants", async () => {
-    await startService(true, { scopeRuntime: guardRuntime });
+    await startService(true, guardSupport);
     const device = await phone();
     const entered = deferred();
     const finish = deferred();
@@ -312,7 +321,7 @@ describe("Project Agent from a paired device", () => {
   it.each(["resume-if-paused", "reauthorize-if-paused"] as const)(
     "passes the clicked %s witness through and returns the runtime conflict unchanged",
     async (operation) => {
-      await startService(true, { scopeRuntime: guardRuntime });
+      await startService(true, guardSupport);
       const device = await phone();
       const refusal = new RuntimeRequestError({
         code: -32000,
@@ -322,6 +331,12 @@ describe("Project Agent from a paired device", () => {
       managed.mockRejectedValueOnce(refusal);
       const response = await device.api("managed/project-agent", { ...protectedResume, operation });
       expect(response).toEqual({ status: 409, data: { error: "stale_state" } });
+      expect(guardBridge).toHaveBeenCalledWith({
+        host: {
+          target: "claude-code",
+          request: expect.objectContaining({ operation: `lead-${operation}` }),
+        },
+      });
       expect(leadCalls()).toEqual([
         expect.objectContaining({
           operation: `lead-${operation}`,
@@ -340,7 +355,7 @@ describe("Project Agent from a paired device", () => {
   );
 
   it("lets a downgrade reach the runtime while guarded dispatch is awaiting admission", async () => {
-    await startService(true, { scopeRuntime: guardRuntime });
+    await startService(true, guardSupport);
     const device = await phone();
     const entered = deferred();
     const resume = deferred();
@@ -378,8 +393,12 @@ describe("Project Agent from a paired device", () => {
     expect(await response).toEqual({ status: 403, data: { error: "permission_denied" } });
   });
 
-  it("rejects incomplete protected requests and leaves old runtimes on the status-only path", async () => {
-    await startService();
+  it.each([
+    { name: "older bridge", scopeRuntime: guardRuntime },
+    { name: "older runtime", sessionRequest: guardBridge },
+    { name: "older bridge and runtime" },
+  ])("withholds guarded resume with an $name", async ({ scopeRuntime, sessionRequest }) => {
+    await startService(true, { scopeRuntime, sessionRequest });
     const device = await phone();
     expect((await device.api("access")).data.projectAgentResumeGuardVersion).toBeUndefined();
     const path = "managed/project-agent";
@@ -387,9 +406,15 @@ describe("Project Agent from a paired device", () => {
       status: 409,
       data: { error: "capability_unavailable" },
     });
-    await expect(
-      service.localClaude({ ...protectedResume, operation: "lead-resume-if-paused" }),
-    ).resolves.toEqual({ error: "capability_unavailable" });
+    const command = { ...protectedResume, operation: "lead-resume-if-paused" };
+    await expect(service.localClaude(command)).resolves.toEqual({
+      error: "capability_unavailable",
+    });
+    if (!sessionRequest)
+      await expect(service.requestSession(command, "claude-code")).rejects.toMatchObject({
+        status: 409,
+        code: "capability_unavailable",
+      });
     for (const request of [
       { ...protectedResume, expectedContext: undefined },
       { ...protectedResume, expectedPauseId: [] },
@@ -403,7 +428,7 @@ describe("Project Agent from a paired device", () => {
   });
 
   it("keeps the former wire operation separate and denies guarded writes from read-only devices", async () => {
-    await startService(true, { scopeRuntime: guardRuntime });
+    await startService(true, guardSupport);
     const read = await phone("read");
     const full = await phone();
     expect(await read.api("managed/project-agent", protectedResume)).toEqual({

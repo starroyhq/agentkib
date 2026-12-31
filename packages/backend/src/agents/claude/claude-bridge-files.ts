@@ -59,6 +59,29 @@ export function readPrivateBridgeJson(file: string, maxBytes: number): unknown {
     throw new Error("unsafe-Claude-bridge-path");
   return JSON.parse(readFileSync(file, "utf8"));
 }
+
+export function writeBridgeDiscovery(
+  file: string | undefined,
+  socket: string | undefined,
+  autoKey: string,
+): void {
+  if (!file || !socket) return;
+  try {
+    privateJson(file, { protocol: 1, socketPath: socket, autoKey });
+  } catch {
+    // Without discovery, terminals simply fall back to one-time codes.
+  }
+}
+
+export function removeBridgeDiscovery(file: string | undefined, autoKey: string): void {
+  if (!file) return;
+  try {
+    // Another AgentKib instance may own the file by now; remove only our own key.
+    if (JSON.parse(readFileSync(file, "utf8"))?.autoKey === autoKey) rmSync(file, { force: true });
+  } catch {
+    /* Missing or foreign discovery files are left alone. */
+  }
+}
 const uuid = z.string().uuid();
 export const targetSchema = z
   .object({

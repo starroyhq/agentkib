@@ -5,6 +5,7 @@ import type { LaneHost } from "../orchestration-service";
 import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
 import type { LeadReportWait } from "./lead-report-wait";
+import { leadResumeMembership, leadScopePolicy, type LeadScope } from "./lead-scope";
 import {
   withWorkerAdmissionClock,
   workerAdmissionDeadline,
@@ -33,11 +34,9 @@ type OverviewSource = {
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
-  scope(lead: Lead, workspaceId?: string): unknown;
+  scope(lead: Lead, workspaceId?: string): LeadScope;
   reviews(lead: Lead, workers: ReadonlySet<string>): object;
-  resumeObservation?: (
-    workspace: () => string | undefined,
-  ) => ReturnType<LeadResumeGuards["observe"]>;
+  resumeObservation?: () => ReturnType<LeadResumeGuards["observe"]>;
 };
 
 export async function leadOverview(
@@ -49,8 +48,10 @@ export async function leadOverview(
   workspaceId?: string,
   authorizedWorkspaceIds?: readonly string[],
 ): Promise<Record<string, unknown> | null> {
-  const lead = registry.observeLead(sessionId);
+  const initial = enabled ? source.resumeObservation?.() : undefined;
+  const lead = initial ? initial.lead : registry.observeLead(sessionId);
   if (!lead) return null;
+  const initialMembership = leadResumeMembership(lead.lanes);
   const authorized = authorizedWorkspaceIds && new Set(authorizedWorkspaceIds);
   const resolveWorkspace = () => lanes.session(sessionId)?.workspaceId ?? workspaceId;
   const canReadLead = () => {
@@ -104,7 +105,7 @@ export async function leadOverview(
       };
     }),
   );
-  const observation = enabled ? source.resumeObservation?.(resolveWorkspace) : undefined;
+  const observation = enabled ? source.resumeObservation?.() : undefined;
   const current = observation ? observation.lead : registry.observeLead(sessionId);
   if (
     !current ||
@@ -136,10 +137,27 @@ export async function leadOverview(
       },
     ];
   });
+  const displayedLanes = visible.map(({ lane }) => lane);
+  const scope = source.scope(
+    authorized ? { ...current, lanes: displayedLanes } : current,
+    resolveWorkspace(),
+  );
+  const currentMembership = leadResumeMembership(current.lanes);
+  // An asynchronous overview can present fewer Workers than the final Lead holds.
+  // Only a complete, unchanged presentation may carry the final snapshot's guard.
+  const guard =
+    observation?.scope &&
+    observation.affiliation === initial?.affiliation &&
+    currentMembership !== undefined &&
+    currentMembership === initialMembership &&
+    currentMembership === leadResumeMembership(displayedLanes) &&
+    JSON.stringify(leadScopePolicy(scope)) === JSON.stringify(leadScopePolicy(observation.scope))
+      ? observation.guard
+      : undefined;
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return withWorkerAdmissionClock({
     sessionId,
-    ...(observation?.guard && { resumeGuard: observation.guard }),
+    ...(guard && { resumeGuard: guard }),
     ...(enabled &&
       current.paused &&
       lanes.terminalReportPause && {
@@ -153,9 +171,7 @@ export async function leadOverview(
       current.paused &&
       current.reason === "usage-limit" &&
       !source.leadLimitNeedsUser(current.sessionId) && { recovering: true }),
-    scope: authorized
-      ? source.scope({ ...current, lanes: visible.map(({ lane }) => lane) }, resolveWorkspace())
-      : source.scope(current, workspaceId),
+    scope,
     autoTurns: current.autoTurns,
     ...(current.autoTurnWarning && { autoTurnWarning: current.autoTurnWarning }),
     ...workerNoticeView(current.notice),

@@ -1,6 +1,7 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  REMOTE_FEATURE_VERSIONS,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as TEAM,
   type ProjectAgentTeamCoverInput,
@@ -9,6 +10,11 @@ import {
   REMOTE_REQUEST_PATH,
 } from "@agentkib/runtime-protocol";
 import { ApiError } from "./api-error";
+
+export function isProjectAgentResumeGuardVersion(value: unknown): value is 1 {
+  return value === REMOTE_FEATURE_VERSIONS.projectAgentResumeGuardVersion;
+}
+
 export {
   REMOTE_ERROR_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,

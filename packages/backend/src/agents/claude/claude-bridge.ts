@@ -8,6 +8,7 @@ import {
   type ClaudeTerminalExitSource,
 } from "./claude-bridge-connection";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
+import { ClaudeTerminalAffiliation, HEARTBEAT_MS } from "./claude-terminal-affiliation";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
@@ -56,6 +57,8 @@ import {
   writeTerminalBridgeCredential,
   saveTerminalBridgeAutoState,
   privateJson,
+  removeBridgeDiscovery,
+  writeBridgeDiscovery,
   privatePath,
   readPrivateBridgeJson,
   targetSchema,
@@ -171,7 +174,6 @@ export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 export type { ClaudeBridgeTarget } from "./claude-bridge-files";
 
 const MAX_BODY = 1024 * 1024;
-const HEARTBEAT_MS = 35_000;
 const LOCAL_OWNER = "agentkib-local-owner";
 const uuid = z.string().uuid();
 type ClaudeBridgeSessionScope = {
@@ -255,6 +257,13 @@ export class ClaudeBridge {
   #terminalExitModels = new Map<string, string>();
   #compactStartedAt = new WeakMap<Binding, number>();
   #connections = new Map<string, Connection>();
+  readonly #affiliations = new ClaudeTerminalAffiliation({
+    available: (id) => !this.#closed && !this.#registryInvalid && !this.#legacyUnresolved.has(id),
+    binding: (id) => this.#bindings.get(id),
+    lease: (id) => this.#connections.get(id),
+    broker: () => path.join(this.root, "broker.lock"),
+    listening: () => !!this.#releaseLock && this.#server?.listening === true,
+  });
   readonly #pluginReloads = new ClaudeBridgePluginReloads();
   #lastConnectionLease = new WeakMap<Binding, { leaseId: string; instanceId: string }>();
   #challenges = new Map<string, Challenge>();
@@ -412,26 +421,6 @@ export class ClaudeBridge {
       this.#disabledWorkspaces,
       this.#declined,
     );
-  }
-  #writeDiscovery(): void {
-    const file = this.options.discoveryFile;
-    if (!file || !this.autoAvailable || !this.#socketPath) return;
-    try {
-      privateJson(file, { protocol: 1, socketPath: this.#socketPath, autoKey: this.#autoKey });
-    } catch {
-      // Without discovery, terminals simply fall back to one-time codes.
-    }
-  }
-  #removeDiscovery(): void {
-    const file = this.options.discoveryFile;
-    if (!file) return;
-    try {
-      // Another AgentKib instance may own the file by now; remove only our own key.
-      if (JSON.parse(readFileSync(file, "utf8"))?.autoKey === this.#autoKey)
-        rmSync(file, { force: true });
-    } catch {
-      /* Missing or foreign discovery files are left alone. */
-    }
   }
   assertRegistryValid(): void {
     if (this.#registryInvalid) throw new Error("claude-bridge-registry-invalid");
@@ -781,10 +770,12 @@ export class ClaudeBridge {
         if (!existing) {
           this.#reportSubmit?.track(row, true);
           this.#bindings.set(target.sessionId, row);
+          this.#affiliations.changed(target.sessionId);
           try {
             this.#save();
           } catch (error) {
             this.#bindings.delete(target.sessionId);
+            this.#affiliations.changed(target.sessionId);
             throw error;
           }
         }
@@ -867,6 +858,7 @@ export class ClaudeBridge {
       if (row) {
         const hosted = !this.#sourceReadable(row);
         row.revoked = true;
+        this.#affiliations.changed(input.sessionId);
         this.#save();
         if (hosted) this.#restoreUnofferedReports(row);
         else if (!this.#reportSubmit?.hasUnsettled(row)) this.#reportStore.forget(row.bindingId);
@@ -1922,6 +1914,7 @@ export class ClaudeBridge {
         readUnknownManagedCommands(this.options.dataDir, id).length === 0
       ) {
         this.#bindings.delete(id);
+        this.#affiliations.changed(id);
         rmSync(this.#credentialPath(binding.bindingId), { force: true });
         this.#reportStore.forget(binding.bindingId);
       }
@@ -1947,6 +1940,7 @@ export class ClaudeBridge {
     this.#reportSubmit?.track(row, false);
     this.#disconnect(target.sessionId);
     this.#bindings.set(target.sessionId, row);
+    this.#affiliations.changed(target.sessionId);
     this.#save();
     this.#writeCredential(row);
     if (old) {
@@ -2111,6 +2105,9 @@ export class ClaudeBridge {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
   }
 
+  readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
+  readonly observeWorkspaceAffiliation = this.#affiliations.observe;
+
   queuedReports(sessionId: string): number {
     return this.#reportQueue(sessionId).length;
   }
@@ -2160,6 +2157,7 @@ export class ClaudeBridge {
       )
         continue;
       this.#bindings.delete(id);
+      this.#affiliations.changed(id);
       this.#reportStore.forget(row.bindingId);
       this.#autoBindings.delete(row.bindingId);
       if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
@@ -2174,6 +2172,7 @@ export class ClaudeBridge {
     this.#listening = (async () => {
       privatePath(this.root, true);
       this.#releaseLock = acquirePortableFileLease(path.join(this.root, "broker.lock"));
+      this.#affiliations.captureBroker();
       for (const row of this.#bindings.values()) this.#reportSubmit?.track(row, true);
       const identity = digest(realpathSync(this.root)).toString("hex").slice(0, 20);
       const directory = path.join(
@@ -2213,7 +2212,11 @@ export class ClaudeBridge {
         if (!row.revoked) this.#writeCredential(row);
         this.#restoreUnofferedReports(row);
       }
-      this.#writeDiscovery();
+      writeBridgeDiscovery(
+        this.options.discoveryFile,
+        this.autoAvailable ? this.#socketPath : undefined,
+        this.#autoKey,
+      );
     })()
       .catch((error) => {
         this.#startupFailed = true;
@@ -2562,7 +2565,7 @@ export class ClaudeBridge {
         });
         return;
       }
-      connection.lastSeen = Date.now();
+      this.#affiliations.heartbeat(row.target.sessionId, connection);
       if (request.url === leadReportSubmitPath && this.#reportSubmit)
         return reply(
           200,
@@ -2923,6 +2926,7 @@ export class ClaudeBridge {
       publishedTools: new Map(),
     };
     this.#connections.set(row.target.sessionId, connection);
+    this.#affiliations.changed(row.target.sessionId);
     this.#lastConnectionLease.set(row, {
       leaseId: connection.leaseId,
       instanceId: identity.instanceId,
@@ -3270,6 +3274,7 @@ export class ClaudeBridge {
     if (!connection) return;
     const overlays = [...connection.publishedTools.keys()];
     this.#connections.delete(id);
+    this.#affiliations.changed(id);
     ++this.#revision;
     connection.wake?.();
     const pending = connection.pending;
@@ -3300,7 +3305,7 @@ export class ClaudeBridge {
     clearInterval(this.#timer);
     this.#challenges.clear();
     await this.#listening?.catch(() => undefined);
-    this.#removeDiscovery();
+    removeBridgeDiscovery(this.options.discoveryFile, this.#autoKey);
     for (const id of this.#connections.keys()) this.#disconnect(id);
     const server = this.#server;
     this.#server = undefined;

@@ -14,6 +14,13 @@ export function isProjectAgentProtectedResumeOperation(value: unknown) {
   );
 }
 
+export function isProjectAgentProtectedResumeControlOperation(value: unknown) {
+  return (
+    value === REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT.resumeControlOperation ||
+    value === REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT.reauthorizeControlOperation
+  );
+}
+
 export function parseProjectAgentResumeGuard(value: unknown): ProjectAgentResumeGuard | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const { version, pauseId, context } = value as Record<string, unknown>;

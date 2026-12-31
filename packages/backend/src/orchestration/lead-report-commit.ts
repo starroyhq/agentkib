@@ -433,10 +433,7 @@ export function saveLeadWithReportCommit(
   removal?: "release" | "transfer",
 ): void {
   const after = next ? JSON.stringify(next) : null;
-  if (after === before) {
-    if (next && database.isTransaction) writeLeadReportSubmitGate(database, sessionId, next);
-    return;
-  }
+  if (after === before) return;
   const stored = after === null ? null : persistedLead(after);
   const draft = drafts.get(draftLead);
   const validBase =
@@ -467,15 +464,14 @@ export function saveLeadWithReportCommit(
   writeLeadRow(database, sessionId, before, after);
   // Every real Lead row commit (including transfer and provider parking) retires a changed policy.
   const previous = before === null ? null : persistedLead(before);
+  const policy = stored ? leadResumePolicy(stored) : undefined;
   writeLeadReportSubmitGate(
     database,
     sessionId,
-    stored,
+    policy === undefined ? null : stored,
     !previous && stored
       ? "registration"
-      : stored?.paused &&
-          previous?.paused &&
-          leadResumePolicy(previous) !== leadResumePolicy(stored)
+      : stored?.paused && previous?.paused && leadResumePolicy(previous) !== policy
         ? "resume-policy"
         : undefined,
   );

@@ -47,6 +47,7 @@ import { useSessionPlatform } from "../../session-platform";
 import { sessionProviderControlsDisabled } from "../../session-provider";
 import {
   readDelegationPause,
+  supportsDelegationResume,
   useDelegationResume,
   type DelegationPauseEvidence,
 } from "./delegation-resume";
@@ -282,6 +283,7 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
+  resumeGuardVersion,
   providerDisabled = false,
   allowWorkerRecheck = false,
   workerRecheckAccess,
@@ -303,6 +305,7 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
+  resumeGuardVersion?: Access["projectAgentResumeGuardVersion"];
   providerDisabled?: boolean;
   allowWorkerRecheck?: boolean;
   workerRecheckAccess?: Pick<Access, "bootId" | "status" | "disabledSessionProviders">;
@@ -332,6 +335,7 @@ export function ProjectAgentPanel({
     components: { Button, Input, NativeCheckbox, mergeClassNames },
   } = useSessionPlatform();
   const desktop = kind === "desktop";
+  const hostSupportsResume = supportsDelegationResume(kind, resumeGuardVersion);
   const touchTarget = desktop ? undefined : TOUCH_TARGET;
   const text = projectAgentCopy(locale);
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
@@ -341,6 +345,7 @@ export function ProjectAgentPanel({
     agent: ProjectAgent | null;
     clock?: ProjectAgentNoticeClock;
     resumeEvidence?: DelegationPauseEvidence;
+    scope: object;
   }>();
   const agent = overview?.agent;
   const noticeClock = overview?.clock;
@@ -386,13 +391,14 @@ export function ProjectAgentPanel({
     return map;
   }, [sessions]);
 
-  const applyStatus = useCallback((value: unknown, fromRead = true) => {
+  const applyStatus = useCallback((value: unknown, scope: object, fromRead = true) => {
     const nextLead = projectAgentOf(value);
     const resumeEvidence = nextLead ? readDelegationPause(value, nextLead.sessionId) : undefined;
     if (nextLead !== undefined)
       setOverview({
         agent: nextLead,
         clock: projectAgentOverviewClock(value),
+        scope,
         resumeEvidence:
           fromRead || resumeEvidence?.requiresHostUpdate === false ? resumeEvidence : undefined,
       });
@@ -440,6 +446,7 @@ export function ProjectAgentPanel({
     recoveryAuthority,
     providerDisabled,
     workerRecheckAccess?.disabledSessionProviders,
+    hostSupportsResume,
   ]);
   const recoveryScope = useMemo(
     () => ({ key: recoveryScopeKey, authority: recoveryAuthority }),
@@ -476,7 +483,7 @@ export function ProjectAgentPanel({
               ? { scope: recoveryScope, revision, agent: next }
               : undefined,
           );
-          applyStatus(value);
+          applyStatus(value, recoveryScope);
         },
         () => {
           if (deliver()) setRecoveryStatus(undefined);
@@ -532,7 +539,7 @@ export function ProjectAgentPanel({
         setRecoveryStatus(undefined);
       }
       if (!superseded) {
-        applyStatus(value, fromRead);
+        applyStatus(value, recoveryScope, fromRead);
         const next = projectAgentOf(value);
         if (!fromRead && next && readDelegationPause(value, next.sessionId)?.requiresHostUpdate)
           refreshStatus();
@@ -619,12 +626,19 @@ export function ProjectAgentPanel({
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
+  const resumeEvidence = overview?.scope === recoveryScope ? overview.resumeEvidence : undefined;
   const delegationResume = useDelegationResume({
     client,
     sessionId: selected,
     scope: recoveryScope,
-    evidence: overview?.resumeEvidence,
-    allowed: agent?.sessionId === selected && mayTakeOver && !releaseOnly && !providerDisabled,
+    evidence: resumeEvidence,
+    allowed:
+      agent?.sessionId === selected &&
+      !!resumeEvidence &&
+      mayTakeOver &&
+      !releaseOnly &&
+      !providerDisabled,
+    hostSupportsResume,
   });
   const canResume = delegationResume.canSubmit;
   const resumeLabel =

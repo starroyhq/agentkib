@@ -1,8 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
-import { withManagedLedgerReader } from "../managed-ledger";
+import { initializeManagedAffiliationEpochs, withManagedLedgerReader } from "../managed-ledger";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
+import type { LeadAffiliationProof, LeadResumeAffiliations } from "./lead-resume-affiliation";
 import { readLeadResumeGate } from "./lead-report-submit-store";
 import {
   type LeadScope,
@@ -29,6 +30,24 @@ export type ProtectedLeadResume = {
   expectedContext: string;
   authority: LeadResumeAuthority;
 };
+
+export function initializeLeadResumePersistence(
+  registry: LeadRegistry,
+  affiliationEnabled: boolean,
+) {
+  try {
+    registry.syncMissingResumeGates();
+  } catch {
+    // An unverified persisted pause gets a guard only after a trusted registry write.
+  }
+  if (affiliationEnabled) {
+    try {
+      initializeManagedAffiliationEpochs(registry.dataDir);
+    } catch {
+      // An unverified affiliation store cannot sign protected resumes.
+    }
+  }
+}
 
 function pauseAction(lead: Lead): ProtectedLeadResumeAction | undefined {
   if (!lead.paused) return;
@@ -58,22 +77,24 @@ export class LeadResumeGuards {
 
   #prove(
     database: DatabaseSync,
-    bootId: string,
+    registry: LeadRegistry,
     lead: Lead,
-    workspaceId: string,
+    affiliation: LeadAffiliationProof,
     scope: LeadScope,
     authority: LeadResumeAuthority,
     action = pauseAction(lead),
   ) {
-    if (!database.isTransaction || !action) return;
+    if (!database.isTransaction || !action || !registry.resumeMembershipVerified(lead, database))
+      return;
     const gate = readLeadResumeGate(database, lead.sessionId);
-    if (!gate?.pauseId) return;
+    const policy = leadResumePolicy(lead);
+    if (!gate?.pauseId || policy === undefined) return;
     const context = createHmac("sha256", this.#key)
       .update(
         JSON.stringify([
           1,
           action,
-          bootId,
+          registry.bootId,
           lead.sessionId,
           gate.registrationId,
           gate.generation,
@@ -84,66 +105,72 @@ export class LeadResumeGuards {
           authority.paired?.expiresAt,
           authority.paired?.mayDelegateApprovals,
           this.#deviceGenerations.get(authority.deviceId) ?? 0,
-          workspaceId,
+          affiliation.workspaceId,
+          affiliation.stamp,
           leadScopePolicy(scope),
-          leadResumePolicy(lead),
+          policy,
         ]),
       )
       .digest("hex");
     return { version: 1 as const, pauseId: gate.pauseId, context };
   }
 
-  /** The displayed Lead, its scope and its gate come from the final short SQLite read snapshot. */
+  /** Bracket the ledger snapshot with two fresh observations of its directory dependencies. */
   observe(
     registry: LeadRegistry,
     sessionId: string,
     authority: LeadResumeAuthority,
-    resolve: (lead: Lead) => { workspaceId: string; scope: LeadScope } | undefined,
+    affiliations: LeadResumeAffiliations | undefined,
+    resolve: (lead: Lead, workspaceId: string) => LeadScope | undefined,
   ) {
-    return withManagedLedgerReader(
-      registry.dataDir,
-      (database) => {
-        const owned = !database.isTransaction;
-        if (owned) database.exec("BEGIN");
-        try {
-          const lead = registry.observeLead(sessionId, database);
-          const current = lead && resolve(lead);
-          if (!lead || !current) return { lead };
+    return affiliations?.observe((before) =>
+      withManagedLedgerReader(
+        registry.dataDir,
+        (database) => {
+          if (database.isTransaction) return null;
+          database.exec("BEGIN");
           try {
-            requireCurrentAuthority(authority, current.scope);
-          } catch {
-            return { lead };
-          }
-          return {
-            lead,
-            guard: this.#prove(
-              database,
-              registry.bootId,
+            const lead = registry.observeLead(sessionId, database);
+            if (!lead) return { lead };
+            const initial = affiliations.prove(before, database, lead);
+            if (!initial) return { lead };
+            const scope = resolve(lead, initial.workspaceId);
+            if (!scope) return { lead };
+            const current = affiliations.observe((after) =>
+              affiliations.prove(after, database, lead),
+            );
+            if (current?.stamp !== initial.stamp) return { lead };
+            try {
+              requireCurrentAuthority(authority, scope);
+            } catch {
+              return { lead };
+            }
+            return {
               lead,
-              current.workspaceId,
-              current.scope,
-              authority,
-            ),
-          };
-        } finally {
-          if (owned) database.exec("ROLLBACK");
-        }
-      },
-      "no-wait",
+              scope,
+              affiliation: current.stamp,
+              guard: this.#prove(database, registry, lead, current, scope, authority),
+            };
+          } finally {
+            database.exec("ROLLBACK");
+          }
+        },
+        "no-wait",
+      ),
     );
   }
 
   require(
     database: DatabaseSync,
-    bootId: string,
+    registry: LeadRegistry,
     lead: Lead,
-    workspaceId: string | undefined,
+    affiliation: LeadAffiliationProof | undefined,
     scope: LeadScope,
     request: ProtectedLeadResume,
   ) {
     requireCurrentAuthority(request.authority, scope);
-    if (!workspaceId || pauseAction(lead) !== request.action) throw new Error(codes.staleState);
-    const proof = this.#prove(database, bootId, lead, workspaceId, scope, request.authority);
+    if (!affiliation || pauseAction(lead) !== request.action) throw new Error(codes.staleState);
+    const proof = this.#prove(database, registry, lead, affiliation, scope, request.authority);
     if (
       !proof ||
       proof.pauseId !== request.expectedPauseId ||

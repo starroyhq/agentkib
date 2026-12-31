@@ -136,7 +136,7 @@ export async function readProjectAgentOverview(
     scope.deviceId === PROJECT_AGENT_LOCAL_OWNER
   ) {
     const observed = parseProjectAgentResumeGuard(lead.resumeGuard);
-    const current = host.observeResumeGuard(scope.sessionId, workspaceId, resumeAuthority)?.guard;
+    const current = host.observeResumeGuard(scope.sessionId, resumeAuthority)?.guard;
     if (
       !observed ||
       !current ||

@@ -38,23 +38,57 @@ export function leadScopePolicy(scope: LeadScope) {
   ];
 }
 
+/** An exact assignment set, independent of presentation order or task status. */
+export function leadResumeMembership(lanes: readonly unknown[]): string | undefined {
+  const ids = new Set<string>();
+  const sessions = new Set<string>();
+  const identities: string[] = [];
+  for (const value of lanes) {
+    if (!value || typeof value !== "object") return;
+    const { id, createdAt, sessionId, workspaceId, agent } = value as Partial<Lane>;
+    if (
+      typeof id !== "string" ||
+      !id ||
+      ids.has(id) ||
+      typeof createdAt !== "string" ||
+      !createdAt ||
+      typeof sessionId !== "string" ||
+      !sessionId ||
+      sessions.has(sessionId) ||
+      typeof workspaceId !== "string" ||
+      !workspaceId ||
+      (agent !== undefined && (typeof agent !== "string" || !agent))
+    )
+      return;
+    ids.add(id);
+    sessions.add(sessionId);
+    identities.push(JSON.stringify([id, createdAt, sessionId, workspaceId, agent ?? "codex"]));
+  }
+  return JSON.stringify(identities.sort());
+}
+
 /** Changes to durable authorization/strategy advance the pause generation even through an ABA. */
 export function leadResumePolicy(
   lead: Pick<Lead, "scope" | "resumeOnMessage"> & { lanes: readonly unknown[] },
 ) {
-  const laneWorkspaces = lead.lanes.flatMap((lane) =>
-    lane &&
-    typeof lane === "object" &&
-    "workspaceId" in lane &&
-    typeof lane.workspaceId === "string"
-      ? [lane.workspaceId]
-      : [],
-  );
-  return JSON.stringify([
-    lead.resumeOnMessage === true,
-    leadScopePolicy(lead.scope),
-    [...new Set(laneWorkspaces)].sort(),
-  ]);
+  const { scope } = lead;
+  if (!Array.isArray(lead.lanes)) return;
+  const membership = leadResumeMembership(lead.lanes);
+  if (
+    membership === undefined ||
+    !scope ||
+    !Array.isArray(scope.workspaceIds) ||
+    scope.workspaceIds.some((id) => typeof id !== "string" || !id) ||
+    !Array.isArray(scope.policies) ||
+    scope.policies.some((policy) => typeof policy !== "string") ||
+    !Number.isSafeInteger(scope.maxLanes) ||
+    !Number.isSafeInteger(scope.maxAutoTurns) ||
+    (scope.stallMinutes !== undefined && !Number.isSafeInteger(scope.stallMinutes)) ||
+    (scope.approvals !== undefined && !Array.isArray(scope.approvals)) ||
+    (scope.answers !== undefined && typeof scope.answers !== "boolean")
+  )
+    return;
+  return JSON.stringify([lead.resumeOnMessage === true, leadScopePolicy(scope), membership]);
 }
 
 export function defaultLeadScope(workspaceIds: string[]): LeadScope {

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  isProjectAgentResumeGuardVersion,
   REMOTE_CONTROL_OUTCOMES,
   parseProjectAgentResumeGuard,
   parseRemoteErrorCode,
@@ -21,6 +22,10 @@ const object = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+
+export function supportsDelegationResume(kind: "desktop" | "web", pairedVersion: unknown) {
+  return kind === "desktop" || isProjectAgentResumeGuardVersion(pairedVersion);
+}
 
 export function readDelegationPause(
   status: unknown,
@@ -45,10 +50,9 @@ export function readDelegationPause(
         : undefined;
   if (!intent) return;
   // Compatibility: Older hosts omit protected delegation resume support.
-  const requiresHostUpdate = overview?.resumeGuardVersion === undefined;
-  const guard =
-    overview?.resumeGuardVersion === 1 ? parseProjectAgentResumeGuard(lead.resumeGuard) : undefined;
-  return { intent, guard, requiresHostUpdate };
+  const supportsResume = isProjectAgentResumeGuardVersion(overview?.resumeGuardVersion);
+  const guard = supportsResume ? parseProjectAgentResumeGuard(lead.resumeGuard) : undefined;
+  return { intent, guard, requiresHostUpdate: !supportsResume };
 }
 
 export function sameDelegationPause(
@@ -91,6 +95,7 @@ export function useDelegationResume({
   sessionId,
   scope,
   allowed,
+  hostSupportsResume,
   evidence,
   readForDisplay = false,
 }: {
@@ -98,12 +103,13 @@ export function useDelegationResume({
   sessionId: string;
   scope: string | object;
   allowed: boolean;
+  hostSupportsResume: boolean;
   evidence?: DelegationPauseEvidence;
   readForDisplay?: boolean;
 }) {
   const visit = useMemo(
-    () => ({ client, sessionId, scope, allowed, readForDisplay }),
-    [client, sessionId, scope, allowed, readForDisplay],
+    () => ({ client, sessionId, scope, allowed, hostSupportsResume, readForDisplay }),
+    [client, sessionId, scope, allowed, hostSupportsResume, readForDisplay],
   );
   const [read, setRead] = useState<{ visit: typeof visit; evidence?: DelegationPauseEvidence }>();
   const [readRevision, refreshEvidence] = useState(0);
@@ -111,9 +117,11 @@ export function useDelegationResume({
   const intent = observed?.intent;
   const pauseId = observed?.guard?.pauseId;
   const context = observed?.guard?.context;
+  const requiresHostUpdate = !hostSupportsResume || observed?.requiresHostUpdate === true;
   const grant = useMemo(() => {
     if (
       !allowed ||
+      requiresHostUpdate ||
       !intent ||
       !pauseId ||
       !context ||
@@ -121,7 +129,7 @@ export function useDelegationResume({
     )
       return;
     return { intent, guard: { version: 1 as const, pauseId, context }, requiresHostUpdate: false };
-  }, [visit, allowed, intent, pauseId, context, readForDisplay]);
+  }, [visit, allowed, intent, pauseId, context, readForDisplay, requiresHostUpdate]);
   const [retired, retire] = useState<typeof grant>();
   const canSubmit = !!grant && retired !== grant;
   const active = useRef<typeof grant>(undefined);
@@ -192,7 +200,7 @@ export function useDelegationResume({
     canSubmit,
     intent,
     key,
-    requiresHostUpdate: allowed && observed?.requiresHostUpdate === true,
+    requiresHostUpdate: allowed && requiresHostUpdate,
     resume,
   };
 }

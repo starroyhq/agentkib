@@ -3,7 +3,7 @@ import {
   PROJECT_AGENT_MAX_WORKERS,
   REMOTE_ERROR_CODES,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
-  REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT,
+  isProjectAgentProtectedResumeControlOperation,
   readProjectAgentResumeEvidence,
 } from "@agentkib/runtime-protocol";
 import type { ActiveAssignmentAdmissions } from "./orchestration-assignment";
@@ -26,7 +26,7 @@ export function authorizedLeadWorkspaces(params: Record<string, unknown>): strin
     !Array.isArray(ids) ||
     (params.operation !== "lead-status" &&
       ids.length >
-        (isProtectedLeadResume(params.operation)
+        (isProjectAgentProtectedResumeControlOperation(params.operation)
           ? MAX_PROJECT_ASSIGNMENT_IDS
           : PROJECT_AGENT_MAX_WORKERS + 1)) ||
     ids.some((id) => typeof id !== "string" || !id || id.length > 256)
@@ -36,15 +36,6 @@ export function authorizedLeadWorkspaces(params: Record<string, unknown>): strin
 }
 
 const MAX_PROJECT_ASSIGNMENT_IDS = 20_000;
-
-export function isProtectedLeadResume(
-  operation: unknown,
-): operation is ProtectedLeadResume["action"] {
-  return (
-    operation === REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT.resumeControlOperation ||
-    operation === REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT.reauthorizeControlOperation
-  );
-}
 
 export function leadResumeAuthority(
   params: Record<string, unknown>,
@@ -70,7 +61,7 @@ export function leadResumeAuthority(
     typeof mayDelegateApprovals !== "boolean"
   )
     return;
-  if (isProtectedLeadResume(params.operation)) {
+  if (isProjectAgentProtectedResumeControlOperation(params.operation)) {
     if (
       typeof dispatchUntil !== "number" ||
       !Number.isSafeInteger(dispatchUntil) ||
@@ -92,7 +83,7 @@ export function protectedLeadResumeInput(
   workspaces: readonly string[] | undefined,
 ): ProtectedLeadResume | undefined {
   const action = params.operation;
-  if (!isProtectedLeadResume(action)) return;
+  if (!isProjectAgentProtectedResumeControlOperation(action)) return;
   const evidence = readProjectAgentResumeEvidence(params);
   if (!evidence) throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
   const authority = leadResumeAuthority(params, scope, workspaces);
@@ -227,7 +218,7 @@ export async function scopedProjectAgentRequest<T>(
       assigning ||
       (assignmentWorkspaces && params.operation === "lead-worker-continue") ||
       (deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
-        (isProtectedLeadResume(params.operation) ||
+        (isProjectAgentProtectedResumeControlOperation(params.operation) ||
           (params.operation === "lead-status" && params.resumeAuthorizationEpoch !== undefined)))
     )
       tracked = admissions.track(deviceId);

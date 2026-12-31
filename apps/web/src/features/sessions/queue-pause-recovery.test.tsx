@@ -143,6 +143,7 @@ async function mountReader(
         ? {
             status: "approved",
             protocolVersion: 2,
+            projectAgentResumeGuardVersion: 1,
             csrfToken: "test",
             bootId: runtimeBootId,
             experimentalEnabled: true,
@@ -262,6 +263,7 @@ async function pairedLeadHost(
     leadRequest: <T>(body: Json) => Promise<T>,
     revokeCaller: () => Promise<void>,
   ) => Promise<void>,
+  projectAccess?: (access: Json) => Json,
 ) {
   const { directory, workspace, handshake, rpc, leadRequest } = await createProtectedLeadFixture({
     sessionId: id,
@@ -283,8 +285,8 @@ async function pairedLeadHost(
     staticDir: directory,
     scopeRuntime: () => handshake,
     runtimeRequest: (params) => rpc(RUNTIME_METHODS.webRequest, params),
-    claudeManagedRequest: async (params) => {
-      const request = params as Json;
+    sessionRequest: async (params) => {
+      const { request } = params.host;
       if (
         request.operation === "lead-resume" ||
         request.operation === "lead-resume-if-paused" ||
@@ -294,7 +296,7 @@ async function pairedLeadHost(
           if (!pairedDeviceId) throw new Error("Expected an approved paired device");
           await service.request({ operation: "revoke", id: pairedDeviceId });
         });
-      return rpc(RUNTIME_METHODS.claudeManaged, params);
+      return rpc(RUNTIME_METHODS.sessionRequest, params);
     },
     workspaceRequest: async () => [{ id: workspaceId, name: "Fixture workspace", path: workspace }],
     verifiedClaudeManaged: true,
@@ -330,7 +332,8 @@ async function pairedLeadHost(
     status: "approved",
     device: { accessMode: "full", id: expect.any(String) },
   });
-  pairedDeviceId = approval.device.id;
+  const deviceId: string = approval.device.id;
+  pairedDeviceId = deviceId;
   const delivered: Array<{ status: number; value: unknown }> = [];
   const displayed: LeadProjection[] = [];
   const commandWaiters = new Map<number, () => void>();
@@ -345,6 +348,8 @@ async function pairedLeadHost(
     requestHeaders.set("Cookie", cookie);
     requestHeaders.set("Origin", origin);
     const response = await fetch(new URL(target, origin), { ...options, headers: requestHeaders });
+    if (projectAccess && target === "/api/web/v1/access" && response.ok)
+      return Response.json(projectAccess(await response.json()), { headers: response.headers });
     if (target.startsWith("/api/web/v1/managed/project-agent")) {
       const value: unknown = await response.clone().json();
       if (options?.method === "POST") {
@@ -367,8 +372,50 @@ async function pairedLeadHost(
       }
     }
   };
-  return { request, delivered, displayed, leadRequest, commandFinished };
+  return { request, delivered, displayed, leadRequest, commandFinished, service, deviceId };
 }
+
+it("rejects a rendered Lead resume before dispatch when its paired write grant changes and returns during catalog lookup", async () => {
+  const live = idle("claude-managed");
+  const runtimeCommands: string[] = [];
+  const host = await pairedLeadHost(live, async ({ operation }) => {
+    runtimeCommands.push(String(operation));
+  });
+  const catalog = (await host.request("catalog")) as { sessions: ConversationSessionSummary[] };
+  const { writes } = await mountReader(
+    live,
+    () => catalog.sessions,
+    async () => ({ available: false, data: [] }),
+    { hostRequest: host.request },
+  );
+  const resume = await enabledButton("Resume delegation");
+  const previous = await host.leadRequest<LeadProjection>({ operation: "lead-status" });
+  expect(previous.lead).toMatchObject({ paused: true, reason: "user-paused" });
+  const catalogSession = host.service.catalogSession.bind(host.service);
+  let changedGrant = false;
+  vi.spyOn(host.service, "catalogSession").mockImplementation(async (sessionId, ...args) => {
+    const session = await catalogSession(sessionId, ...args);
+    if (writes.mock.calls.length === 1 && !changedGrant) {
+      expect(session).toBeTruthy();
+      changedGrant = true;
+      await host.service.request({ operation: "set-access", id: host.deviceId, access: "read" });
+      await host.service.request({ operation: "set-access", id: host.deviceId, access: "full" });
+    }
+    return session;
+  });
+
+  await act(async () => {
+    fireEvent.click(resume);
+    await host.commandFinished(1);
+  });
+
+  expect(changedGrant).toBe(true);
+  expect(runtimeCommands).toEqual([]);
+  expect(host.delivered).toEqual([{ status: 409, value: { error: "access_changed" } }]);
+  expect((await host.leadRequest<LeadProjection>({ operation: "lead-status" })).lead).toEqual(
+    previous.lead,
+  );
+});
 
 it.each([
   "same reason re-pause",
@@ -497,6 +544,61 @@ it.each([
     });
   }
 });
+
+it.each([undefined, 2])(
+  "keeps paired recovery read-only with /access version %s",
+  async (version) => {
+    const live = idle("claude-managed");
+    const host = await pairedLeadHost(
+      live,
+      async () => undefined,
+      (response) => {
+        const { projectAgentResumeGuardVersion: advertised, ...access } = response;
+        expect(advertised).toBe(1);
+        return version === undefined
+          ? access
+          : { ...access, projectAgentResumeGuardVersion: version };
+      },
+    );
+    const approved = await host.request("access");
+    expect(approved).toMatchObject({ status: "approved", device: { accessMode: "full" } });
+    const status = await host.request(`managed/project-agent?sessionId=${id}`);
+    expect(status).toMatchObject({ resumeGuardVersion: 1, lead: { resumeGuard: { version: 1 } } });
+    const catalog = (await host.request("catalog")) as { sessions: ConversationSessionSummary[] };
+    const { writes } = await mountReader(
+      live,
+      () => catalog.sessions,
+      async () => ({ available: false, data: [] }),
+      { hostRequest: host.request },
+    );
+    const upgrade = "Update AgentKib on the host to resume delegation here.";
+    const button = await new Promise<HTMLButtonElement | null>((resolve) => {
+      const observe = () => {
+        const warning = view().queryByText(upgrade);
+        const action = view().queryByRole<HTMLButtonElement>("button", {
+          name: "Resume delegation",
+        });
+        if (!warning && (!action || action.disabled)) return;
+        observer.disconnect();
+        resolve(warning ? null : action);
+      };
+      const observer = new MutationObserver(observe);
+      onTestFinished(() => observer.disconnect());
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+      observe();
+    });
+    if (button)
+      await act(async () => {
+        fireEvent.click(button);
+        await host.commandFinished(1);
+      });
+    expect(writes).not.toHaveBeenCalled();
+    expect(view().getByText(upgrade)).toBeVisible();
+    expect(await host.leadRequest({ operation: "lead-status" })).toMatchObject({
+      lead: { paused: true },
+    });
+  },
+);
 
 it.each([
   ["manual", "1 Worker reports waiting for delivery"],

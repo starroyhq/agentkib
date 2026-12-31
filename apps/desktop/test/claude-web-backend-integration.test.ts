@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import {
   CLAUDE_BRIDGE_CLI_VERSION,
   CLAUDE_BRIDGE_PLUGIN_VERSION,
@@ -61,6 +62,7 @@ import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
 import {
   claimManagedCommand,
@@ -3751,6 +3753,138 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(
           frames().filter((frame) => frame.type === "user" && frame.uuid === requestId),
         ).toHaveLength(1);
+      },
+    );
+
+    it.each(["intact", "missing", "mismatched"] as const)(
+      "observes a connected terminal Lead's %s pause gate without repairing it",
+      async (mode) => {
+        const { nativeId, sessionId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", {
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+          leadToolsRegistration: null,
+        });
+        const local = (operation: string) =>
+          rpc(RUNTIME_METHODS.sessionRequest, {
+            host: {
+              request: { sessionId, deviceId: "agentkib-local-owner", operation },
+              target: "claude-code",
+            },
+          });
+        expect((await local("lead-designate")).lead).toMatchObject({ paused: false });
+        await local("lead-pause");
+        expect((await local("lead-status")).lead.resumeGuard).toBeDefined();
+
+        const db = new DatabaseSync(managedLedgerPath(data));
+        try {
+          const readGate = () =>
+            db.prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?").get(sessionId);
+          const readLead = () =>
+            db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(sessionId);
+          if (mode === "missing")
+            db.prepare("DELETE FROM lead_report_submit_gates WHERE session_id=?").run(sessionId);
+          if (mode === "mismatched")
+            db.prepare(
+              "UPDATE lead_report_submit_gates SET reason='authorization-changed' WHERE session_id=?",
+            ).run(sessionId);
+          const pauseGate = readGate();
+          const leadRecord = readLead();
+          const status = await local("lead-status");
+          expect(status.lead).toMatchObject({ sessionId, paused: true, reason: "user-paused" });
+          expect.soft(readGate()).toEqual(pauseGate);
+          expect.soft(readLead()).toEqual(leadRecord);
+          expect(status.lead.resumeGuard !== undefined).toBe(mode === "intact");
+        } finally {
+          db.close();
+        }
+      },
+    );
+
+    it.each(["unchanged", "moved", "returned"] as const)(
+      "binds a connected terminal Lead resume to the index affiliation when %s",
+      async (change) => {
+        const { nativeId, sessionId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", {
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+          leadToolsRegistration: null,
+        });
+        const local = (operation: string, request?: Record<string, unknown>) =>
+          rpc(RUNTIME_METHODS.sessionRequest, {
+            host: {
+              request: { sessionId, deviceId: "agentkib-local-owner", operation, ...request },
+              target: "claude-code",
+            },
+          });
+        await local("lead-designate");
+        await local("lead-pause");
+        const original = (await local("lead-status")).lead.resumeGuard;
+        expect(original).toMatchObject({
+          pauseId: expect.any(String),
+          context: expect.any(String),
+        });
+        const store = new BackendStore(join(data, "agentkib.db"));
+        try {
+          const indexed = store.sessions.get(sessionId);
+          if (!indexed) throw new Error("Missing original terminal index row");
+          expect(store.sessions.id("claude-code", nativeId)).toBe(sessionId);
+          expect(indexed.workspace_id).toBe("workspace");
+          const other = join(data, "second-project");
+          mkdirSync(other);
+          store.sql.run(
+            "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+            "other",
+            other,
+            "Other",
+            "healthy",
+            new Date().toISOString(),
+          );
+          const move = (workspaceId: string) => {
+            store.sessions.sync(
+              workspaceId,
+              "claude-code",
+              [
+                {
+                  ...indexed,
+                  native_ref: nativeId,
+                  agent: "claude-code",
+                  origin: "interactive",
+                  sidechain: false,
+                  archived: false,
+                  availability: "readable",
+                },
+              ],
+              false,
+            );
+            expect(store.sessions.get(sessionId)?.workspace_id).toBe(workspaceId);
+          };
+          if (change !== "unchanged") move("other");
+          if (change === "returned") move("workspace");
+          const resume = (proof: typeof original) =>
+            local("lead-resume-if-paused", {
+              expectedPauseId: proof.pauseId,
+              expectedContext: proof.context,
+            });
+          if (change === "unchanged") {
+            expect(await resume(original)).toMatchObject({ resumeOutcome: "applied" });
+          } else {
+            await expect(resume(original)).rejects.toThrow('"reason":"stale_state"');
+            const status = (await local("lead-status")).lead;
+            expect(status.paused).toBe(true);
+            if (change === "returned") {
+              expect(status.resumeGuard).toMatchObject({ pauseId: original.pauseId });
+              expect(status.resumeGuard.context).not.toBe(original.context);
+              expect(await resume(status.resumeGuard)).toMatchObject({ resumeOutcome: "applied" });
+            }
+          }
+        } finally {
+          store.close();
+        }
       },
     );
 

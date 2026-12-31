@@ -95,7 +95,7 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { canResumeManualPause } from "./queue-pause-recovery";
-import { useDelegationResume } from "./delegation-resume";
+import { supportsDelegationResume, useDelegationResume } from "./delegation-resume";
 import { projectAgentCopy, projectAgentPauseDetail } from "../../project-agent-copy";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
@@ -744,8 +744,9 @@ function SessionReaderContent({
   const delegationResume = useDelegationResume({
     client: delegationClient,
     sessionId: selected,
-    scope: JSON.stringify([fileScope, selectedLive?.runtimeBootId]),
+    scope: JSON.stringify([fileScope, selectedLive?.runtimeBootId, leadPause?.workers]),
     allowed: mayResumeDelegation,
+    hostSupportsResume: supportsDelegationResume(kind, access?.projectAgentResumeGuardVersion),
     readForDisplay: true,
   });
   if (!access || !selected) return null;

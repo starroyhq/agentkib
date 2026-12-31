@@ -171,6 +171,7 @@ describe("Web SessionOperations quota delegation", () => {
       reason: "usage-limit",
       currentLive: true,
       resumes: false,
+      advertised: true,
     },
     {
       label: "a DSH quota hold",
@@ -179,6 +180,7 @@ describe("Web SessionOperations quota delegation", () => {
       reason: "usage-limit",
       currentLive: true,
       resumes: false,
+      advertised: true,
     },
     {
       label: "an explicit Devin pause",
@@ -187,6 +189,16 @@ describe("Web SessionOperations quota delegation", () => {
       reason: "user-paused",
       currentLive: true,
       resumes: true,
+      advertised: true,
+    },
+    {
+      label: "an explicit pause without access negotiation",
+      agent: "devin",
+      mode: "devin-print",
+      reason: "user-paused",
+      currentLive: true,
+      resumes: false,
+      advertised: false,
     },
     {
       label: "a Devin live frame for a different session",
@@ -195,10 +207,11 @@ describe("Web SessionOperations quota delegation", () => {
       reason: "usage-limit",
       currentLive: false,
       resumes: false,
+      advertised: true,
     },
   ] as const)(
     "shows the permitted recovery for $label",
-    async ({ agent, mode, reason, currentLive, resumes }) => {
+    async ({ agent, mode, reason, currentLive, resumes, advertised }) => {
       const selected = "lead";
       const resumeGuard = {
         version: 1,
@@ -214,13 +227,17 @@ describe("Web SessionOperations quota delegation", () => {
             reason,
             scope: { workspaceIds: ["w1"], policies: [], maxLanes: 4, maxAutoTurns: 25 },
             workers: [],
-            ...(resumes && { resumeGuard }),
+            ...(reason === "user-paused" && { resumeGuard }),
           },
         })),
         manageProjectAgent: vi.fn(async () => ({ resumeOutcome: "applied" })),
       };
       const session = makeSession({
         selected,
+        access: {
+          ...makeSession().access!,
+          projectAgentResumeGuardVersion: advertised ? 1 : undefined,
+        },
         current: {
           id: selected,
           agent,
@@ -250,7 +267,13 @@ describe("Web SessionOperations quota delegation", () => {
       const button = screen.queryByRole("button", { name: "Resume delegation" });
       if (!resumes) {
         expect(button).not.toBeInTheDocument();
-        expect(screen.getAllByText(/Project Agent hit its usage limit/)[0]).toBeVisible();
+        expect(
+          screen.getAllByText(
+            advertised
+              ? /Project Agent hit its usage limit/
+              : "Update AgentKib on the host to resume delegation here.",
+          )[0],
+        ).toBeVisible();
         expect(projectAgentClient.manageProjectAgent).not.toHaveBeenCalled();
       } else {
         expect(button).toBeEnabled();

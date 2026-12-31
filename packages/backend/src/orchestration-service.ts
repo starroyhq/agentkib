@@ -44,7 +44,10 @@ import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
+import type { DatabaseSync } from "node:sqlite";
+import type { SessionAffiliationIndex } from "./sessions/session-affiliation-epoch";
 import {
+  initializeLeadResumePersistence,
   LeadResumeGuards,
   type LeadResumeAuthority,
   type ProtectedLeadResume,
@@ -423,11 +426,7 @@ export class OrchestrationService {
     });
     this.#catchUp = setInterval(() => void this.catchUp().catch(() => undefined), CATCH_UP_MS);
     this.#catchUp.unref?.();
-    try {
-      this.registry.syncMissingResumeGates();
-    } catch {
-      // An unverified persisted pause gets a guard only after a trusted registry write.
-    }
+    initializeLeadResumePersistence(this.registry, lanes.resumeAffiliations !== undefined);
     try {
       for (const lead of this.registry.list()) {
         if (!lead.paused) this.#reportWake.schedule(lead.sessionId, nextReportWindow(lead));
@@ -870,58 +869,67 @@ export class OrchestrationService {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
     let committed: Lead | undefined;
-    const recheckQuota = this.registry.updateReports(
-      sessionId,
-      (lead, keys, database) => {
-        assertAuthorization?.(lead);
-        const workspace = protectedResume
-          ? (this.lanes.session(sessionId)?.workspaceId ?? workspaceId)
-          : workspaceId;
-        const scope = this.#effectiveScope(lead, workspace);
-        if (protectedResume) {
-          const current = this.#resumeWorkspace(lead, workspace);
-          this.#resumeGuards.require(
-            database,
-            this.registry.bootId,
-            lead,
-            current,
-            scope,
-            protectedResume,
-          );
-        }
-        requireLeadWorkspaces(scope, authorizedWorkspaceIds);
-        lead.scope = scope;
-        if (
-          (lead.reason === "usage-limit" || hold?.coldUntil !== undefined) &&
-          needsColdCodexProof(this.lanes, sessionId, hold)
-        ) {
-          lead.deviceId = deviceId;
-          return retainColdQuotaPause(lead);
-        }
-        const report = openReportBatch(lead);
-        if (report && lead.paused)
-          sealLeadReportDraft(lead, report, (batch) =>
-            this.#appendLiveReportDetails(lead, keys, batch),
-          );
-        mutateLeadReport(lead, "resume", () =>
-          restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent)),
-        );
-        if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
-        else
+    const affiliations = this.lanes.resumeAffiliations;
+    const update = (index?: SessionAffiliationIndex, prepared?: DatabaseSync) =>
+      this.registry.updateReports(
+        sessionId,
+        (lead, keys, database) => {
+          assertAuthorization?.(lead);
+          const affiliation = index && affiliations?.prove(index, database, lead);
+          const scope = protectedResume
+            ? effectiveLeadScope(lead, affiliation?.workspaceId, [])
+            : this.#effectiveScope(lead, workspaceId);
+          if (protectedResume) {
+            const current = affiliation && this.#resumeWorkspace(lead, affiliation.workspaceId);
+            this.#resumeGuards.require(
+              database,
+              this.registry,
+              lead,
+              current ? affiliation : undefined,
+              scope,
+              protectedResume,
+            );
+          }
+          requireLeadWorkspaces(scope, authorizedWorkspaceIds);
+          lead.scope = scope;
+          if (
+            (lead.reason === "usage-limit" || hold?.coldUntil !== undefined) &&
+            needsColdCodexProof(this.lanes, sessionId, hold)
+          ) {
+            lead.deviceId = deviceId;
+            return retainColdQuotaPause(lead);
+          }
+          const report = openReportBatch(lead);
+          if (report && lead.paused)
+            sealLeadReportDraft(lead, report, (batch) =>
+              this.#appendLiveReportDetails(lead, keys, batch),
+            );
           mutateLeadReport(lead, "resume", () =>
-            queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+            restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent)),
           );
-        lead.paused = false;
-        lead.reason = null;
-        delete lead.resumeOnMessage;
-        mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
-        // Whoever resumes now answers for what the lead does.
-        lead.deviceId = deviceId;
-        addLeadRecord(lead, "resume", null, null, "resumed");
-        if (protectedResume) committed = structuredClone({ ...lead, revision: lead.revision + 1 });
-      },
-      protectedResume ? REMOTE_ERROR_CODES.staleState : undefined,
-    );
+          if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
+          else
+            mutateLeadReport(lead, "resume", () =>
+              queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
+            );
+          lead.paused = false;
+          lead.reason = null;
+          delete lead.resumeOnMessage;
+          mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
+          // Whoever resumes now answers for what the lead does.
+          lead.deviceId = deviceId;
+          addLeadRecord(lead, "resume", null, null, "resumed");
+          if (protectedResume)
+            committed = structuredClone({ ...lead, revision: lead.revision + 1 });
+        },
+        protectedResume ? REMOTE_ERROR_CODES.staleState : undefined,
+        prepared,
+      );
+    let recheckQuota: ReturnType<typeof update>;
+    if (protectedResume) {
+      if (!affiliations) throw new Error(REMOTE_ERROR_CODES.staleState);
+      recheckQuota = affiliations.commit(this.registry, update);
+    } else recheckQuota = update();
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -1978,18 +1986,17 @@ export class OrchestrationService {
     return this.#notifications.authorizedReportWait(sessionId, workspaceIds);
   }
 
-  observeResumeGuard(
-    sessionId: string,
-    workspaceId: string | undefined,
-    authority: LeadResumeAuthority,
-  ) {
-    return this.#resumeGuards.observe(this.registry, sessionId, authority, (lead) => {
-      const bound = this.#resumeWorkspace(
-        lead,
-        this.lanes.session(sessionId)?.workspaceId ?? workspaceId,
-      );
-      if (bound) return { workspaceId: bound, scope: this.#effectiveScope(lead, bound) };
-    });
+  observeResumeGuard(sessionId: string, authority: LeadResumeAuthority) {
+    return this.#resumeGuards.observe(
+      this.registry,
+      sessionId,
+      authority,
+      this.lanes.resumeAffiliations,
+      (lead, workspaceId) =>
+        this.#resumeWorkspace(lead, workspaceId)
+          ? this.#effectiveScope(lead, workspaceId)
+          : undefined,
+    );
   }
 
   /**
@@ -2017,8 +2024,7 @@ export class OrchestrationService {
         scope: (lead, id) => this.#effectiveScope(lead, id),
         reviews: (lead, ids) => this.#reviews.overview(lead, ids),
         resumeObservation:
-          resumeAuthority &&
-          ((workspace) => this.observeResumeGuard(sessionId, workspace(), resumeAuthority)),
+          resumeAuthority && (() => this.observeResumeGuard(sessionId, resumeAuthority)),
       },
       sessionId,
       workspaceId,
@@ -2035,7 +2041,7 @@ export class OrchestrationService {
     { workerNotice = false }: { workerNotice?: boolean } = {},
   ): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> | null {
     if (!this.#enabledLead(sessionId)) return null;
-    const lead = this.registry.get(sessionId);
+    const lead = this.registry.observeLead(sessionId);
     if (!lead) return null;
     const tools = [...this.tools(lead.scope), userTodoTool];
     if (workerNotice) tools.push(workerNotices.workerNoticeTool);

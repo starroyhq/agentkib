@@ -22,6 +22,8 @@ export async function createProtectedLeadFixture({
   sessionId = "session",
   workspaceId = "workspace",
   deviceId = "initial-lead-responsibility",
+  indexedSession = false,
+  additionalWorkers = [],
   live = {
     sessionId,
     workspaceId,
@@ -33,7 +35,14 @@ export async function createProtectedLeadFixture({
     approvals: [],
     questions: [],
   },
-}: { sessionId?: string; workspaceId?: string; deviceId?: string; live?: Live } = {}) {
+}: {
+  sessionId?: string;
+  workspaceId?: string;
+  deviceId?: string;
+  indexedSession?: boolean;
+  additionalWorkers?: readonly { sessionId: string; workspaceId: string; nativeId?: string }[];
+  live?: Live;
+} = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "ak-protected-resume-")));
   let backend: TypeScriptBackend | undefined;
   onTestFinished(async () => {
@@ -48,50 +57,73 @@ export async function createProtectedLeadFixture({
   const workspace = join(directory, "workspace");
   const claude = join(home, ".claude");
   const records = join(data, "claude-managed");
+  const ids = new Set(additionalWorkers.map((worker) => worker.workspaceId));
+  ids.delete(workspaceId);
+  const workspaces = new Map([
+    [workspaceId, workspace],
+    ...[...ids].map((id, index): [string, string] => [id, join(directory, `workspace-${index}`)]),
+  ]);
   await Promise.all([
-    mkdir(workspace),
+    ...[...workspaces.values()].map((path) => mkdir(path)),
     mkdir(claude, { recursive: true }),
     mkdir(records, { recursive: true, mode: 0o700 }),
   ]);
   const createdAt = new Date().toISOString();
-  writeClaudeRecord(join(records, `${sessionId}.json`), {
-    version: 1,
-    id: sessionId,
-    title: "Protected Lead",
-    workspaceId,
-    workspace,
-    registeredWorkspace: workspace,
-    home: claude,
-    nativeId: randomUUID(),
-    createdAt,
-    adopted: false,
-    released: false,
-    fresh: true,
-    fingerprint: null,
-    snapshot: { ...live },
-    completedRequests: [],
-  });
+  const nativeId = randomUUID();
   await writeFile(join(data, "preferences.json"), JSON.stringify({ session_index_enabled: false }));
   const store = new BackendStore(join(data, "agentkib.db"));
+  const workers = additionalWorkers.map((worker) =>
+    worker.nativeId
+      ? { ...worker, sessionId: store.sessions.id("claude-code", worker.nativeId) }
+      : worker,
+  );
   try {
-    store.sql.run(
-      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
-      workspaceId,
-      workspace,
-      "Fixture workspace",
-      "healthy",
-      createdAt,
-    );
-    store.sql.run(
-      "INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at) VALUES(?,?,?,?,?)",
-      sessionId,
-      workspaceId,
-      "claude-code",
-      "readable",
-      createdAt,
-    );
+    if (indexedSession) {
+      sessionId = store.sessions.id("claude-code", nativeId);
+      live = { ...live, sessionId };
+    }
+    for (const [id, path] of workspaces) {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        id,
+        path,
+        `Fixture ${id}`,
+        "healthy",
+        createdAt,
+      );
+    }
+    for (const row of [{ sessionId, workspaceId, nativeId }, ...workers]) {
+      store.sql.run(
+        "INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at) VALUES(?,?,?,?,?)",
+        row.sessionId,
+        row.workspaceId,
+        "claude-code",
+        "readable",
+        createdAt,
+      );
+    }
   } finally {
     store.close();
+  }
+  for (const row of [{ sessionId, workspaceId, nativeId }, ...workers]) {
+    const path = workspaces.get(row.workspaceId)!;
+    writeClaudeRecord(join(records, `${row.sessionId}.json`), {
+      version: 1,
+      id: row.sessionId,
+      title: row.sessionId === sessionId ? "Protected Lead" : row.sessionId,
+      workspaceId: row.workspaceId,
+      workspace: path,
+      registeredWorkspace: path,
+      home: claude,
+      nativeId: row.nativeId ?? randomUUID(),
+      createdAt,
+      adopted: false,
+      released: false,
+      fresh: true,
+      fingerprint: null,
+      snapshot: { ...live, sessionId: row.sessionId, workspaceId: row.workspaceId },
+      completedRequests: [],
+    });
   }
   vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
   vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
@@ -138,8 +170,11 @@ export async function createProtectedLeadFixture({
     data,
     directory,
     workspace,
+    workspaces,
     workspaceId,
     sessionId,
+    nativeId,
+    workers,
     deviceId,
     live,
     rpc,

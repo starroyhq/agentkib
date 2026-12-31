@@ -72,6 +72,7 @@ import {
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
 import * as managedLedgerSchema from "./managed/managed-ledger-schema";
+import { installManagedAffiliationEpochs } from "./sessions/managed-affiliation-epoch";
 
 function commandColumns(database: DatabaseSync): Set<string> {
   return new Set(
@@ -255,6 +256,22 @@ export function pruneManagedCommandReceipts(dataDir: string, now = Date.now()): 
   if (!database) return 0;
   try {
     return ageManagedReceipts(database, now);
+  } finally {
+    database.close();
+  }
+}
+
+/** Establish the managed affiliation baseline during writable runtime initialization. */
+export function initializeManagedAffiliationEpochs(dataDir: string): void {
+  const database = openManagedLedger(dataDir);
+  if (!database) return;
+  try {
+    beginManagedLedgerWrite(database);
+    installManagedAffiliationEpochs(database);
+    database.exec("COMMIT");
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }

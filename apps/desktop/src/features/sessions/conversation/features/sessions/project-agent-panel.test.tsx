@@ -141,6 +141,7 @@ function WebPanel({
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
+        resumeGuardVersion={1}
         todoSource={todoSource}
         releaseOnly={releaseOnly}
         sessions={sessions}

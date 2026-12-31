@@ -30,6 +30,7 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
+  isProjectAgentProtectedResumeControlOperation,
   type SessionApprovalAuditContext,
   type ClaudeSendPhase,
 } from "@agentkib/runtime-protocol";
@@ -52,12 +53,7 @@ import {
   type ClaudeScheduledSession,
   type ScheduleInvalidationSource,
 } from "./claude-scheduler";
-import {
-  CLAUDE_LOCAL_OWNER,
-  isLocalClaudeRead,
-  isLocalProtectedLeadResume,
-  localClaudeRequest,
-} from "./local-claude";
+import { CLAUDE_LOCAL_OWNER, isLocalClaudeRead, localClaudeRequest } from "./local-claude";
 import { supportsProjectAgentResumeGuard } from "./project-agent-resume-authorization";
 import { workspaceResumeConfirmation } from "./codex-workspace-resume";
 import { HttpError, WebAdmissionBusyError } from "./http-error";
@@ -142,7 +138,10 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   }
   const body = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
   const operation = String(body.operation);
-  if (isLocalProtectedLeadResume(operation) && !supportsProjectAgentResumeGuard(svc))
+  if (
+    isProjectAgentProtectedResumeControlOperation(operation) &&
+    !supportsProjectAgentResumeGuard(svc)
+  )
     return { error: REMOTE_ERROR_CODES.capabilityUnavailable };
   const mutation = ["create", "release", "reconcile", "send", "stop", "approve", "answer"].includes(
     operation,

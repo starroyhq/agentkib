@@ -167,6 +167,7 @@ export function SessionOperations({
                   }
                   workerRecheckAccess={access ?? undefined}
                   device={access?.device}
+                  resumeGuardVersion={access?.projectAgentResumeGuardVersion}
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}

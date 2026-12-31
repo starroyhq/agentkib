@@ -1,6 +1,7 @@
 // @vitest-environment node
 import "@testing-library/jest-dom/vitest";
 import { join } from "node:path";
+import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { builtinEnvironments } from "vitest/runtime";
 import type { ConversationSessionSummary, ProjectAgentStatus } from "@agentkib/web-client";
@@ -83,7 +84,9 @@ it.each([
                 await host.leadRequest({ operation: "schedule-invalidate" });
               }
             }
-            const result = await host.rpc("claude.managed", params);
+            const result = await host.rpc(RUNTIME_METHODS.sessionRequest, {
+              host: { target: "claude-code", request: params },
+            });
             if (operation === "lead-status") shown(result);
             return result;
           },

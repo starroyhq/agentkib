@@ -180,6 +180,7 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
     access: {
       ...state.access!,
       status: "approved",
+      projectAgentResumeGuardVersion: 1,
       device: {
         id: "browser",
         name: "Browser",
@@ -316,6 +317,7 @@ it("discards a pending resume check after the session changes and returns", asyn
     access: {
       ...state.access!,
       status: "approved",
+      projectAgentResumeGuardVersion: 1,
       device: {
         id: "browser",
         accessMode: "full",
@@ -370,7 +372,7 @@ it("keeps a legacy paired host's manual pause visible and offers an upgrade inst
     client: { projectAgent, manageProjectAgent },
   } as unknown as Session;
   reader();
-  expect(screen.getByRole("button", { name: "Resume delegation" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
   expect(
     await screen.findByText("Update AgentKib on the host to resume delegation here."),
   ).toBeVisible();

@@ -93,6 +93,40 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it("only rotates a terminal workspace affiliation when its verified lease changes", async () => {
+    const f = await fixture();
+    const now = vi.spyOn(Date, "now");
+    const current = () => f.bridge.observeWorkspaceAffiliation(f.target.sessionId);
+    const first = current();
+    expect(first).toMatchObject({ workspaceId: "workspace", workspace: f.target.workspace });
+    await f.events({ type: "snapshot", snapshot: { ...f.snapshot, revision: 1 } });
+    expect(current()).toEqual(first);
+
+    await f.reconnect();
+    const replaced = current();
+    expect(replaced).toMatchObject({ workspaceId: "workspace" });
+    expect(replaced?.epoch).not.toBe(first?.epoch);
+
+    // The broker timer hasn't run between the expiry and the authenticated heartbeat.
+    now.mockReturnValue(Date.now() + 36_000);
+    expect(current()).toBeUndefined();
+    expect((await f.post("/v1/events", { events: [] })).status).toBe(200);
+    const renewed = current();
+    expect(renewed).toMatchObject({ workspaceId: "workspace" });
+    expect(renewed?.epoch).not.toBe(replaced?.epoch);
+
+    expect(
+      (await f.events({ type: "invalidated", reason: "terminal lease ended", revision: 2 })).status,
+    ).toBe(200);
+    expect(current()).toBeUndefined();
+    expect(f.bridge.readWorkspaceAffiliation(f.target.sessionId)).toBe("workspace");
+    await f.manage("bridge-disconnect");
+    const revoked = current();
+    expect(revoked).toMatchObject({ workspaceId: null });
+    expect(f.bridge.readWorkspaceAffiliation(f.target.sessionId)).toBeNull();
+    expect(revoked?.epoch).not.toBe(renewed?.epoch);
+  });
+
   it.each(["disconnected", "replaced", "stable"] as const)(
     "checks the Claude lease at Worker list delivery when %s",
     async (mode) => {

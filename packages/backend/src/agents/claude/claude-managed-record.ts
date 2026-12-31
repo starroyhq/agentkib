@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   accessSync,
   type BigIntStats,
+  type Stats,
   chmodSync,
   closeSync,
   constants,
@@ -468,6 +469,63 @@ export function readClaudeRecord(file: string, id: string): ClaudeRecord | null 
     throw new Error("invalid-Claude-metadata");
   restrictRemotePath(file);
   return parseClaudeRecord(JSON.parse(readFileSync(file, "utf8")), id);
+}
+
+/** Read source evidence without repairing file permissions or treating unreadable metadata as absent. */
+export function readClaudeAffiliationRecord(file: string, id: string): ClaudeRecord | null {
+  if (!claudeManagedSessionIdPattern.test(id)) throw new Error("invalid-session");
+  for (let directory = path.dirname(file); ; directory = path.dirname(directory)) {
+    const entry = lstatSync(directory, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) throw new Error("invalid-Claude-metadata");
+    if (directory === path.dirname(directory)) break;
+  }
+  const entry = lstatSync(file, { throwIfNoEntry: false });
+  if (!entry) return null;
+  assertAffiliationRecordFile(entry);
+  const descriptor = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(descriptor);
+    assertAffiliationRecordFile(opened);
+    if (opened.dev !== entry.dev || opened.ino !== entry.ino)
+      throw new Error("invalid-Claude-metadata");
+    const record = parseClaudeRecord(JSON.parse(readFileSync(descriptor, "utf8")), id);
+    if (
+      !record.workspaceId ||
+      !path.isAbsolute(record.workspace) ||
+      !path.isAbsolute(record.home) ||
+      !path.isAbsolute(record.registeredWorkspace ?? record.workspace)
+    )
+      throw new Error("invalid-Claude-metadata");
+    return record;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function assertAffiliationRecordFile(entry: Stats) {
+  if (
+    !entry.isFile() ||
+    entry.size > FILE_LIMIT ||
+    (process.getuid && (entry.uid !== process.getuid() || (entry.mode & 0o077) !== 0))
+  )
+    throw new Error("invalid-Claude-metadata");
+}
+
+/** Include ownership fields only; routine snapshot and title writes keep the same epoch. */
+export function claudeAffiliationIdentity(record: ClaudeRecord | null): string | null {
+  if (!record) return null;
+  const registered = record.registeredWorkspace ?? record.workspace;
+  return JSON.stringify([
+    record.workspaceId,
+    lexicalPathIdentity(record.workspace),
+    typeof registered === "string" ? lexicalPathIdentity(registered) : null,
+    lexicalPathIdentity(record.home),
+    record.nativeId.toLowerCase(),
+    record.createdAt,
+    record.released,
+    record.terminalHandoverLeaseId,
+    record.terminalHandoverInstanceId,
+  ]);
 }
 
 export function claudeCatalogResumeSession(record: ClaudeRecord | null): string | undefined {

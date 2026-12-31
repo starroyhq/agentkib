@@ -145,7 +145,9 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 
 `POST /managed/project-agent` 接受独立的 `resume-if-paused`（解除手动暂停）和 `reauthorize-if-paused`（明确重新授权），必带 `sessionId`、`expectedPauseId` 和 `expectedContext`。两个动作分别映射至桌面 IPC 和运行时的 `lead-resume-if-paused`、`lead-reauthorize-if-paused`。暂停凭据须原样回传，失配返回 HTTP 409 `stale_state` 或 IPC 的 `result.error = stale_state`。只有宿主提交的 `resumeOutcome: "applied"` 表示恢复成功，之后重新读取状态。响应未知时只读回，重新提交需要重新呈现并由用户确认。
 
-缺少协商版本时，新客户端仍可读取暂停状态并提示升级。请求受保护操作失败后，禁止回落无凭据的 `resume`。受支持的旧客户端继续用既有 `resume` 入口。取消旧入口须由主控单独批准，并同步通知仍调用该入口的配对客户端。
+两个受保护动作都经 `session.request` 的宿主信封发送。恢复涉及项目 Agent 与完整的委派成员集，因此使用多目标操作，单会话 scope 无法表达它。旧 RPC 入口拒绝这两个新操作。桌面桥缺少正式入口时省略协商字段。
+
+配对客户端须同时识别 `/access.projectAgentResumeGuardVersion` 和状态响应的 `resumeGuardVersion` 才能使用凭证。任一声明缺失或版本不支持时，仍可读取暂停状态并提示升级。请求受保护操作失败后，禁止回落无凭据的 `resume`。受支持的旧客户端继续用既有 `resume` 入口。取消旧入口须由主控单独批准，并同步通知仍调用该入口的配对客户端。
 
 ## 配对设备指派 Worker
 

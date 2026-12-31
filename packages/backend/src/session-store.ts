@@ -848,16 +848,14 @@ export class SessionStore {
     where: string,
     ...values: SQLInputValue[]
   ): boolean {
-    // Complete scans replace their slice atomically. Rows reinserted in the same
-    // workspace preserve attribution even if their title or activity changed.
-    const missing = this.sql.one(
-      `SELECT 1 FROM ${table} WHERE (${where})
-       AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
-      ...values,
-      preparedIds,
+    // Let the protected UPSERT refresh surviving rows without publishing a deletion.
+    return Boolean(
+      this.sql.run(
+        `DELETE FROM ${table} WHERE (${where}) AND id NOT IN (SELECT value FROM json_each(?))`,
+        ...values,
+        preparedIds,
+      ),
     );
-    this.sql.run(`DELETE FROM ${table} WHERE ${where}`, ...values);
-    return !!missing;
   }
   /** Registered workspaces strictly inside this one, except those merged into its owner. */
   #nestedWorkspaces(workspace: string, owner: SessionOwner): string[] {

@@ -13,6 +13,11 @@ import { isObject, type workerHostQueue } from "../orchestration-worker-state";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
+import { LeadResumeAffiliations, observeClaudeResumeAffiliation } from "./lead-resume-affiliation";
+import type { ClaudeBridge } from "../agents/claude/claude-bridge";
+import type { ClaudeManagedReadOwner } from "../agents/claude/claude-managed-read";
+import { readDeliveryWriteOwner } from "../sessions/read-delivery-write";
+import path from "node:path";
 import type { QueuedReportTiming } from "./lead-report-wait";
 import type { LeadCallerWait } from "./caller-wait";
 import type {
@@ -89,6 +94,44 @@ export function workerCatalogSession(
   };
 }
 
+export function workerCatalogWithResumeAffiliations(
+  store: BackendStore,
+  claude: () => readonly [ClaudeManagedReadOwner | undefined, ClaudeBridge | undefined],
+  codexWorkspace: (id: string) => string | null | undefined,
+) {
+  const index = store.readDeliveryIndex;
+  const dataDir = index && path.dirname(index.entry);
+  const claudeWorkspace = (id: string) => {
+    const [managed, terminal] = claude();
+    return managed?.managedWorkspace(id) ?? terminal?.workspaceOf(id);
+  };
+  return {
+    session: workerCatalogSession(store, claudeWorkspace, codexWorkspace),
+    resumeAffiliations: new LeadResumeAffiliations(
+      index,
+      (id) => {
+        if (!dataDir) return;
+        const owner = readDeliveryWriteOwner(dataDir);
+        if (!owner) return;
+        const [managed, terminal] = claude();
+        return observeClaudeResumeAffiliation(
+          owner,
+          managed?.observeWorkspaceAffiliation(id),
+          terminal?.observeWorkspaceAffiliation(id),
+        );
+      },
+      (id) => {
+        const [managed, terminal] = claude();
+        const hostWorkspace = managed?.readWorkspaceAffiliation(id);
+        const terminalWorkspace = terminal?.readWorkspaceAffiliation(id);
+        if (hostWorkspace === undefined || terminalWorkspace === undefined) return;
+        if (hostWorkspace && terminalWorkspace && hostWorkspace !== terminalWorkspace) return;
+        return hostWorkspace ?? terminalWorkspace;
+      },
+    ),
+  };
+}
+
 export function workerLaneObservations({
   session,
   providerLive,
@@ -123,6 +166,7 @@ export function workerLaneObservations({
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  resumeAffiliations?: LeadResumeAffiliations;
   leadPauseDiagnostic?(
     id: string,
     event: import("../sessions/queue-pause-diagnostics").QueuePauseDiagnostic,

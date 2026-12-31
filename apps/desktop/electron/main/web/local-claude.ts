@@ -17,7 +17,7 @@ import {
 } from "./interaction-decision-evidence";
 import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
-  REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT as resume,
+  isProjectAgentProtectedResumeControlOperation,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
@@ -30,12 +30,6 @@ import { protectedProjectAgentResumeRefusal } from "./project-agent-response-err
 
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
-
-export function isLocalProtectedLeadResume(operation: unknown) {
-  return (
-    operation === resume.resumeControlOperation || operation === resume.reauthorizeControlOperation
-  );
-}
 
 const localClaudeReads = new Set([
   "lead-assignment-options",
@@ -167,7 +161,7 @@ export async function localClaudeRequest(
     }
     return await localClaudeRequestInner(tracked, input);
   } catch (error) {
-    if (isLocalProtectedLeadResume(input.operation)) {
+    if (isProjectAgentProtectedResumeControlOperation(input.operation)) {
       const refusal = protectedProjectAgentResumeRefusal(error);
       if (refusal) return { error: refusal.code };
     }
@@ -196,7 +190,7 @@ async function localClaudeRequestInner(
 ): Promise<unknown> {
   const input = record(raw);
   const operation = field(input.operation, 32);
-  if (isLocalProtectedLeadResume(operation)) {
+  if (isProjectAgentProtectedResumeControlOperation(operation)) {
     const evidence = readProjectAgentResumeEvidence(input);
     if (!evidence) throw new Error(REMOTE_ERROR_CODES.invalidInput);
     return deps.managed({

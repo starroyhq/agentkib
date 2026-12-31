@@ -116,7 +116,10 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
-import { workerCatalogSession, workerLaneObservations } from "./orchestration/lane-host";
+import {
+  workerCatalogWithResumeAffiliations,
+  workerLaneObservations,
+} from "./orchestration/lane-host";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -126,7 +129,6 @@ import {
   authorizedLeadWorkspaces,
   assignmentOptionsInput,
   assignedWorkersInput,
-  isProtectedLeadResume,
   scopedProjectAgentRequest,
   type ProjectAgentRequestScope,
   projectAgentId,
@@ -207,6 +209,7 @@ import {
   RUNTIME_METHODS,
   sessionCollection,
   managedAgentOf,
+  isProjectAgentProtectedResumeControlOperation,
   type SessionApprovalAuditContext,
   sessionProviderDeclaration,
   type QuitWorkDecision,
@@ -736,6 +739,7 @@ export class TypeScriptBackend {
         this.#methodScheduler = new RuntimeMethodScheduler();
         const databasePath = path.join(dataDir, "agentkib.db");
         const store = new BackendStore(databasePath, {
+          initializeSessionAffiliation: true,
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
@@ -787,10 +791,7 @@ export class TypeScriptBackend {
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
         this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
-        this.#insightRefresh = new InsightRefreshWorker(databasePath, {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#insightRefresh = new InsightRefreshWorker(databasePath, environment);
         this.#obsidian = new ObsidianIntegration(dataDir);
         this.#skills = new SkillsWorker({ ...process.env, ...this.environment }, dataDir, () =>
           store.listWorkspaces(),
@@ -1043,8 +1044,7 @@ export class TypeScriptBackend {
           },
         );
         const leadOwner = this.#claudeManaged;
-        // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
-        // plugin can take the worker tools; a connected terminal gets its reports there.
+        // Claude Leads can use a managed session or the terminal plugin's Worker tools.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
@@ -2501,7 +2501,7 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
-    if (isProtectedLeadResume(operation)) return resume;
+    if (isProjectAgentProtectedResumeControlOperation(operation)) return resume;
     if (
       operation === "lead-pause" &&
       params.terminalReportPauseVersion !== 1 &&
@@ -2600,9 +2600,9 @@ export class TypeScriptBackend {
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
     const dsh = (sessionId: string) =>
       this.#dshBridge?.handles(sessionId) ? this.#dshBridge : null;
-    const session = workerCatalogSession(
+    const { session, resumeAffiliations } = workerCatalogWithResumeAffiliations(
       store,
-      (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+      () => [this.#claudeManaged, this.#claudeBridge],
       (id) => this.#webRead?.managedWorkspace(id),
     );
     const { live, activeWorkerSummary } = workerLaneObservations({
@@ -2621,6 +2621,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      resumeAffiliations,
       leadPauseDiagnostic: (id, queuePauseDiagnostic) =>
         this.#sessionStream?.publish(id, "invalidate", { domains: [], queuePauseDiagnostic }),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,

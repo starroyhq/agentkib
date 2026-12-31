@@ -646,6 +646,10 @@ describe("local Provider policy settings", () => {
       const lead = read("orchestration_leads", "lead");
       expect(lead).toMatchObject({ paused: true, reason: "user-paused", revision: 5 });
       expect(lead).not.toHaveProperty("resumeOnMessage");
+      expect(lead).not.toHaveProperty("scope");
+      expect(
+        reopened.prepare("SELECT 1 FROM lead_report_submit_gates WHERE session_id=?").get("lead"),
+      ).toBeUndefined();
       const other: Lead = read("orchestration_leads", "other");
       expect(other.reportDeliveries?.map(({ reportId }) => reportId)).toEqual(["unrelated"]);
       expect(other.providerParkedReports).toMatchObject([

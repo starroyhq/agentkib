@@ -70,51 +70,84 @@ const notices = () =>
     .join("\n");
 
 describe("Devin composer notices", () => {
-  it("resumes delegation from the session banner through the desktop Project Agent bridge", async () => {
-    const conversationRequest = vi.fn().mockResolvedValue({
-      status: 404,
-      body: { error: "not_found", controlOutcome: "not-dispatched" },
-    });
-    const projectAgentRequest = vi.fn(async ({ operation }) => ({
-      lead: {
-        sessionId: "s",
-        paused: operation === "lead-status",
-        reason: operation === "lead-status" ? "user-paused" : null,
-      },
-    }));
-    vi.stubGlobal("desktopConversation", { request: conversationRequest });
-    vi.stubGlobal("agentkibDesktop", { claude: { request: projectAgentRequest } });
-    const refresh = vi.fn().mockResolvedValue(undefined);
-    state.session = {
-      ...state.session,
-      client: createDesktopConversationClient(),
-      current: {
-        ...state.session.current!,
-        orchestration: { role: "lead", workers: 1, paused: true, reason: "user-paused" },
-      },
-      refresh,
-    };
+  it.each([false, true])(
+    "uses the desktop Project Agent bridge with protected resume support %s",
+    async (supported) => {
+      const conversationRequest = vi.fn().mockResolvedValue({
+        status: 404,
+        body: { error: "not_found", controlOutcome: "not-dispatched" },
+      });
+      const resumeGuard = {
+        version: 1,
+        pauseId: "7e265d9a-fc76-4cea-9144-d0ef0c09c89d",
+        context: "c".repeat(64),
+      };
+      let resumed = false;
+      const projectAgentRequest = vi.fn(async ({ operation }: { operation: string }) => {
+        if (operation === "lead-resume-if-paused") {
+          resumed = true;
+          return { resumeOutcome: "applied" };
+        }
+        expect(operation).toBe("lead-status");
+        return {
+          ...(supported && { resumeGuardVersion: 1 }),
+          lead: {
+            sessionId: "s",
+            paused: !resumed,
+            reason: resumed ? null : "user-paused",
+            ...(supported && !resumed && { resumeGuard }),
+          },
+        };
+      });
+      vi.stubGlobal("desktopConversation", { request: conversationRequest });
+      vi.stubGlobal("agentkibDesktop", { claude: { request: projectAgentRequest } });
+      const refresh = vi.fn().mockResolvedValue(undefined);
+      state.session = {
+        ...state.session,
+        client: createDesktopConversationClient(),
+        current: {
+          ...state.session.current!,
+          orchestration: { role: "lead", workers: 1, paused: true, reason: "user-paused" },
+        },
+        refresh,
+      };
 
-    render(<SessionReader />);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
-    });
+      render(<SessionReader />);
+      await act(async () => {});
+      const read = { operation: "lead-status", sessionId: "s" };
+      expect(projectAgentRequest).toHaveBeenCalledExactlyOnceWith(read);
+      if (!supported) {
+        expect(
+          screen.getByText("Update AgentKib on the host to resume delegation here."),
+        ).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+        expect(refresh).not.toHaveBeenCalled();
+        return;
+      }
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+      });
 
-    expect(projectAgentRequest).toHaveBeenCalledTimes(2);
-    expect(projectAgentRequest).toHaveBeenNthCalledWith(1, {
-      operation: "lead-status",
-      sessionId: "s",
-    });
-    expect(projectAgentRequest).toHaveBeenNthCalledWith(2, {
-      operation: "lead-resume",
-      sessionId: "s",
-    });
-    expect(conversationRequest).not.toHaveBeenCalledWith(
-      "managed/project-agent",
-      expect.anything(),
-    );
-    expect(refresh).toHaveBeenCalledExactlyOnceWith(true, true);
-  });
+      expect(projectAgentRequest.mock.calls).toEqual([
+        [read],
+        [read],
+        [
+          {
+            operation: "lead-resume-if-paused",
+            sessionId: "s",
+            expectedPauseId: resumeGuard.pauseId,
+            expectedContext: resumeGuard.context,
+          },
+        ],
+        [read],
+      ]);
+      expect(conversationRequest).not.toHaveBeenCalledWith(
+        "managed/project-agent",
+        expect.anything(),
+      );
+      expect(refresh).toHaveBeenCalledExactlyOnceWith(true, true);
+    },
+  );
 
   it.each([false, true])(
     "keeps Devin's composer usable without quota controls (%s)",

@@ -36,6 +36,8 @@ import { readControlReceipt } from "../../../packages/backend/src/control-receip
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import {
+  deleteManagedSessionRecord,
+  readManagedRecord,
   saveManagedRecord,
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
@@ -44,6 +46,7 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
+import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
@@ -72,6 +75,7 @@ async function fixture({
   lostContinuationAdd = false,
   finishContinuationImmediately = false,
   signOutOnReorder = false,
+  affiliationOwner = false,
   notify,
 }: {
   cannotReorder?: boolean;
@@ -79,6 +83,7 @@ async function fixture({
   lostContinuationAdd?: boolean;
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
+  affiliationOwner?: boolean;
   notify?: (method: string, params: unknown) => void;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
@@ -440,6 +445,13 @@ async function fixture({
   vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
   vi.spyOn(HistorySearch.prototype, "clear").mockResolvedValue();
   const boot = async () => {
+    const readDelivery = affiliationOwner ? openReadDeliveryService(data) : undefined;
+    let ownerClosed = false;
+    const closeOwner = () => {
+      if (ownerClosed) return;
+      ownerClosed = true;
+      readDelivery?.close();
+    };
     const backend = new TypeScriptBackend(
       {
         HOME: home,
@@ -457,7 +469,13 @@ async function fixture({
       notify,
     );
     let closed = false;
-    cleanups.push(() => (closed ? undefined : backend.closeAsync()));
+    cleanups.push(async () => {
+      try {
+        if (!closed) await backend.closeAsync();
+      } finally {
+        closeOwner();
+      }
+    });
     const rpc = async <T = Body>(method: string, params: Body = {}) => {
       const response = await backend.handleAsync({
         jsonrpc: "2.0",
@@ -493,10 +511,12 @@ async function fixture({
       quit: async (ticket: string, resume = true) => {
         await rpc(RUNTIME_METHODS.shutdown, { quitWork: { ticket, resume } });
         closed = true;
+        closeOwner();
       },
       update: async () => {
         await rpc(RUNTIME_METHODS.shutdown, { reason: "application-update" });
         closed = true;
+        closeOwner();
       },
     };
   };
@@ -1138,6 +1158,10 @@ describe("Codex quit continuation through the backend runtime", () => {
     "pause ABA",
     "stop policy",
     "scope ABA",
+    "managed workspace ABA",
+    "managed workspace ABA during reauthorization",
+    "managed release ABA",
+    "managed native owner disappears",
     "registration",
     "runtime",
     "caller",
@@ -1145,7 +1169,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   ] as const)(
     "rejects a guarded Lead resume after %s changes without touching the paused registry row",
     async (changed) => {
-      const f = await fixture();
+      const f = await fixture({ affiliationOwner: true });
       const { lead: sessionId, leadDevice } = await f.assignLead();
       let client = f.before;
       const owner = { sessionId, deviceId: leadDevice };
@@ -1157,7 +1181,11 @@ describe("Codex quit continuation through the backend runtime", () => {
         resumeAuthorizationExpiresAt: Date.now() + 60_000,
         resumeMayDelegateApprovals: false,
       };
-      const actor = changed === "authorization" || changed.startsWith("caller") ? paired : owner;
+      const reauthorizing = changed === "managed workspace ABA during reauthorization";
+      const actor =
+        changed === "authorization" || reauthorizing || changed.startsWith("caller")
+          ? paired
+          : owner;
       const status = () => client.session({ ...actor, operation: "lead-status" }, "claude-code");
       const pause = (input: Body = {}, subject: Body = actor) =>
         client.session({ ...subject, ...input, operation: "lead-pause" }, "claude-code");
@@ -1197,9 +1225,18 @@ describe("Codex quit continuation through the backend runtime", () => {
         const { pauseId, context } = (response.lead as Body).resumeGuard as Body;
         return { expectedPauseId: pauseId, expectedContext: context };
       };
-      if (changed === "authorization")
+      if (changed === "authorization" || reauthorizing)
         await client.session({ ...paired, operation: "lead-resume" }, "claude-code");
       await pause({ ...(changed === "stop policy" && { resumeOnMessage: true }) });
+      if (reauthorizing) {
+        await client.rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "schedule-invalidate",
+          deviceId: paired.deviceId,
+        });
+        expect(await status()).toMatchObject({
+          lead: { paused: true, reason: "authorization-changed" },
+        });
+      }
       const observed = await readGuard();
       if (changed === "authorization" || changed === "caller") {
         await client.rpc(RUNTIME_METHODS.claudeManaged, {
@@ -1225,6 +1262,51 @@ describe("Codex quit continuation through the backend runtime", () => {
             { ...owner, operation: "lead-update", scope: { maxAutoTurns } },
             "claude-code",
           );
+      } else if (
+        changed === "managed workspace ABA" ||
+        reauthorizing ||
+        changed === "managed release ABA" ||
+        changed === "managed native owner disappears"
+      ) {
+        const record = readManagedRecord(f.data, sessionId);
+        if (!record || typeof record.native_id !== "string")
+          throw new Error("Expected an unindexed Codex Lead");
+        const store = new BackendStore(join(f.data, "agentkib.db"));
+        try {
+          expect(store.sessions.get(sessionId)).toBeNull();
+          if (changed === "managed workspace ABA" || reauthorizing) {
+            const moved = f.workspace + "-moved";
+            mkdirSync(moved);
+            store.sql.run(
+              "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+              "moved",
+              moved,
+              "Temporary workspace",
+              "healthy",
+              "2026-11-20T00:00:00Z",
+            );
+            saveManagedRecord(f.data, { ...record, workspace_id: "moved", workspace: moved });
+            expect(readManagedRecord(f.data, sessionId)?.workspace_id).toBe("moved");
+            saveManagedRecord(f.data, record);
+          } else if (changed === "managed release ABA") {
+            saveManagedRecord(f.data, { ...record, released: true });
+            expect(readManagedRecord(f.data, sessionId)?.released).toBe(true);
+            saveManagedRecord(f.data, record);
+          } else {
+            const alias = "other-managed-owner";
+            saveManagedRecord(f.data, {
+              ...record,
+              id: alias,
+              native_id: record.native_id.toUpperCase(),
+            });
+            expect(readManagedRecord(f.data, alias)).toBeTruthy();
+            deleteManagedSessionRecord(f.data, alias);
+            expect(readManagedRecord(f.data, alias)).toBeNull();
+          }
+          expect(readManagedRecord(f.data, sessionId)).toEqual(record);
+        } finally {
+          store.close();
+        }
       } else if (changed === "registration") {
         await client.session({ ...owner, operation: "lead-release" }, "claude-code");
         await f.assignLead();
@@ -1235,8 +1317,9 @@ describe("Codex quit continuation through the backend runtime", () => {
       }
       const before = raw();
       const nativeRuns = [...f.nativeRuns];
+      const recover = reauthorizing ? "lead-reauthorize-if-paused" : "lead-resume-if-paused";
       const waitForRefusal = async () => {
-        if (changed !== "caller during admission") return write("lead-resume-if-paused", observed);
+        if (changed !== "caller during admission") return write(recover, observed);
         let entered!: () => void;
         let proceed!: () => void;
         const started = new Promise<void>((resolve) => (entered = resolve));
@@ -1281,10 +1364,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         expect(raw()).toEqual(before);
       }
       expect(
-        await write(
-          changed === "authorization" ? "lead-reauthorize-if-paused" : "lead-resume-if-paused",
-          fresh,
-        ),
+        await write(changed === "authorization" ? "lead-reauthorize-if-paused" : recover, fresh),
       ).toMatchObject({
         result: { resumeOutcome: "applied" },
       });
@@ -1292,7 +1372,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   );
 
   it("consumes a guarded Lead pause only once across two devices after an incidental report", async () => {
-    const f = await fixture();
+    const f = await fixture({ affiliationOwner: true });
     const lead = await f.assignLead();
     const owner = { sessionId: lead.lead, deviceId: lead.leadDevice };
     const paired = {
@@ -1379,7 +1459,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   it.each(["missing", "invalid"] as const)(
     "does not grant or recreate a %s pause observation on Lead status",
     async (damage) => {
-      const f = await fixture();
+      const f = await fixture({ affiliationOwner: true });
       const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
       const owner = { sessionId, deviceId };
       await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
@@ -1423,7 +1503,7 @@ describe("Codex quit continuation through the backend runtime", () => {
   );
 
   it("seeds a persisted pre-gate manual Lead pause only on trusted runtime startup", async () => {
-    const f = await fixture();
+    const f = await fixture({ affiliationOwner: true });
     const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
     const owner = { sessionId, deviceId };
     await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");

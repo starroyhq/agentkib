@@ -7,7 +7,7 @@ import type { WebAccessService } from "./service";
 
 export function supportsProjectAgentResumeGuard(svc: WebAccessService) {
   return (
-    !!svc.claudeSessionRequest &&
+    !!svc.options.sessionRequest &&
     svc.options.scopeRuntime?.()?.capabilities.includes(resume.runtimeCapability) === true
   );
 }

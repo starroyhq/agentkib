@@ -3,7 +3,12 @@ import {
   deferLeadReport,
   pruneUnattemptedReports,
 } from "./orchestration/lead-report-drafts";
-import { LEAD_DEFAULTS, type LeadScope } from "./orchestration/lead-scope";
+import {
+  LEAD_DEFAULTS,
+  leadResumeMembership,
+  leadResumePolicy,
+  type LeadScope,
+} from "./orchestration/lead-scope";
 export {
   LEAD_APPROVALS,
   LEAD_DEFAULTS,
@@ -313,11 +318,20 @@ export class LeadRegistry {
     private readonly recordsActivationWork = false,
   ) {}
 
-  #open() {
-    const database = openManagedLedger(this.dataDir, true)!;
-    database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
-    registerManagedRecordGuard(database);
-    return database;
+  #open(busyTimeout?: number) {
+    const database = openManagedLedger(this.dataDir, true, busyTimeout)!;
+    try {
+      database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
+      registerManagedRecordGuard(database);
+      return database;
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  }
+
+  prepareResumeWrite(): DatabaseSync {
+    return this.#open(0);
   }
 
   /** The primary runtime owns role writes and holds this admission through native deletion and cleanup. */
@@ -360,8 +374,9 @@ export class LeadRegistry {
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T; unchanged?: true } & ReportAttemptCommit,
     deletedSessionId?: string,
+    prepared?: DatabaseSync,
   ) {
-    const database = this.#open();
+    const database = prepared ?? this.#open();
     try {
       beginManagedLedgerWrite(database);
       const row = database
@@ -475,7 +490,8 @@ export class LeadRegistry {
       }
       throw error;
     } finally {
-      database.close();
+      // A rollback failure must close the write transaction before its catalog caller unfreezes.
+      if (!prepared || database.isTransaction) database.close();
     }
   }
 
@@ -560,6 +576,18 @@ export class LeadRegistry {
     return snapshot ? read(snapshot) : withManagedLedgerReader(this.dataDir, read, "no-wait");
   }
 
+  /** Future-format assignments may be preserved on disk but absent from the displayed Lead. */
+  resumeMembershipVerified(lead: Lead, database: DatabaseSync): boolean {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(lead.sessionId);
+    if (typeof row?.record !== "string") return false;
+    const { lanes } = JSON.parse(row.record) as { lanes?: unknown };
+    if (!Array.isArray(lanes)) return false;
+    const membership = leadResumeMembership(lanes);
+    return membership !== undefined && membership === leadResumeMembership(lead.lanes);
+  }
+
   /** Read-only assignment evidence for notifications on the native write path. */
   observeWorkerAssignment(sessionId: string): { lead: Lead; lane: Lane } | null {
     return withManagedLedgerReader(
@@ -631,7 +659,7 @@ export class LeadRegistry {
     return this.#listRecords().map(({ lead }) => lead);
   }
 
-  /** Startup may attest a trusted persisted pre-gate pause without updating its Lead row. */
+  // Compatibility: Trusted startup may attest a persisted Lead pause written before resume gates.
   syncMissingResumeGates(): void {
     const database = this.#open();
     try {
@@ -661,8 +689,7 @@ export class LeadRegistry {
           (lead.reason !== "user-paused" &&
             lead.reason !== REMOTE_ERROR_CODES.authorizationChanged) ||
           !Number.isFinite(Date.parse(lead.createdAt)) ||
-          !Array.isArray(lead.scope.workspaceIds) ||
-          !Array.isArray(lead.scope.policies)
+          leadResumePolicy(lead) === undefined
         )
           continue;
         writeLeadReportSubmitGate(database, id, lead, "registration");
@@ -923,13 +950,19 @@ export class LeadRegistry {
     sessionId: string,
     fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
     missingReason: string = REMOTE_ERROR_CODES.leadUnavailable,
+    prepared?: DatabaseSync,
   ): T {
-    return this.#transaction(sessionId, (lead, database) => {
-      if (!lead) throw new Error(missingReason);
-      const value = fn(lead, reportKeyWriter(database, sessionId), database);
-      lead.revision++;
-      return { lead, value };
-    });
+    return this.#transaction(
+      sessionId,
+      (lead, database) => {
+        if (!lead) throw new Error(missingReason);
+        const value = fn(lead, reportKeyWriter(database, sessionId), database);
+        lead.revision++;
+        return { lead, value };
+      },
+      undefined,
+      prepared,
+    );
   }
 
   /** An inactive or replaced report leaves the current report version untouched. */

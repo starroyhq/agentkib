@@ -4310,6 +4310,8 @@ describe("a Codex Project Agent's thread", () => {
     ["foreign-thread", true],
     ["routed effort withdrawn", false],
     ["routed service tier withdrawn", false],
+    ["routed model omitted without prior success", false],
+    ["routed model omitted with prior success", true],
     ["routed combination retained", true],
   ] as const)(
     "requires current attribution and original catalog evidence before Worker transfer (%s)",
@@ -4323,6 +4325,9 @@ describe("a Codex Project Agent's thread", () => {
       const requestId = randomUUID();
       const turnId = randomUUID();
       const otherTurn = randomUUID();
+      const firstTurn = randomUUID();
+      const firstRequestId = randomUUID();
+      const priorSuccess = scenario === "routed model omitted with prior success";
       const userMessage = (clientId: string) => ({
         id: randomUUID(),
         type: "userMessage",
@@ -4331,15 +4336,26 @@ describe("a Codex Project Agent's thread", () => {
       });
       f.intercept((method, params, server) => {
         if (method === "account/read") return account;
-        if (method === "turn/start")
+        if (method === "turn/start") {
+          const first = priorSuccess && params.clientUserMessageId === firstRequestId;
           return {
-            turn: { id: turnId, status: "inProgress", items: [userMessage(requestId)] },
+            turn: {
+              id: first ? firstTurn : turnId,
+              status: "inProgress",
+              items: [userMessage(first ? firstRequestId : requestId)],
+            },
           };
+        }
         if (method === "turn/interrupt") {
           server.complete({ id: params.turnId, status: "interrupted" });
           return {};
         }
       });
+      if (priorSuccess) {
+        expect(await f.send({ requestId: firstRequestId })).toMatchObject({ accepted: true });
+        f.servers.at(-1)!.complete({ id: firstTurn, status: "completed" });
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
       expect(await f.send({ requestId })).toMatchObject({ accepted: true });
       const { call, deviceId, lead, leadId } = await workerSettingsFixture(f);
       const notifyRelatedTerminal = () =>
@@ -4373,6 +4389,7 @@ describe("a Codex Project Agent's thread", () => {
           },
         ]);
       if (scenario === "routed service tier withdrawn") f.setModels([listedCodexModel("model-a")]);
+      if (scenario.startsWith("routed model omitted")) f.setModels([listedCodexModel("model-b")]);
       if (scenario.startsWith("routed")) {
         const settings = await call("worker_settings");
         expect(settings).toMatchObject({

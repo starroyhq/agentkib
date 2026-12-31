@@ -27,6 +27,7 @@ export function queuePauseReason(
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
   if (!schedule?.paused && !queuePaused) return undefined;
 
+  // Compatibility: Older queue responses omit the top-level pause reason.
   const queueReason = queuePaused && queue?.sessionId === sessionId ? queue.reason : undefined;
   const manual = (reason?: string | null) =>
     reason === "user-paused" || (reason === "cancelled" && personStopPausesQueue);
@@ -37,6 +38,8 @@ export function queuePauseReason(
     queueReason;
   if (manual(reason)) return "manual";
   switch (reason) {
+    case "restart-confirmation-required":
+      return "restart";
     case "usage-limit":
       return "quota";
     case "authorization-changed":
@@ -51,6 +54,8 @@ export function queuePauseReason(
       return "unverified";
   }
 }
+
+export type QueueResumeIntent = "manual" | "restart";
 
 const resumeRefusals = {
   stale_state: "stale",

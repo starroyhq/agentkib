@@ -30,6 +30,7 @@ import {
   canDeleteOwnerWait,
   codexPermission,
   isCodexMode,
+  publicQueuePauseReason,
   queueEntryText,
   type QueueEntry,
 } from "../session-capability-projection";
@@ -504,10 +505,7 @@ export function matchSessionRead(
         const entries = result.data ?? [];
         const paused = snapshotField(result, "paused") === true;
         const requiresResume = snapshotField(result, "requiresResume") === true;
-        const reason = snapshotField(result, "reason");
-        // The published paired queue view exposes semantic reasons only.
-        const pauseReason =
-          !lan && (paused || requiresResume) ? publicQueuePauseReason(reason) : undefined;
+        const pauseReason = lan ? undefined : publicQueuePauseReason(result);
 
         return await deliverSessionJson(
           svc,
@@ -903,19 +901,4 @@ export function matchSessionRead(
           : withoutClaudeUpdateSummaries(result),
       );
     };
-}
-
-function publicQueuePauseReason(reason: unknown) {
-  switch (reason) {
-    case "user-paused":
-    case "cancelled":
-    case "usage-limit":
-    case "authorization-changed":
-    case "authorization-revoked":
-    case "authorization-ended":
-    case "control-outcome-unconfirmed":
-    case "scheduled-input-unconfirmed":
-    case "scheduled-outcome-unknown":
-      return reason;
-  }
 }

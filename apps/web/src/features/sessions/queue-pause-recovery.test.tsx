@@ -13,6 +13,7 @@ import {
   type Live,
   type SessionCapabilities,
 } from "@agentkib/web-client";
+import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { CodexHostQueue } from "../../../../../packages/backend/src/agents/codex/codex-host-queue";
 import { LeadReportUsageLimit } from "../../../../../packages/backend/src/message-lead-reports";
 import { projectCatalogRoles } from "../../../../../packages/backend/src/orchestration-notifications";
@@ -193,7 +194,7 @@ async function mountReader(
     </SessionProvider>,
   );
   await view().findByText("Saved history");
-  return { writes, readBack };
+  return { client, writes, readBack };
 }
 
 async function tempDirectory() {
@@ -204,6 +205,7 @@ async function tempDirectory() {
 
 it.each([
   ["manual", "1 Worker reports waiting for delivery"],
+  ["revoked-after-catalog", "1 Worker reports waiting for delivery"],
   ["quota", "16 Worker reports waiting for delivery"],
   ["authorization", "16 Worker reports waiting for delivery"],
   ["partial", "Pending Worker report count unavailable"],
@@ -256,7 +258,7 @@ it.each([
     service.designate({ ...owner, scope: { maxAutoTurns: mode === "turn" ? 2 : 25 } });
     for (const worker of hasQuota ? workerIds : workerIds.slice(0, 1))
       await service.assignWorkers({ ...owner, workers: [worker] });
-    if (mode === "manual" || mode === "zero") service.pause(id);
+    if (mode === "manual" || mode === "revoked-after-catalog" || mode === "zero") service.pause(id);
     if (mode === "turn") service.pause(id, "auto-turn-limit");
     if (mode === "runaway") {
       for (let turn = 0; turn < 30; turn++) expect(service.leadSelfTurn(id)).toBe(true);
@@ -281,9 +283,11 @@ it.each([
       if (mode === "authorization") service.invalidateDevice(deviceId);
     }
     const catalog = () => projectCatalogRoles([row("claude-code")], service).sessions;
+    const observedStatus = vi.fn();
     const { writes } = await mountReader(live, catalog, async (path, input) => {
-      if (path === "managed/project-agent" && input && "operation" in Object(input)) {
-        service.resume(id, deviceId);
+      if (path === "managed/project-agent") {
+        if (input && "operation" in Object(input)) service.resume(id, deviceId);
+        else observedStatus(service.status(id)?.reason);
         return { lead: service.status(id), capable: true };
       }
       return { available: false, data: [] };
@@ -304,6 +308,16 @@ it.each([
         operation: "resume",
       });
       expect(service.status(id)?.paused).toBe(false);
+    } else if (mode === "revoked-after-catalog") {
+      expect(resume).toBeEnabled();
+      service.invalidateDevice(deviceId);
+      expect(service.status(id)?.reason).toBe("authorization-changed");
+      await act(async () => fireEvent.click(resume!));
+      expect(writes).not.toHaveBeenCalled();
+      expect(observedStatus).toHaveBeenCalledWith("authorization-changed");
+      expect(service.status(id)?.reason).toBe("authorization-changed");
+      expect(await view().findByText(/device’s access changed/i)).toBeVisible();
+      expect(view().queryByRole("button", { name: "Resume delegation" })).toBeNull();
     } else if (mode !== "zero") {
       if (resume) await act(async () => fireEvent.click(resume));
       expect(writes).not.toHaveBeenCalled();
@@ -471,10 +485,16 @@ it.each([
 it.each([
   "manual",
   "person stop",
+  "restart confirmation",
+  "restart authorization changed",
   "quota before write",
   "wrong session before write",
   "unpaused on recheck",
   "failed authorization recheck",
+  "authorization receipt",
+  "wrong authorization receipt",
+  "replaced runtime authorization receipt",
+  "preflight found the pause ended",
   "new turn",
   "original turn",
 ] as const)("uses current host queue evidence for %s through the paired reader", async (mode) => {
@@ -512,6 +532,9 @@ it.each([
   if (mode === "person stop" || mode === "quota before write") {
     host.serial.stopUserQueue(id);
     expect(host.serial.list(id).reason).toBe("cancelled");
+  } else if (mode.startsWith("restart ")) {
+    host.serial.invalidate(deviceId, true);
+    expect(host.serial.list(id).reason).toBe("restart-confirmation-required");
   } else await control("queue-pause");
   if (mode === "original turn") {
     live.status = "running";
@@ -522,6 +545,9 @@ it.each([
   let wrongSession = false;
   let failedRead = false;
   let dispatched = false;
+  let resumeRequest: string | undefined;
+  let authorizeResume = false;
+  const receiptReads = vi.fn<(requestId: string) => void>();
   const capabilities = (): SessionCapabilities => ({
     sessionId: id,
     status: live.status,
@@ -532,10 +558,24 @@ it.each([
       ...(mode === "original turn" && { "stop-pauses-queue": { available: false } }),
     },
   });
-  const { writes, readBack } = await mountReader(
+  const { client, writes, readBack } = await mountReader(
     live,
     () => [row("codex")],
     async (path, payload) => {
+      if (path === `requests/${resumeRequest}` && resumeRequest) {
+        receiptReads(resumeRequest);
+        return {
+          found: true,
+          requestId: mode === "wrong authorization receipt" ? "old-request" : resumeRequest,
+          sessionId: id,
+          operation: "queue-resume",
+          runtimeBootId:
+            mode === "replaced runtime authorization receipt" ? "old-runtime" : runtimeBootId,
+          completionObserved: false,
+          status: "not-dispatched",
+          ack: { accepted: false, reason: "authorization-changed" },
+        };
+      }
       if (path.endsWith("/queue")) {
         if (failedRead) throw decodeApiError(403, { error: "workspace_not_authorized" }, path);
         const queue = await host
@@ -554,7 +594,10 @@ it.each([
         path === "managed/action" &&
         (payload as { operation?: string })?.operation === "queue-resume"
       ) {
-        if (mode === "unpaused on recheck" || mode === "failed authorization recheck") {
+        if (
+          !authorizeResume &&
+          (mode === "unpaused on recheck" || mode === "failed authorization recheck")
+        ) {
           throw decodeApiError(
             409,
             {
@@ -564,6 +607,11 @@ it.each([
             },
             path,
           );
+        }
+        if (mode.endsWith("authorization receipt")) {
+          expect(payload).toMatchObject({ sessionId: id, requestId: expect.any(String) });
+          resumeRequest = (payload as { requestId: string }).requestId;
+          throw new TypeError("Response lost");
         }
         const submitted = payload as Record<string, unknown>;
         expect(submitted.sessionId).toBe(id);
@@ -587,23 +635,57 @@ it.each([
     { capabilities },
   );
 
-  const resume = await view().findByRole("button", { name: /^Resume(?: queue)?$/ });
+  const restart = mode.startsWith("restart ");
+  if (restart) expect(view().queryByRole("button", { name: /^Resume(?: queue)?$/ })).toBeNull();
+  const resume = await view().findByRole("button", {
+    name: restart ? "Confirm and resume queue" : /^Resume(?: queue)?$/,
+  });
   if (mode !== "original turn") expect(live.schedule).toBeUndefined();
   expect(capabilities().schedule).toBeUndefined();
   quota = mode === "quota before write";
   wrongSession = mode === "wrong session before write";
+  if (mode === "restart authorization changed") host.serial.invalidate(deviceId);
+  if (mode === "preflight found the pause ended") await control("queue-resume");
   await act(async () => fireEvent.click(resume));
   const waitingLabel = "Queue resumed · Waiting for the current turn";
-  if (quota || wrongSession) {
+  if (quota || wrongSession || mode === "restart authorization changed") {
     expect(await view().findByText("Session state changed. Read it again.")).toBeVisible();
     expect(writes).not.toHaveBeenCalled();
     expect(host.serial.list(id).paused).toBe(true);
     return;
   }
+  if (mode === "preflight found the pause ended") {
+    const check = await view().findByRole("button", { name: "Check" });
+    readBack.mockClear();
+    await act(async () => fireEvent.click(check));
+    expect(readBack).toHaveBeenCalledWith("codex/queue");
+    expect(view().getByText("Session state changed. Read it again.")).toBeVisible();
+    expect(writes).not.toHaveBeenCalled();
+    return;
+  }
   expect(writes).toHaveBeenCalledOnce();
   expect(writes.mock.calls[0]?.[1]).toMatchObject({ operation: "queue-resume", sessionId: id });
-  if (mode === "unpaused on recheck" || mode === "failed authorization recheck") {
+  if (mode.endsWith("authorization receipt")) {
+    expect(receiptReads).toHaveBeenCalledWith(resumeRequest);
+    if (mode === "authorization receipt") {
+      expect(await view().findByRole("button", { name: "Recheck authorization" })).toBeVisible();
+    } else {
+      expect(view().queryByRole("button", { name: "Recheck authorization" })).toBeNull();
+    }
+    for (const button of view().queryAllByRole("button", { name: /^Resume(?: queue)?$/ })) {
+      await act(async () => fireEvent.click(button));
+    }
+    expect(writes).toHaveBeenCalledOnce();
+  } else if (mode === "unpaused on recheck" || mode === "failed authorization recheck") {
     const recheck = await view().findByRole("button", { name: "Recheck authorization" });
+    // A refresh that still observes the old manual pause cannot authorize another resume.
+    readBack.mockClear();
+    await act(async () => fireEvent.click(recheck));
+    expect(readBack).toHaveBeenCalledWith("codex/queue");
+    for (const button of view().queryAllByRole("button", { name: /^Resume(?: queue)?$/ })) {
+      await act(async () => fireEvent.click(button));
+    }
+    expect(writes).toHaveBeenCalledOnce();
     if (mode === "unpaused on recheck") {
       await control("queue-resume");
       live.revision++;
@@ -615,6 +697,15 @@ it.each([
     expect(readBack).toHaveBeenCalledWith("codex/queue");
     expect(!!view().queryByText("Authorization required")).toBe(failedRead);
     expect(writes).toHaveBeenCalledOnce();
+    if (!failedRead) {
+      authorizeResume = true;
+      await control("queue-pause");
+      await act(async () => publishSessionInvalidation(client, id, ["queue", "capabilities"]));
+      const afterRecovery = await view().findByRole("button", { name: "Resume queue" });
+      await act(async () => fireEvent.click(afterRecovery));
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect(host.serial.list(id).paused).toBe(false);
+    }
   } else {
     expect(host.serial.list(id).paused).toBe(false);
     if (mode === "original turn") expect(await view().findByText(waitingLabel)).toBeVisible();

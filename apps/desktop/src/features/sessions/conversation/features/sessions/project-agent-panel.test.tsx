@@ -450,6 +450,38 @@ it.each([
   },
 );
 
+it.each([false, true])(
+  "retires ordinary resume when authorization changes under a %s compact panel",
+  async (compactDrawerMode) => {
+    request
+      .mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }))
+      .mockResolvedValueOnce(agent({ paused: true, reason: "authorization-changed" }));
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    const resume = await screen.findByRole("button", { name: "Resume delegation" });
+    await userEvent.click(resume);
+    expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+      "lead-status",
+      "lead-status",
+    ]);
+    expect(await screen.findByText(/access changed/i)).toBeVisible();
+    expect(screen.getByText(/Delegation state changed/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+  },
+);
+
+it("keeps a stale resume notice visible when the former Lead is no longer assigned", async () => {
+  request
+    .mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }))
+    .mockResolvedValueOnce({ lead: null });
+  render(<DesktopPanel compactDrawerMode />);
+  await userEvent.click(await screen.findByRole("button", { name: "Resume delegation" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Delegation state changed");
+  expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+    "lead-status",
+    "lead-status",
+  ]);
+});
+
 it("binds desktop designation to the scope that was previewed and does not offer it on Web", async () => {
   const status = {
     lead: null,
@@ -1639,7 +1671,9 @@ describe("Project Agent panel on desktop", () => {
       });
       expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
       expect(screen.getByText("Delegation is paused.")).toBeInTheDocument();
-      request.mockResolvedValueOnce(agent());
+      request
+        .mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }))
+        .mockResolvedValueOnce(agent());
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
       });
@@ -2422,7 +2456,7 @@ describe("Project Agent panel on Web", () => {
   });
 
   it("renders the resume button label centered without an empty spinner slot until busy", async () => {
-    projectAgent.mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }));
+    projectAgent.mockResolvedValue(agent({ paused: true, reason: "user-paused" }));
     render(<WebPanel device={full} />);
     const resume = await screen.findByRole("button", { name: "Resume delegation" });
     expect(resume).toHaveAttribute("aria-busy", "false");

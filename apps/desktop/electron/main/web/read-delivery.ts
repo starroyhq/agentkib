@@ -311,7 +311,8 @@ export class SessionReadDelivery {
         this.candidates.set(target.role, {
           candidate: { ...candidate, deleteProof },
           target,
-          value,
+          // Keep the observed queue header even if a later projection edits its input.
+          value: target.role === "queue" ? { ...value } : value,
         });
         ownedCandidate = undefined;
       }
@@ -408,7 +409,7 @@ export class SessionReadDelivery {
           JSON.parse(reply.json),
           primary.value,
           primary.candidate.source,
-          primary.target.sessionId,
+          primary.target,
           deleteProofRequired ? primary.candidate.deleteProof : undefined,
         );
         if (!projection.disclosureSafe)

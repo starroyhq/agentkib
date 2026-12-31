@@ -1,5 +1,10 @@
 import { queueActionRead } from "./queue-write-grant";
-import { observeQueueResume, type QueueResumeObservation } from "./queue-resume-feedback";
+import {
+  observeQueueResume,
+  rememberQueueResumeHold,
+  useQueueResumeHolds,
+  type QueueResumeObservation,
+} from "./queue-resume-feedback";
 import {
   useCallback,
   useEffect,
@@ -82,16 +87,24 @@ export type SessionControlNotice = {
 };
 
 export function useSessionControlNotice(
+  client: WebClient,
+  selected: string,
   setConnectionNotice: Dispatch<SetStateAction<SessionControlNotice>>,
   retryAction: { clear(): void },
 ) {
-  return useCallback(
+  const { clearResumeHold, queueResumeHold, blocksQueueResume } = useQueueResumeHolds(
+    client,
+    selected,
+  );
+  const setNotice = useCallback(
     (
       notice?: ControlNotice,
       reason?: NotDispatchedReason,
       source?: PendingControl["kind"],
       queueResumeObservation?: QueueResumeObservation,
     ) => {
+      if (notice === "notDispatched")
+        rememberQueueResumeHold(client, queueResumeObservation, reason);
       if (notice !== "notDispatched") retryAction.clear();
       setConnectionNotice((value) => ({
         ...value,
@@ -101,14 +114,24 @@ export function useSessionControlNotice(
         queueResumeObservation,
       }));
     },
-    [retryAction, setConnectionNotice],
+    [client, retryAction, setConnectionNotice],
   );
+  const clearQueueResumeNotice = useCallback(
+    (observation: QueueResumeObservation) => {
+      clearResumeHold(observation);
+      setConnectionNotice((previous) =>
+        previous.queueResumeObservation === observation ? { online: previous.online } : previous,
+      );
+    },
+    [clearResumeHold, setConnectionNotice],
+  );
+  return { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume };
 }
 
 export function createActionNotice(
-  setNotice: ReturnType<typeof useSessionControlNotice>,
+  setNotice: ReturnType<typeof useSessionControlNotice>["setNotice"],
   action: PendingControl["kind"],
-  request: () => string,
+  requestId: string,
   access: Parameters<typeof observeQueueResume>[1],
   live: Parameters<typeof observeQueueResume>[2],
   fields: Parameters<typeof queueActionRead>[0],
@@ -122,22 +145,9 @@ export function createActionNotice(
       reason,
       action,
       action === "queue-resume" && state !== "uncertain"
-        ? observeQueueResume(request(), access, live, queueActionRead(fields)?.queue)
+        ? observeQueueResume(requestId, access, live, queueActionRead(fields)?.queue)
         : undefined,
     );
-}
-
-export function useClearQueueResumeNotice(
-  setNotice: Dispatch<SetStateAction<SessionControlNotice>>,
-) {
-  return useCallback(
-    (observation: QueueResumeObservation) => {
-      setNotice((previous) =>
-        previous.queueResumeObservation === observation ? { online: previous.online } : previous,
-      );
-    },
-    [setNotice],
-  );
 }
 
 export type SessionWriteRefusal = {

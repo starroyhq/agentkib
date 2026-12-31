@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
+import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import type { HostSessionRequest } from "../electron/main/web/service";
 import { fixture, nativeId } from "./fixtures/codex-auto-continue";
@@ -23,7 +24,7 @@ const nativeRows = Array.from({ length: 100 }, (_, n) => ({
 describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
   "Codex hosted queue size over %s",
   (transport) => {
-    it.each(["paused-empty", "paused-with-item"] as const)(
+    it.each(["paused-empty", "paused-with-item", "paused-after-person-stop"] as const)(
       "preserves native oversize with %s hosted queue",
       async (hostState) => {
         const f = fixture();
@@ -32,7 +33,29 @@ describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
         const queued = await f.send({ operation: "queue-add", text: "Paused fixture item" });
         expect(queued).toMatchObject({ accepted: true });
         const { id: hostItem } = queued.queuedSubmission as { id: string };
-        expect(await f.send({ operation: "queue-pause" })).toMatchObject({ accepted: true });
+        let expectedReason = "user-paused";
+        if (hostState === "paused-after-person-stop") {
+          const live = await f.live();
+          const stop = {
+            operation: "stop",
+            sessionId: f.summary.id,
+            requestId: randomUUID(),
+            deviceId: "fixture",
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+            turnId: live.turnId,
+          };
+          f.intercept((method) => (method === "turn/interrupt" ? {} : undefined));
+          expect(await withPersonStop(stop, () => f.web.managedControl(stop))).toMatchObject({
+            accepted: true,
+          });
+          f.servers.at(-1)!.complete({ status: "interrupted" });
+          expect(await f.live()).toMatchObject({ status: "idle" });
+          expectedReason = "cancelled";
+        } else {
+          expect(await f.send({ operation: "queue-pause" })).toMatchObject({ accepted: true });
+        }
         if (hostState === "paused-empty")
           expect(
             await f.send({ operation: "queue-delete", queuedSubmissionId: hostItem }),
@@ -118,6 +141,8 @@ describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
               status: 200,
               body: {
                 paused: true,
+                requiresResume: true,
+                reason: expectedReason,
                 data: nativeRows.map(({ id }) => expect.objectContaining({ id })),
               },
             });
@@ -126,7 +151,7 @@ describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
             const beforePartial = f.methods.length;
             expect(await read(path)).toMatchObject({
               status: 200,
-              body: { paused: true, data: hostRows },
+              body: { paused: true, requiresResume: true, reason: expectedReason, data: hostRows },
             });
             expect(f.methods.slice(beforePartial)).toEqual(["thread/queue/list", "thread/read"]);
 
@@ -134,7 +159,7 @@ describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
             const beforeEmpty = f.methods.length;
             expect(await read(path)).toMatchObject({
               status: 200,
-              body: { paused: true, data: hostRows },
+              body: { paused: true, requiresResume: true, reason: expectedReason, data: hostRows },
             });
             expect(f.methods.slice(beforeEmpty)).toEqual(["thread/queue/list"]);
 
@@ -143,6 +168,8 @@ describe.each(["desktop direct", "paired HTTP", "paired WebSocket"] as const)(
               status: 200,
               body: {
                 paused: true,
+                requiresResume: true,
+                reason: expectedReason,
                 data: [expect.objectContaining({ id: nativeRows[0].id }), ...hostRows],
               },
             });

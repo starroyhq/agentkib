@@ -590,7 +590,7 @@ export function dispatchSessionAction(
   return client.sessionAction(action, body, managed);
 }
 
-export async function readPendingControlReceipt(client: WebClient, entry: SessionControlPending) {
+export async function readPendingControlReceipt(client: WebClient, entry: PendingControl) {
   const receipt = await client.receipt(entry.requestId).catch((error: unknown) => {
     // Access loss is a session error. An unavailable settings receipt can be read again.
     if (
@@ -601,6 +601,17 @@ export async function readPendingControlReceipt(client: WebClient, entry: Sessio
     return undefined;
   });
   if (!receipt?.found) return;
+  if (
+    entry.kind === "queue-resume" &&
+    receipt.recovery === undefined &&
+    ((entry.runtimeBootId &&
+      receipt.runtimeBootId &&
+      entry.runtimeBootId !== receipt.runtimeBootId) ||
+      (entry.workspaceId && receipt.workspaceId && entry.workspaceId !== receipt.workspaceId) ||
+      (receipt.ack?.requestId && receipt.ack.requestId !== entry.requestId) ||
+      (receipt.ack?.sessionId && receipt.ack.sessionId !== entry.sessionId))
+  )
+    return;
   if (settledReceipt(receipt, entry)) return receipt;
   // Retirement releases this client's fence but does not establish what the command did.
   if (

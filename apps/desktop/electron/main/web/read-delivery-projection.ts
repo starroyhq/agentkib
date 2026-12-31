@@ -1,16 +1,26 @@
 import type {
   ReadDeliveryDeleteProof,
+  ReadDeliveryRole,
   ReadDeliverySource,
+  ReadDeliveryTarget,
 } from "@agentkib/backend/read-delivery-ipc";
 import type { ProtectedDeliveryAdmission } from "./protected-delivery-admission";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
+  publicQueuePauseReason,
   queueEntryHasAttachments,
   queueEntryText,
   type QueueEntry,
 } from "./session-capability-projection";
 
-const listKeys = new Set(["sessionId", "data", "paused", "requiresResume", "unconfirmedItemIds"]);
+const listKeys = new Set([
+  "sessionId",
+  "data",
+  "paused",
+  "requiresResume",
+  "reason",
+  "unconfirmedItemIds",
+]);
 const rowKeys = new Set([
   "id",
   "status",
@@ -115,12 +125,18 @@ function publicQueueRow(value: unknown): boolean {
   );
 }
 
-function publicList(value: Record<string, unknown>, rows: readonly unknown[]): boolean {
+function publicList(
+  value: Record<string, unknown>,
+  rows: readonly unknown[],
+  role: ReadDeliveryRole,
+): boolean {
   return (
     allowedFields(value, listKeys) &&
     opaque(value.sessionId) &&
     optionBoolean(value.paused) &&
     optionBoolean(value.requiresResume) &&
+    (value.reason === undefined ||
+      (role === "queue" && value.reason === publicQueuePauseReason(value))) &&
     (value.unconfirmedItemIds === undefined ||
       (Array.isArray(value.unconfirmedItemIds) && value.unconfirmedItemIds.every(opaque))) &&
     rows.every(publicQueueRow)
@@ -198,7 +214,7 @@ export function proveReadProjection(
   projected: unknown,
   observed: unknown,
   source: ReadDeliverySource | undefined,
-  sessionId: string,
+  target: Pick<ReadDeliveryTarget, "sessionId" | "role">,
   deleteProof?: ReadDeliveryDeleteProof,
 ): ProjectionProof {
   const view = record(projected) ?? {};
@@ -237,7 +253,8 @@ export function proveReadProjection(
       (!Array.isArray(view.unconfirmedItemIds) ||
         view.unconfirmedItemIds.every((id) => unconfirmed.has(id))) &&
       (view.paused !== true || original.paused === true) &&
-      (view.requiresResume !== true || original.requiresResume === true));
+      (view.requiresResume !== true || original.requiresResume === true) &&
+      view.reason === (target.role === "queue" ? publicQueuePauseReason(original) : undefined));
   const validCapabilities =
     !features ||
     (!!sourceFeatures &&
@@ -274,10 +291,10 @@ export function proveReadProjection(
 
   return {
     claims,
-    projectionConsistent: view.sessionId === sessionId && validList && validCapabilities,
+    projectionConsistent: view.sessionId === target.sessionId && validList && validCapabilities,
     disclosureSafe:
       !!(rows || features) &&
-      (!rows || publicList(view, rows)) &&
+      (!rows || publicList(view, rows, target.role)) &&
       (!features || publicCapabilities(view, features)),
   };
 }

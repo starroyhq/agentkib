@@ -67,7 +67,6 @@ import {
   clearSessionDegradationScope,
   sessionDegradationMemory,
   createActionNotice,
-  useClearQueueResumeNotice,
   useSessionControlNotice,
   type SessionControlNotice,
   useSessionDegradationEvidence,
@@ -104,6 +103,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  pendingSessionAction,
   type PendingControl,
 } from "./pending-controls";
 import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
@@ -137,6 +137,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
+import { recordQueueResumeReceipt } from "./queue-resume-feedback";
 import * as stopAdmissionModel from "./session-send-admission";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import {
@@ -465,8 +466,8 @@ export function useSessionController<Words extends ControllerWords>(
     retention,
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const setNotice = useSessionControlNotice(setConnectionNotice, retryAction);
-  const clearQueueResumeNotice = useClearQueueResumeNotice(setConnectionNotice);
+  const { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume } =
+    useSessionControlNotice(client, selected, setConnectionNotice, retryAction);
 
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
@@ -667,9 +668,11 @@ export function useSessionController<Words extends ControllerWords>(
     );
   }, []);
   const blocksOutcome = (id: string, action: PendingControl["kind"]) =>
-    action === "send" &&
-    turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
-    hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
+    action === "queue-resume"
+      ? blocksQueueResume(id, durablePending.current)
+      : action === "send" &&
+        turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
+        hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
   const isSettingsWriteActive = useCallback(
     (id: string) => {
       const active = settingsInFlight.current;
@@ -1065,6 +1068,10 @@ export function useSessionController<Words extends ControllerWords>(
               entry.kind === "stop" && entry.sessionId
                 ? stopAdmission.refuse(entry.sessionId, entry.requestId)
                 : draft?.onRefused?.();
+            const queueResume = recordQueueResumeReceipt(client, entry, result, {
+              access: accessRef.current,
+              live: liveValue.current,
+            });
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1097,7 +1104,12 @@ export function useSessionController<Words extends ControllerWords>(
                 draft,
                 messageValue.current,
               );
-              setNotice(presentation.notice, reason, presentation.source);
+              setNotice(
+                presentation.notice,
+                queueResume?.reason ?? reason,
+                presentation.source,
+                queueResume?.observation,
+              );
               if (presentation.clearDraft) setMessage("");
               else if (presentation.restored !== undefined) setMessage(presentation.restored);
               if (result.status === "accepted") receipt.current = presentation.receipt;
@@ -2244,14 +2256,7 @@ export function useSessionController<Words extends ControllerWords>(
       session,
       liveValue,
     ]);
-    const reportAction = createActionNotice(
-      setNotice,
-      action,
-      () => requestId,
-      access,
-      live,
-      fields,
-    );
+    const reportAction = createActionNotice(setNotice, action, requestId, access, live, fields);
     if (
       action === "queue-resume" &&
       !(await confirmQueueResume({
@@ -2468,7 +2473,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-        rememberPending(scope, { requestId, sessionId: id, kind: action });
+        rememberPending(scope, pendingSessionAction(action, requestId, id, live));
         if (isSessionInputControl(action))
           keepActionOutcomeDraft(id, requestId, scope, fields, draftItems);
         durablePending.current = readPending(scope);
@@ -2491,6 +2496,8 @@ export function useSessionController<Words extends ControllerWords>(
         catalogSessions,
         sessionControlRefusalReason,
         () => {
+          if (action === "queue-resume" && !queueWriteAllowed(action, fields, id, client))
+            throw new ApiError(409, "stale_state", "not-dispatched");
           dispatchedToHost = true;
           return perform(body);
         },
@@ -2909,6 +2916,7 @@ export function useSessionController<Words extends ControllerWords>(
     noticeReason,
     noticeSource,
     queueResumeObservation: connectionNotice.queueResumeObservation,
+    queueResumeHold,
     clearQueueResumeNotice,
     code,
     setCode,

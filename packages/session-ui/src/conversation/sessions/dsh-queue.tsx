@@ -488,9 +488,11 @@ export function SessionSendQueue({
     live,
     capabilities,
     queue,
-    queueActionAllowed: stopPausesQueue
-      ? queueResumeAccessGranted(panel, access)
-      : queueActionGranted(panel, "resume", access),
+    queueActionAllowed:
+      !blocksOutcome?.("queue-resume") &&
+      (stopPausesQueue
+        ? queueResumeAccessGranted(panel, access)
+        : queueActionGranted(panel, "resume", access)),
     readError: !queueWrite,
     requireExperimental: stopPausesQueue,
   });

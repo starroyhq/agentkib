@@ -168,6 +168,7 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
     ...state,
     access: {
       ...state.access!,
+      status: "approved",
       device: {
         id: "browser",
         name: "Browser",
@@ -177,7 +178,10 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
         advancedControl: true,
       },
     },
-    client: { manageProjectAgent },
+    client: {
+      manageProjectAgent,
+      projectAgent: vi.fn(async (sessionId) => ({ lead: { ...paused, sessionId } })),
+    },
     refresh: vi.fn(async () => undefined),
   } as unknown as Session;
   const select = (id: string) =>
@@ -190,7 +194,7 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
   state = select("a");
   const view = reader();
   const resume = () => screen.getByRole("button", { name: /Resume delegation|恢复委派/ });
-  fireEvent.click(resume());
+  await act(async () => fireEvent.click(resume()));
   expect(manageProjectAgent).toHaveBeenCalledWith({ sessionId: "a", operation: "resume" });
 
   // A's request is still in flight: B's resume is not busy.
@@ -278,6 +282,45 @@ it.each(["send", "advancedControl"] as const)(
     expect(screen.getByRole("button", { name: "Resume delegation" })).toBeDisabled();
   },
 );
+
+it("discards a pending resume check after the session changes and returns", async () => {
+  const pause = { role: "lead", workers: 1, paused: true, reason: "user-paused" } as const;
+  const request = Promise.withResolvers<unknown>();
+  const projectAgent = vi.fn(() => request.promise);
+  const manageProjectAgent = vi.fn();
+  const base = {
+    ...state,
+    access: {
+      ...state.access!,
+      status: "approved",
+      device: {
+        id: "browser",
+        accessMode: "full",
+        send: true,
+        manage: true,
+        advancedControl: true,
+      },
+    },
+    client: { projectAgent, manageProjectAgent },
+    refresh: vi.fn(),
+  } as unknown as Session;
+  const select = (id: string): Session => ({
+    ...base,
+    selected: id,
+    current: { ...base.current!, id, orchestration: pause },
+  });
+  state = select("before");
+  const view = reader();
+  fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+  expect(projectAgent).toHaveBeenCalledExactlyOnceWith("before");
+  state = select("away");
+  view.update();
+  state = select("before");
+  view.update();
+  await act(async () => request.resolve({ lead: { ...pause, sessionId: "before" } }));
+  expect(manageProjectAgent).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
+});
 
 it("shows the return-to-bottom control on Web before new output arrives", () => {
   const view = reader();

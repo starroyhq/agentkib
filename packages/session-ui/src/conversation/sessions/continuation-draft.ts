@@ -1,4 +1,7 @@
-import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import {
+  sessionContinuationRegistration,
+  tracksContinuationOccupancy,
+} from "../../agents/session-continuation";
 import type { SessionRefresh } from "../../session-read-retry";
 import type { SessionMutation } from "../../session-control";
 import type {
@@ -183,12 +186,7 @@ export function useContinuationOccupancy({
     if (
       !online ||
       live?.sessionId !== selected ||
-      ![
-        "codex-owner-busy",
-        "claude-owner-busy",
-        "claude-background-session-running",
-        "owner-opened-elsewhere",
-      ].includes(live.ownershipReason || live.reason || "")
+      !tracksContinuationOccupancy(live.ownershipReason || live.reason)
     )
       return;
     const timer = setInterval(() => void checkContinuation(), 4000);

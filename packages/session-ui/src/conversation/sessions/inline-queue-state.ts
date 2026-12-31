@@ -11,12 +11,13 @@ import {
 } from "@agentkib/web-client";
 import {
   canReadSessionQueue,
+  hasPersonStopQueueEvidence,
   queueItemOutstanding,
   queueResumeAccessGranted,
   type registeredSessionQueue,
 } from "../../agents/session-queue";
 
-import { queuePauseReason } from "./queue-pause-recovery";
+import { queuePauseReason, type QueueResumeIntent } from "./queue-pause-recovery";
 
 /** A live end-of-pause supersedes any retained capability projection. */
 export function latestSessionSchedule(
@@ -91,6 +92,7 @@ export interface QueueResumableInput {
   readError?: boolean;
   /** Require `access.experimentalEnabled === true` (false keeps older-host disabled UI intact). */
   requireExperimental?: boolean;
+  intent?: QueueResumeIntent;
 }
 
 /** Queue read errors that will not clear on retry (`409 queue_too_large`, `401`, `403`). */
@@ -123,13 +125,10 @@ export function personStoppedQueue(
   capabilities?: SessionCapabilities,
 ) {
   if (!sessionStopPausesQueue(capabilities, sessionId)) return false;
-  const mode =
-    (live?.sessionId === sessionId ? live.executionMode : undefined) ?? capabilities?.executionMode;
-  // Claude also reports "cancelled" for a queue held through an upgrade.
-  return (
-    mode !== undefined &&
-    (mode !== "claude-managed" ||
-      latestSessionSchedule(sessionId, live, capabilities)?.workerQueueRequiresResume === true)
+  return hasPersonStopQueueEvidence(
+    live?.sessionId === sessionId ? live : undefined,
+    capabilities,
+    latestSessionSchedule(sessionId, live, capabilities),
   );
 }
 
@@ -147,6 +146,7 @@ export function isQueueResumable({
   queueActionAllowed = true,
   readError = false,
   requireExperimental = true,
+  intent = "manual",
 }: QueueResumableInput): boolean {
   if (readError || !queueActionAllowed) return false;
   if (
@@ -169,7 +169,7 @@ export function isQueueResumable({
       schedule,
       queue,
       personStoppedQueue(sessionId, selectedLive, capabilities),
-    ) !== "manual" ||
+    ) !== intent ||
     queueResumeWriteBlocked(
       selectedLive?.reason,
       selectedLive?.sendDisabledReason,

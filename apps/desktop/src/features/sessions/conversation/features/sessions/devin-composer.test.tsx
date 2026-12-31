@@ -75,7 +75,13 @@ describe("Devin composer notices", () => {
       status: 404,
       body: { error: "not_found", controlOutcome: "not-dispatched" },
     });
-    const projectAgentRequest = vi.fn().mockResolvedValue({ lead: { paused: false } });
+    const projectAgentRequest = vi.fn(async ({ operation }) => ({
+      lead: {
+        sessionId: "s",
+        paused: operation === "lead-status",
+        reason: operation === "lead-status" ? "user-paused" : null,
+      },
+    }));
     vi.stubGlobal("desktopConversation", { request: conversationRequest });
     vi.stubGlobal("agentkibDesktop", { claude: { request: projectAgentRequest } });
     const refresh = vi.fn().mockResolvedValue(undefined);
@@ -94,7 +100,12 @@ describe("Devin composer notices", () => {
       fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
     });
 
-    expect(projectAgentRequest).toHaveBeenCalledExactlyOnceWith({
+    expect(projectAgentRequest).toHaveBeenCalledTimes(2);
+    expect(projectAgentRequest).toHaveBeenNthCalledWith(1, {
+      operation: "lead-status",
+      sessionId: "s",
+    });
+    expect(projectAgentRequest).toHaveBeenNthCalledWith(2, {
       operation: "lead-resume",
       sessionId: "s",
     });

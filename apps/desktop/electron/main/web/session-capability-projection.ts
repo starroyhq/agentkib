@@ -49,6 +49,29 @@ export type QueueEntry = {
   queueSteerDeviceId?: string;
 };
 
+/** Publish only a registered pause reason from a paused host queue snapshot. */
+export function publicQueuePauseReason(snapshot: unknown) {
+  if (
+    snapshotField(snapshot, "paused") !== true &&
+    snapshotField(snapshot, "requiresResume") !== true
+  )
+    return;
+  const reason = snapshotField(snapshot, "reason");
+  switch (reason) {
+    case "user-paused":
+    case "cancelled":
+    case "restart-confirmation-required":
+    case "usage-limit":
+    case "authorization-changed":
+    case "authorization-revoked":
+    case "authorization-ended":
+    case "control-outcome-unconfirmed":
+    case "scheduled-input-unconfirmed":
+    case "scheduled-outcome-unknown":
+      return reason;
+  }
+}
+
 export function queueEntryHasAttachments(item: QueueEntry): boolean {
   return (
     item.hasAttachments === true ||

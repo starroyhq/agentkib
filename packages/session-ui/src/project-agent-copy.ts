@@ -45,6 +45,7 @@ export type ProjectAgentCopy = {
   detailRole: string;
   pause: string;
   resume: string;
+  resumeStateChanged: string;
   pausedBadge: string;
   reviewsTitle: string;
   reviewStatus: Record<"reviewing" | "fixing" | "waiting-limit", string>;
@@ -138,6 +139,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "职责说明",
     pause: "暂停委派",
     resume: "恢复委派",
+    resumeStateChanged: "委派状态已变化，请核对后再操作。",
     pausedBadge: "已暂停",
     reviewsTitle: "审查闭环",
     reviewStatus: { reviewing: "审查中", fixing: "修改中", "waiting-limit": "等额度" },
@@ -251,6 +253,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "職責說明",
     pause: "暫停委派",
     resume: "恢復委派",
+    resumeStateChanged: "委派狀態已變更，請核對後再操作。",
     pausedBadge: "已暫停",
     reviewsTitle: "審查閉環",
     reviewStatus: { reviewing: "審查中", fixing: "修改中", "waiting-limit": "等額度" },
@@ -366,6 +369,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "役割の説明",
     pause: "委任を一時停止",
     resume: "委任を再開",
+    resumeStateChanged: "委任の状態が変わりました。確認してから操作してください。",
     pausedBadge: "一時停止中",
     reviewsTitle: "レビューループ",
     reviewStatus: { reviewing: "レビュー中", fixing: "修正中", "waiting-limit": "上限待ち" },
@@ -486,6 +490,7 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "Role",
     pause: "Pause delegation",
     resume: "Resume delegation",
+    resumeStateChanged: "Delegation state changed. Check it before trying again.",
     pausedBadge: "Paused",
     reviewsTitle: "Review loops",
     reviewStatus: { reviewing: "Reviewing", fixing: "Fixing", "waiting-limit": "Waiting on limit" },

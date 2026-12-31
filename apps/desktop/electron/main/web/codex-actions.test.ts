@@ -319,6 +319,7 @@ it("projects queue contents without host paths", async () => {
 it.each([
   "cancelled",
   "user-paused",
+  "restart-confirmation-required",
   "usage-limit",
   "authorization-changed",
   "control-outcome-unconfirmed",

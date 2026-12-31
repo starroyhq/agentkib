@@ -824,6 +824,15 @@ export const consumerEdges = [
     projection("rejects data and fields unrelated to the observed list"),
   ),
   edge(
+    "projection.pause-reason",
+    "P",
+    [web + "read-delivery-projection.ts", 'view.reason === (target.role === "queue"'],
+    "Published pause reason from the original paused queue observation, scoped to its queue read role.",
+    "Require the exact known reason before reserving a ticket; omit unsupported details and owner-wait metadata.",
+    sizeCase("paused-after-person-stop"),
+    plan("cannot authorize a changed queue pause reason from the returned read object"),
+  ),
+  edge(
     "projection.capability-scope",
     "P",
     [web + "read-delivery-projection.ts", "function proveReadProjection("],

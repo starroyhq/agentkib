@@ -1,4 +1,8 @@
-import { useQueueResumeFeedback, type QueueResumeObservation } from "./queue-resume-feedback";
+import {
+  useQueueResumeFeedback,
+  type QueueResumeHold,
+  type QueueResumeObservation,
+} from "./queue-resume-feedback";
 import type { ControlEvidenceCheck } from "./session-send-admission";
 import {
   publishSessionInvalidation,
@@ -91,6 +95,7 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { canResumeManualPause } from "./queue-pause-recovery";
+import { useDelegationResume } from "./delegation-resume";
 import { projectAgentCopy, projectAgentPauseDetail } from "../../project-agent-copy";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
@@ -242,6 +247,7 @@ type ReaderSession = ReadState["session"] &
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
     queueResumeObservation?: QueueResumeObservation;
+    queueResumeHold?: QueueResumeHold;
     clearQueueResumeNotice?: (observation: QueueResumeObservation) => void;
     writeRefusal?: SessionWriteRefusal;
     retainedWriteState?: SessionWritePresentation;
@@ -256,7 +262,7 @@ export type ReaderContextUsageProps = {
 
 type SessionReaderProps = {
   session: ReaderSession;
-  projectAgentClient?: Pick<ProjectAgentPanelClient, "manageProjectAgent">;
+  projectAgentClient?: Pick<ProjectAgentPanelClient, "projectAgent" | "manageProjectAgent">;
   agent: string;
   addContextLabel: string;
   explainReason: (reason: string) => string;
@@ -507,7 +513,8 @@ function SessionReaderContent({
     queueAgent &&
     (probeAcceptedQueue ||
       (!inlineReadsQueue &&
-        (session.noticeSource === "queue-resume" ||
+        (session.queueResumeHold ||
+          session.noticeSource === "queue-resume" ||
           showsPausedSessionQueue(queueSchedule, selectedLive))))
       ? JSON.stringify([queueSchedule?.revision, probeAcceptedQueue, queueEpoch])
       : undefined;
@@ -715,28 +722,46 @@ function SessionReaderContent({
     },
     [scroll],
   );
-  if (!access || !selected) return null;
   const orchestration = current?.id === selected ? current.orchestration : undefined;
   const leadPause =
     orchestration?.role === "lead" && orchestration.paused ? orchestration : undefined;
   const hideDelegationResume = !canResumeManualPause(leadPause);
   // The host also checks all delegation workspaces and the Lead's approval scope.
-  const device = access.device;
+  const device = access?.device;
   const mayResumeDelegation =
     !hideDelegationResume &&
+    online &&
+    access?.status === "approved" &&
     (kind === "desktop" ||
-      (device?.accessMode === "full" && device.send && device.manage && device.advancedControl));
+      (device?.accessMode === "full" &&
+        device.send === true &&
+        device.manage === true &&
+        device.advancedControl === true));
   const delegationState = delegationStates[selected] ?? { busy: false };
   const delegationClient = projectAgentClient ?? client;
+  const delegationResume = useDelegationResume(
+    delegationClient,
+    selected,
+    JSON.stringify([fileScope, selectedLive?.runtimeBootId]),
+    leadPause,
+    mayResumeDelegation,
+  );
+  if (!access || !selected) return null;
   const resumeDelegation = () => {
     const target = selected;
-    if (!mayResumeDelegation || delegationStates[target]?.busy) return;
+    if (!delegationResume.canSubmit || delegationStates[target]?.busy) return;
     const update = (next: { busy: boolean; failure?: string }) =>
       setDelegationStates((states) => ({ ...states, [target]: next }));
     update({ busy: true });
-    void delegationClient.manageProjectAgent({ sessionId: target, operation: "resume" }).then(
-      () => {
-        update({ busy: false });
+    void delegationResume.resume().then(
+      (result) => {
+        update({
+          busy: false,
+          ...(result.outcome === "changed" && {
+            failure: projectAgentCopy(locale).resumeStateChanged,
+          }),
+        });
+        if (result.outcome === "superseded") return;
         return session.refresh(true, true);
       },
       (error: unknown) =>
@@ -1029,13 +1054,7 @@ function SessionReaderContent({
       notice={notice}
       noticeReason={noticeReason}
       actionUnavailableReason={session.actionUnavailableReason}
-      queueResumeFeedback={
-        slotNotDispatchedIsQueueResume &&
-        notice === "notDispatched" &&
-        !queueResumeFeedback.superseded
-          ? "notDispatched"
-          : undefined
-      }
+      queueResumeRefusal={queueResumeFeedback.refusal}
       queueResumedDuringTurn={queueResumeFeedback.waitingForOriginalTurn}
       notDispatchedText={slotNotDispatchedText}
       notDispatchedActionKind={
@@ -1194,19 +1213,25 @@ function SessionReaderContent({
               <DelegationPausedSlot
                 locale={locale}
                 delegation={{
-                  onResume: mayResumeDelegation ? resumeDelegation : undefined,
+                  onResume: delegationResume.canSubmit ? resumeDelegation : undefined,
                   hideResume: hideDelegationResume,
                   busy: delegationState.busy,
-                  detail:
-                    (leadPause?.reason && hideDelegationResume
+                  detail: [
+                    delegationState.failure,
+                    leadPause?.reason && hideDelegationResume
                       ? projectAgentPauseDetail(
                           projectAgentCopy(locale),
                           leadPause.reason,
                           leadPause.requiresUser,
                         )
-                      : undefined) || delegationState.failure,
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(" "),
                 }}
               />
+            ) : delegationState.failure ? (
+              <SessionStatusSlot slot="A" tone="amber" label={delegationState.failure} />
             ) : undefined
           }
           beforeTranscript={

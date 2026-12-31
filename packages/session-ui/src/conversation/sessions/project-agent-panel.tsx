@@ -46,6 +46,7 @@ import {
 import { useSessionPlatform } from "../../session-platform";
 import { sessionProviderControlsDisabled } from "../../session-provider";
 import { canResumeManualPause } from "./queue-pause-recovery";
+import { useDelegationResume } from "./delegation-resume";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -493,7 +494,7 @@ export function ProjectAgentPanel({
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
-    if (!selected || (params.operation === "resume" && !manualResume)) return false;
+    if (!selected || (params.operation === "resume" && !canResume)) return false;
     const revision = issue();
     setBusyOperation(params.operation);
     setFailure(null);
@@ -522,7 +523,24 @@ export function ProjectAgentPanel({
       if (!superseded) applyStatus(value);
     };
     try {
-      if (
+      if (params.operation === "resume") {
+        const result = await delegationResume.resume();
+        if (result.outcome === "superseded") return false;
+        if (currentStatusScope.current !== recoveryScope) return false;
+        const returned = projectAgentOf(result.status);
+        if (returned === null || returned?.sessionId === selected)
+          acceptCommandStatus(result.status);
+        if (result.outcome === "changed") {
+          setFailure({
+            code: "stale_state",
+            phrase: text.resumeStateChanged,
+            retry: "after-refresh",
+            recovery: "refresh",
+            outcomeUnknown: false,
+          });
+          return false;
+        }
+      } else if (
         params.operation === "designate" &&
         designateWithResume &&
         confirmWorkspaceResume &&
@@ -577,6 +595,14 @@ export function ProjectAgentPanel({
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
   const manualResume = agent?.sessionId === selected && canResumeManualPause(agent);
+  const delegationResume = useDelegationResume(
+    client,
+    selected,
+    recoveryScope,
+    agent ?? undefined,
+    manualResume && mayTakeOver && !releaseOnly && !providerDisabled,
+  );
+  const canResume = delegationResume.canSubmit;
   const supportsRoleEditing =
     !!agent &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
@@ -593,14 +619,10 @@ export function ProjectAgentPanel({
       leaveRecoveryEditor();
   }, [form, editingRoleWorker, supportsRoleEditing, leaveRecoveryEditor]);
 
-  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
-    return null;
+  if (agent === undefined || !selected) return null;
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
-    const resumeHandler =
-      !releaseOnly && manualResume && mayTakeOver
-        ? () => void run({ operation: "resume" })
-        : undefined;
+    const resumeHandler = canResume ? () => void run({ operation: "resume" }) : undefined;
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive-text">
         <span>{currentFailure.phrase}</span>
@@ -621,6 +643,9 @@ export function ProjectAgentPanel({
       </div>
     );
   };
+
+  if (desktop && agent === null && !designateWithResume)
+    return failure?.code === "stale_state" ? renderFailure(failure) : null;
 
   const formOf = (mode: "designate" | "update", scope?: ProjectAgent["scope"]) => ({
     mode,
@@ -845,9 +870,7 @@ export function ProjectAgentPanel({
     ...(agent.scope.answers ? [text.answers] : []),
   ];
   const recovering = agent.paused && agent.recovering === true;
-  const mayToggle = agent.paused
-    ? mayTakeOver && manualResume
-    : desktop || (full && !!device?.send);
+  const mayToggle = agent.paused ? canResume : desktop || (full && !!device?.send);
   const catalogRole = sessions?.find(({ id }) => id === agent.sessionId)?.orchestration;
   const pauseDetails = projectAgentPauseDetail(
     text,

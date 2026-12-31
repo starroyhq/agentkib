@@ -108,6 +108,7 @@ afterEach(() => {
 it("closes session actions and navigates the desktop route to a review participant", async () => {
   requestBridge.mockResolvedValue({
     lead: {
+      sessionId: session.selected,
       paused: false,
       scope: { approvals: [], answers: false },
       workers: [],

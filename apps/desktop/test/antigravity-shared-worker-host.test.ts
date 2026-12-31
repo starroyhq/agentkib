@@ -171,6 +171,11 @@ type Frame = {
 };
 type PermissionOption = { optionId: string; name: string; kind: string };
 type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
+// Match the real shared transport's request budget; explicit expiry cases drive a test clock.
+const ACP_FIXTURE_TIMEOUT_MS = 10_000;
+const projectionWait = { timeout: 5_000 };
+const runCommand = Commands.prototype.run;
+
 const workspaceId = "work";
 const deviceId = "desktop-local";
 function protoVarint(value: number): Buffer {
@@ -216,6 +221,36 @@ function seedSharedHistoryIndex(
   } finally {
     database.close();
   }
+}
+
+function fixtureProcessTable(read = () => "1 0 /sbin/launchd\n") {
+  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  vi.spyOn(Commands.prototype, "run").mockImplementation(
+    function (this: Commands, executable, args, options) {
+      if (executable !== "/bin/ps") return runCommand.call(this, executable, args, options);
+      return Promise.resolve({
+        bytes: Buffer.from(read()),
+        success: true,
+        truncated: false,
+        error: "",
+        exitCode: 0,
+      });
+    },
+  );
+}
+
+function nextQueuedPrompt() {
+  const queued = Promise.withResolvers<void>();
+  const prompt = AntigravityAcp.prototype.prompt;
+  vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    const pending = prompt.apply(this, args);
+    queued.resolve();
+    return pending;
+  });
+  return queued.promise;
 }
 
 function fixture(
@@ -286,6 +321,7 @@ function fixture(
   let owner: AntigravitySharedProcess | undefined;
   let closeOwner: (() => boolean) | undefined;
   let disconnect: (() => void) | undefined;
+  let wakeAcpReader: (() => void) | undefined;
   let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
@@ -310,11 +346,9 @@ function fixture(
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
   let closeAfterHistory = false;
-  // The real-writer fixture must exercise the process probe on every CI host.
-  // AntigravityWriter.supported() is Darwin-only in production, while this
-  // fixture supplies the same isolated process evidence on Linux runners.
-  if (realWriter && process.platform !== "darwin")
-    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  // Exercise the real writer probe and its parser with a portable process table.
+  // Individual ownership tests can supply their own process evidence.
+  if (realWriter) fixtureProcessTable();
   const choices = [
     {
       id: "model",
@@ -398,6 +432,7 @@ function fixture(
           });
         };
         const input = new PassThrough();
+        wakeAcpReader = () => input.emit("readable");
         const closed = Promise.withResolvers<void>();
         hostClosed = closed.promise;
         respond = (frame: unknown) =>
@@ -596,7 +631,7 @@ function fixture(
         });
         const acp = new AntigravityAcp(input, sink, {
           sharedSessions: {},
-          timeout: 500,
+          timeout: ACP_FIXTURE_TIMEOUT_MS,
           traceRequest: traceAntigravityFrame,
         });
         disconnect = () => acp.shutdown();
@@ -655,7 +690,12 @@ function fixture(
       deviceId,
       workspaceId,
       prompt: "Synthetic first turn",
-    }) as Promise<{ sessionId: string; accepted: boolean }>;
+    }) as Promise<{
+      sessionId: string;
+      accepted: boolean;
+      reason?: string;
+      controlOutcome?: string;
+    }>;
   const live = (sessionId: string) =>
     web.request({ operation: "live", experimentalEnabled: true, sessionId }) as Promise<{
       status: string;
@@ -933,6 +973,19 @@ function fixture(
       expect(retireSharedSlotLease(data, lease)).toBe(true);
     },
     disconnect: () => disconnect?.(),
+    async expireHeldAcpRequest<T>(pending: Promise<T>): Promise<T> {
+      const now = performance.now.bind(performance);
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => now() + ACP_FIXTURE_TIMEOUT_MS + 1);
+      try {
+        // Wake the event pump after the held frame has been written, without replying to it.
+        wakeAcpReader!();
+        return await pending;
+      } finally {
+        clock.mockRestore();
+      }
+    },
     holdNextClose: () => {
       const started = Promise.withResolvers<() => void>();
       holdClose = started.resolve;
@@ -1035,26 +1088,16 @@ function fixture(
 
 async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
   let externalWriter = false;
-  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
-  const run = Commands.prototype.run;
-  vi.spyOn(Commands.prototype, "run").mockImplementation(
-    function (this: Commands, executable, args, options) {
-      if (executable !== "/bin/ps") return run.call(this, executable, args, options);
-      return Promise.resolve({
-        bytes: Buffer.from(`1 0 /sbin/launchd\n${externalWriter ? "200 1 /fixture/agy\n" : ""}`),
-        success: true,
-        truncated: false,
-        error: "",
-        exitCode: 0,
-      });
-    },
-  );
+  fixtureProcessTable(() => `1 0 /sbin/launchd\n${externalWriter ? "200 1 /fixture/agy\n" : ""}`);
   const groups = [];
   for (const [index, count] of counts.entries()) {
     const workers = [];
     for (let lane = 0; lane < count; lane++) {
       const created = await f.create();
-      expect(created.accepted).toBe(true);
+      expect(
+        created.accepted,
+        `Lead ${index}, Worker ${lane}: ${created.controlOutcome ?? "no outcome"} / ${created.reason ?? "no reason"}`,
+      ).toBe(true);
       await f.finishTurn(created.sessionId);
       workers.push(created.sessionId);
     }
@@ -1151,16 +1194,11 @@ it("waits for the ACP prompt frame before injecting a terminal response", async 
   const creatingOnExit = f.create();
   await heldOnExit.started;
   const createdOnExit = await creatingOnExit;
-  const finishingOnExit = f.finishTurn(createdOnExit.sessionId).then(
-    () => "resolved" as const,
-    () => "rejected" as const,
+  const finishingOnExit = expect(f.finishTurn(createdOnExit.sessionId)).rejects.toThrow(
+    "ACP host exited before prompt reply",
   );
   f.confirmExit();
-  const exitSettlement = await Promise.race([
-    finishingOnExit,
-    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 100)),
-  ]);
-  expect(exitSettlement).toBe("rejected");
+  await finishingOnExit;
 });
 
 it("feeds D4 prepared claims from the production create and control ledger paths", async () => {
@@ -3141,7 +3179,16 @@ it("reports a busy first turn on expiry and replay without resending when capaci
     controlOutcome: "not-dispatched",
     reason: "session-busy",
   };
-  expect(await create()).toMatchObject(refusal);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const queued = nextQueuedPrompt();
+    const creating = create();
+    expect(await Promise.race([queued, creating])).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(ACP_FIXTURE_TIMEOUT_MS + 1);
+    expect(await creating).toMatchObject(refusal);
+  } finally {
+    vi.useRealTimers();
+  }
   expect(f.receipt(request.requestId)).toMatchObject({
     operation: "create",
     status: "not-dispatched",
@@ -3162,18 +3209,9 @@ it("admits a busy first turn when the running peer finishes beside a pending app
   const a = await f.create();
   const b = await f.create();
   await f.awaitApproval(a.sessionId, 901n);
-  const queued = Promise.withResolvers<void>();
-  const prompt = AntigravityAcp.prototype.prompt;
-  vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
-    this: AntigravityAcp,
-    ...args
-  ) {
-    const pending = prompt.apply(this, args);
-    queued.resolve();
-    return pending;
-  });
+  const queued = nextQueuedPrompt();
   const third = f.create();
-  expect(await Promise.race([queued.promise, third])).toBeUndefined();
+  expect(await Promise.race([queued, third])).toBeUndefined();
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
   await f.finishTurn(b.sessionId);
   const c = await third;
@@ -3220,7 +3258,10 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(f.commitsAtPrompt).toEqual(["active", "active"]);
   f.reply(aId, "A synthetic progress");
   f.done(bId);
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   expect(
     f.publish.mock.calls.some(([id, type]) => id === a.sessionId && type === "text-delta"),
@@ -3281,7 +3322,10 @@ it("registers both Workers before their first prompt and closes or restarts only
       { delegated: true },
     ),
   ).toMatchObject({ accepted: true });
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   const now = await f.live(b.sessionId);
   expect(
     await f.web.antigravitySessionProvider().managedDelete!({
@@ -3298,7 +3342,10 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(f.hasTrajectory(bId)).toBe(true);
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   f.done(aId);
-  await vi.waitFor(async () => expect(await f.live(a.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(a.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   expect(f.launches()).toBe(1);
   expect(f.writes.filter(({ method }) => method === "session/list")).toHaveLength(0);
   expect(
@@ -3459,7 +3506,10 @@ it("reads the idle session through the shared transport while leaving the runnin
   const b = await f.create();
   expect([a, b]).toMatchObject([{ accepted: true }, { accepted: true }]);
   f.done(f.nativeId(b.sessionId));
-  await vi.waitFor(async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }));
+  await vi.waitFor(
+    async () => expect(await f.live(b.sessionId)).toMatchObject({ status: "idle" }),
+    projectionWait,
+  );
   const page = await f.readers.events({ sessionId: b.sessionId, limit: 10 });
   expect(page.events).toMatchObject([{ kind: "agent-message", content: "Stored shared reply" }]);
   expect(
@@ -4215,24 +4265,26 @@ it.each(["none", "serial", "parallel"] as const)(
         hub.publish(key, type, payload, live),
       );
       f.reply(f.nativeId(sessionId), " on B", "assistant-row");
-      await vi.waitFor(() =>
-        expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
-          expect.objectContaining({
-            type: "snapshot",
-            payload: expect.objectContaining({
-              items: expect.arrayContaining([
-                expect.objectContaining({
-                  turn_id: first.turnId,
-                  content: expect.stringContaining("First answer"),
-                }),
-                expect.objectContaining({
-                  turn_id: second.turnId,
-                  content: "Still working on B",
-                }),
-              ]),
+      await vi.waitFor(
+        () =>
+          expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
+            expect.objectContaining({
+              type: "snapshot",
+              payload: expect.objectContaining({
+                items: expect.arrayContaining([
+                  expect.objectContaining({
+                    turn_id: first.turnId,
+                    content: expect.stringContaining("First answer"),
+                  }),
+                  expect.objectContaining({
+                    turn_id: second.turnId,
+                    content: "Still working on B",
+                  }),
+                ]),
+              }),
             }),
-          }),
-        ),
+          ),
+        projectionWait,
       );
       hub.unsubscribe(stillOpen.subscriptionId);
     } finally {
@@ -4921,8 +4973,9 @@ it("does not expose the prior observed window for an online unknown turn", async
   await f.finishTurn(sessionId);
   await sendActivityPrompt(f, sessionId);
   f.badPromptReply(f.nativeId(sessionId));
-  await vi.waitFor(async () =>
-    expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+  await vi.waitFor(
+    async () => expect(await f.live(sessionId)).toMatchObject({ status: "outcome-unknown" }),
+    projectionWait,
   );
   const live = await f.live(sessionId);
   expect(f.web.antigravitySessionProvider().observedHistory(sessionId, live)).toBeUndefined();
@@ -5781,31 +5834,40 @@ it.each([false, true])(
     const reading = f.readers.events({ sessionId, limit: 10 });
     const release = await started;
     const revalidate = vi.fn();
-    const pending = f.web.managedControl(
-      {
-        operation: "send",
-        sessionId,
-        requestId: randomUUID(),
-        deviceId,
-        runtimeBootId,
-        expectedRevision: revision,
-        experimentalEnabled: true,
-        text: "dispatch during replay",
-      },
-      false,
-      { delegated: true, beforeWorkerDispatch: revalidate },
-    );
-    // The synthetic transport still holds this session while the host handles another one.
-    const other = await f.create();
-    expect(other.accepted).toBe(true);
-    expect(revalidate).not.toHaveBeenCalled();
-    if (revoked)
-      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
-        "session-open-elsewhere",
+    let other: Awaited<ReturnType<typeof f.create>>;
+    let result: Awaited<ReturnType<typeof f.web.managedControl>>;
+    // Keep the overlap below the real 250 ms replay cap. A separate case advances past it.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId,
+          expectedRevision: revision,
+          experimentalEnabled: true,
+          text: "dispatch during replay",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: revalidate },
       );
-    release();
-    await reading;
-    const result = await pending;
+      // The synthetic transport still holds this session while the host handles another one.
+      other = await f.create();
+      expect(other.accepted).toBe(true);
+      expect(revalidate).not.toHaveBeenCalled();
+      if (revoked)
+        vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+          "session-open-elsewhere",
+        );
+      release();
+      await reading;
+      result = await pending;
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
     expect(result).toMatchObject(
       revoked
         ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
@@ -6106,6 +6168,16 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
   const reading = f.readers.events({ sessionId, limit: 10 });
   const release = await started;
   const revalidate = vi.fn();
+  const entered = Promise.withResolvers<void>();
+  const waitForReplay = AntigravityTargets.prototype.waitForIdleReplay;
+  vi.spyOn(AntigravityTargets.prototype, "waitForIdleReplay").mockImplementationOnce(function (
+    this: AntigravityTargets,
+    ...args
+  ) {
+    const waiting = waitForReplay.apply(this, args);
+    entered.resolve();
+    return waiting;
+  });
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const pending = f.web.managedControl(
@@ -6122,6 +6194,7 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
       false,
       { delegated: true, beforeWorkerDispatch: revalidate },
     );
+    expect(await Promise.race([entered.promise, pending])).toBeUndefined();
     await vi.advanceTimersByTimeAsync(251);
     await expect(pending).resolves.toMatchObject({
       accepted: false,
@@ -8456,7 +8529,8 @@ it.each([
     const send = sendSharedFixture(f.web, sessionId);
     const respond = await held;
     if (shape === "on-time login") respond(code);
-    expect(await send).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    const result = shape === "on-time login" ? await send : await f.expireHeldAcpRequest(send);
+    expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
     if (shape === "retired lease") f.retireSlotLease();
     if (shape === "replaced database") f.replaceTrajectory(f.nativeId(sessionId));
     if (shape === "first answer success") respond(null);
@@ -8502,7 +8576,10 @@ it.each(["on time", "late"] as const)(
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
 
     if (timing === "late") {
-      expect(await result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(await f.expireHeldAcpRequest(result)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
       const newer = new LeadRegistry(f.data, "another-host");
       expect(newer.workerRestartWindow(sessionId, Date.now() + 3_600_001)).toMatchObject({
         retryAt: null,
@@ -8540,9 +8617,10 @@ it.each(["on time", "late"] as const)(
       expect(await result).toMatchObject({ accepted: true });
       await f.finishTurn(sessionId);
     } else {
-      await vi.waitFor(() => {
-        expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
-      });
+      await vi.waitFor(
+        () => expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined(),
+        projectionWait,
+      );
       expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
     }
     expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
@@ -15709,7 +15787,10 @@ it.each([
   const call = worker.send();
   const ack = reply ? await reply : null;
   if (shape === "refuse-on-time") ack!(-32002n);
-  const r = await call;
+  const r =
+    shape === "pause-late" || shape === "refuse-late"
+      ? await f.expireHeldAcpRequest(call)
+      : await call;
   if (shape === "pause-late") {
     worker.service.pause(lead);
     paused = true;
@@ -15796,7 +15877,7 @@ it.each(
     if (variant === "contradiction-then-right") ack(-32002n, 0n, target);
   };
   if (!late) sendError();
-  const sent = await sending;
+  const sent = late ? await f.expireHeldAcpRequest(sending) : await sending;
   expect(sent.accepted).toBe(false);
   if (late) {
     expect(sharedSlotRows(f).repairs[0].state).toBe("attaching");
@@ -15837,7 +15918,7 @@ it.each([
   const held = f.holdResume();
   const one = worker.send();
   const ack = await held;
-  const r = await one;
+  const r = await f.expireHeldAcpRequest(one);
   expect(r.accepted).toBe(false);
   const before = sharedSlotRows(f).repairs;
   expect(before).toHaveLength(1);

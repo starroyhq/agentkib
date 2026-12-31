@@ -18,6 +18,45 @@ export function codexAttachedThread(response: unknown, expected: string | null |
   return { response, thread, id };
 }
 
+export function attachedCodexTurnPage(
+  response: Record<string, unknown>,
+  thread: Record<string, unknown>,
+  opening = false,
+) {
+  const page = isObject(response.initialTurnsPage) ? response.initialTurnsPage : undefined;
+  return {
+    status: thread.status,
+    turns: page ? page.data : (thread.turns ?? (opening ? [] : undefined)),
+    complete: page
+      ? page.nextCursor === null
+      : (opening || Array.isArray(thread.turns)) && thread.nextCursor == null,
+  };
+}
+
+export function captureCodexHistory(
+  runner:
+    | {
+        state: { revision: number };
+        modelTurns: {
+          captureHistory(): (page: ReturnType<typeof attachedCodexTurnPage>) => unknown;
+        };
+      }
+    | undefined,
+) {
+  return [runner?.state.revision, runner?.modelTurns.captureHistory()] as const;
+}
+
+export function assertLocalCodexEnvironments(environments: unknown) {
+  if (
+    Array.isArray(environments) &&
+    environments.some(
+      (environment: unknown) =>
+        (isObject(environment) ? (environment.id ?? environment.environmentId) : null) !== "local",
+    )
+  )
+    throw new Error("remote-environment-not-supported");
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

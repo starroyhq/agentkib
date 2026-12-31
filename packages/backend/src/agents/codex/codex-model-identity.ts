@@ -11,12 +11,19 @@ export type ModelLogin = {
   readonly id: number;
   readonly fingerprint: string;
   readonly evidence: ModelAccountEvidence;
-  readonly denied: Set<string>;
+  readonly refusals: Map<string, Map<object, "pending" | "denied">>;
   retired: boolean;
   transferable: boolean;
   transferEpoch: number;
   latestEvidence: number;
 };
+
+export function modelRefusal(login: ModelLogin | undefined, model: string) {
+  const sources = login?.refusals.get(model);
+  if (!sources?.size) return;
+  for (const state of sources.values()) if (state === "denied") return "denied";
+  return "pending";
+}
 
 type Source = {
   login?: ModelLogin;
@@ -134,7 +141,7 @@ export class CodexModelIdentity {
           id: ++this.#epoch,
           fingerprint,
           evidence,
-          denied: new Set<string>(),
+          refusals: new Map(),
           retired: true,
           transferable: false,
           transferEpoch: 0,
@@ -161,7 +168,7 @@ export class CodexModelIdentity {
           id: ++this.#epoch,
           fingerprint,
           evidence,
-          denied: new Set(),
+          refusals: new Map(),
           retired: false,
           transferable: true,
           transferEpoch: 0,

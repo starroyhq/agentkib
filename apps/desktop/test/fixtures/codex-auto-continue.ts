@@ -178,6 +178,8 @@ export function fixture(
     closed = false;
     userAgent = serverUserAgent;
     closeFailure?: Error;
+    #turnCount = 0;
+    #defaultTurn = "new-turn";
     async request(method: string, params: unknown, dispatch?: () => void): Promise<unknown> {
       const incoming = dispatch ? beforeNativeDispatch?.(method, this) : undefined;
       if (incoming) await incoming;
@@ -219,9 +221,10 @@ export function fixture(
         };
       if (method === "turn/start") {
         if (turnFailure) throw turnFailure;
-        return { turn: { id: "new-turn", status: "inProgress" } };
+        if (this.#turnCount++) this.#defaultTurn = randomUUID();
+        return { turn: { id: this.#defaultTurn, status: "inProgress" } };
       }
-      if (method === "turn/steer") return { turnId: "new-turn" };
+      if (method === "turn/steer") return { turnId: this.#defaultTurn };
       if (method === "thread/backgroundTerminals/clean") return {};
       if (method === "thread/delete") {
         deletes.push({
@@ -312,7 +315,10 @@ export function fixture(
     complete(turn: Record<string, unknown> = {}) {
       this.emit("notification", {
         method: "turn/completed",
-        params: { threadId: nativeId, turn: { id: "new-turn", status: "completed", ...turn } },
+        params: {
+          threadId: nativeId,
+          turn: { id: this.#defaultTurn, status: "completed", ...turn },
+        },
       });
     }
     activateGoal() {

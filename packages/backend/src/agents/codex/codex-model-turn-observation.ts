@@ -6,25 +6,21 @@ import type {
 } from "./codex-account-model-access";
 import type { CodexNativeModelSettings } from "./codex-model-settings";
 import type { ManagedRecord } from "./managed-records";
-import { codexTurnAccountModelRejected } from "./codex-turn-error";
+import { codexTurnRefusalEvidence } from "./codex-turn-error";
+import {
+  accumulateTurnEvidence,
+  emptyTurnEvidence,
+  inferredTurnRefusal,
+  reduceTurnAttribution,
+  type TurnClient,
+  type TurnEvidence,
+  type TurnReport,
+} from "./codex-turn-attribution";
+import { CodexTurnOccupancy, type CodexOccupancyPage } from "./codex-turn-occupancy";
 import { CodexControlError } from "./control-reasons";
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function observedTurnClient(turn: Record<string, unknown>) {
-  const clients = new Set<string>();
-  for (const item of Array.isArray(turn.items) ? turn.items : []) {
-    if (isObject(item) && item.type === "userMessage" && typeof item.clientId === "string")
-      clients.add(item.clientId);
-  }
-  return clients.size > 1 ? null : clients.values().next().value;
-}
-
-type Completion = { rejected: boolean; succeeded: boolean };
-type TerminalEvidence = Completion & { modelCurrent: boolean };
-type TurnAuthorization = {
+type JsonObject = Record<string, unknown>;
+type Authorization = {
   accepted: (turnId: string, current: () => boolean) => void;
   confirm: () => void;
   revoke: () => void;
@@ -32,179 +28,246 @@ type TurnAuthorization = {
 };
 const TURN_HISTORY_LIMIT = 32;
 
-function turnExecutionCurrent(continuity: { intact: boolean }, targetCurrent?: () => boolean) {
-  return () => continuity.intact && (targetCurrent?.() ?? true);
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Correlate app-server evidence to the exact dispatch and native turn. */
-export class CodexModelTurnObservation {
-  #completion?: TerminalEvidence;
-  #early = new Map<string, TerminalEvidence>();
-  #overflowed = false;
-  #targetCurrent?: () => boolean;
-  #refusalCurrent?: () => boolean;
-  #continuity = { intact: true };
-  accountWitness?: CodexTurnAccountWitness;
+function turnClient(turn: JsonObject): TurnClient {
+  const clients = new Set<string>();
+  for (const item of Array.isArray(turn.items) ? turn.items : []) {
+    if (isObject(item) && item.type === "userMessage" && typeof item.clientId === "string")
+      clients.add(item.clientId);
+  }
+  return [...clients];
+}
+
+function executionCurrent(continuity: { intact: boolean }, target: () => boolean) {
+  return () => continuity.intact && target();
+}
+
+class DispatchedTurn {
+  readonly refusalBasis = {};
+  readonly candidates = new Map<string, TurnEvidence>();
+  readonly refusalAt = new Map<string, boolean>();
+  readonly continuity = { intact: true };
+  acknowledgment?: { id: string; client: TurnClient };
+  overflowed = false;
+  adopted?: string;
+  lastRefusal?: "pending" | "denied";
+  success = false;
+  bound = false;
+  rpcFinished = false;
+  finishedAt?: string;
 
   constructor(
-    readonly block: () => void,
-    readonly requestId: string,
-    private readonly observeTarget: () => { execution?: () => boolean; refusal: () => boolean },
-    private readonly authorization: TurnAuthorization | undefined,
-    private readonly uncertain: () => void,
-    private readonly captureAccount: () => CodexTurnAccountWitness,
+    readonly observation: CodexModelTurnObservation,
+    readonly excluded: Set<string>,
+    readonly completeCut: boolean,
+    readonly exclusive: boolean,
+    readonly maintenance: boolean,
+    readonly account: CodexTurnAccountWitness,
+    readonly target: { execution?: () => boolean; refusal: () => boolean },
   ) {}
 
-  dispatched() {
-    const { execution, refusal } = this.observeTarget();
-    this.#targetCurrent = execution;
-    this.#refusalCurrent = refusal;
-    this.accountWitness = this.captureAccount();
+  get requestId() {
+    return this.observation.requestId;
   }
 
-  get finished() {
-    return this.#completion !== undefined;
-  }
-
-  sawEarlyCompletion(turnId: string) {
-    return this.#early.has(turnId);
-  }
-
-  contradict() {
-    this.#early.clear();
-    this.invalidateExecution();
-  }
-
-  invalidateExecution() {
-    this.#continuity.intact = false;
-    this.authorization?.revoke();
-    this.authorization?.invalidateBinding();
-  }
-
-  #current() {
-    return this.#continuity.intact && (this.#targetCurrent?.() ?? true);
-  }
-
-  accept(turnId: string) {
-    const early = this.#early.get(turnId);
-    this.#early.clear();
-    // The proof can outlive the connection. Keep just the two continuity checks,
-    // so the account catalog does not keep the observer and original runner alive.
-    this.authorization?.accepted(
-      turnId,
-      turnExecutionCurrent(this.#continuity, this.#targetCurrent),
-    );
-    if (early) this.complete({ ...early, succeeded: early.succeeded && !this.#overflowed });
-  }
-
-  rejectEarly(turnId: string) {
-    const early = this.#early.get(turnId);
-    this.#early.clear();
-    this.#overflowed = true;
-    if (early?.rejected) this.complete({ ...early, succeeded: false });
-  }
-
-  observeEarly(turnId: string, completion: Completion) {
-    const prior = this.#early.get(turnId);
-    if (!prior && this.#early.size >= TURN_HISTORY_LIMIT) {
-      this.#overflowed = true;
+  report(report: TurnReport) {
+    if (this.excluded.has(report.id)) return;
+    // Once the accepted round ended, an unrelated raw report cannot change its
+    // provenance. Further evidence on that exact round can still change D and X.
+    if (
+      this.finishedAt &&
+      this.finishedAt !== report.id &&
+      (report.kind === "error" || !report.client.includes(this.requestId))
+    )
       return;
-    }
-    this.#early.set(turnId, {
-      ...mergeCompletion(prior, completion),
-      modelCurrent: prior?.modelCurrent ?? this.#modelCurrent(),
-    });
-  }
-
-  #modelCurrent() {
-    return this.#refusalCurrent?.() === true;
-  }
-
-  complete(completion: Completion & { modelCurrent?: boolean }) {
-    const prior = this.#completion;
-    const current = {
-      ...mergeCompletion(prior, completion),
-      // Later terminal reports still refer to the original completed round.
-      modelCurrent: prior?.modelCurrent ?? completion.modelCurrent ?? this.#modelCurrent(),
-    };
-    this.#completion = current;
-    // The caller has correlated the terminal to this dispatch. A conflict about
-    // the active turn invalidates execution proof, not the original refusal scope.
-    if (current.rejected && !prior?.rejected) {
-      if (current.modelCurrent) this.block();
-      else this.uncertain();
-    }
-    if (current.succeeded && !prior && !this.#overflowed && this.#current())
-      this.authorization?.confirm();
-    if (prior?.succeeded && !current.succeeded) this.authorization?.revoke();
-  }
-}
-
-function mergeCompletion(prior: Completion | undefined, current: Completion): Completion {
-  return prior
-    ? {
-        rejected: prior.rejected || current.rejected,
-        succeeded: prior.succeeded && current.succeeded,
+    let row = this.candidates.get(report.id);
+    if (!row) {
+      if (this.candidates.size >= TURN_HISTORY_LIMIT) {
+        this.overflowed = true;
+        return;
       }
-    : current;
+      row = emptyTurnEvidence(report.id);
+      this.candidates.set(report.id, row);
+    }
+    accumulateTurnEvidence(row, report);
+    // Take the model sample at the actual rejection, including a split final error.
+    if (report.kind !== "started" && report.refusal & 1 && !this.refusalAt.has(row.id))
+      this.refusalAt.set(row.id, this.target.refusal());
+    if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
+  }
+
+  revokeExecution() {
+    if (!this.continuity.intact) return;
+    this.continuity.intact = false;
+    this.observation.authorization?.revoke();
+    this.observation.authorization?.invalidateBinding();
+    this.success = false;
+  }
+
+  #refuse(state?: "pending" | "denied") {
+    if (this.lastRefusal === state) return;
+    this.lastRefusal = state;
+    this.observation.refusal(this.refusalBasis, state);
+  }
+
+  flush() {
+    const relation = reduceTurnAttribution(this);
+    const associated = "id" in relation ? this.candidates.get(relation.id) : undefined;
+    const contestRelevant =
+      !this.acknowledgment ||
+      !this.acknowledgment.client.length ||
+      this.acknowledgment.client.includes(this.requestId);
+    const candidate = (turn: TurnEvidence) =>
+      !this.excluded.has(turn.id) &&
+      (!this.acknowledgment || this.acknowledgment.id === turn.id) &&
+      (!turn.clients.size || turn.clients.has(this.requestId)) &&
+      contestRelevant;
+    let pendingRefusal = false;
+    let unassigned = false;
+    for (const turn of this.candidates.values()) {
+      if (
+        !candidate(turn) ||
+        !((inferredTurnRefusal(turn) | (!turn.terminal ? turn.finalRefusal : 0)) & 1)
+      )
+        continue;
+      if (!this.rpcFinished || turn.clients.has(this.requestId) || this.acknowledgment)
+        pendingRefusal = true;
+      else unassigned = true;
+    }
+    const refusal = associated && inferredTurnRefusal(associated);
+    if (associated && refusal === 1 && this.refusalAt.get(associated.id) === true) {
+      this.#refuse("denied");
+    } else if (associated && refusal === 1) {
+      this.observation.freeze();
+      this.#refuse();
+    } else if (pendingRefusal) {
+      // A negative observation must not permit another connection to race the ACK.
+      this.#refuse("pending");
+    } else {
+      if (this.lastRefusal === "denied" || unassigned) this.observation.freeze();
+      this.#refuse();
+    }
+
+    if (
+      relation.kind === "conflict" ||
+      (this.adopted && (!("id" in relation) || this.adopted !== relation.id))
+    ) {
+      this.revokeExecution();
+      return relation;
+    }
+    if (relation.kind !== "acknowledged") return relation;
+
+    const authorization = this.observation.authorization;
+    const current =
+      this.target.execution && executionCurrent(this.continuity, this.target.execution);
+    if (!this.adopted) {
+      this.adopted = relation.id;
+      if (associated?.terminal) this.finishedAt = relation.id;
+      if (current?.()) {
+        authorization?.accepted(relation.id, current);
+        this.bound = true;
+      }
+    }
+    if (associated?.executionRefuted || (refusal ?? 0) > 0) {
+      if (this.success) authorization?.revoke();
+      this.success = false;
+    } else if (this.bound && !this.success && associated?.succeeded && current?.()) {
+      authorization?.confirm();
+      this.success = true;
+    }
+    return relation;
+  }
 }
 
-/** Connection-local, bounded history. A late terminal event cannot bind to a newer dispatch. */
+export class CodexModelTurnObservation {
+  constructor(
+    readonly requestId: string,
+    readonly captureTarget: () => { execution?: () => boolean; refusal: () => boolean },
+    readonly authorization: Authorization | undefined,
+    readonly freeze: () => void,
+    readonly captureAccount: (executionCurrent?: () => boolean) => CodexTurnAccountWitness,
+    readonly refusal: (basis: object, state?: "pending" | "denied") => void,
+  ) {}
+}
+
+/** Accepts one stream of raw evidence and owns the physical opening-step relationships. */
 export class CodexModelTurns {
-  #pending?: CodexModelTurnObservation;
-  #pendingStarted?: string | null;
-  #pendingClientMatched = false;
-  #foreignPendingTurns = new Set<string>();
-  #accepted = new Map<string, CodexModelTurnObservation>();
-  #maintenance?: CodexModelTurnObservation;
-  #maintenanceAcknowledged = false;
-  #unconfirmedMaintenance = false;
-  #openTurns = new Set<string>();
+  #occupancy = new CodexTurnOccupancy();
+  #pending?: DispatchedTurn;
+  #unresolved = new Map<string, DispatchedTurn>();
+  #accepted = new Map<string, DispatchedTurn>();
   #turnAccounts = new Map<string, CodexTurnAccountWitness>();
   #writerAccount?: CodexTurnAccountWitness;
-  #closedTurns = new Set<string>();
-  #closedHistoryTruncated = false;
   #reportedActive?: string;
-  #unconfirmedDispatch?: CodexModelTurnObservation;
-  #ambiguous = false;
-  #overflowed = false;
-  #positionRevision = 0;
+  #unconfirmedDispatch?: DispatchedTurn;
+  #unconfirmedMaintenance = false;
+  #maintenanceAcknowledged = false;
+  #affiliationTruncated = false;
+  #retentionBlocked = false;
+  #exclusiveWriter = false;
 
-  start(observation: CodexModelTurnObservation | undefined, maintenance = false) {
-    if (this.#maintenance) {
-      this.#unconfirmedMaintenance = true;
-      this.#maintenance = undefined;
+  configureUnnumberedDelivery(exclusiveWriter: boolean) {
+    this.#exclusiveWriter = exclusiveWriter;
+  }
+
+  start(
+    observation: CodexModelTurnObservation | undefined,
+    maintenance = false,
+    exclusiveStep = false,
+  ) {
+    if (this.#pending) {
+      this.#pending.revokeExecution();
+      if (this.#pending.maintenance) this.#unconfirmedMaintenance = true;
     }
-    this.#pending = observation;
-    this.#pendingStarted = undefined;
-    this.#pendingClientMatched = false;
-    this.#foreignPendingTurns.clear();
     this.#maintenanceAcknowledged = false;
-    if (maintenance) this.#maintenance = observation;
-    observation?.dispatched();
+    this.#pending = undefined;
+    if (!observation) return;
+    const target = observation.captureTarget();
+    this.#pending = new DispatchedTurn(
+      observation,
+      new Set(this.#occupancy.closedIds),
+      !this.#occupancy.truncated && !this.#affiliationTruncated,
+      this.#exclusiveWriter &&
+        exclusiveStep &&
+        this.#occupancy.settled &&
+        !this.#occupancy.openIds.size,
+      maintenance,
+      observation.captureAccount(target.execution),
+      target,
+    );
   }
 
   turnOwnershipSettled() {
-    return !this.#ambiguous && !this.#overflowed && !this.#pending && !this.#unconfirmedMaintenance;
+    return (
+      this.#occupancy.settled &&
+      !this.#pending &&
+      !this.#unconfirmedMaintenance &&
+      !this.#retentionBlocked
+    );
   }
 
   isTurnPosition(turnId: string | null) {
     return (
       this.turnOwnershipSettled() &&
-      (turnId === null ? this.#openTurns.size === 0 : this.#openTurns.has(turnId))
+      (turnId === null ? this.#occupancy.openIds.size === 0 : this.#occupancy.isOpen(turnId))
     );
   }
 
   assertTurnPosition(turnId: string | null) {
+    if (turnId === null && this.#occupancy.openIds.size)
+      throw new CodexControlError(REMOTE_ERROR_CODES.sessionBusy);
     if (!this.isTurnPosition(turnId))
       throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
   }
 
   captureTurnPosition(turnId: string | null) {
     this.assertTurnPosition(turnId);
-    const revision = this.#positionRevision;
+    const revision = this.#occupancy.revision;
     return () => {
-      if (this.#positionRevision !== revision)
+      if (this.#occupancy.revision !== revision)
         throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
       this.assertTurnPosition(turnId);
     };
@@ -213,73 +276,59 @@ export class CodexModelTurns {
   captureTurnOwnership(turnId: string | null | undefined) {
     if (!turnId) throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
     this.assertTurnPosition(turnId);
-    const revision = this.#positionRevision;
-    // A compound interrupt expects this exact turn to end. Another start or conflict
-    // invalidates the action even if the new turn has also ended by the time we resume.
-    return () => this.turnOwnershipSettled() && this.#positionRevision === revision;
+    const revision = this.#occupancy.revision;
+    return () => this.turnOwnershipSettled() && this.#occupancy.revision === revision;
   }
 
   turnAccount(turnId: string | null | undefined) {
     return turnId ? this.#turnAccounts.get(turnId) : undefined;
   }
 
-  observeHistoryTurns(turns: unknown, currentTurn?: string | null) {
-    for (const row of Array.isArray(turns) ? turns : []) {
-      if (!isObject(row) || row.status !== "inProgress") continue;
-      if (typeof row.id !== "string" || !row.id) this.#overflowed = true;
-      else if (!this.#closedTurns.has(row.id)) this.#markStarted(row.id);
-    }
-    if (currentTurn && !this.#closedTurns.has(currentTurn)) this.#markStarted(currentTurn);
+  beginHistory() {
+    return this.#occupancy.beginPage();
   }
 
-  observeHostedTurnHistory() {
-    const revision = this.#positionRevision;
-    return (turn: Record<string, unknown>) => {
-      if (turn.status !== "inProgress" || typeof turn.id !== "string" || !turn.id) return false;
-      if (this.#closedTurns.has(turn.id)) return false;
-      // A read contributes its exact occupancy even after a newer native event, but
-      // only an unchanged position can use that read to move the live cursor.
-      const current = this.#positionRevision === revision;
-      this.#markStarted(turn.id);
-      return current && this.isTurnPosition(turn.id);
+  captureHistory() {
+    const watermark = this.beginHistory();
+    return (page: CodexOccupancyPage) => this.observeHistoryTurns(page, watermark);
+  }
+
+  observeHistoryTurns(page: CodexOccupancyPage, watermark?: number) {
+    const result = this.#occupancy.observe(page, watermark);
+    for (const turnId of result.closedTurns) {
+      this.#turnAccounts.delete(turnId);
+      if (this.#reportedActive === turnId) this.#reportedActive = undefined;
+    }
+    if (!this.#occupancy.settled) this.#revokeActiveExecution();
+    return result;
+  }
+
+  hostCallbacks(observation: CodexModelTurnObservation) {
+    return {
+      beforeTurnStart: (exclusive: boolean) => this.start(observation, false, exclusive),
+      confirmTurn: (turn: JsonObject) =>
+        this.accept(observation, turn, turn.status === "inProgress"),
+      discardTurn: () => this.discard(observation),
     };
   }
 
   settleTurn(turnId: string) {
-    this.#openTurns.delete(turnId);
+    this.#occupancy.complete(turnId);
     this.#turnAccounts.delete(turnId);
-    this.#closedTurns.add(turnId);
-    if (this.#closedTurns.size > TURN_HISTORY_LIMIT) {
-      const oldest = this.#closedTurns.keys().next();
-      if (!oldest.done) this.#closedTurns.delete(oldest.value);
-      this.#closedHistoryTruncated = true;
-    }
     if (this.#reportedActive === turnId) this.#reportedActive = undefined;
-    // A terminal event only retires its own candidate. In particular, completion of the
-    // newer, visible turn cannot settle an earlier turn whose end was never observed.
-    if (this.#openTurns.size === 0) {
-      this.#ambiguous = false;
-      this.#unconfirmedDispatch = undefined;
-    }
+    if (!this.#occupancy.openIds.size) this.#unconfirmedDispatch = undefined;
   }
 
-  #markAmbiguous() {
-    if (this.#ambiguous) return;
-    this.#ambiguous = true;
-    this.#positionRevision++;
-    for (const id of this.#openTurns) this.#accepted.get(id)?.invalidateExecution();
+  #revokeActiveExecution() {
+    for (const turn of this.#occupancy.openIds) this.#accepted.get(turn)?.revokeExecution();
+    this.#pending?.revokeExecution();
   }
 
-  #markStarted(turnId: string, account?: CodexTurnAccountWitness) {
-    if (this.#openTurns.has(turnId)) return;
-    if (this.#openTurns.size) this.#markAmbiguous();
-    if (this.#openTurns.size >= TURN_HISTORY_LIMIT) {
-      this.#overflowed = true;
-      return;
+  #startTurn(turnId: string, account?: CodexTurnAccountWitness) {
+    if (this.#occupancy.start(turnId)) {
+      if (account) this.#turnAccounts.set(turnId, account);
+      if (!this.#occupancy.settled) this.#revokeActiveExecution();
     }
-    this.#openTurns.add(turnId);
-    if (account) this.#turnAccounts.set(turnId, account);
-    this.#positionRevision++;
   }
 
   permitsStop(turnId: unknown, pending: UnknownManagedCommands) {
@@ -295,148 +344,156 @@ export class CodexModelTurns {
   }
 
   acceptMaintenance(observation: CodexModelTurnObservation | undefined) {
-    if (!observation || this.#maintenance !== observation) return;
+    if (!this.#pending?.maintenance || this.#pending.observation !== observation) return;
     this.#maintenanceAcknowledged = true;
     this.#bindMaintenance();
   }
 
   #bindMaintenance() {
-    if (!this.#maintenance || !this.#maintenanceAcknowledged) return;
-    const started = this.#pendingStarted;
-    if (started) this.accept(this.#maintenance, started);
-    else if (started === null) {
+    const pending = this.#pending;
+    if (!pending?.maintenance || !this.#maintenanceAcknowledged) return;
+    const started = [...pending.candidates.values()].filter(({ started }) => started);
+    if (started.length === 1) this.accept(pending.observation, { id: started[0]!.id });
+    else if (started.length > 1) {
       this.#unconfirmedMaintenance = true;
-      this.discard(this.#maintenance);
+      this.discard(pending.observation);
     }
   }
 
   discard(observation: CodexModelTurnObservation | undefined) {
-    if (!observation || this.#pending !== observation) return;
-    const started = this.#pendingStarted;
-    // With no RPC acknowledgment, an unrecognized ID after eviction does not
-    // distinguish a new turn from a replay of a forgotten one.
-    const identified = this.#pendingClientMatched || !this.#closedHistoryTruncated;
-    this.#maintenance = undefined;
-    this.start(undefined);
-    if (!started || !identified) return;
-    // A started turn can carry a denial after a lost RPC acknowledgement. It cannot confirm X.
-    observation.rejectEarly(started);
-    this.#remember(started, observation);
+    const pending = this.#pending;
+    if (!pending || pending.observation !== observation) return;
+    this.#pending = undefined;
+    pending.rpcFinished = true;
+    pending.revokeExecution();
+    pending.flush();
+    this.#remember(this.#unresolved, pending.requestId, pending);
   }
 
-  accept(observation: CodexModelTurnObservation | undefined, turnId: string, running = true) {
-    if (!observation || this.#pending !== observation) return false;
-    const started = this.#pendingStarted;
-    const maintenance = this.#maintenance === observation;
-    const ownsAcknowledgedTurn = !this.#foreignPendingTurns.has(turnId);
-    this.#maintenance = undefined;
-    this.start(undefined);
-    if (
-      !ownsAcknowledgedTurn ||
-      (started !== undefined && started !== turnId) ||
-      this.#ambiguous ||
-      this.#overflowed
-    ) {
-      this.#markAmbiguous();
-      this.#unconfirmedDispatch = observation;
-      if (running && !observation.sawEarlyCompletion(turnId)) this.#markStarted(turnId);
-      observation.contradict();
+  accept(observation: CodexModelTurnObservation | undefined, turn: JsonObject, running = true) {
+    const pending = this.#pending;
+    if (!pending || pending.observation !== observation || typeof turn.id !== "string")
+      return false;
+    const id = turn.id;
+    this.#pending = undefined;
+    pending.rpcFinished = true;
+    // Some ACKs report a completed row, while standard turn/start replies are in progress.
+    // The ACK confirms W separately; a terminal notification supplies execution evidence.
+    pending.acknowledgment = { id, client: turnClient(turn) };
+    const relation = pending.flush();
+    if (relation.kind !== "acknowledged") {
+      this.#unconfirmedDispatch = pending;
+      pending.revokeExecution();
+      if (running && !pending.candidates.get(id)?.terminal) this.#startTurn(id);
+      this.#remember(this.#unresolved, pending.requestId, pending);
       return false;
     }
-    if (!maintenance) this.#writerAccount = observation.accountWitness;
-    this.#remember(turnId, observation);
-    observation.accept(turnId);
-    if (running && !observation.finished) {
-      this.#closedTurns.delete(turnId);
-      this.#markStarted(turnId, observation.accountWitness);
-    } else this.settleTurn(turnId);
+    if (!pending.maintenance) this.#writerAccount = pending.account;
+    this.#remember(this.#accepted, id, pending);
+    if (running && !pending.candidates.get(id)?.terminal) this.#startTurn(id, pending.account);
+    else this.settleTurn(id);
     return true;
   }
 
-  #remember(turnId: string, observation: CodexModelTurnObservation) {
-    this.#accepted.delete(turnId);
-    this.#accepted.set(turnId, observation);
-    if (this.#accepted.size > TURN_HISTORY_LIMIT) {
-      const oldest = this.#accepted.keys().next();
-      if (!oldest.done) this.#accepted.delete(oldest.value);
+  #remember(map: Map<string, DispatchedTurn>, key: string, turn: DispatchedTurn) {
+    map.delete(key);
+    map.set(key, turn);
+    if (map.size <= TURN_HISTORY_LIMIT) return;
+    for (const [oldest, evidence] of map) {
+      if (
+        evidence === turn ||
+        evidence.lastRefusal ||
+        !evidence.adopted ||
+        this.#occupancy.isOpen(evidence.adopted)
+      )
+        continue;
+      map.delete(oldest);
+      this.#affiliationTruncated = true;
+      return;
     }
+    // Still-referenced evidence cannot be reclaimed. Fail closed for new ambiguous writes.
+    this.#affiliationTruncated = true;
+    this.#retentionBlocked = true;
   }
 
   notification(threadId: string | null, event: unknown) {
     if (
       !threadId ||
       !isObject(event) ||
-      (event.method !== "turn/started" && event.method !== "turn/completed")
+      !isObject(event.params) ||
+      event.params.threadId !== threadId
     )
       return;
     const params = event.params;
-    if (!isObject(params) || params.threadId !== threadId || !isObject(params.turn)) return;
+    if (event.method === "error") {
+      if (params.willRetry !== false || typeof params.turnId !== "string") return;
+      const refusal = codexTurnRefusalEvidence(params.error);
+      if (refusal) this.#report({ kind: "error", id: params.turnId, refusal });
+      return;
+    }
+    if (!isObject(params.turn) || typeof params.turn.id !== "string" || !params.turn.id) return;
     const turn = params.turn;
-    if (typeof turn.id !== "string") return;
-    if (event.method === "turn/started") {
-      if (turn.status !== "inProgress") return;
-      if (this.#closedTurns.has(turn.id)) return;
-      const client = observedTurnClient(turn);
-      const pending = this.#pending;
-      const ownPending = pending && (client === undefined || client === pending.requestId);
-      this.#reportedActive = turn.id;
-      const account = pending
-        ? ownPending
-          ? pending.accountWitness
-          : undefined
-        : this.#writerAccount;
-      this.#markStarted(turn.id, account);
-      if (pending && !ownPending) this.#observeForeignClient(turn.id);
-      else if (pending && !this.#foreignPendingTurns.has(turn.id)) {
-        if (this.#pendingStarted === undefined) {
-          this.#pendingStarted = turn.id;
-          this.#pendingClientMatched = client !== undefined;
-        } else if (this.#pendingStarted === turn.id && client !== undefined) {
-          this.#pendingClientMatched = true;
-        } else if (
-          this.#pendingStarted !== null &&
-          this.#pendingStarted !== turn.id &&
-          !pending.sawEarlyCompletion(this.#pendingStarted)
-        )
-          this.#pendingStarted = null;
-        this.#bindMaintenance();
+    const id = String(turn.id);
+    if (event.method === "turn/started" && turn.status === "inProgress") {
+      const client = turnClient(turn);
+      if (!this.#occupancy.isClosed(id)) {
+        this.#reportedActive = id;
+        const pending = this.#pending;
+        const own =
+          pending && (!client.length || (client.length === 1 && client[0] === pending.requestId));
+        this.#startTurn(id, pending ? (own ? pending.account : undefined) : this.#writerAccount);
       }
-      return;
-    }
-    if (turn.status !== "completed" && turn.status !== "failed" && turn.status !== "interrupted")
-      return;
-    const client = observedTurnClient(turn);
-    if (
-      this.#pending &&
-      client !== undefined &&
-      !this.#accepted.has(turn.id) &&
-      !this.#closedTurns.has(turn.id)
+      this.#report({ kind: "started", id, client });
+      this.#bindMaintenance();
+    } else if (
+      event.method === "turn/completed" &&
+      ["completed", "failed", "interrupted"].includes(String(turn.status))
     ) {
-      if (client !== this.#pending.requestId) this.#observeForeignClient(turn.id);
-      else if (this.#pendingStarted === turn.id) this.#pendingClientMatched = true;
+      this.#report({
+        kind: "terminal",
+        id,
+        client: turnClient(turn),
+        succeeded: turn.status === "completed" && turn.error == null,
+        failed: turn.status === "failed" || (turn.status === "completed" && turn.error != null),
+        refusal: codexTurnRefusalEvidence(turn.error),
+      });
+      this.settleTurn(id);
     }
-    const rejected = codexTurnAccountModelRejected(turn.error);
-    this.observe(turn.id, {
-      rejected,
-      succeeded: !rejected && turn.status === "completed" && turn.error == null,
-    });
-    this.settleTurn(turn.id);
   }
 
-  #observeForeignClient(turnId: string) {
-    if (!this.#foreignPendingTurns.has(turnId)) {
-      if (this.#foreignPendingTurns.size < TURN_HISTORY_LIMIT)
-        this.#foreignPendingTurns.add(turnId);
-      else this.#overflowed = true;
+  #report(report: TurnReport) {
+    const owner = this.#accepted.get(report.id);
+    if (owner) {
+      owner.report(report);
+      owner.flush();
     }
-    if (this.#pendingStarted === turnId) this.#pendingStarted = null;
-  }
-
-  observe(turnId: string, completion: Completion) {
-    const accepted = this.#accepted.get(turnId);
-    if (accepted) accepted.complete(completion);
-    else if (!this.#closedTurns.has(turnId) && !this.#foreignPendingTurns.has(turnId))
-      this.#pending?.observeEarly(turnId, completion);
+    for (const unresolved of this.#unresolved.values()) {
+      if (unresolved === owner) continue;
+      if (
+        unresolved.candidates.has(report.id) ||
+        (report.kind !== "error" && report.client.includes(unresolved.requestId))
+      ) {
+        unresolved.report(report);
+        unresolved.flush();
+      }
+    }
+    if (report.kind !== "error") {
+      for (const accepted of this.#accepted.values()) {
+        if (accepted !== owner && report.client.includes(accepted.requestId)) {
+          accepted.report(report);
+          accepted.flush();
+        }
+      }
+    }
+    const pending = this.#pending;
+    if (!pending) return;
+    if (
+      (owner && owner !== pending) ||
+      (this.#occupancy.isClosed(report.id) && !pending.candidates.has(report.id))
+    )
+      pending.excluded.add(report.id);
+    pending.report(report);
+    pending.flush();
   }
 }
 
@@ -444,11 +501,10 @@ export function observeCodexTurnAuthorization(
   requestId: string,
   settings: CodexNativeModelSettings,
   permit: Awaited<ReturnType<CodexAccountModelCatalog["prepareDispatch"]>>,
-  invalidate: (block: () => boolean) => void,
+  invalidate: (change: () => boolean) => void,
   target?: ManagedRecord,
 ) {
   return new CodexModelTurnObservation(
-    () => invalidate(permit.block),
     requestId,
     () => ({
       execution: target && settings.observeExecution(target),
@@ -462,5 +518,6 @@ export function observeCodexTurnAuthorization(
     },
     () => invalidate(permit.invalidateRefusalSource),
     permit.accountWitness,
+    (basis, state) => invalidate(() => permit.refusal(basis, state)),
   );
 }

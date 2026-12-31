@@ -2,6 +2,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import { readManagedQueue } from "./codex-quit-work";
+import type { CodexOccupancyPage } from "./codex-turn-occupancy";
 
 type Session = Pick<CodexAppServerSession, "request">;
 
@@ -9,8 +10,10 @@ type Guards = {
   beforeAdd(): void;
   beforeStart(): void;
   recheckBeforeStart(): Promise<void>;
+  beginHistory?: HistoryObserver;
 };
 type WithdrawalProof = "immediate" | "history" | "none";
+type HistoryObserver = () => (page: CodexOccupancyPage) => void;
 
 export type CodexHostQueueOutcome =
   | { outcome: "accepted"; turnId: string; turn: Record<string, unknown> }
@@ -60,27 +63,41 @@ async function proofOfTurn<Missing extends "not-dispatched" | "retired-unconfirm
   threadId: string,
   requestId: string,
   onCompleteAbsence?: () => Missing | undefined,
+  beginHistory?: HistoryObserver,
 ): Promise<CodexHostQueueOutcome | { outcome: Missing }> {
+  const observeHistory = beginHistory?.();
+  let result: unknown;
   try {
-    const result = await session.request("thread/read", { threadId, includeTurns: true });
-    const thread = isObject(result) && result.thread;
-    if (isObject(thread) && thread.id === threadId && Array.isArray(thread.turns)) {
-      const matched = thread.turns.filter(
-        (turn) =>
-          isObject(turn) &&
-          Array.isArray(turn.items) &&
-          turn.items.some(
-            (item) => isObject(item) && item.type === "userMessage" && item.clientId === requestId,
-          ),
-      );
-      if (matched.length === 1) return acceptedTurn(matched[0]) ?? { outcome: "unknown" };
-      if (matched.length === 0 && onCompleteAbsence && thread.turns.every(fullTurnHistory)) {
-        const outcome = onCompleteAbsence();
-        if (outcome) return { outcome };
-      }
-    }
+    result = await session.request("thread/read", { threadId, includeTurns: true });
   } catch {
     // Incomplete history or a lost read cannot retire the dispatch fence.
+  }
+  const response = isObject(result) ? result : undefined;
+  const thread = response?.thread;
+  if (!isObject(thread) || thread.id !== threadId) {
+    observeHistory?.({ turns: undefined });
+    return { outcome: "unknown" };
+  }
+  const { turns, status } = thread;
+  // Item bodies and customer IDs are necessary to prove dispatch absence. Occupancy
+  // only needs the unpaginated turn list and each native turn's lifecycle status.
+  const complete =
+    Array.isArray(turns) && thread.nextCursor == null && response?.nextCursor == null;
+  observeHistory?.({ turns, status, complete });
+  if (Array.isArray(turns)) {
+    const matched = turns.filter(
+      (turn) =>
+        isObject(turn) &&
+        Array.isArray(turn.items) &&
+        turn.items.some(
+          (item) => isObject(item) && item.type === "userMessage" && item.clientId === requestId,
+        ),
+    );
+    if (matched.length === 1) return acceptedTurn(matched[0]) ?? { outcome: "unknown" };
+    if (matched.length === 0 && onCompleteAbsence && complete && turns.every(fullTurnHistory)) {
+      const outcome = onCompleteAbsence();
+      if (outcome) return { outcome };
+    }
   }
   return { outcome: "unknown" };
 }
@@ -92,6 +109,7 @@ async function withdraw(
   queuedSubmissionId: string,
   proof: WithdrawalProof,
   reason?: string,
+  beginHistory?: HistoryObserver,
 ): Promise<CodexHostQueueOutcome> {
   let deleted = false;
   try {
@@ -107,6 +125,7 @@ async function withdraw(
     threadId,
     requestId,
     deleted && proof === "history" ? () => "not-dispatched" as const : undefined,
+    beginHistory,
   );
 }
 
@@ -116,7 +135,7 @@ export async function dispatchCodexHostQueue(
   threadId: string,
   requestId: string,
   input: unknown,
-  { beforeAdd, beforeStart, recheckBeforeStart }: Guards,
+  { beforeAdd, beforeStart, recheckBeforeStart, beginHistory }: Guards,
 ): Promise<CodexHostQueueOutcome> {
   let addDispatched = false;
   let added: unknown;
@@ -132,7 +151,7 @@ export async function dispatchCodexHostQueue(
   } catch (error) {
     if (!addDispatched) throw error;
     if (explicitlyRejected(error)) return { outcome: "not-dispatched" };
-    return reconcileCodexHostQueue(session, threadId, requestId);
+    return reconcileCodexHostQueue(session, threadId, requestId, undefined, beginHistory);
   }
   const item = isObject(added) && added.queuedSubmission;
   if (
@@ -141,7 +160,7 @@ export async function dispatchCodexHostQueue(
     typeof item.id !== "string" ||
     !item.id
   )
-    return reconcileCodexHostQueue(session, threadId, requestId);
+    return reconcileCodexHostQueue(session, threadId, requestId, undefined, beginHistory);
 
   const queuedSubmissionId = item.id;
   let startDispatched = false;
@@ -172,17 +191,33 @@ export async function dispatchCodexHostQueue(
     const invalidRequest =
       startDispatched && error instanceof CodexAppServerError && error.code === -32600;
     if (invalidRequest && error.message === `queued submission not found: ${queuedSubmissionId}`)
-      return proofOfTurn<never>(session, threadId, requestId);
+      return proofOfTurn<never>(session, threadId, requestId, undefined, beginHistory);
     if (!startDispatched || explicitlyRejected(error)) {
       const reason =
         invalidRequest && error.message === "thread already has an active or pending turn"
           ? REMOTE_ERROR_CODES.workerBusy
           : guardReason;
-      return withdraw(session, threadId, requestId, queuedSubmissionId, "immediate", reason);
+      return withdraw(
+        session,
+        threadId,
+        requestId,
+        queuedSubmissionId,
+        "immediate",
+        reason,
+        beginHistory,
+      );
     }
   }
   // Codex can start the turn before returning an internal error while removing its queue row.
-  return withdraw(session, threadId, requestId, queuedSubmissionId, "none");
+  return withdraw(
+    session,
+    threadId,
+    requestId,
+    queuedSubmissionId,
+    "none",
+    undefined,
+    beginHistory,
+  );
 }
 
 /** Resolve the persisted fence without issuing a new add or start. */
@@ -190,18 +225,22 @@ export async function reconcileCodexHostQueue(
   session: Session,
   threadId: string,
   requestId: string,
+  retiredWriter?: undefined,
+  beginHistory?: HistoryObserver,
 ): Promise<CodexHostQueueOutcome>;
 export async function reconcileCodexHostQueue(
   session: Session,
   threadId: string,
   requestId: string,
   retiredWriter: () => boolean,
+  beginHistory?: HistoryObserver,
 ): Promise<CodexHostQueueRecovery>;
 export async function reconcileCodexHostQueue(
   session: Session,
   threadId: string,
   requestId: string,
   retiredWriter?: () => boolean,
+  beginHistory?: HistoryObserver,
 ): Promise<CodexHostQueueRecovery> {
   let queuedSubmissionId: string | undefined;
   let completeAbsence = false;
@@ -231,8 +270,12 @@ export async function reconcileCodexHostQueue(
   }
   return queuedSubmissionId
     ? // A crash after starting a turn but before removing its row can leave both pieces of evidence.
-      withdraw(session, threadId, requestId, queuedSubmissionId, "history")
-    : proofOfTurn(session, threadId, requestId, () =>
-        completeAbsence && retiredWriter?.() ? "retired-unconfirmed" : undefined,
+      withdraw(session, threadId, requestId, queuedSubmissionId, "history", undefined, beginHistory)
+    : proofOfTurn(
+        session,
+        threadId,
+        requestId,
+        () => (completeAbsence && retiredWriter?.() ? "retired-unconfirmed" : undefined),
+        beginHistory,
       );
 }

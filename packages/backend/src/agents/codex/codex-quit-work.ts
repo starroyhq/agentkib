@@ -16,6 +16,7 @@ import { managedTurnMode, managedTurnSettings } from "./managed-policy";
 import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
 import { CODEX_AUTH_UNAVAILABLE, type CodexAccountStartupProbe } from "./codex-send-auth";
 import { readCodexRecoveryQueue } from "./codex-worker-restart";
+import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
 import type { ManagedRecord } from "./managed-records";
 
 export const codexQuitEvidence = z.strictObject({
@@ -300,6 +301,17 @@ export function codexQuitQueue(
     record.native_id,
     managedTurnMode(record),
   );
+}
+
+/** Only a verified empty native queue can exclude an autonomous competing opening. */
+export async function codexExclusiveOpen(
+  runner: { session: CodexAppServerSession; queueVerified: boolean | null },
+  threadId: string,
+) {
+  if (!runner.queueVerified)
+    return codexServerVersion(runner.session.userAgent) === MINIMUM_CODEX_WRITER_VERSION;
+  const queue = await readManagedQueue(runner.session, threadId, 1).catch(() => undefined);
+  return queue?.complete === true && queue.data.length === 0;
 }
 
 export async function interruptedCodexEvidence(

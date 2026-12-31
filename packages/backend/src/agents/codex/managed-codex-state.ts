@@ -48,7 +48,6 @@ export type AppliedCodexEvent = {
   publishState?: true;
   reply?: ServerRequestReply;
   turnReply?: string;
-  accountModelRejected?: true;
 };
 
 /**

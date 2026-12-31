@@ -40,21 +40,36 @@ export function codexTurnAccountModelRejected(error: unknown): boolean {
   );
 }
 
-export type CodexTurnFailure = { text: string; accountModelRejected: boolean };
+/** Positive and opposing reason evidence are accumulated separately; null adds neither. */
+export function codexTurnRefusalEvidence(error: unknown): number {
+  if (!isObject(error)) return 0;
+  if (codexTurnAccountModelRejected(error)) return 1;
+  const nested = isObject(error.error) ? error.error : undefined;
+  const parts = [
+    error.subreason,
+    nested?.subreason,
+    error.code,
+    nested?.code,
+    error.message,
+    error.additionalDetails ?? error.additional_details,
+  ];
+  return parts.some((part) => typeof part === "string" && part.trim() === ACCOUNT_MODEL_REJECTED)
+    ? 3
+    : 0;
+}
+
+export type CodexTurnFailure = { text: string };
 
 export function codexTurnFailure(error: unknown): CodexTurnFailure | null {
   const text = codexErrorText(error);
-  return text ? { text, accountModelRejected: codexTurnAccountModelRejected(error) } : null;
+  return text ? { text } : null;
 }
 
 export function codexCompletionError(turn: JsonObject, reported: CodexTurnFailure | null) {
   const failed = turn.status === "failed" || (turn.status === "completed" && turn.error != null);
   const failure = failed && (codexTurnFailure(turn.error) ?? reported);
   return failure && typeof turn.id === "string" && turn.id
-    ? {
-        event: codexTurnErrorEvent(turn.id, failure.text, new Date().toISOString()),
-        ...(failure.accountModelRejected && { accountModelRejected: true as const }),
-      }
+    ? { event: codexTurnErrorEvent(turn.id, failure.text, new Date().toISOString()) }
     : undefined;
 }
 

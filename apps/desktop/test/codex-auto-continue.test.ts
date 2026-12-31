@@ -4209,6 +4209,98 @@ describe("a Codex Project Agent's thread", () => {
     }
   });
 
+  it.each([
+    ["routed", "worker_restart", true],
+    ["unrouted", "worker_restart", true],
+    ["unrouted-newly-unlisted", "worker_restart", false],
+    ["api-key", "worker_restart", false],
+    ["no-subject", "worker_restart", false],
+    ["routing-missing", "worker_restart", false],
+    ["api-key", "stop", true],
+    ["no-subject", "stop", true],
+    ["routing-missing", "stop", true],
+  ] as const)(
+    "distinguishes Codex login use from transfer (%s, %s)",
+    async (shape, action, accepted) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+      const routed = chatgptAccount("account-a", "restart-workspace");
+      const account =
+        shape === "api-key"
+          ? apiKeyAccount
+          : shape === "no-subject"
+            ? { ...routed, userId: undefined, workspaceRouting: undefined }
+            : shape === "routing-missing"
+              ? { ...routed, workspaceRouting: undefined }
+              : shape.startsWith("unrouted")
+                ? { ...routed, workspaceRouting: null }
+                : routed;
+      const turnId = randomUUID();
+      f.intercept((method, params, server) => {
+        if (method === "account/read") return account;
+        if (method === "turn/start") return { turn: { id: turnId, status: "inProgress" } };
+        if (method === "turn/interrupt") {
+          server.complete({ id: params.turnId, status: "interrupted" });
+          return {};
+        }
+        if (method === "thread/queue/list") return { data: [], nextCursor: null };
+      });
+      const requestId = randomUUID();
+      expect(await f.send({ requestId })).toMatchObject({ accepted: true });
+      const { call, deviceId, lead, leadId } = await workerSettingsFixture(f);
+      if (shape === "unrouted-newly-unlisted") {
+        f.setModels([listedCodexModel("model-b")]);
+        expect(await call("worker_settings")).toMatchObject({
+          settings: { nextTurnModelAvailability: { available: false, reason: "model-unverified" } },
+        });
+      }
+      const before = f.requests.length;
+      const stopId = randomUUID();
+      const result =
+        action === "stop"
+          ? await f.sendWithState(await f.live(), { operation: "stop", requestId: stopId, turnId })
+          : await call(action);
+      expect(
+        f.requests
+          .slice(before)
+          .filter(({ method }) => ["turn/interrupt", "thread/resume"].includes(method)),
+      ).toEqual(
+        accepted
+          ? [
+              { method: "turn/interrupt", params: { threadId: nativeId, turnId } },
+              ...(action === "stop"
+                ? []
+                : [
+                    {
+                      method: "thread/resume",
+                      params: expect.objectContaining({ threadId: nativeId }),
+                    },
+                  ]),
+            ]
+          : [],
+      );
+      expect(result).toMatchObject(
+        accepted
+          ? { accepted: true }
+          : { accepted: false, controlOutcome: "not-dispatched", reason: "model-unverified" },
+      );
+      const restarts = lead.status(leadId)?.records.filter(({ kind }) => kind === "restart") ?? [];
+      expect(restarts).toHaveLength(accepted && action === "worker_restart" ? 1 : 0);
+      if (accepted && action === "worker_restart") {
+        expect(restarts[0]).toMatchObject({ outcome: "accepted" });
+        expect(
+          readControlReceipt(f.root, { requestId: restarts[0]!.requestId!, deviceId }),
+        ).toMatchObject({
+          status: "accepted",
+        });
+      }
+      if (!accepted) expect(await f.live()).toMatchObject({ status: "running", turnId });
+      expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+        status: "accepted",
+      });
+    },
+  );
+
   it.each(["unchanged", "other-thread", "conflicting", "completed-replacement"] as const)(
     "checks current-turn position again at the actual steer write (%s)",
     async (scenario) => {
@@ -16918,6 +17010,213 @@ describe("a managed Codex turn that meets the usage limit", () => {
           method: "thread/queue/start",
           params: { threadId: nativeId, queuedSubmissionId: "tail-row" },
         },
+      ]);
+    },
+  );
+
+  it.each([
+    ["first-read", "mixed", "fifo"],
+    ["first-read", "mixed", "direct"],
+    ["reconcile", "mixed", "fifo"],
+    ["reconcile", "mixed", "direct"],
+    ["first-read", "two-active", "fifo"],
+    ["first-read", "two-active-reversed", "fifo"],
+    ["reconcile", "two-active", "fifo"],
+    ["first-read", "ended", "fifo"],
+    ["reconcile", "ended", "direct"],
+    ["first-read", "active-no-turn", "fifo"],
+    ["first-read", "bad-row", "fifo"],
+    ["first-read", "missing-page", "fifo"],
+    ["first-read", "contradictory-turn", "direct"],
+    ["first-read", "no-match", "fifo"],
+    ["reconcile", "multiple-matches", "fifo"],
+    ["first-read", "newer-notification", "fifo"],
+  ] as const)(
+    "independently consumes the whole hosted history page (%s, %s, %s)",
+    async (stage, page, followup) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const native = f.servers.at(-1)!;
+      const headTurn = randomUUID();
+      const otherTurn = randomUUID();
+      const conflictingTurn = randomUUID();
+      const foreignClient = randomUUID();
+      const followedByTail = followup === "fifo";
+      for (const text of ["Hosted head", ...(followedByTail ? ["Hosted tail"] : [])])
+        expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+      native.complete();
+      const [first] = await provider.ownerWaitScheduleList();
+      const headId = first!.next!.requestId;
+      const schedule = async (row: typeof first) => {
+        const { itemId, deviceId, requestId } = row!.next!;
+        const request = {
+          agent: "codex",
+          hostQueue: true,
+          sessionId: row!.sessionId,
+          runtimeBootId: row!.runtimeBootId,
+          expectedRevision: row!.revision,
+          itemId,
+          deviceId,
+          requestId,
+        };
+        const { permitId } = await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-prepare",
+        });
+        expect(permitId).toEqual(expect.any(String));
+        return provider.ownerWaitSchedule({ ...request, operation: "schedule-dispatch", permitId });
+      };
+      const item = (id: string, clientId: string, status: "inProgress" | "completed") => ({
+        id,
+        status,
+        itemsView: "full",
+        items: [{ type: "userMessage", id: randomUUID(), clientId, content: [] }],
+      });
+      const completeThread = (turns: unknown[], status: "active" | "idle") => ({
+        thread: { id: nativeId, cwd: f.workspace, status: { type: status }, turns },
+      });
+      let headSent = false;
+      let readCount = 0;
+      const twoActive = page.startsWith("two-active");
+      f.intercept((method, params) => {
+        if (method === "thread/queue/add" && params.clientUserMessageId === headId) {
+          headSent = true;
+          return new Error("native add response lost");
+        }
+        if (method === "thread/queue/add")
+          return {
+            queuedSubmission: { id: "tail-row", clientUserMessageId: params.clientUserMessageId },
+          };
+        if (method === "thread/queue/start" || method === "turn/start")
+          return { turn: { id: "newly-dispatched", status: "inProgress", items: [] } };
+        if (!headSent) return;
+        if (method === "thread/queue/list") return { data: [], nextCursor: null };
+        if (method !== "thread/read") return;
+        readCount++;
+        if (stage === "reconcile" && readCount === 1) return completeThread([], "idle");
+        if (page === "no-match")
+          return completeThread([item(otherTurn, foreignClient, "inProgress")], "active");
+        if (page === "multiple-matches")
+          return completeThread(
+            [item(headTurn, headId, "completed"), item(otherTurn, headId, "inProgress")],
+            "active",
+          );
+        const head = item(
+          headTurn,
+          headId,
+          page.startsWith("two-active") ? "inProgress" : "completed",
+        );
+        const other = item(otherTurn, foreignClient, page === "ended" ? "completed" : "inProgress");
+        if (page === "newer-notification") {
+          native.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: conflictingTurn, status: "inProgress" } },
+          });
+          native.complete({ id: conflictingTurn });
+        }
+        if (page === "active-no-turn") return completeThread([head], "active");
+        if (page === "bad-row") return completeThread([head, { status: "inProgress" }], "idle");
+        if (page === "missing-page")
+          return { thread: { id: nativeId, status: { type: "active" } } };
+        if (page === "contradictory-turn")
+          return completeThread([head, other, { ...other, status: "completed" }], "active");
+        if (page === "two-active-reversed") return completeThread([other, head], "active");
+        return completeThread([head, other], page === "ended" ? "idle" : "active");
+      });
+
+      const from = f.requests.length;
+      const headResult = await schedule(first);
+      const noMatch = page === "no-match" || page === "multiple-matches" || page === "missing-page";
+      expect(headResult).toMatchObject({
+        accepted: !noMatch && stage === "first-read",
+        controlOutcome: noMatch || stage === "reconcile" ? "unknown" : "accepted",
+      });
+      if (twoActive) {
+        if (stage === "reconcile") await provider.ownerWaitScheduleList();
+        native.complete({ id: headTurn });
+      }
+      const [next] = await provider.ownerWaitScheduleList();
+      const live = await f.live();
+      const frames = () =>
+        f.requests
+          .slice(from)
+          .filter(({ method }) =>
+            ["thread/queue/add", "thread/queue/start", "turn/start"].includes(method),
+          );
+      const expectedHead = {
+        method: "thread/queue/add",
+        params: expect.objectContaining({ clientUserMessageId: headId }),
+      };
+      const canWrite = page === "ended";
+      if (followup === "direct") {
+        const directId = randomUUID();
+        const result = await f.sendWithState(live, { requestId: directId });
+        expect(result).toMatchObject(
+          canWrite ? { accepted: true } : { accepted: false, controlOutcome: "not-dispatched" },
+        );
+        if (!canWrite) expect(result.error ?? result.reason).toBe("session-busy");
+        expect(frames()).toEqual(
+          canWrite
+            ? [
+                expectedHead,
+                {
+                  method: "turn/start",
+                  params: expect.objectContaining({
+                    threadId: nativeId,
+                    clientUserMessageId: directId,
+                  }),
+                },
+              ]
+            : [expectedHead],
+        );
+        return;
+      }
+      if (next?.next) {
+        if (canWrite) await schedule(next);
+        else
+          expect(await schedule(next)).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+          });
+      }
+      if (canWrite) {
+        expect(next?.next).toBeTruthy();
+        expect(frames().map(({ method }) => method)).toEqual([
+          "thread/queue/add",
+          "thread/queue/add",
+          "thread/queue/start",
+        ]);
+        expect(frames()[1]?.params).toMatchObject({
+          threadId: nativeId,
+          clientUserMessageId: next!.next!.requestId,
+        });
+        expect(frames()[2]?.params).toMatchObject({
+          threadId: nativeId,
+          queuedSubmissionId: "tail-row",
+        });
+        return;
+      }
+      if (page === "mixed" || page === "no-match" || page === "multiple-matches")
+        expect(live).toMatchObject({ turnId: otherTurn, status: "running" });
+      expect(frames()).toEqual([expectedHead]);
+      const queue = () =>
+        f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id });
+      expect((await queue()).data).toEqual([
+        ...(noMatch ? [expect.objectContaining({ requestId: headId, status: "unknown" })] : []),
+        expect.objectContaining({ text: "Hosted tail", status: "pending" }),
+      ]);
+      if (!twoActive) return;
+      native.complete({ id: otherTurn });
+      await f.live();
+      const [ready] = await provider.ownerWaitScheduleList();
+      expect(ready?.next).toBeTruthy();
+      expect(await schedule(ready)).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(frames().map(({ method }) => method)).toEqual([
+        "thread/queue/add",
+        "thread/queue/add",
+        "thread/queue/start",
       ]);
     },
   );

@@ -1,6 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
-import type { ManagedBinding, ManagedBindingIdentity } from "../../sessions/managed-bindings";
+import {
+  hasOriginRequestId,
+  type ManagedBinding,
+  type ManagedBindingIdentity,
+} from "../../sessions/managed-bindings";
 import { AcpUndispatchedError } from "./antigravity-acp";
 
 function hasTable(database: DatabaseSync, name: string) {
@@ -10,13 +14,22 @@ function hasTable(database: DatabaseSync, name: string) {
   );
 }
 
-function hasCreateAssociation(database: DatabaseSync, sessionId: string, nativeId: string | null) {
-  if (
-    !database
-      .prepare("SELECT 1 FROM pragma_table_info('managed_commands') WHERE name='evidence'")
-      .get()
-  )
-    return false;
+function hasCreateAssociation(
+  database: DatabaseSync,
+  sessionId: string,
+  nativeId: string | null,
+  includeAmbiguous: boolean,
+) {
+  const columns = new Set(
+    database
+      .prepare("PRAGMA table_info(managed_commands)")
+      .all()
+      .map(({ name }) => name),
+  );
+  if (!columns.has("evidence")) return false;
+  const snapshot = columns.has("submitted_intent_snapshot")
+    ? "CASE WHEN json_valid(submitted_intent_snapshot) THEN submitted_intent_snapshot END"
+    : "NULL";
 
   // A partial match is counterevidence to using the ordinary default-library path.
   // Only a lease corroborated by its recorded binding proves a different domain.
@@ -39,33 +52,42 @@ function hasCreateAssociation(database: DatabaseSync, sessionId: string, nativeI
   return !!database
     .prepare(`
       WITH creates AS (
-        SELECT CASE WHEN json_valid(evidence) THEN evidence END AS evidence,
-          CASE WHEN json_valid(result) THEN result END AS receipt
-        FROM managed_commands WHERE session_id GLOB 'antigravity-create:*'
+        SELECT session_id, phase,
+          CASE WHEN json_valid(evidence) THEN evidence END AS evidence,
+          CASE WHEN json_valid(result) THEN result END AS receipt,
+          ${snapshot} AS intent
+        FROM managed_commands
       )
       SELECT 1 FROM creates
       WHERE (
+        session_id GLOB 'antigravity-create:*'
+        OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
+        OR (json_extract(evidence,'$.operation')='create'
+          AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed')
+        OR json_extract(intent,'$.source')='antigravity-managed-create'
+      ) AND (
         json_extract(evidence,'$.agyCreateSessionId')=$sessionId
         OR (
-          ($nativeId IS NOT NULL OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL)
-          AND json_extract(receipt,'$.sessionId')=$sessionId
+          ($includeAmbiguous=1 OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
+            OR (phase IN ('prepared','dispatched') AND $nativeId IS NOT NULL))
+          AND (session_id=$sessionId OR json_extract(receipt,'$.sessionId')=$sessionId
+            OR json_extract(evidence,'$.nativeId')=$nativeId COLLATE NOCASE
+            OR json_extract(receipt,'$.nativeId')=$nativeId COLLATE NOCASE)
         )
-        OR json_extract(evidence,'$.nativeId')=$nativeId COLLATE NOCASE
-        OR json_extract(receipt,'$.nativeId')=$nativeId COLLATE NOCASE
       ) AND NOT (
         json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain}
       ) LIMIT 1
     `)
-    .get({ sessionId, nativeId });
+    .get({ sessionId, nativeId, includeAmbiguous: Number(includeAmbiguous) });
 }
 
-function hasCreateOrigin(database: DatabaseSync, sessionId: string, nativeId: string) {
+function hasCreateOrigin(database: DatabaseSync, sessionId: string, nativeId: string | null) {
   if (!hasTable(database, "managed_session_origins")) return false;
   const otherDomain = hasTable(database, "managed_bindings")
     ? `EXISTS (
       SELECT 1 FROM managed_bindings shared WHERE shared.session_id=origin.session_id
         AND shared.storage_scope='shared-slot' AND shared.native_id=origin.native_id COLLATE NOCASE
-        AND (shared.origin_request_id IS NULL OR shared.origin_request_id=origin.create_request_id)
+        ${hasOriginRequestId(database) ? "AND (shared.origin_request_id IS NULL OR shared.origin_request_id=origin.create_request_id)" : ""}
     )`
     : "0";
   return !!database
@@ -78,13 +100,18 @@ function hasCreateOrigin(database: DatabaseSync, sessionId: string, nativeId: st
     .get({ sessionId, nativeId });
 }
 
-function hasPrivateCreateHistory(dataDir: string, sessionId: string, nativeId: string | null) {
+function hasPrivateCreateHistory(
+  dataDir: string,
+  sessionId: string,
+  nativeId: string | null,
+  includeAmbiguous: boolean,
+) {
   return (
     withManagedLedgerReader(
       dataDir,
       (database) =>
-        (nativeId !== null && hasCreateOrigin(database, sessionId, nativeId)) ||
-        hasCreateAssociation(database, sessionId, nativeId),
+        (includeAmbiguous && hasCreateOrigin(database, sessionId, nativeId)) ||
+        hasCreateAssociation(database, sessionId, nativeId, includeAmbiguous),
       "no-wait",
     ) === true
   );
@@ -95,13 +122,20 @@ export function needsPrivateCreateProof(dataDir: string, binding?: ManagedBindin
   return (
     binding?.storageScope === "provider-default" &&
     (!!binding.originRequestId ||
-      hasPrivateCreateHistory(dataDir, binding.sessionId, binding.nativeId))
+      hasPrivateCreateHistory(dataDir, binding.sessionId, binding.nativeId, true))
   );
 }
 
 /** A first prompt may reach the native library before the binding commits. */
-export function assertNoUnboundPrivateCreate(dataDir: string, sessionId: string) {
-  if (hasPrivateCreateHistory(dataDir, sessionId, null))
+export function assertNoUnboundPrivateCreate(
+  dataDir: string,
+  sessionId: string,
+  nativeId: string | undefined,
+  privateFacility: boolean,
+) {
+  // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
+  // Direct private or outstanding evidence still fences those targets.
+  if (hasPrivateCreateHistory(dataDir, sessionId, nativeId ?? null, privateFacility))
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }
 
@@ -123,7 +157,7 @@ export function assertNewPrivateCreateIdentity(
     `)
       .get(sessionId, provider, nativeId) ||
     hasCreateOrigin(database, sessionId, nativeId) ||
-    hasCreateAssociation(database, sessionId, nativeId)
+    hasCreateAssociation(database, sessionId, nativeId, true)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

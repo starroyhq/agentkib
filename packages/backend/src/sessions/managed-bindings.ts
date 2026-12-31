@@ -102,7 +102,7 @@ function schemaReady(database: DatabaseSync) {
   );
 }
 
-function hasOriginRequestId(database: DatabaseSync) {
+export function hasOriginRequestId(database: DatabaseSync) {
   return !!database
     .prepare("SELECT 1 FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'")
     .get();

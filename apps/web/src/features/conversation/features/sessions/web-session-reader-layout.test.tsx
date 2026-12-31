@@ -285,8 +285,11 @@ it.each(["send", "advancedControl"] as const)(
 
 it("discards a pending resume check after the session changes and returns", async () => {
   const pause = { role: "lead", workers: 1, paused: true, reason: "user-paused" } as const;
-  const request = Promise.withResolvers<unknown>();
-  const projectAgent = vi.fn(() => request.promise);
+  let resolveStatus!: (status: { lead: typeof pause & { sessionId: string } }) => void;
+  const status = new Promise<{ lead: typeof pause & { sessionId: string } }>((resolve) => {
+    resolveStatus = resolve;
+  });
+  const projectAgent = vi.fn(() => status);
   const manageProjectAgent = vi.fn();
   const base = {
     ...state,
@@ -317,7 +320,7 @@ it("discards a pending resume check after the session changes and returns", asyn
   view.update();
   state = select("before");
   view.update();
-  await act(async () => request.resolve({ lead: { ...pause, sessionId: "before" } }));
+  await act(async () => resolveStatus({ lead: { ...pause, sessionId: "before" } }));
   expect(manageProjectAgent).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
 });

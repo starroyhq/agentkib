@@ -79,7 +79,6 @@ type Relation =
 /** Correlation of a physical open step is independent of its terminal and thread occupancy. */
 export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
   const { requestId, acknowledgment: ack, candidates, excluded } = facts;
-  if (facts.overflowed) return { kind: "conflict" };
   const genuine = [...candidates.values()].filter(({ id }) => !excluded.has(id));
   const matches = genuine.filter(({ clients }) => clients.has(requestId));
   const ackOwn = ack?.client.length === 1 && ack.client[0] === requestId;
@@ -91,7 +90,9 @@ export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
   const row = ack && candidates.get(ack.id);
   if (row && (row.clientConflict || (row.clients.size > 0 && !row.clients.has(requestId))))
     return { kind: "conflict" };
-  if (ack && (ackOwn || matches.length === 1)) return { kind: "acknowledged", id: ack.id };
+  if (ack && ackOwn) return { kind: "acknowledged", id: ack.id };
+  if (facts.overflowed) return { kind: "conflict" };
+  if (ack && matches.length === 1) return { kind: "acknowledged", id: ack.id };
 
   const unmatched = genuine.filter(({ clients, started }) => started && clients.size === 0);
   if (ack) {

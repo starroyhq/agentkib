@@ -48,6 +48,7 @@ function executionCurrent(continuity: { intact: boolean }, target: () => boolean
 class DispatchedTurn {
   readonly refusalBasis = {};
   readonly candidates = new Map<string, TurnEvidence>();
+  readonly foreign = new Map<string, TurnEvidence>();
   readonly refusalAt = new Map<string, boolean>();
   readonly continuity = { intact: true };
   acknowledgment: TurnDispatchFacts["acknowledgment"];
@@ -65,7 +66,7 @@ class DispatchedTurn {
   constructor(
     readonly observation: CodexModelTurnObservation,
     readonly excluded: Set<string>,
-    readonly completeCut: boolean,
+    public completeCut: boolean,
     public exclusive: boolean,
     readonly maintenance: boolean,
     readonly target: { execution?: () => boolean; refusal: () => boolean },
@@ -91,22 +92,52 @@ class DispatchedTurn {
       return;
     let row = this.candidates.get(report.id);
     if (!row) {
-      if (this.candidates.size >= TURN_HISTORY_LIMIT) {
-        this.overflowed = true;
+      const previous = this.foreign.get(report.id);
+      const clients = report.kind === "error" ? [] : report.client;
+      const own = clients.includes(this.requestId);
+      if (!own && (previous || clients.length)) {
+        const foreign = previous ?? emptyTurnEvidence(report.id);
+        this.#accumulate(foreign, report);
+        this.foreign.set(report.id, foreign);
+        if (this.foreign.size > TURN_HISTORY_LIMIT) {
+          const oldest = this.foreign.keys().next();
+          if (!oldest.done) {
+            this.foreign.delete(oldest.value);
+            this.refusalAt.delete(oldest.value);
+          }
+          this.completeCut = false;
+        }
         return;
       }
-      row = emptyTurnEvidence(report.id);
+      if (this.candidates.size >= TURN_HISTORY_LIMIT) {
+        this.overflowed = true;
+        if (!own) return;
+        const replaceable = [...this.candidates.values()].find(
+          ({ clients }) => !clients.has(this.requestId),
+        );
+        if (!replaceable) return;
+        this.candidates.delete(replaceable.id);
+        this.refusalAt.delete(replaceable.id);
+      }
+      row = previous ?? emptyTurnEvidence(report.id);
+      this.foreign.delete(report.id);
       this.candidates.set(report.id, row);
     }
+    this.#accumulate(row, report);
+    if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
+  }
+
+  #accumulate(row: TurnEvidence, report: TurnReport) {
     accumulateTurnEvidence(row, report);
     // Take the model sample at the actual rejection, including a split final error.
     if (report.kind !== "started" && report.refusal === 1 && !this.refusalAt.has(row.id))
       this.refusalAt.set(row.id, this.target.refusal());
-    if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
   }
 
   acknowledge(turn: JsonObject, sequence: number) {
     if (this.acknowledgment || typeof turn.id !== "string" || !turn.id) return;
+    const foreign = this.foreign.get(turn.id);
+    if (foreign) this.candidates.set(turn.id, foreign);
     this.acknowledgment = { id: turn.id, client: turnClient(turn), sequence };
     this.rpcFinished = true;
     this.deliveryConfirmed = this.flush().kind === "acknowledged";
@@ -484,6 +515,7 @@ export class CodexModelTurns {
       if (unresolved === owner) continue;
       if (
         !unresolved.candidates.has(report.id) &&
+        !unresolved.foreign.has(report.id) &&
         (owner || stagedOwner || this.#occupancy.isClosed(report.id))
       )
         continue;

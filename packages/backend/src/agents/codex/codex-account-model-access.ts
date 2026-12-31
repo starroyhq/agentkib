@@ -1206,16 +1206,13 @@ export async function requestCodexModelWrite(
 ) {
   let written = false;
   try {
-    return await session.request(
-      method,
-      params,
-      () => {
-        beforeWrite();
-        written = true;
-      },
-      timeout,
-      onResult,
-    );
+    const write = () => {
+      beforeWrite();
+      written = true;
+    };
+    return await (onResult
+      ? session.request(method, params, write, timeout, onResult)
+      : session.request(method, params, write, timeout));
   } catch (error) {
     if (written && isCodexAccountModelRejection(error)) onRefusal?.(method);
     throw error;

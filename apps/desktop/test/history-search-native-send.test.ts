@@ -132,6 +132,17 @@ function observeAttributedTurn(variant, p) {
     refuse(otherTurn);
     return foreign;
   }
+  if (variant.startsWith('ack-terminal-budget-')) {
+    const [, size, finalClient] = /^ack-terminal-budget-(\d+)-(foreign|own)$/.exec(variant);
+    const count = Number(size);
+    for (let index = 0; index < count; index++) {
+      const turn = { ...own, id: '01900000-0000-7000-8002-' + String(index).padStart(12, '0') };
+      const client = index === count - 1 && finalClient === 'own'
+        ? p.clientUserMessageId : 'other-customer-' + index;
+      completed({ ...turnWithClient(turn, client, p.input), status: 'completed' });
+    }
+    return own;
+  }
   if (variant === 'await-terminal') {
     started(own);
     return own;
@@ -390,11 +401,17 @@ input.on('line', (line) => {
         const clientId = variant === 'foreign-client' ? 'external-request' : p.clientUserMessageId;
         const failed = { ...turnWithClient(otherTurn, clientId, p.input), status: 'failed', error: null };
         deferredRefusal = {
-          error: { method: 'error', params: {
-            threadId: variant === 'foreign-thread' ? 'different-thread' : id,
-            turnId: otherTurn.id, willRetry: false, error: modelTurnFailure(otherTurn).error,
+          error: variant === 'conflicting-client'
+            ? { method: 'turn/started', params: {
+              threadId: id, turn: turnWithClient(otherTurn, 'external-request', p.input),
+            } }
+            : { method: 'error', params: {
+              threadId: variant === 'foreign-thread' ? 'different-thread' : id,
+              turnId: otherTurn.id, willRetry: false, error: modelTurnFailure(otherTurn).error,
+            } },
+          terminal: { method: 'turn/completed', params: {
+            threadId: id, turn: variant === 'conflicting-client' ? modelTurnFailure(failed) : failed,
           } },
-          terminal: { method: 'turn/completed', params: { threadId: id, turn: failed } },
         };
         frame({ id: request.id, error: { code: -32603, message: 'failed to confirm turn' } });
         return;
@@ -952,7 +969,7 @@ describe("history references through the real Backend and native protocol", () =
     25_000,
   );
 
-  it.each(["same-client", "foreign-client", "foreign-thread"] as const)(
+  it.each(["same-client", "foreign-client", "foreign-thread", "conflicting-client"] as const)(
     "collects an unassigned final error before a late terminal disambiguates it (%s)",
     async (variant) => {
       const f = await fixture("codex", false, "0.177.1", "control-only");
@@ -980,6 +997,7 @@ describe("history references through the real Backend and native protocol", () =
       await f.setNativeCase("deliver-post-error-terminal");
       expect(await settings()).toMatchObject({ status: 200 });
       const denied = variant === "same-client";
+      const conflicted = variant === "conflicting-client";
       const independent = await f.local("/managed/create", {
         workspaceId: "fixture",
         requestId: randomUUID(),
@@ -997,9 +1015,11 @@ describe("history references through the real Backend and native protocol", () =
         (await f.frames())
           .filter(({ method }) => method === "thread/start")
           .map(({ params }) => params.model ?? null),
-      ).toEqual(denied ? [null] : [null, "other-model"]);
+      ).toEqual(denied || conflicted ? [null] : [null, "other-model"]);
       expect(independent).toMatchObject(
-        denied ? { status: 409, body: { error: "account-restricted" } } : { status: 200 },
+        denied || conflicted
+          ? { status: 409, body: { error: denied ? "account-restricted" : "model-unverified" } }
+          : { status: 200 },
       );
     },
     25_000,
@@ -1061,6 +1081,32 @@ describe("history references through the real Backend and native protocol", () =
           .filter(({ method }) => method === "thread/start")
           .map(({ params }) => params.model ?? null),
       ).toEqual(denied ? [null] : [null, "other-model"]);
+    },
+    25_000,
+  );
+
+  it.each([
+    [31, "foreign"],
+    [32, "foreign"],
+    [33, "foreign"],
+    [33, "own"],
+  ] as const)(
+    "keeps an exact ACK independent of the foreign terminal budget (%s, %s)",
+    async (count, customer) => {
+      const f = await fixture("codex", false, "0.177.1", "control-only");
+      await f.setNativeCase(`attribution-ack-terminal-budget-${count}-${customer}:ack`);
+      const request = await f.input("Send once with competing terminal evidence");
+      const result = await f.local("/send", request);
+      const receipt = await f.receipt(request.requestId);
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([["turn/start", request.requestId]]);
+      expect([result.status, receipt.body.status]).toEqual(
+        customer === "foreign" ? [200, "accepted"] : [502, "unknown"],
+      );
     },
     25_000,
   );

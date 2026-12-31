@@ -1,4 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import type { CodexAppServerSession } from "./codex-app-server";
 import { managedWritableRootsMatch } from "./codex-native-policy";
 import { managedTurnSettings, verifyManagedPolicy } from "./managed-policy";
@@ -70,6 +71,7 @@ export async function ensureCodexHostQueueSettings(
   record: ManagedRecord,
   cwd: string,
   beforeWrite: () => void,
+  onModelRejection?: () => void,
 ): Promise<boolean> {
   const unconfirmed = () => new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
   if (record.native_id !== threadId) throw unconfirmed();
@@ -132,6 +134,7 @@ export async function ensureCodexHostQueueSettings(
           if (confirmed) settle(true);
         },
         (error: unknown) => {
+          if (sent && isCodexAccountModelRejection(error)) onModelRejection?.();
           failure = error;
           stop();
         },

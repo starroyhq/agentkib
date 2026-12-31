@@ -109,17 +109,9 @@ export function useNewSessionModel({
     ? selectedModel
     : models.find((item) => item.id === settings?.defaults.modelId);
   const modelId = saved?.model || current?.id || settings?.defaults.modelId;
-  const chosenTier =
-    saved?.serviceTierId !== undefined &&
-    provider?.create.serviceTiers &&
-    modelSupportsTier(current, saved.serviceTierId, saved.effort || undefined)
-      ? saved.serviceTierId
-      : undefined;
-  const shownTier = chosenTier ?? (!selectedModel ? settings?.defaults.serviceTierId : undefined);
-  const effort =
-    saved?.effort && modelEffortsForTier(current, shownTier).includes(saved.effort)
-      ? saved.effort
-      : "";
+  const chosenTier = provider?.create.serviceTiers ? saved?.serviceTierId : undefined;
+  const shownTier = chosenTier ?? (!saved?.model ? settings?.defaults.serviceTierId : undefined);
+  const effort = saved?.effort ?? "";
   const shownEffort =
     effort ||
     (selectedModel
@@ -136,7 +128,12 @@ export function useNewSessionModel({
       ? (saved?.exactModel ?? "")
       : (saved?.model ?? "");
   const selectionUnavailable =
-    !!saved?.model && (!selectedModel || selectedModel.availability?.available === false);
+    !!saved?.model &&
+    (!selectedModel ||
+      selectedModel.availability?.available === false ||
+      (chosenTier !== undefined &&
+        !modelSupportsTier(selectedModel, chosenTier, effort || undefined)) ||
+      (!!effort && !modelEffortsForTier(selectedModel, shownTier).includes(effort)));
 
   function reset() {
     setDraft(undefined);

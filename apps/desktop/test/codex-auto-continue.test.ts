@@ -6296,6 +6296,178 @@ describe("Codex Plan mode", () => {
     },
   );
 
+  it.each([
+    ["steer", "turn/steer"],
+    ["queue-add", "thread/queue/add"],
+  ] as const)("binds the first accepted turn before a later %s", async (operation, method) => {
+    const f = fixture();
+    let user = "account-a";
+    f.intercept((name) =>
+      name === "account/read" ? chatgptAccount(user, "workspace-a") : undefined,
+    );
+    const created = await f.web.sessionProviderCreate("codex", {
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      workspaceId: "workspace",
+      policyId: "workspace-write-on-request",
+    });
+    expect(created).toMatchObject({ accepted: true });
+    const id = String(created.sessionId);
+    const write = async (kind: string) => {
+      const live = await f.web.request({
+        operation: "live",
+        sessionId: id,
+        experimentalEnabled: true,
+      });
+      return f.web.managedControl({
+        operation: kind,
+        sessionId: id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        ...(live.turnId ? { turnId: live.turnId } : {}),
+        text: "Explicit message",
+        experimentalEnabled: true,
+      });
+    };
+    expect(await write("send")).toMatchObject({ accepted: true });
+    expect(await write(operation)).toMatchObject({ accepted: true });
+    user = "account-b";
+    expect(await write(operation)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "model-unverified",
+    });
+    expect(f.methods.filter((name) => name === method)).toHaveLength(1);
+  });
+
+  it.each(["settings", "options"] as const)(
+    "retires successful evidence when the first cold %s read already belongs to B",
+    async (entry) => {
+      const f = fixture();
+      let user = "account-a";
+      f.intercept((name) =>
+        name === "account/read" ? chatgptAccount(user, "workspace-a") : undefined,
+      );
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      await f.live();
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      user = "account-b";
+      if (entry === "settings") expect(await settingsState(f)).toMatchObject({ available: true });
+      else expect(await f.web.sessionProviderOptions("codex")).toMatchObject({ available: true });
+      user = "account-a";
+      f.setModels([listedCodexModel("model-b")]);
+      const live = await f.live();
+      const before = f.methods.filter((name) => name === "thread/resume").length;
+      expect(
+        await f.web.managedResume({
+          operation: "resume",
+          sessionId: f.summary.id,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+        }),
+      ).toMatchObject({ accepted: false, reason: "model-unverified" });
+      expect(f.methods.filter((name) => name === "thread/resume")).toHaveLength(before);
+    },
+  );
+
+  it.each([true, false])(
+    "updates options after direct queue add rejects the model (%s)",
+    async (restricted) => {
+      const f = fixture();
+      const account = chatgptAccount("account-a", "workspace-a");
+      f.setServerUserAgent("agentkib/0.177.1");
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.intercept((method) => {
+        if (method === "account/read") return account;
+        if (method === "thread/queue/add")
+          return new CodexAppServerError({
+            code: 400,
+            message: "Synthetic native error",
+            data: {
+              error: { subreason: restricted ? "model_not_in_accessible_catalog" : "server_busy" },
+            },
+          });
+      });
+      const live = await f.live();
+      const requestId = randomUUID();
+      const request = { operation: "queue-add", requestId, text: "Queued input" };
+      expect(await f.sendWithState(live, request)).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+      });
+      expect(await f.sendWithState(live, request)).toMatchObject({ controlOutcome: "unknown" });
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+      expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
+        models: [
+          {
+            id: "model-a",
+            availability: restricted
+              ? { available: false, reason: "account-restricted" }
+              : { available: true, verification: "on-use" },
+          },
+        ],
+      });
+    },
+  );
+
+  it.each(["effort", "tier"] as const)(
+    "preserves the staged model and blocks sending after its %s is removed",
+    async (part) => {
+      const f = fixture();
+      const a = listedCodexModel("model-a");
+      const b = listedCodexModel("model-b", false);
+      const withHigh = [
+        ...b.supportedReasoningEfforts,
+        { reasoningEffort: "high", description: "High" },
+      ];
+      const withFast = [{ id: "priority", name: "Fast" }];
+      const rows = (narrowed: boolean) => [
+        a,
+        {
+          ...b,
+          supportedReasoningEfforts:
+            part === "effort" && !narrowed ? withHigh : b.supportedReasoningEfforts,
+          serviceTiers: part === "tier" && !narrowed ? withFast : [],
+        },
+      ];
+      f.setModels(rows(false));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      await f.live();
+      expect(
+        await control(f, "settings", {
+          model: "model-b",
+          ...(part === "effort" ? { effort: "high" } : { serviceTier: "priority" }),
+        }),
+      ).toMatchObject({ accepted: true });
+      f.setModels(rows(true));
+      expect(await control(f, "send")).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "model-unverified",
+      });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      f.setModels(rows(false));
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      expect(f.requests.findLast(({ method }) => method === "turn/start")?.params).toMatchObject({
+        model: "model-b",
+        ...(part === "effort" ? { effort: "high" } : { serviceTier: "priority" }),
+      });
+    },
+  );
+
   it("keeps an observed turn unknown and removes native account text from its receipt", async () => {
     const f = fixture();
     expect(await f.send()).toMatchObject({ accepted: true });

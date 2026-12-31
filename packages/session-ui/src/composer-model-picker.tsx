@@ -771,7 +771,11 @@ export function ComposerModelPicker({
                                 item.serviceTierIds?.length
                               )
                                 setPage("effort");
-                              if (model?.id === item.id && !effortNeedsModel) return;
+                              const availability = settings.nextTurnModelAvailability;
+                              const reselect =
+                                availability?.available === false &&
+                                availability.reason === "model-unverified";
+                              if (model?.id === item.id && !effortNeedsModel && !reselect) return;
                               if (nativeVariants) {
                                 const supported = modelEffortsForTier(
                                   item,

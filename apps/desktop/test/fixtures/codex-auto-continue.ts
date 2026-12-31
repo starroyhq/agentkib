@@ -194,7 +194,7 @@ export function fixture(
         throw new Error("app-server exited");
       }
       if (method === "thread/resume" && nativeFailure) throw nativeFailure;
-      if (method === "model/list") return { data: models };
+      if (method === "model/list") return { data: models, nextCursor: null };
       if (method === "collaborationMode/list") {
         if (collaborationModes instanceof Error) throw collaborationModes;
         return collaborationModes;

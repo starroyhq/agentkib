@@ -379,6 +379,7 @@ export class CodexHostQueue {
     input,
     hasNativeQueue,
     guard,
+    consumeModelPermission,
     attempt,
     flush,
     currentRecord,
@@ -397,6 +398,7 @@ export class CodexHostQueue {
     input: unknown;
     hasNativeQueue: boolean;
     guard: () => void;
+    consumeModelPermission: (step: string) => void;
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
@@ -427,6 +429,7 @@ export class CodexHostQueue {
           args[1],
           () => {
             beforeWrite?.();
+            consumeModelPermission(method);
             if (method === "turn/start" || method === "thread/queue/start") beforeTurnStart?.();
             written = true;
           },
@@ -468,7 +471,17 @@ export class CodexHostQueue {
         throw new Error("control-outcome-unconfirmed");
       return started(response.turn.id, response.turn);
     }
-    await ensureCodexHostQueueSettings(session, nativeId, record, cwd, guard);
+    await ensureCodexHostQueueSettings(
+      session,
+      nativeId,
+      record,
+      cwd,
+      () => {
+        guard();
+        consumeModelPermission("thread/settings/update");
+      },
+      onModelRejection,
+    );
     await flush();
     const checkSettings = () => {
       guard();

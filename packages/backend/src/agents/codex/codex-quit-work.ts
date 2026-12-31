@@ -92,10 +92,11 @@ export async function dispatchCodexQuitContinuation(
   threadId: string,
   queued: string[] | undefined,
   params: Record<string, unknown>,
-  claimDispatch: () => void,
+  claimDispatch: (step: string) => void,
   assertDispatchable: () => void,
   assertSameTarget: () => void,
   auth: (startupProbe?: CodexAccountStartupProbe) => Promise<void>,
+  consumeModelPermission: (step: string) => void,
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
 ): Promise<unknown> {
@@ -103,7 +104,7 @@ export async function dispatchCodexQuitContinuation(
   await auth("quit-work");
   if (!queued.length)
     return session.request("turn/start", params, () => {
-      claimDispatch();
+      claimDispatch("turn/start");
       beforeTurnStart();
     });
 
@@ -122,7 +123,7 @@ export async function dispatchCodexQuitContinuation(
       "thread/queue/add",
       { threadId, input: params.input, clientUserMessageId },
       () => {
-        claimDispatch();
+        claimDispatch("thread/queue/add");
         noteQueueWrite();
       },
     );
@@ -177,7 +178,10 @@ export async function dispatchCodexQuitContinuation(
     await session.request(
       "thread/queue/reorder",
       { threadId, queuedSubmissionIds: ordered },
-      assertDispatchable,
+      () => {
+        assertDispatchable();
+        consumeModelPermission("thread/queue/reorder");
+      },
     );
   } catch (error) {
     if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
@@ -193,6 +197,7 @@ export async function dispatchCodexQuitContinuation(
   try {
     return await session.request("thread/queue/start", { threadId, queuedSubmissionId: id }, () => {
       assertDispatchable();
+      consumeModelPermission("thread/queue/start");
       beforeTurnStart();
     });
   } catch (error) {

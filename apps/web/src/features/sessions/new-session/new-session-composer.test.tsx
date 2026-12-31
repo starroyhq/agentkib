@@ -1592,6 +1592,60 @@ describe("Web NewSessionComposer", () => {
     },
   );
 
+  it.each([true, false])(
+    "preserves the selected reasoning effort when the catalog refresh changes its options (%s)",
+    async (narrowed) => {
+      const model = {
+        id: "candidate-b",
+        efforts: ["low", "high"],
+        defaultEffort: "low",
+        availability: { available: true as const, verification: "on-use" as const },
+      };
+      const catalog = { ...options.codex, defaults: undefined, models: [model] };
+      const { client, onCreated, view } = setup({ codexOptions: catalog });
+      await screen.findByRole("button", { name: modelCopy.modelSettings });
+      const stale = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5 * 60_000 + 1);
+      try {
+        let finishRefresh!: (value: ManagedOptions) => void;
+        const refresh = new Promise<ManagedOptions>((resolve) => {
+          finishRefresh = resolve;
+        });
+        client.managedOptions.mockReturnValueOnce(refresh);
+        view.unmount();
+        render(<NewSessionComposer onCreated={onCreated} />);
+        const user = userEvent.setup();
+        await user.click(await screen.findByRole("button", { name: modelCopy.modelSettings }));
+        await user.click(screen.getByRole("button", { name: modelCopy.chooseModel }));
+        await user.click(
+          screen.getByRole("button", { name: /candidate-b.*account access checked on use/i }),
+        );
+        const slider = await screen.findByRole("slider");
+        fireEvent.keyDown(slider, { key: "End" });
+        await user.keyboard("{Escape}");
+        await write("Prepared for the selected reasoning effort");
+        await act(async () =>
+          finishRefresh(
+            narrowed ? { ...catalog, models: [{ ...model, efforts: ["low"] }] } : catalog,
+          ),
+        );
+        expect(message()).toHaveValue("Prepared for the selected reasoning effort");
+        if (narrowed) {
+          expect(send()).toBeDisabled();
+          fireEvent.click(send());
+          expect(client.managedAction).not.toHaveBeenCalled();
+        } else {
+          await user.click(send());
+          expect(client.managedAction).toHaveBeenCalledExactlyOnceWith(
+            "create",
+            expect.objectContaining({ model: "candidate-b", effort: "high" }),
+          );
+        }
+      } finally {
+        stale.mockRestore();
+      }
+    },
+  );
+
   it("keeps an offered DSH startup permission disabled on a restricted device", async () => {
     const { client } = setup({ full: false });
     client.managedOptions.mockImplementation(async (agent) =>

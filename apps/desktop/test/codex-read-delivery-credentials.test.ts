@@ -76,7 +76,20 @@ it.each(["file", "directory"] as const)(
       await f.web.managedSettingsState({ operation: "settings-state", sessionId: f.summary.id }),
     ).toMatchObject(available);
     expect(f.original.closed).toBe(true);
+    const frames = () =>
+      f.methods.filter((method) => method === "thread/resume" || method === "turn/start");
+    const written = frames();
+    expect(await f.send()).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "model-unverified",
+    });
+    expect(frames()).toEqual(written);
+    expect(await f.send({ operation: "settings", model: "model-a" })).toMatchObject({
+      accepted: true,
+    });
     expect(await f.send()).toMatchObject({ accepted: true });
+    expect(frames().slice(written.length)).toEqual(["thread/resume", "turn/start"]);
     expect(f.servers.at(-1)).not.toBe(f.original);
     f.servers.at(-1)!.complete();
     expect(await f.live()).toMatchObject({ status: "idle" });
@@ -85,6 +98,7 @@ it.each(["file", "directory"] as const)(
 );
 
 it("treats errors of both resident credential samples as unavailable instead of stable", async () => {
+  const f = await resident("absent");
   const file = deliveryFiles.observeReadDeliveryFile;
   const observe = vi.spyOn(deliveryFiles, "observeReadDeliveryFile");
   observe.mockImplementation((entry) => {
@@ -93,7 +107,6 @@ it("treats errors of both resident credential samples as unavailable instead of 
     return file(entry);
   });
   try {
-    const f = await resident("absent");
     expect(await f.current()).toMatchObject(liveCapabilities(unavailable, unavailable));
   } finally {
     observe.mockRestore();

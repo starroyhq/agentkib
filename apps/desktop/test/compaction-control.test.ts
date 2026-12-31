@@ -504,7 +504,7 @@ describe("Web managed control compaction barriers", () => {
 
 describe("Codex writer lock replaces Desktop ownership observations", () => {
   const resumeRequests = [
-    "model/list",
+    ...modelPreflight,
     "collaborationMode/list",
     "thread/goal/get",
     "thread/resume",

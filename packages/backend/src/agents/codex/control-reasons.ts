@@ -5,7 +5,14 @@ import {
   type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 
+export class CodexControlError extends Error {
+  constructor(readonly reason: RemoteErrorCode) {
+    super(reason);
+  }
+}
+
 export function codexControlReason(error: unknown): RemoteErrorCode {
+  if (error instanceof CodexControlError) return error.reason;
   return (
     parseRemoteErrorCode(error instanceof Error ? error.message : error) ??
     REMOTE_ERROR_CODES.requestFailed

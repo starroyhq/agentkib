@@ -238,6 +238,16 @@ export class CodexModelIdentity {
     return this.#bindings.get(session)?.connectionEpoch;
   }
 
+  matchesResident(session: CodexAppServerSession, login: ModelLogin, epoch: number | undefined) {
+    const binding = this.#bindings.get(session);
+    return (
+      !!binding &&
+      binding.connectionEpoch === epoch &&
+      binding.source.login === login &&
+      this.current(session, login)
+    );
+  }
+
   recognizes(session: CodexAppServerSession, login: ModelLogin) {
     const binding = this.#bindings.get(session);
     return !login.retired && binding?.login === login && binding.source.login === login;

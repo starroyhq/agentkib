@@ -60,7 +60,7 @@ import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { codexActivityEvidence } from "./activity-evidence";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
-import { codexControlReason, codexControlRefusal } from "./control-reasons";
+import { CodexControlError, codexControlReason, codexControlRefusal } from "./control-reasons";
 import { CodexNativeAttachment, codexAttachedThread } from "./codex-native-attachment";
 import {
   CodexColdQueueReads,
@@ -887,8 +887,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     await runner.bridge.flush();
     guard();
     return this.#hostQueue.dispatch({
-      session,
-      state: runner.state,
+      runner,
       nativeId,
       id,
       record: selected,
@@ -2082,6 +2081,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       await runner.bridge.flush();
       const state = runner.state;
+      runner.modelTurns.observeHistoryTurns(thread.turns);
       if (state.turnId === null) {
         const hydrated = this.#publishObservedRunnerChange(current.id, () =>
           state.hydrate(thread, true, readRevision),
@@ -3531,7 +3531,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     );
     const executable = this.#codexReader();
     if (!executable) throw new Error("codex-cli-unavailable");
-    const readRevision = this.#managedRunners.get(request.sessionId)?.state.revision;
+    const readRunner = this.#managedRunners.get(request.sessionId);
+    const readRevision = readRunner?.state.revision;
     const response = await this.#codex.request(executable, executionCwd, home, "thread/read", {
       threadId: nativeId,
       includeTurns: true,
@@ -3648,8 +3649,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
     const context = await this.context(request.sessionId);
     const runner = this.#managedRunners.get(request.sessionId);
-    if (record && runner?.session.connected && unresolvedCount === 0) {
+    if (record && runner === readRunner && runner?.session.connected && unresolvedCount === 0) {
       await runner.bridge.flush();
+      runner.modelTurns.observeHistoryTurns(thread.turns);
       if (runner.state.turnId === null) {
         const hydrated = this.#publishObservedRunnerChange(request.sessionId, () =>
           runner.state.hydrate(thread, true, readRevision),
@@ -4378,7 +4380,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("native-session-unconfirmed");
       cwd = this.#managedCwd(record);
       snapshot = await runner.bridge.snapshot(this.host.runtimeBootId, true);
-      if (workerRestart) restartTurnCurrent = captureCodexWorkerRestart(runner, request.turnId);
+      if (workerRestart)
+        restartTurnCurrent = await captureCodexWorkerRestart(runner, request.turnId);
       if (activityBlocks(snapshot, request.operation)) {
         const result = this.host.compactingRejection(request, this.host.runtimeBootId);
         if (prepared) finishManagedCommand(this.host.dataDir, request.requestId, result);
@@ -4743,7 +4746,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error(REMOTE_ERROR_CODES.accessChanged);
         callerWait?.assertWaiting();
         if (workerRestart) {
-          if (!restartTurnCurrent?.()) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+          if (!restartTurnCurrent?.())
+            throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
           dispatchRunner.modelTurns.assertTurnPosition(request.turnId ?? null);
           workerRestart.beforeDispatch();
         }
@@ -4979,7 +4983,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           requestId: request.requestId,
           beforeResume: () => {
             if (!restartTurnCurrent?.())
-              throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+              throw new CodexControlError(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
             workerRestart.beforeDispatch();
           },
         };
@@ -6494,9 +6498,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.#codexRolloutVersion(record, leadAdoption?.transcript),
         );
       runner.nativeModelSettings.assertAttachment(nativeSettings);
-      runner.modelTurns.seedCurrentTurn(
-        state.turnId,
+      runner.modelTurns.observeHistoryTurns(
         paginatedResume ? resumePage : nativeThread.turns,
+        state.turnId,
       );
       publishBinding();
       attachment?.confirmed();
@@ -7591,6 +7595,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       const unknown = managedSessionHasUnknownCommands(this.host.dataDir, record.id);
       if (runner && !unknown) {
+        runner.modelTurns.observeHistoryTurns(thread.turns);
         for (const { requestId } of resolved) runner.state.settleTurnDispatch(requestId);
         if (runner.state.turnId === null) {
           const hydrated = this.#publishObservedRunnerChange(record.id, () => {

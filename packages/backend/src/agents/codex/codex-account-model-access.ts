@@ -143,6 +143,11 @@ export type CodexDispatchSource =
   | { kind: "current-turn" }
   | { kind: "next-turn"; turnMode?: string | null };
 
+export type CodexTurnAccountWitness = {
+  current(): boolean;
+  recheck(): Promise<void>;
+};
+
 function continueComparableLogin(
   login: ModelLogin,
   epoch: number,
@@ -315,6 +320,16 @@ export class CodexAccountModelCatalog {
       (!access.verified ||
         (this.#identity.current(session, generation) && (resident || generation.transferable)));
     const isCurrentGeneration = () => access.verified && sameScope();
+    const accountWitness = (): CodexTurnAccountWitness => {
+      const epoch = connectionEpoch;
+      // A fresh sample can verify the same account again, but it cannot restore
+      // the original connection epoch after an observed identity loss.
+      const current = () =>
+        generation !== undefined &&
+        isCurrentGeneration() &&
+        this.#identity.matchesResident(session, generation, epoch);
+      return { current, recheck: () => recheck(2_500) };
+    };
     const assertScope = () => {
       if (!sameScope()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
     };
@@ -447,6 +462,7 @@ export class CodexAccountModelCatalog {
         return generation?.id;
       },
       catalogCacheKey: () => `${access.scopeKey}:${generation?.id}`,
+      accountWitness,
       canSaveSelection: () => resident || access.cacheable || access.explicitlyUnrouted,
       retainComparableContinuity: () =>
         access.comparable && generation && transferEpoch !== undefined
@@ -915,6 +931,7 @@ export class CodexAccountModelCatalog {
     return {
       model,
       models: catalog.models,
+      accountWitness: catalog.accountWitness,
       consume: (step: string) => {
         validate();
         if (consumed.has(step)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);

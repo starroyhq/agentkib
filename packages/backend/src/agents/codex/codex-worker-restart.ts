@@ -5,6 +5,7 @@ import type { CodexAppServerSession } from "./codex-app-server";
 import type { CodexModelTurns } from "./codex-model-turn-observation";
 import type { CodexRunnerCredentials } from "./codex-runner-credentials";
 import { captureCodexSendAccountGeneration } from "./codex-send-auth";
+import { CodexControlError } from "./control-reasons";
 import type { EndedTurn } from "./codex-external-turns";
 import {
   MINIMUM_CODEX_WRITER_VERSION,
@@ -66,18 +67,27 @@ export async function restartCodexWorker(
   }
 }
 
-export function captureCodexWorkerRestart(
+export async function captureCodexWorkerRestart(
   runner: {
     modelTurns: CodexModelTurns;
     session: CodexAppServerSession;
     credentials: CodexRunnerCredentials;
   },
   turnId: string | null | undefined,
-): () => boolean {
+) {
   const sameTurn = runner.modelTurns.captureTurnOwnership(turnId);
+  const original = runner.modelTurns.turnAccount(turnId);
+  if (!original?.current()) throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
   const sameAccount = captureCodexSendAccountGeneration(runner.session);
-  const current = () => sameTurn() && sameAccount() && !runner.credentials.changed();
-  if (!current()) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+  const current = () =>
+    original.current() && sameTurn() && sameAccount() && !runner.credentials.changed();
+  // Read on the old writer before interrupting to catch a silent change before it stops work.
+  try {
+    await original.recheck();
+  } catch {
+    throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
+  }
+  if (!current()) throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
   return current;
 }
 

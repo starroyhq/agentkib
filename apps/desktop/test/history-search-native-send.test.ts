@@ -41,7 +41,7 @@ const sourceBody = "Historical decision native-marker-73ad: preserve the blue re
 // admission, the durable ledger and native writes; references use its real Workers.
 const appServer = String.raw`
 if (process.argv.includes('--version')) {
-  console.log('codex-cli 0.147.0');
+  console.log('codex-cli ' + process.env.FIXTURE_CODEX_VERSION);
   process.exit(0);
 }
 const fs = require('node:fs');
@@ -77,20 +77,36 @@ const advanceQueue = (phase) => {
   notifyTurn('turn/started', third);
 };
 const notifyTurn = (method, turn) => frame({ method, params: { threadId: id, turn } });
+const modelTurnFailure = (turn, busy = false) => ({ ...turn, status: 'failed', error: {
+  message: busy ? 'server_busy' : 'Model is unavailable',
+  codexErrorInfo: busy ? 'serverOverloaded' : 'modelNotFound',
+  additionalDetails: busy ? null : 'model_not_in_accessible_catalog',
+} });
 const notifySettings = (model, threadId = id, nested = model) => frame({
   method: 'thread/settings/updated',
   params: { threadId, threadSettings: { model, effort: null, serviceTier: null,
     collaborationMode: { mode: 'default', settings: { model: nested, reasoning_effort: null } } } },
 });
 function observeRefusal(variant) {
+  if (variant === 'terminal-only') {
+    notifyTurn('turn/completed', modelTurnFailure(originalTurn));
+    return;
+  }
+  if (variant.startsWith('queued-')) {
+    const order = variant.slice('queued-'.length);
+    const next = withQueuedInput(otherTurn, 0);
+    if (order === 'before') notifyTurn('turn/completed', modelTurnFailure(originalTurn));
+    notifyTurn('turn/started', next);
+    if (order === 'during' || order === 'busy')
+      notifyTurn('turn/completed', modelTurnFailure(originalTurn, order === 'busy'));
+    notifyTurn('turn/completed', { ...next, status: 'completed' });
+    if (order === 'after') notifyTurn('turn/completed', modelTurnFailure(originalTurn));
+    return;
+  }
   const terminal = () => {
     const busy = variant === 'busy';
     const turn = variant === 'wrong-turn' ? otherTurn : originalTurn;
-    notifyTurn('turn/completed', { ...turn, status: 'failed', error: {
-      message: busy ? 'server_busy' : 'Model is unavailable',
-      codexErrorInfo: busy ? 'serverOverloaded' : 'modelNotFound',
-      additionalDetails: busy ? null : 'model_not_in_accessible_catalog',
-    } });
+    notifyTurn('turn/completed', modelTurnFailure(turn, busy));
   };
   const settings = (effort = null, serviceTier = null, mode = 'default') => frame({
     method: 'thread/settings/updated', params: {
@@ -122,7 +138,7 @@ input.on('line', (line) => {
   if (request.id === undefined) return;
   let result;
   switch (request.method) {
-    case 'initialize': result = {}; break;
+    case 'initialize': result = { userAgent: 'agentkib/' + process.env.FIXTURE_CODEX_VERSION }; break;
     case 'account/read': {
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       if (mode.startsWith('complete-target-')) {
@@ -139,6 +155,18 @@ input.on('line', (line) => {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
         observeRefusal(mode.slice('refusal-'.length));
       }
+      if (mode.startsWith('account-switch-')) {
+        fs.writeFileSync(process.env.FIXTURE_ACCOUNT, mode.slice('account-switch-'.length));
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+      }
+      if (mode === 'age-closed-history') {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        for (let index = 0; index < 32; index++) {
+          const turn = { ...originalTurn, id: '01900000-0000-7000-8001-' + String(index).padStart(12, '0') };
+          notifyTurn('turn/started', turn);
+          notifyTurn('turn/completed', { ...turn, status: 'completed' });
+        }
+      }
       if (fs.readFileSync(process.env.FIXTURE_MODE, 'utf8') === 'report-late-turn') {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'respond');
         notifyTurn('turn/started', originalTurn);
@@ -148,12 +176,18 @@ input.on('line', (line) => {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'respond');
         advanceQueue(fifo.slice('advance-fifo-'.length));
       }
-      result = { account: { type: 'apiKey' }, requiresOpenaiAuth: true };
+      const accountUser = fs.readFileSync(process.env.FIXTURE_ACCOUNT, 'utf8');
+      result = accountUser
+        ? { account: { type: 'chatgpt', email: 'fixture@example.invalid', planType: 'plus' },
+            userId: accountUser, workspaceRouting: { chatgptAccountId: 'fixture-workspace',
+            backendOrigin: 'https://fixture.example.invalid', accountRoutingOverride: 'NO_CONSTRAINT' },
+            requiresOpenaiAuth: true }
+        : { account: { type: 'apiKey' }, requiresOpenaiAuth: true };
       break;
     }
     case 'model/list': {
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
-      const models = mode === 'narrowed' ? ['other-model'] : mode === 'offer-other' ? ['offline-model', 'other-model'] : ['offline-model'];
+      const models = mode === 'narrowed' ? ['other-model'] : mode === 'offer-other' || mode.startsWith('closed-replay-') ? ['offline-model', 'other-model'] : ['offline-model'];
       result = { data: models.map((model) => ({ id: model, model, displayName: model, description: 'Fixture model', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] })), nextCursor: null };
       break;
     }
@@ -168,6 +202,28 @@ input.on('line', (line) => {
       // Close after recording the actual received native frame, before any ack.
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       if (mode === 'disconnect') process.exit(0);
+      if (mode.startsWith('closed-replay-')) {
+        const [replay, reply] = mode.slice('closed-replay-'.length).split(':');
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        if (replay === 'both' || replay === 'started') notifyTurn('turn/started', originalTurn);
+        if (replay === 'both' || replay === 'terminal')
+          notifyTurn('turn/completed', modelTurnFailure(originalTurn));
+        if (replay === 'fresh' || replay === 'fresh-unmarked' || replay === 'different-client') {
+          const turn = replay === 'fresh-unmarked' ? otherTurn : {
+            ...otherTurn, items: [{ ...withQueuedInput(otherTurn, 0).items[0],
+              clientId: replay === 'fresh' ? p.clientUserMessageId : 'someone-else' }],
+          };
+          notifyTurn('turn/started', turn);
+          notifyTurn('turn/completed', modelTurnFailure(turn));
+        }
+        if (reply === 'error') {
+          frame({ id: request.id, error: { code: -32603, message: 'failed to confirm turn' } });
+          return;
+        }
+        if (reply === 'exit') return process.exit(0);
+        frame({ id: request.id, result: { turn: otherTurn } });
+        return;
+      }
       if (mode.startsWith('turn-identity-')) {
         if (mode.endsWith('late')) {
           frame({ id: request.id, result: { turn: otherTurn } });
@@ -245,7 +301,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `;
 
-async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = false) {
+async function fixture(
+  agent: "codex" | "claude-code" = "codex",
+  delayExit = false,
+  codexVersion = "0.147.0",
+) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-native-send-")));
   cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data"),
@@ -306,10 +366,12 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 
   const framesFile = path.join(root, "frames.jsonl"),
     modeFile = path.join(root, "mode"),
+    accountFile = path.join(root, "account"),
     exitFile = path.join(root, "native-closed"),
     script = path.join(bin, "app-server.cjs");
   await fs.writeFile(framesFile, "");
   await fs.writeFile(modeFile, "respond");
+  await fs.writeFile(accountFile, "");
   await fs.writeFile(script, agent === "codex" ? appServer : claudeCli);
   const command = agent === "codex" ? "codex" : "claude";
   const executable = path.join(bin, process.platform === "win32" ? `${command}.CMD` : command);
@@ -328,6 +390,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
     FIXTURE_NATIVE_ID: nativeId,
     FIXTURE_FRAMES: framesFile,
     FIXTURE_MODE: modeFile,
+    FIXTURE_ACCOUNT: accountFile,
+    FIXTURE_CODEX_VERSION: codexVersion,
     FIXTURE_DELAY_EXIT: delayExit ? "1" : "0",
     FIXTURE_EXIT_FILE: exitFile,
   };
@@ -737,6 +801,255 @@ describe("history references through the real Backend and native protocol", () =
       expect(starts.map(({ params }) => [params.model, params.clientUserMessageId])).toEqual([
         ["offline-model", original.requestId],
         ...(canSend ? [[choosesNewModel ? "other-model" : "offline-model", next.requestId]] : []),
+      ]);
+    },
+    25_000,
+  );
+
+  it.each([
+    ["both", "error"],
+    ["both", "exit"],
+    ["both", "accepted"],
+    ["none", "error"],
+    ["none", "accepted"],
+    ["started", "error"],
+    ["terminal", "error"],
+    ["different-client", "error"],
+    ["fresh", "error"],
+    ["fresh", "accepted"],
+  ] as const)(
+    "routes refusals to the original model and turn (%s notifications, %s RPC)",
+    async (replay, reply) => {
+      const f = await fixture("codex", false, "0.177.1");
+      const options = () => f.local("/managed/options");
+      const available = { available: true, verification: "on-use" };
+      const denied = { available: false, reason: "account-restricted" };
+      await f.setNativeCase("target-wait");
+      const original = await f.input("Dispatch model A");
+      expect(await f.local("/send", original)).toMatchObject({ status: 200 });
+      await f.setNativeCase("refusal-terminal-only");
+      expect(await f.local(`/managed/settings?sessionId=${original.sessionId}`)).toMatchObject({
+        status: 200,
+      });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      expect(await options()).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            { id: "offline-model", availability: denied },
+            { id: "other-model", availability: available },
+          ],
+        },
+      });
+      const { historyReferences: _references, text: _text, ...settings } = await f.input();
+      expect(await f.local("/codex/settings", { ...settings, model: "other-model" })).toMatchObject(
+        {
+          status: 200,
+          body: { accepted: true },
+        },
+      );
+      await f.setNativeCase(`closed-replay-${replay}:${reply}`);
+      const next = await f.input("Dispatch model B");
+      expect(await f.local("/send", next)).toMatchObject(
+        reply === "accepted"
+          ? { status: 200, body: { accepted: true } }
+          : { status: 502, body: { error: "outcome_unknown" } },
+      );
+      expect(await f.receipt(original.requestId)).toMatchObject({ body: { status: "accepted" } });
+      expect(await f.receipt(next.requestId)).toMatchObject({
+        body: { status: reply === "accepted" ? "accepted" : "unknown" },
+      });
+      expect(await options()).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            { id: "offline-model", availability: denied },
+            { id: "other-model", availability: replay === "fresh" ? denied : available },
+          ],
+        },
+      });
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.model,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([
+        ["turn/start", "offline-model", original.requestId],
+        ["turn/start", "other-model", next.requestId],
+      ]);
+    },
+    25_000,
+  );
+
+  it.each([
+    ["both", "error", false],
+    ["fresh-unmarked", "error", false],
+    ["fresh", "error", true],
+    ["fresh-unmarked", "accepted", true],
+  ] as const)(
+    "requires positive request correlation after bounded turn history ages out (%s notifications, %s RPC)",
+    async (replay, reply, restricted) => {
+      const f = await fixture("codex", false, "0.177.1");
+      const original = await f.input("Dispatch model A before aging in-memory history");
+      const settings = () => f.local(`/managed/settings?sessionId=${original.sessionId}`);
+      await f.setNativeCase("target-wait");
+      expect(await f.local("/send", original)).toMatchObject({ status: 200 });
+      await f.setNativeCase("refusal-terminal-only");
+      expect(await settings()).toMatchObject({ status: 200 });
+      await f.setNativeCase("age-closed-history");
+      expect(await settings()).toMatchObject({ status: 200 });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const { historyReferences: _references, text: _text, ...choice } = await f.input();
+      expect(await f.local("/codex/settings", { ...choice, model: "other-model" })).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      await f.setNativeCase(`closed-replay-${replay}:${reply}`);
+      const next = await f.input("Dispatch B after history refresh");
+      expect(await f.local("/send", next)).toMatchObject({
+        status: reply === "accepted" ? 200 : 502,
+      });
+      expect(await f.receipt(original.requestId)).toMatchObject({ body: { status: "accepted" } });
+      expect(await f.receipt(next.requestId)).toMatchObject({
+        body: { status: reply === "accepted" ? "accepted" : "unknown" },
+      });
+      expect(await f.local("/managed/options")).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            {
+              id: "offline-model",
+              availability: { available: false, reason: "account-restricted" },
+            },
+            {
+              id: "other-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+          ],
+        },
+      });
+      expect((await f.mutationFrames()).map(({ params }) => params.clientUserMessageId)).toEqual([
+        original.requestId,
+        next.requestId,
+      ]);
+    },
+    25_000,
+  );
+
+  it.each(["same-login", "new-login"] as const)(
+    "keeps a late refusal in its original login generation (%s)",
+    async (variant) => {
+      const f = await fixture("codex", false, "0.177.1");
+      const original = await f.input("Dispatch with account A");
+      const settings = () => f.local(`/managed/settings?sessionId=${original.sessionId}`);
+      await f.setNativeCase("account-switch-account-a");
+      expect(await settings()).toMatchObject({ status: 200 });
+      const { historyReferences: _references, text: _text, ...choice } = await f.input();
+      expect(await f.local("/codex/settings", { ...choice, model: "offline-model" })).toMatchObject(
+        {
+          status: 200,
+          body: { accepted: true },
+        },
+      );
+      await f.setNativeCase("target-wait");
+      expect(
+        await f.local("/send", { ...original, expectedRevision: (await f.live()).revision }),
+      ).toMatchObject({ status: 200, body: { accepted: true } });
+      if (variant === "new-login") {
+        await f.setNativeCase("account-switch-account-b");
+        expect(await settings()).toMatchObject({ status: 200 });
+      }
+      await f.setNativeCase("refusal-terminal-only");
+      expect(await settings()).toMatchObject({ status: 200 });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      expect(await f.receipt(original.requestId)).toMatchObject({ body: { status: "accepted" } });
+      const restricted = variant === "same-login";
+      expect(await f.local("/managed/options")).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            {
+              id: "offline-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+            { id: "other-model", availability: { available: true, verification: "on-use" } },
+          ],
+        },
+      });
+      const create = await f.local("/managed/create", {
+        workspaceId: "fixture",
+        requestId: randomUUID(),
+        bootId: original.bootId,
+        model: "offline-model",
+      });
+      expect(create).toMatchObject(
+        restricted ? { status: 409, body: { error: "account-restricted" } } : { status: 200 },
+      );
+      expect((await f.frames()).filter(({ method }) => method === "thread/start")).toHaveLength(
+        restricted ? 1 : 2,
+      );
+    },
+    25_000,
+  );
+
+  it.each(["before", "during", "after", "busy"] as const)(
+    "retains an accepted turn's refusal across autonomous FIFO progress (%s)",
+    async (order) => {
+      const f = await fixture("codex", false, "0.177.1");
+      const { historyReferences: _references, text: _text, ...settings } = await f.input();
+      expect(
+        await f.local("/codex/settings", { ...settings, model: "offline-model" }),
+      ).toMatchObject({ status: 200, body: { accepted: true } });
+      await f.setNativeCase("target-wait");
+      const original = await f.input("Dispatch model A before queued input");
+      expect(await f.local("/send", original)).toMatchObject({ status: 200 });
+      const queued = { ...(await f.input("Queued 0")), turnId: (await f.live()).turnId };
+      expect(await f.local("/codex/queue-add", queued)).toMatchObject({ status: 200 });
+      await f.setNativeCase(`refusal-queued-${order}`);
+      expect(await f.local(`/managed/settings?sessionId=${original.sessionId}`)).toMatchObject({
+        status: 200,
+      });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      for (const { requestId } of [original, queued])
+        expect(await f.receipt(requestId)).toMatchObject({ body: { status: "accepted" } });
+      const restricted = order !== "busy";
+      expect(await f.local("/managed/options")).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            {
+              id: "offline-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+            { id: "other-model", availability: { available: true, verification: "on-use" } },
+          ],
+        },
+      });
+      const next = await f.input("Use the same model after the two native turns finish");
+      expect(await f.local("/send", next)).toMatchObject(
+        restricted
+          ? { status: 409, body: { error: "account-restricted", controlOutcome: "not-dispatched" } }
+          : { status: 200, body: { accepted: true } },
+      );
+      expect(await f.receipt(next.requestId)).toMatchObject({
+        body: { status: restricted ? "not-dispatched" : "accepted" },
+      });
+      expect(
+        (await f.mutationFrames()).map(({ method, params }) => [
+          method,
+          params.clientUserMessageId,
+        ]),
+      ).toEqual([
+        ["turn/start", original.requestId],
+        ["thread/queue/add", queued.requestId],
+        ...(!restricted ? [["turn/start", next.requestId]] : []),
       ]);
     },
     25_000,

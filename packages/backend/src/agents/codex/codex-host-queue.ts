@@ -19,14 +19,37 @@ import type { CodexNativeModelSettings } from "./codex-model-settings";
 import { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
-import type { ManagedCodexState } from "./managed-codex-state";
+import type { CodexModelTurns } from "./codex-model-turn-observation";
+import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
 import { codexTurnMeta } from "./codex-turn-end";
 import type { HostedCodexQueueRead } from "./codex-native-queue-control";
 
-type DispatchState = Pick<
-  ManagedCodexState,
-  "lastTurnId" | "noteTurnDispatch" | "settleTurnDispatch"
->;
+type HostedRunner = {
+  session: CodexAppServerSession;
+  bridge: ManagedCodexEventBridge;
+  state: ManagedCodexEventBridge["state"];
+  persist: (state: ManagedCodexEventBridge["state"]) => void;
+  modelTurns: CodexModelTurns;
+  retiring?: boolean;
+  leaseReleased?: boolean;
+};
+
+function observeHostedTurnHistory(runner: HostedRunner) {
+  const observe = runner.modelTurns.observeHostedTurnHistory();
+  return (turn: Record<string, unknown>) => {
+    if (codexTurnMeta(turn) && typeof turn.id === "string" && runner.state.turnId !== turn.id)
+      runner.modelTurns.settleTurn(turn.id);
+    if (!observe(turn)) return;
+    // This is occupancy evidence. It cannot establish a model binding or advance
+    // directory activity as if we had just received a native start acknowledgement.
+    runner.bridge.applyReadFacts(() => {
+      const state = runner.state;
+      if (state.status !== "idle" || state.activity !== null || typeof turn.id !== "string") return;
+      state.acceptStartedTurn(turn.id, state.revision);
+      runner.persist(state);
+    });
+  };
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -330,14 +353,7 @@ export class CodexHostQueue {
     this.#waiting.delete(id);
   }
   async recover(
-    currentRunner: () =>
-      | {
-          session: CodexAppServerSession;
-          state: DispatchState & { nativeId: string | null };
-          retiring?: boolean;
-          leaseReleased?: boolean;
-        }
-      | undefined,
+    currentRunner: () => HostedRunner | undefined,
     nativeId: string,
     requestId: string,
   ) {
@@ -350,6 +366,7 @@ export class CodexHostQueue {
       !runner.retiring &&
       !runner.leaseReleased;
     if (!runner || !ownsThread()) return { outcome: "unknown" as const };
+    const observeTurn = observeHostedTurnHistory(runner);
     // A writable attachment to the same native thread excludes an earlier writer. On
     // the original connection, an unacknowledged add can still reach the native queue.
     const proof = await reconcileCodexHostQueue(
@@ -358,20 +375,26 @@ export class CodexHostQueue {
       requestId,
       () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
     );
+    if (!ownsThread()) {
+      return proof.outcome === "accepted" && codexTurnMeta(proof.turn)
+        ? proof
+        : { outcome: "unknown" as const };
+    }
+    if (proof.outcome === "accepted") observeTurn(proof.turn);
     if (
-      ownsThread() &&
-      (proof.outcome === "not-dispatched" ||
-        proof.outcome === "retired-unconfirmed" ||
-        (proof.outcome === "accepted" &&
-          (codexTurnMeta(proof.turn) || runner.state.lastTurnId === proof.turnId)))
+      proof.outcome === "not-dispatched" ||
+      proof.outcome === "retired-unconfirmed" ||
+      (proof.outcome === "accepted" &&
+        (proof.turn.status === "inProgress" ||
+          codexTurnMeta(proof.turn) ||
+          runner.state.lastTurnId === proof.turnId))
     )
       runner.state.settleTurnDispatch(requestId);
     return proof;
   }
 
   async dispatch({
-    session,
-    state,
+    runner,
     nativeId,
     id,
     record,
@@ -393,8 +416,7 @@ export class CodexHostQueue {
     onTurn,
     idle,
   }: {
-    session: CodexAppServerSession;
-    state: DispatchState;
+    runner: HostedRunner;
     nativeId: string;
     id: string;
     record: ManagedRecord;
@@ -416,6 +438,8 @@ export class CodexHostQueue {
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
+    const { session, state } = runner;
+    const observeTurn = observeHostedTurnHistory(runner);
     let dispatched = false;
     let turnDispatched = false;
     const checkNativeSettings = () => nativeSettings.recheck();
@@ -428,7 +452,16 @@ export class CodexHostQueue {
     const started = (id: string, turn: Record<string, unknown>) => {
       // When add lost its reply, only an exact history proof can reach accepted without
       // a native start frame. It settles delivery without granting an execution binding.
-      if (turnDispatched && !confirmTurn(id, turn.status === "inProgress"))
+      const ownsThread =
+        session.connected &&
+        !runner.retiring &&
+        !runner.leaseReleased &&
+        state.nativeId === nativeId;
+      if (
+        turnDispatched
+          ? !confirmTurn(id, turn.status === "inProgress")
+          : !ownsThread && !codexTurnMeta(turn)
+      )
         return {
           accepted: false,
           controlOutcome: "unknown",
@@ -436,7 +469,9 @@ export class CodexHostQueue {
         };
       attempt.started(id);
       if (turnDispatched) onTurn({ id, status: turn.status });
-      if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
+      else if (ownsThread) observeTurn(turn);
+      if (turn.status === "inProgress" || state.lastTurnId === id || codexTurnMeta(turn))
+        state.settleTurnDispatch(requestId);
       return { accepted: true, controlOutcome: "accepted" };
     };
     const requestTurn = async (...args: Parameters<CodexAppServerSession["request"]>) => {

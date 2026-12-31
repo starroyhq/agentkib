@@ -169,7 +169,12 @@ function observeAttributedTurn(variant, p) {
     if (variant.startsWith('split-')) {
       frame({ method: 'error', params: { threadId: id, turnId: own.id,
         willRetry: variant === 'split-retry', error: modelTurnFailure(own).error } });
-      completed({ ...own, status: 'failed', error: null });
+      completed(variant === 'split-busy' ? modelTurnFailure(own, true) :
+        { ...own, status: 'failed', error: null });
+    } else if (variant === 'refusal-with-contradictory-packet') {
+      refuse(own);
+      const busy = modelTurnFailure(own, true);
+      completed({ ...busy, error: { ...busy.error, message: 'model_not_in_accessible_catalog' } });
     } else if (variant === 'failed-then-refused') {
       completed(modelTurnFailure(own, true));
       refuse(own);
@@ -1118,6 +1123,8 @@ describe("history references through the real Backend and native protocol", () =
     { variant: "split-early", reply: "error", denied: true, idle: true },
     { variant: "split-late", reply: "ack", denied: true, idle: true },
     { variant: "split-retry", reply: "ack", denied: false, idle: true },
+    { variant: "split-busy", reply: "ack", denied: false, idle: true },
+    { variant: "refusal-with-contradictory-packet", reply: "ack", denied: true, idle: true },
     { variant: "ordinary-busy", reply: "ack", denied: false, idle: true },
     { variant: "failed-then-refused", reply: "ack", denied: true, idle: true },
     { variant: "success-then-refused", reply: "ack", denied: true, idle: true },

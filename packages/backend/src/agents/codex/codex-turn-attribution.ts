@@ -6,7 +6,7 @@ export type TurnEvidence = {
   started: boolean;
   terminal: boolean;
   succeeded: boolean;
-  failed: boolean;
+  failureWithoutReason: boolean;
   executionRefuted: boolean;
   finalRefusal: number;
   terminalRefusal: number;
@@ -21,7 +21,7 @@ export type TurnReport =
       id: string;
       client: TurnClient;
       succeeded: boolean;
-      failed: boolean;
+      failureWithoutReason: boolean;
       refusal: number;
     }
   | { kind: "error"; id: string; refusal: number };
@@ -49,7 +49,7 @@ export function accumulateTurnEvidence(row: TurnEvidence, report: TurnReport) {
   }
   row.terminal = true;
   row.succeeded ||= report.succeeded;
-  row.failed ||= report.failed;
+  row.failureWithoutReason ||= report.failureWithoutReason;
   row.executionRefuted ||= !report.succeeded;
   row.terminalRefusal |= report.refusal;
 }
@@ -60,7 +60,7 @@ export function emptyTurnEvidence(id: string): TurnEvidence {
     started: false,
     terminal: false,
     succeeded: false,
-    failed: false,
+    failureWithoutReason: false,
     executionRefuted: false,
     finalRefusal: 0,
     terminalRefusal: 0,
@@ -102,5 +102,5 @@ export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
 }
 
 export function inferredTurnRefusal(row: TurnEvidence) {
-  return row.terminalRefusal | (row.failed ? row.finalRefusal : 0);
+  return (row.terminalRefusal | (row.failureWithoutReason ? row.finalRefusal : 0)) & 1;
 }

@@ -94,7 +94,7 @@ class DispatchedTurn {
     }
     accumulateTurnEvidence(row, report);
     // Take the model sample at the actual rejection, including a split final error.
-    if (report.kind !== "started" && report.refusal & 1 && !this.refusalAt.has(row.id))
+    if (report.kind !== "started" && report.refusal === 1 && !this.refusalAt.has(row.id))
       this.refusalAt.set(row.id, this.target.refusal());
     if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
   }
@@ -129,7 +129,7 @@ class DispatchedTurn {
     let unassigned = false;
     for (const turn of this.candidates.values()) {
       const reason = turn.terminal ? inferredTurnRefusal(turn) : turn.finalRefusal;
-      if (!candidate(turn) || reason !== 1) continue;
+      if (!candidate(turn) || !(reason & 1)) continue;
       if (!this.rpcFinished || turn.clients.has(this.requestId) || this.acknowledgment)
         pendingRefusal = true;
       else unassigned = true;
@@ -451,7 +451,7 @@ export class CodexModelTurns {
         id,
         client: turnClient(turn),
         succeeded: turn.status === "completed" && turn.error == null,
-        failed: turn.status === "failed" || (turn.status === "completed" && turn.error != null),
+        failureWithoutReason: turn.status === "failed" && turn.error == null,
         refusal: codexTurnRefusalEvidence(turn.error),
       });
       this.settleTurn(id);

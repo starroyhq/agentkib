@@ -40,7 +40,7 @@ export function codexTurnAccountModelRejected(error: unknown): boolean {
   );
 }
 
-/** Positive and opposing reason evidence are accumulated separately; null adds neither. */
+/** A contradictory packet contributes no explicit refusal. Other packets can still supply one. */
 export function codexTurnRefusalEvidence(error: unknown): number {
   if (!isObject(error)) return 0;
   if (codexTurnAccountModelRejected(error)) return 1;
@@ -54,7 +54,7 @@ export function codexTurnRefusalEvidence(error: unknown): number {
     error.additionalDetails ?? error.additional_details,
   ];
   return parts.some((part) => typeof part === "string" && part.trim() === ACCOUNT_MODEL_REJECTED)
-    ? 3
+    ? 2
     : 0;
 }
 

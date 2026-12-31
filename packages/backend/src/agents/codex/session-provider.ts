@@ -283,7 +283,7 @@ import {
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
@@ -3986,8 +3986,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
-    const effectSource =
-      beforeWorkerDispatch ?? callerWait?.assertSource ?? callerWait?.assertWaiting;
+    const effectSource = combineEffectSources(
+      beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource,
+      callerWait?.assertSource ? undefined : callerWait?.assertWaiting,
+    );
     if (!workerRestart && this.#restartingWorkers.has(request.sessionId))
       throw new Error("worker-restart-in-progress");
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
@@ -4210,7 +4212,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          beforeDecisionDispatch,
           effectSource,
         );
       };
@@ -4635,6 +4636,30 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         method = "";
       }
 
+      const decision =
+        (typeof responseId === "string" || typeof responseId === "number") &&
+        request.turnId &&
+        (request.operation === "approve" || request.operation === "answer")
+          ? runner.state.pendingDecision(request.operation, responseId, request.turnId)
+          : undefined;
+      const writeSource = combineEffectSources(
+        effectSource,
+        (effectSource || decision) &&
+          (() => {
+            if (
+              this.#managedRunners.get(request.sessionId) !== runner ||
+              runner.retiring ||
+              (request.turnId && runner.state.turnId !== request.turnId)
+            )
+              throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerStateUnavailable);
+            if (decision && !decision())
+              throw new LeadCallerAbandonedError(
+                request.operation === "approve"
+                  ? REMOTE_ERROR_CODES.approvalUnavailable
+                  : REMOTE_ERROR_CODES.questionUnavailable,
+              );
+          }),
+      );
       await runner.bridge.flush();
       const dispatchRunner = runner;
       const assertQueueAccount =
@@ -4733,16 +4758,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
-        dispatchManagedCommand(this.host.dataDir, request.requestId, effectSource);
+        dispatchManagedCommand(this.host.dataDir, request.requestId, writeSource);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);
       };
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
       if (responseId !== undefined) {
-        beforeDecisionDispatch?.();
         beforeDispatch();
-        runner.session.respond(responseId, params);
+        runner.session.respond(responseId, params, writeSource);
         runner.bridge.activity.noteDecision(request.turnId!, responseId, request.operation);
         const until = Date.now() + 12_000;
         while (!runner.state.hasResolvedRequest(request.turnId!, responseId)) {
@@ -4802,7 +4826,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   params,
                   beforeDispatch,
                   workerRestart ? 4_000 : undefined,
-                  effectSource,
+                  writeSource,
                 );
         } catch (error) {
           if (
@@ -5319,7 +5343,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     workspaceId: string,
     prepared = false,
     onUnavailable?: () => false | Record<string, unknown> | undefined,
-    beforeDecisionDispatch?: () => void,
     source?: EffectSourceCheck,
   ): Promise<Record<string, unknown>> {
     let dispatched = false;
@@ -5433,7 +5456,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           request.expectedRevision,
           () => {
             this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
-            beforeDecisionDispatch?.();
             dispatchManagedCommand(this.host.dataDir, request.requestId, source);
             dispatched = true;
           },

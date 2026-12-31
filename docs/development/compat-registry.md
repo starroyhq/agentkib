@@ -6,6 +6,9 @@
 
 ## Tracked branches
 
+| `packages/backend/src/agents/dsh/dsh-bridge.ts` | `Compatibility: Embedded DSH adapters can enumerate registered leads.` | 内嵌桥适配器尚未提供单会话登记查询时，按已有登记列表识别原 Lead。两条路径共用原控制端、能力和连续租期核验。 | 保留给实现 sessions 而未实现 registered 的内嵌适配器和隔离夹具。发布宿主使用 registered。 | 内嵌适配器与夹具均改用逐会话登记查询，确认普通读和已知失效仍使用相同判据后删除。 |
+| `packages/backend/src/agents/claude/claude-bridge-connection.ts` | `Compatibility: Embedded Claude adapters can observe pause changes.` | 旧内嵌适配器只消费额度暂停状态变化。发布宿主接收绑定当前连接与额度周期的完整观察事件。 | 仅保留实现 reportPauseChanged 而未实现 reportUsageObserved 的内嵌适配器和隔离夹具。 | 内嵌适配器与夹具均接收完整观察事件，且终端关闭工具与重开正反用例通过后删除。 |
+
 | `apps/desktop/test/session-scope-routes.test.ts` | `legacy` | 验证 `active-workers` 只走 canonical `session.request`，原 Claude、Codex 和 Web 方法继续拒绝。 | 仍保留这三个旧方法的受支持宿主。 | 三个旧方法均下线后，随旧方法拒绝用例一并移除。 |
 | `apps/desktop/test/antigravity-a3.test.ts` | `restoreLegacyAssignment` | 将旧版已登记的无绑定 Worker lane 写入测试账本，继续通过生产派工和原生接管入口核对目录、写者、停止及回执行为。 | M2 资格探针上线前已登记的 AGY Worker lane。 | 旧 lane 的迁移和回退窗口结束且已无受支持的无绑定 lane 后，随原生目录兼容路径移除此夹具。 |
 | `packages/backend/src/orchestration/worker-send-admission.ts` | `Compatibility: Older Worker lanes omit the Codex provider.` | 早于逐 Worker Provider 登记的车道可缺 `agent`。当前目录仍须明确识别为 Codex，其他来源拒绝。 | 引入逐 Worker Provider 之前写入的车道，含受支持升级后仍留存的记录。 | 停止支持这类旧记录，或在已授权的登记事务中回填并核验 Provider 后，移除缺省分支。 |

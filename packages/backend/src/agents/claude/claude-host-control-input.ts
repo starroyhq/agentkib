@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { mapEffectRejection, type EffectSourceCheck } from "../../managed/effect-permission";
-import { ClaudeUndispatchedError } from "./claude-runner-errors";
+import { ClaudeUndispatchedError, ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
 import { validHistoryControl } from "../../history-control-schema";
 import {
   REMOTE_ERROR_CODES,
   claudeInputCommandRefusal,
+  parseRemoteErrorCode,
   type ClaudeCommandEntry,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
@@ -132,24 +133,19 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 const workerControl = Symbol("claude-worker-control");
 const workerDispatch = Symbol("claude-worker-dispatch");
 
-export class ClaudeWorkerSourceRefused extends ClaudeUndispatchedError {
-  readonly reason: LeadCallerAbandonedError["reason"];
-
-  constructor(error: LeadCallerAbandonedError) {
-    super(error.reason);
-    this.reason = error.reason;
-  }
-}
-
 export function claudeWorkerDispatchInput(
   value: Record<string, unknown>,
   beforeDispatch: EffectSourceCheck,
 ) {
   return {
     ...value,
-    [workerDispatch]: mapEffectRejection(beforeDispatch, (error) =>
-      error instanceof LeadCallerAbandonedError ? new ClaudeWorkerSourceRefused(error) : error,
-    ),
+    [workerDispatch]: mapEffectRejection(beforeDispatch, (error) => {
+      const reason =
+        error instanceof LeadCallerAbandonedError
+          ? error.reason
+          : parseRemoteErrorCode(error instanceof Error ? error.message : error);
+      return reason ? new ClaudeWorkerSourceRefused(reason) : error;
+    }),
   };
 }
 
@@ -293,7 +289,9 @@ export function claudeNativeDispatch(
 ) {
   const worker = isClaudeWorkerControl(value);
   const check = claudeWorkerDispatchCheck(value);
-  const source = value.operation === "send" || value.operation === "steer" ? check : undefined;
+  const source = ["send", "steer", "approve", "answer"].includes(String(value.operation))
+    ? check
+    : undefined;
   if (!worker && !check) return () => dispatch();
   return () => {
     if (worker)

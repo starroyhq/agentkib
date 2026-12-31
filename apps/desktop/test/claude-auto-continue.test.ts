@@ -2259,6 +2259,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           requestId: expect.any(String),
           text: "New assignment",
         }),
+        undefined,
+        undefined,
+        expect.any(Function),
       );
       expect(control.mock.calls[0]?.[0].requestId).not.toBe(previous);
       expect(readControlReceipt(f.root, { requestId: previous, deviceId })).toMatchObject({

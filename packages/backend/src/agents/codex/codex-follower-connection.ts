@@ -6,7 +6,11 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nativeBindings } from "../../native-files";
 import { versionAtLeast } from "../../native-version";
-import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  deliverEffect,
+  EffectDelivery,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 
 const CLIENT_TYPE = "agentkib-codex-bridge";
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -310,19 +314,27 @@ export class CodexFollowerConnection {
         this.disconnect();
         reject(new Error("Codex IPC write timed out; do not retry a mutation"));
       }, READ_TIMEOUT_MS);
+      const permission = new EffectDelivery();
       try {
-        if (beforeWrite) assertEffectSources([beforeWrite]);
+        deliverEffect(
+          beforeWrite ? [beforeWrite] : [],
+          () => {
+            this.#socket.write(frame, (error) => {
+              clearTimeout(timer);
+              if (error) reject(error);
+              else resolve();
+            });
+          },
+          [permission],
+        );
       } catch (error) {
         clearTimeout(timer);
-        reject(error);
-        return;
+        reject(
+          permission.pending ? error : new Error("control-outcome-unconfirmed", { cause: error }),
+        );
+      } finally {
+        if (!permission.pending) writeStarted?.();
       }
-      this.#socket.write(frame, (error) => {
-        clearTimeout(timer);
-        if (error) reject(error);
-        else resolve();
-      });
-      writeStarted?.();
     });
   }
 

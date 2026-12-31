@@ -4,10 +4,11 @@ import {
   type AntigravityQuotaSendSource,
 } from "./quota-terminal-ownership";
 import {
-  acpPromptOutcomeUnknown,
-  commitAcpPromptDispatch,
+  acpDispatchOutcomeUnknown,
+  commitAcpDispatch,
   type AcpDispatchGuard,
 } from "../acp/prompt-dispatch";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -213,8 +214,10 @@ export async function executeControl(
   const sendAccepted = new Promise<boolean>((resolve) => {
     finishReport = resolve;
   });
-  const promptSource =
-    request.operation === "send" ? beforeNativeDispatch?.promptSource : undefined;
+  const controlSource =
+    request.operation === "send" || request.operation === "approve"
+      ? beforeNativeDispatch?.effectSource
+      : undefined;
   let dispatched = false;
   let settingsReadbackFailed = false;
   const writeRevision = () => {
@@ -261,7 +264,11 @@ export async function executeControl(
       }
     }
   };
-  const beforeDispatch = (verifySource?: () => void, originalControl = false) => {
+  const beforeDispatch = (
+    verifySource?: () => void,
+    originalControl = false,
+    target?: EffectSourceCheck,
+  ) => {
     assertActivityAllows(record.runner.snapshot(), request.operation);
     assertAntigravityBeforeWrite(() => {
       verifyDispatchTarget();
@@ -283,9 +290,9 @@ export async function executeControl(
     });
     record.controlStarted = true;
     if (!dispatched)
-      commitAcpPromptDispatch(
+      commitAcpDispatch(
         (check) => dispatchManagedCommand(context.host.dataDir, request.requestId, check),
-        promptSource,
+        combineEffectSources(controlSource, target),
       );
     dispatched = true;
   };
@@ -383,7 +390,7 @@ export async function executeControl(
             request.requestId,
           ),
         },
-        promptSource,
+        controlSource,
       );
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {
@@ -402,7 +409,8 @@ export async function executeControl(
         request.turnId,
         request.decision,
         request.expectedRevision,
-        controlOriginalTurn,
+        (original, target) => beforeDispatch(undefined, original, target),
+        controlSource,
       );
     } else if (request.operation === "settings") {
       const { version, verify } = await context.dispatchStore.admitPrompt(
@@ -509,7 +517,7 @@ export async function executeControl(
     return result;
   } catch (error) {
     finishReport(false);
-    const outcomeUnknown = acpPromptOutcomeUnknown(
+    const outcomeUnknown = acpDispatchOutcomeUnknown(
       error,
       dispatched,
       record.runner.snapshot().status === "outcome-unknown",

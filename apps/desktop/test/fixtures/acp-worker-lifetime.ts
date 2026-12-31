@@ -1,7 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import { expect, vi } from "vitest";
+import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { claudeProjectAgentBridge } from "../../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
+import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { readControlReceipt } from "../../../../packages/backend/src/control-receipt";
 import { withManagedLedgerReader } from "../../../../packages/backend/src/managed-ledger";
 import type { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
@@ -27,38 +29,49 @@ export const agyNativeDeadlineCases = [
 ] as const;
 type LifetimeCase = (typeof acpWorkerLifetimeCases | typeof agyNativeDeadlineCases)[number];
 
-export async function expectAcpWorkerLifetime(
-  { boundary, age }: LifetimeCase,
-  context: {
-    dataDir: string;
-    workspace: string;
-    workspaceId: string;
-    workerSessionId: string;
-    deviceId: string;
-    service: OrchestrationService;
-    web: WebReadRequests;
-    requiresNativeCompletion?: true;
-    delivered(text: string): number;
-  },
+type AcpFixtureLead = {
+  dataDir: string;
+  workspace: string;
+  workspaceId: string;
+  service: OrchestrationService;
+};
+
+export function connectAcpFixtureLead(
+  cleanups: Array<() => Promise<void>>,
+  { dataDir, workspace, workspaceId, service }: AcpFixtureLead,
 ) {
-  const { dataDir, workspace, workspaceId, workerSessionId, deviceId, service, web, delivered } =
-    context;
-  const cleanups: Array<() => Promise<void>> = [];
   const lead = claudeProjectAgentBridge(
     { ownedTerminalReportIds: () => new Set(), drainReturnedReports: () => false },
     () => service,
   );
-  const terminal = await createClaudeBridgeFixture(cleanups, {
+  return createClaudeBridgeFixture(cleanups, {
     dataDir,
     workspace,
     workspaceId,
     sessionId: "fixture-lead",
     bootId: "fixture-boot",
   })(10_000, lead);
+}
+
+export async function expectAcpWorkerLifetime(
+  { boundary, age }: LifetimeCase,
+  context: AcpFixtureLead & {
+    workerSessionId: string;
+    deviceId: string;
+    web: WebReadRequests;
+    requiresNativeCompletion?: true;
+    delivered(text: string): number;
+  },
+) {
+  const { dataDir, workerSessionId, deviceId, web, delivered } = context;
+  const cleanups: Array<() => Promise<void>> = [];
+  const terminal = await connectAcpFixtureLead(cleanups, context);
   const connectedAt = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(connectedAt);
   const nativeExpired = boundary === "native frame at deadline";
   const nativeDeadline = nativeExpired || boundary === "native frame before deadline";
+  const previousStackDepth = Error.stackTraceLimit;
+  if (nativeDeadline) Error.stackTraceLimit = Math.max(previousStackDepth, 32);
   const startedAt = performance.now();
   let monotonic = startedAt;
   const nativeClock = nativeDeadline
@@ -92,6 +105,11 @@ export async function expectAcpWorkerLifetime(
         operation: "send",
       });
     const ageNow = () => clock.mockReturnValue(connectedAt + age);
+    const providerType = context.requiresNativeCompletion
+      ? AntigravitySessionProvider.prototype
+      : DevinSessionProvider.prototype;
+    const actualProvider = vi.spyOn(providerType, "control");
+    let providerEntries: unknown[] = [];
     let authorityChecks = 0;
     const control = web.managedControl;
     const provider = vi.spyOn(web, "managedControl").mockImplementation(function (
@@ -188,6 +206,8 @@ export async function expectAcpWorkerLifetime(
 
     const text = "First offer from the terminal Lead at the ACP lifetime boundary";
     const result = await worker(text).finally(() => {
+      providerEntries = actualProvider.mock.calls.map(([value]) => value.requestId);
+      actualProvider.mockRestore();
       queueObserver.mockRestore();
       dispatchObserver.mockRestore();
       provider.mockRestore();
@@ -196,6 +216,7 @@ export async function expectAcpWorkerLifetime(
     const accepted = active && !unconfirmed && !nativeExpired;
     const outcome = unconfirmed ? "unknown" : accepted ? "accepted" : "not-dispatched";
     const awaitingCompletion = accepted && !queue && context.requiresNativeCompletion;
+    const beforeProvider = boundary === "provider entry";
     const checksDispatch =
       afterCommit || afterMark || nativeDeadline || boundary === "dispatch write lock";
     const reason = unconfirmed
@@ -204,6 +225,10 @@ export async function expectAcpWorkerLifetime(
         ? "operation_busy"
         : "lead-unavailable";
     expect(authorityChecks).toBe(1);
+    if (!queue)
+      expect(providerEntries.filter((id) => id === result.requestId)).toHaveLength(
+        beforeProvider ? 0 : 1,
+      );
     expect.soft(!!dispatch).toBe(checksDispatch);
     expect
       .soft(marks)
@@ -220,15 +245,18 @@ export async function expectAcpWorkerLifetime(
       ...(!accepted && { reason }),
     });
     expect.soft((await terminal.manage("bridge-status")).connected).toBe(active);
-    expect
-      .soft(readControlReceipt(dataDir, { requestId: result.requestId, deviceId }))
-      .toMatchObject({
-        requestId: result.requestId,
-        sessionId: workerSessionId,
-        status: awaitingCompletion ? "unknown" : outcome,
-        ...(!accepted && !unconfirmed && { ack: { reason } }),
-      });
-    if (!queue && (context.requiresNativeCompletion || unconfirmed)) {
+    const receipt = readControlReceipt(dataDir, { requestId: result.requestId, deviceId });
+    expect.soft(receipt).toMatchObject(
+      beforeProvider
+        ? { requestId: result.requestId, found: false }
+        : {
+            requestId: result.requestId,
+            sessionId: workerSessionId,
+            status: awaitingCompletion ? "unknown" : outcome,
+            ...(!accepted && !unconfirmed && { ack: { reason } }),
+          },
+    );
+    if (!beforeProvider && !queue && (context.requiresNativeCompletion || unconfirmed)) {
       const evidence = unconfirmed
         ? {
             phase: unconfirmedCommit ? "resolved" : "prepared",
@@ -292,6 +320,7 @@ export async function expectAcpWorkerLifetime(
         status: "idle",
       });
   } finally {
+    if (nativeDeadline) Error.stackTraceLimit = previousStackDepth;
     nativeClock?.mockRestore();
     clock.mockRestore();
     for (const cleanup of cleanups.reverse()) await cleanup();

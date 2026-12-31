@@ -117,9 +117,11 @@ import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-in
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
 import {
+  codexWorkerControlAction,
   workerCatalogWithResumeAffiliations,
   workerLaneObservations,
 } from "./orchestration/lane-host";
+import { enterWorkerProvider } from "./orchestration/worker-effect";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2600,7 +2602,7 @@ export class TypeScriptBackend {
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
     const dsh = (sessionId: string) =>
       this.#dshBridge?.handles(sessionId) ? this.#dshBridge : null;
-    const { session, resumeAffiliations } = workerCatalogWithResumeAffiliations(
+    const { session, ...affiliations } = workerCatalogWithResumeAffiliations(
       store,
       () => [this.#claudeManaged, this.#claudeBridge],
       (id) => this.#webRead?.managedWorkspace(id),
@@ -2621,7 +2623,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
-      resumeAffiliations,
+      ...affiliations,
       leadPauseDiagnostic: (id, queuePauseDiagnostic) =>
         this.#sessionStream?.publish(id, "invalidate", { domains: [], queuePauseDiagnostic }),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
@@ -2650,6 +2652,7 @@ export class TypeScriptBackend {
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       acpWorkerRuntimeBootId: () => this.#webRead?.runtimeBootId,
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
+      workerProvider: (agent) => this.#providerPolicy!.captureEffect(agent),
       assignmentProjectKey: assignmentProjectLookup(
         store,
         dataDir,
@@ -2692,7 +2695,9 @@ export class TypeScriptBackend {
         Promise.resolve(false),
       deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
+          enterWorkerProvider(args[3]?.beforeWorkerDispatch, () =>
+            (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
+          ),
         ),
       cancelDeferredCodexSend: (binding, requestId) =>
         this.#withWebRead((owner) =>
@@ -2747,34 +2752,31 @@ export class TypeScriptBackend {
       },
       control: (value, intent, interaction, beforeDispatch) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
-        if (intent === "desktop-owner-handoff") {
-          if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
-            throw new Error("session-unavailable");
-          return this.#withWebRead((owner) =>
-            owner.codexSessionProvider().workerDesktopSend(value, beforeDispatch),
-          );
-        }
-        if (intent === "codex-worker-turn") {
-          if (session(value.sessionId)?.agent !== "codex") throw new Error("session-unavailable");
-          return this.#withWebRead((owner) =>
-            owner.codexSessionProvider().workerTurnSend(value, beforeDispatch),
-          );
-        }
         const sessionId = value.sessionId;
-        const dispatch = () => {
+        const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeDispatch, invoke);
+        if (intent)
+          return this.#withWebRead((owner) => {
+            const provider = owner.codexSessionProvider();
+            const isCodex = () => session(sessionId)?.agent === "codex";
+            const action = codexWorkerControlAction(intent, value.operation, isCodex);
+            return enter(() => provider[action](value, beforeDispatch));
+          });
+        const dispatch = function dispatchWorkerControl(this: TypeScriptBackend) {
           if (dsh(sessionId)) {
             const request = { ...value, sessionId };
-            return this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch);
+            return enter(() =>
+              this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch),
+            );
           }
           if (session(sessionId)?.agent === "claude-code") {
             const request = claudeWorkerControlInput(value);
-            return this.#claudeSessionProvider!.native(request, beforeDispatch);
+            return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
           }
           const options = { delegated: true, beforeWorkerDispatch: beforeDispatch };
           return this.#withWebRead((owner) => owner.managedControl(value, false, options));
         };
         const source = { kind: "project-agent" as const };
-        return this.#auditApprovalDecision(value, { source }, dispatch, interaction);
+        return this.#auditApprovalDecision(value, { source }, dispatch.bind(this), interaction);
       },
       workerReceipt: (receipt, deviceId) =>
         this.#webRead?.codexSessionProvider().receipt(receipt, deviceId),

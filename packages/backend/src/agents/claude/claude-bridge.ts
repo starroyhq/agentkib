@@ -86,8 +86,8 @@ import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
   callClaudeBridgeLead,
-  ClaudeLeadToolsRegistration,
   connectedBridgeLeadTools,
+  updateClaudeLeadToolSources,
   type BridgeLead,
 } from "./claude-bridge-lead-tools";
 import {
@@ -108,6 +108,7 @@ import {
   replyClaudeBridgePoll,
   lateTerminalClaim,
   oldTerminalInflight,
+  pendingClaudeBridgeCommand,
   persistTerminalInputIdentity,
   projectTerminalBridgeReceipt,
   projectTerminalHandoverSource,
@@ -1846,16 +1847,15 @@ export class ClaudeBridge {
         this.#publish(row.target.sessionId);
       }, this.options.commandTimeoutMs ?? 12_000);
       timer.unref();
-      connection.pending = {
+      connection.pending = pendingClaudeBridgeCommand({
         command,
         requestId,
         deviceId,
         receipt,
-        delivered: false,
         ...worker,
         resolve,
         timer,
-      };
+      });
       connection.wake?.();
     });
   }
@@ -2619,21 +2619,15 @@ export class ClaudeBridge {
       }
       const sessionId = row.target.sessionId;
       const currentLease = (clock?: EffectClock) =>
+        !row.revoked &&
+        this.#bindings.get(sessionId) === row &&
         this.#holdsConnectionLease(sessionId, connection, clock);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
         const { leadReportsPaused: quotaPaused } = input;
         const firstLeadPoll = connection.leadOnly && input.leadTools && !connection.leadTools;
         if (connection.pollActive) throw new Error("bridge-poll-already-active");
-        if (input.leadTools !== undefined && this.options.lead)
-          connection.leadTools = input.leadTools;
-        connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
-        if (input.leadToolsRegistration !== undefined && this.options.lead) {
-          const registration = (connection.leadToolsRegistration ??=
-            new ClaudeLeadToolsRegistration());
-          registration.acknowledge(input.leadToolsRegistration);
-        }
-        if (input.leadTools === false) connection.leadToolsRegistration?.offer(null);
+        updateClaudeLeadToolSources(connection, input, !!this.options.lead);
         const nativeReceipts = this.options.lead !== undefined && input.reportAckIds !== undefined;
         const nativeOffers = nativeReceipts
           ? (connection.nativeReportOffers ??= new Map())
@@ -2757,8 +2751,7 @@ export class ClaudeBridge {
           value,
           response,
           reply,
-          current: (clock) =>
-            !row.revoked && this.#bindings.get(sessionId) === row && currentLease(clock),
+          current: currentLease,
         });
       if (request.url === CLAUDE_BRIDGE_PATHS.results) {
         const input = bridgeResultSchema.parse(value);

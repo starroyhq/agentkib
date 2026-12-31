@@ -3,6 +3,8 @@ import {
   type LiveSessionAgent,
   type ProviderPolicyRow,
 } from "@agentkib/runtime-protocol";
+import { EffectEpoch } from "../managed/effect-permission";
+import { stageEffectEpochChanges } from "../managed/managed-write-epoch";
 import type { DatabaseSync } from "node:sqlite";
 import { PROJECT_AGENT_HOST_PLATFORM } from "../project-agent-platform";
 import {
@@ -54,6 +56,7 @@ function readSettings(database: DatabaseSync) {
 
 /** Runtime policy snapshot. Only the owner that also manages work suspension may change it. */
 export class ProviderPolicy {
+  readonly #epochs = new Map<SwitchableProvider, EffectEpoch>();
   readonly #forced: ReadonlySet<string>;
   #settings: ReadonlyMap<SwitchableProvider, ProviderSetting> | null = null;
   #retryReadAt = 0;
@@ -79,6 +82,14 @@ export class ProviderPolicy {
   isEnabled(agent: unknown): boolean {
     if (!isSwitchableProvider(agent)) return true;
     return this.launchRevision(agent) !== undefined;
+  }
+
+  captureEffect(agent: unknown): () => boolean {
+    if (!isSwitchableProvider(agent)) return () => true;
+    if (!this.isEnabled(agent)) return () => false;
+    let epoch = this.#epochs.get(agent);
+    if (!epoch) this.#epochs.set(agent, (epoch = new EffectEpoch()));
+    return epoch.capture();
   }
 
   launchRevision(agent: SwitchableProvider): number | undefined {
@@ -172,13 +183,18 @@ export class ProviderPolicy {
         )
         .run(agent, enabled ? 1 : 0, revision);
       park(database, revision);
+      const epoch = this.#epochs.get(agent);
+      if (epoch) stageEffectEpochChanges(database, [epoch]);
       database.exec("COMMIT");
       settings.set(agent, { enabled, revision });
       this.#settings = settings;
       return true;
     } finally {
-      // Closing also rolls back a transaction if a persistence or lifecycle write failed.
-      database.close();
+      try {
+        if (database.isTransaction) database.exec("ROLLBACK");
+      } finally {
+        database.close();
+      }
     }
   }
 }

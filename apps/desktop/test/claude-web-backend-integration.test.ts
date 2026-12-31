@@ -49,6 +49,7 @@ import {
 import { callLeadTool, post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { installManagedClaimObserver } from "../../../packages/backend/src/managed/d4-claim-observer";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
@@ -56,6 +57,7 @@ import { AttachmentStore } from "../electron/main/web/attachments";
 import { WebAccessService, createWebControlState } from "../electron/main/web/service";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { SessionStore } from "../../../packages/backend/src/session-store";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -399,15 +401,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       send({type:'command_lifecycle',command_uuid:steering,state:'started'});
     }
     while(mode()==='hold-worker' && frame.message.content==='Offline Worker task') await new Promise(resolve=>setTimeout(resolve,25).unref());
-    if(mode()==='approval' || mode()==='question') {
+    if(mode()==='approval' || mode()==='question' || mode()==='worker-approval') {
       const question=mode()==='question';
-      const input=question?{questions:[{question:'Choose fixture?',header:'Fixture',options:[{label:'A',description:'First',preview:'Preview A'},{label:'B',description:'Second'}],multiSelect:false}]}:{file_path:path.join(process.cwd(),'notes.txt')};
+      const command=mode()==='worker-approval';
+      const input=question?{questions:[{question:'Choose fixture?',header:'Fixture',options:[{label:'A',description:'First',preview:'Preview A'},{label:'B',description:'Second'}],multiSelect:false}]}:command?{command:'printf fixture'}:{file_path:path.join(process.cwd(),'notes.txt')};
       if (question) {
         questionTool={ toolId:crypto.randomUUID(), callId:crypto.randomUUID() };
         const message={role:'assistant',content:[{type:'tool_use',id:questionTool.toolId,name:'AskUserQuestion',input}]};
         append({type:'assistant',uuid:questionTool.callId,parentUuid:first,message});
       }
-      send({type:'control_request',request_id:question?'question-native':'approval-native',request:{subtype:'can_use_tool',tool_name:question?'AskUserQuestion':'Read',input}}); return;
+      send({type:'control_request',request_id:question?'question-native':'approval-native',request:{subtype:'can_use_tool',tool_name:question?'AskUserQuestion':command?'Bash':'Read',input}}); return;
     }
     await finish();
   } else if(frame.type==='control_response') {
@@ -619,7 +622,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     async function idle(sessionId: string) {
       await expect.poll(async () => (await live(sessionId)).status).toBe("idle");
     }
-    async function awaitTurnResult(sessionId: string, dispatch: () => Promise<void>) {
+    async function awaitTurnResult(sessionId: string, dispatch: () => Promise<void | boolean>) {
       const subscription = await rpc("sessions.subscribe", { sessionId });
       const finished = Promise.withResolvers<void>();
       sessionNotifications = (raw) => {
@@ -633,8 +636,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           finished.resolve();
       };
       try {
-        await dispatch();
-        await finished.promise;
+        if ((await dispatch()) !== false) await finished.promise;
       } finally {
         sessionNotifications = undefined;
         await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
@@ -4426,6 +4428,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ["send", "after staging the row"],
       ["send", "after committing the row"],
       ["send", "while recording dispatch history"],
+      ["send", "after routing at the deadline"],
+      ["send", "after routing past the deadline"],
+      ["send", "after routing across pause and resume"],
+      ["send", "after routing across workspace alias and restore"],
     ] as const)("checks the first terminal Worker %s %s", async (operation, stage) => {
       const startedAt = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
@@ -4485,7 +4491,38 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const atDeadline = stage === "at the deadline";
         const afterCommit = stage === "after committing the row";
         const duringHistory = stage === "while recording dispatch history";
-        const accepted = atDeadline || (review && afterCommit);
+        const routing = stage.startsWith("after routing");
+        const pauseAndResume = stage === "after routing across pause and resume";
+        const workspaceAlias = stage === "after routing across workspace alias and restore";
+        const refreshAlias = (affectsWorker: boolean, create = false) => {
+          const store = new BackendStore(join(data, "agentkib.db"));
+          const path = join(directory, "workspace-alias");
+          try {
+            if (create) mkdirSync(path);
+            const plan = { id: "unrelated", path, stored_path: path, sources: [] };
+            const inspection = {
+              error: null,
+              assets: [],
+              summary: {
+                manifest_workspace_id: affectsWorker ? "workspace" : null,
+                status: "healthy",
+                asset_count: 0,
+                warning_count: 0,
+                scanned_at: new Date().toISOString(),
+              },
+            };
+            if (create) store.workspaces.addWorkspace(plan, inspection);
+            else store.workspaces.refreshWorkspace(plan, inspection);
+            expect(store.workspaces.scopeRegistration("workspace")).toBe(
+              affectsWorker ? false : workspace,
+            );
+          } finally {
+            store.close();
+          }
+        };
+        if (workspaceAlias) refreshAlias(false, true);
+        const accepted =
+          atDeadline || (review && afterCommit) || stage === "after routing at the deadline";
         let acquired = 0;
         let inserted = 0;
         let historyRows = 0;
@@ -4545,6 +4582,43 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           return result;
         });
 
+        let routed = 0;
+        const get = SessionStore.prototype.get;
+        const restoreRoute = vi.spyOn(SessionStore.prototype, "get").mockImplementation(function (
+          this: SessionStore,
+          id: string,
+        ) {
+          const result = get.call(this, id);
+          if (
+            routing &&
+            id === worker &&
+            committedCounts.length === 1 &&
+            !routed &&
+            new Error().stack?.includes("dispatchWorkerControl")
+          ) {
+            routed++;
+            if (pauseAndResume) {
+              const registry = new LeadRegistry(data, "observe");
+              registry.update(sessionId, (lead) => {
+                lead.paused = true;
+                lead.reason = "user-paused";
+              });
+              expect(registry.get(sessionId)?.paused).toBe(true);
+              registry.update(sessionId, (lead) => {
+                lead.paused = false;
+                lead.reason = null;
+              });
+              expect(registry.get(sessionId)?.paused).toBe(false);
+            } else if (workspaceAlias) {
+              refreshAlias(true);
+              refreshAlias(false);
+            } else {
+              clock.mockReturnValue(startedAt + (accepted ? 35_000 : 35_001));
+            }
+          }
+          return result;
+        });
+
         const inputText = "Accept the first Worker task only while its terminal lease is valid";
         const call = async () => {
           const reply = await terminal.postRaw(
@@ -4572,17 +4646,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect.soft(result).toMatchObject({
               accepted: false,
               controlOutcome: "not-dispatched",
-              reason: "lead-unavailable",
+              reason: pauseAndResume
+                ? "delegation-paused"
+                : workspaceAlias
+                  ? "worker-assignment-changed"
+                  : "lead-unavailable",
             });
         };
         if (accepted) await awaitTurnResult(worker, call);
         else await call();
 
+        restoreRoute.mockRestore();
+        if (routing) expect(routed).toBe(1);
         expect(acquired).toBe(1);
         if (stage !== "after acquiring the writer") expect(prepared).toBe(1);
         expect.soft(inserted).toBe(stage === "after acquiring the writer" || afterPrepare ? 0 : 1);
         expect.soft(historyRows).toBe(duringHistory ? 1 : 0);
-        expect.soft(committedCounts).toEqual(atDeadline || afterCommit || duringHistory ? [1] : []);
+        expect
+          .soft(committedCounts)
+          .toEqual(atDeadline || afterCommit || duringHistory || routing ? [1] : []);
         expect.soft(withManagedLedgerReader(data, rowCount)).toBe(accepted ? 1 : 0);
         expect
           .soft(
@@ -4594,7 +4676,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(nativeUserInputs()).toEqual(
           accepted ? [...originalFrames, expect.stringContaining(inputText)] : originalFrames,
         );
-        expect(await terminal.local("bridge-status")).toMatchObject({ connected: atDeadline });
+        expect(await terminal.local("bridge-status")).toMatchObject({
+          connected: atDeadline || (routing && (accepted || pauseAndResume || workspaceAlias)),
+        });
+        if (pauseAndResume || workspaceAlias) {
+          const newInput = "A fresh Worker task under the current authorization";
+          await awaitTurnResult(worker, async () => {
+            const fresh = await terminal.post("/v1/lead-call", {
+              name: "worker_send",
+              input: { worker: "worker-1", text: newInput, title: "Fresh task" },
+            });
+            expect(JSON.parse(fresh.text)).toMatchObject({ accepted: true });
+          });
+          expect(nativeUserInputs()).toEqual([
+            ...originalFrames,
+            expect.stringContaining(newInput),
+          ]);
+        }
       } finally {
         clock.mockRestore();
       }
@@ -4608,6 +4706,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             "pauses before return",
             "pauses after recovery",
             "ends a newer cycle",
+            "closes tools before return",
             "reconnects",
             reports ? "reconnects before delivery" : "expires before commit",
             ...(reports
@@ -4643,11 +4742,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const { sessionId, nativeId } = await terminalSession();
         const worker = await create();
         const terminal = await connectTerminal(sessionId, nativeId);
-        const poll = (paused: boolean) =>
+        const poll = (paused: boolean, leadTools = true) =>
           terminal.postRaw("/v1/commands", {
             afterCommandId: null,
             waitMs: 0,
-            leadTools: true,
+            leadTools,
             leadReportsPaused: paused,
           });
         const task = async (text: string) => {
@@ -4868,6 +4967,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             delivered = offered(await poll(false));
             expect(read()).toMatchObject({ paused: false, reason: null });
           }
+          if (order === "closes tools before return") {
+            expect((await poll(false, false)).status).toBe(200);
+            expect((await poll(false)).status).toBe(200);
+          }
           if (order === "reconnects") {
             await terminal.reconnect();
             expect((await poll(false)).status).toBe(200);
@@ -5034,6 +5137,117 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["continuous", "closed", "reopened", "expired then wall clock restored"] as const)(
+      "binds a Claude Lead call to its original tool availability: %s",
+      async (mode) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        try {
+          const { sessionId, nativeId } = await terminalSession();
+          const source = await connectTerminal(sessionId, nativeId);
+          const poll = (leadTools: boolean) =>
+            source.postRaw("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools });
+          expect((await poll(true)).status).toBe(200);
+          const worker = await create();
+          expect(await source.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId, paused: false },
+          });
+          const read = ClaudeSessionProvider.prototype.workerLive;
+          const hold = vi
+            .spyOn(ClaudeSessionProvider.prototype, "workerLive")
+            .mockImplementation(async function (this: ClaudeSessionProvider, ...args) {
+              if (args[0] === worker && args[1] === "send") {
+                entered.resolve();
+                await release.promise;
+              }
+              return read.apply(this, args);
+            });
+          const native = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+          const original = nativeUserInputs();
+          const oldText = "Task from the original Claude Lead authority";
+          const call = async (text: string) => {
+            const reply = await source.postRaw("/v1/lead-call", {
+              name: "worker_send",
+              input: { worker: "worker-1", text },
+            });
+            expect(reply.status).toBe(200);
+            return JSON.parse(reply.body.text);
+          };
+          const healthy = mode === "continuous";
+          try {
+            await awaitTurnResult(worker, async () => {
+              const pending = call(oldText);
+              try {
+                await expect(
+                  Promise.race([
+                    entered.promise.then(() => "reading"),
+                    pending.then(() => "early"),
+                  ]),
+                ).resolves.toBe("reading");
+                if (mode === "expired then wall clock restored") {
+                  clock.mockReturnValue(start + 35_001);
+                  expect(await source.local("bridge-status")).toMatchObject({ connected: false });
+                  clock.mockReturnValue(start + 34_990);
+                } else {
+                  expect((await poll(healthy)).status).toBe(200);
+                  if (!healthy) {
+                    const afterClose = await source.postRaw("/v1/lead-call", {
+                      name: "worker_list",
+                      input: {},
+                    });
+                    expect(afterClose).toMatchObject({
+                      status: 409,
+                      body: { error: "bridge-request-rejected" },
+                    });
+                  }
+                  if (mode === "reopened") expect((await poll(true)).status).toBe(200);
+                }
+              } finally {
+                release.resolve();
+              }
+              const result = await pending;
+              expect.soft(result).toMatchObject(
+                healthy
+                  ? { accepted: true, controlOutcome: "accepted" }
+                  : {
+                      accepted: false,
+                      reason: "lead-unavailable",
+                      controlOutcome: "not-dispatched",
+                    },
+              );
+              return result.accepted === true;
+            });
+            expect
+              .soft(
+                native.mock.calls.filter(
+                  ([request]) => request.operation === "send" && request.sessionId === worker,
+                ),
+              )
+              .toHaveLength(healthy ? 1 : 0);
+            expect(nativeUserInputs()).toEqual(healthy ? [...original, oldText] : original);
+          } finally {
+            hold.mockRestore();
+          }
+          if (!healthy) {
+            if (mode === "expired then wall clock restored") await source.reconnect();
+            expect((await poll(true)).status).toBe(200);
+            const fresh = "Fresh task after enabling Claude Lead tools";
+            await awaitTurnResult(worker, async () => {
+              expect(await call(fresh)).toMatchObject({ accepted: true });
+            });
+            expect(nativeUserInputs()).toEqual([...original, fresh]);
+          }
+        } finally {
+          release.resolve();
+          clock.mockRestore();
+        }
+      },
+    );
+
     it.skipIf(process.platform !== "darwin").each(["registration", "native write"] as const)(
       "checks terminal Worker dispatch again at %s after the caller lease expires",
       async (stage) => {
@@ -5150,6 +5364,87 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           });
         } finally {
           clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each(["before offer", "after offer"] as const)(
+      "remembers the original Claude terminal handoff when tools close %s",
+      async (loss) => {
+        const sourceSession = await terminalSession();
+        const targetSession = await terminalSession();
+        const source = await connectTerminal(sourceSession.sessionId, sourceSession.nativeId);
+        const target = await connectTerminal(targetSession.sessionId, targetSession.nativeId);
+        const sourcePoll = (leadTools: boolean) =>
+          source.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools });
+        const targetPoll = (afterCommandId: string | null = null) =>
+          target.post("/v1/commands", { afterCommandId, waitMs: 0 });
+        await sourcePoll(true);
+        expect(
+          await source.local("lead-assign-workers", { workers: [targetSession.sessionId] }),
+        ).toMatchObject({ lead: { sessionId: sourceSession.sessionId, paused: false } });
+
+        const claim = Promise.withResolvers<string>();
+        const observe = installManagedClaimObserver((entry) => {
+          if (
+            entry.sessionId === targetSession.sessionId &&
+            entry.phase === "prepared" &&
+            entry.evidence.executionMode === "claude-follower" &&
+            entry.evidence.operation === "send"
+          )
+            claim.resolve(entry.requestId);
+        });
+        const text = "One terminal command tied to the original request";
+        const pending = source.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", text },
+        });
+        try {
+          const requestId = await Promise.race([
+            claim.promise,
+            pending.then((result) => {
+              throw new Error(`Refused before claim: ${JSON.stringify(result)}`);
+            }),
+          ]);
+          if (loss === "before offer") {
+            await sourcePoll(false);
+            await sourcePoll(true);
+          }
+          const { commands } = await targetPoll();
+          if (commands.length) {
+            expect(commands).toEqual([expect.objectContaining({ kind: "send", requestId, text })]);
+            if (loss === "after offer") await sourcePoll(false);
+            await target.post("/v1/results", {
+              commandId: commands[0].commandId,
+              turnId: randomUUID(),
+              revision: 1,
+              status: "accepted",
+            });
+          }
+          const result = await pending;
+          const delivered = loss === "after offer";
+          expect(result.status).toBe(200);
+          expect.soft(commands).toHaveLength(delivered ? 1 : 0);
+          expect.soft(JSON.parse(result.body.text)).toMatchObject(
+            delivered
+              ? { requestId, accepted: true, controlOutcome: "accepted" }
+              : {
+                  requestId,
+                  accepted: false,
+                  reason: "lead-unavailable",
+                  controlOutcome: "not-dispatched",
+                },
+          );
+          expect
+            .soft(readControlReceipt(data, { requestId, deviceId: "agentkib-local-owner" }))
+            .toMatchObject({
+              requestId,
+              sessionId: targetSession.sessionId,
+              status: delivered ? "accepted" : "not-dispatched",
+            });
+          expect((await targetPoll(commands[0]?.commandId)).commands).toEqual([]);
+        } finally {
+          observe();
         }
       },
     );
@@ -5448,6 +5743,229 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       return { socketPath: discovery.socketPath as string, post, register, report, services };
     }
 
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([
+        "valid",
+        "expired",
+        "reconnected",
+        "paused before poll",
+        "paused after packing",
+        "question restored",
+        "approval stays personal",
+      ] as const)(
+      "binds a DSH Worker decision to its original interaction and caller ($0)",
+      async (mode) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const terminal = await connectTerminal(sessionId, nativeId);
+          const leadTools = () =>
+            terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          await leadTools();
+          const { worker, target, token, post } = await registerDshWorker(start, true);
+          await terminal.local("lead-designate", {
+            scope: { answers: true, approvals: ["command"] },
+          });
+          expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId, paused: false },
+          });
+          const request = randomUUID();
+          const custom = "Use the release title";
+          const question = {
+            id: request,
+            kind: "question",
+            createdAt: start,
+            sessionId: target,
+            questions: [
+              {
+                id: "title",
+                question: "Which title?",
+                header: null,
+                detail: null,
+                multiSelect: false,
+                options: [{ label: "Keep the draft", description: null }],
+                intent: null,
+              },
+            ],
+          };
+          const approval = {
+            id: request,
+            kind: "approval",
+            createdAt: start,
+            sessionId: target,
+            toolName: "Bash",
+            callId: null,
+            reason: null,
+            displayReason: null,
+            arguments: JSON.stringify({ command: "pwd" }),
+          };
+          const report = (interactions: readonly object[]) =>
+            post(DSH_BRIDGE_PATHS.report, { token, interactions });
+          const personal = mode === "approval stays personal";
+          await report([personal ? approval : question]);
+          expect(await live(worker)).toMatchObject(
+            personal
+              ? { approvals: [{ requestId: request }] }
+              : { questions: [{ requestId: request }] },
+          );
+          const entered = Promise.withResolvers<void>();
+          const control = DshBridge.prototype.request;
+          const native = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
+            this: DshBridge,
+            ...args
+          ) {
+            const pending = control.apply(this, args);
+            if (args[0].sessionId === worker && args[0].operation === "answer") entered.resolve();
+            return pending;
+          });
+          let orchestration: OrchestrationService | undefined;
+          if (mode === "paused after packing") {
+            const overview = OrchestrationService.prototype.overview;
+            const capture = vi
+              .spyOn(OrchestrationService.prototype, "overview")
+              .mockImplementation(function (this: OrchestrationService, ...args) {
+                if (args[0] === sessionId) orchestration = this;
+                return overview.apply(this, args);
+              });
+            try {
+              await terminal.local("lead-status");
+            } finally {
+              capture.mockRestore();
+            }
+            expect(orchestration).toBeInstanceOf(OrchestrationService);
+          }
+          const pending = terminal.postRaw(
+            "/v1/lead-call",
+            personal
+              ? {
+                  name: "worker_approve",
+                  input: { worker: "worker-1", approval: request, decision: "accept" },
+                }
+              : {
+                  name: "worker_answer",
+                  input: { worker: "worker-1", question: request, answers: { title: custom } },
+                },
+          );
+          if (personal) {
+            const rejected = await pending;
+            expect(rejected.status).toBe(200);
+            expect(JSON.parse(rejected.body.text)).toMatchObject({
+              accepted: false,
+              reason: "approval-not-delegated",
+            });
+            expect(
+              native.mock.calls.filter(
+                ([input]) => input.sessionId === worker && input.operation === "approve",
+              ),
+            ).toEqual([]);
+            return;
+          }
+          await expect(
+            Promise.race([entered.promise.then(() => "prepared"), pending]),
+          ).resolves.toBe("prepared");
+          const row = () =>
+            withManagedLedgerReader(data, (db) =>
+              db
+                .prepare("SELECT request_id,phase FROM managed_commands WHERE session_id=?")
+                .get(worker),
+            );
+          const original = row();
+          expect(original).toMatchObject({ request_id: expect.any(String), phase: "prepared" });
+
+          if (mode === "valid" || mode === "expired") {
+            clock.mockReturnValue(start + (mode === "valid" ? 35_000 : 35_001));
+            expect(await terminal.local("bridge-status")).toMatchObject({
+              connected: mode === "valid",
+            });
+          } else if (mode === "reconnected") {
+            await terminal.reconnect();
+            await leadTools();
+          } else if (mode === "paused before poll") {
+            await terminal.local("lead-pause");
+            expect((await terminal.local("lead-status")).lead).toMatchObject({ paused: true });
+          } else if (mode === "question restored") {
+            await report([]);
+            expect(await live(worker)).toMatchObject({ questions: [] });
+            await report([question]);
+            expect(await live(worker)).toMatchObject({ questions: [{ requestId: request }] });
+          }
+          const stringify = JSON.stringify;
+          let phaseAtPause: unknown;
+          let paused = false;
+          const latePause =
+            mode === "paused after packing" &&
+            vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+              const body = Reflect.apply(stringify, JSON, [value, ...args]);
+              const commands = (
+                value as { commands?: Array<{ type: string; interactionId?: string }> } | null
+              )?.commands;
+              if (
+                commands?.some((item) => item.type === "answer" && item.interactionId === request)
+              ) {
+                phaseAtPause = row()?.phase;
+                paused = orchestration!.pause(sessionId).paused;
+              }
+              return body;
+            });
+          const poll = await post(DSH_BRIDGE_PATHS.poll, { token }).finally(() => {
+            if (latePause) latePause.mockRestore();
+          });
+          if (latePause) {
+            expect(phaseAtPause).toBe("dispatched");
+            expect(paused).toBe(true);
+          }
+          const answers = poll.commands.filter((command) => command.type === "answer");
+          const accepted = mode === "valid";
+          expect.soft(answers).toEqual(
+            accepted
+              ? [
+                  expect.objectContaining({
+                    interactionId: request,
+                    value: { answers: [{ id: "title", selected: [], custom }] },
+                  }),
+                ]
+              : [],
+          );
+          for (const { commandId } of answers)
+            await post(DSH_BRIDGE_PATHS.result, {
+              token,
+              commandId,
+              ok: true,
+              value: { found: true, settled: true },
+            });
+          const result = await pending;
+          expect(result.status).toBe(200);
+          const parsed = JSON.parse(result.body.text);
+          const reason = mode.startsWith("paused")
+            ? "delegation-paused"
+            : mode === "question restored"
+              ? "interaction-handled-elsewhere"
+              : "lead-unavailable";
+          expect.soft(parsed).toMatchObject({
+            requestId: original?.request_id,
+            accepted,
+            controlOutcome: accepted ? "accepted" : "not-dispatched",
+            ...(!accepted && { reason }),
+          });
+          expect(row()).toEqual({ request_id: original?.request_id, phase: "resolved" });
+          expect(
+            readControlReceipt(data, {
+              requestId: parsed.requestId,
+              deviceId: "agentkib-local-owner",
+            }),
+          ).toMatchObject({
+            sessionId: worker,
+            operation: "answer",
+            status: accepted ? "accepted" : "not-dispatched",
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
     async function registerDshWorker(start: number, running: boolean, idlePrompt = false) {
       const { post, register, report } = dshTestClient();
       const token = await register(undefined, idlePrompt ? { idlePrompt: true } : undefined);
@@ -5472,6 +5990,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         "timely heartbeat",
         "late heartbeat",
         "late heartbeat after visible offline",
+        "documented source expiry while display stays online",
+        "documented offline without renewal",
+        "documented offline then renewal",
+        "rollback while continuously eligible",
         "session unloaded",
         "session reloaded",
         "different controller",
@@ -5593,6 +6115,31 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               await heartbeat();
               expect(await online()).toBe(1);
               break;
+            case "documented source expiry while display stays online":
+              clock.mockReturnValue(start + 35_001);
+              expect(await online()).toBe(1);
+              clock.mockReturnValue(start + 34_990);
+              break;
+            case "documented offline without renewal":
+            case "documented offline then renewal":
+              clock.mockReturnValue(start + 45_001);
+              expect(await online()).toBe(0);
+              await expect(
+                post(DSH_BRIDGE_PATHS.leadCall, {
+                  token: first,
+                  sessionId: native,
+                  name: "worker_list",
+                  input: {},
+                }),
+              ).rejects.toMatchObject({ status: 403, code: "not-a-project-agent" });
+              clock.mockReturnValue(start + 34_990);
+              if (change === "documented offline then renewal") await heartbeat();
+              break;
+            case "rollback while continuously eligible":
+              clock.mockReturnValue(start + 34_999);
+              expect(await online()).toBe(1);
+              clock.mockReturnValue(start + 34_990);
+              break;
             case "session unloaded":
               await setLive(first, false);
               break;
@@ -5643,6 +6190,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             "unrelated session",
             "35-second boundary",
             "timely heartbeat",
+            "rollback while continuously eligible",
           ].includes(change);
           expect
             .soft(result)
@@ -5695,15 +6243,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       { via: "queue", age: "after delegation pause" },
       { via: "send", age: "delegation pause after packing" },
       { via: "queue", age: "delegation pause after packing" },
+      { via: "send", age: "controller moved" },
+      { via: "queue", age: "controller moved" },
+      { via: "send", age: "controller returned" },
+      { via: "queue", age: "controller returned" },
+      { via: "send", age: "controller unloaded" },
+      { via: "send", age: "controller moved after delivery" },
+      { via: "send", age: "controller offline at packing" },
+      { via: "queue", age: "controller offline at packing" },
     ] as const)(
       "preserves the upstream terminal refusal through DSH $via delivery at $age",
       async ({ via, age }) => {
         const queued = via === "queue";
+        const offlineAfterPacking = age === "controller offline at packing";
+        const changesTarget =
+          age === "controller moved" ||
+          age === "controller returned" ||
+          age === "controller unloaded" ||
+          age === "controller moved after delivery" ||
+          offlineAfterPacking;
         const pauseBeforePoll = age === "after delegation pause";
         const pauseAfterPacking = age === "delegation pause after packing";
         const paused = pauseBeforePoll || pauseAfterPacking;
         const pauseControl = paused || age === "without delegation pause";
-        const refusal = paused ? "delegation-paused" : "lead-unavailable";
+        const checksOriginalReceipt = pauseControl || changesTarget;
+        const refusal = paused
+          ? "delegation-paused"
+          : changesTarget
+            ? "worker-state-unavailable"
+            : "lead-unavailable";
         const { sessionId, nativeId } = await terminalSession();
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start);
@@ -5711,6 +6279,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const terminal = await connectTerminal(sessionId, nativeId);
           await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
           const { worker, target, token, post } = await registerDshWorker(start, queued);
+          const originalController = (await live(worker)).connectionGeneration;
           if (queued)
             expect(await live(worker)).toMatchObject({ status: "running", queueEnabled: true });
           expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
@@ -5732,7 +6301,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }
             expect(orchestration).toBeInstanceOf(OrchestrationService);
           }
-          const entered = Promise.withResolvers<void>();
+          const entered = Promise.withResolvers<DshBridge>();
           const original = DshBridge.prototype.request;
           const native = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
             this: DshBridge,
@@ -5743,7 +6312,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               args[0].sessionId === worker &&
               args[0].operation === (queued ? "queue-add" : "send")
             )
-              entered.resolve();
+              entered.resolve(this);
             return pending;
           });
           const text = "Deliver this DSH prompt only for a live Lead";
@@ -5754,9 +6323,29 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           await expect(
             Promise.race([entered.promise.then(() => "DSH"), pending.then(() => "early reply")]),
           ).resolves.toBe("DSH");
-          const active = age === 35_000 || age === "without delegation pause";
+          const bridge = await entered.promise;
+          const active =
+            age === 35_000 ||
+            age === "without delegation pause" ||
+            age === "controller moved after delivery";
+          const client = dshTestClient();
+          const moveTarget = async () => {
+            await client.report(token, target, start, false, false);
+            if (age === "controller unloaded") return;
+            const runtimeId = randomUUID();
+            const other = await client.register(runtimeId, { leadTools: true });
+            await client.report(other, target, start, queued, true);
+            expect((await live(worker)).connectionGeneration).toBe(runtimeId);
+            if (age === "controller returned") {
+              await client.report(other, target, start, false, false);
+              await client.report(token, target, start, queued, true);
+              expect((await live(worker)).connectionGeneration).toBe(originalController);
+            }
+            const otherPoll = await post(DSH_BRIDGE_PATHS.poll, { token: other });
+            expect(otherPoll.commands.filter((item) => item.type === "prompt")).toEqual([]);
+          };
           let originalRequestId: string | undefined;
-          if (pauseControl) {
+          if (checksOriginalReceipt) {
             const prepared = withManagedLedgerReader(data, (db) =>
               db
                 .prepare("SELECT request_id,phase FROM managed_commands WHERE session_id=?")
@@ -5788,10 +6377,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               ).toHaveLength(1);
             }
           }
+          if (changesTarget && age !== "controller moved after delivery" && !offlineAfterPacking)
+            await moveTarget();
           const trace =
-            age === "after commit" || (queued && age === 35_000) || pauseAfterPacking
+            age === "after commit" ||
+            (queued && age === 35_000) ||
+            pauseAfterPacking ||
+            offlineAfterPacking
               ? afterDispatchCommit(() => {
-                  if (!pauseAfterPacking) clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                  if (!pauseAfterPacking && !offlineAfterPacking)
+                    clock.mockReturnValue(start + (active ? 35_000 : 35_001));
                 })
               : undefined;
           const stringify = JSON.stringify;
@@ -5800,13 +6395,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           let phaseAtPacking: unknown;
           let pauseAtPacking: ReturnType<OrchestrationService["pause"]> | undefined;
           const packing =
-            (age === "after packing" || pauseAfterPacking) &&
+            (age === "after packing" || pauseAfterPacking || offlineAfterPacking) &&
             vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
               const body = Reflect.apply(stringify, JSON, [value, ...args]);
               const commands = (value as { commands?: unknown[] } | null)?.commands;
               if (Array.isArray(commands) && commands.length && body?.includes(text)) {
                 packed++;
-                if (pauseAfterPacking) {
+                if (pauseAfterPacking || offlineAfterPacking) {
                   commitsAtPacking = trace?.commits();
                   phaseAtPacking = withManagedLedgerReader(
                     data,
@@ -5815,8 +6410,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                         .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
                         .get(originalRequestId!)?.phase,
                   );
-                  if (!orchestration) throw new Error("Missing Project Agent runtime");
-                  pauseAtPacking = orchestration.pause(sessionId);
+                  if (pauseAfterPacking) {
+                    if (!orchestration) throw new Error("Missing Project Agent runtime");
+                    pauseAtPacking = orchestration.pause(sessionId);
+                  } else {
+                    clock.mockReturnValue(start + 45_001);
+                    expect(
+                      bridge.management({
+                        operation: "dsh-bridge-status",
+                        deviceId: "agentkib-local-owner",
+                      }).runtimes,
+                    ).toEqual([]);
+                    clock.mockReturnValue(start + 100);
+                  }
                 } else {
                   clock.mockReturnValue(start + 35_001);
                 }
@@ -5832,16 +6438,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             trace?.restore();
             if (packing) packing.mockRestore();
           });
-          if (trace && !pauseAfterPacking) expect(trace.commits()).toBe(1);
+          if (trace && !pauseAfterPacking && !offlineAfterPacking) expect(trace.commits()).toBe(1);
           if (packing) expect(packed).toBe(1);
-          if (pauseAfterPacking) {
+          if (pauseAfterPacking || offlineAfterPacking) {
             expect(commitsAtPacking).toBe(1);
             expect(phaseAtPacking).toBe("dispatched");
-            expect(pauseAtPacking).toMatchObject({ paused: true, reason: "user-paused" });
           }
-          expect.soft(poll.commands).toHaveLength(active ? 1 : 0);
-          if (poll.commands.length) {
-            expect(poll.commands[0]).toMatchObject({
+          if (pauseAfterPacking)
+            expect(pauseAtPacking).toMatchObject({ paused: true, reason: "user-paused" });
+          const prompts = changesTarget
+            ? poll.commands.filter((item) => item.type === "prompt" && item.sessionId === target)
+            : poll.commands;
+          expect.soft(prompts).toHaveLength(active ? 1 : 0);
+          if (age === "controller moved after delivery") await moveTarget();
+          if (prompts.length) {
+            expect(prompts[0]).toMatchObject({
               type: "prompt",
               sessionId: target,
               ...(queued && { mode: "queue" }),
@@ -5849,7 +6460,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             });
             await post(DSH_BRIDGE_PATHS.result, {
               token,
-              commandId: poll.commands[0].commandId,
+              commandId: prompts[0].commandId,
               ok: true,
               value: { ok: true },
             });
@@ -5857,11 +6468,11 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const result = await pending;
           expect(result.status).toBe(200);
           const reply = JSON.parse(result.body.text);
-          if (queued || pauseControl)
+          if (queued || checksOriginalReceipt)
             expect(await terminal.local("bridge-status")).toMatchObject({
-              connected: pauseControl || active,
+              connected: checksOriginalReceipt || active,
             });
-          if (pauseControl) {
+          if (checksOriginalReceipt) {
             expect(reply.requestId).toBe(originalRequestId);
             const resolved = withManagedLedgerReader(data, (db) =>
               db
@@ -5875,7 +6486,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               paused: true,
               reason: "user-paused",
             });
-          if (poll.commands.length) expect(poll.commands[0].requestId).toBe(reply.requestId);
+          if (prompts.length) expect(prompts[0].requestId).toBe(reply.requestId);
           const receipt = readControlReceipt(data, {
             requestId: reply.requestId,
             deviceId: "agentkib-local-owner",
@@ -5909,6 +6520,134 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         } finally {
           clock.mockRestore();
         }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([false, true])(
+      "rechecks surviving DSH commands after rebuilding the batch (pause survivor=%s)",
+      async (pauseSurvivor) => {
+        const { post, register, report, services } = dshTestClient();
+        const token = await register(undefined, { leadTools: true });
+        const targets = ["batch-worker-one", "batch-worker-two"];
+        for (const target of targets) await report(token, target, Date.now(), false);
+        const indexed = new BackendStore(join(data, "agentkib.db"));
+        const workers = targets.map((target) => indexed.sessions.id("deepseek-harness", target));
+        indexed.close();
+        const leads = [];
+        for (const target of targets) {
+          const { nativeId } = await terminalSession();
+          const store = new BackendStore(join(data, "agentkib.db"));
+          const sessionId = store.sessions.id("claude-code", nativeId);
+          store.close();
+          if (!sessionId) throw new Error("Missing indexed Claude Lead for " + target);
+          leads.push({ sessionId, nativeId });
+        }
+        const instances = new Map<string, OrchestrationService>();
+        const overview = OrchestrationService.prototype.overview;
+        const capture = vi
+          .spyOn(OrchestrationService.prototype, "overview")
+          .mockImplementation(function (this: OrchestrationService, ...args) {
+            instances.set(args[0], this);
+            return overview.apply(this, args);
+          });
+        const terminals: Array<Awaited<ReturnType<typeof connectTerminal>>> = [];
+        try {
+          for (const [index, { sessionId, nativeId }] of leads.entries()) {
+            const terminal = await connectTerminal(sessionId, nativeId);
+            await terminal.post("/v1/commands", {
+              afterCommandId: null,
+              waitMs: 0,
+              leadTools: true,
+            });
+            expect(
+              await terminal.local("lead-assign-workers", { workers: [workers[index]] }),
+            ).toMatchObject({
+              lead: { sessionId, paused: false },
+            });
+            expect((await terminal.local("lead-status")).lead).toMatchObject({ paused: false });
+            terminals.push(terminal);
+          }
+        } finally {
+          capture.mockRestore();
+        }
+        const text = targets.map((target) => "Deliver only while authorized for " + target);
+        const requests: Array<Promise<Awaited<ReturnType<(typeof terminals)[number]["postRaw"]>>>> =
+          [];
+        const row = (index: number) =>
+          withManagedLedgerReader(data, (db) =>
+            db
+              .prepare("SELECT request_id,phase FROM managed_commands WHERE session_id=?")
+              .get(workers[index]!),
+          );
+        for (const [index, terminal] of terminals.entries()) {
+          requests.push(
+            terminal.postRaw("/v1/lead-call", {
+              name: "worker_send",
+              input: { worker: "worker-1", text: text[index] },
+            }),
+          );
+          await expect
+            .poll(() => row(index))
+            .toMatchObject({ phase: "prepared", request_id: expect.any(String) });
+        }
+        const ids = workers.map((_, index) => row(index)?.request_id);
+
+        const batches: unknown[][] = [];
+        const stringify = JSON.stringify;
+        const track = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+          const body = Reflect.apply(stringify, JSON, [value, ...args]);
+          const commands = (value as { commands?: Array<{ requestId?: string }> } | null)?.commands;
+          const included = commands?.filter(({ requestId }) => ids.includes(requestId)) ?? [];
+          if (!included.length) return body;
+          batches.push(included.map(({ requestId }) => requestId));
+          const index = batches.length - 1;
+          if (index === 0 || (index === 1 && pauseSurvivor)) {
+            expect(row(index)).toMatchObject({ request_id: ids[index], phase: "dispatched" });
+            const lead = leads[index]!.sessionId;
+            const runtime = instances.get(lead);
+            if (!runtime) throw new Error("Missing captured Project Agent");
+            expect(runtime.pause(lead)).toMatchObject({ paused: true, reason: "user-paused" });
+          }
+          return body;
+        });
+        const poll = await post(DSH_BRIDGE_PATHS.poll, { token }).finally(() =>
+          track.mockRestore(),
+        );
+        expect(batches).toEqual([ids, [ids[1]]]);
+        const commands = poll.commands.filter((command) => command.type === "prompt");
+        expect.soft(commands).toEqual(
+          pauseSurvivor
+            ? []
+            : [
+                expect.objectContaining({
+                  sessionId: targets[1],
+                  requestId: ids[1],
+                  content: [{ type: "text", text: text[1] }],
+                }),
+              ],
+        );
+        for (const command of commands)
+          await post(DSH_BRIDGE_PATHS.result, {
+            token,
+            commandId: command.commandId,
+            ok: true,
+            value: { ok: true },
+          });
+        for (const [index, pending] of requests.entries()) {
+          const result = JSON.parse((await pending).body.text);
+          const accepted = index === 1 && !pauseSurvivor;
+          expect(result).toMatchObject({
+            requestId: ids[index],
+            accepted,
+            controlOutcome: accepted ? "accepted" : "not-dispatched",
+            ...(!accepted && { reason: "delegation-paused" }),
+          });
+          expect(row(index)).toMatchObject({ request_id: ids[index], phase: "resolved" });
+        }
+        await post(DSH_BRIDGE_PATHS.report, { token, services: { ...services, leadTools: false } });
+        await post(DSH_BRIDGE_PATHS.report, { token, services: { ...services, leadTools: true } });
+        const repeat = await post(DSH_BRIDGE_PATHS.poll, { token });
+        expect(repeat.commands.filter((command) => command.type === "prompt")).toEqual([]);
       },
     );
 
@@ -6015,6 +6754,76 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         } finally {
           clock.mockRestore();
         }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "drains an accepted DSH host queue entry after replacing the original Lead connection",
+      async () => {
+        const { sessionId, nativeId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        const { worker, target, token, post } = await registerDshWorker(Date.now(), true, true);
+        expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: { sessionId, paused: false },
+        });
+        const text = "Keep the accepted DSH FIFO item after the source connection goes away";
+        const response = await terminal.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", mode: "queue", text },
+        });
+        expect(response.status).toBe(200);
+        const submitted = JSON.parse(response.body.text);
+        expect(submitted).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        await terminal.reconnect();
+        await dshTestClient().report(token, target, Date.now(), false);
+        const scheduled = (
+          await rpc("claude.managed", {
+            operation: "schedule-list",
+            serialOnly: true,
+          })
+        ).sessions.find((entry: { sessionId: string }) => entry.sessionId === worker);
+        expect(scheduled?.next).toMatchObject({
+          itemId: expect.any(String),
+          requestId: expect.any(String),
+        });
+        const claim = {
+          sessionId: worker,
+          deviceId: "agentkib-local-owner",
+          itemId: scheduled.next.itemId,
+          requestId: scheduled.next.requestId,
+          runtimeBootId: scheduled.runtimeBootId,
+          expectedRevision: scheduled.revision,
+        };
+        const plan = await rpc("claude.managed", { ...claim, operation: "schedule-prepare" });
+        expect(plan).toMatchObject({ accepted: true, permitId: expect.any(String) });
+        const pending = rpc("claude.managed", {
+          ...claim,
+          operation: "schedule-dispatch",
+          permitId: plan.permitId,
+          expectedRevision: plan.expectedRevision ?? claim.expectedRevision,
+        });
+        const poll = await post(DSH_BRIDGE_PATHS.poll, { token });
+        const commands = poll.commands.filter((command) => command.type === "idle-prompt");
+        expect(commands).toEqual([
+          expect.objectContaining({
+            sessionId: target,
+            requestId: claim.requestId,
+            content: [{ type: "text", text }],
+            source: { requestId: submitted.requestId, messageId: claim.itemId },
+          }),
+        ]);
+        const [command] = commands;
+        const permit = { token, commandId: command.commandId, permit: command.permit };
+        expect(await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).toEqual({ authorized: true });
+        expect(await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).toEqual({ authorized: false });
+        await post(DSH_BRIDGE_PATHS.result, {
+          token,
+          commandId: command.commandId,
+          ok: true,
+          value: { status: "accepted" },
+        });
+        expect(await pending).toMatchObject({ controlOutcome: "accepted" });
       },
     );
 
@@ -6725,6 +7534,139 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         } finally {
           sessionNotifications = undefined;
           await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([
+      ["answer", 35_000],
+      ["answer", 35_001],
+      ["approve", 35_000],
+      ["approve", 35_001],
+    ] as const)(
+      "guards the delegated Claude %s at the managed stdin boundary at age %s",
+      async (operation, age) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const question = operation === "answer";
+        const requestId = question ? "question-native" : "approval-native";
+        const answer = "Use the fixture's custom answer";
+        const { sessionId, nativeId } = await terminalSession();
+        const lead = await connectTerminal(sessionId, nativeId);
+        const poll = () =>
+          lead.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        const worker = await create();
+        await poll();
+        expect(await lead.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: { sessionId, paused: false },
+        });
+        await lead.local("lead-update", {
+          scope: question ? { answers: true } : { approvals: ["command"] },
+        });
+        await poll();
+        writeFileSync(modeFile, question ? "question" : "worker-approval");
+        const subscription = await rpc("sessions.subscribe", { sessionId: worker });
+        const waiting = Promise.withResolvers<void>();
+        const waitingStatus = question ? "waiting-input" : "waiting-approval";
+        sessionNotifications = (event) => {
+          const frame = event as SessionStreamEvent;
+          if (
+            frame.subscriptionId === subscription.subscriptionId &&
+            frame.type === "state" &&
+            frame.payload.status === waitingStatus
+          )
+            waiting.resolve();
+        };
+        const control = async () => {
+          const reply = await lead.postRaw("/v1/lead-call", {
+            name: question ? "worker_answer" : "worker_approve",
+            input: question
+              ? { worker: "worker-1", question: requestId, answers: { "Choose fixture?": answer } }
+              : { worker: "worker-1", approval: requestId, decision: "accept" },
+          });
+          expect(reply.status).toBe(200);
+          return JSON.parse(reply.body.text);
+        };
+        const matched = () =>
+          frames().filter(
+            (frame) => frame.type === "control_response" && frame.response.request_id === requestId,
+          );
+        try {
+          expect((await send(worker)).status).toBe(200);
+          await waiting.promise;
+          const observed = await live(worker);
+          expect(observed).toMatchObject({
+            status: waitingStatus,
+            ...(question ? { questions: [{ requestId }] } : { approvals: [{ requestId }] }),
+          });
+          const healthy = age === 35_000;
+          const cut = afterDispatchCommit(() => clock.mockReturnValue(start + age));
+          try {
+            let result: { accepted: boolean; requestId: string };
+            await awaitTurnResult(worker, async () => {
+              result = await control();
+              expect.soft(result).toMatchObject(
+                healthy
+                  ? { accepted: true, controlOutcome: "accepted" }
+                  : {
+                      accepted: false,
+                      reason: "lead-unavailable",
+                      controlOutcome: "not-dispatched",
+                    },
+              );
+              return result.accepted;
+            });
+            expect(cut.commits()).toBe(1);
+            expect
+              .soft(
+                readControlReceipt(data, {
+                  requestId: result!.requestId,
+                  deviceId: "agentkib-local-owner",
+                }),
+              )
+              .toMatchObject({
+                sessionId: worker,
+                operation,
+                status: healthy ? "accepted" : "not-dispatched",
+              });
+            expect.soft(matched()).toHaveLength(healthy ? 1 : 0);
+            if (!healthy) {
+              expect(await live(worker)).toMatchObject({
+                status: waitingStatus,
+                ...(question
+                  ? { questions: observed.questions }
+                  : { approvals: observed.approvals }),
+              });
+            }
+          } finally {
+            cut.restore();
+          }
+          if (!healthy) {
+            await lead.reconnect();
+            await poll();
+            await awaitTurnResult(worker, async () => {
+              expect(await control()).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            });
+          }
+          expect(matched()).toEqual([
+            expect.objectContaining({
+              response: expect.objectContaining({
+                request_id: requestId,
+                response: {
+                  behavior: "allow",
+                  updatedInput: question
+                    ? expect.objectContaining({
+                        answers: expect.objectContaining({ "Choose fixture?": answer }),
+                      })
+                    : { command: "printf fixture" },
+                },
+              }),
+            }),
+          ]);
+        } finally {
+          sessionNotifications = undefined;
+          await rpc("sessions.unsubscribe", { subscriptionId: subscription.subscriptionId });
+          clock.mockRestore();
         }
       },
     );

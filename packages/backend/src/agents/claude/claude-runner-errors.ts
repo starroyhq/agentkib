@@ -1,8 +1,16 @@
+import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { ClaudeProtocolError, ClaudeTurnFailure } from "./claude-frame-policy";
 
 export class ClaudeUndispatchedError extends Error {
   constructor(message = "session-compacting") {
     super(message);
+  }
+}
+
+/** The guard refused before this Worker effect entered its native write primitive. */
+export class ClaudeWorkerSourceRefused extends ClaudeUndispatchedError {
+  constructor(readonly reason: RemoteErrorCode) {
+    super(reason);
   }
 }
 

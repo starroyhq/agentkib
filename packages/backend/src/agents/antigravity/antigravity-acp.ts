@@ -1,6 +1,6 @@
 import { promptProgress } from "./acp-prompt-progress";
-import type { EffectSourceCheck } from "../../managed/effect-permission";
-import { AcpPromptNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import { AcpControlNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
 import { AcpFrameNotWritten, writeAcpFrame, type AcpRequestTrace } from "../acp/frame-write";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
@@ -559,6 +559,14 @@ export class AntigravityAcp {
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
       return Promise.reject(new AcpUndispatchedError("session-unavailable"));
     const generation = shared?.generation(value);
+    const handoff =
+      source &&
+      combineEffectSources(source, () => {
+        this.#check();
+        if (shared?.generation(value) !== generation)
+          throw new AcpUndispatchedError("session-unavailable");
+        this.#checkWritableSession(value);
+      });
     const deadline = this.#deadline();
     const write = () =>
       this.#serialize(
@@ -594,7 +602,7 @@ export class AntigravityAcp {
             value,
             () => beforeDispatch?.(this.#nextId, generation ?? 0),
             undefined,
-            source,
+            handoff,
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -638,15 +646,33 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     session?: string,
     onWrite?: (inputBoundary: number) => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     const permission = this.#permissions.get(value);
+    const target = permission?.sessionId;
+    const generation = target && this.#shared?.generation(target);
+    const turn = target && this.#active.get(target);
+    const handoff =
+      source &&
+      combineEffectSources(source, () => {
+        if (
+          !this.transportOpen ||
+          !target ||
+          turn === undefined ||
+          this.#active.get(target) !== turn ||
+          this.#cancelled.has(target) ||
+          this.#shared?.generation(target) !== generation ||
+          this.#permissions.get(value) !== permission
+        )
+          throw new AcpUndispatchedError("approval-not-waiting");
+      });
     return this.#serialize(() => {
       if (
         (session !== undefined && permission?.sessionId !== session) ||
         this.#permissions.get(value) !== permission
       )
         throw new AcpUndispatchedError("approval-not-waiting");
-      return this.#respondPermission(value, option, beforeDispatch, onWrite);
+      return this.#respondPermission(value, option, beforeDispatch, onWrite, handoff);
     }, permission?.sessionId ?? null);
   }
   async #respondPermission(
@@ -654,6 +680,7 @@ export class AntigravityAcp {
     option: string | null,
     beforeDispatch?: () => void,
     onWrite?: (inputBoundary: number) => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
@@ -677,6 +704,7 @@ export class AntigravityAcp {
       onWrite,
       undefined,
       () => traceAntigravityApprovalEnd(permission, "timed-out"),
+      source,
     );
     traceAntigravityApprovalEnd(permission, option === null ? "cancelled" : "decision-written");
     this.#permissions.delete(value);
@@ -1116,7 +1144,7 @@ export class AntigravityAcp {
       undefined,
       source,
     ).catch((error: unknown) => {
-      if (error instanceof AcpPromptNotWritten) this.#pending.delete(request);
+      if (error instanceof AcpControlNotWritten) this.#pending.delete(request);
       throw error;
     });
     return request;
@@ -1262,7 +1290,7 @@ export class AntigravityAcp {
     } catch (error) {
       if (error instanceof AcpFrameNotWritten) {
         trace?.("not-written");
-        throw source ? new AcpPromptNotWritten(error.failure) : error.failure;
+        throw source ? new AcpControlNotWritten(error.failure) : error.failure;
       }
       this.#poison(error as Error);
       throw error;

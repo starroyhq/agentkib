@@ -70,11 +70,13 @@ import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask, trackRuntimeOperation } from "./task-executor";
 import { sessionIdentity } from "./session-store";
-import { dispatchAcpSend } from "./sessions/acp-dispatch-routing";
+import { dispatchAcpSend, dispatchAcpDecision } from "./sessions/acp-dispatch-routing";
+import { enterWorkerProvider } from "./orchestration/worker-effect";
 import {
   admitAcpSend,
   admitManagedControl,
   antigravityManagedControlSchema,
+  controlManagedSerialQueue,
   managedControlEffects,
   managedControlSchema,
   type ApplyManagedControl,
@@ -803,13 +805,9 @@ export class WebReadRequests {
   managedControl(
     value: unknown,
     restrictNativePolicy = false,
-    {
-      delegated = false,
-      beforeWorkerDispatch,
-      beforePersonSend,
-      report,
-    }: ManagedControlOptions = {},
+    options: ManagedControlOptions = {},
   ) {
+    const { delegated = false, beforeWorkerDispatch, beforePersonSend, report } = options;
     return this.#runOperation(() => {
       if (report && (delegated || beforeWorkerDispatch))
         throw new Error("conflicting-report-control-options");
@@ -821,6 +819,7 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
+      const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeWorkerDispatch, invoke);
       const acp = [this.#devin, this.#antigravity].find((candidate) => candidate === provider);
       const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
       const personAcpSend = acp && (operation === "send" || (operation === "queue-add" && serial));
@@ -837,17 +836,19 @@ export class WebReadRequests {
       );
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (serial)
-        return this.#serialQueue.control(
+        return controlManagedSerialQueue(
+          this.#serialQueue,
           value,
-          delegated,
-          report,
           provider.blocksQueueAdd?.bind(provider),
-          beforeWorkerDispatch ?? beforePersonSend,
-          undefined,
-          beforeWorkerDispatch,
+          options,
         );
       const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
       if (operation === "send" && acp) {
+        const purpose = report
+          ? "report"
+          : delegated || beforeWorkerDispatch
+            ? "worker"
+            : "personal";
         const schema = acp === this.#devin ? managedControlSchema : antigravityManagedControlSchema;
         return admitAcpSend(
           value,
@@ -866,24 +867,31 @@ export class WebReadRequests {
                       check,
                       restrictNativePolicy,
                       undefined,
-                      report ? "report" : delegated || beforeWorkerDispatch ? "worker" : "personal",
+                      purpose,
                     )
                   : this.#devin.control(direct, check, restrictNativePolicy),
               guard,
               delegated ? beforeWorkerDispatch : undefined,
               acp === this.#antigravity ? antigravityWorkerDispatch : undefined,
+              beforeWorkerDispatch,
             ),
         );
       }
-      if (provider === this.#antigravity)
+      if (provider === this.#antigravity) {
+        const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
         return observeSettings(
-          withQueueStop(() => this.#antigravity.control(value, authority, restrictNativePolicy)),
+          withQueueStop(() =>
+            enter(() => this.#antigravity.control(value, guard, restrictNativePolicy)),
+          ),
         );
+      }
       if (value.operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
         return withQueueStop(() =>
-          this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
+          enter(() =>
+            this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
+          ),
         );
       if (provider === this.#devin && authority)
         return observeSettings(this.#devin.control(value, authority));

@@ -27,7 +27,8 @@ export function createLeadCallerWait(
   isAbandoned?: (clock?: EffectClock) => boolean,
 ): LeadCallerWait {
   const started = performance.now();
-  const abandoned = (clock?: EffectClock) => isAbandoned?.(clock) === true;
+  let settled = false;
+  const abandoned = (clock?: EffectClock) => settled || isAbandoned?.(clock) === true;
   return {
     abandoned,
     assertWaiting(clock) {
@@ -44,6 +45,7 @@ export function createLeadCallerWait(
       throw new LeadCallerAbandonedError();
     },
     settle() {
+      settled = true;
       isAbandoned = undefined;
     },
   };

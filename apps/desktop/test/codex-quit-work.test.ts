@@ -171,6 +171,8 @@ async function fixture({
   const queued: Body[] = [];
   const starts: Body[] = [];
   const pipeStarts: Body[] = [];
+  const pipeDecisions: Body[] = [];
+  let pipeDecisionReceived: (() => void) | undefined;
   const requests: { method: string; params: Body }[] = [];
   const nativeRuns: string[] = [];
   const runSettings: Body[] = [];
@@ -474,13 +476,21 @@ async function fixture({
       });
       const server = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
       server.userAgent = emulator.userAgent;
-      emulator.on("notification", (message) => child.stdout.write(JSON.stringify(message) + "\n"));
+      const nativeOutput = (message: Body) => child.stdout.write(JSON.stringify(message) + "\n");
+      emulator.on("notification", nativeOutput).on("serverRequest", nativeOutput);
       child.stdin.on("data", async (chunk: Buffer) => {
-        const { id, method, params } = JSON.parse(chunk.toString("utf8")) as {
+        const { id, method, params, result } = JSON.parse(chunk.toString("utf8")) as {
           id: number;
-          method: string;
+          method?: string;
           params: Body;
+          result?: unknown;
         };
+        if (!method) {
+          pipeDecisions.push({ id, result });
+          pipeDecisionReceived?.();
+          nativeOutput({ method: "serverRequest/resolved", params: { threadId, requestId: id } });
+          return;
+        }
         if (method === "turn/start") pipeStarts.push(params);
         try {
           const result = await emulator.request(method, params);
@@ -652,6 +662,10 @@ async function fixture({
     },
     starts,
     pipeStarts,
+    pipeDecisions,
+    onPipeDecision: (observe: () => void) => {
+      pipeDecisionReceived = observe;
+    },
     requests,
     nativeRuns,
     runSettings,
@@ -734,6 +748,7 @@ async function fixture({
         cwd: workspace,
         itemId: "offline-command",
         command: "printf offline",
+        availableDecisions: ["accept", "decline"],
       }),
     questionRequest: (id: number) =>
       owner!.prompt(id, "item/tool/requestUserInput", {
@@ -759,7 +774,10 @@ async function fixture({
   };
 }
 
-async function codexWorkerTerminalLead(f: Awaited<ReturnType<typeof fixture>>) {
+async function codexWorkerTerminalLead(
+  f: Awaited<ReturnType<typeof fixture>>,
+  scope?: { approvals: string[]; answers: boolean },
+) {
   const nativeId = randomUUID();
   const project = join(f.home, ".claude", "projects", f.workspace.replace(/[^a-zA-Z0-9]/g, "-"));
   mkdirSync(project, { recursive: true });
@@ -810,6 +828,7 @@ async function codexWorkerTerminalLead(f: Awaited<ReturnType<typeof fixture>>) {
   const openTools = () =>
     terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
   await openTools();
+  if (scope) await terminal.local("lead-designate", { scope });
   expect(await terminal.local("lead-assign-workers", { workers: [f.sessionId] })).toMatchObject({
     lead: { sessionId: leadId, paused: false },
   });
@@ -866,17 +885,41 @@ describe("Codex quit continuation through the backend runtime", () => {
     "terminal Lead dispatch against a Codex Worker",
     () => {
       it.each([
-        ["app-server", 35_000],
-        ["app-server", 35_001],
-        ["follower", 35_000],
-        ["follower", 35_001],
+        ["app-server", "send", 35_000],
+        ["app-server", "send", 35_001],
+        ["follower", "send", 35_000],
+        ["follower", "send", 35_001],
+        ["app-server", "approve", 35_000],
+        ["app-server", "approve", 35_001],
+        ["app-server", "answer", 35_000],
+        ["app-server", "answer", 35_001],
+        ["follower", "approve", 35_000],
+        ["follower", "approve", 35_001],
+        ["app-server", "approve", "expires after handoff"],
+        ["app-server", "answer", "expires after handoff"],
+        ["follower", "approve", "expires after handoff"],
       ] as const)(
-        "rechecks terminal authority at the Codex %s wire after dispatch commits at age %s",
-        async (route, age) => {
+        "rechecks terminal authority at the Codex %s %s wire after dispatch commits at age %s",
+        async (route, operation, age) => {
           const follower = route === "follower";
           const f = await fixture({ affiliationOwner: true, useAppServerPipe: !follower });
-          const host = await codexWorkerTerminalLead(f);
-          f.finish();
+          const send = operation === "send";
+          const host = await codexWorkerTerminalLead(
+            f,
+            send
+              ? undefined
+              : {
+                  approvals: ["command"],
+                  answers: true,
+                },
+          );
+          const approval = operation === "approve";
+          const nativeRequestId = 1_337;
+          const turnId = "followed-turn";
+          let afterFollowerDecision: (() => void) | undefined;
+          if (send || follower) f.finish();
+          else if (approval) f.approveRequest(nativeRequestId);
+          else f.questionRequest(nativeRequestId);
           const socket = follower ? new FixtureSocket() : undefined;
           if (socket) {
             await host.restart();
@@ -891,6 +934,8 @@ describe("Codex quit continuation through the backend runtime", () => {
             ]) as CodexFollowerConnection;
             socket.onFrame = (frame) => {
               if (frame.type === "request") {
+                if (frame.method === "thread-follower-command-approval-decision")
+                  afterFollowerDecision?.();
                 socket.push({
                   type: "response",
                   requestId: frame.requestId,
@@ -917,9 +962,23 @@ describe("Codex quit continuation through the backend runtime", () => {
                       conversationState: {
                         id: threadId,
                         hostId: "local",
-                        threadRuntimeStatus: { type: "idle" },
-                        turns: [],
-                        requests: [],
+                        threadRuntimeStatus: { type: send ? "idle" : "active" },
+                        turns: send ? [] : [{ turnId, status: "inProgress", items: [] }],
+                        requests: send
+                          ? []
+                          : [
+                              {
+                                id: nativeRequestId,
+                                method: "item/commandExecution/requestApproval",
+                                params: {
+                                  threadId,
+                                  turnId,
+                                  cwd: f.workspace,
+                                  command: "printf fixture",
+                                  availableDecisions: ["accept", "decline"],
+                                },
+                              },
+                            ],
                       },
                     },
                   },
@@ -935,12 +994,25 @@ describe("Codex quit continuation through the backend runtime", () => {
               experimentalEnabled: true,
             }),
           ).resolves.toMatchObject({
-            status: "idle",
+            ...(send
+              ? { status: "idle" }
+              : {
+                  [approval ? "approvals" : "questions"]: [
+                    expect.objectContaining({ requestId: nativeRequestId, supported: true }),
+                  ],
+                }),
             executionMode: follower ? "codex-follower" : "codex-managed",
           });
 
           const time = Date.now();
           const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+          if (age === "expires after handoff") {
+            const expire = () => {
+              clock.mockReturnValue(time + 35_001);
+            };
+            afterFollowerDecision = expire;
+            f.onPipeDecision(expire);
+          }
           try {
             await host.terminal.post("/v1/commands", {
               afterCommandId: null,
@@ -984,31 +1056,79 @@ describe("Codex quit continuation through the backend runtime", () => {
                   staged.delete(this);
                   committed.push(requestId);
                   // The database has committed and the transport has yet to write the input.
-                  clock.mockReturnValue(time + age);
+                  clock.mockReturnValue(time + (typeof age === "number" ? age : 35_000));
                 }
               },
             );
 
-            const before = socket?.sent.length ?? f.pipeStarts.length;
+            const received = () =>
+              socket
+                ? socket.sent.filter(
+                    ({ method }) =>
+                      method ===
+                      (send
+                        ? "thread-follower-start-turn"
+                        : "thread-follower-command-approval-decision"),
+                  )
+                : send
+                  ? f.pipeStarts
+                  : f.pipeDecisions;
+            const before = received().length;
             const task =
               "Deliver this Worker task only while the originating terminal is connected";
-            const result = await host.send(task);
+            const result = send
+              ? await host.send(task)
+              : await host.terminal
+                  .post(
+                    "/v1/lead-call",
+                    approval
+                      ? {
+                          name: "worker_approve",
+                          input: {
+                            worker: "worker-1",
+                            approval: String(nativeRequestId),
+                            decision: "accept",
+                          },
+                        }
+                      : {
+                          name: "worker_answer",
+                          input: {
+                            worker: "worker-1",
+                            question: String(nativeRequestId),
+                            answers: { destination: "Here" },
+                          },
+                        },
+                  )
+                  .then(({ text }) => JSON.parse(String(text)));
             const receipt = readControlReceipt(f.data, {
               deviceId: "agentkib-local-owner",
               requestId: result.requestId,
             });
-            const starts = socket
-              ? socket.sent
-                  .slice(before)
-                  .filter(({ method }) => method === "thread-follower-start-turn")
-              : f.pipeStarts.slice(before);
-            const live = age === 35_000;
+            const inputs = received().slice(before);
+            const live = age !== 35_001;
             expect(committed).toEqual([result.requestId]);
             expect
               .soft(await host.terminal.local("bridge-status"))
-              .toMatchObject({ connected: live });
-            expect.soft(starts).toHaveLength(live ? 1 : 0);
-            if (starts.length) {
+              .toMatchObject({ connected: age === 35_000 });
+            expect.soft(inputs).toHaveLength(live ? 1 : 0);
+            if (inputs.length && !send) {
+              expect(inputs[0]).toMatchObject(
+                socket
+                  ? {
+                      params: {
+                        conversationId: threadId,
+                        requestId: nativeRequestId,
+                        decision: "accept",
+                      },
+                    }
+                  : {
+                      id: nativeRequestId,
+                      result: approval
+                        ? { decision: "accept" }
+                        : { answers: { destination: { answers: ["Here"] } } },
+                    },
+              );
+            } else if (inputs.length) {
               const request = {
                 threadId,
                 clientUserMessageId: result.requestId,
@@ -1017,7 +1137,7 @@ describe("Codex quit continuation through the backend runtime", () => {
                 ]),
               };
               expect
-                .soft(starts[0])
+                .soft(inputs[0])
                 .toMatchObject(
                   follower
                     ? { params: { conversationId: threadId, turnStart: { request } } }

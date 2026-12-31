@@ -348,7 +348,7 @@ const locations = {
   "agy.original-fixed-rejection": [
     [
       "agents/antigravity/antigravity-managed-runner.ts",
-      "beforeDispatch?.(permission.rejectOnce === optionId);",
+      "beforeDispatch?.(permission.rejectOnce === optionId, source && verifyTarget);",
     ],
   ],
   "report.attempt": [

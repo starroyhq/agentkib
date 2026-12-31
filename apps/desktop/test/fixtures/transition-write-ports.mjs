@@ -5,7 +5,7 @@ const groups = [
     "agents/acp/frame-write.ts",
     "writeAcpFrame",
     "permit",
-    permit("assertEffectSources(source ? [source, authorize] : [authorize])"),
+    permit("deliverEffect( source ? [source, authorize] : [authorize],"),
     ["writer.write(bytes,"],
   ],
   [

@@ -14,7 +14,12 @@ import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
-import { withEffectPreparation } from "./managed/effect-permission";
+import {
+  captureWorkerAuthority,
+  prepareWorkerDecision,
+  workerDeliverySource,
+  workerEffectSource,
+} from "./orchestration/worker-effect";
 import {
   readActiveWorkerSnapshot,
   type ActiveWorkerSnapshot,
@@ -2171,9 +2176,9 @@ export class OrchestrationService {
         case "worker_restart":
           return await this.#restart(lead, input);
         case "worker_approve":
-          return await this.#approve(lead, input);
+          return await this.#approve(lead, input, options.callerWait);
         case "worker_answer":
-          return await this.#answer(lead, input);
+          return await this.#answer(lead, input, options.callerWait);
         default:
           return refuse("unknown-tool");
       }
@@ -2354,6 +2359,12 @@ export class OrchestrationService {
     callerWait?: LeadCallerWait,
   ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
+    const { worker: authority } = captureWorkerAuthority(
+      this.registry.dataDir,
+      lead,
+      lane,
+      this.lanes,
+    );
     const revalidate = (readOnly = false) => {
       const current = this.#currentAssignment(lead, lane, true, !!review, readOnly);
       assertWorkerDispatchProvider(lane, current, this.lanes.session(lane.sessionId));
@@ -2514,21 +2525,8 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    const beforeDispatch = withEffectPreparation(() => {
-      try {
-        revalidate(true);
-      } catch (error) {
-        const reason = workerToolReason(error);
-        if (reason) throw new LeadCallerAbandonedError(reason);
-        throw error;
-      }
-    }, callerWait?.assertSource);
-    // An internal MCP caller is cancelled by its request. The provider owns the
-    // numbered refusal once it has opened the receipt for that request.
-    const deliverySource =
-      callerWait && !callerWait.assertSource
-        ? withEffectPreparation(() => beforeDispatch(), callerWait.assertWaiting)
-        : beforeDispatch;
+    const beforeDispatch = workerEffectSource(authority, () => revalidate(true), callerWait);
+    const deliverySource = workerDeliverySource(beforeDispatch, callerWait);
     beforeDispatch();
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result: controlResult } = await workerControl(
@@ -2565,7 +2563,7 @@ export class OrchestrationService {
             {
               beforeNewSend: resumeWait ? remember : undefined,
               callerWait,
-              beforeWorkerDispatch: deliverySource,
+              beforeWorkerDispatch: beforeDispatch,
             },
           );
         const dispatch = () => this.lanes.control(request, intent, undefined, deliverySource);
@@ -2773,19 +2771,24 @@ export class OrchestrationService {
     return workerControlText(result);
   }
 
-  #decisionScope(lead: Lead, lane: Lane) {
-    const current = this.#currentAssignment(lead, lane, true);
+  #decisionScope(lead: Lead, lane: Lane, readOnly = false) {
+    const current = this.#currentAssignment(lead, lane, true, false, readOnly);
     if (leadHasOccupiedReports(current)) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
     return current.scope;
   }
 
   /** Decides an approval where the provider offers a single-use choice and the user delegated it. */
-  async #approve(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
+  async #approve(
+    lead: Lead,
+    input: Record<string, unknown>,
+    caller?: LeadCallerWait,
+  ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     const id = stringField(input, "approval", 256);
     const decision = input.decision;
     if (!id) return refuse("missing-approval");
     if (decision !== "accept" && decision !== "decline") return refuse("invalid-decision");
+    const source = prepareWorkerDecision(this.registry.dataDir, lead, lane, caller, this.lanes);
     const live = await this.#controlState(lane.sessionId);
     const item = waitingItems(live, this.#decisionScope(lead, lane)).find(
       (entry) => entry.kind === "approval" && entry.id === id,
@@ -2809,14 +2812,17 @@ export class OrchestrationService {
         decision: delegated[decision],
       },
       approval,
-      () => {
-        if (!this.#decisionScope(lead, lane).approvals?.includes(delegated.kind))
-          throw new Error(REMOTE_ERROR_CODES.approvalNotDelegated);
-      },
+      source(delegated.kind, () =>
+        this.#decisionScope(lead, lane, true).approvals?.includes(delegated.kind),
+      ),
     );
   }
 
-  async #answer(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
+  async #answer(
+    lead: Lead,
+    input: Record<string, unknown>,
+    caller?: LeadCallerWait,
+  ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
     const id = stringField(input, "question", 256);
     if (!id) return refuse("missing-question");
@@ -2829,6 +2835,7 @@ export class OrchestrationService {
       )
     )
       return refuse("invalid-answers");
+    const source = prepareWorkerDecision(this.registry.dataDir, lead, lane, caller, this.lanes);
     const live = await this.#controlState(lane.sessionId);
     const item = waitingItems(live, this.#decisionScope(lead, lane)).find(
       (entry) => entry.kind === "question" && entry.id === id,
@@ -2852,10 +2859,7 @@ export class OrchestrationService {
         ),
       },
       question,
-      () => {
-        if (this.#decisionScope(lead, lane).answers !== true)
-          throw new Error(REMOTE_ERROR_CODES.questionNotDelegated);
-      },
+      source("answers", () => this.#decisionScope(lead, lane, true).answers),
     );
   }
 

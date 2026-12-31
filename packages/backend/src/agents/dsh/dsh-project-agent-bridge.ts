@@ -1,7 +1,7 @@
 import type { ServerResponse } from "node:http";
 import { REMOTE_ERROR_CODES, type DshBridgeLead } from "@agentkib/runtime-protocol";
 import { workerRefusal } from "../../orchestration-tool-results";
-import { sampleEffectClock } from "../../managed/effect-permission";
+import { EffectEpoch, sampleEffectClock, type EffectClock } from "../../managed/effect-permission";
 import {
   withLeadCallerWaitForResponse,
   type LeadCallerSource,
@@ -21,58 +21,46 @@ export interface DshProjectAgentBridge {
   ): Promise<{ text: string; isError?: boolean }>;
 }
 
-export function dshHeartbeat() {
-  const { wall, monotonic } = sampleEffectClock();
+export function dshHeartbeat({ wall, monotonic } = sampleEffectClock()) {
   return { lastSeen: wall, lastSeenMonotonic: monotonic };
 }
 
 const LEAD_SOURCE_TTL_MS = 35_000;
-
 type Heartbeat = ReturnType<typeof dshHeartbeat>;
 
-function dshSourceFresh(runtime: Heartbeat, clock = sampleEffectClock()) {
+function dshSourceFresh(runtime: Heartbeat, clock: EffectClock) {
   const elapsed = clock.wall - runtime.lastSeen;
   const awake = clock.monotonic - runtime.lastSeenMonotonic;
   return elapsed >= 0 && elapsed <= LEAD_SOURCE_TTL_MS && awake >= 0 && awake <= LEAD_SOURCE_TTL_MS;
 }
 
-/** Only live calls need a witness for interruptions between samples at the effect site. */
 export class DshLeadSourceContinuity {
-  readonly #active = new Set<(clock: ReturnType<typeof sampleEffectClock>) => void>();
+  readonly #epochs = new WeakMap<Heartbeat, EffectEpoch>();
 
-  changed() {
-    if (!this.#active.size) return;
-    const clock = sampleEffectClock();
-    for (const observe of this.#active) observe(clock);
+  observe(runtime: Heartbeat, clock: EffectClock) {
+    if (!dshSourceFresh(runtime, clock)) this.end(runtime);
   }
 
-  renew(runtime: Heartbeat) {
-    // End expired leases before publishing a new heartbeat. A returning competitor can
-    // also end the sole controller's lease when it becomes visible again.
-    this.changed();
-    Object.assign(runtime, dshHeartbeat());
-    this.changed();
+  end(runtime: Heartbeat) {
+    this.#epochs.get(runtime)?.invalidate();
   }
 
-  async use<T>(
-    runtime: Heartbeat,
-    owns: () => boolean,
-    prepare: () => boolean,
-    action: (source: LeadCallerSource) => Promise<T>,
-  ): Promise<T> {
-    let continuous = true;
-    const observe = (clock: ReturnType<typeof sampleEffectClock>) => {
-      if (continuous && (!dshSourceFresh(runtime, clock) || !owns())) continuous = false;
+  renew(runtime: Heartbeat, clock = sampleEffectClock()) {
+    this.observe(runtime, clock);
+    Object.assign(runtime, dshHeartbeat(clock));
+  }
+
+  source(runtime: Heartbeat, owns: () => boolean, prepare: () => boolean): LeadCallerSource {
+    let epoch = this.#epochs.get(runtime);
+    if (!epoch) this.#epochs.set(runtime, (epoch = new EffectEpoch()));
+    const current = epoch.capture();
+    return {
+      prepare: () => current() && owns() && prepare(),
+      current: (clock = sampleEffectClock()) => {
+        this.observe(runtime, clock);
+        return current() && owns();
+      },
     };
-    this.#active.add(observe);
-    try {
-      return await action({
-        prepare: () => continuous && prepare(),
-        current: (clock) => continuous && dshSourceFresh(runtime, clock),
-      });
-    } finally {
-      this.#active.delete(observe);
-    }
   }
 }
 

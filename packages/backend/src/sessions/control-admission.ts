@@ -1,3 +1,4 @@
+import { enterWorkerProvider } from "../orchestration/worker-effect";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
@@ -132,6 +133,25 @@ export type ManagedControlOptions = {
   beforePersonSend?: () => void;
   report?: LeadReportDispatch;
 };
+
+export function controlManagedSerialQueue(
+  queue: SerialSessionQueue,
+  value: Record<string, unknown>,
+  blocksQueueAdd: Parameters<SerialSessionQueue["control"]>[3],
+  { delegated, report, beforeWorkerDispatch, beforePersonSend }: ManagedControlOptions,
+) {
+  return enterWorkerProvider(beforeWorkerDispatch, () =>
+    queue.control(
+      value,
+      delegated,
+      report,
+      blocksQueueAdd,
+      beforeWorkerDispatch ?? beforePersonSend,
+      undefined,
+      beforeWorkerDispatch,
+    ),
+  );
+}
 
 export function managedControlEffects(
   value: Record<string, unknown>,

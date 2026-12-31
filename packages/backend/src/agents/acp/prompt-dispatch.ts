@@ -2,14 +2,14 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { mapEffectRejection, type EffectSourceCheck } from "../../managed/effect-permission";
 
 /** The preflight and the originating permit follow different timing rules. */
-export type AcpDispatchGuard = (() => void) & { readonly promptSource?: EffectSourceCheck };
+export type AcpDispatchGuard = (() => void) & { readonly effectSource?: EffectSourceCheck };
 
 export function acpDispatchGuard(
   prepare: (() => void) | undefined,
-  promptSource: EffectSourceCheck | undefined,
+  effectSource: EffectSourceCheck | undefined,
 ): AcpDispatchGuard | undefined {
-  if (!promptSource) return prepare;
-  return Object.freeze(Object.assign(() => prepare?.(), { promptSource }));
+  if (!effectSource) return prepare;
+  return Object.freeze(Object.assign(() => prepare?.(), { effectSource }));
 }
 
 export class AcpUndispatchedError extends Error {
@@ -19,7 +19,7 @@ export class AcpUndispatchedError extends Error {
 }
 
 /** This request reached the transport guard, but the stream write was never entered. */
-export class AcpPromptNotWritten extends AcpUndispatchedError {
+export class AcpControlNotWritten extends AcpUndispatchedError {
   constructor(error: unknown) {
     super(error instanceof Error ? error.message : "control-preflight-rejected");
   }
@@ -33,7 +33,7 @@ class AcpDispatchSourceRefused extends AcpUndispatchedError {
   }
 }
 
-export function commitAcpPromptDispatch(
+export function commitAcpDispatch(
   commit: (check?: EffectSourceCheck) => void,
   source?: EffectSourceCheck,
 ): void {
@@ -51,13 +51,13 @@ export function commitAcpPromptDispatch(
   }
 }
 
-export function acpPromptOutcomeUnknown(
+export function acpDispatchOutcomeUnknown(
   error: unknown,
   dispatched: boolean,
   runnerUnknown = false,
 ) {
   return (
-    !(error instanceof AcpPromptNotWritten) &&
+    !(error instanceof AcpControlNotWritten) &&
     (dispatched ||
       error instanceof AcpDispatchCommitUnconfirmed ||
       (runnerUnknown && !(error instanceof AcpUndispatchedError)))

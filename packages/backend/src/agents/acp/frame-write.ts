@@ -1,5 +1,9 @@
 import type { Writable } from "node:stream";
-import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  deliverEffect,
+  EffectDelivery,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 
 export type AcpRequestTrace = (
   result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
@@ -25,24 +29,26 @@ export function writeAcpFrame(
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(expire()), Math.max(0, remaining));
     prepare();
+    const delivery = new EffectDelivery();
     try {
-      assertEffectSources(source ? [source, authorize] : [authorize]);
+      deliverEffect(
+        source ? [source, authorize] : [authorize],
+        () =>
+          writer.write(bytes, (error) => {
+            clearTimeout(timer);
+            if (error) reject(error);
+            else {
+              delivered();
+              resolve();
+            }
+          }),
+        [delivery],
+      );
     } catch (error) {
       clearTimeout(timer);
-      reject(new AcpFrameNotWritten(error));
-      return;
-    }
-    try {
-      writer.write(bytes, (error) => {
-        clearTimeout(timer);
-        if (error) reject(error);
-        else {
-          delivered();
-          resolve();
-        }
-      });
+      reject(delivery.pending ? new AcpFrameNotWritten(error) : error);
     } finally {
-      trace?.("possibly-written");
+      if (!delivery.pending) trace?.("possibly-written");
     }
   });
 }

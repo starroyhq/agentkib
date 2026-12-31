@@ -22,6 +22,7 @@ import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude
 import {
   bindClaudeApproval,
   claudeApprovalResponse,
+  claudeInteractionWriteSource,
   claudeAnswerResponse,
 } from "./claude-managed-interactions";
 import {
@@ -2253,19 +2254,19 @@ export class ClaudeManagedRunnerProcess {
     this.#steeringIds.add(requestId);
     let dispatched = false;
     try {
-      await this.#write(user, {
-        prepare: () => {
-          this.state.steer(content, requestId, turnId, this.state.revision);
-          beforeDispatch?.();
-        },
-        source,
-        started: () => {
+      const prepare = () => {
+        this.state.steer(content, requestId, turnId, this.state.revision);
+        beforeDispatch?.();
+      };
+      await this.#write(
+        user,
+        sendTrace.claudeInputWrite(prepare, source, () => {
           dispatched = true;
           this.state.steeringDispatched(requestId);
           this.state.revision++;
           this.onSnapshot(this.state.snapshot());
-        },
-      });
+        }),
+      );
     } catch (error) {
       if (!dispatched) {
         this.#steeringIds.delete(requestId);
@@ -2451,14 +2452,10 @@ export class ClaudeManagedRunnerProcess {
     // presence nor its later removal proves whether the user frame reached stdin.
     let dispatched = false;
     this.#verifyPendingDispatch = verifyDispatch;
-    this.#pendingDispatch = {
-      prepare: beforeDispatch,
-      started: () => {
-        dispatched = true;
-        this.#startupDispatched = true;
-      },
-      source,
-    };
+    this.#pendingDispatch = sendTrace.claudeInputWrite(beforeDispatch, source, () => {
+      dispatched = true;
+      this.#startupDispatched = true;
+    });
     const child = this.#child;
     if (child) {
       try {
@@ -2552,11 +2549,13 @@ export class ClaudeManagedRunnerProcess {
     decision: string,
     revision: number,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
     await this.#writeInteraction(
       (commit) => this.state.approve(requestId, turnId, decision, revision, commit),
       beforeDispatch,
+      source,
     );
   }
 
@@ -2567,11 +2566,13 @@ export class ClaudeManagedRunnerProcess {
     revision: number,
     answerNotes?: unknown,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#assertUserWriteAvailable();
     await this.#writeInteraction(
       (commit) => this.state.answer(requestId, turnId, answers, revision, answerNotes, commit),
       beforeDispatch,
+      source,
     );
   }
 
@@ -3498,7 +3499,8 @@ export class ClaudeManagedRunnerProcess {
       write?.prepare?.();
       if (pending) this.#pendingDispatch = undefined;
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
-      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage, write);
+      const current = () => child === this.#child && !this.#closed;
+      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage, write, current);
       if (submitsUserMessage) this.#wroteUserMessage = true;
       if (pending) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
@@ -3525,18 +3527,17 @@ export class ClaudeManagedRunnerProcess {
   async #writeInteraction(
     prepare: (deferCommit: (commit: () => void) => void) => JsonObject,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     let dispatched = false;
     let commit: (() => void) | undefined;
     try {
-      await this.#write(
-        () => prepare((apply) => (commit = apply)),
-        () => {
-          beforeDispatch?.();
-          dispatched = true;
-          commit?.();
-        },
-      );
+      const authority = source && claudeInteractionWriteSource(this.state, source);
+      const write = sendTrace.claudeInputWrite(beforeDispatch, authority, () => {
+        dispatched = true;
+        commit?.();
+      });
+      await this.#write(() => prepare((apply) => (commit = apply)), write);
     } catch (error) {
       if (dispatched) this.#fail(`Claude control write failed: ${errorMessage(error)}`);
       throw error;

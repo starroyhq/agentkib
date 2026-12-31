@@ -7,6 +7,7 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { PendingBridgeCommand as Pending } from "./claude-bridge-input-receipts";
 import type { BridgeLead, ClaudeLeadToolsRegistration } from "./claude-bridge-lead-tools";
+import type { EffectEpoch } from "../../managed/effect-permission";
 import type { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import type { QueuedReport } from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
@@ -34,6 +35,8 @@ export type Connection = {
   publishedTools: Map<string, ClaudeBridgeTool>;
   /** The plugin can register a Project Agent's tools (feature `lead-tools`). */
   leadTools?: boolean;
+  leadToolsSource?: EffectEpoch;
+  leadOptionalToolSources?: Map<string, EffectEpoch>;
   leadToolsRegistration?: ClaudeLeadToolsRegistration;
   leadOptionalTools?: readonly string[];
   leadReportsPaused?: boolean;
@@ -55,6 +58,7 @@ export function observeLeadQuota(
   trackReportRecovery(
     connection,
     recordTerminalLeadQuota(connection, paused, currentLease, (source) =>
+      // Compatibility: Embedded Claude adapters can observe pause changes.
       lead.reportUsageObserved
         ? lead.reportUsageObserved(sessionId, source)
         : previous === source.paused

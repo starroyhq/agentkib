@@ -1,3 +1,4 @@
+import { captureWorkerIndexAuthority } from "../sessions/worker-index-authority";
 import type { EffectSourceCheck } from "../managed/effect-permission";
 import type { AntigravityUpgradeBlockerScope } from "../agents/antigravity/upgrade-blocker-evidence";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
@@ -107,18 +108,23 @@ export function workerCatalogWithResumeAffiliations(
     const [managed, terminal] = claude();
     return managed?.managedWorkspace(id) ?? terminal?.workspaceOf(id);
   };
+  const resumeAffiliations = new LeadResumeAffiliations(index, () => {
+    const owner = dataDir ? captureReadDeliveryWriteOwner(dataDir) : undefined;
+    const [managed, terminal] = claude();
+    return (id) =>
+      observeClaudeResumeAffiliation(
+        owner,
+        managed?.captureWorkspaceAffiliation(id),
+        terminal?.captureWorkspaceAffiliation(id),
+      );
+  });
   return {
     session: workerCatalogSession(store, claudeWorkspace, codexWorkspace),
-    resumeAffiliations: new LeadResumeAffiliations(index, () => {
-      const owner = dataDir ? captureReadDeliveryWriteOwner(dataDir) : undefined;
-      const [managed, terminal] = claude();
-      return (id) =>
-        observeClaudeResumeAffiliation(
-          owner,
-          managed?.captureWorkspaceAffiliation(id),
-          terminal?.captureWorkspaceAffiliation(id),
-        );
-    }),
+    resumeAffiliations,
+    workerAffiliation: (lane: Lane) =>
+      index
+        ? captureWorkerIndexAuthority(index.entry, lane, (read) => resumeAffiliations.observe(read))
+        : () => false,
   };
 }
 
@@ -177,6 +183,8 @@ export type LaneHost = {
   /** Host route restoration is a hint to reobserve, never a write or connection grant. */
   watchNetwork?(recovered: () => void): () => void;
   providerEnabled?(agent: string | undefined): boolean;
+  workerAffiliation?(lane: Lane): () => boolean;
+  workerProvider?(agent: string | undefined): () => boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
   control(
@@ -275,3 +283,13 @@ export type LaneHost = {
   continuationResult?(sessionId: string): Promise<ConversationReadState | undefined>;
   personSend?(value: Record<string, unknown>): Promise<unknown>;
 };
+
+export function codexWorkerControlAction(
+  intent: "desktop-owner-handoff" | "codex-worker-turn",
+  operation: unknown,
+  proveProvider: () => boolean,
+) {
+  if (!proveProvider() || (intent === "desktop-owner-handoff" && operation !== "send"))
+    throw new Error("session-unavailable");
+  return intent === "desktop-owner-handoff" ? "workerDesktopSend" : "workerTurnSend";
+}

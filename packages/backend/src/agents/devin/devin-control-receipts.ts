@@ -1,5 +1,5 @@
 import { finishManagedCommand } from "../../managed-ledger";
-import { acpPromptOutcomeUnknown } from "../acp/prompt-dispatch";
+import { acpDispatchOutcomeUnknown } from "../acp/prompt-dispatch";
 
 export function settleDevinControlFailure(
   dataDir: string,
@@ -7,7 +7,7 @@ export function settleDevinControlFailure(
   error: unknown,
   dispatched: boolean,
 ) {
-  const unknown = acpPromptOutcomeUnknown(error, dispatched);
+  const unknown = acpDispatchOutcomeUnknown(error, dispatched);
   const result = {
     accepted: false,
     completed: false,

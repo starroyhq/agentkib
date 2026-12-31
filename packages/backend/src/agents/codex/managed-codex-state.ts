@@ -139,23 +139,25 @@ export class ManagedCodexState {
   get goalRevision(): number {
     return this.#goalRevision;
   }
-
   get nativeId(): string | null {
     return typeof this.#record.native_id === "string" ? this.#record.native_id : null;
   }
-
   get status(): string {
     return this.#status;
+  }
+
+  pendingDecision(operation: "approve" | "answer", id: string | number, turn: string) {
+    const interactions = operation === "approve" ? this.#approvals : this.#questions;
+    const entry = interactions.get(id);
+    return () => entry !== undefined && this.#turn === turn && interactions.get(id) === entry;
   }
 
   get turnId(): string | null {
     return this.#turn;
   }
-
   get lastTurnId(): string | null {
     return this.#lastTurn;
   }
-
   get lastTurnOutcome() {
     return this.#lastTurnOutcome;
   }
@@ -209,7 +211,6 @@ export class ManagedCodexState {
     if (typeof requestId !== "string" && typeof requestId !== "number") return false;
     return this.#resolved.has(JSON.stringify([turnId, requestId]));
   }
-
   get record(): Readonly<ManagedRecord> {
     return this.#record;
   }

@@ -1,4 +1,5 @@
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { antigravityQuotaNotice } from "./usage-limit-state";
 import {
   antigravityAdoptNativeMode,
@@ -944,7 +945,8 @@ export class AntigravityManagedRunner {
     turnId: string,
     optionId: string,
     expectedRevision: number,
-    beforeDispatch?: (originalControl: boolean) => void,
+    beforeDispatch?: (originalControl: boolean, target?: EffectSourceCheck) => void,
+    source?: EffectSourceCheck,
   ) {
     this.#checkRevision(expectedRevision);
     if (this.#turnId !== turnId || this.#cancellingAt !== null)
@@ -956,7 +958,7 @@ export class AntigravityManagedRunner {
       throw new Error("Antigravity approval option is unavailable");
     let settleActivity: ((sent: boolean) => void) | undefined;
     try {
-      const verify = () => {
+      const verifyTarget = () => {
         if (
           this.#turnId !== turnId ||
           this.#cancellingAt !== null ||
@@ -964,13 +966,25 @@ export class AntigravityManagedRunner {
           this.#approvals.get(requestId) !== permission
         )
           throw new AcpUndispatchedError("approval-not-waiting");
-        beforeDispatch?.(permission.rejectOnce === optionId);
+      };
+      const verify = () => {
+        verifyTarget();
+        beforeDispatch?.(permission.rejectOnce === optionId, source && verifyTarget);
+      };
+      const handoff = source && combineEffectSources(source, verifyTarget);
+      const onWrite = (inputBoundary: number) => {
+        settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
       };
       await (this.#shared
-        ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
-            settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
-          })
-        : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
+        ? this.#shared.respondPermission(permission.id, optionId, verify, onWrite, handoff)
+        : (this.client as AntigravityAcp).respondPermission(
+            permission.id,
+            optionId,
+            verify,
+            this.sessionId,
+            undefined,
+            handoff,
+          ));
       settleActivity?.(true);
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);

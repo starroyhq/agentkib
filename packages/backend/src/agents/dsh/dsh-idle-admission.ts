@@ -1,3 +1,10 @@
+import type { ServerResponse } from "node:http";
+import {
+  assertEffectSources,
+  deliverEffect,
+  EffectDelivery,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { z } from "zod";
 import type { DshBridgeCommand, DshIdlePromptPermit } from "@agentkib/runtime-protocol";
 
@@ -5,16 +12,18 @@ export type IdlePromptCommand = Extract<DshBridgeCommand, { type: "idle-prompt" 
 
 export class DshIdleAdmission {
   #revoked = false;
-  #issued = false;
+  #authorizing = false;
+  #delivery = new EffectDelivery();
 
   constructor(
     readonly deviceId: string,
     private readonly command: IdlePromptCommand,
     private readonly admit: () => void,
+    private readonly source?: EffectSourceCheck,
   ) {}
 
   get issued(): boolean {
-    return this.#issued;
+    return !this.#delivery.pending;
   }
 
   revoke() {
@@ -22,25 +31,53 @@ export class DshIdleAdmission {
     return this.command.permit;
   }
 
-  authorize(permit: DshIdlePromptPermit): boolean {
+  authorize(permit: DshIdlePromptPermit, waiter?: EffectSourceCheck, offer?: () => void): boolean {
     const expected = this.command.permit;
     if (
+      this.#authorizing ||
       this.#revoked ||
-      this.#issued ||
+      this.issued ||
       permit.id !== expected.id ||
       permit.generation !== expected.generation ||
-      permit.expiresAt !== expected.expiresAt ||
-      Date.now() >= expected.expiresAt
+      permit.expiresAt !== expected.expiresAt
     )
       return false;
+    const valid: EffectSourceCheck = (clock) => {
+      if (this.#revoked || !clock || clock.wall >= expected.expiresAt)
+        throw new Error("not-dispatched");
+    };
+    this.#authorizing = true;
+    const checks = [this.source, valid, waiter].filter((check) => check !== undefined);
     try {
+      assertEffectSources(checks);
       this.admit();
-      this.#issued = true;
-      return true;
-    } catch {
+      return deliverEffect(checks, () => {
+        offer?.();
+        return true;
+      }, [this.#delivery]);
+    } catch (error) {
+      if (this.issued) throw error;
+      this.#revoked = true;
       return false;
+    } finally {
+      this.#authorizing = false;
     }
   }
+}
+
+export function offerDshIdleAdmission(
+  response: ServerResponse,
+  admit: (offer: () => void, open: EffectSourceCheck) => boolean,
+) {
+  const open = () => {
+    if (response.destroyed || response.writableEnded) throw new Error("not-dispatched");
+  };
+  if (response.destroyed || response.writableEnded) return;
+  response.statusCode = 200;
+  response.setHeader("content-type", "application/json");
+  response.setHeader("cache-control", "no-store");
+  if (!admit(() => response.end('{"authorized":true}'), open))
+    if (!response.destroyed && !response.writableEnded) response.end('{"authorized":false}');
 }
 
 const idlePromptSourceSchema = z.strictObject({

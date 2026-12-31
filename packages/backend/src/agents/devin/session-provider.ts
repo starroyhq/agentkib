@@ -1,4 +1,4 @@
-import { commitAcpPromptDispatch, type AcpDispatchGuard } from "../acp/prompt-dispatch";
+import { commitAcpDispatch, type AcpDispatchGuard } from "../acp/prompt-dispatch";
 import { settleDevinControlFailure } from "./devin-control-receipts";
 import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
@@ -1092,7 +1092,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       },
     );
     if (claimed) return claimed;
-    const source = request.operation === "send" ? beforeNativeDispatch?.promptSource : undefined;
+    const source = request.operation === "send" ? beforeNativeDispatch?.effectSource : undefined;
     let dispatched = false;
     const commitSendState = () => {
       const held = this.#limits.get(request.sessionId);
@@ -1115,7 +1115,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
       )
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-      commitAcpPromptDispatch(
+      commitAcpDispatch(
         (check) => dispatchManagedCommand(this.host.dataDir, request.requestId, check),
         source,
       );

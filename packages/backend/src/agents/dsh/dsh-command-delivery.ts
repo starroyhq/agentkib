@@ -1,8 +1,10 @@
 import type { ServerResponse } from "node:http";
 import { REMOTE_ERROR_CODES, type DshBridgeCommand } from "@agentkib/runtime-protocol";
 import {
-  assertEffectSources,
+  combineEffectSources,
+  deliverEffect,
   mapEffectRejection,
+  type EffectDelivery,
   type EffectSourceCheck,
 } from "../../managed/effect-permission";
 import type { DshIdleAdmission } from "./dsh-idle-admission";
@@ -10,7 +12,8 @@ import { dshUndelivered } from "./dsh-send-admission";
 
 export type DshCommandWaiter = {
   command: DshBridgeCommand;
-  delivered: boolean;
+  readonly delivery: EffectDelivery;
+  readonly delivered: boolean;
   settle(result: { ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }): void;
   timer: ReturnType<typeof setTimeout>;
   beforeOffer?: () => void;
@@ -33,7 +36,10 @@ export function offerDshCommands(
   readLeads: () => object,
   current: () => boolean,
 ): void {
+  const pending = (waiter: DshCommandWaiter) =>
+    runtime.commands.get(waiter.command.commandId) === waiter && waiter.delivery.pending;
   const refuse = (waiter: DshCommandWaiter, error: unknown) => {
+    if (!pending(waiter)) return;
     clearTimeout(waiter.timer);
     waiter.settle(
       error instanceof Error && error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
@@ -43,7 +49,7 @@ export function offerDshCommands(
   };
   let offered = runtime.queue.splice(0).flatMap((command) => {
     const waiter = runtime.commands.get(command.commandId);
-    if (!waiter) return [];
+    if (!waiter || waiter.command !== command || !pending(waiter)) return [];
     try {
       waiter.beforeOffer?.();
       return [waiter];
@@ -52,7 +58,6 @@ export function offerDshCommands(
       return [];
     }
   });
-  const leads = readLeads();
   response.statusCode = 200;
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
@@ -61,16 +66,23 @@ export function offerDshCommands(
     if (response.destroyed || response.writableEnded || !current()) throw pollEnded;
   };
   for (;;) {
-    const body = JSON.stringify({ commands: offered.map(({ command }) => command), ...leads });
+    const body = JSON.stringify({
+      commands: offered.map(({ command }) => command),
+      ...readLeads(),
+    });
+    const checks = offered.map((waiter) => {
+      const check = combineEffectSources(() => {
+        if (!pending(waiter)) throw new Error("not-dispatched");
+      }, waiter.source)!;
+      return mapEffectRejection(check, (error) => new DshOfferRejected(waiter, error));
+    });
     try {
-      assertEffectSources([
-        ...offered.flatMap((waiter) =>
-          waiter.source
-            ? [mapEffectRejection(waiter.source, (error) => new DshOfferRejected(waiter, error))]
-            : [],
-        ),
-        assertPoll,
-      ]);
+      deliverEffect(
+        [...checks, assertPoll],
+        () => response.end(body),
+        offered.map(({ delivery }) => delivery),
+      );
+      return;
     } catch (error) {
       if (error === pollEnded) {
         for (const waiter of offered) refuse(waiter, undefined);
@@ -79,13 +91,6 @@ export function offerDshCommands(
       if (!(error instanceof DshOfferRejected)) throw error;
       refuse(error.waiter, error.cause);
       offered = offered.filter((waiter) => waiter !== error.waiter);
-      continue;
     }
-    try {
-      response.end(body);
-    } finally {
-      for (const waiter of offered) waiter.delivered = true;
-    }
-    return;
   }
 }

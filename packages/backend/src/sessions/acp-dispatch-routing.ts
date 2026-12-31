@@ -1,3 +1,4 @@
+import { enterWorkerProvider } from "../orchestration/worker-effect";
 import type { EffectSourceCheck } from "../managed/effect-permission";
 import { acpDispatchGuard, type AcpDispatchGuard } from "../agents/acp/prompt-dispatch";
 
@@ -10,7 +11,19 @@ export function dispatchAcpSend(
     dispatch: (check: () => void) => Promise<unknown>,
     checkAssignment: () => void,
   ) => Promise<unknown>,
+  enter?: EffectSourceCheck,
 ) {
-  const dispatch = (prepare?: () => void) => send(acpDispatchGuard(prepare, source));
+  const dispatch = (prepare?: () => void) =>
+    enterWorkerProvider(enter, () => send(acpDispatchGuard(prepare, source)));
   return traceWorker && source && guard ? traceWorker(dispatch, guard) : dispatch(guard);
+}
+
+/** Delegated approvals enter the same recorded ACP write boundary as delegated prompts. */
+export function dispatchAcpDecision(
+  operation: unknown,
+  delegated: boolean,
+  prepare?: () => void,
+  source?: EffectSourceCheck,
+) {
+  return operation === "approve" && delegated ? acpDispatchGuard(prepare, source) : prepare;
 }

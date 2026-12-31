@@ -2,6 +2,7 @@ import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/us
 import {
   acpWorkerLifetimeCases,
   agyNativeDeadlineCases,
+  connectAcpFixtureLead,
   expectAcpWorkerLifetime,
 } from "./fixtures/acp-worker-lifetime";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
@@ -18107,6 +18108,164 @@ it.each([...acpWorkerLifetimeCases, ...agyNativeDeadlineCases])(
               frame.method === "session/prompt" && JSON.stringify(frame.params).includes(text),
           ).length,
     });
+  },
+  20_000,
+);
+
+it.each([
+  { boundary: "dispatch lock", age: 35_001, accepted: false, commits: 0 },
+  { boundary: "dispatch commit", age: 35_000, accepted: true, commits: 1 },
+  { boundary: "dispatch commit", age: 35_001, accepted: false, commits: 1 },
+  { boundary: "pause and resume after mark", age: 35_000, accepted: false, commits: 1 },
+  { boundary: "physical reply", age: 35_001, accepted: true, commits: 1 },
+  { boundary: "lost write acknowledgement", age: 35_000, accepted: false, commits: 1 },
+] as const)(
+  "guards an Antigravity delegated approval across $boundary ($age ms)",
+  async ({ boundary, age, accepted, commits }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    await worker.service.update({
+      sessionId: "fixture-lead",
+      deviceId,
+      scope: { approvals: ["command"] },
+    });
+    expect(await worker.send()).toMatchObject({ accepted: true });
+    const approval = 900n;
+    const toolCall = {
+      toolCallId: "approval-command",
+      kind: "execute",
+      title: "Print a fixture label",
+      rawInput: { command: "printf fixture" },
+    };
+    await f.observeUpdate(
+      sessionId,
+      () => {
+        f.update(sessionId, { sessionUpdate: "tool_call", status: "pending", ...toolCall });
+        f.requestPermission(f.nativeId(sessionId), approval, toolCall, "allow_once", {
+          optionId: "accept-one",
+          alternatives: [{ optionId: "decline-one", name: "Decline once", kind: "reject_once" }],
+        });
+      },
+      "waiting-approval",
+    );
+    expect(await f.live(sessionId)).toMatchObject({
+      approvals: [
+        { requestId: String(approval), availableDecisions: ["accept-one", "decline-one"] },
+      ],
+    });
+    const cleanups: Array<() => Promise<void>> = [];
+    onTestFinished(async () => {
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    });
+    const terminal = await connectAcpFixtureLead(cleanups, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      service: worker.service,
+    });
+    const started = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(started);
+    const lostAcknowledgement = boundary === "lost write acknowledgement";
+    const restoredPause = boundary === "pause and resume after mark";
+    const offset = f.writes.length;
+    const approvalReplies = () =>
+      f.writes.slice(offset).filter(({ id, method }) => id === approval && method === undefined);
+    const originalExec = DatabaseSync.prototype.exec;
+    let dispatch: DatabaseSync | undefined;
+    let committed = 0;
+    const db = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (
+          sql === "BEGIN IMMEDIATE" &&
+          !dispatch &&
+          new Error().stack?.includes("dispatchManagedCommand")
+        )
+          dispatch = this;
+        originalExec.call(this, sql);
+        if (this !== dispatch) return;
+        if (sql === "BEGIN IMMEDIATE" && boundary === "dispatch lock")
+          clock.mockReturnValue(started + age);
+        if (sql === "COMMIT") {
+          committed++;
+          if (boundary === "dispatch commit") clock.mockReturnValue(started + age);
+          if (restoredPause) {
+            expect(worker.service.pause("fixture-lead").paused).toBe(true);
+            expect(worker.service.resume("fixture-lead", deviceId).paused).toBe(false);
+          }
+        }
+      });
+    const originalPush = f.writes.push;
+    const physical = vi.spyOn(f.writes, "push").mockImplementation(function (...frames) {
+      const matches = frames.some(({ id, method }) => id === approval && method === undefined);
+      if (matches && boundary === "physical reply") clock.mockReturnValue(started + age);
+      const count = originalPush.apply(f.writes, frames);
+      if (matches && lostAcknowledgement) throw new Error("fixture writer acknowledgement lost");
+      return count;
+    });
+    try {
+      expect(
+        (
+          await terminal.post("/v1/commands", {
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+          })
+        ).status,
+      ).toBe(200);
+      const response = await terminal.post("/v1/lead-call", {
+        name: "worker_approve",
+        input: { worker: "worker-1", approval: String(approval), decision: "accept" },
+      });
+      expect(response.status).toBe(200);
+      const result = JSON.parse(response.body.text) as Record<string, unknown> & {
+        requestId: string;
+      };
+      const outcome = lostAcknowledgement ? "unknown" : accepted ? "accepted" : "not-dispatched";
+      const refused = !accepted && !lostAcknowledgement;
+      const reason = restoredPause ? "delegation-paused" : "lead-unavailable";
+      expect.soft(result).toMatchObject({
+        accepted,
+        controlOutcome: outcome,
+        ...(refused && { reason }),
+      });
+      expect.soft(committed).toBe(commits);
+      expect
+        .soft(approvalReplies())
+        .toMatchObject(
+          accepted || lostAcknowledgement
+            ? [{ result: { outcome: { outcome: "selected", optionId: "accept-one" } } }]
+            : [],
+        );
+      expect.soft(f.receipt(result.requestId)).toMatchObject({
+        requestId: result.requestId,
+        sessionId,
+        operation: "approve",
+        status: outcome,
+        ...(refused && { ack: { reason } }),
+      });
+      expect.soft((await terminal.manage("bridge-status")).connected).toBe(age === 35_000);
+      if (refused) {
+        expect((await f.live(sessionId)).approvals).toMatchObject([
+          { requestId: String(approval) },
+        ]);
+        expect(approvalReplies()).toHaveLength(0);
+      }
+    } finally {
+      physical.mockRestore();
+      db.mockRestore();
+      clock.mockRestore();
+    }
   },
   20_000,
 );

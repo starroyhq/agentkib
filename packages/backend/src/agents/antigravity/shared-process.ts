@@ -1,4 +1,9 @@
 import { isRecord } from "./antigravity-frame-value";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -512,6 +517,17 @@ export class AntigravitySharedProcess {
       if (connection.refs.get(id) !== reference) throw unavailable();
       if (changing) throw new AcpUndispatchedError("operation-busy");
     };
+    const handoff = (source: EffectSourceCheck | undefined, requireLease: boolean) =>
+      source &&
+      withEffectPreparation(
+        () => {
+          if (requireLease) this.#assertAttachmentLease(connection);
+        },
+        combineEffectSources(source, () => {
+          if (connection !== this.#current || connection.closing) throw unavailable();
+          checked();
+        }),
+      );
     const change = <T>(action: () => Promise<T>) =>
       this.#operation(connection, async () => {
         checked();
@@ -596,7 +612,7 @@ export class AntigravitySharedProcess {
               if (!created) this.#assertAttachmentLease(connection);
               verify?.(rpc, generation);
             },
-            source,
+            handoff(source, !created),
           );
         }),
       cancel: (verify?: () => void) =>
@@ -621,6 +637,7 @@ export class AntigravitySharedProcess {
         option: string | null,
         verify?: () => void,
         onWrite?: (inputBoundary: number) => void,
+        source?: Parameters<AntigravityAcp["respondPermission"]>[5],
       ) =>
         this.#operation(connection, async () => {
           checked();
@@ -634,6 +651,7 @@ export class AntigravitySharedProcess {
             },
             id,
             onWrite,
+            handoff(source, true),
           );
         }),
       close: (verify?: Parameters<AntigravityAcp["closeSession"]>[1], onLateReceipt?: () => void) =>

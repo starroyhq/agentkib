@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { pathIdentity } from "../paths";
 import { hasStagedEffectPermissions } from "../managed/managed-write-epoch";
+import { beginWorkerIndexCommit } from "./worker-index-authority";
 import type { ReadDeliveryAuthority, ReadDeliveryWrite } from "./read-delivery-coordination";
 
 const authorities = new Map<string, ReadDeliveryAuthority>();
@@ -50,21 +51,25 @@ export function commitReadDeliveryFacts(
     dataDir && authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;
   const protectedWrite = !!settlement?.beforeCommit || hasStagedEffectPermissions(database);
   const commit = (): ReadDeliveryWrite<{ error: unknown } | undefined> => {
+    let publishIndex: ReturnType<typeof beginWorkerIndexCommit>;
     try {
       settlement?.beforeCommit?.(database);
+      publishIndex = beginWorkerIndexCommit(database);
       database.exec("COMMIT");
     } catch (error) {
       // A pre-commit refusal is definitive only if the write transaction was rolled back.
       const outcome =
-        authority || protectedWrite || settlement?.unknown
+        authority || protectedWrite || settlement?.unknown || publishIndex
           ? rollbackOpenWrite(database)
           : "unknown";
+      publishIndex?.(outcome);
       if (outcome === "unknown") {
         settlement?.unknown?.();
         if (protectedWrite) error = new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
       }
       return { outcome, value: { error } };
     }
+    publishIndex?.("committed");
     settlement?.committed?.();
     try {
       publish?.();

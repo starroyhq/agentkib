@@ -94,7 +94,6 @@ import {
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
   appendClaudeQueuedInput,
-  ClaudeWorkerSourceRefused,
   claudeNativeDispatch,
   claudeNativeFailureReceipt,
   claudeWorkerDispatchCheck,
@@ -370,6 +369,7 @@ import {
   type ClaudeRunnerSnapshot,
   validateClaudeContent,
 } from "./claude-managed-runner";
+import { ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import {
   finishManagedCommand,
   readUnknownManagedCommands,
@@ -1470,6 +1470,7 @@ export class ClaudeManagedReadOwner {
             value.decision,
             runner.snapshot().revision,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         case "answer":
@@ -1481,6 +1482,7 @@ export class ClaudeManagedReadOwner {
             runner.snapshot().revision,
             value.answerNotes,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         default:

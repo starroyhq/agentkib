@@ -40,7 +40,8 @@ import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import type { admitControlReceipt } from "../../sessions/control-receipts";
 import {
-  assertEffectSources,
+  deliverEffect,
+  EffectDelivery,
   type EffectClock,
   type EffectSourceCheck,
 } from "../../managed/effect-permission";
@@ -50,12 +51,26 @@ export type PendingBridgeCommand = {
   requestId: string;
   deviceId: string;
   receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
-  delivered: boolean;
+  readonly delivered: boolean;
+  delivery: EffectDelivery;
   workerTask?: boolean;
   beforeDispatch?: EffectSourceCheck;
   resolve(value: Record<string, unknown>): void;
   timer: ReturnType<typeof setTimeout>;
 };
+
+export function pendingClaudeBridgeCommand(
+  command: Omit<PendingBridgeCommand, "delivery" | "delivered">,
+): PendingBridgeCommand {
+  const delivery = new EffectDelivery();
+  return {
+    ...command,
+    delivery,
+    get delivered() {
+      return !delivery.pending;
+    },
+  };
+}
 
 export function claudeBridgeTranscriptValidator(
   dataDir: string,
@@ -96,6 +111,7 @@ function writeClaudePoll(
   current: (clock?: EffectClock) => boolean,
   source?: EffectSourceCheck,
   handedOff?: () => void,
+  delivery = new EffectDelivery(),
 ): void {
   const body = JSON.stringify(value);
   if (response.destroyed || response.writableEnded)
@@ -108,12 +124,17 @@ function writeClaudePoll(
       throw new ClaudeUndispatchedError("not-dispatched");
     if (!current(clock)) throw new ClaudeUndispatchedError("bridge-lease-expired");
   };
-  assertEffectSources(source ? [source, target] : [target]);
-  try {
-    response.end(body);
-  } finally {
-    handedOff?.();
-  }
+  deliverEffect(
+    source ? [source, target] : [target],
+    () => {
+      try {
+        response.end(body);
+      } finally {
+        handedOff?.();
+      }
+    },
+    [delivery],
+  );
 }
 
 export function replyClaudeBridgePoll(
@@ -160,11 +181,17 @@ export function offerClaudeBridgeCommand(
         : undefined;
     if (!source) pending.beforeDispatch?.();
     pending.receipt.dispatch(source);
-    writeClaudePoll(response, { commands: [pending.command], ...offered }, current, source, () => {
-      pending.delivered = true;
-      traceClaudeBridgeDelivery(pending, "offered");
-      connection.workerStarts.remember(pending.command);
-    });
+    writeClaudePoll(
+      response,
+      { commands: [pending.command], ...offered },
+      (clock) => connection.pending === pending && !pending.delivered && current(clock),
+      source,
+      () => {
+        traceClaudeBridgeDelivery(pending, "offered");
+        connection.workerStarts.remember(pending.command);
+      },
+      pending.delivery,
+    );
     return true;
   } catch (error) {
     if (pending.delivered) throw error;

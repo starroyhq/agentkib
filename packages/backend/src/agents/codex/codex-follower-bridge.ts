@@ -1,4 +1,5 @@
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import {
   CODEX_FOLLOWER_READ_MODEL_SETTINGS,
   CODEX_FOLLOWER_UPDATE_THREAD_SETTINGS,
@@ -375,7 +376,11 @@ export class CodexFollowerBridge {
           state.assertMutationAllowed(method, params, expectedRevision);
           onDispatch();
         },
-        beforeWrite,
+        beforeWrite &&
+          combineEffectSources(beforeWrite, () => {
+            if (this.selectedState !== state || state.revision !== expectedRevision)
+              throw new LeadCallerAbandonedError();
+          }),
         () => {
           dispatched = true;
           this.#markMutationDispatched(state);

@@ -3,7 +3,11 @@ import { EventEmitter } from "node:events";
 import spawn from "cross-spawn";
 import { windowsProcessTree, type NativeProcessTree } from "../../native-process";
 import { lexicalPathIdentity } from "../../paths";
-import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  deliverEffect,
+  EffectDelivery,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 
 const REQUEST_FRAME_LIMIT = 4 * 1024 * 1024;
 // History-bearing replies can exceed the request budget even when paginated resume is used.
@@ -199,8 +203,8 @@ export class CodexAppServerSession extends EventEmitter {
     }
   }
 
-  respond(id: unknown, result: unknown): void {
-    this.#write(Buffer.from(JSON.stringify({ id, result }) + "\n"));
+  respond(id: unknown, result: unknown, beforeWrite?: EffectSourceCheck): void {
+    this.#write(Buffer.from(JSON.stringify({ id, result }) + "\n"), beforeWrite);
   }
 
   respondError(id: unknown, code: number, message: string): void {
@@ -244,8 +248,13 @@ export class CodexAppServerSession extends EventEmitter {
     const stdin = this.#child.stdin;
     if (!stdin?.writable)
       throw new CodexAppServerDisconnected("Codex app-server stdin is unavailable");
-    if (beforeWrite) assertEffectSources([beforeWrite]);
-    stdin.write(frame);
+    const permission = new EffectDelivery();
+    try {
+      deliverEffect(beforeWrite ? [beforeWrite] : [], () => stdin.write(frame), [permission]);
+    } catch (error) {
+      if (permission.pending) throw error;
+      throw new Error("control-outcome-unconfirmed", { cause: error });
+    }
   }
 
   #onData(chunk: Buffer): void {

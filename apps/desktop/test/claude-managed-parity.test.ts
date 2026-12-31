@@ -788,6 +788,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               sessionId: claude ? sessionId : "review-author",
               operation: "send",
             }),
+            undefined,
+            undefined,
+            expect.any(Function),
           );
         } else {
           expect(nativeControl).not.toHaveBeenCalled();
@@ -5428,15 +5431,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const beforeStdin = deferred<void>();
         const allowStdin = deferred<void>();
         const writeStdin = claudeSendTrace.writeClaudeStdin;
-        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(
-          async (stdin, data, user) => {
-            if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
-              beforeStdin.resolve();
-              await allowStdin.promise;
-            }
-            return writeStdin(stdin, data, user);
-          },
-        );
+        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(async (...args) => {
+          const [, data, user] = args;
+          if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
+            beforeStdin.resolve();
+            await allowStdin.promise;
+          }
+          return writeStdin(...args);
+        });
         const queue = () => f.owner.request({ operation: "queue-list", sessionId });
         const itemId = permit.itemId;
         f.conversationPublished.mockClear();

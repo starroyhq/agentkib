@@ -25,6 +25,7 @@ import { departedReportFailure, pruneUnattemptedReports } from "./pruned-report-
 import { retainReportTexts } from "./retained-report-text";
 import { writeLeadReportSubmitGate } from "./lead-report-submit-store";
 import { leadResumePolicy } from "./lead-scope";
+import { stageWorkerAuthorityChange } from "./worker-effect";
 
 type StoredLead = Omit<Lead, "lanes"> & { lanes: unknown[] };
 export type ReportDraftEvidence = {
@@ -464,6 +465,7 @@ export function saveLeadWithReportCommit(
   writeLeadRow(database, sessionId, before, after);
   // Every real Lead row commit (including transfer and provider parking) retires a changed policy.
   const previous = before === null ? null : persistedLead(before);
+  stageWorkerAuthorityChange(database, sessionId, previous, stored);
   const policy = stored ? leadResumePolicy(stored) : undefined;
   writeLeadReportSubmitGate(
     database,

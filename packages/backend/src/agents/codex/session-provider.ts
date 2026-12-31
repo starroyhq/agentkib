@@ -828,6 +828,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const runner = await this.#hostQueueRunner(record, request, blocked, restricted);
     const selected = runner.state.record as ManagedRecord;
     const settings = stableJson(managedTurnSettings(selected, cwd));
+    let assertModelAccount: (() => void) | undefined;
     const guard = () => {
       blocked();
       const current = readCodexHostQueueRecord(this.host.dataDir, id);
@@ -849,6 +850,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("stale-or-disabled-control");
       if (restricted && current.adopted) requireFullAccessForNativePolicy(current.policy_id);
       runner.credentials.assertCurrent();
+      assertModelAccount?.();
     };
     const payload = request.input?.at(-1);
     if (isObject(payload) && payload.type === "codexResourceRefs") {
@@ -861,6 +863,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const input = await this.#managedInput(request, selected, runner);
     const session = runner.session;
     await assertCodexRunnerAccount(session, home, { allowExternal: true });
+    const model = selected.model;
+    if (model) {
+      const catalog = await this.#accountModels.read(session, home);
+      assertModelAccount = () => catalog.requireModel(model);
+    }
     await runner.bridge.flush();
     guard();
     return this.#hostQueue.dispatch({
@@ -1676,10 +1683,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       return codexQuitSendOutcome(result, note);
     } catch (error) {
       if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId)) return "unknown";
+      const reason = quitWorkReason(error);
       return quitWorkBlocked(
-        "skipped",
+        reason === CODEX_AUTH_UNAVAILABLE ? "manual-required" : "skipped",
         note,
-        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+        reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
       );
     }
   }
@@ -4804,7 +4812,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           if (method === "turn/start" && model) {
             const catalog = await this.#accountModels.read(session, record.home);
             catalog.requireModel(model);
-            validateManagedModelSelection(record, catalog.models);
             assertTurnModelAccount = () => catalog.requireModel(model);
             blockTurnModel = () => catalog.block(model);
           }
@@ -6129,6 +6136,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const verifyModel =
         validateModelChoice || stagedModelSettings || (!!requestedModel && !!nativeId);
       try {
+        if (quitResume)
+          await assertCodexRunnerAccount(session, home, { startupProbe: "quit-work" });
         if (verifyModel) {
           const catalog = await this.#accountModels.read(session, home);
           models = catalog.models;
@@ -6161,7 +6170,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         requestedEffort === null &&
         ((isObject(record.native_settings) && typeof record.native_settings.effort === "string") ||
           (stagedModelSettings && record.effort === null));
-      if (verifyModel) validateManagedModelSelection(record, models ?? []);
+      if (validateModelChoice || stagedModelSettings)
+        validateManagedModelSelection(record, models ?? []);
       const tier = record.service_tier ?? null;
 
       let goal: Record<string, unknown> | null = null;

@@ -35,6 +35,7 @@ import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 import { startBackend } from "./session-baseline/harness";
 
 const leadId = "synthetic-lead";
@@ -78,14 +79,14 @@ class ReleasedWorkerServer extends EventEmitter {
     this.calls.push({ method, params });
     switch (method) {
       case "model/list":
-        return { data: [{ model: this.catalogModel, isDefault: true }] };
+        return { data: [listedCodexModel(this.catalogModel)], nextCursor: null };
       case "collaborationMode/list":
       case "thread/queue/list":
         return { data: [], nextCursor: null };
       case "thread/goal/get":
         return { goal: null };
       case "account/read":
-        return { account: { type: "chatgpt" } };
+        return chatgptAccount("worker-fixture");
       case "thread/resume":
         return {
           thread: {
@@ -328,7 +329,7 @@ async function fixture(
   const fakeDesktop = owner === "no-desktop-owner" || owner === "old-desktop";
   const nativeRead = CodexAppServerReader.prototype.request;
   vi.spyOn(CodexAppServerReader.prototype, "request").mockImplementation(function (...args) {
-    if (args[3] === "account/read") return Promise.resolve({ account: { type: "chatgpt" } });
+    if (args[3] === "account/read") return Promise.resolve(chatgptAccount("worker-fixture"));
     return nativeRead.call(this, ...args);
   });
   vi.spyOn(CodexDesktopApp.prototype, "running").mockResolvedValue(fakeDesktop);
@@ -1216,27 +1217,20 @@ it.each([
   expect(f.follow).not.toHaveBeenCalled();
 });
 
-it("uses the released Worker's native model even when it is absent from the local catalog", async () => {
+it("preserves a released Worker's model and does not send when the account catalog omits it", async () => {
   const f = await fixture("released", false, { catalogModel: "catalog-only-model" });
 
   const outcome = await f.call("worker_send", { ...worker, text: "Continue on the native model" });
 
   expect(outcome).toMatchObject({
-    accepted: true,
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "account-restricted",
     operation: "send",
     requestId: expect.any(String),
   });
   expect(f.nativeCalls.map(({ method }) => method)).toContain("model/list");
-  expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([
-    {
-      method: "turn/start",
-      params: expect.objectContaining({
-        threadId: f.nativeId,
-        clientUserMessageId: outcome.requestId,
-        model: "fixture-model",
-      }),
-    },
-  ]);
+  expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([]);
   expect(f.follow).not.toHaveBeenCalled();
 });
 

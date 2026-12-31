@@ -7243,9 +7243,7 @@ describe("Codex fork model recovery", () => {
         accepted: false,
         controlOutcome: "not-dispatched",
       });
-      expect(explicit.reason ?? explicit.error).toBe(
-        release ? "unsupported-model" : "account-restricted",
-      );
+      expect(explicit.reason ?? explicit.error).toBe("account-restricted");
       expect(f.methods).not.toContain("turn/start");
       expect(readUnknownManagedCommands(f.root, id)).toEqual([]);
       const requestId = randomUUID();
@@ -14182,6 +14180,68 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect(accountBlocking(provider)).toEqual(
         outcome === "unknown" ? { reason: "running-turn", count: 1 } : undefined,
       );
+    },
+  );
+
+  it.each(["native", "legacy"] as const)(
+    "keeps a hosted %s queue item out of native dispatch after the account catalog changes",
+    async (mode) => {
+      const f = fixture();
+      f.setServerUserAgent(`agentkib/${mode === "native" ? "0.167.0" : "0.147.0"}`);
+      if (mode === "legacy") f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Keep this pending" })).toMatchObject({
+        accepted: true,
+      });
+      f.servers.at(-1)!.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      f.intercept((method) => {
+        if (method === "account/read") return chatgptAccount("account-b");
+        if (method === "model/list")
+          return { data: [listedCodexModel("model-b")], nextCursor: null };
+      });
+      const first = f.requests.length;
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: true,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect(
+        f.requests
+          .slice(first)
+          .some(({ method }) =>
+            [
+              "thread/settings/update",
+              "thread/queue/add",
+              "thread/queue/start",
+              "turn/start",
+            ].includes(method),
+          ),
+      ).toBe(false);
+      const queue = await f.web.managedQueueList({
+        operation: "queue-list",
+        sessionId: row!.sessionId,
+      });
+      expect(queue.data).toMatchObject([{ id: row!.next!.itemId }]);
     },
   );
 

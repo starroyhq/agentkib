@@ -36,6 +36,7 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 
 type Body = Record<string, unknown>;
 type Turn = { id: string; status: "completed" | "interrupted" | "inProgress"; items: Body[] };
@@ -278,10 +279,12 @@ async function fixture({
           return {
             data: [
               {
-                model,
-                isDefault: true,
+                ...listedCodexModel(model),
                 defaultReasoningEffort: effort,
-                supportedReasoningEfforts: [{ reasoningEffort: effort }],
+                serviceTiers: [{ id: "fast", name: "Fast", description: "Fixture service tier" }],
+                supportedReasoningEfforts: [
+                  { reasoningEffort: effort, description: "Fixture effort" },
+                ],
               },
             ],
           };
@@ -294,7 +297,9 @@ async function fixture({
         case "account/read":
           return accountRead
             ? accountRead(timeoutMs)
-            : { account: signedIn ? { type: "chatgpt" } : null };
+            : signedIn
+              ? chatgptAccount("quit-fixture")
+              : { account: null, requiresOpenaiAuth: true };
         case "thread/start":
         case "thread/resume": {
           this.release = acquirePortableFileLease(lock);
@@ -1147,7 +1152,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     f.setAccountRead((timeout) => {
       probeState.push({ timeout, writes: writes().length });
       if (probeState.length === 1) throw new CodexAppServerTimeout();
-      return { account: { type: "chatgpt" } };
+      return chatgptAccount("quit-fixture");
     });
 
     const after = await f.boot();
@@ -1156,6 +1161,8 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(probeState).toEqual([
       { timeout: 2_500, writes: 0 },
       { timeout: 4_000, writes: 0 },
+      // Fence the model catalog on each side of both cold attach and final dispatch.
+      ...Array.from({ length: 4 }, () => ({ timeout: undefined, writes: 0 })),
     ]);
     expect(writes().map(({ method }) => method)).toEqual(["thread/queue/add"]);
     expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(1);
@@ -1182,14 +1189,14 @@ describe("Codex quit continuation through the backend runtime", () => {
       if (scenario === "credentials change after the first read") f.replaceAccountFile();
       if (scenario === "credentials change during the retry" && timeout === 4_000) {
         f.replaceAccountFile();
-        return { account: { type: "chatgpt" } };
+        return chatgptAccount("quit-fixture");
       }
       if (
         timeout === 4_000 &&
         (scenario === "the first read returns an RPC error" ||
           scenario === "the credential file metadata cannot be read")
       )
-        return { account: { type: "chatgpt" } };
+        return chatgptAccount("quit-fixture");
       throw new CodexAppServerTimeout();
     });
     f.setAccountRead(read);
@@ -1231,7 +1238,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         f.setAccountRead(() => {
           if (f.requests.slice(before).some(({ method }) => method === "thread/queue/reorder"))
             throw new CodexAppServerTimeout();
-          return { account: { type: "chatgpt" } };
+          return chatgptAccount("quit-fixture");
         });
       const after = await f.boot();
       after.backend.activateQuitWork();
@@ -1249,7 +1256,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       expect(f.nativeRuns).toEqual(["Original task"]);
       const methods = f.requests.slice(before).map(({ method }) => method);
       expect(methods.filter((method) => method === "account/read")).toHaveLength(
-        when === "before enqueue" ? 1 : 2,
+        when === "before enqueue" ? 1 : 6,
       );
       expect(methods).not.toContain("turn/start");
       expect(methods.filter((method) => method === "thread/queue/add")).toHaveLength(

@@ -133,15 +133,17 @@ function observeAttributedTurn(variant, p) {
     return foreign;
   }
   if (variant.startsWith('ack-terminal-budget-')) {
-    const [, size, finalClient] = /^ack-terminal-budget-(\d+)-(foreign|own)$/.exec(variant);
+    const [, size, evidence, acknowledgment] =
+      /^ack-terminal-budget-(\d+)-(foreign|own|anonymous)-(exact|anonymous)$/.exec(variant);
     const count = Number(size);
     for (let index = 0; index < count; index++) {
       const turn = { ...own, id: '01900000-0000-7000-8002-' + String(index).padStart(12, '0') };
-      const client = index === count - 1 && finalClient === 'own'
+      const client = index === count - 1 && evidence === 'own'
         ? p.clientUserMessageId : 'other-customer-' + index;
-      completed({ ...turnWithClient(turn, client, p.input), status: 'completed' });
+      const terminal = evidence === 'anonymous' ? { ...turn, items: [] } : turnWithClient(turn, client, p.input);
+      completed({ ...terminal, status: 'completed' });
     }
-    return own;
+    return acknowledgment === 'anonymous' ? otherTurn : own;
   }
   if (variant === 'await-terminal') {
     started(own);
@@ -1086,15 +1088,20 @@ describe("history references through the real Backend and native protocol", () =
   );
 
   it.each([
-    [31, "foreign"],
-    [32, "foreign"],
-    [33, "foreign"],
-    [33, "own"],
+    [31, "foreign", "exact"],
+    [32, "foreign", "exact"],
+    [33, "foreign", "exact"],
+    [33, "own", "exact"],
+    [33, "foreign", "anonymous"],
+    [33, "anonymous", "exact"],
+    [33, "anonymous", "anonymous"],
   ] as const)(
-    "keeps an exact ACK independent of the foreign terminal budget (%s, %s)",
-    async (count, customer) => {
+    "keeps ACK attribution independent of the foreign terminal budget (%s, %s, %s)",
+    async (count, customer, acknowledgment) => {
       const f = await fixture("codex", false, "0.177.1", "control-only");
-      await f.setNativeCase(`attribution-ack-terminal-budget-${count}-${customer}:ack`);
+      await f.setNativeCase(
+        `attribution-ack-terminal-budget-${count}-${customer}-${acknowledgment}:ack`,
+      );
       const request = await f.input("Send once with competing terminal evidence");
       const result = await f.local("/send", request);
       const receipt = await f.receipt(request.requestId);
@@ -1104,8 +1111,10 @@ describe("history references through the real Backend and native protocol", () =
           params.clientUserMessageId,
         ]),
       ).toEqual([["turn/start", request.requestId]]);
+      const confirmed =
+        customer === "foreign" || (customer === "anonymous" && acknowledgment === "exact");
       expect([result.status, receipt.body.status]).toEqual(
-        customer === "foreign" ? [200, "accepted"] : [502, "unknown"],
+        confirmed ? [200, "accepted"] : [502, "unknown"],
       );
     },
     25_000,

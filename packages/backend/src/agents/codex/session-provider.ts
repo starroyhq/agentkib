@@ -4392,6 +4392,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if ((hasConsent && !prepared) || request.expectedSettingsScope !== undefined)
       return reject("stale-or-disabled-control", record.workspace_id);
     const permitsConflictStop = () =>
+      !workerRestart &&
       request.operation === "stop" &&
       runner.modelTurns.permitsStop(
         request.turnId,

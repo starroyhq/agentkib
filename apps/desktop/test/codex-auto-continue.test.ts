@@ -1881,6 +1881,61 @@ describe("Codex account launch guard", () => {
 });
 
 describe("restarting an AgentKib Codex worker", () => {
+  it("keeps Worker restart distinct from a local stop when turn ownership is unresolved", async () => {
+    const f = fixture(true);
+    f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+    const provider = f.web.codexSessionProvider();
+    if (!(provider instanceof CodexSessionProvider)) throw new Error("missing Codex provider");
+    const originalTurn = "notified-turn";
+    f.intercept((method, _params, server) => {
+      if (method === "turn/start") {
+        server.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn: { id: originalTurn, status: "inProgress" } },
+        });
+        return { turn: { id: "acknowledged-turn", status: "inProgress" } };
+      }
+      if (method === "turn/interrupt") {
+        server.complete({ id: originalTurn, status: "interrupted" });
+        return {};
+      }
+      if (method === "thread/queue/list") return { data: [], nextCursor: null };
+    });
+    const originalRequest = randomUUID();
+    expect(await f.send({ requestId: originalRequest })).toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    const live = await f.live();
+    expect(live).toMatchObject({ turnId: originalTurn, stopEnabled: true });
+    const before = f.methods.length;
+    const begin = vi.fn();
+    expect(
+      await provider.restartWorker(
+        {
+          sessionId: f.summary.id,
+          workspaceId: f.summary.workspace_id,
+          deviceId: "project-owner",
+          requestId: randomUUID(),
+          runtimeBootId: String(live.runtimeBootId),
+          expectedRevision: Number(live.revision),
+          turnId: originalTurn,
+          experimentalEnabled: true,
+        },
+        begin,
+      ),
+    ).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(begin).not.toHaveBeenCalled();
+    expect(f.methods.slice(before)).toEqual([]);
+    expect(
+      readControlReceipt(f.root, { requestId: originalRequest, deviceId: "fixture" }),
+    ).toMatchObject({ status: "unknown" });
+  });
+
   async function runningWorker() {
     const f = fixture(true);
     f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");

@@ -1596,6 +1596,30 @@ describe("Codex quit continuation through the backend runtime", () => {
     });
   });
 
+  it("keeps the signed-out reason if a second witnessed account sample confirms logout", async () => {
+    const f = await fixture({ account: "account-a", routing: "original-route" });
+    await f.before.update();
+    const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+    expect(entry.sourceWitness).toMatchObject({ version: 1 });
+    let sampled = 0;
+    f.setAccountRead(() =>
+      ++sampled === 1
+        ? chatgptAccount("account-a", "original-route")
+        : { account: null, requiresOpenaiAuth: true },
+    );
+    const before = f.requests.length;
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+      openForModelConfirmation(f, entry.id, REMOTE_ERROR_CODES.accountUnavailable),
+    );
+    expect(sampled).toBeGreaterThanOrEqual(2);
+    expect(nativeWrites(f.requests.slice(before))).toEqual([]);
+    expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+      found: false,
+    });
+  });
+
   it.each([
     ["model/list", false, "model-unverified"],
     ["model/list", true, "model-unverified"],

@@ -106,6 +106,12 @@ function accountScope(value: unknown) {
 
 type AccountScope = ReturnType<typeof accountScope>;
 
+class CodexAccountSignedOut extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.accountUnavailable);
+  }
+}
+
 async function readScope(session: CodexAppServerSession, timeout?: number): Promise<AccountScope> {
   try {
     return accountScope(
@@ -480,11 +486,8 @@ export class CodexAccountModelCatalog {
             }
             if (after.scopeKey !== sampled.scopeKey || evidence(after) !== initialEvidence) {
               initial.fail();
-              throw new Error(
-                after.loggedOut
-                  ? REMOTE_ERROR_CODES.accountUnavailable
-                  : REMOTE_ERROR_CODES.sessionRetiring,
-              );
+              if (after.loggedOut) throw new CodexAccountSignedOut();
+              throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
             }
             generation = initial.commit(fingerprint, initialEvidence);
             transferEpoch = generation.transferEpoch;
@@ -509,7 +512,7 @@ export class CodexAccountModelCatalog {
         if (!after.verified)
           sample.commit(JSON.stringify([credentials, after.scopeKey]), evidence(after));
         else sample.fail();
-        if (after.loggedOut) throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+        if (after.loggedOut) throw new CodexAccountSignedOut();
         if (!after.verified) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
         throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
       };
@@ -582,7 +585,7 @@ export class CodexAccountModelCatalog {
           try {
             accept(after);
           } catch (error) {
-            if (after.loggedOut) throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+            if (after.loggedOut) throw new CodexAccountSignedOut();
             if (error instanceof Error && error.message === REMOTE_ERROR_CODES.sessionRetiring)
               throw new Error(REMOTE_ERROR_CODES.modelUnverified);
             throw error;
@@ -607,7 +610,7 @@ export class CodexAccountModelCatalog {
         });
         if (!backend) return;
         await recheck(2_500).catch((error: unknown) => {
-          if (quitWitness)
+          if (quitWitness && !(error instanceof CodexAccountSignedOut))
             throw new CodexQuitEvidencePending(REMOTE_ERROR_CODES.accountUnavailable);
           throw error;
         });
@@ -662,7 +665,8 @@ export class CodexAccountModelCatalog {
       .readModels()
       .catch(() => ({ models: [], complete: false }));
     await observation.recheck().catch((error: unknown) => {
-      if (startup?.quitWitness) throw new CodexQuitEvidencePending();
+      if (startup?.quitWitness && !(error instanceof CodexAccountSignedOut))
+        throw new CodexQuitEvidencePending();
       throw error;
     });
     return {
@@ -853,7 +857,13 @@ export class CodexAccountModelCatalog {
         return REMOTE_ERROR_CODES.accountUnavailable;
       throw new CodexQuitEvidencePending();
     }
-    const { reason } = await this.#compareQuitSource(catalog, target, source);
+    const { reason } = await this.#compareQuitSource(catalog, target, source).catch(
+      (error: unknown) => {
+        if (error instanceof CodexAccountSignedOut)
+          return { reason: REMOTE_ERROR_CODES.accountUnavailable };
+        throw error;
+      },
+    );
     if (reason) return reason;
     const stillCurrent = catalog.retainComparableContinuity();
     if (!stillCurrent?.()) throw new CodexQuitEvidencePending();

@@ -44,10 +44,13 @@ import { toolEventBytes } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
-  CLAUDE_SCOPE_READ_BUDGET,
+  CLAUDE_TRANSCRIPT_READ_BUDGET,
   ClaudeBlockSources,
   type ClaudeBlockSource,
+  type ClaudeLogProof,
+  type ClaudeLogRead,
 } from "./agents/claude/claude-block-identity";
+
 type TranscriptReadContext = HistoryScanContext & {
   toolOutput?: TranscriptToolOutput;
   rollout?: SessionLogRollout;
@@ -81,6 +84,15 @@ interface State extends EventState {
   oversized: boolean;
   trailing: boolean;
 }
+type PageCandidate = {
+  page: ConversationEventPage;
+  cursor?: { state: State; size: number };
+};
+type PageDelivery = {
+  candidate: PageCandidate;
+  proof?: ClaudeLogProof;
+  cache?: { key: string; version: string };
+};
 function readExact(fd: number, length: number, offset: number): Buffer {
   const bytes = Buffer.allocUnsafe(length);
   let count = 0;
@@ -276,11 +288,11 @@ function clone(state: State): State {
 export const UNRETAINED_CURSOR = "history-v1-unretained";
 /** Snapshot-bound reverse pages remain replayable without loading the whole native transcript. */
 export class SessionPaging {
-  #states = new Map<string, { created: number; state: State }>();
+  #states = new Map<string, { created: number; state: State; release?: () => void }>();
   #expiry?: ReturnType<typeof setTimeout>;
   #generation = 0;
   #livePages = new Map<string, { version: string; page: ConversationEventPage }>();
-  #liveReads = new Map<string, Promise<ConversationEventPage>>();
+  #liveReads = new Map<string, Promise<PageDelivery>>();
   readonly claudeBlocks = new ClaudeBlockSources();
   /**
    * Drops expired scan states when they expire. They were dropped only when another one was
@@ -294,7 +306,7 @@ export class SessionPaging {
         this.#expiry = undefined;
         const now = performance.now();
         for (const [key, cached] of this.#states)
-          if (now - cached.created >= TTL) this.#states.delete(key);
+          if (now - cached.created >= TTL) this.#forgetCursor(key);
         this.#expireLater();
       },
       Math.max(0, oldest + TTL - performance.now()),
@@ -304,7 +316,7 @@ export class SessionPaging {
   #images = new SessionImages();
   clear(): void {
     this.#generation++;
-    this.#states.clear();
+    for (const key of this.#states.keys()) this.#forgetCursor(key);
     this.#livePages.clear();
     this.#liveReads.clear();
     this.claudeBlocks.clear();
@@ -358,7 +370,7 @@ export class SessionPaging {
               : readExact(fd, block.count, block.position),
         );
       }
-      return next.value;
+      return this.#publishPage(next.value);
     } finally {
       closeSync(fd);
     }
@@ -376,119 +388,160 @@ export class SessionPaging {
     claudeNativeId?: string,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
-    const onOpenFailure = claudeNativeId && this.claudeBlocks.onOpenFailure(imageScope, file);
-    const fd = await openSessionLog(file).catch((error) => {
-      if (onOpenFailure) onOpenFailure();
-      throw transcriptOpenError(error);
-    });
+    const read = claudeNativeId
+      ? this.claudeBlocks.begin(imageScope, file, cursor === null)
+      : undefined;
     try {
-      const blockSource = claudeNativeId
-        ? await this.claudeBlocks.prepare(imageScope, claudeNativeId, file, fd)
-        : undefined;
-      const verifyBlockSource = async () => {
-        if (
-          blockSource &&
-          (!(await this.claudeBlocks.verify(blockSource, fd)) ||
-            !this.claudeBlocks.remember(blockSource))
-        )
-          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      };
-      if (generation !== this.#generation)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      const readPage = async () => {
-        const page = await this.#readTranscriptPage(
-          fd,
-          file,
-          cursor,
-          limit,
-          format,
-          context,
-          retain,
-          imageScope,
-          imageScanBudget,
-          blockSource,
-        ).catch(async (error: unknown) => {
-          if (blockSource) {
-            if (
-              cursor === null &&
-              error instanceof Error &&
-              error.message === REMOTE_ERROR_CODES.transcriptCursorStale
-            )
-              this.claudeBlocks.withdraw(blockSource);
-            else await this.claudeBlocks.verify(blockSource, fd);
-          }
+      const fd = await openSessionLog(file, read).catch((error) => {
+        if (error instanceof Error && error.message === REMOTE_ERROR_CODES.transcriptCursorStale)
           throw error;
-        });
-        if (!blockSource) return page;
-        await verifyBlockSource();
-        return { ...page, block_source_scope: blockSource.scope };
-      };
-      // Only background snapshots have no cursor or image-scan budget to update.
-      if (cursor !== null || retain || imageScanBudget) return await readPage();
-
-      const metadata = blockSource ? fd.opened : await fd.stat({ bigint: true });
-      if (generation !== this.#generation)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      const key = JSON.stringify([
-        file,
-        imageScope,
-        limit,
-        format,
-        context.workspace,
-        context.cwd,
-        context.home,
-        context.codexManagedMessageIds,
-        Boolean(context.toolOutput),
-      ]);
-      const version = [
-        identity(metadata),
-        metadata.size,
-        metadata.mtimeNs,
-        metadata.ctimeNs,
-        blockSource?.scope,
-      ].join(":");
-      const cached = this.#livePages.get(key);
-      if (
-        cached?.version === version &&
-        this.#images.hasReferences(
-          cached.page.events.flatMap((event) => event.images?.map((image) => image.id) ?? []),
-        )
-      ) {
-        this.#livePages.delete(key);
-        this.#livePages.set(key, cached);
-        if (blockSource) await verifyBlockSource();
-        return structuredClone(cached.page);
-      }
-      const request = JSON.stringify([key, version]);
-      const active = this.#liveReads.get(request);
-      if (active) return structuredClone(await active);
-      const loading = readPage();
-      this.#liveReads.set(request, loading);
+        throw transcriptOpenError(error);
+      });
+      let delivery: PageDelivery;
       try {
-        const page = await loading;
-        const current = await fd.stat({ bigint: true });
-        if (
-          this.#liveReads.get(request) === loading &&
-          identity(current) === identity(metadata) &&
-          current.size === metadata.size &&
-          current.mtimeNs === metadata.mtimeNs &&
-          current.ctimeNs === metadata.ctimeNs
-        ) {
-          this.#livePages.delete(key);
-          if (this.#livePages.size >= MAX_LIVE_PAGES)
-            this.#livePages.delete(this.#livePages.keys().next().value!);
-          this.#livePages.set(key, {
-            version,
-            page: structuredClone(page),
+        const prepared =
+          read && claudeNativeId
+            ? await this.claudeBlocks.prepare(read, claudeNativeId, fd).catch((error: unknown) => {
+                read.uncertain();
+                throw error;
+              })
+            : undefined;
+        const verify = async () => {
+          if (!read) return;
+          const proof = await this.claudeBlocks.verify(read, fd, prepared?.witness);
+          if (!proof) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          return proof;
+        };
+        const load = async (): Promise<PageDelivery> => {
+          const candidate = await this.#readTranscriptPage(
+            fd,
+            file,
+            cursor,
+            limit,
+            format,
+            context,
+            retain,
+            imageScope,
+            imageScanBudget,
+            prepared?.source,
+          ).catch(async (error: unknown) => {
+            // An old cursor can fail its own witness while the source remains valid.
+            if (read?.current()) await fd.pathStat().catch(() => {});
+            throw error;
           });
-        }
-        return page;
+          const proof = await verify();
+          if (prepared) candidate.page.block_source_scope = prepared.source.scope;
+          return { candidate, proof };
+        };
+        if (generation !== this.#generation)
+          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        delivery =
+          cursor !== null || retain || imageScanBudget
+            ? await load()
+            : await this.#readBackgroundPage(
+                fd,
+                file,
+                limit,
+                format,
+                context,
+                imageScope,
+                prepared?.source,
+                load,
+                verify,
+              );
       } finally {
-        if (this.#liveReads.get(request) === loading) this.#liveReads.delete(request);
+        await fd.close();
       }
+
+      // Release can wait on a real close. Check the lineage at the actual handoff.
+      if (
+        generation !== this.#generation ||
+        (read && (!delivery.proof || !read.publish(delivery.proof)))
+      )
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      const page = this.#publishPage(delivery.candidate, read);
+      if (delivery.cache && (!read || (delivery.proof && read.canCache(delivery.proof))))
+        this.#cachePage(delivery.cache, page);
+      return page;
     } finally {
-      await fd.close();
+      read?.release();
     }
+  }
+
+  async #readBackgroundPage(
+    fd: SessionLogSnapshot,
+    file: string,
+    limit: number,
+    format: "codex" | "claude-code",
+    context: TranscriptReadContext,
+    imageScope: string,
+    source: ClaudeBlockSource | undefined,
+    load: () => Promise<PageDelivery>,
+    verify: () => Promise<ClaudeLogProof | undefined>,
+  ): Promise<PageDelivery> {
+    const metadata = source ? fd.opened : await fd.stat({ bigint: true });
+    const key = JSON.stringify([
+      file,
+      imageScope,
+      limit,
+      format,
+      context.workspace,
+      context.cwd,
+      context.home,
+      context.codexManagedMessageIds,
+      Boolean(context.toolOutput),
+    ]);
+    const version = [
+      identity(metadata),
+      metadata.size,
+      metadata.mtimeNs,
+      metadata.ctimeNs,
+      source?.scope,
+    ].join(":");
+    const cached = this.#livePages.get(key);
+    if (
+      cached?.version === version &&
+      this.#images.hasReferences(
+        cached.page.events.flatMap((event) => event.images?.map((image) => image.id) ?? []),
+      )
+    ) {
+      return {
+        candidate: { page: structuredClone(cached.page) },
+        proof: await verify(),
+        cache: { key, version },
+      };
+    }
+    const request = JSON.stringify([key, version]);
+    const active = this.#liveReads.get(request);
+    if (active) {
+      const result = await active;
+      return { ...result, candidate: { page: structuredClone(result.candidate.page) } };
+    }
+    const loading = (async () => {
+      const result = await load();
+      const current = await fd.stat({ bigint: true });
+      if (
+        identity(current) === identity(metadata) &&
+        current.size === metadata.size &&
+        current.mtimeNs === metadata.mtimeNs &&
+        current.ctimeNs === metadata.ctimeNs
+      )
+        result.cache = { key, version };
+      return result;
+    })();
+    this.#liveReads.set(request, loading);
+    try {
+      return await loading;
+    } finally {
+      if (this.#liveReads.get(request) === loading) this.#liveReads.delete(request);
+    }
+  }
+
+  #cachePage(cache: { key: string; version: string }, page: ConversationEventPage): void {
+    this.#livePages.delete(cache.key);
+    if (this.#livePages.size >= MAX_LIVE_PAGES)
+      this.#livePages.delete(this.#livePages.keys().next().value!);
+    this.#livePages.set(cache.key, { version: cache.version, page: structuredClone(page) });
   }
 
   async #readTranscriptPage(
@@ -502,7 +555,7 @@ export class SessionPaging {
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
     blockSource?: ClaudeBlockSource,
-  ): Promise<ConversationEventPage> {
+  ): Promise<PageCandidate> {
     const generation = this.#generation;
     const page = this.#readPage(
       file,
@@ -544,7 +597,7 @@ export class SessionPaging {
     imageScanBudget?: { remainingBytes: number },
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
-  ): ReadSteps<ConversationEventPage> {
+  ): ReadSteps<PageCandidate> {
     const { toolOutput, rollout, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
@@ -591,7 +644,7 @@ export class SessionPaging {
     const reader = new ReverseReader(
         Math.min(
           firstScreen
-            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? CLAUDE_SCOPE_READ_BUDGET : 0)
+            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? CLAUDE_TRANSCRIPT_READ_BUDGET : 0)
             : SCAN_BYTES,
           imageScanBudget?.remainingBytes ?? SCAN_BYTES,
         ),
@@ -740,36 +793,55 @@ export class SessionPaging {
     if (groupByOpeningRecord)
       state.turnRangeStart = Math.max(0, state.turnRangeStart - events.length);
     if (state.associationWarning) warnings.add("TRANSCRIPT_ASSOCIATION_WINDOW");
-    let next: string | null = null;
     const older = state.position > 0 || state.pending.length > 0 || state.fragmentBytes > 0;
     attachTurnSummaries(events, older, warnings.size > 0);
-    if (older && !retain) next = UNRETAINED_CURSOR;
-    else if (older) {
-      const now = performance.now(),
-        size = estimatedBytes(state);
+    let pending: PageCandidate["cursor"];
+    if (older && retain) {
+      const size = estimatedBytes(state);
       if (size > MAX_CACHE_BYTES) throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");
-      for (const [key, cached] of this.#states)
-        if (now - cached.created >= TTL) this.#states.delete(key);
-      while (
-        this.#states.size >= MAX_STATES ||
-        [...this.#states.values()].reduce((sum, cached) => sum + estimatedBytes(cached.state), 0) +
-          size >
-          MAX_CACHE_BYTES
-      ) {
-        const oldest = [...this.#states].sort((a, b) => a[1].created - b[1].created)[0];
-        if (!oldest) break;
-        this.#states.delete(oldest[0]);
-      }
-      next = `history-v1-${randomUUID()}`;
-      this.#states.set(next, { created: now, state: clone(state) });
-      this.#expireLater();
+      pending = { state: clone(state), size };
     }
     return {
-      events: events.reverse(),
-      next_cursor: next,
-      warnings: [...warnings].sort(compareUtf8),
+      page: {
+        events: events.reverse(),
+        next_cursor: older && !retain ? UNRETAINED_CURSOR : null,
+        warnings: [...warnings].sort(compareUtf8),
+      },
+      cursor: pending,
     };
   }
+
+  #forgetCursor(key: string): void {
+    this.#states.get(key)?.release?.();
+    this.#states.delete(key);
+  }
+
+  #publishPage({ page, cursor }: PageCandidate, read?: ClaudeLogRead): ConversationEventPage {
+    if (!cursor) return page;
+    const { state, size } = cursor;
+    const now = performance.now();
+    for (const [key, cached] of this.#states)
+      if (now - cached.created >= TTL) this.#forgetCursor(key);
+    while (
+      this.#states.size >= MAX_STATES ||
+      [...this.#states.values()].reduce((sum, cached) => sum + estimatedBytes(cached.state), 0) +
+        size >
+        MAX_CACHE_BYTES
+    ) {
+      const oldest = this.#states.keys().next().value;
+      if (!oldest) break;
+      this.#forgetCursor(oldest);
+    }
+    const next = `history-v1-${randomUUID()}`;
+    this.#states.set(next, {
+      created: now,
+      state,
+      release: read?.retainCursor(),
+    });
+    this.#expireLater();
+    return { ...page, next_cursor: next };
+  }
+
   *#validate(
     file: string,
     format: HistoryFormat,

@@ -3,6 +3,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   truncateSync,
@@ -45,8 +46,14 @@ const io = vi.hoisted(() => ({
   beforePageStat: undefined as { file: string; replace: () => void } | undefined,
   appendProbe: undefined as { file: string; release: Promise<void> } | undefined,
   matchingMetadata: undefined as { file: string; previous: BigIntStats } | undefined,
-  afterRead: undefined as
-    | { file: string; run: (position: number, length: number, bytesRead: number) => void }
+  witness: undefined as
+    | {
+        file: string;
+        opened(): void;
+        descriptor(sample: BigIntStats): void;
+        read(handle: FileHandle, position: number, length: number, bytesRead: number): void;
+        path(sample: BigIntStats | undefined): void;
+      }
     | undefined,
   retirement: undefined as { file: string; complete: () => void } | undefined,
 }));
@@ -70,13 +77,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...fs,
-    lstat: (async (...args: Parameters<typeof fs.lstat>) =>
-      withMatchingMetadata(
-        args[0],
-        args[0] === io.appendProbe?.file ? lstatSync(...args) : await fs.lstat(...args),
-      )) as typeof fs.lstat,
+    lstat: (async (...args: Parameters<typeof fs.lstat>) => {
+      let sample: Awaited<ReturnType<typeof fs.lstat>>;
+      try {
+        sample = args[0] === io.appendProbe?.file ? lstatSync(...args) : await fs.lstat(...args);
+      } catch (error) {
+        const witness = io.witness;
+        if (args[0] === witness?.file) witness.path(undefined);
+        throw error;
+      }
+      const witness = io.witness;
+      if (args[0] === witness?.file && typeof sample?.size === "bigint")
+        witness.path(sample as BigIntStats);
+      return withMatchingMetadata(args[0], sample);
+    }) as typeof fs.lstat,
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
+      const witness = io.witness;
+      if (args[0] === witness?.file) witness.opened();
       const close = handle.close.bind(handle);
       handle.close = async () => {
         await close();
@@ -88,11 +106,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         const probe = io.appendProbe;
         if (probe && args[0] === probe.file) await probe.release;
         const result = await read(buffer, offset, length, position);
-        const after = io.afterRead;
-        if (after?.file === args[0]) {
-          io.afterRead = undefined;
-          after.run(position, length, result.bytesRead);
-        }
+        const witness = io.witness;
+        if (args[0] === witness?.file) witness.read(handle, position, length, result.bytesRead);
         return result;
       }) as FileHandle["read"];
       const stat = handle.stat.bind(handle);
@@ -102,7 +117,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           io.beforePageStat?.replace();
           io.beforePageStat = undefined;
         }
-        return withMatchingMetadata(args[0], await stat(...params));
+        const sample = await stat(...params);
+        const witness = io.witness;
+        if (args[0] === witness?.file && typeof sample?.size === "bigint")
+          witness.descriptor(sample as BigIntStats);
+        return withMatchingMetadata(args[0], sample);
       }) as FileHandle["stat"];
       return handle;
     },
@@ -116,7 +135,7 @@ afterEach(() => {
   io.appendProbe = undefined;
   io.matchingMetadata = undefined;
   io.retirement = undefined;
-  io.afterRead = undefined;
+  io.witness = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -842,6 +861,19 @@ it
           "replace opening",
           "replace later row",
           "rewrite opening during append",
+          "rewrite later without growth",
+          "truncate and retain",
+          "truncate and restore",
+          "truncate and rewrite",
+          "append twice at the end",
+          "append twice across the inner check",
+          "exhaust the growth budget",
+          "exhaust the growth budget across the inner check",
+          "truncate and restore across the inner check",
+          "truncate and restore on the fast path",
+          "truncate and restore during descriptor open",
+          "truncate after the second delta",
+          "move and restore the path",
         ] as const
       ).map((change) => ({ retirement, change })),
     ),
@@ -861,7 +893,10 @@ it
     const first = row(2);
     const latest = row(3);
     const original = encode(first, latest);
-    const suffix = encode(row(4, "Newly appended"));
+    const appends = ["Newly appended", "A second append", "A third append"].map((content, index) =>
+      encode(row(4 + index, content)),
+    );
+    const suffix = appends[0]!;
     writeFileSync(file, original);
     const store = new BackendStore(join(f.root, "backend.db"));
     const commands = new Commands();
@@ -870,10 +905,28 @@ it
     });
     const firstDelta = Promise.withResolvers<unknown>();
     const secondDelta = Promise.withResolvers<unknown>();
+    const thirdDelta = Promise.withResolvers<unknown>();
+    const preview = Promise.withResolvers<unknown>();
     const waiting = Promise.withResolvers<void>();
+    const waitingAgain = Promise.withResolvers<void>();
+    let afterSecondDelta: (() => void) | undefined;
     const requestId = "scope-reopen-fixture";
+    const retryId = "scope-reopen-fixture-retry";
+    const approval = (id: string) => ({
+      type: "control_request",
+      request_id: id,
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "mcp__fixture__continue",
+        input: {},
+        tool_use_id: "toolu_fixture_approval",
+      },
+    });
     const delta = (value: string) =>
       stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: value } });
+    const overflow = change.startsWith("exhaust the growth budget");
+    const equalLengthChange = change === "rewrite later without growth";
+    const failedAttempt = overflow || equalLengthChange;
     f.setPlan({
       onUser: [
         stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
@@ -883,18 +936,10 @@ it
           content_block: { type: "text", text: "" },
         }),
         delta("First"),
-        {
-          type: "control_request",
-          request_id: requestId,
-          request: {
-            subtype: "can_use_tool",
-            tool_name: "mcp__fixture__continue",
-            input: {},
-            tool_use_id: "toolu_fixture_approval",
-          },
-        },
+        approval(requestId),
         { __wait: requestId },
         delta(" second"),
+        ...(failedAttempt ? [approval(retryId), { __wait: retryId }, delta(" third")] : []),
       ],
     });
     const runner = new ClaudeManagedRunnerProcess(
@@ -904,13 +949,20 @@ it
       0,
       f.environment,
       (snapshot) => {
-        if (snapshot.status === "waiting-approval") waiting.resolve();
+        if (snapshot.approvals.some(({ requestId: id }) => id === requestId)) waiting.resolve();
+        if (snapshot.approvals.some(({ requestId: id }) => id === retryId)) waitingAgain.resolve();
       },
       true,
       (type, payload) => {
+        if (type === "item-upsert" && payload.ephemeral === true)
+          preview.resolve(payload.block_identity);
         if (type !== "text-delta") return;
         if (payload.text === "First") firstDelta.resolve(payload.block_identity);
-        if (payload.text === " second") secondDelta.resolve(payload.block_identity);
+        if (payload.text === " second") {
+          secondDelta.resolve(payload.block_identity);
+          afterSecondDelta?.();
+        }
+        if (payload.text === " third") thirdDelta.resolve(payload.block_identity);
       },
       { blockScope: readers.claudeBlockScope(nativeId, f.workspace) },
     );
@@ -927,53 +979,205 @@ it
         await waiting.promise;
         return page;
       });
-      const append = () => appendFileSync(file, suffix);
       const changed = "Synthetic edit";
+      const originalSize = Buffer.byteLength(original);
+      const innerCut = change === "truncate and restore across the inner check";
+      const fastCut = change === "truncate and restore on the fast path";
+      const descriptorCut = change === "truncate and restore during descriptor open";
+      const previewCut = change === "truncate after the second delta";
+      const finalCut =
+        change === "truncate and retain" ||
+        change === "truncate and restore" ||
+        change === "truncate and rewrite";
+      const innerAppend =
+        change === "append twice across the inner check" ||
+        change === "exhaust the growth budget across the inner check";
+      const short = innerCut ? originalSize : Buffer.byteLength(encode(first));
+      const moved = join(project, "detached.jsonl");
+      let expectedFile = original;
+      const append = (tail = suffix) => {
+        appendFileSync(file, tail);
+        expectedFile += tail;
+      };
       if (change === "append before") append();
       if (change === "replace opening")
         replaceWithMatchingMetadata(project, file, row(2, changed), latest);
       if (change === "replace later row")
         replaceWithMatchingMetadata(project, file, first, row(3, changed));
-      const during = change === "append during" || change === "rewrite opening during append";
-      let witness: number[] | undefined;
-      if (during) {
-        io.afterRead = {
-          file,
-          run: (position, length, bytesRead) => {
-            witness = [position, length, bytesRead];
-            if (change === "append during") append();
-            else writeFileSync(file, encode(row(2, changed), latest) + suffix);
-          },
-        };
-      }
+      const before = lstatSync(file, { bigint: true });
+      const grown = Buffer.byteLength(original + suffix);
+      const grownTwice = Buffer.byteLength(original + suffix + appends[1]!);
+      let opens = 0;
+      const handles = new Set<FileHandle>();
+      const reads: number[] = [];
+      const samples: Array<number | undefined> = [];
+      let middle = 0;
+      let cutSample: BigIntStats | undefined;
+      let cutWritten = fastCut;
+      let seenMissing = false;
+      let expectedNew = "Newly appended";
+      const truncate = () => {
+        truncateSync(file, short);
+        cutWritten = true;
+      };
+      const captureCut = (sample: BigIntStats | undefined) => {
+        if (!sample || Number(sample.size) !== short || !cutWritten || cutSample) return;
+        cutSample = sample;
+        if (change === "truncate and retain") return;
+        // Complete the in-place write after the system call captured the short sample.
+        if (innerCut) {
+          appendFileSync(file, suffix + appends[1]!);
+          expectedFile = original + suffix + appends[1]!;
+          expectedNew = "A second append";
+        } else {
+          const restored = change === "truncate and rewrite" ? row(3, changed) : latest;
+          appendFileSync(file, encode(restored) + suffix);
+          expectedFile = encode(first, restored) + suffix;
+          expectedNew = "Newly appended";
+        }
+      };
+      if (fastCut) truncate();
+      if (previewCut) afterSecondDelta = truncate;
+      io.witness = {
+        file,
+        opened: () => {
+          opens++;
+          if (descriptorCut && opens === 1) truncate();
+        },
+        descriptor: (sample) => {
+          if (descriptorCut) captureCut(sample);
+        },
+        read: (handle, position, length, bytesRead) => {
+          handles.add(handle);
+          if (position !== 0 || length < originalSize) return;
+          reads.push(bytesRead);
+          if (reads.length === 1) {
+            if (finalCut) {
+              truncate();
+              expectedFile = encode(first);
+              expectedNew = text.text;
+            }
+            if (change === "move and restore the path") renameSync(file, moved);
+            if (change === "rewrite opening during append")
+              writeFileSync(file, encode(row(2, changed), latest) + suffix);
+            if (equalLengthChange) writeFileSync(file, encode(first, row(3, changed)));
+          }
+          const appendCount =
+            change === "append twice at the end"
+              ? 2
+              : change === "exhaust the growth budget"
+                ? 3
+                : 1;
+          const appendThroughRead =
+            change.startsWith("append") && change !== "append before" && change !== "append after";
+          if ((appendThroughRead || overflow || innerCut) && reads.length <= appendCount)
+            append(appends[reads.length - 1]!);
+          if (overflow && innerAppend && bytesRead === grownTwice) append(appends[2]!);
+        },
+        path: (sample) => {
+          const size = sample !== undefined ? Number(sample.size) : undefined;
+          samples.push(size);
+          if (!descriptorCut) captureCut(sample);
+          if (size === grown && ++middle === 2 && (innerAppend || innerCut)) {
+            if (innerAppend) append(appends[1]!);
+            else truncate();
+          }
+          if (sample === undefined && change === "move and restore the path") {
+            seenMissing = true;
+            renameSync(moved, file);
+          }
+        },
+      };
       const snapshot = runner.snapshot();
       await runner.approve(requestId, snapshot.turnId, "deny", snapshot.revision);
       const liveIdentity = await secondDelta.promise;
-      if (during)
-        expect(witness).toEqual([0, Buffer.byteLength(original), Buffer.byteLength(original)]);
-      if (change === "append after") append();
+      if (previewCut) await preview.promise;
+      io.witness = undefined;
 
-      const rotation = change === "replace opening" || change === "rewrite opening during append";
+      const truncated = finalCut || fastCut || innerCut || previewCut || descriptorCut;
+      if (truncated) {
+        expect(cutSample, JSON.stringify({ reads, samples })).toMatchObject({
+          ino: before.ino,
+          size: BigInt(short),
+        });
+        expect(readFileSync(file, "utf8")).toBe(expectedFile);
+      }
+      if (change === "move and restore the path") expect(seenMissing).toBe(true);
+      if (change === "append during" || change === "rewrite opening during append")
+        expect(reads[0]).toBe(originalSize);
+      if (equalLengthChange) {
+        expect(reads).toEqual([originalSize]);
+        const current = lstatSync(file, { bigint: true });
+        expect(current.ino).toBe(before.ino);
+        expect(current.size).toBe(before.size);
+        expect(current.ctimeNs).not.toBe(before.ctimeNs);
+      }
+      if (change.startsWith("append twice") || overflow) {
+        expect(reads[0]).toBe(originalSize);
+        if (innerAppend) expect(samples).toContain(grownTwice);
+        if (overflow) {
+          expect.soft(reads.length).toBeLessThanOrEqual(3);
+          expect.soft(samples).toContain(Buffer.byteLength(original + appends.join("")));
+        } else {
+          expect.soft(reads.at(-1)).toBe(grownTwice);
+        }
+        expect(readFileSync(file, "utf8")).toBe(expectedFile);
+        expect(handles.size).toBe(1);
+        expect(opens).toBe(1);
+      }
+
+      if (change === "append after") append();
+      if (change === "append twice at the end" || change === "append twice across the inner check")
+        expectedNew = "A second append";
+      if (overflow) expectedNew = "A third append";
+      const rotation =
+        change === "replace opening" ||
+        change === "rewrite opening during append" ||
+        change === "move and restore the path" ||
+        truncated;
+      const replacedLater = change === "replace later row" || equalLengthChange;
+      if (fastCut || innerCut)
+        await expect
+          .soft(read(initial.next_cursor))
+          .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
       const refreshed = await read();
-      expect.soft(liveIdentity).toEqual(rotation ? null : initial.events[0]?.block_identity);
+      expect
+        .soft(liveIdentity, JSON.stringify({ reads, samples }))
+        .toEqual(
+          (rotation && !previewCut) || failedAttempt ? null : initial.events[0]?.block_identity,
+        );
       expect.soft(refreshed.block_source_scope === initial.block_source_scope).toBe(!rotation);
-      if (change.startsWith("append")) {
-        expect(refreshed.events[0]?.content).toBe("Newly appended");
-        await expect(read(initial.next_cursor)).resolves.toMatchObject({
+      if (replacedLater) expect.soft(refreshed.events[0]?.content).toBe(changed);
+      if (truncated) expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
+      if (rotation || replacedLater) {
+        await expect
+          .soft(read(initial.next_cursor))
+          .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+      } else {
+        expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
+        await expect.soft(read(initial.next_cursor)).resolves.toMatchObject({
           events: [expect.objectContaining({ id: uuid(2), content: text.text })],
           block_source_scope: initial.block_source_scope,
         });
-      } else {
-        await expect(read(initial.next_cursor)).rejects.toThrow(
-          REMOTE_ERROR_CODES.transcriptCursorStale,
-        );
       }
+      if (failedAttempt) {
+        await waitingAgain.promise;
+        const running = runner.snapshot();
+        await runner.approve(retryId, running.turnId, "deny", running.revision);
+        expect(await thirdDelta.promise).toBeNull();
+      }
+      expect
+        .soft(await preview.promise)
+        .toEqual(rotation || failedAttempt ? null : initial.events[0]?.block_identity);
     } finally {
-      io.afterRead = undefined;
-      await runner.shutdown();
-      readers.close();
-      commands.close();
-      store.close();
+      io.witness = undefined;
+      try {
+        await runner.shutdown();
+      } finally {
+        readers.close();
+        commands.close();
+        store.close();
+      }
     }
   },
   15_000,
@@ -1002,17 +1206,17 @@ it("rejects an older cursor when an append follows a change to its original pref
 });
 
 it.each([
-  { eviction: "reader", appended: false, sourceEvicted: false },
-  { eviction: "reader after a verified append", appended: true, sourceEvicted: false },
-  { eviction: "reader and source proof", appended: false, sourceEvicted: true },
+  { eviction: "reader", appended: false, sourcePressure: false },
+  { eviction: "reader after a verified append", appended: true, sourcePressure: false },
+  { eviction: "reader and source capacity pressure", appended: false, sourcePressure: true },
   {
-    eviction: "reader and source proof after a verified append",
+    eviction: "reader and source capacity pressure after a verified append",
     appended: true,
-    sourceEvicted: true,
+    sourcePressure: true,
   },
 ])(
   "keeps the verified scope and expanded pages after cache eviction: $eviction",
-  async ({ appended, sourceEvicted }) => {
+  async ({ appended, sourcePressure }) => {
     const rows = [assistant(uuid(2), text, 0), assistant(uuid(3), text, 1)];
     const { dir, file, paging, read } = setup(rows);
     const original = await read();
@@ -1044,20 +1248,23 @@ it.each([
     const proof = await paging.claudeBlocks.prove("fixture");
     expect(proof?.scope).toBe(head.block_source_scope);
 
-    // Opening 128 distinct files evicts the target from the reader's version cache.
+    // Reader and source caches may retire unpinned entries while this ticket is current.
     for (let index = 0; index < 128; index++) {
       const other = join(dir, `evict-${index}.jsonl`);
       writeFileSync(other, "{}\n");
-      if (sourceEvicted) {
+      if (sourcePressure) {
         await read(`other-${index}`, other);
       } else {
         const reader = await openSessionLog(other);
         await reader.close();
       }
     }
-    if (!sourceEvicted)
-      expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(head.block_source_scope);
-    else expect(proof?.isCurrent()).toBe(false);
+    expect(proof?.isCurrent()).toBe(true);
+    expect(await proof?.revalidate()).toBe(true);
+    await expect(read("fixture", file, 1, head.next_cursor)).resolves.toMatchObject({
+      events: earlier.events,
+      block_source_scope: head.block_source_scope,
+    });
     const refreshed = await read("fixture", file, 1);
     expect(refreshed.block_source_scope).toBe(head.block_source_scope);
     expect(proof?.isCurrent()).toBe(true);
@@ -1087,6 +1294,27 @@ it.each([
     });
   },
 );
+
+it("keeps the old proof retired when an evicted source without a ticket is read again", async () => {
+  const { dir, file, paging, read } = setup([assistant(uuid(2), text, 0)]);
+  const head = await read();
+  expect(head.next_cursor).toBeNull();
+  const proof = await paging.claudeBlocks.prove("fixture");
+  expect(proof?.scope).toBe(head.block_source_scope);
+  expect(proof?.isCurrent()).toBe(true);
+
+  for (let index = 0; index < 128; index++) {
+    const other = join(dir, `evict-source-${index}.jsonl`);
+    writeFileSync(other, "{}\n");
+    expect((await read(`other-${index}`, other)).next_cursor).toBeNull();
+  }
+  expect(proof?.isCurrent()).toBe(false);
+  const current = await read("fixture", file);
+  expect(current.events[0]?.content).toBe(text.text);
+  expect(current.block_source_scope).not.toBe(head.block_source_scope);
+  expect(await proof?.revalidate()).toBe(false);
+  expect((await paging.claudeBlocks.prove("fixture"))?.scope).toBe(current.block_source_scope);
+});
 
 it("replaces only the text preview named by a verified singleton block position", async () => {
   const first = assistant(uuid(2), { ...text, text: "Same prefix for block one" }, 1);

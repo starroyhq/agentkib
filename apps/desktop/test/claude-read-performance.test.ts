@@ -16,6 +16,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +25,9 @@ const io = vi.hoisted(() => ({
   files: new Map<number, string>(),
   bytes: new Map<string, number>(),
   headers: new Map<string, number>(),
+  pageProbe: undefined as
+    | { file: string; afterRead: (position: number, bytes: number) => void }
+    | undefined,
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -60,12 +64,31 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      const read = handle.read.bind(handle);
+      handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const result = await read(buffer, offset, length, position);
+        const probe = io.pageProbe;
+        if (probe?.file === args[0]) probe.afterRead(position, result.bytesRead);
+        return result;
+      }) as FileHandle["read"];
+      return handle;
+    },
+  };
+});
+
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/claude-sessions";
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
+import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 
@@ -74,6 +97,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   io.bytes.clear();
   io.headers.clear();
+  io.pageProbe = undefined;
   vi.restoreAllMocks();
 });
 
@@ -365,6 +389,87 @@ async function legacyNativeObservation(f: Awaited<ReturnType<typeof fixture>>) {
   expect(f.sessions.verifiedClaudeControlTarget(native.native_ref, workspace)).toBe(file);
   return hash.digest("hex");
 }
+
+it.each([
+  { warm: false, growing: false },
+  { warm: false, growing: true },
+  { warm: true, growing: false },
+  { warm: true, growing: true },
+])(
+  "keeps Claude first-screen file reads within budget (warm=$warm, growing=$growing)",
+  async ({ warm, growing }) => {
+    const f = await fixture();
+    const kib = 1024;
+    const metadata =
+      JSON.stringify({
+        type: "file-history-snapshot",
+        messageId: randomUUID(),
+        snapshot: {
+          trackedFileBackups: { "synthetic.txt": { backupFileName: "x".repeat(64 * kib) } },
+        },
+        isSnapshotUpdate: false,
+      }) + "\n";
+    const earlier = f.message("Synthetic earlier input");
+    const later = f.message("Synthetic latest input");
+    const reply = f.message("Synthetic latest reply", "assistant");
+    writeFileSync(
+      f.file,
+      f.head + metadata.repeat(52) + earlier + metadata.repeat(76) + later + reply,
+    );
+
+    const appendMetadata = () =>
+      appendFileSync(
+        f.file,
+        JSON.stringify({ type: "mode", mode: "normal", sessionId: f.nativeId }) + "\n",
+      );
+    if (warm) {
+      const log = await openSessionLog(f.file);
+      try {
+        await log.read(Buffer.alloc(kib), 0, kib, 0);
+        await log.read(Buffer.alloc(kib), 0, kib, Number(log.opened.size) - kib);
+      } finally {
+        await log.close();
+      }
+      if (growing) appendMetadata();
+    }
+
+    // Observe the file reads made by paging, including the open and inherited
+    // byte witnesses. The separate synchronous catalog scan has its own limit.
+    let actualBytes = 0;
+    let openingReads = 0;
+    let appends = 0;
+    io.pageProbe = {
+      file: f.file,
+      afterRead(position, bytes) {
+        actualBytes += bytes;
+        if (position !== 0 || bytes !== 16 * kib) return;
+        openingReads++;
+        if (growing && appends < 3) {
+          appendMetadata();
+          appends++;
+        }
+      },
+    };
+    const read = (cursor: string | null) =>
+      f.sessions.eventsForNative("claude-code", f.nativeId, f.workspace, cursor, 20);
+    const first = await read(null).finally(() => {
+      io.pageProbe = undefined;
+    });
+    expect(appends).toBe(growing ? 3 : 0);
+    expect(openingReads).toBe(growing ? 4 : 1);
+    expect(first.events.map(({ content }) => content)).toContain("Synthetic latest reply");
+    expect(first.warnings).toContain("TRANSCRIPT_SCAN_BUDGET");
+    expect(first.block_source_scope).toEqual(expect.any(String));
+    expect(first.next_cursor).toEqual(expect.any(String));
+    expect(
+      actualBytes,
+      "all target FileHandle bytes for one logical first page",
+    ).toBeLessThanOrEqual(4 * 1024 ** 2);
+    const older = await read(first.next_cursor);
+    expect(older.events.map(({ content }) => content)).toContain("Synthetic earlier input");
+    expect(older.block_source_scope).toBe(first.block_source_scope);
+  },
+);
 
 describe("Claude read observation cost and identity boundaries", () => {
   it.skipIf(process.platform === "win32")(

@@ -8,6 +8,7 @@ const MAX_CACHED_LOGS = 8;
 const LOG_IDLE_MS = 1_000;
 const MAX_LOG_BLOCKS = (4 * 1024 * 1024) / SESSION_LOG_BLOCK_BYTES;
 const APPEND_PROBE_BYTES = 1024;
+export const SESSION_LOG_APPEND_PROBE_BUDGET = 2 * APPEND_PROBE_BYTES;
 
 type Block = { position: number; bytes: Buffer };
 /** The generation object belongs to an open descriptor; its metadata stamp can recur. */
@@ -22,10 +23,22 @@ type Version = {
   last?: Block;
 };
 
+export type SessionLogObserver = {
+  sample(
+    location: "path" | "open" | "descriptor",
+    read: () => Promise<BigIntStats>,
+  ): Promise<BigIntStats>;
+  assertCurrent(): void;
+};
+
+type GenerationObservation = { generation: SessionLogGeneration; observed: BigIntStats };
+
 export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
   generation(): Promise<SessionLogGeneration>;
   currentGeneration(): Promise<SessionLogGeneration | undefined>;
+  observeGeneration(): Promise<GenerationObservation | undefined>;
+  pathStat(): Promise<BigIntStats>;
   stat(): Promise<Stats>;
   stat(options: { bigint: true }): Promise<BigIntStats>;
   read(
@@ -81,6 +94,12 @@ export function* fingerprintSessionLog(
   return hash.digest("hex");
 }
 
+export function sameSessionLogSource(first: BigIntStats, next: BigIntStats): boolean {
+  return (
+    sessionLogIdentity(first) === sessionLogIdentity(next) && first.birthtimeNs === next.birthtimeNs
+  );
+}
+
 function sameVersion(first: BigIntStats, next: BigIntStats): boolean {
   return (
     first.birthtimeNs === next.birthtimeNs &&
@@ -90,17 +109,24 @@ function sameVersion(first: BigIntStats, next: BigIntStats): boolean {
   );
 }
 
-async function logStat(file: string): Promise<BigIntStats> {
-  const info = await lstat(file, { bigint: true });
-  if (!info.isFile() || isReparseOrSymlink(file, info)) throw new Error("unsafe transcript source");
-  return info;
+export function sameSessionLogVersion(first: BigIntStats, next: BigIntStats): boolean {
+  return sameSessionLogSource(first, next) && sameVersion(first, next);
+}
+
+export class UnsafeSessionLogPath extends Error {}
+
+async function logStat(file: string, observer?: SessionLogObserver): Promise<BigIntStats> {
+  const read = async () => {
+    const info = await lstat(file, { bigint: true });
+    if (!info.isFile() || isReparseOrSymlink(file, info))
+      throw new UnsafeSessionLogPath("unsafe transcript source");
+    return info;
+  };
+  return observer ? observer.sample("path", read) : read();
 }
 
 export async function isSessionLogVersion(file: string, version: BigIntStats): Promise<boolean> {
-  const current = await logStat(file);
-  return (
-    sessionLogIdentity(current) === sessionLogIdentity(version) && sameVersion(current, version)
-  );
+  return sameSessionLogVersion(version, await logStat(file));
 }
 
 async function readBytes(fd: FileHandle, position: number, length: number): Promise<Buffer> {
@@ -131,7 +157,16 @@ class SessionLog {
     return this.#version?.generation === generation && sameVersion(generation.stat, stat);
   }
 
-  async acquire(file: string): Promise<SessionLogSnapshot> {
+  invalidateVersion(): void {
+    this.#version?.blocks.clear();
+    this.#version = undefined;
+  }
+
+  async acquire(
+    file: string,
+    info: BigIntStats,
+    observer?: SessionLogObserver,
+  ): Promise<SessionLogSnapshot> {
     clearTimeout(this.#idle);
     this.users++;
     let released = false;
@@ -143,12 +178,32 @@ class SessionLog {
       this.#idle = setTimeout(() => void this.dropCache(), LOG_IDLE_MS).unref();
     };
     try {
-      const fd = await (this.#fd ??= open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)));
-      const opened = await fd.stat({ bigint: true });
-      if (!opened.isFile() || sessionLogIdentity(opened) !== this.id)
+      const handle = () =>
+        (this.#fd ??= open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)));
+      const opening = async () => (await handle()).stat({ bigint: true });
+      const opened = await (observer ? observer.sample("open", opening) : opening());
+      const fd = await handle();
+      const descriptorStat = () => {
+        const take = () => fd.stat({ bigint: true });
+        return observer ? observer.sample("descriptor", take) : take();
+      };
+      const pathStat = () => logStat(file, observer);
+      observer?.assertCurrent();
+      if (!opened.isFile() || !sameSessionLogSource(info, opened))
         throw new Error("transcript replaced while opening");
       const version = this.#select(fd, opened);
-      const stat = (options?: { bigint: true }) => (options ? fd.stat(options) : fd.stat());
+      const stat = (options?: { bigint: true }) => (options ? descriptorStat() : fd.stat());
+      const observeGeneration = async () => {
+        await version.ready;
+        const current = await pathStat();
+        observer?.assertCurrent();
+        if (!sameSessionLogSource(opened, current)) return;
+        const selected = this.#select(fd, current);
+        await selected.ready;
+        // Keep the actual post-probe sample, even when it differs.
+        const observed = selected === version ? current : await pathStat();
+        return { generation: selected.generation, observed };
+      };
       return {
         opened,
         generation: async () => {
@@ -156,15 +211,12 @@ class SessionLog {
           return version.generation;
         },
         currentGeneration: async () => {
-          // An append witness reads from the descriptor. Check the path after it completes.
-          await version.ready;
-          const current = await logStat(file);
-          if (sessionLogIdentity(current) !== this.id) return;
-          const selected = this.#select(fd, current);
-          await selected.ready;
-          if (selected !== version && !(await isSessionLogVersion(file, current))) return;
-          return selected.generation;
+          const result = await observeGeneration();
+          if (result && sameSessionLogVersion(result.generation.stat, result.observed))
+            return result.generation;
         },
+        observeGeneration,
+        pathStat,
         stat: stat as SessionLogSnapshot["stat"],
         read: async (buffer, offset, length, position) => {
           if (released) throw new Error("transcript read after close");
@@ -310,22 +362,36 @@ const active = new Map<string, SessionLog>();
 const cached = new Map<string, SessionLog>();
 const sessionLogCacheKey = (file: string, identity: string) => JSON.stringify([file, identity]);
 
-/** A path stat can confirm continuity only while the descriptor that witnessed it is open. */
-export async function isOpenSessionLogGeneration(
-  file: string,
-  generation: SessionLogGeneration,
-): Promise<boolean> {
-  const stat = await logStat(file);
-  if (!stat.ino) return false;
-  const reader = active.get(sessionLogCacheKey(file, sessionLogIdentity(stat)));
-  return reader?.matchesGeneration(generation, stat) ?? false;
+function canShareSessionLog(stat: BigIntStats): boolean {
+  // Compatibility: Without an inode each reader needs its own descriptor.
+  return stat.ino !== 0n;
 }
 
-export async function openSessionLog(file: string): Promise<SessionLogSnapshot> {
-  const info = await logStat(file);
+export function invalidateSessionLogVersion(file: string, stat: BigIntStats): void {
+  active.get(sessionLogCacheKey(file, sessionLogIdentity(stat)))?.invalidateVersion();
+}
+
+/** A path stat can confirm continuity only while the descriptor that witnessed it is open. */
+export async function observeOpenSessionLogGeneration(
+  file: string,
+  generation: SessionLogGeneration,
+  observer: SessionLogObserver,
+): Promise<BigIntStats | undefined> {
+  const stat = await logStat(file, observer);
+  if (!canShareSessionLog(stat)) return;
+  const reader = active.get(sessionLogCacheKey(file, sessionLogIdentity(stat)));
+  if (reader?.matchesGeneration(generation, stat) && sameSessionLogSource(stat, generation.stat))
+    return stat;
+}
+
+export async function openSessionLog(
+  file: string,
+  observer?: SessionLogObserver,
+): Promise<SessionLogSnapshot> {
+  const info = await logStat(file, observer);
+  observer?.assertCurrent();
   const id = sessionLogIdentity(info);
-  // Compatibility: Without an inode each reader needs its own descriptor.
-  if (!info.ino) return new SessionLog(id).acquire(file);
+  if (!canShareSessionLog(info)) return new SessionLog(id).acquire(file, info, observer);
   const key = sessionLogCacheKey(file, id);
   const reader = active.get(key) ?? new SessionLog(id, key);
   active.set(key, reader);
@@ -333,5 +399,5 @@ export async function openSessionLog(file: string): Promise<SessionLogSnapshot> 
   if (cached.size >= MAX_CACHED_LOGS) void cached.values().next().value!.dropCache();
   reader.cached = true;
   cached.set(key, reader);
-  return reader.acquire(file);
+  return reader.acquire(file, info, observer);
 }

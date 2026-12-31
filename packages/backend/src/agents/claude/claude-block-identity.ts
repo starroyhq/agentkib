@@ -1,24 +1,34 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import {
-  isOpenSessionLogGeneration,
-  isSessionLogVersion,
+  observeOpenSessionLogGeneration,
   openSessionLog,
-  sessionLogIdentity,
+  sameSessionLogVersion,
+  SESSION_LOG_APPEND_PROBE_BUDGET,
   type SessionLogGeneration,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
+import {
+  ClaudeLogContinuity,
+  staleClaudeLog,
+  type ClaudeLogProof,
+  type ClaudeLogRead,
+  type ClaudeOpeningRecord,
+} from "./claude-log-continuity";
 import { frameOrigin, isClaudeToolItemId } from "./claude-frame-policy";
 import type { JsonObject } from "./claude-managed-io";
 
+export type { ClaudeLogProof, ClaudeLogRead } from "./claude-log-continuity";
+
 const secret = randomBytes(32);
-const MAX_BLOCK_SOURCES = 128;
 const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
 const MAX_SCOPE_VERIFICATION_ATTEMPTS = 3;
 // One opening witness in prepare(), then at most one per verification attempt.
-export const CLAUDE_SCOPE_READ_BUDGET =
-  (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_SOURCE_HEAD_BYTES;
+const CLAUDE_SCOPE_READ_BUDGET = (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_SOURCE_HEAD_BYTES;
+const CLAUDE_APPEND_PROBE_BUDGET =
+  (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * SESSION_LOG_APPEND_PROBE_BUDGET;
+export const CLAUDE_TRANSCRIPT_READ_BUDGET = CLAUDE_SCOPE_READ_BUDGET + CLAUDE_APPEND_PROBE_BUDGET;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)
@@ -90,15 +100,7 @@ export function nativeClaudeBlockIdentity(
     return claudeBlockIdentity(source.scope, row.message.id, row.apiBlockIndex, kind);
 }
 
-type ObservedSource = ClaudeBlockSource & {
-  key: string;
-  file: string;
-  generation: SessionLogGeneration;
-  nativeScope: string;
-  namespace: string;
-  request: number;
-  invalidated?: true;
-};
+type PreparedSource = { source: ClaudeBlockSource; witness: ClaudeLogProof };
 
 export type ClaudeBlockScopeProof = {
   scope: string;
@@ -109,197 +111,135 @@ export type ClaudeBlockScopeProof = {
 async function nativeSource(
   log: SessionLogSnapshot,
   stat: BigIntStats,
-  key: string,
-  namespace: string,
-) {
+): Promise<ClaudeOpeningRecord | undefined> {
   const size = Math.min(Number(stat.size), CLAUDE_SOURCE_HEAD_BYTES);
   const buffer = Buffer.allocUnsafe(size);
   let filled = 0;
   while (filled < size) {
     const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled);
-    if (!bytesRead) break;
+    if (!bytesRead) return;
     filled += bytesRead;
   }
-  const bytes = buffer.subarray(0, filled);
   let start = 0;
-  let first: Buffer | undefined;
-  for (let end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
-    const row = bytes.subarray(start, end);
-    if (row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13)) {
-      first = row;
-      break;
-    }
+  for (let end = buffer.indexOf(10, start); end >= 0; end = buffer.indexOf(10, start)) {
+    const row = buffer.subarray(start, end);
+    if (row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13))
+      return { fingerprint: createHash("sha256").update(row).digest("hex") };
     start = end + 1;
   }
-  // The physical identity and first complete record are immutable across normal appends.
-  // An incomplete or oversized opening record can still identify a physical replacement.
-  const head = first ? createHash("sha256").update(first).digest("hex") : "record-unavailable";
-  return {
-    nativeScope: sign(
-      "claude-main",
-      key,
-      namespace,
-      sessionLogIdentity(stat),
-      String(stat.birthtimeNs),
-      head,
-    ),
-    ...(first ? {} : { recordUnverified: true as const }),
-  };
+  return { fingerprint: "record-unavailable", recordUnverified: true };
 }
 
-/** Scope proofs come from a normal history read. The runner only reopens a known file. */
+/** Only normal history reads establish a lineage. The runner reopens an already known one. */
 export class ClaudeBlockSources {
-  #namespace = randomUUID();
-  #nextRequest = 0;
-  #sources = new Map<string, ObservedSource>();
+  #continuity = new ClaudeLogContinuity();
 
   clear(): void {
-    this.#namespace = randomUUID();
-    this.#sources.clear();
+    this.#continuity.clear();
+  }
+
+  begin(key: string, file: string, firstPage: boolean): ClaudeLogRead {
+    return this.#continuity.start(key, file, firstPage);
   }
 
   async prepare(
-    key: string,
+    read: ClaudeLogRead,
     nativeId: string,
-    file: string,
     log: SessionLogSnapshot,
-  ): Promise<ObservedSource> {
-    const namespace = this.#namespace;
-    const request = ++this.#nextRequest;
+  ): Promise<PreparedSource> {
     const generation = await log.generation();
-    const cached = this.#sources.get(key);
-    const { nativeScope, recordUnverified } =
-      cached?.generation === generation
-        ? cached
-        : await nativeSource(log, generation.stat, key, namespace);
-    const previous = this.#sources.get(key);
-    let scope = nativeScope;
-    if (previous?.nativeScope === nativeScope) {
-      const shortened = generation.stat.size < previous.generation.stat.size;
-      // A witnessed in-place truncation or failed proof retires the existing display scope.
-      scope =
-        shortened || previous.invalidated
-          ? sign("claude-discontinuity", nativeScope, generation.fileVersion, previous.scope)
-          : previous.scope;
+    const opening = read.proved(generation)
+      ? read.opening
+      : await nativeSource(log, generation.stat);
+    if (!opening) {
+      await log.pathStat();
+      read.uncertain();
+      throw staleClaudeLog();
     }
+    read.observeOpening(opening, true);
     return {
-      key,
-      nativeId: nativeId.toLowerCase(),
-      file,
-      generation,
-      namespace,
-      request,
-      nativeScope,
-      recordUnverified,
-      scope,
+      source: {
+        nativeId: nativeId.toLowerCase(),
+        scope: read.scope,
+        recordUnverified: opening.recordUnverified,
+      },
+      witness: read.candidate(generation, log.opened),
     };
   }
 
-  remember(source: ObservedSource): boolean {
-    const previous = this.#sources.get(source.key);
-    if (
-      source.invalidated ||
-      source.namespace !== this.#namespace ||
-      (previous?.invalidated && previous.scope === source.scope)
-    )
-      return false;
-    if (previous && previous.request > source.request) return previous.scope === source.scope;
-    this.#sources.delete(source.key);
-    this.#sources.set(source.key, source);
-    if (this.#sources.size > MAX_BLOCK_SOURCES)
-      this.#sources.delete(this.#sources.keys().next().value!);
-    return true;
-  }
-
-  onOpenFailure(key: string, file: string): () => void {
-    const source = this.#sources.get(key);
-    return () => {
-      if (source?.file === file) this.withdraw(source);
-    };
-  }
-
-  async verify(source: ObservedSource, log: SessionLogSnapshot): Promise<boolean> {
+  async verify(
+    read: ClaudeLogRead,
+    log: SessionLogSnapshot,
+    prepared?: ClaudeLogProof,
+  ): Promise<ClaudeLogProof | undefined> {
     try {
-      let previous: BigIntStats | undefined;
       for (let attempt = 0; attempt < MAX_SCOPE_VERIFICATION_ATTEMPTS; attempt++) {
-        const current = await log.currentGeneration();
-        if (!current || current.stat.size < source.generation.stat.size) break;
+        const version = await log.observeGeneration();
+        if (!version) break;
+        const { generation, observed } = version;
+        if (observed.size > generation.stat.size) continue;
+        if (!sameSessionLogVersion(generation.stat, observed)) break;
         if (
-          previous &&
-          (current.stat.size <= previous.size ||
-            current.stat.birthtimeNs !== previous.birthtimeNs ||
-            sessionLogIdentity(current.stat) !== sessionLogIdentity(previous))
+          read.proved(generation) ||
+          (prepared?.generation === generation && read.usable(prepared))
         )
-          break;
+          return read.candidate(generation, observed);
 
-        if (previous || current !== source.generation) {
-          const { nativeScope } = await nativeSource(
-            log,
-            current.stat,
-            source.key,
-            source.namespace,
-          );
-          if (nativeScope !== source.nativeScope) break;
-          // A writer may have appended while we read the opening record. Only growth
-          // of the same source gets another witness, on this same descriptor.
-          if (!(await isSessionLogVersion(source.file, current.stat))) {
-            previous = current.stat;
-            continue;
-          }
-        }
-
-        source.generation = current;
-        return true;
+        const opening = await nativeSource(log, generation.stat);
+        if (opening) read.observeOpening(opening);
+        const current = await log.pathStat();
+        if (!opening) break;
+        if (current.size > generation.stat.size) continue;
+        if (!sameSessionLogVersion(generation.stat, current)) break;
+        return read.candidate(generation, current);
       }
     } catch {
-      // Missing or changing history withdraws the last proof of this source.
+      // The observer already recorded any conclusive interruption at the point of sampling.
     }
-    this.withdraw(source);
-    return false;
-  }
-
-  withdraw(source: ObservedSource): void {
-    source.invalidated = true;
-    const current = this.#sources.get(source.key);
-    if (current?.scope === source.scope) current.invalidated = true;
+    read.uncertain();
   }
 
   async prove(key: string): Promise<ClaudeBlockScopeProof | undefined> {
-    const source = this.#sources.get(key);
-    if (!source || source.invalidated || source.recordUnverified) return;
-    const isCurrent = () => {
-      const current = this.#sources.get(key);
-      return !source.invalidated && current?.scope === source.scope && !current.invalidated;
-    };
-    const readGeneration = async () => {
+    const source = this.#continuity.live(key);
+    if (!source) return;
+    const check = async (generation?: SessionLogGeneration) => {
+      const read = source.reopen();
       try {
-        const log = await openSessionLog(source.file);
-        try {
-          const current = this.#sources.get(key);
-          if (current && isCurrent() && (await this.verify(current, log)) && isCurrent())
-            return current.generation;
-        } finally {
-          await log.close();
+        let proof: ClaudeLogProof | undefined;
+        if (generation) {
+          const current = await observeOpenSessionLogGeneration(read.file, generation, read);
+          if (current && read.proved(generation)) proof = read.candidate(generation, current);
         }
+        if (!proof) {
+          const log = await openSessionLog(read.file, read);
+          try {
+            proof = await this.verify(read, log);
+          } finally {
+            await log.close();
+          }
+        }
+        if (proof && read.publish(proof)) return { read, proof };
       } catch {
-        this.withdraw(source);
+        read.uncertain();
+      } finally {
+        read.release();
       }
     };
-    let generation = await readGeneration();
-    if (!generation) return;
+    let last = await check();
+    if (!last) return;
+    let refused = false;
     return {
-      scope: source.scope,
-      isCurrent,
+      scope: source.lineage.scope,
+      isCurrent: () => {
+        if (!last?.read.usable(last.proof)) refused = true;
+        return !refused;
+      },
       revalidate: async () => {
-        if (!isCurrent()) return false;
-        try {
-          if (!generation || !(await isOpenSessionLogGeneration(source.file, generation)))
-            generation = await readGeneration();
-        } catch {
-          this.withdraw(source);
-          return false;
-        }
-        return !!generation && isCurrent();
+        if (refused || !last?.read.current()) return false;
+        const next = await check(last.proof.generation);
+        if (!next || !next.read.usable(next.proof)) refused = true;
+        else last = next;
+        return !refused;
       },
     };
   }

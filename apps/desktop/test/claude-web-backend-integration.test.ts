@@ -433,7 +433,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
     let useRuntimeHistoryErrors = false;
-    let useRuntimeSessionHistory = false;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -517,8 +516,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         runtimeRequest: async (params) => {
           const request = params as Record<string, unknown>;
           if (request.operation === "send") await sendAdmissionGate?.(request);
-          if (useRuntimeSessionHistory && request.operation === "events")
-            return rpc(RUNTIME_METHODS.sessionRequest, { host: { request } });
           const result = await rpc("web.request", params);
           return useExactSendProof && request.operation === "live"
             ? { ...result, sendAdmissionVersion: undefined }
@@ -703,7 +700,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       beforeDeleteRequest = undefined;
       useExactSendProof = false;
       useRuntimeHistoryErrors = false;
-      useRuntimeSessionHistory = false;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
       const commandRun = Commands.prototype.run;
@@ -3112,6 +3108,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     it.each(["removed", "corrupt", "rebound"] as const)(
       "delivers the reason for %s Claude history through desktop RPC and paired HTTP",
       async (failure) => {
+        await service.dispose();
+        await startService(true);
+        // The desktop transport reconstructs RpcFault as RuntimeRequestError.
+        useRuntimeHistoryErrors = true;
         const { sessionId, nativeId, transcript, terminalTurn } = await terminalSession();
         const url = `/events?sessionId=${sessionId}`;
         expect((await http(url)).body.events.length).toBeGreaterThan(0);
@@ -3130,9 +3130,6 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           params: { sessionId },
         });
         expect(desktop.error?.data).toMatchObject({ detail: reason });
-        // The desktop transport reconstructs RpcFault as RuntimeRequestError.
-        useRuntimeHistoryErrors = true;
-        useRuntimeSessionHistory = true;
         expect(await http(url)).toMatchObject({ status: 500, body: { reason } });
         expect(nativeUserInputs()).toEqual([]);
       },

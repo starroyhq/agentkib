@@ -1,5 +1,14 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "../orchestration-registry";
+import { serialQueueExecutionModes } from "../sessions/serial-queue-requests";
+
+export function usesStrictPrivateRuntime(agent: Lane["agent"]): boolean {
+  if (agent === undefined || !(agent in serialQueueExecutionModes)) return false;
+  return (
+    serialQueueExecutionModes[agent as keyof typeof serialQueueExecutionModes] ===
+    serialQueueExecutionModes.antigravity
+  );
+}
 
 /** Admission identity carried by a production worker_send before dispatch is registered. */
 export function assertWorkerDispatchRequest(
@@ -7,6 +16,7 @@ export function assertWorkerDispatchRequest(
   lead: Pick<Lead, "sessionId" | "deviceId">,
   lane: Pick<Lane, "id" | "sessionId" | "workspaceId">,
   currentRuntimeBootId: string,
+  compareRuntimeBoot = true,
 ): void {
   const required = [
     request.sessionId,
@@ -25,5 +35,6 @@ export function assertWorkerDispatchRequest(
     request.workspaceId !== lane.workspaceId
   )
     throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
-  if (request.runtimeBootId !== currentRuntimeBootId) throw new Error("stale-or-disabled-control");
+  if (compareRuntimeBoot && request.runtimeBootId !== currentRuntimeBootId)
+    throw new Error("stale-or-disabled-control");
 }

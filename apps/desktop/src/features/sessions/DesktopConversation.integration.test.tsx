@@ -53,6 +53,7 @@ function EmbeddedConversation(props: EmbeddedConversationProps) {
 }
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -792,6 +793,9 @@ describe("desktop embedded conversation", () => {
       return {
         bridge,
         patch,
+        setAgent(agent: "codex" | "claude-code") {
+          catalogRow = { ...catalogRow, agent };
+        },
         disconnect: () => act(() => unavailableListeners.forEach((listener) => listener())),
         controlChanged: () => controlListeners.forEach((listener) => listener(initial.sessionId)),
         changeAvailability(availability: "readable" | "metadata-only") {
@@ -2759,6 +2763,139 @@ describe("desktop embedded conversation", () => {
       );
     });
 
+    const toolbarStatus = () =>
+      document.querySelector<HTMLElement>("[data-session-window-status-slot]")!;
+    const toolbarTone = () =>
+      toolbarStatus()
+        .querySelector("[data-connection-tone]")
+        ?.getAttribute("data-connection-tone") ??
+      (toolbarStatus().querySelector("svg.motion-safe\\:animate-spin") ? "spinner" : "none");
+
+    it.each([
+      ["codex-managed", "awaiting-approval", "approval"],
+      ["codex-managed", "waiting-input", "question"],
+      ["claude-managed", "awaiting-approval", "approval"],
+      ["claude-managed", "waiting-input", "question"],
+      ["claude-follower", "awaiting-approval", "approval"],
+      ["claude-follower", "waiting-input", "question"],
+    ] as const)("marks %s %s without a details array", async (executionMode, status, label) => {
+      const { patch } = await open(
+        {
+          ...live(),
+          executionMode,
+          executionLocation: executionMode === "claude-follower" ? "terminal" : "agentkib",
+        },
+        "en-US",
+        false,
+        (fixture) => fixture.setAgent(executionMode === "codex-managed" ? "codex" : "claude-code"),
+      );
+      await act(async () => {});
+      expect(toolbarTone()).toBe("none");
+      patch({ revision: 2, status: "running", turnId: "turn", sendEnabled: false });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 3, status });
+      await waitFor(() => expect(toolbarTone()).toEqual("warning"));
+      expect(
+        within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"][label] }),
+      ).toBeVisible();
+      patch({ revision: 4, status: "running" });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 5, status: "idle", sendEnabled: true });
+      await waitFor(() => expect(toolbarStatus()).toBeEmptyDOMElement());
+    });
+
+    it("gives actionable waits priority over the current Codex compaction", async () => {
+      const { patch } = await open(
+        { ...live(), executionMode: "codex-managed", executionLocation: "agentkib" },
+        "en-US",
+        false,
+        (fixture) => fixture.setAgent("codex"),
+      );
+      await act(async () => {});
+      patch({ revision: 2, activity: "compacting" });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({
+        revision: 3,
+        turnId: "turn",
+        approvals: [
+          {
+            requestId: "approve",
+            turnId: "turn",
+            method: "item/commandExecution/requestApproval",
+            availableDecisions: ["allow", "deny"],
+            supported: true,
+          },
+        ],
+      });
+      await waitFor(() => expect(toolbarTone()).toBe("warning"));
+      expect(
+        within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"].approval }),
+      ).toBeVisible();
+      patch({
+        revision: 4,
+        questions: [
+          {
+            requestId: "question",
+            turnId: "turn",
+            supported: true,
+            questions: [
+              {
+                id: "question",
+                question: "Which fixture option?",
+                options: [{ label: "Option A" }],
+                multiSelect: false,
+                allowCustom: false,
+              },
+            ],
+          },
+        ],
+      });
+      await waitFor(() =>
+        expect(
+          within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"].question }),
+        ).toBeVisible(),
+      );
+      patch({ revision: 5, approvals: [], questions: [] });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 6, activity: null });
+      await waitFor(() => expect(toolbarStatus()).toBeEmptyDOMElement());
+    });
+
+    it.each([240, 300])("keeps the first capability read quiet for %s ms", async (duration) => {
+      vi.useFakeTimers();
+      const capabilities = deferred<void>();
+      const capabilityRead = vi.fn();
+      await act(async () => {
+        mountClaude({ ...live(), executionLocation: "agentkib" }, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              capabilityRead();
+              await capabilities.promise;
+            }
+            return original(path, body);
+          });
+        });
+      });
+      expect(capabilityRead).toHaveBeenCalled();
+      expect(screen.getByText("Existing Claude history")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(duration === 300 ? 299 : duration));
+      expect(toolbarTone()).toBe("none");
+      if (duration === 300) {
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(toolbarTone()).toBe("spinner");
+        const loading = within(toolbarStatus()).getByRole("button", {
+          name: webLayoutCopy["en-US"].verifying,
+        });
+        expect(loading.querySelector("svg")).toHaveClass("text-muted-foreground");
+      }
+      await act(async () => capabilities.resolve());
+      expect(toolbarStatus()).toBeEmptyDOMElement();
+      await act(async () => vi.advanceTimersByTimeAsync(300));
+      expect(toolbarStatus()).toBeEmptyDOMElement();
+    });
+
     it("connects the original Claude session without handoff and retains the draft after disconnect", async () => {
       const { bridge, patch } = await open({
         ...live(),
@@ -2854,6 +2991,9 @@ describe("desktop embedded conversation", () => {
       const dot = await screen.findByRole("button", { name: offline });
       await waitFor(() => expect(request).toHaveBeenCalledWith("access", undefined));
       expect(dot.closest("[data-session-window-status-slot]")).not.toBeNull();
+      expect(dot.querySelector('[data-connection-tone="error"]')).toHaveClass(
+        "bg-destructive-icon",
+      );
       expect(screen.queryByText(offline)).toBeNull();
       expect(screen.queryByText(words.error)).toBeNull();
       expect(screen.queryByRole("button", { name: words.retry })).toBeNull();

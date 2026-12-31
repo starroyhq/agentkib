@@ -287,6 +287,7 @@ function EmbeddedShell() {
       }}
     >
       <ConversationWindowTools
+        key={session.selected}
         filesOpen={filesOpen}
         onFilesOpenChange={setFilesOpen}
         onStatusInToolbarChange={setStatusInToolbar}

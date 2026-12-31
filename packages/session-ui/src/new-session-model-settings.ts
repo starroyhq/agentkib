@@ -14,7 +14,6 @@ const unavailable = { available: false };
 export function newSessionModelSettings(
   options: ManagedOptions | undefined,
   provider: SessionProviderCapabilities | undefined,
-  requirePrechecked = false,
 ): SessionSettings | undefined {
   if (!options?.available || !options.models?.length) return undefined;
   const reported = options.defaults?.model;
@@ -23,11 +22,13 @@ export function newSessionModelSettings(
       options.models.find((item) => item.resolvedModel === reported))
     : options.models.find((item) => item.isDefault);
   const evidence = options.defaults?.modelAvailability ?? candidate?.availability;
+  const requirePrechecked = provider?.models.modelDefault === false;
   const permitsDefault =
     evidence === undefined
       ? !requirePrechecked
       : evidence.available &&
         evidence.verification === "prechecked" &&
+        (!requirePrechecked || !!candidate) &&
         candidate?.availability?.available !== false;
   const defaults = {
     modelId: permitsDefault ? (candidate?.id ?? reported ?? undefined) : undefined,
@@ -98,11 +99,8 @@ export function useNewSessionModel({
     provider?.create.catalogScope === "host" ? null : workspaceId,
   ]);
   const settings = useMemo(
-    () =>
-      provider?.create.modelPicker
-        ? newSessionModelSettings(options, provider, agent === "codex")
-        : undefined,
-    [agent, options, provider],
+    () => (provider?.create.modelPicker ? newSessionModelSettings(options, provider) : undefined),
+    [options, provider],
   );
   const saved = draft?.scope === scope ? draft : undefined;
   const models = settings?.options.models ?? [];

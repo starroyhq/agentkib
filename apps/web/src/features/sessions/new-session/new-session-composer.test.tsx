@@ -1546,8 +1546,11 @@ describe("Web NewSessionComposer", () => {
       await screen.findByRole("button", { name: modelCopy.modelSettings });
       const stale = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5 * 60_000 + 1);
       try {
-        const refresh = Promise.withResolvers<ManagedOptions>();
-        client.managedOptions.mockReturnValueOnce(refresh.promise);
+        let finishRefresh!: (options: ManagedOptions) => void;
+        const refresh = new Promise<ManagedOptions>((resolve) => {
+          finishRefresh = resolve;
+        });
+        client.managedOptions.mockReturnValueOnce(refresh);
         view.unmount();
         render(<NewSessionComposer onCreated={onCreated} />);
         const user = userEvent.setup();
@@ -1561,7 +1564,7 @@ describe("Web NewSessionComposer", () => {
         await user.keyboard("{Escape}");
         await write("Keep this draft on the model I picked");
         await act(async () =>
-          refresh.resolve(dropped ? { ...catalog, models: [model("candidate-a")] } : catalog),
+          finishRefresh(dropped ? { ...catalog, models: [model("candidate-a")] } : catalog),
         );
         expect(message()).toHaveValue("Keep this draft on the model I picked");
         if (dropped) {

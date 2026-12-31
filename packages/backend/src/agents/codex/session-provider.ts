@@ -4813,11 +4813,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const beforeDispatch = () => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
+        assertQueueAccount?.();
         assertTurnModelAccount?.();
         if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
           throw new Error(REMOTE_ERROR_CODES.accessChanged);
         callerWait?.assertWaiting();
-        assertQueueAccount?.();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
@@ -4879,11 +4879,26 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               throw new Error(REMOTE_ERROR_CODES.sessionBusy);
           }
           callerWait?.assertWaiting();
-          const model = record.model;
-          if (method === "turn/start" && model) {
-            const permit = await this.#accountModels.prepareDispatch(session, { ...record, cwd });
+          const opensTurn = method === "turn/start";
+          const usesNativeModel =
+            method === "thread/queue/add" ||
+            method === "turn/steer" ||
+            method === "thread/compact/start" ||
+            (method === "thread/goal/set" && isObject(params) && params.status === "active");
+          const model = opensTurn
+            ? record.model
+            : (boundedText(
+                isObject(record.native_settings) ? record.native_settings.model : null,
+                256,
+              ) ?? record.model);
+          if (model && (opensTurn || usesNativeModel)) {
+            const permit = await this.#accountModels.prepareDispatch(session, {
+              ...record,
+              model,
+              cwd,
+            });
             assertTurnModelAccount = permit.validate;
-            modelDispatch = this.#observeCodexModelTurn(record.id, permit);
+            if (opensTurn) modelDispatch = this.#observeCodexModelTurn(record.id, permit);
           }
           response =
             quitResume && method === "turn/start" && isObject(params)
@@ -6228,8 +6243,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       let modelPermit: Awaited<ReturnType<CodexAccountModelCatalog["prepareDispatch"]>> | undefined;
       const requestedModel = record.model ?? null;
       const stagedModelSettings = hasStagedCodexModelSettings(record);
-      const verifyModel =
-        validateModelChoice || stagedModelSettings || (!!requestedModel && (!!nativeId || !!fork));
+      const verifyModel = validateModelChoice || stagedModelSettings || !!requestedModel;
       try {
         if (quitResume)
           await assertCodexRunnerAccount(session, home, { startupProbe: "quit-work" });
@@ -6243,9 +6257,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               cwd,
             },
             validateModelChoice,
-            fork && record.source_session_id
-              ? this.#managedRunners.get(record.source_session_id)?.session
-              : undefined,
           );
           models = modelPermit.models;
         } else {
@@ -6402,11 +6413,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ? response.reasoningEffort
           : undefined;
       if (effort === undefined) throw new Error("native-effort-unconfirmed");
-      if (stagedModelSettings || validateModelChoice) {
-        if (requestedModel && model !== requestedModel) throw new Error("native-model-unconfirmed");
-        if (requestedEffort && effort !== requestedEffort)
-          throw new Error("native-effort-unconfirmed");
-      }
+      if (requestedModel && model !== requestedModel) throw new Error("native-model-unconfirmed");
+      if (
+        (stagedModelSettings || validateModelChoice) &&
+        requestedEffort &&
+        effort !== requestedEffort
+      )
+        throw new Error("native-effort-unconfirmed");
 
       const mutableRecord = state.record as ManagedRecord;
       if (requestedModel) modelPermit?.remember(model, record.id);

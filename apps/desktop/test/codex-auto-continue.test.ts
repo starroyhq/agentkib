@@ -150,7 +150,7 @@ import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { projectAgentFixture } from "./fixtures/project-agent";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 import { cleanups, fixture, forkId, nativeId } from "./fixtures/codex-auto-continue";
-import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
+import { apiKeyAccount, chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 
@@ -2171,7 +2171,9 @@ describe("a Codex Project Agent's thread", () => {
     it("refuses a logged-out follow-up before writing and rechecks on a new attempt", async () => {
       const { f, lead } = await queuedWorker(workerUsage);
       let verified = false;
-      const readAccount = vi.fn(() => ({ account: verified ? { type: "apiKey" } : null }));
+      const readAccount = vi.fn(() =>
+        verified ? apiKeyAccount : { account: null, requiresOpenaiAuth: true },
+      );
       f.intercept((method, params) => {
         if (method === "account/read") return readAccount();
         if (method === "turn/steer") return { turnId: params.expectedTurnId };
@@ -2200,8 +2202,8 @@ describe("a Codex Project Agent's thread", () => {
         experimentalEnabled: true,
         text: request.text,
       });
-      expect(accepted).toMatchObject({ accepted: true });
-      expect(readAccount).toHaveBeenCalledTimes(2);
+      expect(accepted, JSON.stringify(accepted)).toMatchObject({ accepted: true });
+      expect(readAccount).toHaveBeenCalledTimes(4);
       expect(sent()).toBe(before + 1);
     });
 
@@ -2567,10 +2569,38 @@ describe("a Codex Project Agent's thread", () => {
         workspaceId: "workspace",
         workers: [worker],
       });
-      const result = await lead.call("project-agent", "worker_send", {
-        worker: "worker-1",
-        text: "Do the first task.",
-      });
+      const sendTask = () =>
+        lead.call("project-agent", "worker_send", {
+          worker: "worker-1",
+          text: "Do the first task.",
+        });
+      if (retirement === "account replacement") {
+        expect(JSON.parse((await sendTask()).text)).toMatchObject({
+          accepted: false,
+          reason: "model-unverified",
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.methods.filter((method) => method === "thread/start")).toHaveLength(1);
+        expect(f.methods).not.toContain("turn/start");
+        const state = await web.request({
+          operation: "live",
+          sessionId: worker,
+          experimentalEnabled: true,
+        });
+        expect(
+          await web.managedControl({
+            operation: "settings",
+            sessionId: worker,
+            model: "model-a",
+            requestId: randomUUID(),
+            deviceId: "fixture",
+            runtimeBootId: state.runtimeBootId,
+            expectedRevision: state.revision,
+            experimentalEnabled: true,
+          }),
+        ).toMatchObject({ accepted: true });
+      }
+      const result = await sendTask();
       expect(JSON.parse(result.text), result.text).toMatchObject({
         accepted: true,
         operation: "send",
@@ -6181,9 +6211,14 @@ describe("Codex Plan mode", () => {
     expect(resumes()).toHaveLength(count + 1);
   });
 
-  it.each([undefined, "workspace-a"])(
-    "requires an explicit same-name selection after the account changes (route %s)",
-    async (routing) => {
+  it.each([
+    [undefined, false],
+    [undefined, true],
+    ["workspace-a", false],
+    ["workspace-a", true],
+  ] as const)(
+    "requires an explicit same-name selection after the account changes (route %s, settings read %s)",
+    async (routing, readSettings) => {
       const f = fixture();
       let account = "account-a";
       f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
@@ -6200,9 +6235,10 @@ describe("Codex Plan mode", () => {
       resident.complete();
       await f.live();
       account = "account-b";
-      expect(await settingsState(f)).toMatchObject({
-        nextTurnModelAvailability: { available: false, reason: "model-unverified" },
-      });
+      if (readSettings)
+        expect(await settingsState(f)).toMatchObject({
+          nextTurnModelAvailability: { available: false, reason: "model-unverified" },
+        });
       const frames = () => f.requests.filter(({ method }) => method === "turn/start");
       const before = frames().length;
       expect(await control(f, "send")).toMatchObject({

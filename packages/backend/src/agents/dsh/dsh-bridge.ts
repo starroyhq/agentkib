@@ -2765,16 +2765,20 @@ export class DshBridge {
   async request(
     value: Record<string, unknown>,
     queueSend?: DshPersonalSendQueue,
-    beforeDecisionDispatch?: () => void,
+    beforeControlDispatch?: () => void,
   ): Promise<unknown> {
     const { operation } = value;
-    if (beforeDecisionDispatch && (operation === "approve" || operation === "answer")) {
+    if (beforeControlDispatch || (queueSend && operation === "send")) {
       const { id, nativeId } = this.#sessionScope(value);
-      return this.#control(value, id, nativeId, beforeDecisionDispatch);
-    }
-    if (queueSend && operation === "send") {
-      const { id, nativeId } = this.#sessionScope(value);
-      return this.#control(value, id, nativeId, undefined, undefined, queueSend);
+      return this.#control(
+        value,
+        id,
+        nativeId,
+        undefined,
+        undefined,
+        queueSend,
+        beforeControlDispatch,
+      );
     }
     const handler =
       typeof operation === "string" ? this.sessionOperations.get(operation) : undefined;
@@ -4001,6 +4005,7 @@ export class DshBridge {
     beforeDispatch?: () => void,
     idleSource?: DshIdlePromptSource,
     queueSend?: DshPersonalSendQueue,
+    beforeControlDispatch?: () => void,
   ): Promise<Record<string, unknown>> {
     const allowed = new Set([
       "operation",
@@ -4499,7 +4504,7 @@ export class DshBridge {
         idle
           ? undefined
           : () => {
-              beforeDispatch?.();
+              (beforeControlDispatch ?? beforeDispatch)?.();
               receipt.dispatch();
             },
         idle,

@@ -21,7 +21,7 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
-import { claudeWorkerControlInput, claudeWorkerDecisionInput } from "./claude-host-control-input";
+import { claudeWorkerControlInput, claudeWorkerDispatchInput } from "./claude-host-control-input";
 import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
@@ -549,9 +549,8 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   /** Worker and compatibility callers use the native result, independent of the person's bookkeeping. */
-  native(value: Record<string, unknown>, beforeDecisionDispatch?: () => void): Promise<unknown> {
-    if (beforeDecisionDispatch && (value.operation === "approve" || value.operation === "answer"))
-      value = claudeWorkerDecisionInput(value, beforeDecisionDispatch);
+  native(value: Record<string, unknown>, beforeDispatch?: () => void): Promise<unknown> {
+    if (beforeDispatch) value = claudeWorkerDispatchInput(value, beforeDispatch);
     const route = this.#route(value);
     return route
       ? route.run(value)

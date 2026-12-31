@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -17,9 +18,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  PROTOCOL_VERSION,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
+  type RuntimeHandshakeResult,
   type SessionStreamEvent,
 } from "@agentkib/runtime-protocol";
 import { SseParser } from "@agentkib/web-client";
@@ -44,14 +47,17 @@ import {
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
+import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
+import { pairProtectedLead } from "./fixtures/paired-protected-lead-resume";
 
 type Body = Record<string, unknown>;
 type Turn = { id: string; status: "completed" | "interrupted" | "inProgress"; items: Body[] };
@@ -76,6 +82,7 @@ async function fixture({
   finishContinuationImmediately = false,
   signOutOnReorder = false,
   affiliationOwner = false,
+  workerWorkspaceAlias = false,
   notify,
 }: {
   cannotReorder?: boolean;
@@ -84,6 +91,7 @@ async function fixture({
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
   affiliationOwner?: boolean;
+  workerWorkspaceAlias?: boolean;
   notify?: (method: string, params: unknown) => void;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
@@ -522,6 +530,12 @@ async function fixture({
   };
 
   const before = await boot();
+  const workerExecutionRoot = workspace + "-execution";
+  const link = (target: string, entry: string) => symlinkSync(target, entry, "junction");
+  if (workerWorkspaceAlias) {
+    renameSync(workspace, workerExecutionRoot);
+    link(workerExecutionRoot, workspace);
+  }
   const created = await before.session({
     operation: "provider-create",
     agent: "codex",
@@ -556,6 +570,7 @@ async function fixture({
     before,
     data,
     workspace,
+    workerExecutionRoot,
     sessionId,
     firstTurn,
     follower,
@@ -706,6 +721,163 @@ async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Codex quit continuation through the backend runtime", () => {
+  describe.each(["resume-if-paused", "reauthorize-if-paused"] as const)("%s", (action) => {
+    it.each([
+      ["workspace", false, "retarget then restore"],
+      ["workspace", false, "remove then restore"],
+      ["workspace", false, "retarget before commit"],
+      ["lead-only-workspace", false, "retarget then restore"],
+      ["lead-only-workspace", false, "remove then restore"],
+      ["lead-only-workspace", false, "retarget before commit"],
+      ["lead-only-workspace", true, "retarget then restore"],
+      ["lead-only-workspace", true, "remove then restore"],
+      ["lead-only-workspace", true, "retarget before commit"],
+    ] as const)(
+      "keeps the managed Worker root bound for Lead workspace %s (indexed=%s): %s",
+      async (leadWorkspaceId, indexed, change) => {
+        const f = await fixture({ affiliationOwner: true, workerWorkspaceAlias: true });
+        const lead = await f.assignLead(leadWorkspaceId);
+        const catalog = new BackendStore(join(f.data, "agentkib.db"));
+        try {
+          expect(catalog.sessions.get(f.sessionId)).toBeNull();
+          if (indexed)
+            catalog.sql.run(
+              "INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at) VALUES(?,?,?,?,?)",
+              f.sessionId,
+              "workspace",
+              "codex",
+              "readable",
+              new Date().toISOString(),
+            );
+        } finally {
+          catalog.close();
+        }
+        const request = (operation: string, extra: Body = {}) =>
+          f.before.session(
+            { sessionId: lead.lead, deviceId: lead.leadDevice, operation, ...extra },
+            "claude-code",
+          );
+        const alias = f.workerExecutionRoot;
+        expect(readManagedRecord(f.data, f.sessionId)?.workspace).toBe(alias);
+        rmSync(f.workspace);
+        renameSync(alias, f.workspace);
+        const other = alias + "-other";
+        mkdirSync(other);
+        const restore = () => symlinkSync(f.workspace, alias, "junction");
+        const invalidate = () => {
+          rmSync(alias);
+          if (change !== "remove then restore") symlinkSync(other, alias, "junction");
+        };
+        restore();
+        const workspaces = new Map([
+          ["workspace", f.workspace],
+          [leadWorkspaceId, lead.workspace],
+        ]);
+        if (action === "reauthorize-if-paused")
+          await request("lead-resume", {
+            deviceId: "paired-resume-device",
+            authorizedWorkspaceIds: [...workspaces.keys()],
+            resumeAuthorizationEpoch: "paired-grant-generation",
+            resumeAuthorizationExpiresAt: Date.now() + 60_000,
+            resumeMayDelegateApprovals: false,
+          });
+        await request("lead-pause", {
+          deviceId: action === "reauthorize-if-paused" ? "paired-resume-device" : lead.leadDevice,
+        });
+        if (action === "reauthorize-if-paused")
+          await f.before.rpc(RUNTIME_METHODS.claudeManaged, {
+            operation: "schedule-invalidate",
+            deviceId: "paired-resume-device",
+          });
+        async function rpc<T>(method: string, params: unknown): Promise<T> {
+          const reply = await f.before.backend.handleAsync({
+            jsonrpc: "2.0",
+            id: randomUUID(),
+            method,
+            params,
+          });
+          if (reply.error) throw new RuntimeRequestError(reply.error);
+          return reply.result as T;
+        }
+        const handshake = await rpc<RuntimeHandshakeResult>(RUNTIME_METHODS.handshake, {
+          protocolVersion: PROTOCOL_VERSION,
+          client: { name: "Protected resume test", version: "1" },
+        });
+        const web = await pairProtectedLead(
+          { directory: f.data, rpc, sessionId: lead.lead, handshake, workspaces },
+          (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+        );
+        const shown = (await web.read()).lead;
+        expect(shown?.reason).toBe(
+          action === "resume-if-paused" ? "user-paused" : "authorization-changed",
+        );
+        const initial = shown?.resumeGuard;
+        if (!initial) throw new Error("Expected the stable root to authorize a resume");
+        writeFileSync(join(f.workspace, "unrelated-work.txt"), "stable root");
+        expect((await web.read()).lead?.resumeGuard).toEqual(initial);
+        const ledger = new DatabaseSync(managedLedgerPath(f.data), { readOnly: true });
+        cleanups.push(() => ledger.close());
+        const read = () => ({
+          lead: ledger
+            .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+            .get(lead.lead),
+          gate: ledger
+            .prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?")
+            .get(lead.lead),
+          reports: ledger
+            .prepare("SELECT * FROM orchestration_report_keys WHERE lead_id=?")
+            .all(lead.lead),
+        });
+        const before = read();
+        const nativeCommands = () =>
+          f.requests.filter(({ method }) =>
+            ["turn/start", "turn/steer", "thread/queue/add", "thread/queue/start"].includes(method),
+          );
+        const commands = nativeCommands();
+        const inputs = [...f.nativeRuns];
+        const wakes = vi.spyOn(WebReadRequests.prototype, "resumeDueUsageLimit");
+        let requireSpy: ReturnType<typeof vi.spyOn> | undefined;
+        if (change === "retarget before commit") {
+          const requireGuard = LeadResumeGuards.prototype.require;
+          requireSpy = vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementation(function (
+            this: LeadResumeGuards,
+            ...args
+          ) {
+            const permit = requireGuard.apply(this, args);
+            invalidate();
+            return permit;
+          });
+        } else {
+          invalidate();
+          expect((await web.read()).lead?.resumeGuard).toBeUndefined();
+          if (change !== "remove then restore") rmSync(alias);
+          restore();
+        }
+        const response = await web.write(action, initial);
+        expect.soft(response.status).toBe(409);
+        expect.soft(await response.json()).toMatchObject({ error: "stale_state" });
+        expect.soft(read()).toEqual(before);
+        expect.soft(wakes).not.toHaveBeenCalled();
+        expect.soft(nativeCommands()).toEqual(commands);
+        expect.soft(f.nativeRuns).toEqual(inputs);
+        if (requireSpy) {
+          expect(requireSpy).toHaveBeenCalledOnce();
+          requireSpy.mockRestore();
+          rmSync(alias);
+          restore();
+        }
+        const fresh = (await web.read()).lead?.resumeGuard;
+        expect(fresh?.pauseId).toBe(initial.pauseId);
+        expect(fresh?.context).not.toBe(initial.context);
+        if (!fresh) throw new Error("Expected a new ticket after the source recovered");
+        const retry = await web.write(action, fresh);
+        expect(retry.status).toBe(200);
+        expect(await retry.json()).toMatchObject({ resumeOutcome: "applied" });
+        expect(wakes).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
   it("continues a Worker after an update with resume after ordinary quit disabled", async () => {
     const f = await fixture();
     const lead = await f.assignLead();

@@ -33,6 +33,9 @@ import type {
   ClaudeTerminalHandoverSource,
 } from "./claude-bridge";
 import type { ClaudeManagedReadOwner } from "./claude-managed-read";
+import type { Connection } from "./claude-bridge-connection";
+import { traceClaudeBridgeDelivery } from "./claude-control-trace";
+import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import type { admitControlReceipt } from "../../sessions/control-receipts";
 
 export type PendingBridgeCommand = {
@@ -42,6 +45,7 @@ export type PendingBridgeCommand = {
   receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
   delivered: boolean;
   workerTask?: boolean;
+  beforeDispatch?: () => void;
   resolve(value: Record<string, unknown>): void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -60,6 +64,25 @@ export function claudeBridgeTranscriptValidator(
     const source = readers.claudeControlWorkspace(nativeId, registeredWorkspace);
     return readers.verifiedClaudeBridgeTranscript(nativeId, source, workspace);
   };
+}
+
+export function offerClaudeBridgeCommand(
+  pending: PendingBridgeCommand,
+  connection: Pick<Connection, "workerStarts">,
+  refuse: (reason: string) => void,
+): boolean {
+  try {
+    pending.beforeDispatch?.();
+  } catch (error) {
+    if (!(error instanceof ClaudeUndispatchedError)) throw error;
+    refuse(error.message);
+    return false;
+  }
+  pending.receipt.dispatch();
+  pending.delivered = true;
+  traceClaudeBridgeDelivery(pending, "offered");
+  connection.workerStarts.remember(pending.command);
+  return true;
 }
 
 type Binding = {

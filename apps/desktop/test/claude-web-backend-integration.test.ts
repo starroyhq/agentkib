@@ -3383,19 +3383,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       let leaseId = initialLeaseId;
       let instanceId = identity.instanceId;
-      const post = (path: string, payload: object) =>
-        bridge(
+      const postRaw = (path: string, payload: object) =>
+        requestClaudeBridge(
+          socketPath,
           path,
-          {
-            bindingId,
-            leaseId,
-            nativeId,
-            cwd: workspace,
-            instanceId,
-            ...payload,
-          },
+          { bindingId, leaseId, nativeId, cwd: workspace, instanceId, ...payload },
           token,
         );
+      const post = async (path: string, payload: object) => {
+        const { status, body } = await postRaw(path, payload);
+        expect(status, `${path}: ${body.error ?? ""}`).toBe(200);
+        return body;
+      };
       const snapshot: ClaudeBridgeSnapshot = {
         ...identity,
         revision: 0,
@@ -3433,7 +3432,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           events: [{ seq: 1, event: { type: "snapshot", snapshot: { ...snapshot, instanceId } } }],
         });
       };
-      return { local, post, snapshot, reconnect };
+      return { local, post, postRaw, snapshot, reconnect };
     }
 
     async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
@@ -4106,6 +4105,191 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           if (existsSync(original)) renameSync(original, lock);
         }
         expect((await read()).resumeGuard).toBeUndefined();
+      },
+    );
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([
+        "at the deadline",
+        "observed offline",
+        "wall-clock rollback",
+        "renewed lease",
+      ] as const)("checks terminal Worker dispatch from %s", async (mode) => {
+      const start = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        const { sessionId, nativeId } = await terminalSession();
+        const worker = await create();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        const poll = { afterCommandId: null, waitMs: 0, leadTools: true };
+        await terminal.post("/v1/commands", poll);
+        expect(
+          (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
+        ).toMatchObject({ sessionId, paused: false });
+        writeFileSync(modeFile, "hold-worker");
+        expect(
+          await terminal.post("/v1/lead-call", { name: "worker_list", input: {} }),
+        ).not.toMatchObject({ isError: true });
+
+        const withinDeadline = mode === "at the deadline";
+        clock.mockReturnValue(start + (withinDeadline ? 35_000 : 35_001));
+        expect(await terminal.local("bridge-status")).toMatchObject({
+          connected: withinDeadline,
+          hasBinding: true,
+        });
+        if (mode === "wall-clock rollback") clock.mockReturnValue(start + 34_990);
+        if (mode === "renewed lease") {
+          await terminal.reconnect();
+          await terminal.post("/v1/commands", poll);
+          expect(await terminal.local("bridge-status")).toMatchObject({ connected: true });
+        }
+
+        const control = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+        const text = "A new Worker task from a terminal Lead";
+        const original = nativeUserInputs();
+        const result = await terminal.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", text },
+        });
+        const dispatched = control.mock.calls.filter(
+          ([request]) => request.operation === "send" && request.sessionId === worker,
+        );
+        if (withinDeadline || mode === "renewed lease") {
+          expect(result.status).toBe(200);
+          expect(JSON.parse(result.body.text)).toMatchObject({ accepted: true });
+          expect(dispatched).toHaveLength(1);
+          expect(nativeUserInputs()).toEqual([...original, expect.stringContaining(text)]);
+        } else {
+          expect
+            .soft(result)
+            .toMatchObject({ status: 409, body: { error: "bridge-lease-expired" } });
+          expect.soft(dispatched).toHaveLength(0);
+          expect.soft(nativeUserInputs()).toEqual(original);
+          expect((await terminal.postRaw("/v1/commands", poll)).body.commands ?? []).toEqual([]);
+        }
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform !== "darwin").each(["registration", "native write"] as const)(
+      "checks terminal Worker dispatch again at %s after the caller lease expires",
+      async (stage) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        try {
+          const { sessionId, nativeId } = await terminalSession();
+          const worker = await create();
+          const terminal = await connectTerminal(sessionId, nativeId);
+          await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          expect(
+            (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
+          ).toMatchObject({ sessionId, paused: false });
+          writeFileSync(modeFile, "hold-worker");
+          const control = vi.spyOn(ClaudeSessionProvider.prototype, "native");
+          if (stage === "native write") {
+            const send = ClaudeManagedRunnerProcess.prototype.send;
+            vi.spyOn(ClaudeManagedRunnerProcess.prototype, "send").mockImplementationOnce(
+              async function (this: ClaudeManagedRunnerProcess, ...args) {
+                entered.resolve();
+                await release.promise;
+                return send.apply(this, args);
+              },
+            );
+          } else {
+            const read = ClaudeSessionProvider.prototype.workerLive;
+            vi.spyOn(ClaudeSessionProvider.prototype, "workerLive").mockImplementation(
+              async function (this: ClaudeSessionProvider, id, intent) {
+                if (id === worker && intent === "send") {
+                  entered.resolve();
+                  await release.promise;
+                }
+                return read.call(this, id, intent);
+              },
+            );
+          }
+          const original = nativeUserInputs();
+          const result = terminal.postRaw("/v1/lead-call", {
+            name: "worker_send",
+            input: { worker: "worker-1", text: "Late after terminal lease loss" },
+          });
+          const enteredOrReply = await Promise.race([
+            entered.promise.then(() => "write"),
+            result.then(() => "reply"),
+          ]);
+          expect(enteredOrReply).toBe("write");
+          clock.mockReturnValue(start + 35_001);
+          expect(await terminal.local("bridge-status")).toMatchObject({ connected: false });
+          clock.mockReturnValue(start + 34_990);
+          release.resolve();
+
+          const response = await result;
+          expect(response.status).toBe(200);
+          expect.soft(JSON.parse(response.body.text)).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "lead-unavailable",
+          });
+          expect.soft(nativeUserInputs()).toEqual(original);
+          const dispatch = control.mock.calls.filter(
+            ([request]) => request.operation === "send" && request.sessionId === worker,
+          );
+          expect(dispatch).toHaveLength(stage === "registration" ? 0 : 1);
+        } finally {
+          release.resolve();
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([35_000, 35_001])(
+      "checks the first terminal poll lease before mutating the Lead pause at age %s ms",
+      async (age) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const { sessionId, nativeId } = await terminalSession();
+          const worker = await create();
+          const terminal = await connectTerminal(sessionId, nativeId);
+          const poll = (leadReportsPaused: boolean) =>
+            terminal.postRaw("/v1/commands", {
+              afterCommandId: null,
+              waitMs: 0,
+              leadTools: true,
+              leadReportsPaused,
+            });
+          expect((await poll(false)).status).toBe(200);
+          expect(
+            (await terminal.local("lead-assign-workers", { workers: [worker] })).lead,
+          ).toMatchObject({ sessionId, paused: false });
+          expect((await poll(false)).status).toBe(200);
+          expect((await terminal.local("lead-status")).lead).toMatchObject({
+            paused: false,
+            reason: null,
+          });
+
+          const active = age === 35_000;
+          clock.mockReturnValue(start + age);
+          expect(await terminal.local("bridge-status")).toMatchObject({
+            connected: active,
+            hasBinding: true,
+          });
+          if (!active) clock.mockReturnValue(start + 34_990);
+          const original = nativeUserInputs();
+          const result = await poll(true);
+          expect(nativeUserInputs()).toEqual(original);
+          expect(result.status).toBe(active ? 200 : 409);
+          expect(result.body.commands ?? []).toEqual([]);
+          expect((await terminal.local("lead-status")).lead).toMatchObject({
+            paused: active,
+            reason: active ? "usage-limit" : null,
+          });
+        } finally {
+          clock.mockRestore();
+        }
       },
     );
 

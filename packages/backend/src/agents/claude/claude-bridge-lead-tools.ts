@@ -81,17 +81,22 @@ export async function callClaudeBridgeLead(
   )
     throw new Error("bridge-feature-unavailable");
   if (!connection.leadOnly) host.validate(target, true, bindingId);
-  const answer = await withLeadCallerWaitForResponse(response, (callerWait) =>
-    lead.call(
-      target.sessionId,
-      input.name,
-      input.input,
-      input.name === "worker_list" && input.leadHostResources === true,
-      callerWait,
-    ),
+  const readOnly = workerToolReadOnly(input.name, input.input);
+  if (!readOnly && !current()) return reply(409, { error: "bridge-lease-expired" });
+  const answer = await withLeadCallerWaitForResponse(
+    response,
+    (callerWait) =>
+      lead.call(
+        target.sessionId,
+        input.name,
+        input.input,
+        input.name === "worker_list" && input.leadHostResources === true,
+        callerWait,
+      ),
+    current,
   );
   const projected = bridgeWorkerReadReply(answer);
-  if (workerToolReadOnly(input.name, input.input)) {
+  if (readOnly) {
     // The captured terminal lease can lose authority after the tool service has resolved.
     const leaseError = () =>
       binding.revoked ? "bridge-binding-revoked" : !current() ? "stale-bridge-lease" : undefined;

@@ -13,20 +13,20 @@ type Observation = { identity?: string; generation: number };
 export class LeadResumeWorkspaceRoots {
   #observed = new Map<string, Observation>();
 
-  capture(workspaceId: string, entry: string): LeadResumeWorkspaceRoot | undefined {
-    const observation = this.#sample(workspaceId, entry);
+  capture(sourceId: string, entry: string): LeadResumeWorkspaceRoot | undefined {
+    const observation = this.#sample(sourceId, entry);
     if (!observation.canonical) return;
     return {
       canonical: observation.canonical,
       generation: observation.generation,
       current: () => {
-        const latest = this.#sample(workspaceId, entry);
+        const latest = this.#sample(sourceId, entry);
         return latest.canonical !== undefined && latest.generation === observation.generation;
       },
     };
   }
 
-  #sample(workspaceId: string, entry: string) {
+  #sample(sourceId: string, entry: string) {
     let root: { canonical: string; identity: string } | undefined;
     try {
       const sample = path.isAbsolute(entry) ? sampleReadDeliveryDirectory(entry) : undefined;
@@ -35,13 +35,12 @@ export class LeadResumeWorkspaceRoots {
       // Missing or uninspectable roots end the previous observation, including on read-only paths.
     }
     const identity = root?.identity;
-    const previous = this.#observed.get(workspaceId);
+    const previous = this.#observed.get(sourceId);
     const generation =
       previous && previous.identity === identity
         ? previous.generation
         : (previous?.generation ?? 0) + 1;
-    if (previous?.generation !== generation)
-      this.#observed.set(workspaceId, { identity, generation });
+    if (previous?.generation !== generation) this.#observed.set(sourceId, { identity, generation });
     return { canonical: root?.canonical, generation };
   }
 }

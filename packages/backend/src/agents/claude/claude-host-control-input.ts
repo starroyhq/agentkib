@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { LeadCallerAbandonedError } from "../../orchestration/caller-wait";
+import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";
 import { validHistoryControl } from "../../history-control-schema";
@@ -127,13 +129,30 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 
 // Only in-process Project Agent calls can request delegated dispatch.
 const workerControl = Symbol("claude-worker-control");
-const workerDecisionDispatch = Symbol("claude-worker-decision-dispatch");
+const workerDispatch = Symbol("claude-worker-dispatch");
 
-export function claudeWorkerDecisionInput(
+export function claudeWorkerDispatchInput(
   value: Record<string, unknown>,
   beforeDispatch: () => void,
 ) {
-  return { ...value, [workerDecisionDispatch]: beforeDispatch };
+  return {
+    ...value,
+    [workerDispatch]: () => {
+      try {
+        beforeDispatch();
+      } catch (error) {
+        if (error instanceof LeadCallerAbandonedError)
+          throw new ClaudeUndispatchedError(error.message);
+        throw error;
+      }
+    },
+  };
+}
+
+export function claudeWorkerDispatchCheck(
+  value: Record<string, unknown>,
+): (() => void) | undefined {
+  return (value as { [workerDispatch]?: () => void })[workerDispatch];
 }
 
 export function claudeWorkerControlInput(value: Record<string, unknown>) {
@@ -198,6 +217,7 @@ export function appendClaudeQueuedInput(
   validateClaudeContent(input);
   const deviceId = value.deviceId as string;
   assertClaudeCommandAllowed(input, deviceId, commands);
+  claudeWorkerDispatchCheck(value)?.();
   const originRequestId = value.requestId as string;
   const queuedSubmission = appendSessionQueueInput(
     host,
@@ -239,10 +259,8 @@ export function claudeNativeDispatch(
   dispatch: () => void,
 ) {
   const worker = isClaudeWorkerControl(value);
-  const beforeDecisionDispatch = (value as { [workerDecisionDispatch]?: () => void })[
-    workerDecisionDispatch
-  ];
-  if (!worker && !beforeDecisionDispatch) return dispatch;
+  const beforeDispatch = claudeWorkerDispatchCheck(value);
+  if (!worker && !beforeDispatch) return dispatch;
   return () => {
     if (worker)
       assertClaudeWorkerTaskWrite(
@@ -252,7 +270,7 @@ export function claudeNativeDispatch(
         value.deviceId,
         value.operation === "send",
       );
-    beforeDecisionDispatch?.();
+    beforeDispatch?.();
     dispatch();
   };
 }

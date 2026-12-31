@@ -7,7 +7,10 @@ import { expect, onTestFinished } from "vitest";
 import { WebAccessService } from "../../electron/main/web/service";
 import type { createProtectedLeadFixture } from "./protected-lead-resume";
 
-type Host = Awaited<ReturnType<typeof createProtectedLeadFixture>>;
+type Host = Pick<
+  Awaited<ReturnType<typeof createProtectedLeadFixture>>,
+  "directory" | "handshake" | "rpc" | "sessionId" | "workspaces"
+>;
 type Guard = NonNullable<NonNullable<ProjectAgentStatus["lead"]>["resumeGuard"]>;
 
 export async function pairProtectedLead(

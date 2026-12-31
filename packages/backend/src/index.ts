@@ -961,8 +961,7 @@ export class TypeScriptBackend {
         const dshProvider = new DshSessionProvider(
           dshBridge,
           this.#workerObserver.controlled,
-          (value, delegated = false) =>
-            this.#withWebRead((owner) => owner.dshQueueRequest(value, delegated)),
+          (...args) => this.#withWebRead((owner) => owner.dshQueueRequest(...args)),
         );
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
@@ -2751,13 +2750,13 @@ export class TypeScriptBackend {
           if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
             throw new Error("session-unavailable");
           return this.#withWebRead((owner) =>
-            (owner.codexSessionProvider() as CodexSessionProvider).workerDesktopSend(value),
+            owner.codexSessionProvider().workerDesktopSend(value, beforeDispatch),
           );
         }
         if (intent === "codex-worker-turn") {
           if (session(value.sessionId)?.agent !== "codex") throw new Error("session-unavailable");
           return this.#withWebRead((owner) =>
-            (owner.codexSessionProvider() as CodexSessionProvider).workerTurnSend(value),
+            owner.codexSessionProvider().workerTurnSend(value, beforeDispatch),
           );
         }
         const sessionId = value.sessionId;

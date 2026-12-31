@@ -43,6 +43,7 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     private readonly hostQueue?: (
       value: Record<string, unknown> & { sessionId: string },
       delegated?: boolean,
+      beforeDispatch?: () => void,
     ) => Promise<unknown>,
   ) {
     for (const [operation, native] of bridge?.sessionOperations ?? []) {
@@ -121,14 +122,18 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     );
   }
 
-  #requestHostQueue(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
+  #requestHostQueue(
+    value: Record<string, unknown> & { sessionId: string },
+    delegated = false,
+    beforeDispatch?: () => void,
+  ) {
     const operation = String(value.operation);
     if (
       isDshHostQueueOperation(operation) ||
       operation === "capabilities" ||
       (operation === "send" && value.allowQueue === true)
     )
-      return this.hostQueue?.(value, delegated);
+      return this.hostQueue?.(value, delegated, beforeDispatch);
   }
 
   orchestrationRequest(
@@ -138,7 +143,7 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   ) {
     if (!this.bridge) throw new Error("dsh-bridge-unavailable");
     return (
-      this.#requestHostQueue(value, delegated) ??
+      this.#requestHostQueue(value, delegated, beforeDecisionDispatch) ??
       this.bridge.request(value, undefined, beforeDecisionDispatch)
     );
   }

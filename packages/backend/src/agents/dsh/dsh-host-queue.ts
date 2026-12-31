@@ -48,6 +48,7 @@ export async function routeDshHostQueue(
   native: (request: Record<string, unknown>) => Promise<unknown>,
   delegated: boolean,
   dispatchBlocked = false,
+  beforeEnqueue?: () => void,
 ): Promise<unknown> {
   const { queueSource: _queueSource, commandAccess, ...input } = request;
   const runNative = () => native({ ...input, commandAccess });
@@ -55,7 +56,8 @@ export async function routeDshHostQueue(
   if (typeof operation !== "string") return runNative();
   if (dispatchBlocked && (operation === "queue-add" || operation === "queue-resume"))
     return unavailable;
-  if (serialOperations.has(operation)) return serial.control(input, delegated);
+  if (serialOperations.has(operation))
+    return serial.control(input, delegated, undefined, undefined, beforeEnqueue);
   if (!isDshHostQueueOperation(operation)) return runNative();
 
   const original = await nativeQueue();
@@ -127,7 +129,11 @@ export class DshHostQueue {
     return { queue, dispatchBlocked: !capable && !startable };
   }
 
-  async request(request: Record<string, unknown> & { sessionId: string }, delegated = false) {
+  async request(
+    request: Record<string, unknown> & { sessionId: string },
+    delegated = false,
+    beforeDispatch?: () => void,
+  ) {
     const { sessionId, operation } = request;
     if (operation === "stop")
       return withPersonStopEffect(
@@ -146,9 +152,11 @@ export class DshHostQueue {
       );
     }
     const isQueue = typeof operation === "string" && isDshHostQueueOperation(operation);
-    if (!isQueue && operation !== "capabilities") return this.bridge.request(request);
+    const runNative = (input: Record<string, unknown>) =>
+      this.bridge.request(input, undefined, beforeDispatch);
+    if (!isQueue && operation !== "capabilities") return runNative(request);
     const scope = this.#scope(sessionId);
-    if (!scope) return this.bridge.request(request);
+    if (!scope) return runNative(request);
     if (
       operation === "queue-add" &&
       typeof request.requestId === "string" &&
@@ -157,15 +165,16 @@ export class DshHostQueue {
       return this.bridge.replayQueueSubmission(request) ?? unavailable;
     const live = this.bridge.live(sessionId, true);
     const host = this.#hostQueue(scope, live);
-    if (!host) return this.bridge.request(request);
+    if (!host) return runNative(request);
     if (isQueue)
       return routeDshHostQueue(
         this.serial,
         request,
         () => this.bridge.request({ operation: "queue-list", sessionId }) as Promise<NativeQueue>,
-        (input) => this.bridge.request(input),
+        runNative,
         delegated,
         host.dispatchBlocked,
+        beforeDispatch,
       );
     const result = await this.bridge.request(request);
     if (!result || typeof result !== "object") return result;

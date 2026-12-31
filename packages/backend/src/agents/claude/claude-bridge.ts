@@ -101,6 +101,7 @@ import {
 } from "./claude-bridge-input-readiness";
 import { claudeOwnershipPending } from "./claude-receipt-scope";
 import {
+  offerClaudeBridgeCommand,
   lateTerminalClaim,
   oldTerminalInflight,
   persistTerminalInputIdentity,
@@ -128,7 +129,7 @@ import { admitControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import { validHistoryControl } from "../../history-control-schema";
-import { isClaudeWorkerControl } from "./claude-host-control-input";
+import { claudeWorkerDispatchCheck, isClaudeWorkerControl } from "./claude-host-control-input";
 import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
@@ -1810,15 +1811,10 @@ export class ClaudeBridge {
       row.inflight = { requestId, commandId: command.commandId, turnId: null };
       this.#save();
     }
-    return this.#queueCommand(
-      row,
-      connection,
-      command,
-      requestId,
-      deviceId,
-      receipt,
-      isClaudeWorkerControl(value),
-    );
+    return this.#queueCommand(row, connection, command, requestId, deviceId, receipt, {
+      workerTask: isClaudeWorkerControl(value),
+      beforeDispatch: claudeWorkerDispatchCheck(value),
+    });
   }
 
   #queueCommand(
@@ -1828,7 +1824,7 @@ export class ClaudeBridge {
     requestId: string,
     deviceId: string,
     receipt: Pending["receipt"],
-    workerTask?: boolean,
+    worker?: Pick<Pending, "workerTask" | "beforeDispatch">,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -1853,7 +1849,7 @@ export class ClaudeBridge {
         deviceId,
         receipt,
         delivered: false,
-        workerTask,
+        ...worker,
         resolve,
         timer,
       };
@@ -2617,14 +2613,16 @@ export class ClaudeBridge {
         reply(200, { ackSeq: connection.seq });
         return;
       }
+      const sessionId = row.target.sessionId;
+      const currentLease = () =>
+        !this.#closed &&
+        this.#connections.get(sessionId) === connection &&
+        this.holdsLeadEndpoint(sessionId);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
         const { leadReportsPaused } = input;
         const firstLeadPoll = connection.leadOnly && input.leadTools && !connection.leadTools;
         if (connection.pollActive) throw new Error("bridge-poll-already-active");
-        const sessionId = row.target.sessionId;
-        const currentLease = () =>
-          this.#connections.get(sessionId) === connection && this.holdsLeadEndpoint(sessionId);
         if (input.leadTools !== undefined && this.options.lead)
           connection.leadTools = input.leadTools;
         connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
@@ -2747,11 +2745,10 @@ export class ClaudeBridge {
           if (pending && connection.pending === pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
             const offered = lead(pending.command.kind === "stop");
-            pending.receipt.dispatch();
-            pending.delivered = true;
-            traceClaudeBridgeDelivery(pending, "offered");
-            connection.workerStarts.remember(pending.command);
-            reply(200, { commands: [pending.command], ...offered });
+            const dispatched = offerClaudeBridgeCommand(pending, connection, (reason) =>
+              this.#refuseUnsent(row, connection, pending, reason),
+            );
+            reply(200, { commands: dispatched ? [pending.command] : [], ...offered });
           } else {
             const reloadPlugins = this.#pluginReloads.offer(
               row,
@@ -2766,17 +2763,13 @@ export class ClaudeBridge {
         }
         return;
       }
-      if (request.url === CLAUDE_BRIDGE_PATHS.leadCall) {
+      if (request.url === CLAUDE_BRIDGE_PATHS.leadCall)
         return await callClaudeBridgeLead(this.options, connection, row, {
           value,
           response,
           reply,
-          current: () =>
-            !this.#closed &&
-            this.#bindings.get(row.target.sessionId) === row &&
-            this.#connections.get(row.target.sessionId) === connection,
+          current: () => !row.revoked && this.#bindings.get(sessionId) === row && currentLease(),
         });
-      }
       if (request.url === CLAUDE_BRIDGE_PATHS.results) {
         const input = bridgeResultSchema.parse(value);
         persistTerminalInputIdentity(this.options.dataDir, connection.identity, row, input);

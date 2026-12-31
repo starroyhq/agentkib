@@ -2531,6 +2531,8 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
+    const beforeDispatch = callerWait?.assertSource;
+    beforeDispatch?.();
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result: controlResult } = await workerControl(
       this.registry.dataDir,
@@ -2558,12 +2560,15 @@ export class OrchestrationService {
               ? [{ beforeNewSend: resumeWait ? remember : undefined, callerWait }]
               : []),
           );
-        if (intent) return this.lanes.control(request, intent);
+        if (intent) return this.lanes.control(request, intent, undefined, beforeDispatch);
         if (operation === "send" && queuesFollowupsOnly)
           return remember.dispatch(() =>
-            this.lanes.control(request, undefined, undefined, revalidate),
+            this.lanes.control(request, undefined, undefined, () => {
+              revalidate();
+              beforeDispatch?.();
+            }),
           );
-        return this.lanes.control(request);
+        return this.lanes.control(request, undefined, undefined, beforeDispatch);
       },
     );
     let result = controlResult;

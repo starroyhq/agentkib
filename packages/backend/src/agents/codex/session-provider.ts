@@ -907,18 +907,22 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     value: Record<string, unknown>,
     restrictNativePolicy = false,
     report?: LeadReportDispatch,
-    beforeDecisionDispatch?: () => void,
+    beforeControlDispatch?: () => void,
   ) {
     return this.host.runOperation(async () => {
-      const enqueue = () =>
+      const enqueue = () => {
         this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
+        if (value.operation === "queue-add") beforeControlDispatch?.();
+      };
       const queued = this.#hostQueue.control(value, false, enqueue, report);
       if (queued) return queued;
       const result = this.host.admitControl(value, (request, fingerprint) =>
         this.#codexControl(request, fingerprint, {
           restrictNativePolicy,
           report,
-          beforeDecisionDispatch,
+          ...(value.operation === "approve" || value.operation === "answer"
+            ? { beforeDecisionDispatch: beforeControlDispatch }
+            : { beforeWorkerDispatch: beforeControlDispatch }),
         }),
       );
       return value.operation === "settings" && typeof value.sessionId === "string"
@@ -979,26 +983,30 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   /** A delegated send was admitted by the lead after discovery found no window owner. */
-  workerDesktopSend(value: Record<string, unknown>) {
+  workerDesktopSend(value: Record<string, unknown>, beforeWorkerDispatch?: () => void) {
     return this.host.runOperation(() =>
       this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, { desktopOwnerHandoff: true }),
+        this.#codexControl(request, fingerprint, {
+          desktopOwnerHandoff: true,
+          beforeWorkerDispatch,
+        }),
       ),
     );
   }
 
   /** Only a Project Agent's follow-up to a running managed Worker uses this admission. */
-  workerTurnSend(value: Record<string, unknown>) {
+  workerTurnSend(value: Record<string, unknown>, beforeWorkerDispatch?: () => void) {
     if (value.operation !== "steer" && value.operation !== "queue-add")
       throw new Error("stale-or-disabled-control");
     return this.host.runOperation(async () => {
-      const queued = this.#hostQueue.control(value, true, () =>
-        this.#assertHostQueueEnqueue(String(value.sessionId), false),
-      );
+      const queued = this.#hostQueue.control(value, true, () => {
+        this.#assertHostQueueEnqueue(String(value.sessionId), false);
+        beforeWorkerDispatch?.();
+      });
       return (
         queued ??
         this.host.admitControl(value, (request, fingerprint) =>
-          this.#codexControl(request, fingerprint, { workerTurn: true }),
+          this.#codexControl(request, fingerprint, { workerTurn: true, beforeWorkerDispatch }),
         )
       );
     });
@@ -3962,6 +3970,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume,
       report,
       beforeDecisionDispatch,
+      beforeWorkerDispatch,
     }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
@@ -3972,6 +3981,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
+      beforeWorkerDispatch?: () => void;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
@@ -4689,6 +4699,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
+        beforeWorkerDispatch?.();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);

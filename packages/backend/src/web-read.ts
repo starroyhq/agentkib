@@ -660,10 +660,10 @@ export class WebReadRequests {
     });
   }
 
-  dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
+  dshQueueRequest(...args: Parameters<DshHostQueue["request"]>) {
     return this.#runOperation(() => {
       if (!this.#dshQueue) throw new Error("session-unavailable");
-      return this.#dshQueue.request(value, delegated);
+      return this.#dshQueue.request(...args);
     });
   }
 
@@ -861,7 +861,7 @@ export class WebReadRequests {
           delegated,
           report,
           provider.blocksQueueAdd?.bind(provider),
-          beforePersonSend,
+          beforeWorkerDispatch ?? beforePersonSend,
         );
       const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
       if (operation === "send" && acp) {

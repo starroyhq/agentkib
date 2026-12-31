@@ -7,8 +7,16 @@ import { LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "../local-runtime-trace";
 export type LeadCallerWait = {
   abandoned(): boolean;
   assertWaiting(): void;
+  /** Additional transport authority, when dispatch depends on a live source lease. */
+  assertSource?(): void;
   settle(): void;
 };
+
+export class LeadCallerAbandonedError extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.leadUnavailable);
+  }
+}
 
 export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWait {
   const started = performance.now();
@@ -26,7 +34,7 @@ export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWai
         outcome: "failed",
         reason: REMOTE_ERROR_CODES.leadUnavailable,
       });
-      throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+      throw new LeadCallerAbandonedError();
     },
     settle() {
       isAbandoned = undefined;
@@ -48,16 +56,20 @@ export function refuseAbandonedLeadCaller<T>(
   }
 }
 
-function leadCallerWaitForResponse(response: ServerResponse): LeadCallerWait {
+function leadCallerWaitForResponse(
+  response: ServerResponse,
+  stillAuthorized?: () => boolean,
+): LeadCallerWait {
   let disconnected = response.destroyed && !response.writableFinished;
   const onClose = () => {
     if (!response.writableFinished) disconnected = true;
   };
   response.once("close", onClose);
   let detach: (() => void) | undefined = () => response.off("close", onClose);
-  const callerWait = createLeadCallerWait(() => disconnected);
+  const callerWait = createLeadCallerWait(() => disconnected || stillAuthorized?.() === false);
   return {
     ...callerWait,
+    ...(stillAuthorized && { assertSource: callerWait.assertWaiting }),
     settle() {
       callerWait.settle();
       detach?.();
@@ -80,8 +92,9 @@ async function withLeadCallerWait<T>(
 export function withLeadCallerWaitForResponse<T>(
   response: ServerResponse,
   action: (wait: LeadCallerWait) => Promise<T>,
+  stillAuthorized?: () => boolean,
 ): Promise<T> {
-  return withLeadCallerWait(leadCallerWaitForResponse(response), action);
+  return withLeadCallerWait(leadCallerWaitForResponse(response, stillAuthorized), action);
 }
 
 export function withInternalLeadCallerWait<T>(

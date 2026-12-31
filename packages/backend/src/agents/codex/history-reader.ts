@@ -1,13 +1,18 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  sessionHistoryReadReason,
+  type ConversationBlockIdentity,
+  type SessionCollection,
+} from "@agentkib/runtime-protocol";
 import { createHmac, randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
-import type { ConversationBlockIdentity, SessionCollection } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
 import { readManagedEventIdentities } from "../../managed-ledger";
 import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
-import { TranscriptPathChangedError } from "../../session-history-errors";
+import { HistoryIndexLockedError, TranscriptPathChangedError } from "../../session-history-errors";
+import { sqliteLockFailure } from "../../sqlite-lock-timing";
 import { isSessionLogVersion } from "../../session-log-reader";
 import { currentTask } from "../../task-executor";
 import {
@@ -27,13 +32,69 @@ import {
 import { codexWorkerDispatchOutput } from "./codex-worker-dispatch-history";
 import type { ManagedRecord } from "./managed-records";
 
+function historyReadLock(error: unknown) {
+  const lock = sqliteLockFailure(error);
+  if (!lock) return;
+  return new Error(
+    lock === "busy" ? REMOTE_ERROR_CODES.operationBusy : REMOTE_ERROR_CODES.sessionBusy,
+    { cause: error },
+  );
+}
+
+function historyIndexError(error: unknown, revalidating = false): Error {
+  const locked = historyReadLock(error);
+  if (locked) return revalidating ? new HistoryIndexLockedError(error, locked.message) : locked;
+  if (
+    error instanceof Error &&
+    (error.name === "AbortError" || sessionHistoryReadReason(error.message))
+  )
+    return error;
+  if (error instanceof Error && error.message === "codex-state-database-changed")
+    return new TranscriptPathChangedError();
+  const { code, errcode } = (error ?? {}) as NodeJS.ErrnoException & { errcode?: number };
+  if (code === "ENOENT" || code === "ENOTDIR")
+    return new Error(REMOTE_ERROR_CODES.historyReadMissing, { cause: error });
+  // PERM, READONLY, CORRUPT, CANTOPEN, AUTH and NOTADB describe unreadable sources.
+  if (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "EIO" ||
+    code === "ELOOP" ||
+    (code === "ERR_SQLITE_ERROR" && [3, 8, 11, 14, 23, 26].includes((errcode ?? 0) & 0xff))
+  )
+    return new Error(REMOTE_ERROR_CODES.transcriptUnreadable, { cause: error });
+  // Preserve unknown evidence for the shared classifier. A registered busy reason
+  // is only emitted for an observed SQLite lock.
+  if (error instanceof Error) return error;
+  return new Error("codex-history-index-unverified", { cause: error });
+}
+
+function readHistoryIndex<T>(read: () => T, revalidating = false): T {
+  try {
+    return read();
+  } catch (error) {
+    throw historyIndexError(error, revalidating);
+  }
+}
+
+function missingHistoryIndex(incomplete: boolean): Error {
+  return new Error(
+    incomplete ? REMOTE_ERROR_CODES.transcriptUnreadable : REMOTE_ERROR_CODES.historyReadMissing,
+  );
+}
+
 async function withPlainRollout<T>(
   file: string,
   read: (plain: string) => T | Promise<T>,
 ): Promise<T> {
   const task = currentTask();
   task?.checkpoint();
-  const plain = await codexRollouts.plain(file, task?.signal);
+  let plain: string;
+  try {
+    plain = await codexRollouts.plain(file, task?.signal);
+  } catch (error) {
+    throw historyReadLock(error) ?? error;
+  }
   task?.checkpoint();
   return read(plain);
 }
@@ -44,7 +105,12 @@ type ManagedMessageScope = Pick<
   ManagedRecord,
   "id" | "native_id" | "workspace_id" | "home" | "cwd"
 >;
-type ManagedRolloutScope = { binding: string; scope: string; proof?: CodexRolloutProof };
+type ManagedRolloutScope = {
+  binding: string;
+  scope: string;
+  proof?: CodexRolloutProof;
+  readNative?: true;
+};
 
 function managedMessageScope(record: ManagedMessageScope) {
   return JSON.stringify([
@@ -103,6 +169,15 @@ export class ManagedCodexHistory {
 
   sourceScope(record: ManagedMessageScope): string {
     return this.#rollout(record).scope;
+  }
+
+  hasReadNative(record: ManagedMessageScope) {
+    const rollout = this.#rollouts.get(record.id);
+    return rollout?.binding === managedMessageScope(record) && rollout.readNative === true;
+  }
+
+  markNativeRead(record: ManagedMessageScope) {
+    this.#rollout(record).readNative = true;
   }
 
   nativePage(record: ManagedMessageScope) {
@@ -281,28 +356,47 @@ export function createCodexHistoryReader({
   paging,
   imageScope,
   codexRefHint,
-  verifiedCodexControlDirectory,
   verifiedCodexSubagentParent,
 }: SessionHistoryContext): SessionHistoryProvider {
+  function historyDirectory(nativeRef: string, allowUnwritten = false, revalidating = false) {
+    return readHistoryIndex(() => {
+      const transcript = codex.indexedHistoryRollout(nativeRef);
+      if (transcript !== undefined)
+        return { cwd: codex.historyDirectory(nativeRef, transcript), transcript };
+      if (!allowUnwritten) throw new Error(REMOTE_ERROR_CODES.historyReadMissing);
+    }, revalidating);
+  }
   async function indexedSource(
     id: string,
     workspace: string | null,
     collection?: SessionCollection,
   ) {
-    const matches = (nativeRef: string) => store.id("codex", nativeRef) === id;
-    const hint =
-      store.nativeRefHint?.(id) ?? codex.knownIndexedRef(id) ?? (await codexRefHint?.(id));
-    const source = codex
-      .list(workspace, {
+    let matchedIndexRow = false;
+    const matches = (nativeRef: string) => {
+      if (store.id("codex", nativeRef) !== id) return false;
+      matchedIndexRow = true;
+      return true;
+    };
+    let hint: string | undefined;
+    try {
+      hint = store.nativeRefHint?.(id) ?? codex.knownIndexedRef(id) ?? (await codexRefHint?.(id));
+    } catch (error) {
+      throw historyIndexError(error);
+    }
+    const listing = readHistoryIndex(() =>
+      codex.list(workspace, {
         ...(collection === undefined ? {} : { collection }),
         nativeRef: hint,
         matches,
-      })
-      .sessions.find(
-        (candidate) =>
-          (collection === undefined || candidate.collection === collection) &&
-          matches(candidate.session.native_ref),
-      );
+        busyTimeoutMs: 0,
+      }),
+    );
+    const source = listing.sessions.find(
+      (candidate) =>
+        (collection === undefined || candidate.collection === collection) &&
+        matches(candidate.session.native_ref),
+    );
+    if (!source && !matchedIndexRow) throw missingHistoryIndex(listing.incomplete);
     if (source) codex.rememberIndexedRef(id, source.session.native_ref);
     return source;
   }
@@ -356,40 +450,32 @@ export function createCodexHistoryReader({
         ? { native: source.session, workspace: source.cwd, transcript: source.transcript }
         : undefined;
     },
+    nativeHistoryDirectory: historyDirectory,
     nativeDirectorySource(nativeRef, workspace, directory, unavailable) {
       const cwd = canonicalize(directory);
       if (!lstatSync(cwd).isDirectory() || !within(cwd, canonicalize(workspace)))
         throw new Error("session-workspace-mismatch");
-      const verify = () => {
-        const identity = verifiedCodexControlDirectory(nativeRef);
-        if (
-          !identity ||
-          identity.id !== nativeRef.toLowerCase() ||
-          pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd)
-        )
+      const requireDirectory = (revalidating: boolean) => {
+        const identity = historyDirectory(nativeRef, false, revalidating);
+        if (!identity || pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd))
           throw new Error("unverified-session-identity");
+        return identity.transcript;
       };
-      verify();
-      const source = codex
-        .list(null, { nativeRefs: [nativeRef] })
-        .sessions.find(
-          (candidate) =>
-            candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase() &&
-            candidate.session.origin !== "auxiliary",
-        );
-      if (!source) throw new Error(unavailable);
+      const initial = requireDirectory(false);
+      const listing = readHistoryIndex(() =>
+        codex.list(null, { nativeRefs: [nativeRef], busyTimeoutMs: 0 }),
+      );
+      const source = listing.sessions.find(
+        (candidate) => candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase(),
+      );
+      if (!source) throw missingHistoryIndex(listing.incomplete);
+      if (source.session.origin === "auxiliary") throw new Error(unavailable);
+      const expectedPath = codexRolloutPath(source.transcript).logicalPath;
+      if (codexRolloutPath(initial).logicalPath !== expectedPath)
+        throw new TranscriptPathChangedError();
       const verifyIndex = () => {
-        let indexed: string | undefined;
-        try {
-          indexed = codex.indexedHistoryRollout(source.session.native_ref);
-        } catch (cause) {
-          // A temporarily unreadable index is not evidence that the cursor expired.
-          throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause });
-        }
-        if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);
-        if (
-          codexRolloutPath(indexed).logicalPath !== codexRolloutPath(source.transcript).logicalPath
-        )
+        const indexed = requireDirectory(true);
+        if (codexRolloutPath(indexed).logicalPath !== expectedPath)
           throw new TranscriptPathChangedError();
         return indexed;
       };
@@ -397,22 +483,15 @@ export function createCodexHistoryReader({
         native: source.session,
         transcript: source.transcript,
         cwd,
-        verify,
+        verify: verifyIndex,
         async captureTranscriptIdentity() {
           const before = await readCodexRolloutProof(source.transcript);
           return async () => {
             const indexed = verifyIndex();
-            try {
-              const after = await readCodexRolloutProof(indexed, before);
-              if (after !== before && !(await continuesCodexRollout(before, after)))
-                throw new TranscriptPathChangedError();
-              return after;
-            } catch (error) {
-              // The indexed rollout can move again between resolution and fingerprinting.
-              if (error instanceof Error && error.message === REMOTE_ERROR_CODES.historyReadMissing)
-                throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause: error });
-              throw error;
-            }
+            const after = await readCodexRolloutProof(indexed, before);
+            if (after !== before && !(await continuesCodexRollout(before, after)))
+              throw new TranscriptPathChangedError();
+            return after;
           };
         },
       };
@@ -430,10 +509,11 @@ export function createCodexHistoryReader({
       let file = transcript;
       if (!file) {
         currentTask()?.checkpoint();
-        const source = codex
-          .list(null)
-          .sessions.find((value) => value.session.native_ref === native.native_ref);
-        if (!source) throw new Error("Codex session is no longer available");
+        const listing = readHistoryIndex(() => codex.list(null, { nativeRef: native.native_ref }));
+        const source = listing.sessions.find(
+          (value) => value.session.native_ref === native.native_ref,
+        );
+        if (!source) throw missingHistoryIndex(listing.incomplete);
         file = source.transcript;
       }
       // Extract a plain rollout for backwards pages with the original transcript offsets.
@@ -476,7 +556,9 @@ export function createCodexHistoryReader({
       const seen = new Set([parent.nativeId]);
       let parents = new Set([parent.nativeId]);
       for (let depth = 0; depth < 8 && candidates.length < 128; depth++) {
-        const listing = codex.list(parent.workspace, { parents, limit: 128 - candidates.length });
+        const listing = readHistoryIndex(() =>
+          codex.list(parent.workspace, { parents, limit: 128 - candidates.length }),
+        );
         const next = new Set<string>();
         for (const source of listing.sessions) {
           if (seen.has(source.session.native_ref) || !source.session.spawned_by_session_id)

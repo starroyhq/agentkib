@@ -7987,9 +7987,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       warnings: string[];
     };
     if (nativeHistory) {
-      const identity = this.host.sessions.verifiedCodexControlDirectory(managed.native_id!);
-      if (!identity || identity.id !== managed.native_id!.toLowerCase())
-        throw new Error("unverified-session-identity");
+      const identity = this.host.sessions.codexHistoryDirectory(managed.native_id!);
       const cwd = canonicalize(managed.cwd ?? identity.cwd);
       const workspace = canonicalize(this.host.store.workspacePath(managed.workspace_id));
       if (!within(cwd, workspace) || pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd))
@@ -8019,10 +8017,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       // Codex writes a started thread only with its first message. Until then this
       // connected runner's ledger is the whole history, with no native images to add.
-      if (managed.native_id && this.host.sessions.codexThreadWritten(managed.native_id)) {
-        const identity = this.host.sessions.verifiedCodexControlDirectory(managed.native_id);
-        if (!identity || identity.id !== managed.native_id.toLowerCase())
-          throw new Error("unverified-session-identity");
+      const nativeId = managed.native_id;
+      const identity = nativeId
+        ? this.host.sessions.codexHistoryDirectory(
+            nativeId,
+            runner?.written === false &&
+              !this.#managedHistory.hasReadNative(managed) &&
+              events.events.length === 0,
+          )
+        : undefined;
+      if (nativeId && identity) {
         const cwd = canonicalize(managed.cwd ?? identity.cwd);
         const workspace = canonicalize(this.host.store.workspacePath(managed.workspace_id));
         if (
@@ -8030,18 +8034,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           pathIdentity(canonicalize(identity.cwd)) !== pathIdentity(cwd)
         )
           throw new Error("session-workspace-mismatch");
+        this.#managedHistory.markNativeRead(managed);
         let sourceRevision: string | null = null;
-        const transcript = this.host.sessions.verifiedCodexReadTranscript(
-          managed.native_id,
-          workspace,
-        );
-        if (transcript) {
-          try {
-            const stat = statSync(transcript, { bigint: true });
-            sourceRevision = `${transcript}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
-          } catch {
-            /* Compressed/missing sources still get a fresh verified read below. */
-          }
+        const { transcript } = identity;
+        try {
+          const stat = statSync(transcript, { bigint: true });
+          sourceRevision = `${transcript}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+        } catch {
+          /* Recheck native media without reusing a stale cache entry. */
         }
         const cacheKey = createHash("sha256")
           .update(
@@ -8059,17 +8059,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         const cached = sourceRevision ? this.#managedImagePages.get(cacheKey) : undefined;
         const read = () =>
           enrichLedgerImages(events, (cursor, imageScanBudget) =>
-            this.host.sessions.eventsForNative(
-              "codex",
-              managed.native_id!,
-              workspace,
-              cursor,
-              100,
-              {
-                codexDirectory: cwd,
-                imageScanBudget,
-              },
-            ),
+            this.host.sessions.eventsForNative("codex", nativeId, workspace, cursor, 100, {
+              codexDirectory: cwd,
+              imageScanBudget,
+            }),
           );
         const pending =
           cached && Date.now() - cached.at < 5_000

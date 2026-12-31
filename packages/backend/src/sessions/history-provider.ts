@@ -145,6 +145,10 @@ export type SessionHistoryProvider = {
   ): Promise<SessionDocument>;
   imageSource?(id: string): IndexedImageSource;
   nativeWorkspaceSource?(nativeRef: string, workspace: string): NativeSource;
+  nativeHistoryDirectory?(
+    nativeRef: string,
+    allowUnwritten: boolean,
+  ): { cwd: string; transcript: string } | undefined;
   nativeDirectorySource?(
     nativeRef: string,
     workspace: string,
@@ -179,7 +183,6 @@ export type SessionHistoryContext = {
   imageScope(native: NativeSession, workspace: string): string;
   resolveSession(sessionId: string): Promise<HistorySource>;
   codexRefHint?(id: string): Promise<string | undefined>;
-  verifiedCodexControlDirectory(nativeRef: string): { id: string; cwd: string } | undefined;
   verifiedCodexSubagentParent(
     sessionId: string,
     nativeId: string,

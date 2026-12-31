@@ -195,7 +195,6 @@ export class SessionReaders {
       imageScope: (native, workspace) => this.#imageScope(native, workspace),
       resolveSession: (sessionId) => this.resolve(sessionId),
       codexRefHint: (id) => this.#coldCodexRef(id),
-      verifiedCodexControlDirectory: (nativeRef) => this.verifiedCodexControlDirectory(nativeRef),
       verifiedCodexSubagentParent: (sessionId, nativeId, workspace) =>
         this.verifiedCodexSubagentParent(sessionId, nativeId, workspace),
       verifiedClaudeImageSource: (id) => this.verifiedClaudeReadSource(id),
@@ -448,6 +447,16 @@ export class SessionReaders {
   }
   codexThreadWritten(nativeRef: string): boolean {
     return this.#codex.writtenThreadIds([nativeRef]).has(nativeRef.toLowerCase());
+  }
+  codexHistoryDirectory(nativeRef: string): { cwd: string; transcript: string };
+  codexHistoryDirectory(
+    nativeRef: string,
+    allowUnwritten: boolean,
+  ): { cwd: string; transcript: string } | undefined;
+  codexHistoryDirectory(nativeRef: string, allowUnwritten = false) {
+    const read = this.#history.get("codex")?.nativeHistoryDirectory;
+    if (!read) throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    return read(nativeRef, allowUnwritten);
   }
   get antigravityWriter() {
     return this.#antigravity.writer;

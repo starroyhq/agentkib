@@ -31,6 +31,7 @@ import {
 import { useSessionController } from "../src/features/sessions/conversation/desktop-session-controller";
 import { CodexAppServerSession } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
+import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
 import { Commands } from "../../../packages/backend/src/commands";
 import { ConversationReadStates } from "../../../packages/backend/src/conversation-read-state";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
@@ -194,6 +195,8 @@ function fixture() {
   }
   return {
     root,
+    database,
+    rollout,
     web,
     create,
     writeThread,
@@ -345,6 +348,49 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     await expect(
       f.web.request({ operation: "events", sessionId, limit: 50 }),
     ).resolves.toMatchObject({ events: expect.any(Array) });
+  });
+
+  describe.each(["connected", "reopened"] as const)("%s managed history", (mode) => {
+    it.each([
+      ["exclusive lock", REMOTE_ERROR_CODES.operationBusy],
+      ["removed index row", REMOTE_ERROR_CODES.historyReadMissing],
+      ["damaged index", REMOTE_ERROR_CODES.transcriptUnreadable],
+      ["missing index table", REMOTE_ERROR_CODES.transcriptUnreadable],
+      ["missing rollout", REMOTE_ERROR_CODES.historyReadMissing],
+      ["damaged rollout header", REMOTE_ERROR_CODES.transcriptUnreadable],
+    ] as const)("preserves the reason for %s", async (failure, reason) => {
+      const f = fixture();
+      const sessionId = await f.create();
+      f.writeThread(threadId, [rolloutMessage("Before", 1), rolloutMessage("Before", 2)]);
+      if (mode === "reopened") await f.web.closeAsync();
+      const runtime = mode === "connected" ? f.web : f.reopen();
+      const read = () =>
+        readSessionHistory(() => runtime.request({ operation: "events", sessionId, limit: 1 }));
+      // The connected lane has seen the persisted thread. The reopened lane
+      // must distinguish the failure without a successful read in that runtime.
+      const before = mode === "connected" ? ((await read()) as ConversationEventPage) : undefined;
+      if (failure === "exclusive lock") {
+        f.database.exec("BEGIN EXCLUSIVE");
+        try {
+          const start = performance.now();
+          await expect(read()).rejects.toMatchObject({ message: reason });
+          expect(performance.now() - start).toBeLessThan(500);
+        } finally {
+          f.database.exec("ROLLBACK");
+        }
+        if (before) await expect(read()).resolves.toEqual(before);
+        else await expect(read()).resolves.toMatchObject({ events: [{ content: "Before 2" }] });
+        return;
+      }
+      if (failure === "removed index row")
+        f.database.prepare("DELETE FROM threads WHERE id=?").run(threadId);
+      else if (failure === "damaged index")
+        writeFileSync(path.join(f.root, "home", "state_2.sqlite"), "not a SQLite database");
+      else if (failure === "missing index table") f.database.exec("DROP TABLE threads");
+      else if (failure === "missing rollout") rmSync(f.rollout);
+      else writeFileSync(f.rollout, "{invalid header}\n");
+      await expect(read()).rejects.toMatchObject({ message: reason });
+    });
   });
 
   it("keeps already displayed history when the rollout skips a damaged row", async () => {
@@ -637,24 +683,24 @@ describe("a Codex thread started by AgentKib before its first message", () => {
         pageRead = true;
         return page;
       });
-      const verify = SessionReaders.prototype.verifiedCodexControlDirectory;
-      vi.spyOn(SessionReaders.prototype, "verifiedCodexControlDirectory").mockImplementation(
-        function (this: SessionReaders, ...args) {
-          const directory = verify.apply(this, args);
+      const verify = CodexSessions.prototype.indexedHistoryRollout;
+      const verifyIndex = vi
+        .spyOn(CodexSessions.prototype, "indexedHistoryRollout")
+        .mockImplementation(function (this: CodexSessions, ...args) {
           if (pageRead) {
             pageRead = false;
             busy.exec("BEGIN EXCLUSIVE");
           }
-          return directory;
-        },
-      );
+          return verify.apply(this, args);
+        });
       const start = performance.now();
       const refused = await readPreviousPage().catch((error: unknown) => rpcFailure("read", error));
       const elapsed = performance.now() - start;
       expect(busy.isTransaction).toBe(true);
+      expect(verifyIndex).toHaveBeenCalledTimes(3);
       expect.soft(elapsed).toBeLessThan(500);
       expect(refused).toMatchObject({
-        error: { code: -32000, data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
+        error: { code: -32000, data: { detail: REMOTE_ERROR_CODES.operationBusy } },
       });
       expect(refused).not.toHaveProperty("error.data.reason");
     } finally {

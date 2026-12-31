@@ -10,8 +10,8 @@ import { codexTurnRefusalEvidence } from "./codex-turn-error";
 import {
   accumulateTurnEvidence,
   emptyTurnEvidence,
-  inferredTurnRefusal,
-  reduceTurnAttribution,
+  projectTurnAttribution,
+  type TurnDispatchFacts,
   type TurnClient,
   type TurnEvidence,
   type TurnReport,
@@ -50,7 +50,9 @@ class DispatchedTurn {
   readonly candidates = new Map<string, TurnEvidence>();
   readonly refusalAt = new Map<string, boolean>();
   readonly continuity = { intact: true };
-  acknowledgment?: { id: string; client: TurnClient };
+  acknowledgment: TurnDispatchFacts["acknowledgment"];
+  deliveryConfirmed = false;
+  relationIntact = true;
   overflowed = false;
   adopted?: string;
   lastRefusal?: "pending" | "denied";
@@ -58,6 +60,7 @@ class DispatchedTurn {
   bound = false;
   rpcFinished = false;
   finishedAt?: string;
+  readonly account: CodexTurnAccountWitness;
 
   constructor(
     readonly observation: CodexModelTurnObservation,
@@ -65,9 +68,12 @@ class DispatchedTurn {
     readonly completeCut: boolean,
     readonly exclusive: boolean,
     readonly maintenance: boolean,
-    readonly account: CodexTurnAccountWitness,
     readonly target: { execution?: () => boolean; refusal: () => boolean },
-  ) {}
+  ) {
+    this.account = observation.captureAccount(
+      () => this.deliveryConfirmed && this.relationIntact && target.execution?.() === true,
+    );
+  }
 
   get requestId() {
     return this.observation.requestId;
@@ -99,6 +105,13 @@ class DispatchedTurn {
     if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
   }
 
+  acknowledge(turn: JsonObject, sequence: number) {
+    if (this.acknowledgment || typeof turn.id !== "string" || !turn.id) return;
+    this.acknowledgment = { id: turn.id, client: turnClient(turn), sequence };
+    this.rpcFinished = true;
+    this.deliveryConfirmed = this.flush().kind === "acknowledged";
+  }
+
   revokeExecution() {
     if (!this.continuity.intact) return;
     this.continuity.intact = false;
@@ -114,44 +127,19 @@ class DispatchedTurn {
   }
 
   flush() {
-    const relation = reduceTurnAttribution(this);
-    const associated = "id" in relation ? this.candidates.get(relation.id) : undefined;
-    const contestRelevant =
-      !this.acknowledgment ||
-      !this.acknowledgment.client.length ||
-      this.acknowledgment.client.includes(this.requestId);
-    const candidate = (turn: TurnEvidence) =>
-      !this.excluded.has(turn.id) &&
-      (!this.acknowledgment || this.acknowledgment.id === turn.id) &&
-      (!turn.clients.size || turn.clients.has(this.requestId)) &&
-      contestRelevant;
-    let pendingRefusal = false;
-    let unassigned = false;
-    for (const turn of this.candidates.values()) {
-      const reason = turn.terminal ? inferredTurnRefusal(turn) : turn.finalRefusal;
-      if (!candidate(turn) || !(reason & 1)) continue;
-      if (!this.rpcFinished || turn.clients.has(this.requestId) || this.acknowledgment)
-        pendingRefusal = true;
-      else unassigned = true;
-    }
-    const refusal = associated && inferredTurnRefusal(associated);
-    if (associated && refusal === 1 && this.refusalAt.get(associated.id) === true) {
-      this.#refuse("denied");
-    } else if (associated && refusal === 1) {
-      this.observation.freeze();
-      this.#refuse();
-    } else if (pendingRefusal) {
-      // A negative observation must not permit another connection to race the ACK.
-      this.#refuse("pending");
-    } else {
-      if (this.lastRefusal === "denied" || unassigned) this.observation.freeze();
-      this.#refuse();
-    }
+    const { relation, associated, refusal, denial, freeze } = projectTurnAttribution(
+      this,
+      this.refusalAt,
+      this.rpcFinished,
+    );
+    if (freeze || (this.lastRefusal === "denied" && !denial)) this.observation.freeze();
+    this.#refuse(denial);
 
     if (
       relation.kind === "conflict" ||
       (this.adopted && (!("id" in relation) || this.adopted !== relation.id))
     ) {
+      this.relationIntact = false;
       this.revokeExecution();
       return relation;
     }
@@ -168,7 +156,7 @@ class DispatchedTurn {
         this.bound = true;
       }
     }
-    if (associated?.executionRefuted || (refusal ?? 0) > 0) {
+    if (associated?.executionRefuted || refusal > 0) {
       if (this.success) authorization?.revoke();
       this.success = false;
     } else if (this.bound && !this.success && associated?.succeeded && current?.()) {
@@ -196,8 +184,7 @@ export class CodexModelTurns {
   #pending?: DispatchedTurn;
   #unresolved = new Map<string, DispatchedTurn>();
   #accepted = new Map<string, DispatchedTurn>();
-  #turnAccounts = new Map<string, CodexTurnAccountWitness>();
-  #writerAccount?: CodexTurnAccountWitness;
+  #arrival = 0;
   #reportedActive?: string;
   #unconfirmedDispatch?: DispatchedTurn;
   #unconfirmedMaintenance = false;
@@ -232,7 +219,6 @@ export class CodexModelTurns {
         this.#occupancy.settled &&
         !this.#occupancy.openIds.size,
       maintenance,
-      observation.captureAccount(target.execution),
       target,
     );
   }
@@ -278,7 +264,8 @@ export class CodexModelTurns {
   }
 
   turnAccount(turnId: string | null | undefined) {
-    return turnId ? this.#turnAccounts.get(turnId) : undefined;
+    const dispatch = turnId ? this.#accepted.get(turnId) : undefined;
+    return dispatch?.relationIntact ? dispatch.account : undefined;
   }
 
   beginHistory() {
@@ -293,7 +280,6 @@ export class CodexModelTurns {
   observeHistoryTurns(page: CodexOccupancyPage, watermark?: number) {
     const result = this.#occupancy.observe(page, watermark);
     for (const turnId of result.closedTurns) {
-      this.#turnAccounts.delete(turnId);
       if (this.#reportedActive === turnId) this.#reportedActive = undefined;
     }
     if (!this.#occupancy.settled) this.#revokeActiveExecution();
@@ -303,6 +289,7 @@ export class CodexModelTurns {
   hostCallbacks(observation: CodexModelTurnObservation) {
     return {
       beforeTurnStart: (exclusive: boolean) => this.start(observation, false, exclusive),
+      observeTurnReply: (value: unknown) => this.observeReply(observation, value),
       confirmTurn: (turn: JsonObject) =>
         this.accept(observation, turn, turn.status === "inProgress"),
       discardTurn: () => this.discard(observation),
@@ -311,7 +298,6 @@ export class CodexModelTurns {
 
   settleTurn(turnId: string) {
     this.#occupancy.complete(turnId);
-    this.#turnAccounts.delete(turnId);
     if (this.#reportedActive === turnId) this.#reportedActive = undefined;
     if (!this.#occupancy.openIds.size) this.#unconfirmedDispatch = undefined;
   }
@@ -321,9 +307,8 @@ export class CodexModelTurns {
     this.#pending?.revokeExecution();
   }
 
-  #startTurn(turnId: string, account?: CodexTurnAccountWitness) {
+  #startTurn(turnId: string) {
     if (this.#occupancy.start(turnId)) {
-      if (account) this.#turnAccounts.set(turnId, account);
       if (!this.#occupancy.settled) this.#revokeActiveExecution();
     }
   }
@@ -367,27 +352,40 @@ export class CodexModelTurns {
     this.#remember(this.#unresolved, pending.requestId, pending);
   }
 
+  observeReply(observation: CodexModelTurnObservation | undefined, value: unknown) {
+    const pending = this.#pending;
+    if (
+      !pending ||
+      pending.observation !== observation ||
+      !isObject(value) ||
+      !isObject(value.turn)
+    )
+      return;
+    const turn = value.turn;
+    if (typeof turn.id !== "string" || !turn.id) return;
+    pending.acknowledge(turn, ++this.#arrival);
+    if (turn.status === "inProgress" && !pending.candidates.get(turn.id)?.terminal)
+      this.#startTurn(turn.id);
+  }
+
   accept(observation: CodexModelTurnObservation | undefined, turn: JsonObject, running = true) {
     const pending = this.#pending;
     if (!pending || pending.observation !== observation || typeof turn.id !== "string")
       return false;
     const id = turn.id;
     this.#pending = undefined;
-    pending.rpcFinished = true;
     // Some ACKs report a completed row, while standard turn/start replies are in progress.
     // The ACK confirms W separately; a terminal notification supplies execution evidence.
-    pending.acknowledgment = { id, client: turnClient(turn) };
-    const relation = pending.flush();
-    if (relation.kind !== "acknowledged") {
+    pending.acknowledge(turn, ++this.#arrival);
+    if (!pending.deliveryConfirmed) {
       this.#unconfirmedDispatch = pending;
       pending.revokeExecution();
       if (running && !pending.candidates.get(id)?.terminal) this.#startTurn(id);
       this.#remember(this.#unresolved, pending.requestId, pending);
       return false;
     }
-    if (!pending.maintenance) this.#writerAccount = pending.account;
     this.#remember(this.#accepted, id, pending);
-    if (running && !pending.candidates.get(id)?.terminal) this.#startTurn(id, pending.account);
+    if (running && !pending.candidates.get(id)?.terminal) this.#startTurn(id);
     else this.settleTurn(id);
     return true;
   }
@@ -435,12 +433,9 @@ export class CodexModelTurns {
       const client = turnClient(turn);
       if (!this.#occupancy.isClosed(id)) {
         this.#reportedActive = id;
-        const pending = this.#pending;
-        const own =
-          pending && (!client.length || (client.length === 1 && client[0] === pending.requestId));
-        this.#startTurn(id, pending ? (own ? pending.account : undefined) : this.#writerAccount);
+        this.#startTurn(id);
       }
-      this.#report({ kind: "started", id, client });
+      this.#report({ kind: "started", id, client, sequence: ++this.#arrival });
       this.#bindMaintenance();
     } else if (
       event.method === "turn/completed" &&
@@ -466,13 +461,12 @@ export class CodexModelTurns {
     }
     for (const unresolved of this.#unresolved.values()) {
       if (unresolved === owner) continue;
-      if (
-        unresolved.candidates.has(report.id) ||
-        (report.kind !== "error" && report.client.includes(unresolved.requestId))
-      ) {
-        unresolved.report(report);
-        unresolved.flush();
-      }
+      if (!unresolved.candidates.has(report.id) && (owner || this.#occupancy.isClosed(report.id)))
+        continue;
+      // A final error can precede the first report that identifies its owner.
+      // Capture its original model here, without giving an unowned error a scope.
+      unresolved.report(report);
+      unresolved.flush();
     }
     if (report.kind !== "error") {
       for (const accepted of this.#accepted.values()) {

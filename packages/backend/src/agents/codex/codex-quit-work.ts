@@ -308,6 +308,7 @@ export async function codexExclusiveOpen(
   runner: { session: CodexAppServerSession; queueVerified: boolean | null },
   threadId: string,
 ) {
+  // Compatibility: Codex 0.147.0 has no native queue for direct-open attribution.
   if (!runner.queueVerified)
     return codexServerVersion(runner.session.userAgent) === MINIMUM_CODEX_WRITER_VERSION;
   const queue = await readManagedQueue(runner.session, threadId, 1).catch(() => undefined);

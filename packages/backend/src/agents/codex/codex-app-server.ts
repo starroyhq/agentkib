@@ -161,6 +161,7 @@ export class CodexAppServerSession extends EventEmitter {
     params: unknown,
     onDispatch?: () => void,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    onResult?: (result: unknown) => void,
   ): Promise<unknown> {
     if (!this.connected)
       throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
@@ -178,6 +179,16 @@ export class CodexAppServerSession extends EventEmitter {
       }, timeoutMs);
       this.#pending.set(id, (value) => {
         clearTimeout(timer);
+        // Observe the reply before a later line in this stdout chunk can reach
+        // the notification listeners. The caller still awaits delivery.
+        if (value.error === undefined && "result" in value && onResult) {
+          try {
+            onResult(value.result);
+          } catch (error) {
+            reject(error);
+            return;
+          }
+        }
         resolve(value);
       });
     });

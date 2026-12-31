@@ -373,12 +373,27 @@ export class CodexAccountModelCatalog {
         config === configurationStamp(next.home, next.cwd);
       const fromSender = (next: ModelTarget) => {
         if (!matchesTarget(next)) return false;
-        if (!access.explicitlyUnrouted) return true;
         const key = JSON.stringify([original?.id, next.home, next.cwd]);
         const latest = this.#catalogVersions.get(key);
-        // A no-routing transfer cannot reuse the source's unlisted exemption.
-        // A newer locally observed revocation can therefore stop the interruption itself.
-        return !!latest && catalogIncludesCombination(latest.snapshot, next);
+        if (!latest) return !access.explicitlyUnrouted;
+        const { snapshot } = latest;
+        if (catalogIncludesCombination(snapshot, next)) return true;
+        const execution = this.#executions.get(next.id);
+        // A model present with a contradictory combination is hard evidence on
+        // either route. Only the routed case can consider a wholly omitted model.
+        return (
+          !access.explicitlyUnrouted &&
+          !!next.model &&
+          snapshot.complete &&
+          !snapshot.ambiguous?.includes(next.model) &&
+          !snapshot.models.some(({ id }) => id === next.model) &&
+          !!execution &&
+          execution.generation === original &&
+          execution.transferEpoch === transferEpoch &&
+          execution.config === config &&
+          sameCombination(execution.target, next) &&
+          instance(execution.target) === instance(next)
+        );
       };
       return {
         current,

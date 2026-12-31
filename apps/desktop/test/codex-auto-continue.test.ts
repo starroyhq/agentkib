@@ -11804,6 +11804,9 @@ describe("Codex automatic CLI continuation", () => {
       }
       const active = await f.live();
       expect(active).toMatchObject({ status: "running", turnId: "partial-active" });
+      f.intercept((method, params) =>
+        method === "turn/steer" ? { turnId: params.expectedTurnId } : undefined,
+      );
       const steered = await f.sendWithState(active, {
         operation: "steer",
         turnId: "partial-active",

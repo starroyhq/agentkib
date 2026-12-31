@@ -740,6 +740,34 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
+  it.skipIf(process.platform === "win32").each(["lost origin", "unproven receipt"])(
+    "rechecks %s after assignment at the first strict-private Worker send",
+    async (defect) => {
+      const worker = await createAndAssignPrivateWorker();
+      const db = privateLedger(false);
+      try {
+        const changed =
+          defect === "lost origin"
+            ? db
+                .prepare("UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?")
+                .run(worker.session)
+            : db
+                .prepare(
+                  "UPDATE managed_commands SET result=json_remove(result,'$.fingerprint') WHERE request_id=?",
+                )
+                .run(worker.request.requestId);
+        expect(changed.changes).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(
+        await worker.call("worker_send", { text: "Must not reach the native owner" }),
+      ).toMatchObject({ accepted: false });
+      expect(promptFrames()).toEqual([worker.createFrame]);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "rejects the first strict-private Worker send when the writer changes after assignment",
     async () => {

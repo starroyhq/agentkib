@@ -4436,6 +4436,81 @@ it("proves the M5 strict-private chain through assignment, worker_send and manag
   expect(receipt.controlOutcome).toBe("accepted");
 });
 
+async function expectStrictPrivateAdmissionMutation(
+  mutate: (request: Record<string, unknown>) => Record<string, unknown>,
+) {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const original = WorkerDispatchLedger.prototype.registerTask;
+  const registration = vi
+    .spyOn(WorkerDispatchLedger.prototype, "registerTask")
+    .mockImplementation(
+      function (this, currentLead, worker, request, title, bodyLength, delivery, revalidate) {
+        return original.call(
+          this,
+          currentLead,
+          worker,
+          mutate({ ...request }),
+          title,
+          bodyLength,
+          delivery,
+          revalidate,
+        );
+      },
+    );
+  try {
+    const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+      worker: "worker-1",
+      text: "Strict-private identity mutation",
+    });
+    const receipt = JSON.parse(dispatch.text) as { accepted?: boolean; requestId?: string };
+    expect(receipt.accepted).toBe(false);
+    expect(receipt.requestId).toEqual(expect.any(String));
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    const database = openManagedLedger(f.data, false)!;
+    try {
+      const table = database
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='worker_dispatches'")
+        .get();
+      if (table)
+        expect(
+          database
+            .prepare("SELECT request_id FROM worker_dispatches WHERE request_id=?")
+            .get(receipt.requestId),
+        ).toBeUndefined();
+    } finally {
+      database.close();
+    }
+  } finally {
+    registration.mockRestore();
+  }
+}
+
+it("rejects a stale runtimeBootId at the real worker_send admission boundary", async () => {
+  await expectStrictPrivateAdmissionMutation((request) => ({
+    ...request,
+    runtimeBootId: "stale-runtime-boot",
+  }));
+});
+
+it("rejects a missing sessionId at the real worker_send admission boundary", async () => {
+  await expectStrictPrivateAdmissionMutation(({ sessionId: _removed, ...request }) => request);
+});
+
+it.each(["laneId", "workspaceId"] as const)(
+  "rejects a mismatched %s at the real worker_send admission boundary",
+  async (field) => {
+    await expectStrictPrivateAdmissionMutation((request) => ({
+      ...request,
+      [field]: `wrong-${field}`,
+    }));
+  },
+);
+
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);

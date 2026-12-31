@@ -481,6 +481,7 @@ export class WorkerDispatchLedger {
   constructor(
     private readonly registry: LeadRegistry,
     private readonly changed?: (leadId: string) => void,
+    private readonly enforceAdmission = false,
   ) {
     const { dataDir } = registry;
     this.#unsubscribe = observeManagedCommandResolutions(dataDir, (id) => this.readReceipt(id));
@@ -496,13 +497,23 @@ export class WorkerDispatchLedger {
   registerTask(
     lead: Lead,
     worker: Lane,
-    request: { requestId: string; operation: DispatchOperation; text: string },
+    request: {
+      requestId: string;
+      operation: DispatchOperation;
+      text: string;
+      sessionId?: unknown;
+      deviceId?: unknown;
+      laneId?: unknown;
+      workspaceId?: unknown;
+      runtimeBootId?: unknown;
+    },
     title: string | undefined,
     bodyLength: number,
     delivery: WorkerRoleDelivery | undefined,
     revalidateReview?: () => void,
   ) {
-    assertWorkerDispatchRequest(request, lead, worker);
+    if (this.enforceAdmission)
+      assertWorkerDispatchRequest(request, lead, worker, this.registry.bootId);
     const source = revalidateReview ? "host-forwarded" : "worker-send";
     let fresh: boolean;
     try {

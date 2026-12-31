@@ -361,7 +361,7 @@ export class OrchestrationService {
         .finally(() => this.catchUp())
         .catch(() => undefined);
     });
-    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
+    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged, true);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
         this.#kickReports(id),
@@ -2450,7 +2450,7 @@ export class OrchestrationService {
         const remember = this.#dispatches.registerTask(
           lead,
           assigned,
-          request,
+          receiptRequest,
           title,
           body.length,
           delivery,

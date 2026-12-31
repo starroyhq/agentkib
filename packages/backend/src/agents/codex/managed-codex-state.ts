@@ -771,7 +771,7 @@ export class ManagedCodexState {
         const event = projectItem(item, turn.id, this.#toolContext());
         if (event) events.push(event);
       }
-      const failure = turnErrorEvent(turn, null);
+      const failure = codexCompletionError(turn, null)?.event;
       if (failure) events.push(failure);
       const meta = codexTurnMeta(turn);
       if (meta && typeof turn.id === "string" && turn.id) {

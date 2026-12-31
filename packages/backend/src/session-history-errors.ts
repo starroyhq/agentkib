@@ -173,7 +173,9 @@ export async function readSessionHistory<T>(
       } else failure = sessionHistoryError(error);
       Object.assign(failure, {
         historyReadClass: classification.category,
+        historyReadAction: classification.action,
         historyReadAttempts: attempt,
+        ...(classification.reason && { historyReadReason: classification.reason }),
       });
       throw failure;
     }

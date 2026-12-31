@@ -28,6 +28,14 @@ export type HistoryReadFailureProjection = {
   reason?: RemoteErrorCode;
 };
 
+const historyReadActions = new Set<HistoryReadFailureProjection["retry"]>([
+  "after-backoff",
+  "refresh-source",
+  "check-access",
+  "fix-input",
+  "manual-review",
+]);
+
 const historyFailureClasses = new Map<string, HistoryReadFailureProjection>([
   [
     REMOTE_ERROR_CODES.historyReadFailed,
@@ -92,6 +100,25 @@ const historyFailureClasses = new Map<string, HistoryReadFailureProjection>([
     { category: "limit-or-cursor", retry: "fix-input" },
   ],
 ]);
+
+function serializedHistoryReadFailure(error: unknown): HistoryReadFailureProjection | undefined {
+  if (!(error instanceof RuntimeRequestError)) return undefined;
+  const category = snapshotField(error.data, "historyClass");
+  const retry = snapshotField(error.data, "retryAction");
+  if (
+    typeof category !== "string" ||
+    !(HISTORY_READ_CLASSES as readonly string[]).includes(category) ||
+    typeof retry !== "string" ||
+    !historyReadActions.has(retry as HistoryReadFailureProjection["retry"])
+  )
+    return undefined;
+  const reason = parseRemoteErrorCode(snapshotField(error.data, "reason"));
+  return {
+    category: category as HistoryReadClass,
+    retry: retry as HistoryReadFailureProjection["retry"],
+    ...(reason && { reason }),
+  };
+}
 
 export function classifyHistoryReadReason(reason: unknown): HistoryReadFailureProjection {
   if (typeof reason === "string") {
@@ -180,8 +207,21 @@ const historyFailures = new Map<RemoteErrorCode, number>(
 export function historyReadFailure(error: unknown) {
   const detail =
     error instanceof RuntimeRequestError ? snapshotField(error.data, "detail") : undefined;
-  const code = parseRemoteErrorCode(detail ?? (error instanceof Error ? error.message : undefined));
+  const serialized = serializedHistoryReadFailure(error);
+  const code = parseRemoteErrorCode(
+    snapshotField(error instanceof RuntimeRequestError ? error.data : undefined, "reason") ??
+      detail ??
+      (error instanceof Error ? error.message : undefined),
+  );
   const status = code ? historyFailures.get(code) : undefined;
+  if (serialized) {
+    return {
+      status: status ?? REMOTE_ERROR_CONTRACT.requestFailed.http.status,
+      code: code ?? REMOTE_ERROR_CODES.historyReadFailed,
+      reason: serialized.reason ?? code ?? REMOTE_ERROR_CODES.historyReadFailed,
+      ...serialized,
+    };
+  }
   if (!code || status === undefined) return undefined;
   const classification = classifyHistoryReadReason(code);
   return { status, code, reason: code, ...classification };
@@ -212,6 +252,18 @@ export function runtimeReadDetail(error: unknown) {
 // Call only after verifying that the caller can still read the target session.
 export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
   const detail = runtimeReadDetail(error);
+  const serialized = serializedHistoryReadFailure(error);
+  if (serialized) {
+    const reason =
+      serialized.reason ??
+      parseRemoteErrorCode(
+        snapshotField(error instanceof RuntimeRequestError ? error.data : undefined, "reason"),
+      ) ??
+      parseRemoteErrorCode(detail) ??
+      REMOTE_ERROR_CODES.historyReadFailed;
+    const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
+    return { status: http.status, code, reason, ...serialized };
+  }
   if (detail === REMOTE_ERROR_CODES.operationBusy) {
     const { code, http } = REMOTE_ERROR_CONTRACT.operationBusy;
     return { status: http.status, code, reason: code, ...classifyHistoryReadReason(code) };

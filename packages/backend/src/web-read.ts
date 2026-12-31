@@ -189,7 +189,7 @@ export class WebReadRequests {
   #closing?: Promise<void>;
   #shuttingDown = false;
   #operations = new Set<Promise<unknown>>();
-  #bootId = randomUUID();
+  readonly runtimeBootId = randomUUID();
   readonly #antigravity: AntigravitySessionProvider;
   readonly antigravityD4SessionObservation = createD4SessionObservationBuffer();
   readonly #antigravityWorkerAdmission = new AntigravityWorkerAdmission();
@@ -241,7 +241,7 @@ export class WebReadRequests {
       environment,
       sessionIndex,
       controlSessions: this.#controlSessions,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       isSessionObserved,
       hasRegisteredLead: (id) => deferredCodex?.leadPauseReason?.(id) !== undefined,
@@ -265,7 +265,7 @@ export class WebReadRequests {
       normalizeContextUsage,
       compactingRejection,
     });
-    sessions.setAntigravityRuntimeBootId?.(this.#bootId);
+    sessions.setAntigravityRuntimeBootId?.(this.runtimeBootId);
     this.#antigravity = new AntigravitySessionProvider({
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
       forgetSession,
@@ -275,7 +275,7 @@ export class WebReadRequests {
       sessions,
       dataDir,
       environment,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeD4Session: this.antigravityD4SessionObservation.sink,
@@ -320,7 +320,7 @@ export class WebReadRequests {
       sessions,
       dataDir,
       environment,
-      runtimeBootId: this.#bootId,
+      runtimeBootId: this.runtimeBootId,
       publishConversationEvent,
       catalogChanged,
       indexGeneration,
@@ -372,7 +372,7 @@ export class WebReadRequests {
     );
     this.#serialQueue = new SerialSessionQueue(
       dataDir,
-      this.#bootId,
+      this.runtimeBootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
       (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
@@ -1303,7 +1303,7 @@ export class WebReadRequests {
       live,
       () => this.#antigravity.workerRefusal(sessionId),
       async (snapshot) => {
-        if (snapshot.sessionId !== sessionId || snapshot.runtimeBootId !== this.#bootId)
+        if (snapshot.sessionId !== sessionId || snapshot.runtimeBootId !== this.runtimeBootId)
           return REMOTE_ERROR_CODES.workerStaleOrDisabledControl;
         const summary = this.store.sessions.get(sessionId);
         if (

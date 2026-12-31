@@ -2590,7 +2590,6 @@ export class TypeScriptBackend {
     });
   }
   readonly #workerObserver = workerObserver(() => this.#orchestration);
-
   #laneHost(store: BackendStore, dataDir: string, claudeBootId: string): LaneHost {
     const startedAt = Date.now();
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
@@ -2648,6 +2647,7 @@ export class TypeScriptBackend {
         this.#publishSession(id, "invalidate", { domains: ["queue", "receipts"] }),
       projectAgentPlatform: this.#providerPolicy?.projectAgentPlatform,
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
+      acpWorkerRuntimeBootId: () => this.#webRead?.runtimeBootId,
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
       assignmentProjectKey: assignmentProjectLookup(
         store,

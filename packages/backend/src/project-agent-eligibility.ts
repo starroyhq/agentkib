@@ -98,3 +98,13 @@ export async function readWorkerRole(
         })),
       );
 }
+
+export async function readWorkerEligibility(
+  lanes: Pick<LaneHost, "projectAgentRole" | "managed">,
+  id: string,
+  agent: LaneAgent | undefined,
+  purpose: ProviderRolePurpose,
+  live?: Record<string, unknown> | null,
+): Promise<ProjectAgentWorkerEligibility> {
+  return workerEligibility(agent, await readWorkerRole(lanes, id, agent, purpose, live), live);
+}

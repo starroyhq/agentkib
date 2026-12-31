@@ -1074,11 +1074,12 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
   });
   const orchestration = new OrchestrationService(
     f.data,
-    provider.host.runtimeBootId,
+    "fixture-orchestration-boot",
     {
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => f.web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -4315,7 +4316,7 @@ it.each(["session-busy", "stale-or-disabled-control"] as const)(
   },
 );
 
-it("proves the M5 strict-private chain through assignment, worker_send and managedControl", async () => {
+it("binds the AGY Worker send to the provider generation through managedControl", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);
   const {
@@ -4323,6 +4324,8 @@ it("proves the M5 strict-private chain through assignment, worker_send and manag
     workers: [sessionId],
   } = fleet.groups[0]!;
   const assignment = fleet.orchestration.registry.leadOfLane(sessionId);
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(runtimeBootId).not.toBe(fleet.orchestration.registry.bootId);
   expect(assignment?.lane).toMatchObject({
     sessionId,
     workspaceId,
@@ -4331,7 +4334,7 @@ it("proves the M5 strict-private chain through assignment, worker_send and manag
   const managedControl = vi.spyOn(f.web, "managedControl");
   const dispatch = await fleet.orchestration.call(lead, "worker_send", {
     worker: "worker-1",
-    text: "Strict-private production chain",
+    text: "Provider generation production chain",
   });
   const receipt = JSON.parse(dispatch.text) as {
     accepted?: boolean;
@@ -4418,7 +4421,7 @@ it("proves the M5 strict-private chain through assignment, worker_send and manag
       sessionId,
       deviceId,
       workspaceId,
-      runtimeBootId: evidence.runtimeBootId,
+      runtimeBootId,
       operation: "send",
     })) {
       expectNonEmpty(value, field);
@@ -4434,6 +4437,34 @@ it("proves the M5 strict-private chain through assignment, worker_send and manag
   expect(storedReceipt).toMatchObject({ found: true, requestId, sessionId });
   expect(storedReceipt?.requestId).toBe(requestId);
   expect(receipt.controlOutcome).toBe("accepted");
+});
+
+it("refuses a persisted Worker provider mismatch before registration or a native frame", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  fleet.orchestration.registry.update(lead, (record) => {
+    record.lanes[0]!.agent = "devin";
+  });
+  expect(fleet.orchestration.registry.leadOfLane(sessionId)?.lane.agent).toBe("devin");
+  const writes = [...f.writes];
+  const register = vi.spyOn(WorkerDispatchLedger.prototype, "registerTask");
+
+  const reply = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Do not route with a mismatched provider",
+  });
+
+  expect.soft(JSON.parse(reply.text)).toMatchObject({
+    accepted: false,
+    reason: "worker-assignment-changed",
+    controlOutcome: "not-dispatched",
+  });
+  expect.soft(register).not.toHaveBeenCalled();
+  expect(f.writes).toEqual(writes);
 });
 
 async function expectStrictPrivateAdmissionMutation(
@@ -5474,6 +5505,7 @@ it.each(["paused", "clear", "retired"] as const)(
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           session,
           workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
@@ -6426,6 +6458,7 @@ async function assignedWorker(
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -8715,6 +8748,7 @@ it.each([
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
           session: (id) =>

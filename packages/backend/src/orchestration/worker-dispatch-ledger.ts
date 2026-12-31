@@ -33,7 +33,7 @@ import {
 } from "../sessions/queue-private-evidence";
 import { serialQueuePrefix } from "../sessions/serial-queue-requests";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
-import { assertWorkerDispatchRequest, usesStrictPrivateRuntime } from "./worker-send-admission";
+import { assertWorkerDispatchRequest } from "./worker-send-admission";
 import {
   classifyWorkerReceipt,
   hasQueueCounterevidence,
@@ -511,15 +511,10 @@ export class WorkerDispatchLedger {
     bodyLength: number,
     delivery: WorkerRoleDelivery | undefined,
     revalidateReview?: () => void,
+    providerRuntimeBootId?: () => string | undefined,
   ) {
     if (this.enforceAdmission)
-      assertWorkerDispatchRequest(
-        request,
-        lead,
-        worker,
-        this.registry.bootId,
-        usesStrictPrivateRuntime(worker.agent),
-      );
+      assertWorkerDispatchRequest(request, lead, worker, providerRuntimeBootId);
     const source = revalidateReview ? "host-forwarded" : "worker-send";
     let fresh: boolean;
     try {

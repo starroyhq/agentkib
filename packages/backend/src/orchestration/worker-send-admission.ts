@@ -1,22 +1,30 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import type { Lane, Lead } from "../orchestration-registry";
-import { serialQueueExecutionModes } from "../sessions/serial-queue-requests";
 
-export function usesStrictPrivateRuntime(agent: Lane["agent"]): boolean {
-  if (agent === undefined || !(agent in serialQueueExecutionModes)) return false;
-  return (
-    serialQueueExecutionModes[agent as keyof typeof serialQueueExecutionModes] ===
-    serialQueueExecutionModes.antigravity
-  );
+export function assertWorkerDispatchProvider(
+  lane: Lane,
+  current: Lead,
+  session: { agent?: string; workspaceId: string } | null | undefined,
+): void {
+  const assigned = current.lanes.find(({ id }) => id === lane.id);
+  // Compatibility: Older Worker lanes omit the Codex provider.
+  if (
+    !assigned ||
+    assigned.sessionId !== lane.sessionId ||
+    assigned.workspaceId !== lane.workspaceId ||
+    (assigned.agent ?? "codex") !== (lane.agent ?? "codex") ||
+    session?.agent !== (lane.agent ?? "codex") ||
+    session.workspaceId !== lane.workspaceId
+  )
+    throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
 }
 
 /** Admission identity carried by a production worker_send before dispatch is registered. */
 export function assertWorkerDispatchRequest(
   request: Readonly<Record<string, unknown>>,
   lead: Pick<Lead, "sessionId" | "deviceId">,
-  lane: Pick<Lane, "id" | "sessionId" | "workspaceId">,
-  currentRuntimeBootId: string,
-  compareRuntimeBoot = true,
+  lane: Pick<Lane, "id" | "sessionId" | "workspaceId" | "agent">,
+  providerRuntimeBootId?: () => string | undefined,
 ): void {
   const required = [
     request.sessionId,
@@ -24,7 +32,6 @@ export function assertWorkerDispatchRequest(
     request.laneId,
     request.workspaceId,
     request.runtimeBootId,
-    currentRuntimeBootId,
   ];
   if (required.some((value) => typeof value !== "string" || value.length === 0))
     throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
@@ -35,6 +42,10 @@ export function assertWorkerDispatchRequest(
     request.workspaceId !== lane.workspaceId
   )
     throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
-  if (compareRuntimeBoot && request.runtimeBootId !== currentRuntimeBootId)
+  // ACP uses its provider's boot. Other providers validate their connection at control.
+  if (
+    sessionProviderDeclaration(lane.agent)?.connection?.kind === "acp" &&
+    request.runtimeBootId !== providerRuntimeBootId?.()
+  )
     throw new Error("stale-or-disabled-control");
 }

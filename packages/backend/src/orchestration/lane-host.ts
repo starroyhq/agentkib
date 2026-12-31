@@ -102,6 +102,8 @@ export type LaneHost = {
   dispatchHistoryChanged?(leadId: string): void;
   projectAgentPlatform?: NodeJS.Platform;
   antigravityAcpEnabled?: boolean;
+  /** Current ACP host generation, independent of the Worker live snapshot. */
+  acpWorkerRuntimeBootId?(): string | undefined;
   /** Host route restoration is a hint to reobserve, never a write or connection grant. */
   watchNetwork?(recovered: () => void): () => void;
   providerEnabled?(agent: string | undefined): boolean;

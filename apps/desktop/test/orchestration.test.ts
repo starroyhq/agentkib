@@ -252,11 +252,12 @@ it.each(["lead", "worker"] as const)(
 function host(overrides: Partial<LaneHost> = {}) {
   const calls: Array<Record<string, unknown>> = [];
   const lives = new Map<string, Record<string, unknown>>();
+  const providerBootId = "boot";
   const idle = (sessionId: string) => ({
     sessionId,
     status: "idle",
     revision: 3,
-    runtimeBootId: "boot",
+    runtimeBootId: providerBootId,
     turnId: null,
     sendEnabled: true,
     stopEnabled: false,
@@ -269,7 +270,11 @@ function host(overrides: Partial<LaneHost> = {}) {
       calls.push({ kind: "control", ...value });
       return { accepted: true, controlOutcome: "accepted" };
     },
-    live: async (sessionId) => lives.get(sessionId) ?? idle(sessionId),
+    acpWorkerRuntimeBootId: () => providerBootId,
+    live: async (sessionId, intent) => {
+      const state = lives.get(sessionId) ?? idle(sessionId);
+      return intent === "send" ? { runtimeBootId: providerBootId, ...state } : state;
+    },
     events: async () => [
       { kind: "user-message", content: "brief", turn_id: "t1" },
       { kind: "agent-message", content: "first answer", turn_id: "t1" },
@@ -13477,6 +13482,7 @@ describe("orchestration service", () => {
     const { lanes } = host({
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => "original-boot",
       session: (id) =>
         id === worker
           ? { agent: "antigravity", workspaceId: "w1", title: null }

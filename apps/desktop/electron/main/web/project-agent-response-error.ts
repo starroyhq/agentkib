@@ -29,6 +29,7 @@ const protectedResumeRefusals = [
   errors.permissionDenied,
   errors.workspaceNotAuthorized,
   errors.capabilityUnavailable,
+  errors.controlOutcomeUnconfirmed,
 ] as const;
 
 export function protectedProjectAgentResumeRefusal(error: unknown) {

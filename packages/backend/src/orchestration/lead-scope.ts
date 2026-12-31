@@ -38,6 +38,11 @@ export function leadScopePolicy(scope: LeadScope) {
   ];
 }
 
+// Compatibility: Persisted Workers can omit the Codex provider.
+export function resumeLaneAgent(agent: Lane["agent"]) {
+  return agent ?? "codex";
+}
+
 /** An exact assignment set, independent of presentation order or task status. */
 export function leadResumeMembership(lanes: readonly unknown[]): string | undefined {
   const ids = new Set<string>();
@@ -62,7 +67,9 @@ export function leadResumeMembership(lanes: readonly unknown[]): string | undefi
       return;
     ids.add(id);
     sessions.add(sessionId);
-    identities.push(JSON.stringify([id, createdAt, sessionId, workspaceId, agent ?? "codex"]));
+    identities.push(
+      JSON.stringify([id, createdAt, sessionId, workspaceId, resumeLaneAgent(agent)]),
+    );
   }
   return JSON.stringify(identities.sort());
 }

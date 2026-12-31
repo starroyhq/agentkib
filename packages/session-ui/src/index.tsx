@@ -871,11 +871,17 @@ export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
 export { canResumeManualPause } from "./conversation/sessions/queue-pause-recovery";
 export {
+  beginDelegationStatusRead,
   readDelegationPause,
-  sameDelegationPause,
-  submitDelegationResume,
+  useDelegationResume,
   type DelegationPauseEvidence,
 } from "./conversation/sessions/delegation-resume";
+export {
+  completeDelegationDisplay,
+  DelegationResumeScopeDetails,
+  readDelegationDisplay,
+  type DelegationDisplay,
+} from "./conversation/sessions/delegation-resume-display";
 
 export {
   formatShortRelativeTime,

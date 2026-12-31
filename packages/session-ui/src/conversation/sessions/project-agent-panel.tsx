@@ -46,11 +46,18 @@ import {
 import { useSessionPlatform } from "../../session-platform";
 import { sessionProviderControlsDisabled } from "../../session-provider";
 import {
+  beginDelegationStatusRead,
   readDelegationPause,
   supportsDelegationResume,
   useDelegationResume,
   type DelegationPauseEvidence,
 } from "./delegation-resume";
+import {
+  completeDelegationDisplay,
+  DelegationResumeScopeDetails,
+  readDelegationDisplay,
+  type DelegationDisplay,
+} from "./delegation-resume-display";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -289,6 +296,7 @@ export function ProjectAgentPanel({
   workerRecheckAccess,
   releaseOnly = false,
   sessions,
+  workspaces,
   workerAgent,
   todoSource,
   compactDrawerMode = false,
@@ -317,6 +325,7 @@ export function ProjectAgentPanel({
     agent?: string;
     orchestration?: ConversationSessionSummary["orchestration"];
   }[];
+  workspaces?: readonly { id: string; name: string }[];
   workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
@@ -345,6 +354,7 @@ export function ProjectAgentPanel({
     agent: ProjectAgent | null;
     clock?: ProjectAgentNoticeClock;
     resumeEvidence?: DelegationPauseEvidence;
+    resumeDisplay?: DelegationDisplay;
     scope: object;
   }>();
   const agent = overview?.agent;
@@ -391,27 +401,44 @@ export function ProjectAgentPanel({
     return map;
   }, [sessions]);
 
-  const applyStatus = useCallback((value: unknown, scope: object, fromRead = true) => {
-    const nextLead = projectAgentOf(value);
-    const resumeEvidence = nextLead ? readDelegationPause(value, nextLead.sessionId) : undefined;
-    if (nextLead !== undefined)
+  const withdrawResumeDisplay = useCallback((scope: object) => {
+    setOverview((previous) =>
+      previous?.scope === scope && previous.resumeEvidence
+        ? { ...previous, resumeEvidence: undefined, resumeDisplay: undefined }
+        : previous,
+    );
+  }, []);
+
+  const applyStatus = useCallback(
+    (value: unknown, scope: object, resumeReadId?: number) => {
+      const nextLead = projectAgentOf(value);
+      if (nextLead === undefined || (nextLead && nextLead.sessionId !== selected)) {
+        withdrawResumeDisplay(scope);
+        return;
+      }
+      const resumeEvidence =
+        nextLead && resumeReadId !== undefined
+          ? readDelegationPause(value, selected, resumeReadId)
+          : undefined;
       setOverview({
         agent: nextLead,
         clock: projectAgentOverviewClock(value),
         scope,
-        resumeEvidence:
-          fromRead || resumeEvidence?.requiresHostUpdate === false ? resumeEvidence : undefined,
+        resumeEvidence,
+        resumeDisplay: resumeEvidence ? readDelegationDisplay(value, selected) : undefined,
       });
-    const eligibility = leadEligibilityOf(value);
-    setLeadEligibility(eligibility);
-    if (eligibility) {
-      setCapable(eligibility.availability.available);
-    } else {
-      setCapable(
-        !value || typeof value !== "object" || (value as { capable?: unknown }).capable !== false,
-      );
-    }
-  }, []);
+      const eligibility = leadEligibilityOf(value);
+      setLeadEligibility(eligibility);
+      if (eligibility) {
+        setCapable(eligibility.availability.available);
+      } else {
+        setCapable(
+          !value || typeof value !== "object" || (value as { capable?: unknown }).capable !== false,
+        );
+      }
+    },
+    [selected, withdrawResumeDisplay],
+  );
 
   const confirmWorkspaceResume = desktopOperations?.confirmWorkspaceResume;
   const full = device?.accessMode === "full";
@@ -438,9 +465,14 @@ export function ProjectAgentPanel({
     selected,
     allowWorkerRecheck,
     device?.id,
+    device?.accessMode,
+    device?.send,
     device?.manage,
+    device?.advancedControl,
+    device?.approve,
     workerRecheckAccess?.bootId,
     workerRecheckAccess?.status,
+    !desktop ? workspaces?.map(({ id }) => id).sort() : undefined,
   ]);
   const recoveryScopeKey = JSON.stringify([
     recoveryAuthority,
@@ -464,6 +496,7 @@ export function ProjectAgentPanel({
       if (!selected) return;
       const requests = statusRequests.current;
       const revision = issue();
+      const resumeReadId = beginDelegationStatusRead();
       const deliver = () => {
         if (
           !isCurrent() ||
@@ -483,14 +516,16 @@ export function ProjectAgentPanel({
               ? { scope: recoveryScope, revision, agent: next }
               : undefined,
           );
-          applyStatus(value, recoveryScope);
+          applyStatus(value, recoveryScope, resumeReadId);
         },
         () => {
-          if (deliver()) setRecoveryStatus(undefined);
+          if (!deliver()) return;
+          setRecoveryStatus(undefined);
+          withdrawResumeDisplay(recoveryScope);
         },
       );
     },
-    [selected, client, applyStatus, recoveryScope, issue],
+    [selected, client, applyStatus, recoveryScope, issue, withdrawResumeDisplay],
   );
 
   function enterRecoveryEditor() {
@@ -521,7 +556,7 @@ export function ProjectAgentPanel({
       allowWorkerRecheck && params.operation === "remove-worker"
         ? agent?.workers.find((worker) => worker.sessionId === params.worker)
         : undefined;
-    const acceptCommandStatus = (value: unknown, fromRead = false) => {
+    const acceptCommandStatus = (value: unknown) => {
       if (currentStatusScope.current !== recoveryScope) return;
       const requests = statusRequests.current;
       const superseded = revision <= requests.delivered;
@@ -539,10 +574,9 @@ export function ProjectAgentPanel({
         setRecoveryStatus(undefined);
       }
       if (!superseded) {
-        applyStatus(value, recoveryScope, fromRead);
+        applyStatus(value, recoveryScope);
         const next = projectAgentOf(value);
-        if (!fromRead && next && readDelegationPause(value, next.sessionId)?.requiresHostUpdate)
-          refreshStatus();
+        if (next?.paused) refreshStatus();
       }
     };
     try {
@@ -553,7 +587,8 @@ export function ProjectAgentPanel({
         if (result.outcome === "changed") {
           const returned = projectAgentOf(result.status);
           if (returned === null || returned?.sessionId === selected)
-            acceptCommandStatus(result.status, true);
+            acceptCommandStatus(result.status);
+          else refreshStatus();
           setFailure({
             code: "stale_state",
             phrase: text.resumeStateChanged,
@@ -627,6 +662,12 @@ export function ProjectAgentPanel({
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
   const resumeEvidence = overview?.scope === recoveryScope ? overview.resumeEvidence : undefined;
+  const resumeDisplay = overview?.scope === recoveryScope ? overview.resumeDisplay : undefined;
+  const displayReady = completeDelegationDisplay(
+    resumeDisplay,
+    agent?.workers.map(({ sessionId }) => sessionId) ?? [],
+    !desktop && workspaces ? new Set(workspaces.map(({ id }) => id)) : undefined,
+  );
   const delegationResume = useDelegationResume({
     client,
     sessionId: selected,
@@ -639,6 +680,7 @@ export function ProjectAgentPanel({
       !releaseOnly &&
       !providerDisabled,
     hostSupportsResume,
+    displayReady,
   });
   const canResume = delegationResume.canSubmit;
   const resumeLabel =
@@ -913,7 +955,9 @@ export function ProjectAgentPanel({
     ...(agent.scope.answers ? [text.answers] : []),
   ];
   const recovering = agent.paused && agent.recovering === true;
-  const mayToggle = agent.paused ? canResume : desktop || (full && !!device?.send);
+  const mayToggle = agent.paused
+    ? canResume || (resumeBusy && !!delegationResume.key)
+    : desktop || (full && !!device?.send);
   const catalogRole = sessions?.find(({ id }) => id === agent.sessionId)?.orchestration;
   const pauseDetails = projectAgentPauseDetail(
     text,
@@ -922,7 +966,11 @@ export function ProjectAgentPanel({
       ? catalogRole.requiresUser
       : undefined,
   );
-  const resumeNotice = delegationResume.requiresHostUpdate ? text.resumeUpgradeHost : undefined;
+  const resumeNotice = delegationResume.requiresHostUpdate
+    ? text.resumeUpgradeHost
+    : delegationResume.outcomeUnknown && !failure
+      ? projectAgentReasonPhrase(locale, "control-outcome-unconfirmed")
+      : undefined;
   const mayStop = desktop || (full && !!device?.send);
   if (compactDrawerMode) {
     return (
@@ -933,6 +981,17 @@ export function ProjectAgentPanel({
         noticeClock={noticeClock}
         pauseDetails={pauseDetails}
         resumeNotice={resumeNotice}
+        resumeScope={
+          displayReady &&
+          resumeDisplay &&
+          resumeEvidence?.guard && (
+            <DelegationResumeScopeDetails
+              locale={locale}
+              display={resumeDisplay}
+              workspaces={workspaces}
+            />
+          )
+        }
         leadEligibility={leadEligibility}
         leadStatusBadges={
           <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
@@ -1090,6 +1149,14 @@ export function ProjectAgentPanel({
               </p>
             ) : null}
             {resumeNotice && <p>{resumeNotice}</p>}
+            {displayReady && resumeDisplay && resumeEvidence?.guard && (
+              <DelegationResumeScopeDetails
+                locale={locale}
+                display={resumeDisplay}
+                workspaces={workspaces}
+                showMembers={false}
+              />
+            )}
             {!agent.paused &&
               (!recovering || agent.reason === "usage-limit") &&
               !agent.workers.length && <p>{text.none}</p>}

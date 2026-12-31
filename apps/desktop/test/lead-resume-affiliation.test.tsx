@@ -27,6 +27,7 @@ const bridge = window.agentkibDesktop;
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   Object.defineProperty(window, "agentkibDesktop", { configurable: true, value: bridge });
   vi.restoreAllMocks();
 });
@@ -69,7 +70,12 @@ it.each([
   ["Lead moved away and back", true],
   ["Worker moved away and back", true],
   ["directory writer holds the reservation", true],
+  ["directory busy followed by a late read and a denied refresh", true],
+  ["reply lost while the original command is in flight", false],
   ["Lead moved and returned during presentation", false],
+  ["policy changed and restored during presentation", false],
+  ["pause changed and recreated during presentation", false],
+  ["first guard absent during presentation", false],
   ["independent writer just after proof", false],
   ["independent writer just before ledger commit", false],
 ] as const)(
@@ -92,7 +98,20 @@ it.each([
     const delivered = vi.fn();
     const observations = vi.fn<(status: ProjectAgentStatus) => void>();
     const attempt = vi.fn<(outcome: number) => void>();
-    const held = change === "directory writer holds the reservation";
+    const readRace = change.startsWith("directory busy");
+    const held = readRace || change === "directory writer holds the reservation";
+    const replyLost = change.startsWith("reply lost");
+    const enteredHost = Promise.withResolvers<void>();
+    const continueOriginal = Promise.withResolvers<void>();
+    const originalDelivered = Promise.withResolvers<unknown>();
+    onTestFinished(continueOriginal.resolve);
+    const busyReply = Promise.withResolvers<void>();
+    const deliverBusy = Promise.withResolvers<void>();
+    const oldStatus = Promise.withResolvers<void>();
+    const deliverOldStatus = Promise.withResolvers<void>();
+    const freshStatus = Promise.withResolvers<void>();
+    const denyRefresh = Promise.withResolvers<void>();
+    let raceStage = 0;
     let publish: (() => number) | undefined;
     let commandSettled = Promise.withResolvers<void>();
     const displaySettled = Promise.withResolvers<void>();
@@ -132,6 +151,10 @@ it.each([
         const input = envelope.host.request;
         if (input.operation === "lead-resume-if-paused") {
           initiated(input);
+          if (replyLost && initiated.mock.calls.length === 1) {
+            enteredHost.resolve();
+            await continueOriginal.promise;
+          }
         }
         if (input.operation === "lead-resume-if-paused" && initiated.mock.calls.length === 1) {
           if (change === "metadata refresh") sync(workspaceId, "Reindexed title");
@@ -208,7 +231,8 @@ it.each([
         operation: "lead-assign-workers",
         workers: host.workers.map((worker) => worker.sessionId),
       });
-      await host.leadRequest({ operation: "lead-pause" });
+      if (!change.startsWith("first guard absent"))
+        await host.leadRequest({ operation: "lead-pause" });
       await service.initialize();
       if (
         change === "independent writer just after proof" ||
@@ -243,9 +267,38 @@ it.each([
         );
       }
       const request = async (input: Record<string, unknown>) => {
+        if (
+          replyLost &&
+          input.operation === "lead-resume-if-paused" &&
+          !initiated.mock.calls.length
+        ) {
+          void service.localClaude(input).then(originalDelivered.resolve, originalDelivered.reject);
+          await enteredHost.promise;
+          commandSettled.resolve();
+          throw new Error("response stream closed after dispatch");
+        }
+        if (readRace && input.operation === "lead-status" && raceStage === 1) {
+          raceStage = 2;
+          const value = await service.localClaude(input);
+          oldStatus.resolve();
+          await deliverOldStatus.promise;
+          return value;
+        }
+        if (readRace && input.operation === "lead-status" && raceStage === 3) {
+          raceStage = 4;
+          freshStatus.resolve();
+          await denyRefresh.promise;
+          throw new Error("workspace_not_authorized");
+        }
         const result = await service.localClaude(input);
         if (input.operation === "lead-resume-if-paused") {
           delivered(result);
+          if (readRace && raceStage === 0) {
+            raceStage = 1;
+            busyReply.resolve();
+            await deliverBusy.promise;
+            raceStage = 3;
+          }
           commandSettled.resolve();
         }
         return result;
@@ -263,7 +316,7 @@ it.each([
           client={desktopProjectAgentClient}
         />
       );
-      const projecting = change === "Lead moved and returned during presentation";
+      const projecting = change.endsWith("during presentation");
       const firstWorker = Promise.withResolvers<void>();
       const releaseWorker = Promise.withResolvers<void>();
       onTestFinished(releaseWorker.resolve);
@@ -282,13 +335,45 @@ it.each([
           },
         );
       }
+      if (readRace) vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
       const opened = render(panel());
       const view = within(document.body);
       if (projecting) {
         await act(async () => {
           await firstWorker.promise;
-          sync(otherWorkspace, "Moved Lead");
-          sync(workspaceId, "Returned Lead");
+          const direct = (operation: string, params?: Record<string, unknown>) =>
+            host.rpc<ProjectAgentStatus>(RUNTIME_METHODS.sessionRequest, {
+              host: {
+                target: "claude-code",
+                request: { sessionId, deviceId: "agentkib-local-owner", operation, ...params },
+              },
+            });
+          const before = (await direct("lead-status")).lead;
+          expect(before).toBeDefined();
+          if (change.startsWith("policy")) {
+            const maxAutoTurns = before!.scope.maxAutoTurns;
+            await direct("lead-update", { scope: { maxAutoTurns: 17 } });
+            await direct("lead-update", { scope: { maxAutoTurns } });
+          } else if (change.startsWith("pause")) {
+            expect(before?.resumeGuard).toBeDefined();
+            const proof = before!.resumeGuard!;
+            expect(
+              await direct("lead-resume-if-paused", {
+                expectedPauseId: proof.pauseId,
+                expectedContext: proof.context,
+              }),
+            ).toMatchObject({ resumeOutcome: "applied" });
+            await direct("lead-pause");
+          } else if (change.startsWith("first guard absent")) {
+            expect(before?.resumeGuard).toBeUndefined();
+            await direct("lead-pause");
+          } else {
+            sync(otherWorkspace, "Moved Lead");
+            sync(workspaceId, "Returned Lead");
+          }
+          const after = (await direct("lead-status")).lead;
+          expect(after?.resumeGuard?.context).toEqual(expect.any(String));
+          expect(after?.resumeGuard?.context).not.toBe(before?.resumeGuard?.context);
           releaseWorker.resolve();
           await displaySettled.promise;
         });
@@ -303,6 +388,13 @@ it.each([
       expect(shown).toBeDefined();
       await act(async () => {
         fireEvent.click(button);
+        if (replyLost) fireEvent.click(button);
+        if (readRace) {
+          await busyReply.promise;
+          vi.advanceTimersByTime(5_000);
+          await oldStatus.promise;
+          deliverBusy.resolve();
+        }
         await commandSettled.promise;
       });
       expect(initiated).toHaveBeenCalledExactlyOnceWith(
@@ -311,7 +403,36 @@ it.each([
           expectedContext: shown?.context,
         }),
       );
+      if (readRace) {
+        await freshStatus.promise;
+        await act(async () => deliverOldStatus.resolve());
+        expect(view.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+        await act(async () => denyRefresh.resolve());
+        expect(view.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+        await act(async () => vi.advanceTimersByTime(5_000));
+      }
       const state = (await request({ sessionId, operation: "lead-status" })) as ProjectAgentStatus;
+      if (replyLost) {
+        expect(state.lead?.paused).toBe(true);
+        expect(state.lead?.resumeGuard?.context).toBe(shown?.context);
+        expect(await view.findByRole("alert")).toHaveTextContent("Outcome unconfirmed");
+        expect(view.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+        opened.unmount();
+        await act(async () => {
+          render(panel());
+        });
+        expect(view.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+        expect(initiated).toHaveBeenCalledTimes(1);
+        continueOriginal.resolve();
+        expect(await originalDelivered.promise).toMatchObject({ resumeOutcome: "applied" });
+        const final = (await request({
+          sessionId,
+          operation: "lead-status",
+        })) as ProjectAgentStatus;
+        expect(final.lead?.paused).toBe(false);
+        expect(initiated).toHaveBeenCalledTimes(1);
+        return;
+      }
       if (stale) {
         expect(state.lead?.paused).toBe(true);
         expect(delivered).toHaveBeenCalledExactlyOnceWith({ error: "stale_state" });
@@ -320,8 +441,7 @@ it.each([
           expect(state.lead?.resumeGuard).toMatchObject({ pauseId: shown?.pauseId });
           if (held) expect(state.lead?.resumeGuard?.context).toBe(shown?.context);
           else expect(state.lead?.resumeGuard?.context).not.toBe(shown?.context);
-          cleanup();
-          render(panel());
+          expect(initiated).toHaveBeenCalledTimes(1);
           const again = await view.findByRole("button", { name: "Resume delegation" });
           commandSettled = Promise.withResolvers<void>();
           await act(async () => {
@@ -353,6 +473,10 @@ it.each([
         expect(store.sessions.get(sessionId)?.workspace_id).toBe(otherWorkspace);
       }
     } finally {
+      continueOriginal.resolve();
+      deliverBusy.resolve();
+      deliverOldStatus.resolve();
+      denyRefresh.resolve();
       cleanup();
       await service.dispose();
       store.close();

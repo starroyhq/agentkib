@@ -95,6 +95,8 @@ describe("Devin composer notices", () => {
             sessionId: "s",
             paused: !resumed,
             reason: resumed ? null : "user-paused",
+            workers: [{ sessionId: "worker", name: "Worker" }],
+            scope: { workspaceIds: ["workspace"] },
             ...(supported && !resumed && { resumeGuard }),
           },
         };

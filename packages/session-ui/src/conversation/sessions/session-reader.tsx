@@ -95,8 +95,10 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { canResumeManualPause } from "./queue-pause-recovery";
-import { supportsDelegationResume, useDelegationResume } from "./delegation-resume";
+import { supportsDelegationResume } from "./delegation-resume";
+import { useReaderDelegationResume } from "./delegation-resume-reader";
 import { projectAgentCopy, projectAgentPauseDetail } from "../../project-agent-copy";
+import { projectAgentReasonPhrase } from "../../project-agent-reasons";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
@@ -220,6 +222,7 @@ type ReaderSession = ReadState["session"] &
     historyReferences?: readonly ResolvedHistoryReference[];
     setHistoryReferences: (references: ResolvedHistoryReference[]) => void;
     sessions?: ConversationSessionSummary[];
+    workspaces?: readonly { id: string; name: string }[];
     choose?: (sessionId: string) => Promise<void> | void;
     displaySessionTitle?: (title: string | null | undefined, untitled: string) => string;
     sourceTitle: (id: string) => string | undefined;
@@ -740,14 +743,17 @@ function SessionReaderContent({
         device.manage === true &&
         device.advancedControl === true));
   const delegationState = delegationStates[selected] ?? { busy: false };
-  const delegationClient = projectAgentClient ?? client;
-  const delegationResume = useDelegationResume({
-    client: delegationClient,
+  const delegationResume = useReaderDelegationResume({
+    client: projectAgentClient ?? client,
     sessionId: selected,
-    scope: JSON.stringify([fileScope, selectedLive?.runtimeBootId, leadPause?.workers]),
+    locale,
+    scope: JSON.stringify([fileScope, selectedLive?.runtimeBootId]),
     allowed: mayResumeDelegation,
     hostSupportsResume: supportsDelegationResume(kind, access?.projectAgentResumeGuardVersion),
-    readForDisplay: true,
+    memberCount: leadPause?.workers,
+    paired: kind === "web",
+    mayApprove: device?.approve === true,
+    workspaces: session.workspaces,
   });
   if (!access || !selected) return null;
   const resumeDelegation = () => {
@@ -1231,8 +1237,12 @@ function SessionReaderContent({
                   onResume: delegationResume.canSubmit ? resumeDelegation : undefined,
                   hideResume: hideDelegationResume || delegationResume.requiresHostUpdate,
                   busy: delegationState.busy,
+                  scopeDetails: delegationResume.scopeDetails,
                   detail: [
                     delegationState.failure,
+                    !delegationState.failure && delegationResume.outcomeUnknown
+                      ? projectAgentReasonPhrase(locale, "control-outcome-unconfirmed")
+                      : undefined,
                     delegationResume.requiresHostUpdate
                       ? projectAgentCopy(locale).resumeUpgradeHost
                       : undefined,

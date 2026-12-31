@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -63,6 +64,8 @@ import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/cl
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
+import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
+import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
 import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-checkouts";
 import {
   claimManagedCommand,
@@ -434,6 +437,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
     let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
+    let terminalResumeAuthority: ReturnType<typeof openReadDeliveryService> | undefined;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -807,6 +811,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         else await backend?.close();
       } finally {
         vi.restoreAllMocks();
+        terminalResumeAuthority?.close();
+        terminalResumeAuthority = undefined;
         if (directory) rmSync(directory, { recursive: true, force: true });
       }
     });
@@ -3756,9 +3762,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["intact", "missing", "mismatched"] as const)(
+    it.skipIf(process.platform !== "darwin").each(["intact", "missing", "mismatched"] as const)(
       "observes a connected terminal Lead's %s pause gate without repairing it",
       async (mode) => {
+        terminalResumeAuthority = openReadDeliveryService(data);
         const { nativeId, sessionId } = await terminalSession();
         const terminal = await connectTerminal(sessionId, nativeId);
         await terminal.post("/v1/commands", {
@@ -3803,9 +3810,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.each(["unchanged", "moved", "returned"] as const)(
+    it.skipIf(process.platform !== "darwin").each(["unchanged", "moved", "returned"] as const)(
       "binds a connected terminal Lead resume to the index affiliation when %s",
       async (change) => {
+        terminalResumeAuthority = openReadDeliveryService(data);
         const { nativeId, sessionId } = await terminalSession();
         const terminal = await connectTerminal(sessionId, nativeId);
         await terminal.post("/v1/commands", {
@@ -3885,6 +3893,149 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         } finally {
           store.close();
         }
+      },
+    );
+
+    async function pauseConnectedTerminalLead() {
+      terminalResumeAuthority = openReadDeliveryService(data);
+      const { nativeId, sessionId } = await terminalSession();
+      const terminal = await connectTerminal(sessionId, nativeId);
+      await terminal.post("/v1/commands", {
+        afterCommandId: null,
+        waitMs: 0,
+        leadTools: true,
+        leadToolsRegistration: null,
+      });
+      const request = (operation: string, fields: Record<string, unknown> = {}) =>
+        rpc(RUNTIME_METHODS.sessionRequest, {
+          host: {
+            request: { sessionId, deviceId: "agentkib-local-owner", operation, ...fields },
+            target: "claude-code",
+          },
+        });
+      await request("lead-designate");
+      await request("lead-pause");
+      const read = async () => (await request("lead-status")).lead;
+      const resume = (proof: { pauseId: string; context: string }) =>
+        request("lead-resume-if-paused", {
+          expectedPauseId: proof.pauseId,
+          expectedContext: proof.context,
+        });
+      const disconnect = () =>
+        terminal.post("/v1/events", {
+          events: [
+            { seq: 2, event: { type: "invalidated", revision: 2, reason: "terminal ended" } },
+          ],
+        });
+      const live = (await read()).resumeGuard;
+      expect(live).toMatchObject({ pauseId: expect.any(String), context: expect.any(String) });
+      return { terminal, read, resume, disconnect, live };
+    }
+
+    it.skipIf(process.platform !== "darwin").each([
+      { first: "disconnect", during: false },
+      { first: "disconnect", during: true },
+      { first: "timeout", during: false },
+      { first: "timeout", during: true },
+    ] as const)(
+      "does not revive a terminal Lead credential after two $first events (interim submit=$during)",
+      async ({ first, during }) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const { terminal, read, resume, disconnect, live } = await pauseConnectedTerminalLead();
+          const lose = async (delta: number) => {
+            if (first === "disconnect") await disconnect();
+            else clock.mockReturnValue(start + delta);
+          };
+          await lose(35_001);
+          const whileLost = await read();
+          expect.soft(whileLost.resumeGuard).toBeUndefined();
+          // On the old host, exercise the ticket it illegally issued without a lease.
+          const retired = whileLost.resumeGuard ?? live;
+          await terminal.reconnect();
+          const newLive = (await read()).resumeGuard;
+          expect(newLive).toMatchObject({ pauseId: live.pauseId });
+          expect(newLive.context).not.toBe(live.context);
+          if (during) await expect(resume(retired)).rejects.toThrow('"reason":"stale_state"');
+          await lose(70_002);
+          await expect(resume(retired)).rejects.toThrow('"reason":"stale_state"');
+          expect(await read()).toMatchObject({ paused: true });
+          await terminal.reconnect();
+          const ready = (await read()).resumeGuard;
+          expect(ready).toMatchObject({ pauseId: live.pauseId });
+          expect(ready.context).not.toBe(newLive.context);
+          expect(await resume(ready)).toMatchObject({ resumeOutcome: "applied" });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "refuses a terminal Lead credential after a live lease is replaced",
+      async () => {
+        const { live, terminal, read, resume } = await pauseConnectedTerminalLead();
+        await terminal.reconnect();
+        await expect(resume(live)).rejects.toThrow('"reason":"stale_state"');
+        const state = await read();
+        expect(state).toMatchObject({ paused: true, resumeGuard: { pauseId: live.pauseId } });
+        expect(state.resumeGuard.context).not.toBe(live.context);
+        expect(await resume(state.resumeGuard)).toMatchObject({ resumeOutcome: "applied" });
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([35_000, 35_001])(
+      "checks the terminal lease against the final commit clock at age %s ms",
+      async (age) => {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const { live, read, resume } = await pauseConnectedTerminalLead();
+          const require = LeadResumeGuards.prototype.require;
+          vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementationOnce(function (
+            this: LeadResumeGuards,
+            ...args
+          ) {
+            const permit = require.apply(this, args);
+            clock.mockReturnValue(start + age);
+            return permit;
+          });
+          if (age === 35_000) {
+            expect(await resume(live)).toMatchObject({ resumeOutcome: "applied" });
+          } else {
+            await expect(resume(live)).rejects.toThrow('"reason":"stale_state"');
+            expect(await read()).toMatchObject({ paused: true });
+          }
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin")(
+      "refuses a terminal Lead commit after the broker lock is replaced",
+      async () => {
+        const { live, read, resume } = await pauseConnectedTerminalLead();
+        const lock = join(data, "claude-bridge", "broker.lock");
+        const original = join(data, "claude-bridge", "broker-before.lock");
+        const require = LeadResumeGuards.prototype.require;
+        vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementationOnce(function (
+          this: LeadResumeGuards,
+          ...args
+        ) {
+          const permit = require.apply(this, args);
+          renameSync(lock, original);
+          writeFileSync(lock, "different broker lock", { mode: 0o600 });
+          return permit;
+        });
+        try {
+          await expect(resume(live)).rejects.toThrow('"reason":"stale_state"');
+          expect(await read()).toMatchObject({ paused: true });
+        } finally {
+          if (existsSync(original)) renameSync(original, lock);
+        }
+        expect((await read()).resumeGuard).toBeUndefined();
       },
     );
 

@@ -136,12 +136,17 @@ export async function readProjectAgentOverview(
     scope.deviceId === PROJECT_AGENT_LOCAL_OWNER
   ) {
     const observed = parseProjectAgentResumeGuard(lead.resumeGuard);
-    const current = host.observeResumeGuard(scope.sessionId, resumeAuthority)?.guard;
+    const current = host.observeResumeGuard(scope.sessionId, resumeAuthority);
+    const shown = Array.isArray(lead.workers)
+      ? lead.workers.map((worker: unknown) => (isObject(worker) ? worker.sessionId : null)).sort()
+      : null;
     if (
       !observed ||
-      !current ||
-      current.pauseId !== observed.pauseId ||
-      current.context !== observed.context
+      !current?.guard ||
+      current.guard.pauseId !== observed.pauseId ||
+      current.guard.context !== observed.context ||
+      JSON.stringify(shown) !==
+        JSON.stringify(current.lead?.lanes.map((lane) => lane.sessionId).sort())
     )
       delete lead.resumeGuard;
   }

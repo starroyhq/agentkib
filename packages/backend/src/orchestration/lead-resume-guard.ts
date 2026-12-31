@@ -4,9 +4,12 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { initializeManagedAffiliationEpochs, withManagedLedgerReader } from "../managed-ledger";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { LeadAffiliationProof, LeadResumeAffiliations } from "./lead-resume-affiliation";
+import { sampleLeadResumeClock, type LeadResumeClockSample } from "./lead-resume-clock";
 import { readLeadResumeGate } from "./lead-report-submit-store";
 import {
+  effectiveLeadScope,
   type LeadScope,
+  leadResumeMembership,
   leadResumePolicy,
   leadScopePolicy,
   requireLeadWorkspaces,
@@ -21,6 +24,7 @@ export type LeadResumeAuthority = {
     epoch: string;
     expiresAt: number;
     dispatchUntil?: number;
+    received?: LeadResumeClockSample;
     mayDelegateApprovals: boolean;
   };
 };
@@ -29,6 +33,11 @@ export type ProtectedLeadResume = {
   expectedPauseId: string;
   expectedContext: string;
   authority: LeadResumeAuthority;
+};
+
+export type ProtectedReportWrite = {
+  database: DatabaseSync;
+  authorize(lead: Lead): { scope: LeadScope; beforeCommit(database: DatabaseSync): void };
 };
 
 export function initializeLeadResumePersistence(
@@ -55,16 +64,46 @@ function pauseAction(lead: Lead): ProtectedLeadResumeAction | undefined {
   if (lead.reason === codes.authorizationChanged) return "lead-reauthorize-if-paused";
 }
 
+function requireAuthorityTime(
+  paired: LeadResumeAuthority["paired"],
+  clock: LeadResumeClockSample,
+  before?: LeadResumeClockSample,
+) {
+  if (!paired) return;
+  const { received } = paired;
+  const reached = (deadline: number) =>
+    clock.wall >= deadline ||
+    (received && clock.monotonic - received.monotonic >= deadline - received.wall);
+  if (reached(paired.expiresAt)) throw new Error(codes.accessEnded);
+  if (paired.dispatchUntil !== undefined && reached(paired.dispatchUntil))
+    throw new Error(codes.staleState);
+  const movedBack = (other: LeadResumeClockSample) =>
+    clock.wall < other.wall || clock.monotonic < other.monotonic;
+  if ((received && movedBack(received)) || (before && movedBack(before)))
+    throw new Error(codes.staleState);
+}
+
 function requireCurrentAuthority(authority: LeadResumeAuthority, scope: LeadScope) {
   authority.admission?.throwIfAborted();
   if (!authority.paired) return;
-  const now = Date.now();
-  if (authority.paired.expiresAt <= now) throw new Error(codes.accessEnded);
-  if (authority.paired.dispatchUntil !== undefined && authority.paired.dispatchUntil <= now)
-    throw new Error(codes.staleState);
+  const clock = sampleLeadResumeClock();
+  requireAuthorityTime(authority.paired, clock);
   if (scope.approvals?.length && !authority.paired.mayDelegateApprovals)
     throw new Error(codes.permissionDenied);
   requireLeadWorkspaces(scope, authority.paired.workspaces);
+  return clock;
+}
+
+/** Future-format assignments may be preserved on disk but absent from the displayed Lead. */
+function resumeMembershipVerified(lead: Lead, database: DatabaseSync): boolean {
+  const row = database
+    .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+    .get(lead.sessionId);
+  if (typeof row?.record !== "string") return false;
+  const { lanes } = JSON.parse(row.record) as { lanes?: unknown };
+  if (!Array.isArray(lanes)) return false;
+  const membership = leadResumeMembership(lanes);
+  return membership !== undefined && membership === leadResumeMembership(lead.lanes);
 }
 
 export class LeadResumeGuards {
@@ -84,8 +123,7 @@ export class LeadResumeGuards {
     authority: LeadResumeAuthority,
     action = pauseAction(lead),
   ) {
-    if (!database.isTransaction || !action || !registry.resumeMembershipVerified(lead, database))
-      return;
+    if (!database.isTransaction || !action || !resumeMembershipVerified(lead, database)) return;
     const gate = readLeadResumeGate(database, lead.sessionId);
     const policy = leadResumePolicy(lead);
     if (!gate?.pauseId || policy === undefined) return;
@@ -168,14 +206,62 @@ export class LeadResumeGuards {
     scope: LeadScope,
     request: ProtectedLeadResume,
   ) {
-    requireCurrentAuthority(request.authority, scope);
+    const { authority } = request;
+    const before = requireCurrentAuthority(authority, scope);
     if (!affiliation || pauseAction(lead) !== request.action) throw new Error(codes.staleState);
-    const proof = this.#prove(database, registry, lead, affiliation, scope, request.authority);
+    const generation = this.#deviceGenerations.get(authority.deviceId);
+    const proof = this.#prove(database, registry, lead, affiliation, scope, authority);
     if (
       !proof ||
       proof.pauseId !== request.expectedPauseId ||
       proof.context !== request.expectedContext
     )
       throw new Error(codes.staleState);
+
+    const { admission, deviceId } = authority;
+    const paired = authority.paired && { ...authority.paired };
+    let consumed = false;
+    return (committing: DatabaseSync) => {
+      if (consumed || committing !== database || !database.isTransaction)
+        throw new Error(codes.staleState);
+      consumed = true;
+      // Physical identity inspection must precede the final in-memory checks and clock sample.
+      const current = affiliation.validateSources();
+      admission?.throwIfAborted();
+      if (generation !== this.#deviceGenerations.get(deviceId))
+        throw new Error(codes.accessChanged);
+      const clock = sampleLeadResumeClock();
+      requireAuthorityTime(paired, clock, before);
+      if (!current || !affiliation.sourcesLiveAt(clock.wall)) throw new Error(codes.staleState);
+    };
+  }
+
+  commit<T>(
+    registry: LeadRegistry,
+    affiliations: LeadResumeAffiliations | undefined,
+    request: ProtectedLeadResume,
+    workspaceCurrent: (lead: Lead, workspace: string) => boolean,
+    write: (protectedWrite: ProtectedReportWrite) => T,
+  ): T {
+    if (!affiliations) throw new Error(codes.staleState);
+    return affiliations.commit(registry, (index, database) =>
+      write({
+        database,
+        authorize: (lead) => {
+          const affiliation = affiliations.prove(index, database, lead);
+          const scope = effectiveLeadScope(lead, affiliation?.workspaceId, []);
+          const current = affiliation && workspaceCurrent(lead, affiliation.workspaceId);
+          const beforeCommit = this.require(
+            database,
+            registry,
+            lead,
+            current ? affiliation : undefined,
+            scope,
+            request,
+          );
+          return { scope, beforeCommit };
+        },
+      }),
+    );
   }
 }

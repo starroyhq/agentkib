@@ -9,6 +9,10 @@ import {
 import type { ActiveAssignmentAdmissions } from "./orchestration-assignment";
 import type { AssignmentProject, AssignWorkersInput } from "./orchestration-assignment-project";
 import { AssignmentNotDispatched } from "./project-agent-refusal";
+import {
+  sampleLeadResumeClock,
+  type LeadResumeClockSample,
+} from "./orchestration/lead-resume-clock";
 import type { LeadResumeAuthority, ProtectedLeadResume } from "./orchestration/lead-resume-guard";
 
 export const PROJECT_AGENT_LOCAL_OWNER = "agentkib-local-owner";
@@ -39,7 +43,7 @@ const MAX_PROJECT_ASSIGNMENT_IDS = 20_000;
 
 export function leadResumeAuthority(
   params: Record<string, unknown>,
-  { deviceId, admission }: ProjectAgentRequestScope,
+  { deviceId, admission, resumeClock }: ProjectAgentRequestScope,
   workspaces: readonly string[] | undefined,
 ): LeadResumeAuthority | undefined {
   if (deviceId === PROJECT_AGENT_LOCAL_OWNER) return { deviceId, admission };
@@ -63,6 +67,7 @@ export function leadResumeAuthority(
     return;
   if (isProjectAgentProtectedResumeControlOperation(params.operation)) {
     if (
+      !resumeClock ||
       typeof dispatchUntil !== "number" ||
       !Number.isSafeInteger(dispatchUntil) ||
       dispatchUntil <= 0
@@ -71,7 +76,14 @@ export function leadResumeAuthority(
     return {
       deviceId,
       admission,
-      paired: { workspaces, epoch, expiresAt, dispatchUntil, mayDelegateApprovals },
+      paired: {
+        workspaces,
+        epoch,
+        expiresAt,
+        dispatchUntil,
+        received: resumeClock,
+        mayDelegateApprovals,
+      },
     };
   }
   return { deviceId, admission, paired: { workspaces, epoch, expiresAt, mayDelegateApprovals } };
@@ -143,6 +155,7 @@ function remoteAssignmentWorkspaces(
 }
 
 export type ProjectAgentRequestScope = {
+  resumeClock?: LeadResumeClockSample;
   sessionId: string;
   deviceId: string;
   assignmentWorkspaces?: string[];
@@ -205,9 +218,11 @@ export async function scopedProjectAgentRequest<T>(
   admissions: ActiveAssignmentAdmissions,
   run: (scope: ProjectAgentRequestScope) => Promise<T>,
 ): Promise<T> {
+  const paired = params.deviceId !== PROJECT_AGENT_LOCAL_OWNER;
   const assigning =
-    params.deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
-    params.operation === REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
+    paired && params.operation === REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
+  const protectedResume = paired && isProjectAgentProtectedResumeControlOperation(params.operation);
+  const resumeClock = protectedResume ? sampleLeadResumeClock() : undefined;
   let tracked: ReturnType<ActiveAssignmentAdmissions["track"]> | undefined;
   let enteredRegistration = false;
   try {
@@ -217,14 +232,16 @@ export async function scopedProjectAgentRequest<T>(
     if (
       assigning ||
       (assignmentWorkspaces && params.operation === "lead-worker-continue") ||
-      (deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
-        (isProjectAgentProtectedResumeControlOperation(params.operation) ||
-          (params.operation === "lead-status" && params.resumeAuthorizationEpoch !== undefined)))
+      protectedResume ||
+      (paired &&
+        params.operation === "lead-status" &&
+        params.resumeAuthorizationEpoch !== undefined)
     )
       tracked = admissions.track(deviceId);
     return await run({
       sessionId,
       deviceId,
+      resumeClock,
       assignmentWorkspaces,
       admission: tracked?.signal,
       beforeRegistration: assigning ? () => (enteredRegistration = true) : undefined,

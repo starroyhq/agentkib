@@ -29,7 +29,10 @@ vi.mock("@/features/home/home-query", async (original) => ({
   ...(await original<typeof import("@/features/home/home-query")>()),
   useHomeInstallations: () => ({ data: [{ agent: "antigravity", installed: true }] }),
 }));
-vi.mock("./SessionHubContext", () => ({ useSessionHub: vi.fn() }));
+vi.mock("./SessionHubContext", () => {
+  const useSessionHub = vi.fn();
+  return { useSessionHub, useOptionalSessionHub: useSessionHub };
+});
 const { client, openStoragePath } = vi.hoisted(() => ({
   client: {
     sessionCapabilities: vi.fn(),

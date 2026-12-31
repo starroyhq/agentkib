@@ -3,12 +3,8 @@ import {
   deferLeadReport,
   pruneUnattemptedReports,
 } from "./orchestration/lead-report-drafts";
-import {
-  LEAD_DEFAULTS,
-  leadResumeMembership,
-  leadResumePolicy,
-  type LeadScope,
-} from "./orchestration/lead-scope";
+import type { ProtectedReportWrite } from "./orchestration/lead-resume-guard";
+import { LEAD_DEFAULTS, leadResumePolicy, type LeadScope } from "./orchestration/lead-scope";
 export {
   LEAD_APPROVALS,
   LEAD_DEFAULTS,
@@ -303,6 +299,7 @@ type ReportRefusal = {
 };
 
 type ReportAttemptCommit = {
+  beforeCommit?: (database: DatabaseSync) => void;
   afterCommit?: () => void;
   commitUnknown?: () => void;
 };
@@ -408,7 +405,7 @@ export class LeadRegistry {
         return tasks;
       };
       if (stored) importReportKeys(database, stored.lead);
-      const { lead, value, unchanged, afterCommit, commitUnknown } = fn(
+      const { lead, value, unchanged, beforeCommit, afterCommit, commitUnknown } = fn(
         stored?.lead ?? null,
         database,
         stored?.unsupportedLanes ?? [],
@@ -474,7 +471,7 @@ export class LeadRegistry {
           publishReadRoles();
           if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
         },
-        { committed: afterCommit, unknown: commitUnknown },
+        { beforeCommit, committed: afterCommit, unknown: commitUnknown },
       );
       if (leadReadAuthority(lead) !== previousReadAuthority)
         invalidateLeadReadAuthority(this.dataDir, sessionId);
@@ -484,7 +481,7 @@ export class LeadRegistry {
       return value;
     } catch (error) {
       try {
-        database.exec("ROLLBACK");
+        if (database.isTransaction) database.exec("ROLLBACK");
       } catch {
         /* Preserve the operation failure. */
       }
@@ -574,18 +571,6 @@ export class LeadRegistry {
       return typeof row?.record === "string" ? this.#readRecord(row.record, true).lead : null;
     };
     return snapshot ? read(snapshot) : withManagedLedgerReader(this.dataDir, read, "no-wait");
-  }
-
-  /** Future-format assignments may be preserved on disk but absent from the displayed Lead. */
-  resumeMembershipVerified(lead: Lead, database: DatabaseSync): boolean {
-    const row = database
-      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
-      .get(lead.sessionId);
-    if (typeof row?.record !== "string") return false;
-    const { lanes } = JSON.parse(row.record) as { lanes?: unknown };
-    if (!Array.isArray(lanes)) return false;
-    const membership = leadResumeMembership(lanes);
-    return membership !== undefined && membership === leadResumeMembership(lead.lanes);
   }
 
   /** Read-only assignment evidence for notifications on the native write path. */
@@ -948,20 +933,26 @@ export class LeadRegistry {
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
-    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
+    fn: (
+      lead: Lead,
+      keys: ReturnType<typeof reportKeyWriter>,
+      database: DatabaseSync,
+      scope?: LeadScope,
+    ) => T,
     missingReason: string = REMOTE_ERROR_CODES.leadUnavailable,
-    prepared?: DatabaseSync,
+    protectedWrite?: ProtectedReportWrite,
   ): T {
     return this.#transaction(
       sessionId,
       (lead, database) => {
         if (!lead) throw new Error(missingReason);
-        const value = fn(lead, reportKeyWriter(database, sessionId), database);
+        const permit = protectedWrite?.authorize(lead);
+        const value = fn(lead, reportKeyWriter(database, sessionId), database, permit?.scope);
         lead.revision++;
-        return { lead, value };
+        return { lead, value, beforeCommit: permit?.beforeCommit };
       },
       undefined,
-      prepared,
+      protectedWrite?.database,
     );
   }
 

@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import path from "node:path";
-import { canonicalize } from "../../paths";
+import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { TerminalBridgeBinding } from "./claude-bridge-files";
 import {
   ClaudeWorkspaceAffiliations,
-  type ClaudeWorkspaceAffiliation,
+  type ClaudeWorkspaceWitness,
 } from "./claude-workspace-affiliation";
 
 export const HEARTBEAT_MS = 35_000;
@@ -19,7 +20,8 @@ type Source = {
 
 export class ClaudeTerminalAffiliation {
   readonly #epochs = new ClaudeWorkspaceAffiliations();
-  #brokerIdentity?: string;
+  readonly #expired = new WeakSet<Lease>();
+  #broker?: { physical: string; epoch: string };
 
   constructor(private readonly source: Source) {}
 
@@ -29,7 +31,10 @@ export class ClaudeTerminalAffiliation {
       : JSON.stringify([
           row.bindingId,
           this.source.lease(sessionId)?.leaseId,
+          row.target.nativeId,
           row.target.workspaceId,
+          lexicalPathIdentity(row.target.registeredWorkspace),
+          lexicalPathIdentity(row.target.workspace),
         ]);
   }
 
@@ -37,10 +42,20 @@ export class ClaudeTerminalAffiliation {
     this.#epochs.replacement(sessionId, this.#identity(sessionId))?.();
   }
 
-  heartbeat(sessionId: string, lease: Lease) {
+  #leaseCurrent(sessionId: string, lease: Lease, now: number): boolean {
+    if (this.source.lease(sessionId) !== lease || this.#expired.has(lease)) return false;
+    if (now >= lease.lastSeen && now - lease.lastSeen <= HEARTBEAT_MS) return true;
+    this.#expired.add(lease);
+    this.#epochs.renewLease(sessionId);
+    return false;
+  }
+
+  heartbeat(sessionId: string, lease: Lease): boolean {
+    if (this.source.lease(sessionId) !== lease) return false;
     const now = Date.now();
-    if (now - lease.lastSeen > HEARTBEAT_MS) this.#epochs.renewLease(sessionId);
+    this.#leaseCurrent(sessionId, lease, now);
     lease.lastSeen = now;
+    return true;
   }
 
   #brokerLockIdentity(): string {
@@ -50,7 +65,7 @@ export class ClaudeTerminalAffiliation {
   }
 
   captureBroker() {
-    this.#brokerIdentity = this.#brokerLockIdentity();
+    this.#broker = { physical: this.#brokerLockIdentity(), epoch: randomUUID() };
   }
 
   /** A persisted current binding can contradict a catalog row without granting a terminal lease. */
@@ -61,25 +76,75 @@ export class ClaudeTerminalAffiliation {
     return row && !row.revoked ? row.target.workspaceId : null;
   };
 
-  /** Verifies a live terminal lease or the absence of a terminal binding under the runtime owner. */
-  observe = (sessionId: string): ClaudeWorkspaceAffiliation | undefined => {
+  #verifiedBroker() {
+    const broker = this.#broker;
+    if (!broker) return;
+    try {
+      if (this.source.listening() && broker.physical === this.#brokerLockIdentity()) return broker;
+    } catch {
+      // A disappearing lock breaks continuity of this broker generation.
+    }
+    this.#broker = undefined;
+  }
+
+  /** Captures the terminal binding and the one lease eligible for this callback. */
+  capture = (sessionId: string): ClaudeWorkspaceWitness | undefined => {
     if (!this.source.available(sessionId)) return;
     const row = this.source.binding(sessionId);
-    const epoch = this.#epochs.observe(sessionId, this.#identity(sessionId, row));
+    const identity = this.#identity(sessionId, row);
+    const epoch = this.#epochs.observe(sessionId, identity);
     if (!epoch || (row?.revoked && row.inflight)) return;
-    if (!row || row.revoked) return { workspaceId: null, epoch };
+    const current = () =>
+      this.source.available(sessionId) && this.#epochs.current(sessionId, epoch);
+    if (!row || row.revoked) {
+      return {
+        fact: { kind: "absent", workspaceId: null, epoch },
+        validate: () => current() && this.readWorkspace(sessionId) === null,
+        liveAt: current,
+      };
+    }
     const lease = this.source.lease(sessionId);
-    if (!lease || !this.source.listening() || Date.now() - lease.lastSeen > HEARTBEAT_MS) return;
+    if (!lease || !this.#leaseCurrent(sessionId, lease, Date.now())) return;
+    const deadline = lease.lastSeen + HEARTBEAT_MS;
+    const broker = this.#verifiedBroker();
+    if (!broker) return;
+    const workspace = this.#registeredWorkspace(row);
+    if (!workspace) {
+      this.#epochs.renewLease(sessionId);
+      return;
+    }
+    return {
+      fact: {
+        kind: "bound",
+        workspaceId: row.target.workspaceId,
+        workspace,
+        epoch: `${broker.epoch}:${epoch}`,
+      },
+      validate: () => {
+        if (
+          !current() ||
+          this.#identity(sessionId) !== identity ||
+          this.#verifiedBroker() !== broker
+        )
+          return false;
+        if (this.#registeredWorkspace(row) === workspace) return true;
+        this.#epochs.renewLease(sessionId);
+        return false;
+      },
+      liveAt: (now) => current() && this.#leaseCurrent(sessionId, lease, now) && now <= deadline,
+    };
+  };
+
+  #registeredWorkspace(row: TerminalBridgeBinding): string | undefined {
     try {
-      if (this.#brokerIdentity !== this.#brokerLockIdentity()) return;
       const workspace = canonicalize(row.target.registeredWorkspace);
       const cwd = canonicalize(row.target.workspace);
       const relative = path.relative(workspace, cwd);
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
         return;
-      return { workspaceId: row.target.workspaceId, workspace, epoch };
+      return workspace;
     } catch {
       return;
     }
-  };
+  }
 }

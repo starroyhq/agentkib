@@ -602,6 +602,7 @@ it.each([undefined, 2])(
 
 it.each([
   ["manual", "1 Worker reports waiting for delivery"],
+  ["incomplete-reader", "1 Worker reports waiting for delivery"],
   ["revoked-after-catalog", "1 Worker reports waiting for delivery"],
   ["quota", "16 Worker reports waiting for delivery"],
   ["authorization", "16 Worker reports waiting for delivery"],
@@ -655,7 +656,13 @@ it.each([
     service.designate({ ...owner, scope: { maxAutoTurns: mode === "turn" ? 2 : 25 } });
     for (const worker of hasQuota ? workerIds : workerIds.slice(0, 1))
       await service.assignWorkers({ ...owner, workers: [worker] });
-    if (mode === "manual" || mode === "revoked-after-catalog" || mode === "zero") service.pause(id);
+    if (
+      mode === "manual" ||
+      mode === "incomplete-reader" ||
+      mode === "revoked-after-catalog" ||
+      mode === "zero"
+    )
+      service.pause(id);
     if (mode === "turn") service.pause(id, "auto-turn-limit");
     if (mode === "runaway") {
       for (let turn = 0; turn < 30; turn++) expect(service.leadSelfTurn(id)).toBe(true);
@@ -679,7 +686,20 @@ it.each([
         await service.laneTurnEnded(worker, worker, "completed", 20, undefined, worker);
       if (mode === "authorization") service.invalidateDevice(deviceId);
     }
-    const catalog = () => projectCatalogRoles([row("claude-code")], service).sessions;
+    const catalog = () => {
+      const roles =
+        mode === "incomplete-reader"
+          ? {
+              roles(hidden: Set<string>) {
+                const current = service.roles(hidden);
+                const lead = current.get(id);
+                if (lead?.role === "lead") current.set(id, { ...lead, workers: 0 });
+                return current;
+              },
+            }
+          : service;
+      return projectCatalogRoles([row("claude-code")], roles).sessions;
+    };
     const observedStatus = vi.fn();
     const resumeGuard = { version: 1, pauseId: randomUUID(), context: "a".repeat(64) };
     const { writes } = await mountReader(live, catalog, async (path, input) => {
@@ -687,7 +707,7 @@ it.each([
         const action = !!input && "operation" in Object(input);
         if (action) service.resume(id, deviceId);
         else observedStatus(service.status(id)?.reason);
-        const lead = service.status(id);
+        const lead = await service.overview(id, workspaceId);
         return {
           lead: lead && { ...lead, ...(lead.reason === "user-paused" && { resumeGuard }) },
           capable: true,
@@ -707,6 +727,10 @@ it.each([
     const resume = view().queryByRole("button", { name: "Resume delegation" });
     if (mode === "manual") {
       const button = await enabledButton("Resume delegation");
+      expect(
+        view().getByRole("list", { name: "Workers" }).querySelector("[data-delegation-member]"),
+      ).toHaveAttribute("data-delegation-member", workerIds[0]);
+      expect(view().getByRole("list", { name: "Workspace" })).toHaveTextContent("Project");
       await act(async () => fireEvent.click(button));
       expect(writes).toHaveBeenCalledExactlyOnceWith("managed/project-agent", {
         sessionId: id,
@@ -715,6 +739,12 @@ it.each([
         expectedContext: resumeGuard.context,
       });
       expect(service.status(id)?.paused).toBe(false);
+    } else if (mode === "incomplete-reader") {
+      if (resume) await act(async () => fireEvent.click(resume));
+      expect(writes).not.toHaveBeenCalled();
+      expect(service.status(id)?.paused).toBe(true);
+      expect(resume).toBeDisabled();
+      expect(view().queryByRole("list", { name: "Workers" })).toBeNull();
     } else if (mode === "revoked-after-catalog") {
       const button = await enabledButton("Resume delegation");
       service.invalidateDevice(deviceId);

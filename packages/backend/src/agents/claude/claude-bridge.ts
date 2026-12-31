@@ -2106,7 +2106,7 @@ export class ClaudeBridge {
   }
 
   readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
-  readonly observeWorkspaceAffiliation = this.#affiliations.observe;
+  readonly captureWorkspaceAffiliation = this.#affiliations.capture;
 
   queuedReports(sessionId: string): number {
     return this.#reportQueue(sessionId).length;
@@ -2565,7 +2565,8 @@ export class ClaudeBridge {
         });
         return;
       }
-      this.#affiliations.heartbeat(row.target.sessionId, connection);
+      if (!this.#affiliations.heartbeat(row.target.sessionId, connection))
+        return reply(410, { error: "stale-bridge-lease" });
       if (request.url === leadReportSubmitPath && this.#reportSubmit)
         return reply(
           200,

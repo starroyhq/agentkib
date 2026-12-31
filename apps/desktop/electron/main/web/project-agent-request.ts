@@ -245,7 +245,7 @@ async function requestProtectedResume(
     if (error instanceof HttpError) throw error;
     const refusal = protectedProjectAgentResumeRefusal(error);
     if (refusal) {
-      authorizedDevice();
+      if (refusal !== errors.controlOutcomeUnconfirmed) authorizedDevice();
       throw HttpError.fromContract(refusal);
     }
     const { status, code, reason } = projectAgentResponseError(error, false);

@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 
 export type ClaudeWorkspaceAffiliation =
-  | { workspaceId: null; epoch: string }
-  | { workspaceId: string; workspace: string; epoch: string };
+  | { kind: "absent"; workspaceId: null; epoch: string }
+  | { kind: "bound"; workspaceId: string; workspace: string; epoch: string };
+
+export type ClaudeWorkspaceWitness = {
+  fact: ClaudeWorkspaceAffiliation;
+  /** Recheck the captured physical source without acquiring another owner. */
+  validate(): boolean;
+  /** Check the captured generation and deadline without doing I/O. */
+  liveAt(now: number): boolean;
+};
 
 /** Retain the epoch of observed IDs, including after a binding disappears. */
 export class ClaudeWorkspaceAffiliations {
@@ -25,8 +33,13 @@ export class ClaudeWorkspaceAffiliations {
 
   replacement(sessionId: string, identity: string | null): (() => void) | undefined {
     const observed = this.#observed.get(sessionId);
-    if (!observed || observed.unproven || observed.identity === identity) return;
+    if (!observed || (!observed.unproven && observed.identity === identity)) return;
     return () => this.#observed.set(sessionId, { identity, epoch: randomUUID() });
+  }
+
+  current(sessionId: string, epoch: string): boolean {
+    const observed = this.#observed.get(sessionId);
+    return !!observed && !observed.unproven && observed.epoch === epoch;
   }
 
   renewLease(sessionId: string) {

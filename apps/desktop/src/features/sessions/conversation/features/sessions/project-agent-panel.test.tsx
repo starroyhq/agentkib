@@ -196,6 +196,7 @@ const full = {
 } as const;
 
 beforeEach(() => {
+  for (const guard of Object.values(pauseGuards)) guard.pauseId = crypto.randomUUID();
   request.mockReset();
   choose.mockReset();
   projectAgent.mockReset();
@@ -476,11 +477,13 @@ it.each([false, true])(
       .mockResolvedValueOnce(guardedPause("first"))
       .mockResolvedValueOnce(next)
       .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce(next)
       .mockResolvedValueOnce(applied)
       .mockResolvedValueOnce(agent());
     render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
     await userEvent.click(await screen.findByRole("button", { name: "Resume delegation" }));
     expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+      "lead-status",
       "lead-status",
       "lead-status",
     ]);
@@ -526,6 +529,33 @@ it("explains an older host's manual pause without submitting an unguarded resume
   expect(request.mock.calls.map(([body]) => body.operation)).toEqual(["lead-status"]);
 });
 
+it.each(["read failed", "wrong session", "malformed overview"] as const)(
+  "withdraws the rendered resume when the next Project Agent status is %s",
+  async (mode) => {
+    const current = guardedPause();
+    request.mockResolvedValueOnce(current);
+    if (mode === "read failed") request.mockRejectedValueOnce(new Error("Status unavailable"));
+    if (mode === "wrong session")
+      request.mockResolvedValueOnce({ ...current, lead: { ...current.lead, sessionId: "other" } });
+    if (mode === "malformed overview")
+      request.mockResolvedValueOnce({ ...current, lead: { ...current.lead, workers: null } });
+    vi.useFakeTimers();
+    try {
+      render(<DesktopPanel />);
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+      expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+        "lead-status",
+        "lead-status",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 it.each([
   ["a lost IPC response", () => Promise.reject(new TypeError("IPC response lost"))],
   ["an unclassified gateway failure", () => Promise.reject(new ApiError(502, "request_failed"))],
@@ -559,6 +589,7 @@ it.each([false, true])(
     const resume = await screen.findByRole("button", { name: "Resume delegation" });
     await userEvent.click(resume);
     expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+      "lead-status",
       "lead-status",
       "lead-status",
     ]);
@@ -1013,12 +1044,12 @@ it.each([-3_600_000, 3_600_000])(
         resumeGuardVersion: 1,
         hostNow,
       });
+      let paused = false;
       const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).endsWith("/access"))
           return Response.json({ status: "approved", csrfToken: "fixture", protocolVersion: 2 });
-        return Response.json(
-          init?.method === "POST" ? status(hostStart + jump, true) : status(hostStart, false),
-        );
+        if (init?.method === "POST") paused = true;
+        return Response.json(status(paused ? hostStart + jump : hostStart, paused));
       });
       const panelClient = new WebClient(transport);
       await panelClient.access();
@@ -1034,7 +1065,7 @@ it.each([-3_600_000, 3_600_000])(
         transport.mock.calls
           .filter(([path]) => String(path).includes("/managed/project-agent"))
           .map(([, init]) => init?.method),
-      ).toEqual(["GET", "POST"]);
+      ).toEqual(["GET", "POST", "GET"]);
     } finally {
       cleanup();
       vi.useRealTimers();
@@ -1764,11 +1795,14 @@ describe("Project Agent panel on desktop", () => {
       fireEvent.click(row);
       expect(choose).toHaveBeenCalledWith("codex-1");
 
-      request.mockResolvedValueOnce(guardedPause());
+      request.mockResolvedValueOnce(guardedPause()).mockResolvedValueOnce(guardedPause());
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
       });
-      expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
+      expect(request.mock.calls.slice(-2).map(([body]) => body)).toEqual([
+        { operation: "lead-pause", sessionId: "lead-1" },
+        { operation: "lead-status", sessionId: "lead-1" },
+      ]);
       expect(screen.getByText("Delegation is paused.")).toBeInTheDocument();
       request
         .mockResolvedValueOnce(guardedPause())

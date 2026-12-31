@@ -1,4 +1,7 @@
-import type { ProjectAgentWorkerEligibility } from "@agentkib/runtime-protocol";
+import type {
+  ProjectAgentResumeGuard,
+  ProjectAgentWorkerEligibility,
+} from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "../agents/antigravity/acp-enabled";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
@@ -18,6 +21,22 @@ import { sameWorker } from "./worker-reads";
 import type { LeadResumeGuards } from "./lead-resume-guard";
 
 type Live = Record<string, unknown> | null;
+
+export function observedOverviewGuard(
+  initial: ProjectAgentResumeGuard | undefined,
+  current: ProjectAgentResumeGuard | undefined,
+  complete: boolean,
+) {
+  if (
+    complete &&
+    initial &&
+    current &&
+    initial.version === current.version &&
+    initial.pauseId === current.pauseId &&
+    initial.context === current.context
+  )
+    return current;
+}
 
 type OverviewSource = {
   matchesWorkspace(lane: Lane, live?: Live): boolean;
@@ -145,15 +164,16 @@ export async function leadOverview(
   const currentMembership = leadResumeMembership(current.lanes);
   // An asynchronous overview can present fewer Workers than the final Lead holds.
   // Only a complete, unchanged presentation may carry the final snapshot's guard.
-  const guard =
-    observation?.scope &&
-    observation.affiliation === initial?.affiliation &&
-    currentMembership !== undefined &&
-    currentMembership === initialMembership &&
-    currentMembership === leadResumeMembership(displayedLanes) &&
-    JSON.stringify(leadScopePolicy(scope)) === JSON.stringify(leadScopePolicy(observation.scope))
-      ? observation.guard
-      : undefined;
+  const guard = observedOverviewGuard(
+    initial?.guard,
+    observation?.guard,
+    !!observation?.scope &&
+      observation.affiliation === initial?.affiliation &&
+      currentMembership !== undefined &&
+      currentMembership === initialMembership &&
+      currentMembership === leadResumeMembership(displayedLanes) &&
+      JSON.stringify(leadScopePolicy(scope)) === JSON.stringify(leadScopePolicy(observation.scope)),
+  );
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return withWorkerAdmissionClock({
     sessionId,

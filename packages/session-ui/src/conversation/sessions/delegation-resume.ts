@@ -1,13 +1,22 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ApiError,
   isProjectAgentResumeGuardVersion,
   REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES as codes,
   parseProjectAgentResumeGuard,
   parseRemoteErrorCode,
   type ProjectAgentResumeGuard,
 } from "@agentkib/web-client";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
+import { delegationDisplayKey, readDelegationDisplay } from "./delegation-resume-display";
+import {
+  acceptsDelegationClick,
+  delegationAttemptTarget,
+  mayAttemptDelegation,
+  publishDelegationAttempt,
+  type DelegationAttempt,
+} from "./delegation-resume-lifecycle";
 
 type ResumeClient = Pick<ProjectAgentPanelClient, "projectAgent" | "manageProjectAgent">;
 type DelegationResumeIntent = "resume-if-paused" | "reauthorize-if-paused";
@@ -15,9 +24,17 @@ export type DelegationPauseEvidence = {
   intent: DelegationResumeIntent;
   guard?: ProjectAgentResumeGuard;
   requiresHostUpdate: boolean;
+  readId: number;
+  status: unknown;
 };
 
-const inFlight = new WeakMap<ResumeClient, Set<string>>();
+let readsStarted = 0;
+let displays = 0;
+let attempts = 0;
+
+export function beginDelegationStatusRead(): number {
+  return ++readsStarted;
+}
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -30,6 +47,7 @@ export function supportsDelegationResume(kind: "desktop" | "web", pairedVersion:
 export function readDelegationPause(
   status: unknown,
   sessionId: string,
+  readId = 0,
 ): DelegationPauseEvidence | undefined {
   const overview = object(status);
   const lead = object(overview?.lead);
@@ -52,7 +70,7 @@ export function readDelegationPause(
   // Compatibility: Older hosts omit protected delegation resume support.
   const supportsResume = isProjectAgentResumeGuardVersion(overview?.resumeGuardVersion);
   const guard = supportsResume ? parseProjectAgentResumeGuard(lead.resumeGuard) : undefined;
-  return { intent, guard, requiresHostUpdate: !supportsResume };
+  return { intent, guard, requiresHostUpdate: !supportsResume, readId, status };
 }
 
 export function sameDelegationPause(
@@ -68,28 +86,54 @@ export function sameDelegationPause(
   );
 }
 
+const writeRefusals = new Set<string>([
+  codes.staleState,
+  codes.accessChanged,
+  codes.accessEnded,
+  codes.permissionDenied,
+  codes.workspaceNotAuthorized,
+  codes.capabilityUnavailable,
+  codes.invalidInput,
+]);
+
+function delegationRefusal(error: unknown): string | undefined {
+  if (error instanceof ApiError && error.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown) return;
+  const code =
+    error instanceof ApiError ? error.code : error instanceof Error ? error.message : undefined;
+  if (!code || !parseRemoteErrorCode(code)) return;
+  if (error instanceof ApiError && error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched)
+    return code;
+  // These refusals are emitted by the dedicated guarded endpoint before dispatch or after
+  // confirmed rollback. A generic HTTP conflict, held result, or transport failure is ambiguous.
+  return writeRefusals.has(code) && (!(error instanceof ApiError) || error.status < 500)
+    ? code
+    : undefined;
+}
+
 export async function submitDelegationResume(dispatch: () => Promise<unknown>) {
-  const unconfirmed = () => new ApiError(502, "control-outcome-unconfirmed", "unknown");
+  const unconfirmed = () => new ApiError(502, codes.controlOutcomeUnconfirmed, "unknown");
   let result: Record<string, unknown> | undefined;
   try {
     result = object(await dispatch());
   } catch (error) {
-    if (error instanceof ApiError) {
-      if (error.status < 500 || error.controlOutcome) throw error;
-    } else if (error instanceof Error && parseRemoteErrorCode(error.message)) {
-      throw error;
-    }
+    if (delegationRefusal(error)) throw error;
     throw unconfirmed();
   }
-  if (typeof result?.error === "string") throw new Error(result.error);
+  if (result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown) throw unconfirmed();
+  if (typeof result?.error === "string") {
+    const refusal = new Error(result.error);
+    if (result.resumeOutcome !== undefined || !delegationRefusal(refusal)) throw unconfirmed();
+    throw refusal;
+  }
   if (
     result?.resumeOutcome !== "applied" ||
-    result.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
+    result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched ||
+    (result.pauseScope !== undefined && result.pauseScope !== "lead")
   )
     throw unconfirmed();
 }
 
-/** The guard shown with the button survives preflight unchanged. A fresh read can only veto it. */
+/** One visible pause and an explicit click are required even after a confirmed rollback. */
 export function useDelegationResume({
   client,
   sessionId,
@@ -98,54 +142,94 @@ export function useDelegationResume({
   hostSupportsResume,
   evidence,
   readForDisplay = false,
+  displayReady,
+  validateDisplay,
 }: {
-  client: ResumeClient;
+  client?: ResumeClient;
   sessionId: string;
   scope: string | object;
   allowed: boolean;
   hostSupportsResume: boolean;
   evidence?: DelegationPauseEvidence;
   readForDisplay?: boolean;
+  displayReady?: boolean;
+  validateDisplay?: (status: unknown) => boolean;
 }) {
   const visit = useMemo(
     () => ({ client, sessionId, scope, allowed, hostSupportsResume, readForDisplay }),
     [client, sessionId, scope, allowed, hostSupportsResume, readForDisplay],
   );
-  const [read, setRead] = useState<{ visit: typeof visit; evidence?: DelegationPauseEvidence }>();
+  const [read, setRead] = useState<{
+    visit: typeof visit;
+    evidence?: DelegationPauseEvidence;
+    status?: unknown;
+  }>();
   const [readRevision, refreshEvidence] = useState(0);
   const observed = readForDisplay ? (read?.visit === visit ? read.evidence : undefined) : evidence;
+  const displayStatus = readForDisplay && read?.visit === visit ? read.status : observed?.status;
   const intent = observed?.intent;
-  const pauseId = observed?.guard?.pauseId;
-  const context = observed?.guard?.context;
+  const guard = observed?.guard;
   const requiresHostUpdate = !hostSupportsResume || observed?.requiresHostUpdate === true;
-  const grant = useMemo(() => {
-    if (
-      !allowed ||
-      requiresHostUpdate ||
-      !intent ||
-      !pauseId ||
-      !context ||
-      (readForDisplay && intent !== "resume-if-paused")
-    )
-      return;
-    return { intent, guard: { version: 1 as const, pauseId, context }, requiresHostUpdate: false };
-  }, [visit, allowed, intent, pauseId, context, readForDisplay, requiresHostUpdate]);
-  const [retired, retire] = useState<typeof grant>();
-  const canSubmit = !!grant && retired !== grant;
-  const active = useRef<typeof grant>(undefined);
+  const verifyDisplay = displayReady !== undefined || validateDisplay !== undefined;
+  const display =
+    verifyDisplay && observed
+      ? delegationDisplayKey(readDelegationDisplay(observed.status, sessionId))
+      : undefined;
+  const grant =
+    allowed &&
+    !requiresHostUpdate &&
+    observed &&
+    guard &&
+    displayReady !== false &&
+    (!verifyDisplay || (display !== undefined && (validateDisplay?.(observed.status) ?? true))) &&
+    (!readForDisplay || intent === "resume-if-paused")
+      ? { ...observed, guard }
+      : undefined;
+  const key = grant ? JSON.stringify([guard, display]) : undefined;
+  const target = useMemo(
+    () => (client && sessionId ? delegationAttemptTarget(client, sessionId) : undefined),
+    [client, sessionId],
+  );
+  const previous = useSyncExternalStore(
+    (listener) => {
+      target?.listeners.add(listener);
+      return () => target?.listeners.delete(listener);
+    },
+    () => target?.previous,
+    () => undefined,
+  );
+  const canSubmit =
+    !!(target && grant && key) &&
+    mayAttemptDelegation(previous, { key, readId: grant.readId, pauseId: grant.guard.pauseId });
+  const active = useRef<
+    { visit: typeof visit; key: string; intent: DelegationResumeIntent; id: number } | undefined
+  >(undefined);
+  const mountedVisit = useRef<typeof visit | undefined>(undefined);
   useLayoutEffect(() => {
-    active.current = canSubmit ? grant : undefined;
+    if (!key || !intent) active.current = undefined;
+    else if (
+      active.current?.visit !== visit ||
+      active.current.key !== key ||
+      active.current.intent !== intent
+    )
+      active.current = { visit, key, intent, id: ++displays };
+  }, [visit, key, intent]);
+  useLayoutEffect(() => {
+    mountedVisit.current = visit;
     return () => {
       active.current = undefined;
+      mountedVisit.current = undefined;
     };
-  }, [grant, canSubmit]);
+  }, [visit]);
 
   useEffect(() => {
-    if (!readForDisplay || !allowed || !sessionId) return;
+    if (!client || !readForDisplay || !allowed || !sessionId) return;
     let current = true;
+    const readId = beginDelegationStatusRead();
     void client.projectAgent(sessionId).then(
       (status) => {
-        if (current) setRead({ visit, evidence: readDelegationPause(status, sessionId) });
+        if (current)
+          setRead({ visit, status, evidence: readDelegationPause(status, sessionId, readId) });
       },
       () => {
         if (current) setRead({ visit });
@@ -157,23 +241,60 @@ export function useDelegationResume({
   }, [visit, allowed, client, readForDisplay, sessionId, readRevision]);
 
   async function resume() {
-    const pending = inFlight.get(client) ?? new Set<string>();
-    if (!grant || active.current !== grant || pending.has(sessionId))
+    const shown = active.current;
+    if (!client || !target || !grant || !key || !shown) return { outcome: "superseded" } as const;
+    if (
+      !acceptsDelegationClick(
+        shown.visit === visit,
+        shown.intent === grant.intent,
+        shown.key === key,
+        !requiresHostUpdate,
+        mayAttemptDelegation(target.previous, {
+          key,
+          readId: grant.readId,
+          pauseId: grant.guard.pauseId,
+        }),
+      )
+    )
       return { outcome: "superseded" } as const;
-    inFlight.set(client, pending);
-    pending.add(sessionId);
-    const retireClick = () => {
-      active.current = undefined;
-      retire(grant);
+
+    const previous = target.previous;
+    const attempt = ++attempts;
+    publishDelegationAttempt(target, { phase: "in-flight", id: attempt });
+    const conclude = (next?: DelegationAttempt) => {
+      if (target.previous?.phase === "in-flight" && target.previous.id === attempt)
+        publishDelegationAttempt(target, next);
     };
+    const reject = (retrySame: boolean) =>
+      conclude({ phase: "rejected", after: readsStarted, key, retrySame });
     try {
-      const status = await client.projectAgent(sessionId);
-      if (active.current !== grant) return { outcome: "superseded" } as const;
-      const current = readDelegationPause(status, sessionId);
-      if (!sameDelegationPause(grant, current)) {
-        retireClick();
-        if (readForDisplay) setRead({ visit, evidence: current });
-        return { outcome: "changed", status } as const;
+      const readId = beginDelegationStatusRead();
+      let status: unknown;
+      try {
+        status = await client.projectAgent(sessionId);
+      } catch (error) {
+        const refusal = delegationRefusal(error);
+        reject(!refusal || refusal === codes.staleState);
+        throw error;
+      }
+      if (active.current?.id !== shown.id) {
+        conclude(previous);
+        return { outcome: "superseded" } as const;
+      }
+      const current = readDelegationPause(status, sessionId, readId);
+      if (
+        !sameDelegationPause(grant, current) ||
+        (verifyDisplay &&
+          (delegationDisplayKey(readDelegationDisplay(status, sessionId)) !== display ||
+            validateDisplay?.(status) === false))
+      ) {
+        const lead = object(object(status)?.lead);
+        const observedChange =
+          current?.guard !== undefined ||
+          (current !== undefined && current.intent !== grant.intent) ||
+          (lead?.sessionId === sessionId && lead.paused === false);
+        reject(!observedChange);
+        return { outcome: "changed", status, readId } as const;
       }
       try {
         await submitDelegationResume(() =>
@@ -184,23 +305,28 @@ export function useDelegationResume({
             expectedContext: grant.guard.context,
           }),
         );
+        conclude({ phase: "applied", after: readsStarted, pauseId: grant.guard.pauseId });
         return { outcome: "submitted" } as const;
-      } finally {
-        if (active.current === grant) {
-          retireClick();
-          if (readForDisplay) refreshEvidence((revision) => revision + 1);
-        }
+      } catch (error) {
+        const refusal = delegationRefusal(error);
+        if (refusal) reject(refusal === codes.staleState);
+        else conclude({ phase: "unknown", after: readsStarted, pauseId: grant.guard.pauseId });
+        throw error;
       }
     } finally {
-      pending.delete(sessionId);
+      if (readForDisplay && mountedVisit.current === visit)
+        refreshEvidence((revision) => revision + 1);
     }
   }
-  const key = grant ? `${grant.guard.pauseId}:${grant.guard.context}` : undefined;
   return {
     canSubmit,
     intent,
     key,
     requiresHostUpdate: allowed && requiresHostUpdate,
+    displayStatus,
+    outcomeUnknown:
+      previous?.phase === "unknown" &&
+      (!guard || (observed?.readId ?? 0) <= previous.after || guard.pauseId === previous.pauseId),
     resume,
   };
 }

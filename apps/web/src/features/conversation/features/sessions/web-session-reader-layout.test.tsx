@@ -39,7 +39,13 @@ const displayedResumeGuard = {
 const delegationStatus = (sessionId: string) => ({
   capable: true,
   resumeGuardVersion: 1,
-  lead: { ...manualPause, sessionId, resumeGuard: displayedResumeGuard },
+  lead: {
+    ...manualPause,
+    sessionId,
+    workers: [{ sessionId: "worker", name: "Worker already assigned" }],
+    scope: { workspaceIds: [] },
+    resumeGuard: displayedResumeGuard,
+  },
 });
 
 const item = (id: string, content: string, kind = "agent-message") => ({
@@ -115,6 +121,7 @@ beforeEach(() => {
     canSend: false,
     canStop: false,
     message: "Saved draft",
+    client: { projectAgent: vi.fn(), manageProjectAgent: vi.fn() },
     setMessage: vi.fn(),
     scroll: { current: null },
     setModal: vi.fn(),
@@ -229,7 +236,7 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
   expect(slotText()).toBe(bText);
   state = select("a");
   await act(async () => view.update());
-  expect(resume()).toBeEnabled();
+  expect(resume()).toBeDisabled();
   // Back on A, the failure belongs to A: the slot says more than B's.
   expect(slotText().length).toBeGreaterThan(bText.length);
 

@@ -55,6 +55,7 @@ export function SessionOperations({
       embedded?: boolean;
       current?: ConversationSessionSummary;
       currentWorkspace?: ConversationWorkspaceSummary;
+      workspaces?: readonly ConversationWorkspaceSummary[];
       sessions?: readonly ConversationSessionSummary[];
       sourceTitle?: (id: string) => string | undefined;
       liveText?: string;
@@ -171,6 +172,7 @@ export function SessionOperations({
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}
+                  workspaces={session.workspaces}
                   compactDrawerMode={compactDrawerMode && provider?.projectAgent?.lead === true}
                   onOpenWorkerDrawer={
                     compactDrawerMode && provider?.projectAgent?.lead === true

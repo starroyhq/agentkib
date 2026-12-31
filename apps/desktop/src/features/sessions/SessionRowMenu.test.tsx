@@ -2933,10 +2933,10 @@ describe("a session row's menu on the desktop", () => {
       let currentReason: string | null = reason;
       const firstPause = {
         version: 1,
-        pauseId: "e35d1018-8a31-4a20-8774-4f4bb3e1be81",
+        pauseId: crypto.randomUUID(),
         context: "a".repeat(64),
       };
-      const nextPause = { ...firstPause, pauseId: "e35d1018-8a31-4a20-8774-4f4bb3e1be82" };
+      const nextPause = { ...firstPause, pauseId: crypto.randomUUID() };
       let currentProof = firstPause;
       claudeRequest.mockImplementation(async (input) => {
         switch (input.operation) {
@@ -2950,6 +2950,8 @@ describe("a session row's menu on the desktop", () => {
                 sessionId: mode === "unverified" ? worker.id : lead.id,
                 paused: true,
                 reason: currentReason,
+                workers: [],
+                scope: { workspaceIds: ["workspace"] },
                 ...(mode !== "old host" &&
                   currentReason === "user-paused" && { resumeGuard: currentProof }),
               },

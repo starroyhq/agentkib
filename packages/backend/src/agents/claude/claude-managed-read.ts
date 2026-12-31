@@ -4930,6 +4930,7 @@ export class ClaudeManagedReadOwner {
   }
   readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
   readonly observeWorkspaceAffiliation = this.#affiliations.observe;
+  readonly captureWorkspaceAffiliation = this.#affiliations.capture;
   recordPersonStop = (id: string) =>
     preserveWorkerOutcome(() => this.managedWorkspace(id) && this.#hostState.stopUserSchedule(id));
 

@@ -136,6 +136,7 @@ export function ProjectAgentNarrowedPanel({
   noticeClock,
   pauseDetails,
   resumeNotice,
+  resumeScope,
   leadStatusBadges,
   choose,
   formatCatalogTime,
@@ -161,6 +162,7 @@ export function ProjectAgentNarrowedPanel({
   noticeClock?: ProjectAgentNoticeClock;
   pauseDetails: string;
   resumeNotice?: string;
+  resumeScope?: ReactNode;
   leadStatusBadges?: ReactNode;
   leadEligibility?: ProjectAgentLeadEligibility;
   choose(sessionId: string): Promise<void> | void;
@@ -252,6 +254,7 @@ export function ProjectAgentNarrowedPanel({
             {agent.pendingReports > 0 && <p>{text.pendingReportsLine(agent.pendingReports)}</p>}
             {showPaused && <p className="project-agent-paused-reason">{pauseReasonText}</p>}
             {resumeNotice && <p>{resumeNotice}</p>}
+            {resumeScope}
           </OperationCopy>
           {mayToggle && (
             <Button

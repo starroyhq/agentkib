@@ -45,10 +45,10 @@ import { UserTodoService } from "./orchestration/user-todo-service";
 import { completeSessionDeletion } from "./orchestration/session-deletion";
 import { leadOverview } from "./orchestration/lead-overview";
 import type { DatabaseSync } from "node:sqlite";
-import type { SessionAffiliationIndex } from "./sessions/session-affiliation-epoch";
 import {
   initializeLeadResumePersistence,
   LeadResumeGuards,
+  type ProtectedReportWrite,
   type LeadResumeAuthority,
   type ProtectedLeadResume,
 } from "./orchestration/lead-resume-guard";
@@ -869,27 +869,11 @@ export class OrchestrationService {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
     let committed: Lead | undefined;
-    const affiliations = this.lanes.resumeAffiliations;
-    const update = (index?: SessionAffiliationIndex, prepared?: DatabaseSync) =>
+    const update = (protectedWrite?: ProtectedReportWrite) =>
       this.registry.updateReports(
         sessionId,
-        (lead, keys, database) => {
+        (lead, keys, _database, scope = this.#effectiveScope(lead, workspaceId)) => {
           assertAuthorization?.(lead);
-          const affiliation = index && affiliations?.prove(index, database, lead);
-          const scope = protectedResume
-            ? effectiveLeadScope(lead, affiliation?.workspaceId, [])
-            : this.#effectiveScope(lead, workspaceId);
-          if (protectedResume) {
-            const current = affiliation && this.#resumeWorkspace(lead, affiliation.workspaceId);
-            this.#resumeGuards.require(
-              database,
-              this.registry,
-              lead,
-              current ? affiliation : undefined,
-              scope,
-              protectedResume,
-            );
-          }
           requireLeadWorkspaces(scope, authorizedWorkspaceIds);
           lead.scope = scope;
           if (
@@ -923,13 +907,17 @@ export class OrchestrationService {
             committed = structuredClone({ ...lead, revision: lead.revision + 1 });
         },
         protectedResume ? REMOTE_ERROR_CODES.staleState : undefined,
-        prepared,
+        protectedWrite,
       );
-    let recheckQuota: ReturnType<typeof update>;
-    if (protectedResume) {
-      if (!affiliations) throw new Error(REMOTE_ERROR_CODES.staleState);
-      recheckQuota = affiliations.commit(this.registry, update);
-    } else recheckQuota = update();
+    const recheckQuota = protectedResume
+      ? this.#resumeGuards.commit(
+          this.registry,
+          this.lanes.resumeAffiliations,
+          protectedResume,
+          (lead, id) => !!this.#resumeWorkspace(lead, id),
+          update,
+        )
+      : update();
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);

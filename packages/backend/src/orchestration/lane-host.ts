@@ -16,7 +16,7 @@ import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
 import { LeadResumeAffiliations, observeClaudeResumeAffiliation } from "./lead-resume-affiliation";
 import type { ClaudeBridge } from "../agents/claude/claude-bridge";
 import type { ClaudeManagedReadOwner } from "../agents/claude/claude-managed-read";
-import { readDeliveryWriteOwner } from "../sessions/read-delivery-write";
+import { captureReadDeliveryWriteOwner } from "../sessions/read-delivery-write";
 import path from "node:path";
 import type { QueuedReportTiming } from "./lead-report-wait";
 import type { LeadCallerWait } from "./caller-wait";
@@ -107,28 +107,16 @@ export function workerCatalogWithResumeAffiliations(
   };
   return {
     session: workerCatalogSession(store, claudeWorkspace, codexWorkspace),
-    resumeAffiliations: new LeadResumeAffiliations(
-      index,
-      (id) => {
-        if (!dataDir) return;
-        const owner = readDeliveryWriteOwner(dataDir);
-        if (!owner) return;
-        const [managed, terminal] = claude();
-        return observeClaudeResumeAffiliation(
+    resumeAffiliations: new LeadResumeAffiliations(index, () => {
+      const owner = dataDir ? captureReadDeliveryWriteOwner(dataDir) : undefined;
+      const [managed, terminal] = claude();
+      return (id) =>
+        observeClaudeResumeAffiliation(
           owner,
-          managed?.observeWorkspaceAffiliation(id),
-          terminal?.observeWorkspaceAffiliation(id),
+          managed?.captureWorkspaceAffiliation(id),
+          terminal?.captureWorkspaceAffiliation(id),
         );
-      },
-      (id) => {
-        const [managed, terminal] = claude();
-        const hostWorkspace = managed?.readWorkspaceAffiliation(id);
-        const terminalWorkspace = terminal?.readWorkspaceAffiliation(id);
-        if (hostWorkspace === undefined || terminalWorkspace === undefined) return;
-        if (hostWorkspace && terminalWorkspace && hostWorkspace !== terminalWorkspace) return;
-        return hostWorkspace ?? terminalWorkspace;
-      },
-    ),
+    }),
   };
 }
 

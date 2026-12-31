@@ -14,6 +14,8 @@ import { HistorySearch } from "../../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../../packages/backend/src/index";
 import { McpHub } from "../../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../../packages/backend/src/remote-agent";
+import { openReadDeliveryAuthority } from "../../../../packages/backend/src/sessions/read-delivery-coordination";
+import { installReadDeliveryWriteAuthority } from "../../../../packages/backend/src/sessions/read-delivery-write";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { RuntimeRequestError } from "../../electron/main/runtime-host";
 
@@ -23,6 +25,7 @@ export async function createProtectedLeadFixture({
   workspaceId = "workspace",
   deviceId = "initial-lead-responsibility",
   indexedSession = false,
+  coordinated = true,
   additionalWorkers = [],
   live = {
     sessionId,
@@ -40,15 +43,18 @@ export async function createProtectedLeadFixture({
   workspaceId?: string;
   deviceId?: string;
   indexedSession?: boolean;
+  coordinated?: boolean;
   additionalWorkers?: readonly { sessionId: string; workspaceId: string; nativeId?: string }[];
   live?: Live;
 } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "ak-protected-resume-")));
   let backend: TypeScriptBackend | undefined;
+  let closeAuthority: (() => void) | undefined;
   onTestFinished(async () => {
     try {
       await backend?.closeAsync();
     } finally {
+      closeAuthority?.();
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -68,9 +74,20 @@ export async function createProtectedLeadFixture({
     mkdir(claude, { recursive: true }),
     mkdir(records, { recursive: true, mode: 0o700 }),
   ]);
+  const authority = coordinated ? openReadDeliveryAuthority(data) : undefined;
+  if (authority) {
+    const detach = installReadDeliveryWriteAuthority(data, authority);
+    closeAuthority = () => {
+      detach();
+      authority.close();
+    };
+  }
   const createdAt = new Date().toISOString();
   const nativeId = randomUUID();
-  await writeFile(join(data, "preferences.json"), JSON.stringify({ session_index_enabled: false }));
+  await writeFile(
+    join(data, "preferences.json"),
+    JSON.stringify({ session_index_enabled: !coordinated }),
+  );
   const store = new BackendStore(join(data, "agentkib.db"));
   const workers = additionalWorkers.map((worker) =>
     worker.nativeId
@@ -166,7 +183,10 @@ export async function createProtectedLeadFixture({
   expect(await leadRequest({ operation: "lead-pause" })).toMatchObject({
     lead: { paused: true, reason: "user-paused" },
   });
+  // Standalone commit exercises a persisted Lead whose indexed session is no longer managed.
+  if (!coordinated) await rm(join(records, `${sessionId}.json`));
   return {
+    authority,
     data,
     directory,
     workspace,

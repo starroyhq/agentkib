@@ -10,6 +10,7 @@ import {
 import {
   ClaudeWorkspaceAffiliations,
   type ClaudeWorkspaceAffiliation,
+  type ClaudeWorkspaceWitness,
 } from "./claude-workspace-affiliation";
 
 type Source = {
@@ -74,17 +75,37 @@ export class ClaudeManagedAffiliation {
     }
     const epoch = this.#epochs.observe(id, claudeAffiliationIdentity(record));
     if (!epoch) return;
-    if (!record || record.released) return { workspaceId: null, epoch };
+    if (!record || record.released) return { kind: "absent", workspaceId: null, epoch };
     try {
       this.source.validate(record);
       return {
+        kind: "bound",
         workspaceId: record.workspaceId,
         workspace: canonicalize(record.registeredWorkspace ?? record.workspace),
         epoch,
       };
     } catch {
+      this.#epochs.renewLease(id);
       return;
     }
+  };
+
+  capture = (id: string): ClaudeWorkspaceWitness | undefined => {
+    const fact = this.observe(id);
+    if (!fact) return;
+    return {
+      fact,
+      validate: () => {
+        const current = this.observe(id);
+        return (
+          current?.epoch === fact.epoch &&
+          current.workspaceId === fact.workspaceId &&
+          (fact.kind === "absent" ||
+            (current.kind === "bound" && current.workspace === fact.workspace))
+        );
+      },
+      liveAt: () => this.#epochs.current(id, fact.epoch),
+    };
   };
 
   replacement(record: ClaudeRecord, onReplaced?: (change: ManagedAttributionChange) => void) {

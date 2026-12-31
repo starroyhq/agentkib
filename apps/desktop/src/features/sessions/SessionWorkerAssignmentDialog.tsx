@@ -3,7 +3,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Check } from "lucide-react";
 import type { LocalAgentAccountProvider } from "@agentkib/backend/local-runtime-ipc";
 import {
+  beginDelegationStatusRead,
+  completeDelegationDisplay,
   DelayedSpinner,
+  DelegationResumeScopeDetails,
   LoadingSkeleton,
   devinTerminalCopy,
   extractProjectAgentFailure,
@@ -14,9 +17,10 @@ import {
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
   readDelegationPause,
-  sameDelegationPause,
-  submitDelegationResume,
+  readDelegationDisplay,
   subscribeSessionForegroundRefresh,
+  useDelegationResume,
+  type DelegationDisplay,
   type DelegationPauseEvidence,
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
@@ -53,7 +57,9 @@ import {
 } from "@/features/settings/useAgentAccountLogin";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
+import { desktopProjectAgentClient } from "./conversation/features/sessions/project-agent-adapter";
 import { refreshConversationCatalog } from "./conversation-catalog";
+import { useOptionalSessionHub } from "./SessionHubContext";
 import { worktreeLabel } from "./session-labels";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
 import {
@@ -80,6 +86,7 @@ type AssignmentOptions = {
   eligibility?: ProjectAgentLeadEligibility;
   candidates: Candidate[];
   resumeEvidence?: DelegationPauseEvidence;
+  resumeDisplay?: DelegationDisplay;
 };
 
 const READ_BACKOFF_DELAYS_MS = [400, 800] as const;
@@ -130,9 +137,14 @@ async function assignmentOptions(
 
 async function manualDelegationPause(bridge: ReturnType<typeof desktopApi>, sessionId: string) {
   try {
+    const readId = beginDelegationStatusRead();
     const response = await bridge.claude.request({ operation: "lead-status", sessionId });
-    const evidence = readDelegationPause(response, sessionId);
-    return evidence?.intent === "resume-if-paused" ? evidence : undefined;
+    const evidence = readDelegationPause(response, sessionId, readId);
+    if (evidence?.intent === "resume-if-paused")
+      return {
+        resumeEvidence: evidence,
+        resumeDisplay: readDelegationDisplay(response, sessionId),
+      };
   } catch {
     return undefined;
   }
@@ -257,6 +269,7 @@ function WorkerAssignmentDialog({
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
   const trustCopy = devinTerminalCopy(locale);
+  const workspaces = useOptionalSessionHub()?.workspaces;
   const [trustOpeningOp, setTrustOpeningOp] = useState<{
     opId: number;
     evidenceKey: string;
@@ -272,7 +285,6 @@ function WorkerAssignmentDialog({
   const [activeReadIssueId, setActiveReadIssueId] = useState(0);
   const settledReadRef = useRef<{ readId: number; key: string } | undefined>(undefined);
   const nextActionFailureIdRef = useRef(0);
-  const resumePending = useRef(false);
   const nextTrustOpIdRef = useRef(0);
   const trustGenerationRef = useRef(0);
   const lastTrustEvidenceKeyRef = useRef<string | null>(null);
@@ -422,7 +434,6 @@ function WorkerAssignmentDialog({
   const result = currentResponse?.value;
   const options = result ?? (previous?.sessionId === optionsLeadId ? previous : undefined);
   const resumeEvidence = result?.resumeEvidence;
-  const resumeGuard = resumeEvidence?.guard;
   const requiresLiveEligibility = Boolean(result?.eligibility);
   const reasonForCandidate = (candidate: Candidate | undefined) =>
     candidateReasonOf(candidate, requiresLiveEligibility);
@@ -464,7 +475,8 @@ function WorkerAssignmentDialog({
             optionsLeadId === session.id &&
             isCurrent()
           ) {
-            value.resumeEvidence = await manualDelegationPause(bridge, session.id);
+            const pause = await manualDelegationPause(bridge, session.id);
+            if (pause) return { value: { ...value, ...pause } };
           }
           return { value };
         } catch (error) {
@@ -574,8 +586,7 @@ function WorkerAssignmentDialog({
     onSettled?: () => void,
   ) {
     const resuming = params.operation === "lead-resume-if-paused";
-    if (resuming && (!resumeGuard || resumePending.current)) return;
-    if (resuming) resumePending.current = true;
+    if (resuming && !delegationResume.canSubmit) return;
     const attemptedWorkers = Array.isArray(params.workers)
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
@@ -587,24 +598,18 @@ function WorkerAssignmentDialog({
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
     try {
+      if (resuming) {
+        const resumed = await delegationResume.resume();
+        if (!stillCurrent() || !dialogOpenRef.current || resumed.outcome === "superseded") return;
+        if (resumed.outcome === "changed") throw new Error(REMOTE_ERROR_CODES.staleState);
+        onChanged?.();
+        reload();
+        return;
+      }
       const command = {
         sessionId: session.id,
         ...params,
-        ...(resuming &&
-          resumeGuard && {
-            expectedPauseId: resumeGuard.pauseId,
-            expectedContext: resumeGuard.context,
-          }),
       };
-      if (resuming) {
-        const confirmed = await manualDelegationPause(bridge, session.id);
-        if (!stillCurrent() || !dialogOpenRef.current) return;
-        if (
-          !sameDelegationPause(resumeEvidence, confirmed) ||
-          currentResponse?.issueId !== activeReadIssueIdRef.current
-        )
-          throw new Error(REMOTE_ERROR_CODES.staleState);
-      }
       const workspaceResumeTickets = resumeSessions.length
         ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
             { ...command, operation: "lead-assign-workers" },
@@ -631,12 +636,10 @@ function WorkerAssignmentDialog({
       assignmentCache.get(bridge)?.delete(scope);
       setPrevious(undefined);
       sent = true;
-      if (resuming) await submitDelegationResume(() => bridge.claude.request(command));
-      else
-        await bridge.claude.request({
-          ...command,
-          ...(workspaceResumeTickets && { workspaceResumeTickets }),
-        });
+      await bridge.claude.request({
+        ...command,
+        ...(workspaceResumeTickets && { workspaceResumeTickets }),
+      });
       onChanged?.();
       if (params.operation === "lead-assign-workers") closeDialog();
       else reload();
@@ -656,10 +659,8 @@ function WorkerAssignmentDialog({
         attemptedWorkers,
         ownerLeadId,
       });
-      if (sent || (resuming && parsed.code === REMOTE_ERROR_CODES.staleState))
-        reload({ preserveSelection: resuming });
+      if (sent || resuming) reload({ preserveSelection: resuming });
     } finally {
-      if (resuming) resumePending.current = false;
       onSettled?.();
       setBusy(false);
     }
@@ -921,6 +922,25 @@ function WorkerAssignmentDialog({
       : [];
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
+  const displayedAssigned = displayedCandidates.flatMap(({ candidate }) =>
+    candidate?.assigned ? [candidate.sessionId] : [],
+  );
+  const ambiguousAssignment = displayedAssigned.some(
+    (id) => sessions.filter((row) => !row.remote && matchesSessionId(row, id)).length !== 1,
+  );
+  const displayReady =
+    !ambiguousAssignment && completeDelegationDisplay(result?.resumeDisplay, displayedAssigned);
+  const delegationResume = useDelegationResume({
+    client: desktopProjectAgentClient,
+    sessionId: session.id,
+    scope: JSON.stringify([requestKey, currentResponse?.issueId]),
+    allowed: optionsLeadId === session.id && resumeEvidence?.intent === "resume-if-paused",
+    hostSupportsResume: true,
+    evidence: resumeEvidence,
+    displayReady,
+    validateDisplay: () =>
+      dialogOpenRef.current && currentResponse?.issueId === activeReadIssueIdRef.current,
+  });
   const isUntrustedWorkspace = (reason: string | null | undefined) =>
     reason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted;
   // Authorize trust actions only from the current fresh options response, never cached `previous`.
@@ -1069,7 +1089,7 @@ function WorkerAssignmentDialog({
       );
     }
     if (recovery === "resume-delegation") {
-      if (!resumeGuard) {
+      if (!delegationResume.canSubmit) {
         return (
           <Button
             variant="outline"
@@ -1088,7 +1108,7 @@ function WorkerAssignmentDialog({
       }
       return (
         <Button
-          key={`${resumeGuard.pauseId}:${resumeGuard.context}`}
+          key={delegationResume.key}
           variant="outline"
           size="sm"
           disabled={busy}
@@ -1253,6 +1273,19 @@ function WorkerAssignmentDialog({
           </DialogHeader>
           {resumeEvidence?.requiresHostUpdate && (
             <p className="text-sm text-muted-foreground">{management.resumeUpgradeHost}</p>
+          )}
+          {delegationResume.outcomeUnknown && !actionFailure && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {projectAgentReasonPhrase(locale, "control-outcome-unconfirmed")}
+            </p>
+          )}
+          {displayReady && result?.resumeDisplay && resumeEvidence?.guard && (
+            <DelegationResumeScopeDetails
+              locale={locale}
+              display={result.resumeDisplay}
+              workspaces={workspaces}
+              showMembers={false}
+            />
           )}
           {visibleActionFailure && (
             <div

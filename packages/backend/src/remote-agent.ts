@@ -944,7 +944,7 @@ export class RemoteAgent {
       if (
         error instanceof Error &&
         (/^REMOTE_READ_STATE_(CONFLICT|UNAVAILABLE|UNSUPPORTED)$/.test(error.message) ||
-          (value.operation === "events" && sessionHistoryReadReason(error.message)) ||
+          (value.operation === "events" && sessionHistoryReadReason(error)) ||
           (value.operation === "catalog" &&
             (error.message === "REMOTE_CATALOG_TOO_LARGE" ||
               error.message === REMOTE_ERROR_CODES.catalogStaleDetail)))

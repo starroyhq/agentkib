@@ -785,6 +785,49 @@ describe("Devin sessions", () => {
     expect(readers.list(project).sessions[0]!.title).toBe(`Title of ${id}`);
   });
 
+  it("reads a closed local database without a Devin runtime", () => {
+    const { project, readers, id } = fixture();
+    expect(readers.events(id, project, null, 10).events.length).toBeGreaterThan(0);
+  });
+
+  it("keeps history source reasons for busy and missing stores", () => {
+    const { project, file, readers, id } = fixture();
+    const writer = new DatabaseSync(file);
+    cleanup.push(() => writer.close());
+    writer.exec("BEGIN EXCLUSIVE; UPDATE sessions SET title='Uncommitted'");
+    try {
+      readers.events(id, project, null, 10);
+      throw new Error("expected a busy source");
+    } catch (error) {
+      expect(error).toMatchObject({ issue: "devin-source-busy" });
+    }
+    writer.exec("ROLLBACK");
+
+    const missing = new DevinSessions({}, `${file}.missing`);
+    try {
+      missing.events(id, project, null, 10);
+      throw new Error("expected an unavailable source");
+    } catch (error) {
+      expect(error).toMatchObject({ issue: "devin-source-unavailable" });
+    }
+  });
+
+  it("reports a source revision change through the history entry point", () => {
+    const { project, file, readers, id } = fixture();
+    let mainStats = 0;
+    vi.mocked(lstatSync).mockImplementation((name, options) => {
+      const info = fs.lstatSync(name, options);
+      if (name === file && options?.bigint && ++mainStats > 1) (info as BigIntStats).mtimeNs += 1n;
+      return info;
+    });
+    try {
+      readers.events(id, project, null, 10);
+      throw new Error("expected a source change");
+    } catch (error) {
+      expect(error).toMatchObject({ issue: "devin-source-changed" });
+    }
+  });
+
   it("reports unsafe, corrupt, and unsupported stores without exposing paths", () => {
     const home = temp();
     const file = path.join(home, "fake-sessions.db");

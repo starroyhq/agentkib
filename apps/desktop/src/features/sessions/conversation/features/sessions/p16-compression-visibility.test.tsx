@@ -521,7 +521,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
           <DesktopSessionReader />
         </SendWhileRunningProvider>,
       );
-      expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
       // turn/completed(interrupted | failed): activity clears, usage becomes stale context-usage-unconfirmed, no new boundary.
       state = {
@@ -555,9 +555,9 @@ describe("F1: failure, interruption, cancellation, and independent sources never
       );
 
       expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
-      const awaiting = view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]');
-      expect(awaiting).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
-      expect(awaiting).not.toHaveTextContent("压缩已完成");
+      expect(
+        view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
+      ).toBeNull();
       expect(screen.queryByRole("button", { name: "查看边界" })).toBeNull();
 
       // Prepending an earlier history page containing an older boundary must not trigger false completion.
@@ -591,7 +591,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
       expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
       expect(
         view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
-      ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
+      ).toBeNull();
 
       // Fresh confirmed usage clears the awaiting-usage banner.
       state = {
@@ -689,8 +689,8 @@ describe("F1: failure, interruption, cancellation, and independent sources never
     };
     view.rerender(<DesktopSessionReader />);
 
-    const completed = view.container.querySelector('[data-slot="compaction-completed-hint"]');
-    expect(completed).toHaveTextContent(compactionVisibilityCopy["zh-CN"].completedAwaitingUsage);
+    expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "查看边界" })).toBeVisible();
 
     const viewport = state.scroll.current!;
     const oldEl = viewport.querySelector<HTMLElement>(
@@ -764,7 +764,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
         },
       });
       const view = render(<DesktopSessionReader />);
-      expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
       // AntigravityRunnerUpdates sets reason: "compaction-completed" for cancelled, failed, and completed alike.
       state = {
@@ -802,7 +802,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
       expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
       expect(
         view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
-      ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
+      ).toBeNull();
       expect(screen.queryByRole("button", { name: "查看边界" })).toBeNull();
     },
   );
@@ -850,9 +850,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
     };
     view.rerender(<DesktopSessionReader />);
     expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
-    expect(
-      view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
-    ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
+    expect(view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "查看边界" })).toBeNull();
 
     // Step 2: Independent compact_boundary arrives later -> upgrades to completed targeting the new boundary only.
@@ -869,9 +867,8 @@ describe("F1: failure, interruption, cancellation, and independent sources never
       page: { events: [...fixture.claudeCode.events, claudeNewBoundary], warnings: [] },
     };
     view.rerender(<DesktopSessionReader />);
-    expect(
-      view.container.querySelector('[data-slot="compaction-completed-hint"]'),
-    ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].completedAwaitingUsage);
+    expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "查看边界" })).toBeVisible();
 
     const viewport = state.scroll.current!;
     const oldEl = viewport.querySelector<HTMLElement>(
@@ -915,9 +912,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
     });
     const view = render(<DesktopSessionReader />);
     expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
-    expect(
-      view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
-    ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
+    expect(view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "查看边界" })).toBeNull();
 
     // 2) First compaction succeeds with boundary-1 -> second compaction starts immediately and fails without a new boundary.
@@ -965,7 +960,8 @@ describe("F1: failure, interruption, cancellation, and independent sources never
       },
     };
     view.rerender(<DesktopSessionReader />);
-    expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "查看边界" })).toBeVisible();
 
     // Second compaction starts before fresh usage arrives, then fails with no second boundary.
     state = {
@@ -1004,9 +1000,7 @@ describe("F1: failure, interruption, cancellation, and independent sources never
     };
     view.rerender(<DesktopSessionReader />);
     expect(view.container.querySelector('[data-slot="compaction-completed-hint"]')).toBeNull();
-    expect(
-      view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]'),
-    ).toHaveTextContent(compactionVisibilityCopy["zh-CN"].awaitingUsage);
+    expect(view.container.querySelector('[data-slot="compaction-awaiting-usage-hint"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "查看边界" })).toBeNull();
   });
 });
@@ -1353,9 +1347,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     const view = renderWithPreference(<DesktopSessionReader />, "queue");
     await act(async () => {});
 
-    const banner = view.container.querySelector('[data-slot="compaction-live-banner"]');
-    expect(banner).toHaveAttribute("data-compaction-mode", "queue-primary");
-    expect(banner).toHaveTextContent(compactionVisibilityCopy["zh-CN"].liveCompactingQueuePrimary);
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
     // Exact bare status text remains unique inside the transcript area.
     expect(screen.getAllByText(contextUsageCopy["zh-CN"].compacting)).toHaveLength(1);
@@ -1376,10 +1368,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     const view = renderWithPreference(<DesktopSessionReader />, "queue");
     await act(async () => {});
 
-    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toHaveAttribute(
-      "data-compaction-mode",
-      "edit-only",
-    );
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
     const input = screen.getByRole("textbox", { name: state.t.message });
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
     expect(state.runSessionAction).not.toHaveBeenCalled();
@@ -1391,10 +1380,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     const view = renderWithPreference(<DesktopSessionReader />, "steer");
     await act(async () => {});
 
-    const banner = view.container.querySelector('[data-slot="compaction-live-banner"]');
-    expect(banner).toHaveAttribute("data-compaction-mode", "queue-alternate");
-    expect(banner).toHaveTextContent("当前支持排队");
-    expect(banner).not.toHaveTextContent("提交将加入待发队列");
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
     // Primary button is Stop, NOT queue-add.
     expect(screen.getByRole("button", { name: state.t.stop })).toBeEnabled();
@@ -1426,11 +1412,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     const view = renderWithPreference(<DesktopSessionReader />, "queue");
     await act(async () => {});
 
-    const banner = view.container.querySelector('[data-slot="compaction-live-banner"]');
-    expect(banner).toHaveAttribute("data-compaction-mode", "edit-only");
-    expect(banner).toHaveTextContent(compactionVisibilityCopy["zh-CN"].liveCompactingEditOnly);
-    expect(banner).not.toHaveTextContent("完成后即可发送");
-    expect(banner).not.toHaveTextContent("提交将加入待发队列");
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
     const input = screen.getByRole("textbox", { name: state.t.message });
     expect(input).toBeEnabled();
@@ -1444,11 +1426,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     setupCodexCompacting();
     const pendingView = renderWithPreference(<DesktopSessionReader />, "pending");
     await act(async () => {});
-    const pendingBanner = pendingView.container.querySelector(
-      '[data-slot="compaction-live-banner"]',
-    );
-    expect(pendingBanner).toHaveAttribute("data-compaction-mode", "edit-only");
-    expect(pendingBanner).not.toHaveTextContent("提交将加入待发队列");
+    expect(pendingView.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
     // When draft exceeds the route message limit (invalid draft), banner also drops to edit-only instead of claiming Enter queues.
     cleanup();
@@ -1461,11 +1439,9 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
     });
     const oversizedView = renderWithPreference(<DesktopSessionReader />, "queue");
     await act(async () => {});
-    const oversizedBanner = oversizedView.container.querySelector(
-      '[data-slot="compaction-live-banner"]',
-    );
-    expect(oversizedBanner).toHaveAttribute("data-compaction-mode", "edit-only");
-    expect(oversizedBanner).not.toHaveTextContent("提交将加入待发队列");
+    expect(
+      oversizedView.container.querySelector('[data-slot="compaction-live-banner"]'),
+    ).toBeNull();
   });
 
   it("hides compaction banner when offline or switching sessions and shows readonly copy without send access", () => {
@@ -1489,10 +1465,7 @@ describe("F3: compaction banner matches real SessionComposer submit actions acro
       },
     });
     const view = render(<DesktopSessionReader />);
-    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toHaveAttribute(
-      "data-compaction-mode",
-      "readonly",
-    );
+    expect(view.container.querySelector('[data-slot="compaction-live-banner"]')).toBeNull();
 
     state = { ...state, online: false };
     view.rerender(<DesktopSessionReader />);

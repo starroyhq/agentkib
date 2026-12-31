@@ -80,6 +80,7 @@ export interface SessionDetailProps {
     loadEarlier?: SessionTranscriptProps["onLoadEarlier"];
     onRetryHistory?: () => void;
     imageLoader?: SessionTranscriptProps["imageLoader"];
+    mediaLoader?: SessionTranscriptProps["mediaLoader"];
     readObservation?: ReturnType<typeof useVisibleReadState>;
     eventAddress?: (id: string) => string;
     unavailable?: ReactNode;
@@ -514,6 +515,7 @@ export function SessionDetail({
               labels={labels}
               locale={locale}
               imageLoader={history.imageLoader}
+              mediaLoader={history.mediaLoader}
               resultMarker={
                 result && resultAnchor && !resultAnchor.terminal
                   ? {

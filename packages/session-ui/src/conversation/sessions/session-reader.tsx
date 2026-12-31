@@ -279,6 +279,7 @@ type SessionReaderProps = {
   displayLive?: History["turnLive"];
   localAuthority?: ReadState["localAuthority"];
   imageLoader?: History["imageLoader"];
+  mediaLoader?: History["mediaLoader"];
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
@@ -325,6 +326,7 @@ function SessionReaderContent({
   displayLive,
   localAuthority,
   imageLoader,
+  mediaLoader,
   queue,
   agentMark,
   onOpenSession,
@@ -1157,6 +1159,7 @@ function SessionReaderContent({
             loadEarlier: earlier,
             onRetryHistory: () => void session.refresh(true, true),
             imageLoader,
+            mediaLoader,
             readObservation,
             eventAddress: session.eventAddress,
             unavailable:

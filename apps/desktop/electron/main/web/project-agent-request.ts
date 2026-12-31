@@ -143,10 +143,22 @@ const leadState = (value: unknown) =>
 
 function projectAgentView(value: unknown) {
   const hostNow = snapshotField(value, "hostNow");
+  const resumeOutcome = snapshotField(value, "resumeOutcome");
+  const pauseScope = snapshotField(value, "pauseScope");
+  const reason = snapshotField(value, "reason");
+  const recovery = snapshotField(value, "recovery");
   return {
     lead: leadState(value),
     capable: snapshotField(value, "capable") === true,
     eligibility: snapshotField(value, "eligibility"),
+    ...(typeof resumeOutcome === "string"
+      ? {
+          resumeOutcome,
+          ...(typeof pauseScope === "string" && { pauseScope }),
+          ...(typeof reason === "string" && { reason }),
+          ...(typeof recovery === "string" && { recovery }),
+        }
+      : {}),
     ...(typeof hostNow === "number" &&
       Number.isSafeInteger(hostNow) &&
       hostNow >= 0 && { hostNow }),

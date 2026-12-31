@@ -14,6 +14,10 @@ import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
+import {
+  readActiveWorkerSnapshot,
+  type ActiveWorkerSnapshot,
+} from "./orchestration/active-worker-snapshot";
 import { authorizeWorkerRead, deliverWorkerRead } from "./orchestration/worker-read-delivery";
 import {
   captureWorkerRead,
@@ -72,13 +76,13 @@ import {
   type RemoteErrorCode,
   type ProjectAgentLeadEligibility,
 } from "@agentkib/runtime-protocol";
-import type { ProviderRoleFacts, ProviderRolePurpose } from "./agents/project-agent-role-adapters";
+import type { ProviderRoleFacts } from "./agents/project-agent-role-adapters";
 import {
   boundRoleProbe,
   externalWorker,
   leadEligibility,
+  readWorkerEligibility,
   readWorkerRole,
-  workerEligibility,
 } from "./project-agent-eligibility";
 import { reviewLeadPause, type WorkerReview } from "./worker-review/model";
 import { WorkerReviewRuntime } from "./worker-review/runtime";
@@ -90,6 +94,7 @@ import {
 } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import { PROJECT_AGENT_LOCAL_OWNER } from "./orchestration-request";
 import {
   settledWorkerRestart,
   unknownWorkerRestart,
@@ -143,6 +148,7 @@ import {
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
+import { queuePauseDiagnostic, type QueueResumeOutcome } from "./sessions/queue-pause-diagnostics";
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
@@ -195,6 +201,7 @@ import {
   type WorkerStopResult,
 } from "./orchestration-tool-results";
 import { currentWorkerSendRequestId } from "./control-delivery-trace";
+import { assertWorkerDispatchProvider } from "./orchestration/worker-send-admission";
 import { preserveWorkerUnknown } from "./orchestration/worker-unknown-preservation";
 import {
   matchesAssignedWorkspace,
@@ -361,7 +368,7 @@ export class OrchestrationService {
         .finally(() => this.catchUp())
         .catch(() => undefined);
     });
-    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged);
+    this.#dispatches = new WorkerDispatchLedger(this.registry, lanes.dispatchHistoryChanged, true);
     if (lanes.reportTransfer)
       this.#reportTransfers = new LeadReportTransfers(this.registry, lanes.reportTransfer, (id) =>
         this.#kickReports(id),
@@ -467,13 +474,6 @@ export class OrchestrationService {
     return leadEligibility(facts);
   }
 
-  #workerEligibility = async (
-    id: string,
-    agent: LaneAgent | undefined,
-    purpose: ProviderRolePurpose,
-    live?: Record<string, unknown> | null,
-  ) => workerEligibility(agent, await readWorkerRole(this.lanes, id, agent, purpose, live), live);
-
   designate(input: {
     sessionId: string;
     deviceId: string;
@@ -510,7 +510,7 @@ export class OrchestrationService {
       workspaceOf: (id) => this.lanes.session(id)?.workspaceId,
       leadEligibility: () => this.leadEligibility(sessionId, workspaceId),
       workerEligibility: (id) =>
-        this.#workerEligibility(id, this.#workerSession(id).agent, "assign"),
+        readWorkerEligibility(this.lanes, id, this.#workerSession(id).agent, "assign"),
     });
   }
 
@@ -854,10 +854,12 @@ export class OrchestrationService {
     deviceId: string,
     authorizedWorkspaceIds?: readonly string[],
     workspaceId?: string,
+    assertAuthorization?: (lead: Lead) => void,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const hold = this.#leadUsageHolds.get(sessionId);
     const recheckQuota = this.registry.updateReports(sessionId, (lead, keys) => {
+      assertAuthorization?.(lead);
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
       lead.scope = scope;
@@ -898,6 +900,55 @@ export class OrchestrationService {
     else this.#kickReports(sessionId, Date.now(), true, true);
     this.#kickReviews();
     return this.registry.get(sessionId)!;
+  }
+
+  resumeResult(
+    sessionId: string,
+    deviceId: string,
+    authorizedWorkspaceIds?: readonly string[],
+    workspaceId?: string,
+  ) {
+    const before = this.registry.observeLead(sessionId);
+    const revoked = new Error(REMOTE_ERROR_CODES.authorizationChanged);
+    let lead: Lead;
+    let resumeOutcome: QueueResumeOutcome;
+    try {
+      lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId, (current) => {
+        if (
+          current.reason === REMOTE_ERROR_CODES.authorizationChanged &&
+          deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
+          authorizedWorkspaceIds === undefined
+        )
+          throw revoked;
+      });
+      resumeOutcome = lead.paused ? "held" : "applied";
+    } catch (error) {
+      if (error !== revoked) throw error;
+      const current = this.registry.observeLead(sessionId);
+      if (!current || current.reason !== REMOTE_ERROR_CODES.authorizationChanged) throw error;
+      lead = current;
+      resumeOutcome = "blocked";
+    }
+    const diagnostic = queuePauseDiagnostic(
+      "lead",
+      before?.reason ?? lead.reason,
+      lead.revision,
+      resumeOutcome,
+    );
+    this.lanes.leadPauseDiagnostic?.(sessionId, diagnostic);
+    return {
+      resumeOutcome,
+      pauseScope: "lead" as const,
+      reason: lead.reason,
+      recovery:
+        resumeOutcome === "applied"
+          ? "dispatch-after-turn"
+          : resumeOutcome === "blocked"
+            ? "reauthorize"
+            : lead.reason === "usage-limit"
+              ? "wait-for-quota"
+              : "resolve-pause",
+    };
   }
 
   /** Release eligible reports and resume collaboration after a native quota update. */
@@ -1887,6 +1938,18 @@ export class OrchestrationService {
     return this.#notifications.workerStatus(sessionIds, kind);
   }
 
+  /** Read-only snapshot for upgrade confirmation. It never starts or mutates a Worker. */
+  activeWorkerSnapshot(): Promise<ActiveWorkerSnapshot> {
+    return readActiveWorkerSnapshot(this.registry, this.lanes);
+  }
+
+  static activeWorkerSnapshotRequest(service: OrchestrationService | undefined) {
+    return (
+      service?.activeWorkerSnapshot() ??
+      Promise.resolve({ known: false, reason: "runtime-unavailable" } as const)
+    );
+  }
+
   status(sessionId: string): Lead | null {
     if (!this.#enabledLead(sessionId)) return null;
     const lead = this.registry.get(sessionId);
@@ -2286,6 +2349,7 @@ export class OrchestrationService {
     const lane = this.#lane(lead, input);
     const revalidate = () => {
       const current = this.#currentAssignment(lead, lane, true, !!review);
+      assertWorkerDispatchProvider(lane, current, this.lanes.session(lane.sessionId));
       if (review && !this.#reviews.canDispatch(current, review))
         throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
       return current;
@@ -2298,7 +2362,8 @@ export class OrchestrationService {
     const requestId = currentWorkerSendRequestId() ?? review?.delivery.requestId ?? randomUUID();
     let { live, reason: stateReason } = await this.#readState(lane.sessionId, "send");
     if (this.lanes.projectAgentRole) {
-      const { availability } = await this.#workerEligibility(
+      const { availability } = await readWorkerEligibility(
+        this.lanes,
         lane.sessionId,
         lane.agent,
         "dispatch",
@@ -2450,11 +2515,12 @@ export class OrchestrationService {
         const remember = this.#dispatches.registerTask(
           lead,
           assigned,
-          request,
+          receiptRequest,
           title,
           body.length,
           delivery,
           review ? revalidate : undefined,
+          this.lanes.acpWorkerRuntimeBootId,
         );
         if (!remember) return workerTaskRegistrationFailure;
         if (!resumeWait) remember();
@@ -3008,7 +3074,8 @@ export class OrchestrationService {
       return { accepted: true, requestId: wait.requestId, cancelled: true };
     }
     if (!live || typeof live.turnId !== "string" || live.stopEnabled !== true) {
-      const { availability } = await this.#workerEligibility(
+      const { availability } = await readWorkerEligibility(
+        this.lanes,
         lane.sessionId,
         lane.agent,
         "dispatch",

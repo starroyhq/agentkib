@@ -30,6 +30,15 @@ it("keeps worker recovery recheck on the canonical host session method", () => {
   const method = RUNTIME_METHODS.sessionRequest;
   const current = readHostSessionRequest(method, { host: { target: "claude-code", request } })!;
   expect(() => requireHostSessionMethod(method, current.request, current.scope)).not.toThrow();
+  for (const legacy of [
+    RUNTIME_METHODS.claudeManaged,
+    RUNTIME_METHODS.codexManaged,
+    RUNTIME_METHODS.webRequest,
+  ])
+    expect(() => requireHostSessionMethod(legacy, { operation: "active-workers" })).toThrow(
+      "Method not found",
+    );
+  expect(() => requireHostSessionMethod(method, { operation: "active-workers" })).not.toThrow();
 });
 
 type Node = {
@@ -171,6 +180,7 @@ const unscopedMultiTarget = [
   "user-todo",
   "schedule-invalidate",
   "schedule-list",
+  "active-workers",
 ];
 const unscopedMachine = [
   "background-tasks",

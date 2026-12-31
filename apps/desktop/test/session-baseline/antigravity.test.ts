@@ -20,6 +20,10 @@ import {
 } from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
+import {
+  managedBindingHostId,
+  registerManagedBinding,
+} from "../../../../packages/backend/src/sessions/managed-bindings";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
@@ -488,6 +492,32 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   it.each(["phone", "desktop"])("runs the Worker queue after a %s edit", async (editor) => {
     const leadId = "offline-claude-lead";
     const deviceId = "agentkib-local-owner";
+    const dataDir = join(root, "backend");
+    const store = new BackendStore(join(dataDir, "agentkib.db"));
+    try {
+      store.sessions.sync(
+        "workspace",
+        "antigravity",
+        [{ ...nativeSessions[0]!, cwd: workspace }],
+        false,
+      );
+      expect(
+        registerManagedBinding(dataDir, {
+          provider: "antigravity",
+          sessionId,
+          nativeId,
+          slotId: null,
+          workspaceId: "workspace",
+          workspaceRoot: workspace,
+          verifiedCwd: workspace,
+          hostId: managedBindingHostId(store.sessions.identitySalt()),
+          storageScope: "provider-default",
+          ownershipMode: "agentkib-managed",
+        }).status,
+      ).toBe("created");
+    } finally {
+      store.close();
+    }
     const reports: string[] = [];
     vi.spyOn(ClaudeManagedReadOwner.prototype, "hasManagedSession").mockImplementation(
       (id) => id === leadId,
@@ -541,14 +571,24 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       workers: [{ worker: "worker-1", agent: "antigravity", session: sessionId }],
     });
     expect(acp.spawn).not.toHaveBeenCalled();
+    const workerLive = await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "live",
+      sessionId,
+      experimentalEnabled: true,
+    });
+    expect(workerLive).toHaveProperty("result.runtimeBootId", expect.any(String));
+    expect(workerLive).not.toHaveProperty("result.runtimeBootId", service!.registry.bootId);
     expect(await call("worker_send", { text: "Read the handoff", title: "Handoff" })).toMatchObject(
       {
         accepted: true,
         operation: "send",
+        requestId: expect.stringMatching(/.+/),
       },
     );
-    const prompt = acp.frames.find((frame) => frame.method === "session/prompt")!;
-    expect(prompt.params).toEqual({
+    const prompts = acp.frames.filter(({ method }) => method === "session/prompt");
+    expect(prompts).toHaveLength(1);
+    const [prompt] = prompts;
+    expect(prompt?.params).toEqual({
       sessionId: nativeId,
       prompt: [{ type: "text", text: "Read the handoff" }],
     });

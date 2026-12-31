@@ -1763,6 +1763,10 @@
             "imageId": {
               "type": "string",
               "description": "Opaque session-images reference for a readable raster image."
+            },
+            "mediaId": {
+              "type": "string",
+              "description": "Opaque session-media reference for a readable video attachment."
             }
           }
         }
@@ -3308,6 +3312,14 @@
       },
       "sessionImages": {
         "path": "/session-images",
+        "methods": {
+          "GET": {
+            "lan": true
+          }
+        }
+      },
+      "sessionMedia": {
+        "path": "/session-media",
         "methods": {
           "GET": {
             "lan": true
@@ -8291,6 +8303,66 @@
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "session-image-unsupported"
+      }
+    },
+    "sessionMediaChanged": {
+      "code": "session-media-changed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-changed"
+      }
+    },
+    "sessionMediaInvalid": {
+      "code": "session-media-invalid",
+      "retry": "after-refresh",
+      "http": {
+        "status": 400
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-invalid"
+      }
+    },
+    "sessionMediaRangeInvalid": {
+      "code": "session-media-range-invalid",
+      "retry": "never",
+      "http": {
+        "status": 416
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-range-invalid"
+      }
+    },
+    "sessionMediaUnavailable": {
+      "code": "session-media-unavailable",
+      "retry": "after-refresh",
+      "http": {
+        "status": 404
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unavailable"
+      }
+    },
+    "sessionMediaUnsupported": {
+      "code": "session-media-unsupported",
+      "retry": "after-user-action",
+      "http": {
+        "status": 415
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unsupported"
       }
     },
     "sessionIndexStale": {

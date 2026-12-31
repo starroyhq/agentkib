@@ -29,6 +29,7 @@ import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
+import { SessionProviderRegistry } from "../../../packages/backend/src/session-provider";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
@@ -164,6 +165,31 @@ function holdOperation(method: "get" | "update", failure?: Error) {
 }
 
 describe("pinned send on a runtime without send-scope admission", () => {
+  it("serves active worker snapshots through the canonical session request", async () => {
+    const f = await fixture();
+    vi.spyOn(SessionProviderRegistry.prototype, "runningSessionIds").mockReturnValue(
+      new Set([f.sessionId]),
+    );
+    vi.spyOn(WebReadRequests.prototype, "request").mockResolvedValue({
+      status: "running",
+      runtimeBootId: "runtime-1",
+    });
+    const reply = await f.request({ operation: "active-workers" });
+    expect(reply.error).toBeUndefined();
+    expect(reply.result).toMatchObject({
+      known: true,
+      count: 1,
+      workers: [
+        {
+          label: "Fixture session",
+          status: "running",
+          workspaceId: "origin",
+          runtimeBootId: "runtime-1",
+        },
+      ],
+    });
+  });
+
   const expectedSendScope = {
     workspaceId: "origin",
     runtimeBootId: "runtime-boot",

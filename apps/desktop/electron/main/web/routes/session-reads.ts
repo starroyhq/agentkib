@@ -13,6 +13,8 @@ import {
   REMOTE_ERROR_CONTRACT,
   REMOTE_ROUTE,
   REMOTE_ROUTE_PREFIXES,
+  SESSION_ATTACHMENT_LIMITS,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
   managedAgentOf,
   sessionProviderDeclaration,
   claudeUpdateSummariesRequested,
@@ -34,7 +36,11 @@ import {
   queueEntryText,
   type QueueEntry,
 } from "../session-capability-projection";
-import { correlatedControlOutcome, type ConversationResponse } from "../conversation-transport";
+import {
+  correlatedControlOutcome,
+  LocalConversationResponse,
+  type ConversationResponse,
+} from "../conversation-transport";
 import { beginShadowRead } from "../session-scope-shadow-http";
 import { catalogReadRequest, snapshotField } from "../catalog-stream";
 import {
@@ -69,6 +75,7 @@ import {
 import { projectAgent } from "../session-actions";
 import type { RouteContext, PostRouteContext, RouteHandler } from "../service-types";
 import type { WebAccessService } from "../service";
+import { ServerResponse } from "node:http";
 
 export function shadowSessionRead(
   svc: WebAccessService,
@@ -314,6 +321,105 @@ export function matchSessionImage(
         svc.field(url.searchParams.get("imageId"), 512),
       );
     };
+}
+
+export function matchSessionMedia(
+  svc: WebAccessService,
+  { req, res, url, path, hash, trustedLocal }: RouteContext,
+): RouteHandler | undefined {
+  if (path !== REMOTE_ROUTE.sessionMedia) return;
+  return async () => {
+    const desktop = trustedLocal && res instanceof LocalConversationResponse;
+    if (!desktop && !(res instanceof ServerResponse))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
+    if (
+      [...url.searchParams.keys()].some(
+        (key) => !["sessionId", "mediaId", ...(desktop ? ["range"] : [])].includes(key),
+      ) ||
+      url.searchParams.getAll("sessionId").length !== 1 ||
+      url.searchParams.getAll("mediaId").length !== 1 ||
+      url.searchParams.getAll("range").length > 1 ||
+      !url.searchParams.get("sessionId") ||
+      !url.searchParams.get("mediaId")
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaInvalid);
+    const sessionId = svc.field(url.searchParams.get("sessionId"));
+    const mediaId = svc.field(url.searchParams.get("mediaId"), 512);
+    const range = desktop ? (url.searchParams.get("range") ?? undefined) : req.headers.range;
+    const request = {
+      operation: "session-media",
+      sessionId,
+      mediaId,
+      ...(range !== undefined && { range }),
+    };
+    const pending = svc.scopedSessionRead(res, hash, sessionId);
+    const scoped = pending && (await pending);
+    let result: unknown;
+    let assertCurrent: (() => void) | undefined;
+    if (scoped) {
+      try {
+        const reply = await scoped.execute((claim) => svc.runtime(request, undefined, claim));
+        assertCurrent = reply.assertCurrent;
+        result = reply.result;
+      } catch (error) {
+        sessionReads.mapSessionMediaFailure(
+          sessionReads.mapScopeFailure(
+            error,
+            sessionReads.imageScopeChanged(),
+            svc.options.mode !== "lan" && !svc.isFullAccess(svc.grant(hash)),
+          ),
+        );
+      }
+    } else {
+      const reply = await sessionReads.legacySessionMedia(
+        sessionReadAccess(svc, hash, sessionId),
+        request,
+      );
+      result = reply.result;
+      assertCurrent = reply.assertCurrent;
+    }
+    const body = result as
+      | {
+          mimeType?: unknown;
+          base64?: unknown;
+          start?: unknown;
+          end?: unknown;
+          total?: unknown;
+        }
+      | undefined;
+    if (
+      typeof body?.mimeType !== "string" ||
+      !SESSION_ATTACHMENT_VIDEO_TYPES.includes(body.mimeType) ||
+      typeof body.base64 !== "string" ||
+      typeof body.start !== "number" ||
+      typeof body.end !== "number" ||
+      typeof body.total !== "number" ||
+      ![body.start, body.end, body.total].every(Number.isSafeInteger) ||
+      body.start < 0 ||
+      body.end < body.start ||
+      body.total <= body.end ||
+      body.total > SESSION_ATTACHMENT_LIMITS.fileBytes ||
+      body.base64.length !== Math.ceil((body.end - body.start + 1) / 3) * 4
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaUnavailable);
+    const { start, end, total, mimeType } = body;
+    const bytes = Buffer.from(body.base64, "base64");
+    if (bytes.length !== end - start + 1 || bytes.toString("base64") !== body.base64)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionMediaUnavailable);
+    const status = range === undefined ? 200 : 206;
+    assertCurrent?.();
+    if (desktop) return res.endMedia(status, mimeType, Uint8Array.from(bytes).buffer);
+    const headers = {
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store",
+      "Content-Length": String(bytes.length),
+      "Content-Type": mimeType,
+      "Access-Control-Expose-Headers": "Retry-After, Accept-Ranges, Content-Range",
+      ...(status === 206 && { "Content-Range": `bytes ${start}-${end}/${total}` }),
+    };
+    res.writeHead(status, headers);
+    res.end(bytes);
+  };
 }
 
 export function matchHistoryStatus(

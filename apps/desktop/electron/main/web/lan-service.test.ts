@@ -478,6 +478,8 @@ describe("hosted LAN transport", () => {
       expect(data).toEqual({
         error: REMOTE_ERROR_CODES.requestFailed,
         reason: reason ?? REMOTE_ERROR_CODES.transcriptCursorInvalid,
+        historyClass: "limit-or-cursor",
+        retryAction: "fix-input",
       });
     }
   });

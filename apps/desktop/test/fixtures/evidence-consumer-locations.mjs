@@ -206,8 +206,8 @@ const locations = {
   ],
   "queue.resume": [
     [
-      "sessions/serial-session-queue.ts",
-      "!serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope))",
+      "sessions/serial-queue-resume.ts",
+      "if (!codex && !serialPendingOriginsVerified(database, state, scope))",
     ],
   ],
   "queue.release-permit": [

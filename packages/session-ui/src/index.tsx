@@ -952,6 +952,7 @@ export {
   SentAttachmentStrip,
   formatAttachmentSize,
   sentAttachmentCopy,
+  type MessageMediaLoader,
   type SentAttachmentStripProps,
 } from "./sent-attachments";
 export {

@@ -81,6 +81,7 @@ import {
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
+import { readyForSerialSend, requiresAcpQueue } from "./serial-send-replan";
 import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import {
   beforeScheduledControlWrite,
@@ -119,6 +120,8 @@ import {
   serialQueueReportHeld,
   type SerialQueueReservation,
 } from "./serial-queue-reservation";
+import { recordProviderQueuePause, type QueuePauseDiagnostic } from "./queue-pause-diagnostics";
+import { applySerialQueuePause, applySerialQueueResume } from "./serial-queue-resume";
 type State = Record<string, unknown>;
 type Permit = {
   reservation: SerialQueueReservation;
@@ -166,11 +169,7 @@ const sessionForQueueKey = (key: string) =>
 const heldQueueReason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
 const nativeQueueEmpty = (scope: QueueScope, live: State) =>
   structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
-const ready = (live: State, retryQuota = false) =>
-  live.status === "idle" &&
-  live.sendEnabled === true &&
-  live.activity !== "compacting" &&
-  (!live.usageLimit || retryQuota);
+const ready = readyForSerialSend;
 /** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
@@ -199,6 +198,7 @@ export class SerialSessionQueue {
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
     private readonly environment: NodeJS.ProcessEnv = {},
+    private readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -564,11 +564,17 @@ export class SerialSessionQueue {
     fingerprint: string,
     blocksQueueAdd?: (id: string) => boolean,
     assertEnqueue?: () => void,
+    forceQueue = false,
+    refreshRevision = false,
   ) {
     const scope = this.#requireScope(request.sessionId);
     const executionMode = executionModes[scope.agent];
     if (!serialQueueMode(executionMode)) throw new Error("session-unavailable");
     const live = await this.live(scope.sessionId);
+    if (refreshRevision) {
+      this.#assertLive(scope, live);
+      request = { ...request, expectedRevision: Number(live.revision) };
+    }
     this.#assertLive(scope, live, request.expectedRevision);
     if (!request.experimentalEnabled || request.runtimeBootId !== this.bootId)
       throw new Error("stale-or-disabled-control");
@@ -580,7 +586,7 @@ export class SerialSessionQueue {
       () => {
         if (!validClaudeDeviceId(request.deviceId) || live.status === "unsupported")
           throw new Error("queue-unavailable");
-        if (blocksQueueAdd?.(scope.sessionId)) throw new Error("session-busy");
+        if (blocksQueueAdd?.(scope.sessionId)) throw new Error("queue-add-blocked");
         if (
           request.historyReferences?.length ||
           request.resourceRefs?.length ||
@@ -598,10 +604,7 @@ export class SerialSessionQueue {
             heldAgyDraftIds(database, state.work, state.work, serialQueueReceiptScope(scope)),
         }),
         allowsWhilePaused: () => true,
-        requiresQueue: (state, _sessionId, paused) =>
-          paused ||
-          busy ||
-          state.work.some((work) => work.status === "dispatched" || work.status === "unknown"),
+        requiresQueue: requiresAcpQueue(forceQueue, busy),
         afterQueue: (state, _paused, database) =>
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
@@ -655,6 +658,12 @@ export class SerialSessionQueue {
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
+    const diagnostic = recordProviderQueuePause(
+      request.operation,
+      scope.sessionId,
+      () => this.#store.peek(scope.key, "no-wait"),
+      this.pauseDiagnostic,
+    );
     const leadGeneration = report
       ? withManagedLedgerReader(this.#store.dataDir, (database) =>
           retainedLeadGeneration(database, scope.sessionId),
@@ -784,28 +793,17 @@ export class SerialSessionQueue {
           return { completed: false, queuedSubmission: submission(item) };
         }
         if (request.operation === "queue-pause") {
-          state.paused = true;
-          state.reason = "user-paused";
-          if (codex)
-            for (const item of state.work) if (item.status === "claimed") item.status = "pending";
-          return {};
+          return applySerialQueuePause(state, codex);
         }
         if (request.operation === "queue-resume") {
-          if (state.work.some(({ status }) => status === "unknown" || status === "dispatched"))
-            throw new Error("control-outcome-unconfirmed");
-          this.#assertNoSerialPreflight(scope);
-          if (
-            !codex &&
-            !serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope))
-          )
-            return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-          state.paused = false;
-          state.reason = null;
-          delete state.queueResumeRequired;
-          delete state.userScheduleStopped;
-          for (const item of state.work)
-            if (item.requiresUpgradeResume && !held(item)) delete item.requiresUpgradeResume;
-          return {};
+          return applySerialQueueResume({
+            state,
+            codex,
+            scope: serialQueueReceiptScope(scope),
+            database,
+            held,
+            assertNoSerialPreflight: () => this.#assertNoSerialPreflight(scope),
+          });
         }
         if (request.operation === "queue-reorder") {
           const reordered = serialQueueReorder(
@@ -962,6 +960,8 @@ export class SerialSessionQueue {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
+    // Replayed receipts bypass the command callback and describe an earlier queue revision.
+    if (mutated) diagnostic?.(result);
     return result;
   }
 

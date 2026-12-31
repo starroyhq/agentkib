@@ -77,6 +77,11 @@ const historyFailureClasses = new Map<string, HistoryReadFailureProjection>([
   [REMOTE_ERROR_CODES.accessEnded, { category: "scope-revoked", retry: "check-access" }],
   [REMOTE_ERROR_CODES.accessChanged, { category: "scope-revoked", retry: "check-access" }],
   [REMOTE_ERROR_CODES.staleBoot, { category: "scope-revoked", retry: "check-access" }],
+  [
+    REMOTE_ERROR_CODES.historyReferenceRangeInvalid,
+    { category: "limit-or-cursor", retry: "fix-input" },
+  ],
+  [REMOTE_ERROR_CODES.staleCursor, { category: "limit-or-cursor", retry: "fix-input" }],
   [REMOTE_ERROR_CODES.transcriptCursorStale, { category: "limit-or-cursor", retry: "fix-input" }],
   [REMOTE_ERROR_CODES.transcriptCursorInvalid, { category: "limit-or-cursor", retry: "fix-input" }],
   [
@@ -112,11 +117,9 @@ function serializedHistoryReadFailure(error: unknown): HistoryReadFailureProject
     !historyReadActions.has(retry as HistoryReadFailureProjection["retry"])
   )
     return undefined;
-  const reason = parseRemoteErrorCode(snapshotField(error.data, "reason"));
   return {
     category: category as HistoryReadClass,
     retry: retry as HistoryReadFailureProjection["retry"],
-    ...(reason && { reason }),
   };
 }
 
@@ -214,17 +217,16 @@ export function historyReadFailure(error: unknown) {
       (error instanceof Error ? error.message : undefined),
   );
   const status = code ? historyFailures.get(code) : undefined;
-  if (serialized) {
-    return {
-      status: status ?? REMOTE_ERROR_CONTRACT.requestFailed.http.status,
-      code: code ?? REMOTE_ERROR_CODES.historyReadFailed,
-      reason: serialized.reason ?? code ?? REMOTE_ERROR_CODES.historyReadFailed,
-      ...serialized,
-    };
+  if (code && status !== undefined) {
+    return { status, code, reason: code, ...(serialized ?? classifyHistoryReadReason(code)) };
   }
-  if (!code || status === undefined) return undefined;
-  const classification = classifyHistoryReadReason(code);
-  return { status, code, reason: code, ...classification };
+  if (!serialized) return undefined;
+  return {
+    status: REMOTE_ERROR_CONTRACT.requestFailed.http.status,
+    code: REMOTE_ERROR_CODES.requestFailed,
+    reason: code ?? REMOTE_ERROR_CODES.historyReadFailed,
+    ...serialized,
+  };
 }
 
 const readStateFailures = {
@@ -252,25 +254,15 @@ export function runtimeReadDetail(error: unknown) {
 // Call only after verifying that the caller can still read the target session.
 export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
   const detail = runtimeReadDetail(error);
-  const serialized = serializedHistoryReadFailure(error);
-  if (serialized) {
-    const reason =
-      serialized.reason ??
-      parseRemoteErrorCode(
-        snapshotField(error instanceof RuntimeRequestError ? error.data : undefined, "reason"),
-      ) ??
-      parseRemoteErrorCode(detail) ??
-      REMOTE_ERROR_CODES.historyReadFailed;
-    const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
-    return { status: http.status, code, reason, ...serialized };
-  }
   if (detail === REMOTE_ERROR_CODES.operationBusy) {
     const { code, http } = REMOTE_ERROR_CONTRACT.operationBusy;
-    return { status: http.status, code, reason: code, ...classifyHistoryReadReason(code) };
+    const { category, retry } = classifyHistoryReadReason(code);
+    return { status: http.status, code, category, retry };
   }
   if (hasCursor && detail === REMOTE_ERROR_CODES.transcriptCursorStale) {
     const { code, http } = REMOTE_ERROR_CONTRACT.staleCursor;
-    return { status: http.status, code, reason: code, ...classifyHistoryReadReason(code) };
+    const { category, retry } = classifyHistoryReadReason(code);
+    return { status: http.status, code, category, retry };
   }
 
   const movedTranscript =
@@ -283,10 +275,14 @@ export function sessionEventsFailure(error: unknown, hasCursor: boolean) {
     : detail === REMOTE_ERROR_CODES.dshRuntimeOffline
       ? REMOTE_ERROR_CODES.dshHistoryUnavailable
       : sessionHistoryReadReason(detail);
-  const reason = recognizedReason ?? REMOTE_ERROR_CODES.historyReadFailed;
-  const classification = recognizedReason
-    ? classifyHistoryReadReason(recognizedReason)
-    : { category: "fenced-unproven" as const, retry: "manual-review" as const };
   const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
-  return { status: http.status, code, reason, ...classification };
+  const { category, retry } =
+    serializedHistoryReadFailure(error) ?? classifyHistoryReadReason(recognizedReason);
+  return {
+    status: http.status,
+    code,
+    reason: recognizedReason ?? REMOTE_ERROR_CODES.historyReadFailed,
+    category,
+    retry,
+  };
 }

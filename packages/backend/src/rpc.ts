@@ -58,12 +58,7 @@ function historyReadFailureData(error: unknown): Record<string, unknown> {
     value.historyReadAttempts > 0
       ? value.historyReadAttempts
       : undefined;
-  const reason =
-    typeof value.historyReadReason === "string" && value.historyReadReason.length <= 128
-      ? value.historyReadReason
-      : undefined;
   return {
-    ...(reason && { reason }),
     ...(historyClass && { historyClass }),
     ...(retryAction && { retryAction }),
     ...(attempts !== undefined && { historyReadAttempts: attempts }),

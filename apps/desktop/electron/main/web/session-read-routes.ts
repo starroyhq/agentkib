@@ -6,7 +6,7 @@ import {
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import { HttpError } from "./http-error";
-import { readStateFailure } from "./read-request-errors";
+import { classifyHistoryReadReason, readStateFailure } from "./read-request-errors";
 import { ScopedSessionReadError } from "./session-read-exit";
 
 // Scoped capability compatibility for paired devices with a workspace allowlist.
@@ -87,11 +87,15 @@ export function mapTimelineScopeFailure(
   // LAN historically lets the native reader report failures for unavailable sessions.
   if (lan && error instanceof ScopedSessionReadError && error.refusal === "refused") {
     const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
+    if (live) return new HttpError(http.status, code);
+    const { category, retry } = classifyHistoryReadReason(undefined);
     return new HttpError(
       http.status,
       code,
       undefined,
-      live ? undefined : REMOTE_ERROR_CODES.historyReadFailed,
+      REMOTE_ERROR_CODES.historyReadFailed,
+      category,
+      retry,
     );
   }
   return mapScopeFailure(error, undefined, restricted);

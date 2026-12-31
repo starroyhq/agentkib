@@ -7,11 +7,19 @@ import { createServer, request } from "node:http";
 import { randomUUID, createHash } from "node:crypto";
 import {
   HISTORY_SEARCH_METHODS,
+  REMOTE_ERROR_CODES as codes,
   RUNTIME_METHODS,
   SESSION_MESSAGE_LIMITS,
   type HistoryReference,
   type ProviderPolicyReply,
 } from "@agentkib/runtime-protocol";
+import { conversationHistoryFailure, decodeApiError } from "@agentkib/web-client";
+import { TypeScriptBackend } from "../../../packages/backend/src/index";
+import { HistorySearch } from "../../../packages/backend/src/history-search";
+import { McpHub } from "../../../packages/backend/src/mcp-hub";
+import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { isBusyRead } from "../../../packages/session-ui/src/session-read-retry";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -274,6 +282,162 @@ describe("history search host authorization and frozen input", () => {
   afterEach(async () => {
     await service.shutdown();
     await rm(dir, { recursive: true, force: true });
+  });
+
+  it("preserves history failures from the paired HTTP route through the host RPC and client", async () => {
+    vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
+    vi.spyOn(McpHub.prototype, "start").mockResolvedValue();
+    vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
+    vi.spyOn(HistorySearch.prototype, "clear").mockResolvedValue();
+    const backend = new TypeScriptBackend({
+      HOME: dir,
+      USERPROFILE: dir,
+      CODEX_HOME: join(dir, "codex"),
+      CLAUDE_CONFIG_DIR: join(dir, "claude"),
+      AGENTKIB_HOME: join(dir, "agentkib"),
+    });
+    const rpc = async (method: string, params: unknown) => {
+      const reply = await backend.handleAsync({ jsonrpc: "2.0", id: randomUUID(), method, params });
+      const wire = JSON.parse(JSON.stringify(reply));
+      if (wire.error) throw new RuntimeRequestError(wire.error);
+      return wire.result;
+    };
+    let failureData: unknown;
+    try {
+      await rpc("backend.initialize", { dataDir: join(dir, "runtime") });
+      service.options.sessionRequest = async (params) => {
+        if (params.host.request.operation !== "events") return runtime(params.host.request);
+        try {
+          return await rpc(RUNTIME_METHODS.sessionRequest, params);
+        } catch (error) {
+          if (error instanceof RuntimeRequestError) failureData = error.data;
+          throw error;
+        }
+      };
+      service.options.historyRequest = (method, params) => rpc(method, params);
+      const requestHistory = vi.spyOn(WebReadRequests.prototype, "request");
+      const cases = [
+        [
+          "private unregistered fixture reason",
+          500,
+          codes.requestFailed,
+          codes.historyReadFailed,
+          "fenced-unproven",
+          "manual-review",
+          1,
+        ],
+        [
+          codes.historySourceChanged,
+          500,
+          codes.requestFailed,
+          codes.historySourceChanged,
+          "source-changed",
+          "refresh-source",
+          1,
+        ],
+        [
+          codes.historyReadMissing,
+          500,
+          codes.requestFailed,
+          codes.historyReadMissing,
+          "source-missing-or-unreadable",
+          "refresh-source",
+          1,
+        ],
+        [
+          codes.historySourceUnavailable,
+          500,
+          codes.requestFailed,
+          codes.historySourceUnavailable,
+          "source-missing-or-unreadable",
+          "refresh-source",
+          1,
+        ],
+        [
+          codes.accessChanged,
+          500,
+          codes.requestFailed,
+          codes.accessChanged,
+          "scope-revoked",
+          "check-access",
+          1,
+        ],
+        [
+          codes.staleBoot,
+          500,
+          codes.requestFailed,
+          codes.staleBoot,
+          "scope-revoked",
+          "check-access",
+          1,
+        ],
+        [
+          codes.operationBusy,
+          409,
+          codes.operationBusy,
+          undefined,
+          "retryable-transient",
+          "after-backoff",
+          2,
+        ],
+        [
+          codes.transcriptCursorStale,
+          409,
+          codes.staleCursor,
+          undefined,
+          "limit-or-cursor",
+          "fix-input",
+          1,
+        ],
+        [
+          codes.dshRuntimeOffline,
+          500,
+          codes.requestFailed,
+          codes.dshHistoryUnavailable,
+          "retryable-transient",
+          "after-backoff",
+          2,
+        ],
+      ] as const;
+      for (const [failure, status, error, reason, historyClass, retryAction, attempts] of cases) {
+        failureData = undefined;
+        requestHistory.mockRejectedValue(new Error(failure));
+        requestHistory.mockClear();
+        const response = await http("/events?sessionId=target&cursor=older");
+        expect(response.status, failure).toBe(status);
+        expect(response.body, failure).toEqual({
+          error,
+          ...(reason && { reason }),
+          historyClass,
+          retryAction,
+        });
+        expect(requestHistory, failure).toHaveBeenCalledTimes(attempts);
+        expect(failureData, failure).toMatchObject({
+          historyClass,
+          retryAction,
+          historyReadAttempts: attempts,
+        });
+        expect(failureData, failure).not.toHaveProperty("reason");
+        const clientError = decodeApiError(response.status, response.body, "events");
+        expect(conversationHistoryFailure(clientError)).toMatchObject({ historyClass });
+        expect(isBusyRead(clientError)).toBe(failure === codes.operationBusy);
+      }
+
+      vi.spyOn(HistorySearch.prototype, "request").mockRejectedValueOnce(
+        new Error(codes.historySourceChanged),
+      );
+      const response = await http("/history/status");
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({
+        error: codes.historySourceChanged,
+        reason: codes.historySourceChanged,
+        historyClass: "source-changed",
+        retryAction: "refresh-source",
+      });
+    } finally {
+      await backend.closeAsync();
+      vi.restoreAllMocks();
+    }
   });
 
   it("advertises capability while disabled and filters managed aliases for every read", async () => {

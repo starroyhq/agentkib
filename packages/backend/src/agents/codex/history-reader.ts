@@ -7,8 +7,9 @@ import { readManagedEventIdentities } from "../../managed-ledger";
 import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
-import { TranscriptPathChangedError } from "../../session-history-errors";
+import { HistoryIndexLockedError, TranscriptPathChangedError } from "../../session-history-errors";
 import { isSessionLogVersion } from "../../session-log-reader";
+import { sqliteLockFailure } from "../../sqlite-lock-timing";
 import { currentTask } from "../../task-executor";
 import {
   withSessionDirectory,
@@ -384,6 +385,7 @@ export function createCodexHistoryReader({
           indexed = codex.indexedHistoryRollout(source.session.native_ref);
         } catch (cause) {
           // A temporarily unreadable index is not evidence that the cursor expired.
+          if (sqliteLockFailure(cause)) throw new HistoryIndexLockedError(cause);
           throw new Error(REMOTE_ERROR_CODES.historyReadFailed, { cause });
         }
         if (!indexed) throw new Error(REMOTE_ERROR_CODES.historyReadFailed);

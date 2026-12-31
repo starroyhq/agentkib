@@ -48,6 +48,7 @@ const SCOPE_REVOKED = new Set([
   REMOTE_ERROR_CODES.staleBoot,
 ]);
 const LIMIT_OR_CURSOR = new Set([
+  REMOTE_ERROR_CODES.staleCursor,
   REMOTE_ERROR_CODES.transcriptCursorStale,
   REMOTE_ERROR_CODES.transcriptCursorInvalid,
   REMOTE_ERROR_CODES.transcriptScanStateLimit,
@@ -55,6 +56,7 @@ const LIMIT_OR_CURSOR = new Set([
   REMOTE_ERROR_CODES.historySearchCursorInvalid,
   REMOTE_ERROR_CODES.historySearchInputInvalid,
   REMOTE_ERROR_CODES.historyReferencesTooLarge,
+  REMOTE_ERROR_CODES.historyReferenceRangeInvalid,
 ]);
 
 function errorReason(error: unknown): string | undefined {
@@ -71,7 +73,11 @@ function errorReason(error: unknown): string | undefined {
 }
 
 export function classifySessionHistoryError(error: unknown): HistoryReadClassification {
-  const reason = errorReason(error);
+  const detail = error instanceof TranscriptPathChangedError ? error.reason : errorReason(error);
+  const reason =
+    detail === REMOTE_ERROR_CODES.dshRuntimeOffline
+      ? REMOTE_ERROR_CODES.dshHistoryUnavailable
+      : detail;
   if (reason && RETRYABLE_TRANSIENT.has(reason as never))
     return { category: "retryable-transient", retryable: true, action: "after-backoff", reason };
   if (reason && SOURCE_CHANGED.has(reason as never))
@@ -111,6 +117,13 @@ export class TranscriptPathChangedError extends Error {
 
   constructor() {
     super(REMOTE_ERROR_CODES.transcriptCursorInvalid);
+  }
+}
+
+/** The native reader used a no-wait probe and a full retry could block on the index. */
+export class HistoryIndexLockedError extends Error {
+  constructor(cause: unknown) {
+    super(REMOTE_ERROR_CODES.historyReadFailed, { cause });
   }
 }
 
@@ -155,7 +168,11 @@ export async function readSessionHistory<T>(
       attempt += 1;
       const classification = classifySessionHistoryError(error);
       options.onAttempt?.({ attempt, ...classification });
-      if (classification.retryable && attempt <= maxTransparentRetries) {
+      if (
+        classification.retryable &&
+        !(error instanceof HistoryIndexLockedError) &&
+        attempt <= maxTransparentRetries
+      ) {
         const delay =
           typeof options.retryDelayMs === "function"
             ? options.retryDelayMs(attempt, classification)
@@ -175,7 +192,6 @@ export async function readSessionHistory<T>(
         historyReadClass: classification.category,
         historyReadAction: classification.action,
         historyReadAttempts: attempt,
-        ...(classification.reason && { historyReadReason: classification.reason }),
       });
       throw failure;
     }

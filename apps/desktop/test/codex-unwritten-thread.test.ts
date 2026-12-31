@@ -622,6 +622,7 @@ describe("a Codex thread started by AgentKib before its first message", () => {
     const request = { operation: "events", sessionId, limit: 1 };
     const original = (await runtime.request(request)) as ConversationEventPage;
     expect(original.next_cursor).toEqual(expect.any(String));
+
     const readPreviousPage = () =>
       readSessionHistory(() => runtime.request({ ...request, cursor: original.next_cursor! }));
 
@@ -654,7 +655,14 @@ describe("a Codex thread started by AgentKib before its first message", () => {
       expect(busy.isTransaction).toBe(true);
       expect.soft(elapsed).toBeLessThan(500);
       expect(refused).toMatchObject({
-        error: { code: -32000, data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
+        error: {
+          code: -32000,
+          data: {
+            detail: REMOTE_ERROR_CODES.historyReadFailed,
+            historyClass: "retryable-transient",
+            historyReadAttempts: 1,
+          },
+        },
       });
       expect(refused).not.toHaveProperty("error.data.reason");
     } finally {
@@ -682,17 +690,22 @@ describe("a Codex thread started by AgentKib before its first message", () => {
         f.appendRollout(rolloutMessage("Old", 3));
         return verify(...args);
       });
-    const readPreviousPage = () =>
-      readSessionHistory(() => runtime.request({ ...request, cursor: original.next_cursor! }));
-    const result = await readPreviousPage().catch((error: unknown) => rpcFailure("read", error));
+    const attempts = vi.fn();
+    const result = await readSessionHistory(
+      () => runtime.request({ ...request, cursor: original.next_cursor! }),
+      { onAttempt: attempts },
+    );
     expect(appended).toHaveBeenCalled();
-    expect(result).toMatchObject({
-      error: { data: { detail: REMOTE_ERROR_CODES.historyReadFailed } },
-    });
-    expect(await readPreviousPage()).toMatchObject({
-      block_source_scope: original.block_source_scope,
-      events: [{ content: "Old 1" }],
-    });
+    expect(attempts).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        attempt: 1,
+        category: "retryable-transient",
+      }),
+    );
+    expect(result).toMatchObject({ block_source_scope: original.block_source_scope });
+    expect((result as ConversationEventPage).events).toEqual([
+      expect.objectContaining({ content: "Old 1" }),
+    ]);
   });
 
   it.each(["index change", "in-place rewrite", "compression"] as const)(

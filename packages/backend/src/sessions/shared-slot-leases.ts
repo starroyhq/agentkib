@@ -246,6 +246,20 @@ export function sharedSlotReserved(database: DatabaseSync, slotId: string) {
   );
 }
 
+/** Validate the current owner of a historical slot in the caller's ledger snapshot. */
+export function readSharedSlotOwnerFrom(database: DatabaseSync, slotId: string) {
+  if (!schemaPresent(database)) return null;
+  const owner = database
+    .prepare(
+      "SELECT slot_id AS slotId, auth_base AS authBase FROM managed_shared_slots WHERE slot_id=?",
+    )
+    .get(slotId);
+  if (!owner) return null;
+  const parsed = ownerSchema.safeParse(owner);
+  if (!parsed.success) return invalidEvidence();
+  return readLease(database, parsed.data.authBase);
+}
+
 function isCanonicalAuthBase(authBase: string) {
   try {
     return canonicalize(authBase) === authBase && isDirectory(authBase);

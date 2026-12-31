@@ -1,12 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
-import { isAgyManagedProfileEvidence } from "../../managed/submitted-intent-replay";
+import {
+  isAgyManagedProfileEvidence,
+  submittedIntentSnapshotIsProven,
+} from "../../managed/submitted-intent-replay";
 import {
   readManagedBindingFrom,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
-import { sharedSlotReserved } from "../../sessions/shared-slot-leases";
+import { readSharedSlotOwnerFrom } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_NATIVE_ID_PATTERN } from "./antigravity-local-store";
 import { isRecord } from "./antigravity-frame-value";
@@ -170,6 +173,38 @@ function readOrigins(database: DatabaseSync, target: Target, selected?: ManagedB
     });
 }
 
+function provesSharedRefusalIdentity(
+  row: Command,
+  evidence: Record<string, unknown>,
+  receipt: Record<string, unknown> | undefined,
+) {
+  const intent = readRecord(row.intent);
+  const identity = intent?.targetIdentity;
+  return !!(
+    intent &&
+    submittedIntentSnapshotIsProven(intent) &&
+    intent.operation === "create" &&
+    intent.source === "antigravity-managed-create" &&
+    intent.productionEntry === "session-provider.create" &&
+    intent.requestId === row.request_id &&
+    intent.intentId === row.request_id &&
+    intent.attemptId === row.request_id &&
+    intent.sessionId === row.session_id &&
+    intent.deviceId === row.device_id &&
+    intent.workspaceId === evidence.workspaceId &&
+    intent.runtimeBootId === evidence.runtimeBootId &&
+    isRecord(identity) &&
+    identity.sessionId === row.session_id &&
+    identity.deviceId === row.device_id &&
+    identity.workspaceId === evidence.workspaceId &&
+    identity.runtimeBootId === evidence.runtimeBootId &&
+    intent.fingerprint === row.fingerprint &&
+    evidence.fingerprint === row.fingerprint &&
+    receipt?.fingerprint === row.fingerprint &&
+    receipt.requestFingerprint === row.fingerprint
+  );
+}
+
 function provesOtherSharedDomain(
   database: DatabaseSync,
   row: Command,
@@ -212,24 +247,16 @@ function provesOtherSharedDomain(
     evidence.cliDatabaseIdentity === getPhysicalIdentity()
   )
     return false;
-  if (!shared.slotId || !sharedSlotReserved(database, shared.slotId)) return false;
-  const epoch = database
-    .prepare(`SELECT current.binding_host_id AS hostId,
-      current.host_instance_id AS hostInstanceId, current.lease_epoch AS leaseEpoch,
-      current.slot_id AS currentSlot
-    FROM managed_shared_slots historical
-    JOIN managed_shared_slot_leases current ON current.auth_base=historical.auth_base
-    WHERE historical.slot_id=?`)
-    .get(shared.slotId);
+  if (!shared.slotId) return false;
+  const current = readSharedSlotOwnerFrom(database, shared.slotId);
   const leaseProven =
-    !!epoch &&
-    epoch.hostId === historical.bindingHostId &&
-    typeof epoch.leaseEpoch === "number" &&
+    !!current &&
+    current.bindingHostId === historical.bindingHostId &&
     typeof historical.leaseEpoch === "number" &&
-    (epoch.leaseEpoch > historical.leaseEpoch ||
-      (epoch.leaseEpoch === historical.leaseEpoch &&
-        epoch.currentSlot === shared.slotId &&
-        epoch.hostInstanceId === historical.hostInstanceId));
+    (current.leaseEpoch > historical.leaseEpoch ||
+      (current.leaseEpoch === historical.leaseEpoch &&
+        current.slotId === shared.slotId &&
+        current.hostInstanceId === historical.hostInstanceId));
   if (
     !leaseProven ||
     row.phase !== "resolved" ||
@@ -238,9 +265,13 @@ function provesOtherSharedDomain(
   )
     return false;
   if (row.settlement_state === "rejected")
-    return verifiedCreateWithoutPrompt(row, evidence, receipt, key);
+    return (
+      verifiedCreateWithoutPrompt(row, evidence, receipt, key) &&
+      provesSharedRefusalIdentity(row, evidence, receipt)
+    );
   return (
-    row.settlement_state === "completed" && hasSettledNeighborOrigin(database, key, row.request_id)
+    row.settlement_state === "completed" &&
+    hasSettledNeighborOrigin(database, key, row.request_id, shared)
   );
 }
 
@@ -291,9 +322,14 @@ function matchesCurrentBinding(current: ManagedBinding | undefined, selected: Ma
   );
 }
 
-function hasSettledNeighborOrigin(database: DatabaseSync, key: string, requestId: string) {
+function hasSettledNeighborOrigin(
+  database: DatabaseSync,
+  key: string,
+  requestId: string,
+  sharedBinding?: ManagedBinding,
+) {
   if (!hasTable(database, "managed_session_origins")) return false;
-  const origin = readOriginBindingFrom(database, key);
+  const origin = readOriginBindingFrom(database, key, sharedBinding && { sharedBinding });
   return origin?.createRequestId === requestId && origin.claimFailureFields.length === 0;
 }
 

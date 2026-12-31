@@ -19,6 +19,7 @@ import {
 } from "./managed-binding-record";
 import { managedSlotIdSchema as slotIdSchema } from "./managed-slot-id";
 import { bindingActivityOwners } from "./activity-identities";
+import { registrationColumnsWritable, registrationKeysSupported } from "./registration-constraints";
 import {
   hasManagedActivity,
   optionalActivityWrite,
@@ -37,9 +38,22 @@ export type { ManagedBinding, ManagedBindingIdentity } from "./managed-binding-r
 const timeSchema = z.number().int().nonnegative();
 type BindingScope = Pick<ManagedBindingIdentity, "sessionId" | "hostId" | "provider">;
 
-const insertBinding = `INSERT INTO managed_bindings (
-    session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
-    storage_scope, ownership_mode, created_at, retired_at, origin_request_id)
+const bindingInsertColumns = [
+  "session_id",
+  "provider",
+  "native_id",
+  "slot_id",
+  "verified_cwd",
+  "workspace_id",
+  "workspace_root",
+  "host_id",
+  "storage_scope",
+  "ownership_mode",
+  "created_at",
+  "retired_at",
+  "origin_request_id",
+];
+const insertBinding = `INSERT INTO managed_bindings (${bindingInsertColumns.join(", ")})
     VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
       $storageScope,$ownershipMode,$createdAt,NULL,$originRequestId)`;
 const findNativeBinding = `SELECT 1 FROM managed_bindings
@@ -129,7 +143,15 @@ export function verifyManagedBindingRegistrationSchema(database: DatabaseSync): 
   database.prepare(`SELECT ${columns}, origin_request_id FROM managed_bindings LIMIT 0`);
   database.prepare(insertBinding);
   database.prepare(findNativeBinding);
-  if (!uniqueBindingKey(database)) throw new Error("invalid-managed-bindings-schema");
+  if (
+    !uniqueBindingKey(database) ||
+    !registrationKeysSupported(database, "managed_bindings", 2) ||
+    !registrationColumnsWritable(database, "managed_bindings", bindingInsertColumns, [
+      "slot_id",
+      "retired_at",
+    ])
+  )
+    throw new Error("invalid-managed-bindings-schema");
 }
 
 function uniqueBindingKey(database: DatabaseSync) {

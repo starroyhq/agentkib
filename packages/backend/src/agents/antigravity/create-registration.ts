@@ -1,5 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { verifyManagedBindingRegistrationSchema } from "../../sessions/managed-bindings";
+import {
+  registrationColumnsWritable,
+  registrationKeysSupported,
+} from "../../sessions/registration-constraints";
+import { AcpUndispatchedError } from "./antigravity-acp";
 import { readCreateOriginSql } from "./create-origin-binding";
 
 export const claimMatch = `request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
@@ -34,8 +39,21 @@ export const settleCreateSql = (pending: string, association: boolean) =>
 export const replaySettledCreateSql = `SELECT result FROM managed_commands
   WHERE ${claimMatch} AND phase='resolved' AND json_valid(result)`;
 
+const originInsertColumns = [
+  "session_id",
+  "create_request_id",
+  "native_id",
+  "device_id",
+  "workspace_id",
+  "runtime_boot_id",
+  "cli_database_identity",
+  "request_fingerprint",
+  "claim_id",
+  "created_at",
+  "origin_state",
+];
 export const insertCreateOriginSql = `INSERT INTO managed_session_origins
-  (session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,cli_database_identity,request_fingerprint,claim_id,created_at,origin_state)
+  (${originInsertColumns.join(",")})
   VALUES(?,?,?,?,?,?,?,?,?,?,?)`;
 
 function hasPrimaryKey(database: DatabaseSync, table: string, column: string) {
@@ -76,6 +94,9 @@ export function verifyPrivateCreateRegistration(
     !hasPrimaryKey(database, "managed_session_origins", "session_id") ||
     !hasUniqueKey(database, "create_request_id") ||
     !hasUniqueKey(database, "claim_id") ||
+    !registrationKeysSupported(database, "managed_commands", 1) ||
+    !registrationKeysSupported(database, "managed_session_origins", 3) ||
+    !registrationColumnsWritable(database, "managed_session_origins", originInsertColumns) ||
     database
       .prepare(`SELECT count(*) AS count FROM sqlite_schema
       WHERE type='trigger' AND tbl_name='managed_commands' AND name IN
@@ -89,5 +110,5 @@ export function verifyPrivateCreateRegistration(
       .prepare("SELECT 1 FROM managed_session_origins WHERE create_request_id=? OR claim_id=?")
       .get(requestId, claimId)
   )
-    throw new Error("control-outcome-unconfirmed");
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

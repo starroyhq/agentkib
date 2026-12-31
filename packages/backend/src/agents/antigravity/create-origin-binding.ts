@@ -6,6 +6,10 @@ import {
   isAgyManagedProfileEvidence,
   type ManagedCommandReplayRow,
 } from "../../managed/submitted-intent-replay";
+import type { ManagedBinding } from "../../sessions/managed-binding-record";
+import { exactBindingLease } from "./upgrade-command-proof";
+
+type OriginProfile = "private-create" | { sharedBinding: ManagedBinding };
 
 type OriginBinding = {
   sessionId: string;
@@ -30,7 +34,7 @@ export const readCreateOriginSql = `SELECT session_id AS sessionId,create_reques
 export function readOriginBinding(
   dataDir: string,
   sessionId: string,
-  profile?: "private-create",
+  profile?: OriginProfile,
 ): OriginBinding | undefined {
   return (
     withManagedLedgerReader(dataDir, (database) =>
@@ -42,7 +46,7 @@ export function readOriginBinding(
 export function readOriginBindingFrom(
   database: DatabaseSync,
   sessionId: string,
-  profile?: "private-create",
+  profile?: OriginProfile,
 ): OriginBinding | undefined {
   const origin = database.prepare(readCreateOriginSql).get(sessionId) as OriginBinding | undefined;
   if (!origin) return undefined;
@@ -55,6 +59,7 @@ export function readOriginBindingFrom(
       })
     | undefined;
   const claimFailureFields: string[] = [];
+  const shared = typeof profile === "object" ? profile.sharedBinding : undefined;
   if (origin.originState !== "accepted-completed") claimFailureFields.push("originState");
   if (!/^\d+:\d+$/.test(origin.cliDatabaseIdentity)) claimFailureFields.push("cliDatabaseIdentity");
   if (!claim) claimFailureFields.push("createClaim");
@@ -85,6 +90,15 @@ export function readOriginBindingFrom(
     if (!evidence) claimFailureFields.push("claimEvidence");
     else {
       if (evidence.operation !== "create") claimFailureFields.push("claimOperation");
+      if (
+        shared
+          ? shared.storageScope !== "shared-slot" ||
+            shared.sessionId !== sessionId ||
+            !exactBindingLease(evidence, shared) ||
+            evidence.agyPrivateCreate !== undefined
+          : Object.hasOwn(evidence, "agyLease")
+      )
+        claimFailureFields.push("claimLease");
       if (
         Object.hasOwn(evidence, "agyFirstPromptWritten") &&
         evidence.agyFirstPromptWritten !== true
@@ -118,6 +132,7 @@ export function readOriginBindingFrom(
       }
       if (!result) claimFailureFields.push("claimResult");
       else {
+        if (!shared && Object.hasOwn(result, "agyLease")) claimFailureFields.push("claimLease");
         if (result.accepted !== true) claimFailureFields.push("claimAccepted");
         if (result.completed !== true) claimFailureFields.push("claimCompleted");
         if (result.completionObserved !== true) claimFailureFields.push("completionObserved");

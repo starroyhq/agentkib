@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
-import { renameSync } from "node:fs";
+import { mkdirSync, renameSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
 import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
+import { AntigravitySharedProcess } from "../../../../packages/backend/src/agents/antigravity/shared-process";
+import * as processHost from "../../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { openManagedLedger } from "../../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
@@ -111,7 +113,12 @@ function fakeAcp(nativeMode = "default") {
               agentCapabilities: {
                 loadSession: true,
                 ...(promptCapabilities && { promptCapabilities }),
-                ...(listedSessions && { sessionCapabilities: { list: {} } }),
+                ...((listedSessions || options?.sharedSessions) && {
+                  sessionCapabilities: {
+                    ...(listedSessions && { list: {} }),
+                    ...(options?.sharedSessions && { resume: {}, close: {} }),
+                  },
+                }),
               },
             },
           });
@@ -187,14 +194,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   let localSessionId: string;
   const projectAgentPlatform = "darwin";
 
-  const openBackend = (reuseData = false, enableAcp = true, privateRoot?: string) => {
+  const openBackend = (
+    reuseData = false,
+    enableAcp = true,
+    privateRoot?: string,
+    support?: "shared" | "shallow",
+  ) => {
     const home = join(privateRoot ?? root, "home");
     return startBackend({
       data: join(privateRoot ?? root, "backend"),
       workspace,
       environment: {
         HOME: home,
-        ...(privateRoot && { AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT: privateRoot }),
+        ...(privateRoot && !support && { AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT: privateRoot }),
+        ...(support === "shallow" && { AGENTKIB_ANTIGRAVITY_SUPPORT: "shallow" }),
         USERPROFILE: home,
         CODEX_HOME: join(home, ".codex"),
         PATH: root,
@@ -282,7 +295,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   const live = (id = sessionId) => host.http(`/live?sessionId=${id}`);
 
-  async function openPrivateBackend(restart = false) {
+  async function openPrivateBackend(restart = false, support?: "shared") {
     await host.dispose();
     await backend.close();
     // The configuration must select the private path even on shared-capable hosts.
@@ -296,7 +309,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         recursive: true,
       });
     }
-    backend = await openBackend(restart, true, privateRoot);
+    backend = await openBackend(restart, true, privateRoot, support);
     host = await startHost({
       root,
       workspace,
@@ -306,8 +319,12 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     });
   }
 
-  function newPrivateNativeSession(id: string, cwd = workspace) {
-    const library = join(root, "private", "home", ".gemini", "antigravity-cli");
+  function newPrivateNativeSession(
+    id: string,
+    cwd = workspace,
+    library = join(root, "private", "home", ".gemini", "antigravity-cli"),
+  ) {
+    mkdirSync(join(library, "conversations"), { recursive: true });
     new DatabaseSync(join(library, "conversations", id + ".db")).close();
     const summaries = new DatabaseSync(join(library, "conversation_summaries.db"));
     try {
@@ -316,7 +333,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       );
       summaries
         .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
-        .run(id, JSON.stringify([pathToFileURL(cwd).href]));
+        .run(id.toLowerCase(), JSON.stringify([pathToFileURL(cwd).href]));
     } finally {
       summaries.close();
     }
@@ -1022,14 +1039,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     expect(acp.frames.some(({ method }) => method === "session/list")).toBe(true);
   }
 
-  it
-    .skipIf(process.platform === "win32")
-    .each(["none", "evidence session", "evidence native", "result session", "result native"])(
-    "refuses ordinary send after a retired private binding changes key with %s of the direct associations retained",
-    async (retained) => {
+  it.skipIf(process.platform === "win32").each([
+    ["retired", "none"],
+    ["retired", "evidence session"],
+    ["retired", "evidence native"],
+    ["retired", "result session"],
+    ["retired", "result native"],
+    ["active", "none"],
+  ])(
+    "refuses ordinary send after the %s private binding changes key with %s of the direct associations retained",
+    async (state, retained) => {
       await openPrivateBackend();
       const { native, session, requestId } = await createPrivateSession();
-      await retirePrivateSession(session);
+      if (state === "retired") await retirePrivateSession(session);
       const newKey = randomUUID();
       const db = privateLedger(false);
       try {
@@ -1084,7 +1106,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         {
           session_id: newKey,
           native_id: native,
-          retired_at: expect.any(Number),
+          retired_at: state === "retired" ? expect.any(Number) : null,
           origin_request_id: requestId,
         },
       ]);
@@ -1107,41 +1129,53 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  it
-    .skipIf(process.platform === "win32")
-    .each(["none", "snapshot source", "private marker", "execution mode"])(
-    "rejects a second private create with a damaged claim retaining %s of its original create markers",
-    async (retained) => {
-      await openPrivateBackend();
-      const original = await leaveUnsettledPrivateCreate();
-      const db = privateLedger(false);
-      try {
-        const fields = [
-          ...(retained === "private marker" ? [] : ["$.agyPrivateCreate"]),
-          ...(retained === "execution mode" ? [] : ["$.executionMode"]),
-        ];
+  function damageCreateClassifiers(
+    { session, requestId }: { session: string; requestId: string },
+    retained: string,
+  ) {
+    const db = privateLedger(false);
+    try {
+      const fields = [
+        ...(retained === "private marker" ? [] : ["$.agyPrivateCreate"]),
+        ...(retained === "execution mode" ? [] : ["$.executionMode"]),
+      ];
+      expect(
+        db
+          .prepare(`
+      UPDATE managed_commands SET session_id=?, evidence=json_remove(evidence,${fields.map(() => "?").join(",")})
+      WHERE request_id=?
+    `)
+          .run(session, ...fields, requestId).changes,
+      ).toBe(1);
+      if (retained !== "snapshot source") {
+        db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
         expect(
           db
             .prepare(`
-          UPDATE managed_commands SET session_id=?, evidence=json_remove(evidence,${fields.map(() => "?").join(",")})
-          WHERE request_id=?
-        `)
-            .run(original.session, ...fields, original.requestId).changes,
+        UPDATE managed_commands SET submitted_intent_snapshot=json_remove(submitted_intent_snapshot,'$.source')
+        WHERE request_id=?
+      `)
+            .run(requestId).changes,
         ).toBe(1);
-        if (retained !== "snapshot source") {
-          db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
-          expect(
-            db
-              .prepare(`
-            UPDATE managed_commands SET submitted_intent_snapshot=json_remove(submitted_intent_snapshot,'$.source')
-            WHERE request_id=?
-          `)
-              .run(original.requestId).changes,
-          ).toBe(1);
-        }
-      } finally {
-        db.close();
       }
+    } finally {
+      db.close();
+    }
+  }
+
+  it.skipIf(process.platform === "win32").each([
+    ["none", "restart"],
+    ["snapshot source", "restart"],
+    ["private marker", "restart"],
+    ["execution mode", "restart"],
+    ["none", "hot"],
+    ["none", "different native ID"],
+  ])(
+    "checks a damaged private claim retaining %s of its original create markers on %s",
+    async (retained, timing) => {
+      await openPrivateBackend();
+      const original = await leaveUnsettledPrivateCreate();
+      damageCreateClassifiers(original, retained);
       const originalRow = privateClaimRow(original.requestId);
       expect(originalRow).toMatchObject({ phase: "dispatched", result: null });
       expect(JSON.parse(String(originalRow?.evidence))).toMatchObject({
@@ -1157,18 +1191,205 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         sessionId: `antigravity-create:${original.requestId}`,
       });
       await rm(privateTrajectory(original.native));
-      await openPrivateBackend(true);
-      acp.onCreate(() => newPrivateNativeSession(original.native));
+      if (timing === "restart") await openPrivateBackend(true);
+      const otherNative = timing === "different native ID";
+      const nextNative = otherNative ? randomUUID() : original.native;
+      const initialNewFrames = acp.frames.filter(({ method }) => method === "session/new").length;
+      const writer = vi.mocked(AntigravityWriter.prototype.refusal);
+      let probesAtSessionNew: number | undefined;
+      acp.onCreate(() => {
+        probesAtSessionNew = writer.mock.calls.length;
+        return newPrivateNativeSession(nextNative);
+      });
       const request = privateRequest();
       const reply = await host.http("/managed/create", request);
-      expect(promptFrames()).toHaveLength(1);
-      expect(reply).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+      expect(acp.frames.filter(({ method }) => method === "session/new")).toHaveLength(
+        initialNewFrames + 1,
+      );
+      expect(promptFrames()).toHaveLength(otherNative ? 2 : 1);
+      if (otherNative) {
+        expect(reply).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+        expect(promptFrames()[1]?.params).toMatchObject({ sessionId: nextNative });
+      } else {
+        expect(reply).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        expect(probesAtSessionNew).toBeDefined();
+        // A preflight refusal must occur before the next, dispatch-side writer check.
+        expect(writer.mock.calls.length - probesAtSessionNew!).toBe(1);
+      }
       expect(privateClaimRow(original.requestId)).toEqual(originalRow);
       expect(privateClaimRow(request.requestId)).toMatchObject({
         phase: "resolved",
         ledger_row_state: "resolved",
-        settlement_state: "rejected",
+        settlement_state: otherNative ? "completed" : "rejected",
       });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps a proven shared origin in its own library when creating a private session",
+    async () => {
+      await openPrivateBackend(false, "shared");
+      vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockReturnValue(
+        await realpath(process.execPath),
+      );
+      // The two ACP libraries use different UUID spelling and have distinct public keys.
+      const sharedNative = "f57c3c6c-2465-4638-a7d9-fd1d1d5379ff";
+      const pid = 101;
+      let owner: AntigravitySharedProcess | undefined;
+      vi.spyOn(AntigravityWriter.prototype, "sharedRefusal").mockResolvedValue(null);
+      vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation((options, mode) => {
+        if (mode === "existing") return owner;
+        return (owner ??= new AntigravitySharedProcess(options, {
+          lock: () => ({ unlock: () => {}, ownershipExisted: false }),
+          scanOwnership: () => {},
+          inspect: () => ({
+            kind: "live",
+            pid,
+            pgid: pid,
+            executable: options.executable,
+            startTime: "1797000000:000001",
+          }),
+          groupGone: () => true,
+          terminate: async () => true,
+          now: Date.now,
+          wait: async () => {},
+          async spawn(_options, slot, lifecycle) {
+            lifecycle.beforeSpawn();
+            acp.onCreate(() => newPrivateNativeSession(sharedNative, workspace, slot));
+            const ticket = await prepareAntigravityControlLaunch(options.executable);
+            const peer = AntigravityAcp.spawn(ticket, [], slot, options.environment, {
+              sharedSessions: {},
+              afterExit: lifecycle.onExit,
+            });
+            vi.spyOn(peer, "childPid", "get").mockReturnValue(pid);
+            return peer;
+          },
+        }));
+      });
+      const request = privateRequest();
+      const shared = await host.http("/managed/create", request);
+      expect(shared).toMatchObject({
+        status: 200,
+        body: { accepted: true, nativeId: sharedNative },
+      });
+      expect(promptFrames()).toHaveLength(1);
+      await acp.finish(promptFrames()[0]!);
+      const original = privateClaimRow(request.requestId);
+      expect(original).toMatchObject({ phase: "resolved", settlement_state: "completed" });
+      const evidence = JSON.parse(String(original?.evidence));
+      expect(evidence).toMatchObject({
+        nativeId: sharedNative,
+        agyCreateSessionId: shared.body.sessionId,
+        agyLease: {
+          slotId: expect.any(String),
+          bindingHostId: expect.any(String),
+          bindingCreatedAt: expect.any(Number),
+        },
+      });
+      expect(await owner?.close()).toBe(true);
+      await openPrivateBackend(true);
+      const privateNative = sharedNative.toUpperCase();
+      acp.onCreate(() => newPrivateNativeSession(privateNative));
+      const created = await host.http("/managed/create", privateRequest());
+      expect(created).toMatchObject({
+        status: 200,
+        body: { accepted: true, completed: true, nativeId: privateNative },
+      });
+      expect(created.body.sessionId).not.toBe(shared.body.sessionId);
+      expect(created.body.cliDatabaseIdentity).toEqual(expect.any(String));
+      expect(evidence.cliDatabaseIdentity).toEqual(expect.any(String));
+      expect(created.body.cliDatabaseIdentity).not.toBe(evidence.cliDatabaseIdentity);
+      expect(promptFrames().map(({ params }) => params)).toMatchObject([
+        { sessionId: sharedNative },
+        { sessionId: privateNative },
+      ]);
+      expect(privateClaimRow(request.requestId)).toEqual(original);
+      expect(promptFrames()).toHaveLength(2);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps a proven shallow continuation writable through the same ACP session",
+    async () => {
+      await host.dispose();
+      await backend.close();
+      backend = await openBackend(true, true, undefined, "shallow");
+      host = await startHost({
+        root,
+        workspace,
+        rpc: backend.rpc,
+        enableClaudeScheduler: true,
+        projectAgentPlatform,
+      });
+      const send = async (text: string) => {
+        const read = await live();
+        expect(read).toMatchObject({ status: 200, body: { status: "idle", sendEnabled: true } });
+        return host.http("/send", {
+          sessionId,
+          bootId: host.bootId,
+          requestId: randomUUID(),
+          expectedRevision: read.body.revision,
+          text,
+        });
+      };
+      expect(await send("Shallow direct turn")).toMatchObject({ status: 200 });
+      expect(promptFrames()).toHaveLength(1);
+      await acp.finish(promptFrames()[0]!);
+      expect(await send("Shallow direct follow-up")).toMatchObject({ status: 200 });
+      expect(promptFrames().map(({ params }) => params)).toMatchObject([
+        { sessionId: nativeId, prompt: [{ text: "Shallow direct turn" }] },
+        { sessionId: nativeId, prompt: [{ text: "Shallow direct follow-up" }] },
+      ]);
+      expect(acp.spawn).toHaveBeenCalledOnce();
+      await acp.finish(promptFrames()[1]!);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rechecks the linked incomplete create after preflight and before dispatch",
+    async () => {
+      await openPrivateBackend();
+      const original = await leaveUnsettledPrivateCreate();
+      damageCreateClassifiers(original, "none");
+      const associate = (enabled: boolean) => {
+        const db = privateLedger(false);
+        try {
+          expect(
+            db
+              .prepare(
+                enabled
+                  ? "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyCreateSessionId',?) WHERE request_id=?"
+                  : "UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyCreateSessionId') WHERE session_id=? AND request_id=?",
+              )
+              .run(original.session, original.requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      };
+      associate(false);
+      await rm(privateTrajectory(original.native));
+      await openPrivateBackend(true);
+      const initialNewFrames = acp.frames.filter(({ method }) => method === "session/new").length;
+      acp.onCreate(() => newPrivateNativeSession(original.native));
+      let probesAfterNew = 0;
+      let restoredAssociation: ReturnType<typeof privateClaimRow>;
+      vi.mocked(AntigravityWriter.prototype.refusal).mockImplementation(async () => {
+        if (
+          acp.frames.filter(({ method }) => method === "session/new").length > initialNewFrames &&
+          ++probesAfterNew === 2
+        ) {
+          associate(true);
+          restoredAssociation = privateClaimRow(original.requestId);
+        }
+        return null;
+      });
+      const request = privateRequest();
+      const reply = await host.http("/managed/create", request);
+      expect(restoredAssociation).toBeDefined();
+      expect(promptFrames()).toHaveLength(1);
+      expect(reply).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+      expect(privateClaimRow(original.requestId)).toEqual(restoredAssociation);
     },
   );
 

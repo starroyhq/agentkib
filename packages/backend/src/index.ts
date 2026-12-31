@@ -116,7 +116,7 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
-import { workerCatalogSession } from "./orchestration/lane-host";
+import { workerCatalogSession, workerLaneObservations } from "./orchestration/lane-host";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2601,26 +2601,19 @@ export class TypeScriptBackend {
       (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
       (id) => this.#webRead?.managedWorkspace(id),
     );
-    const live: LaneHost["live"] = async (sessionId, intent) => {
-      const bridge = dsh(sessionId);
-      if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
-      const agent = session(sessionId)?.agent;
-      if (agent === "codex")
-        return this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).workerLive(
-            sessionId,
-            true,
-            intent,
-          ),
-        );
-      if (agent === "claude-code")
-        return this.#claudeSessionProvider!.workerLive(sessionId, intent);
-      if (intent === "send")
-        return this.#withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
-      const request = { operation: "live", sessionId, experimentalEnabled: true };
-      const snapshot = await this.#withWebRead((owner) => owner.request(request));
-      return snapshot as Record<string, unknown>;
-    };
+    const { live, activeWorkerSummary } = workerLaneObservations({
+      session,
+      providerLive: (id, intent) => {
+        if (dsh(id)) return this.#withWebRead((owner) => owner.dshQueueLive(id));
+        const agent = session(id)?.agent;
+        if (agent === "codex")
+          return this.#withWebRead((owner) =>
+            (owner.codexSessionProvider() as CodexSessionProvider).workerLive(id, true, intent),
+          );
+        if (agent === "claude-code") return this.#claudeSessionProvider!.workerLive(id, intent);
+      },
+      withWebRead: (read) => this.#withWebRead(read),
+    });
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
@@ -2664,6 +2657,7 @@ export class TypeScriptBackend {
           ]);
         return readHostResourceSummary(running.size);
       },
+      activeWorkerSummary,
       session,
       live,
       workspacePath: (workspaceId) => store.workspacePath(workspaceId),
@@ -3224,6 +3218,8 @@ export class TypeScriptBackend {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
     }
+    if (params.operation === "active-workers")
+      return OrchestrationService.activeWorkerSnapshotRequest(this.#orchestration);
     if (isScopedSessionRead(params.operation))
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
@@ -3241,8 +3237,6 @@ export class TypeScriptBackend {
         this.#claudeManaged!.hasManagedSession(params.sessionId)
         ? this.#claudeManaged!.request(params)
         : this.#withWebRead((owner) => owner.request(params));
-    // Claude managed sessions run in their registered workspace root, so they have no
-    // narrower directory; every other session reads it from the index or Codex ledger.
     if (params.operation === "session-directory")
       return typeof params.sessionId === "string" &&
         this.#claudeManaged!.hasManagedSession(params.sessionId)

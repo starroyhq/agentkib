@@ -58,6 +58,7 @@ export function requireHostSessionMethod(
       operation === "approval-audit-expired" ||
       operation === "notification-worker-status" ||
       operation === "notification-lead-report-wait" ||
+      operation === "active-workers" ||
       operation === "user-todo" ||
       operation === "observe-worker" ||
       operation === "lead-worker-recheck" ||

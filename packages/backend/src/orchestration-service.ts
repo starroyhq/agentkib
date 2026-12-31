@@ -14,6 +14,10 @@ import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
+import {
+  readActiveWorkerSnapshot,
+  type ActiveWorkerSnapshot,
+} from "./orchestration/active-worker-snapshot";
 import { authorizeWorkerRead, deliverWorkerRead } from "./orchestration/worker-read-delivery";
 import {
   captureWorkerRead,
@@ -1885,6 +1889,18 @@ export class OrchestrationService {
 
   workerNotificationStatus(sessionIds: readonly string[], kind: WorkerNotificationKind) {
     return this.#notifications.workerStatus(sessionIds, kind);
+  }
+
+  /** Read-only snapshot for upgrade confirmation. It never starts or mutates a Worker. */
+  activeWorkerSnapshot(): Promise<ActiveWorkerSnapshot> {
+    return readActiveWorkerSnapshot(this.registry, this.lanes);
+  }
+
+  static activeWorkerSnapshotRequest(service: OrchestrationService | undefined) {
+    return (
+      service?.activeWorkerSnapshot() ??
+      Promise.resolve({ known: false, reason: "runtime-unavailable" } as const)
+    );
   }
 
   status(sessionId: string): Lead | null {

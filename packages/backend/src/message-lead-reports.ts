@@ -21,6 +21,7 @@ import { readQueuePrivateEvidence } from "./sessions/queue-private-evidence";
 import { messageText } from "./session-events";
 import {
   leadReportAttemptId,
+  isRecordedLeadBriefing,
   leadReportWithdrawalId,
 } from "./orchestration/lead-report-identities";
 import type { LeadReportCanSend, LeadReportOptions, QueuedReportRouting } from "./report-delivery";
@@ -954,8 +955,33 @@ export class MessageLeadReports {
     const reportLaneIds = canSend?.queueRouting?.sourceLaneIds?.length
       ? [...new Set(canSend.queueRouting.sourceLaneIds)]
       : undefined;
+    const ledgerDataDir = this.controls.dataDir?.();
+    let independentBriefing = false;
+    if (verifyAgy && options?.independent && ledgerDataDir && canSend && reportId) {
+      try {
+        independentBriefing =
+          withManagedLedgerReader(ledgerDataDir, (database) =>
+            isRecordedLeadBriefing(
+              database,
+              sessionId,
+              reportId,
+              text,
+              options.requestId,
+              canSend.leadCreatedAt,
+            ),
+          ) === true;
+      } catch {
+        independentBriefing = false;
+      }
+    }
+    const independentDelivery =
+      independentBriefing || (!verifyAgy && options?.independent === true);
     const expectedReportLanes =
-      verifyAgy || canSend?.queueRouting?.sourceLaneIds ? (reportLaneIds ?? null) : undefined;
+      verifyAgy && independentBriefing
+        ? undefined
+        : verifyAgy || canSend?.queueRouting?.sourceLaneIds
+          ? (reportLaneIds ?? null)
+          : undefined;
     const preControlFailure = (reason: string, cause?: unknown) =>
       appendAfter
         ? new LeadReportNotDispatched(reason, { cause })
@@ -981,7 +1007,7 @@ export class MessageLeadReports {
       const dataDir = this.controls.dataDir?.();
       if (verifyAgy && !dataDir) throw new Error("report-receipt-unavailable");
       const scope =
-        verifyAgy && batch && dataDir
+        verifyAgy && batch && dataDir && !independentBriefing
           ? {
               operation: String(value.operation),
               runtimeBootId: live.runtimeBootId,
@@ -1074,7 +1100,7 @@ export class MessageLeadReports {
           id: reportId,
           text,
           mergedIds: options?.reportIds?.slice(1),
-          ...(options?.independent && { independent: true as const }),
+          ...(independentDelivery && { independent: true as const }),
         }
       : undefined;
     if (verifyAgy && (!baseId || !batch || !canSend))
@@ -1121,7 +1147,7 @@ export class MessageLeadReports {
       }
       if (
         !verifyAgy &&
-        (options?.independent || options?.standalone || delivery.operation === "queue-update")
+        (independentDelivery || options?.standalone || delivery.operation === "queue-update")
       ) {
         // If the queue update's response was lost, our in-memory text could predate it.
         this.#waiting.delete(sessionId);
@@ -1140,7 +1166,7 @@ export class MessageLeadReports {
       throw new LeadReportUsageLimit("usage-limit");
     const busy = sessionTurnInProgress(live.status);
     const independent =
-      options?.independent || options?.standalone || !!canSend?.queueRouting?.quitLaneId;
+      independentDelivery || options?.standalone || !!canSend?.queueRouting?.quitLaneId;
     // Reading an idle Codex queue can start a separate process and acquire the writer lease.
     // Its guarded send checks both queues on the authorized connection instead.
     const codexAdmission =
@@ -1229,7 +1255,7 @@ export class MessageLeadReports {
       }
     }
     if (verifyAgy && canSend && !canSend()) throw preControlFailure("report-authorization-changed");
-    if (dataDir && reportId) {
+    if (dataDir && reportId && !independentDelivery) {
       const bound = bindWorkerReportMessage(
         dataDir,
         sessionId,

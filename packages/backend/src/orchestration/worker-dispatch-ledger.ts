@@ -739,7 +739,6 @@ export class WorkerDispatchLedger {
       }
       return rows;
     } catch {
-      // Compatibility: Older ledgers have no dispatch projection table.
       // An unreadable receipt proves no outcome.
     }
   }

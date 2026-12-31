@@ -567,6 +567,7 @@ function writeDispatchProjection<T>(db: DatabaseSync, write: () => T): T | undef
 }
 
 /** Optional effect. A failed projection rolls back only its own write. */
+// Compatibility: Older ledgers have no dispatch projection table.
 /* write-port: worker-dispatch-projection */
 export function commitWorkerDispatchQueueSettlement(
   db: DatabaseSync,

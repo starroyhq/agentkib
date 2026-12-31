@@ -132,15 +132,7 @@ export type PendingSendPreview = PendingSend & {
 export type ControlKind = "send" | "stop" | "approve" | "answer";
 import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-const modelRefusalReasons = [
-  "unsupported-model",
-  "unsupported-effort",
-  "account-restricted",
-] as const;
-type ModelRefusal = (typeof modelRefusalReasons)[number];
-export function isModelRefusalReason(value: unknown): value is ModelRefusal {
-  return modelRefusalReasons.some((reason) => reason === value);
-}
+type ModelRefusal = "unsupported-model" | "unsupported-effort" | "account-restricted";
 type CodexSettingsRecoveryReason =
   | ModelRefusal
   | "native-model-unconfirmed"

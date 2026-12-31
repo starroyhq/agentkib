@@ -292,6 +292,14 @@ export function sessionActionConnectionReady(
   );
 }
 
+export function isModelRefusalReason(reason: NotDispatchedReason | undefined): boolean {
+  return (
+    reason === "unsupported-model" ||
+    reason === "unsupported-effort" ||
+    reason === "account-restricted"
+  );
+}
+
 export function settingsNoticeGroup(
   fields: Partial<SessionActionBody>,
 ): "model" | "permissions" | "settings" {

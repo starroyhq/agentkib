@@ -1,4 +1,4 @@
-import { isModelRefusalReason, type OutcomeDraftItems } from "../../session-control";
+import type { OutcomeDraftItems } from "../../session-control";
 import {
   useCallback,
   useEffect,
@@ -64,7 +64,7 @@ import {
 } from "../../session-composer-capabilities";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
-import { settingsNoticeGroup } from "../../session-control-receipts";
+import { isModelRefusalReason, settingsNoticeGroup } from "../../session-control-receipts";
 import { useSessionPlatform } from "../../session-platform";
 import { sessionModelSettings } from "../../agents/session-model-settings";
 import { sessionDegradationEntry } from "../../agents/session-degradation";

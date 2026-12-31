@@ -33,6 +33,7 @@ import {
 } from "../sessions/queue-private-evidence";
 import { serialQueuePrefix } from "../sessions/serial-queue-requests";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
+import { assertWorkerDispatchRequest } from "./worker-send-admission";
 import {
   classifyWorkerReceipt,
   hasQueueCounterevidence,
@@ -501,6 +502,7 @@ export class WorkerDispatchLedger {
     delivery: WorkerRoleDelivery | undefined,
     revalidateReview?: () => void,
   ) {
+    assertWorkerDispatchRequest(request, lead, worker);
     const source = revalidateReview ? "host-forwarded" : "worker-send";
     let fresh: boolean;
     try {
